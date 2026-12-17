@@ -25,6 +25,7 @@ from sqlalchemy import select
 from storage import resource_access_service, vault_service
 from storage.models import agent_sessions, vault_audit, vault_grants, vault_requests
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope
 from vibe import cli
 
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
@@ -93,7 +94,7 @@ def _assert_cli_sign_operation_context(request: dict, *, name: str) -> None:
 
 def _create_standard_secret(name: str, *, sealed: Sealed | None = None, **kwargs):
     with cli._open_vault_engine().begin() as conn:
-        return vault_service.create_secret(conn, name=name, sealed=sealed or _sealed(), **kwargs)
+        return create_fixture_secret(conn, name=name, sealed=sealed or _sealed(), **kwargs)
 
 
 def _secret_meta(name: str) -> dict:
@@ -115,7 +116,7 @@ def _grant_from_request(conn, request: dict, *, session_id: str | None = None) -
 
 def _set_protected_grant(name: str, *, session_id: str | None = None, purpose: str = "run") -> dict:
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name=name, protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name=name, protection="protected", sealed=_sealed("protected"))
         req = vault_service.create_access_request(
             conn,
             name,
@@ -152,7 +153,7 @@ def _approve_next_pending_access_request(*, session_id: str | None = None, purpo
 
 def _set_protected_always_ask_grant(name: str, *, session_id: str | None = None, purpose: str = "run") -> dict:
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name=name,
             protection="protected",
@@ -178,7 +179,7 @@ def _set_tag_grant(
 ) -> dict:
     with cli._open_vault_engine().begin() as conn:
         for name in names:
-            vault_service.create_secret(
+            create_fixture_secret(
                 conn, name=name, protection="protected", tags=[tag], sealed=_sealed(name.lower()), fields=fields
             )
         req = vault_service.create_access_request(
@@ -434,7 +435,7 @@ def test_edit_policy_releases_resident_grant(capfd, monkeypatch):
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="EDIT_POLICY_GRANT",
             protection="protected",
@@ -526,7 +527,7 @@ def test_list_and_find_print_the_same_value_free_row(capfd, command):
     )
     with cli._open_vault_engine().begin() as conn:
         vault_service.create_secret(conn, name="ETH_KEY", kind="keypair", signer_kind="local", sealed=_sealed("key"))
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROTECTED_ETH_KEY",
             protection="protected",
@@ -690,7 +691,7 @@ def test_tags_filters_skill_tags_by_query(capfd):
 
 def test_rm_requests_deletion_for_protected_secret_and_leaves_it(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_RM", protection="protected", sealed=_sealed("protected-rm"))
+        create_fixture_secret(conn, name="PROTECTED_RM", protection="protected", sealed=_sealed("protected-rm"))
 
     code = cli.cmd_vault_remove(_ns(name="PROTECTED_RM"))
     captured = capfd.readouterr()
@@ -865,7 +866,7 @@ def test_rm_missing_secret_still_reports_not_found(capfd):
 
 def test_access_request_cli_uses_caller_session(tmp_path, capfd, monkeypatch):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_cli")
 
     assert cli.cmd_vault_access(_ns(name="PROTECTED_KEY", command="python sync.py", skill="deploy")) == 0
@@ -885,7 +886,7 @@ def test_an_agent_withdraws_only_its_own_pending_request(tier, capfd, monkeypatc
     """3.2.8: an Agent withdraws a pending request of its own Session, in either tier; another Session
     cannot, a request no longer pending stays, and an approval pressed after the withdrawal fails closed."""
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="OOPS_KEY", protection=tier, sealed=_sealed(tier))
+        create_fixture_secret(conn, name="OOPS_KEY", protection=tier, sealed=_sealed(tier))
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_cli")
     assert cli.cmd_vault_remove(cli.build_parser().parse_args(["vault", "remove", "OOPS_KEY"])) == 0
     request_id = json.loads(capfd.readouterr().out)["request"]["id"]
@@ -918,7 +919,7 @@ def test_a_request_made_for_another_session_is_that_sessions_to_withdraw(capfd, 
     """A request made with --session-id belongs to that Session (its card and outcome are there); the
     Session that typed the command and every other one is refused, as is a request with no Session."""
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("p"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("p"))
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_cli")
     args = cli.build_parser().parse_args(["vault", "access", "PROTECTED_KEY", "--session-id", "ses_target", "--no-callback"])
     assert cli.cmd_vault_access(args) == 0
@@ -942,7 +943,7 @@ def test_withdraw_reads_the_session_as_the_card_and_callback_do_and_commits_an_o
     """A request the Web intake recorded only in its delivery belongs to that Session too; one already past its
     deadline is not withdrawn, but its expiry is committed as any overdue request's is."""
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("p"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("p"))
     monkeypatch.setenv("AVIBE_SESSION_ID", "ses_web")
     ids = []
     for _ in range(2):
@@ -978,7 +979,7 @@ def test_access_non_requestable_standard_secret_keeps_not_grantable_code(capfd):
 
 def test_access_request_cli_accepts_protected_static_request(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     assert cli.cmd_vault_access(_ns(name="PROTECTED_KEY")) == 0
     payload = json.loads(capfd.readouterr().out)
@@ -994,7 +995,7 @@ def test_access_request_cli_accepts_protected_static_request(capfd):
 )
 def test_access_record_ref_uses_value_free_record_metadata(capfd, monkeypatch, ref, record):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="LOGIN",
             protection="protected",
@@ -1139,7 +1140,7 @@ def test_sign_request_and_await_cli_reads_approved_signature_for_always_ask_stan
 
 def test_sign_request_cli_requires_context_for_protected_keypair(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROTECTED_ETH_KEY",
             protection="protected",
@@ -1544,7 +1545,7 @@ def test_run_delivers_protected_secret_under_agent_grant(tmp_path, capfd, monkey
     assert deliver.call_args.kwargs["grant_id"] == grant["id"]
     assert deliver.call_args.kwargs["context"] == {"session_id": grant.get("session_id"), "purpose": "run"}
     assert deliver.call_args.kwargs["secrets"] == [
-        {"name": "PROTECTED_KEY", "env": "LOCAL_NAME", "envelope": _sealed("protected"), "tier": "protected"}
+        {"name": "PROTECTED_KEY", "env": "LOCAL_NAME", "envelope": protected_envelope(_sealed("protected")), "tier": "protected"}
     ]
     command = deliver.call_args.kwargs["command"]
     assert command[:5] == [cli._trampoline_python_executable(), "-I", "-S", "-B", "-c"]
@@ -1950,7 +1951,7 @@ def test_agent_run_trampoline_restores_default_sigpipe_for_child(tmp_path):
 
 def _set_protected_one_shot_grant(name: str, *, session_id: str = "ses_int_01") -> dict:
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name=name, protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name=name, protection="protected", sealed=_sealed("protected"))
         req = vault_service.create_access_request(
             conn,
             name,
@@ -2387,7 +2388,7 @@ def test_run_waits_for_protected_approval_then_delivers(tmp_path, capfd, monkeyp
 
     monkeypatch.chdir(tmp_path)
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
     approved: dict = {}
 
     def approve_request():
@@ -2427,7 +2428,7 @@ def test_waiter_that_loses_the_approval_to_its_callback_does_not_deliver(tmp_pat
 
     monkeypatch.chdir(tmp_path)
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROTECTED_KEY",
             protection="protected",
@@ -2510,7 +2511,7 @@ def test_waiter_that_loses_the_approval_to_its_callback_does_not_deliver(tmp_pat
 
 def test_run_approval_wait_timeout_keeps_callback_armed_for_later_resolution(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     code = cli.cmd_vault_run(
         _ns(env=["PROTECTED_KEY"], command_argv=["python3", "-c", "pass"], session_id="ses_cli", approval_wait=0.01)
@@ -2556,7 +2557,7 @@ def test_fetch_uses_session_bound_protected_grant(capfd, monkeypatch):
     assert captured.out == "ok"
     deliver.assert_called_once()
     assert deliver.call_args.kwargs["grant_id"] == grant["id"]
-    assert deliver.call_args.kwargs["sealed"] == _sealed("protected")
+    assert deliver.call_args.kwargs["sealed"] == protected_envelope(_sealed("protected"))
 
 
 def test_inject_resolver_uses_session_bound_protected_grant(tmp_path):
@@ -2574,7 +2575,7 @@ def test_inject_resolver_uses_session_bound_protected_grant(tmp_path):
     assert resolved_grant["id"] == grant["id"]
     assert one_shot_grants == []
     assert secrets == [
-        {"name": "PROTECTED_KEY", "key": "PROTECTED_KEY", "envelope": _sealed("protected"), "tier": "protected"}
+        {"name": "PROTECTED_KEY", "key": "PROTECTED_KEY", "envelope": protected_envelope(_sealed("protected")), "tier": "protected"}
     ]
 
 
@@ -3165,7 +3166,7 @@ def test_expire_agent_grant_after_missing_does_not_reserve_replacement_grant(tmp
 def test_run_mixed_tiers_without_grant_creates_one_protected_approval(tmp_path, capfd, monkeypatch):
     _create_standard_secret("STANDARD_KEY")
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     code = cli.cmd_vault_run(_ns(env=["STANDARD_KEY", "PROTECTED_KEY"], command_argv=["python3", "-c", "pass"]))
     captured = capfd.readouterr()
@@ -3199,7 +3200,7 @@ def test_run_mixed_tiers_delivers_once_through_resident_agent(tmp_path, capfd, m
     assert deliver.call_args.kwargs["context"] == {"session_id": grant.get("session_id"), "purpose": "run"}
     assert deliver.call_args.kwargs["secrets"] == [
         {"name": "STANDARD_KEY", "env": "STANDARD_KEY", "envelope": _sealed("standard"), "tier": "standard"},
-        {"name": "PROTECTED_KEY", "env": "PROTECTED_KEY", "envelope": _sealed("protected"), "tier": "protected"},
+        {"name": "PROTECTED_KEY", "env": "PROTECTED_KEY", "envelope": protected_envelope(_sealed("protected")), "tier": "protected"},
     ]
 
 
@@ -3228,7 +3229,7 @@ def test_run_mixed_tiers_reserves_standard_one_shot_batch(tmp_path, capfd, monke
     assert deliver.call_args.kwargs["secrets"] == [
         {"name": "ASK_A", "env": "A", "envelope": _sealed("ask_a"), "tier": "standard"},
         {"name": "ASK_B", "env": "B", "envelope": _sealed("ask_b"), "tier": "standard"},
-        {"name": "PROTECTED_KEY", "env": "PROTECTED_KEY", "envelope": _sealed("protected"), "tier": "protected"},
+        {"name": "PROTECTED_KEY", "env": "PROTECTED_KEY", "envelope": protected_envelope(_sealed("protected")), "tier": "protected"},
     ]
     with cli._open_vault_engine().connect() as conn:
         standard_status = conn.execute(vault_grants.select().where(vault_grants.c.id == standard_grant["id"])).mappings().one()["status"]
@@ -3380,7 +3381,7 @@ def test_run_tag_protected_request_allows_preapproved_standard_always_ask(capfd,
 
 def test_run_rejects_missing_later_secret_before_creating_approval(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     code = cli.cmd_vault_run(_ns(env=["PROTECTED_KEY", "MISSING_KEY"], command_argv=["python3", "-c", "pass"]))
     captured = capfd.readouterr()
@@ -3528,7 +3529,7 @@ def test_fetch_resolver_publishes_pending_request_when_approval_required(monkeyp
     published = []
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kwargs: published.append(kwargs))
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     with pytest.raises(cli.TaskCliError) as exc_info:
         cli._resolve_single_vault_delivery(
@@ -3553,7 +3554,7 @@ def test_inject_resolver_publishes_pending_request_when_approval_required(tmp_pa
     published = []
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kwargs: published.append(kwargs))
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     with pytest.raises(cli.TaskCliError) as exc_info:
         cli._resolve_vault_inject_delivery(
@@ -3576,7 +3577,7 @@ def test_inject_resolver_publishes_pending_request_when_approval_required(tmp_pa
 
 def test_run_persists_protected_approval_request_without_grant(capfd):
     with cli._open_vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
+        create_fixture_secret(conn, name="PROTECTED_KEY", protection="protected", sealed=_sealed("protected"))
 
     code = cli.cmd_vault_run(_ns(env=["PROTECTED_KEY"], command_argv=["python3", "-c", "pass"]))
     captured = capfd.readouterr()

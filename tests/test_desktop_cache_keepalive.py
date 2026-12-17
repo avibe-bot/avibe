@@ -574,3 +574,111 @@ def test_debug_cache_install_is_staged_or_leaves_a_cold_build(tmp_path, monkeypa
         with pytest.raises((FileNotFoundError, tarfile.TarError, EOFError)):
             exec(step['run'], {})
         assert not (tmp_path / 'target/debug').exists()
+
+
+def test_prune_desktop_caches_retains_configured_depth_per_prefix(tmp_path):
+    """Retain newest 3 tiny Cua Driver caches, 2 Windows test caches, and 1 large Rust target cache."""
+    prune_step = workflow("desktop-cache-maintenance.yml")["jobs"]["prune-desktop-caches"]["steps"][0]
+    expected_retention = [
+        ("cua-driver-aarch64-apple-darwin-", 5, 3, 11_000_000),
+        ("cua-driver-x86_64-apple-darwin-", 5, 3, 12_000_000),
+        ("cua-driver-x86_64-pc-windows-msvc-", 5, 3, 11_000_000),
+        ("cua-driver-test-target-x86_64-pc-windows-msvc-", 4, 2, 275_000_000),
+        ("macOS-aarch64-apple-darwin-desktop-package-", 3, 1, 365_000_000),
+        ("macOS-x86_64-apple-darwin-desktop-package-", 3, 1, 370_000_000),
+        ("Windows-x86_64-pc-windows-msvc-desktop-package-", 3, 1, 365_000_000),
+    ]
+    rows_by_prefix: dict[str, list[dict[str, object]]] = {}
+    expected_deleted: list[str] = []
+    next_id = 100
+    for prefix, total_count, keep_count, size in expected_retention:
+        entries = []
+        for idx in range(total_count):
+            cid = next_id
+            next_id += 1
+            entries.append({"id": cid, "key": f"{prefix}gen{idx}", "size": size, "ref": "refs/heads/master"})
+            if idx >= keep_count:
+                expected_deleted.append(str(cid))
+        rows_by_prefix[prefix] = entries
+
+    retired_id = next_id
+    retired_row = {
+        "id": retired_id,
+        "key": "Linux-desktop-cargo-legacy-1",
+        "size": 50_000_000,
+        "ref": "refs/pull/42/merge",
+    }
+    expected_deleted.append(str(retired_id))
+
+    all_rows = [row for entries in rows_by_prefix.values() for row in entries] + [retired_row]
+    fixture_file = tmp_path / "fixture.json"
+    fixture_file.write_text(
+        json.dumps({"by_prefix": rows_by_prefix, "all": all_rows}),
+        encoding="utf-8",
+    )
+    calls_file = tmp_path / "gh-calls.jsonl"
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    gh = binaries / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        f"calls_path = Path({str(calls_file)!r})\n"
+        "with calls_path.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(args) + '\\n')\n"
+        f"data = json.loads(Path({str(fixture_file)!r}).read_text(encoding='utf-8'))\n"
+        "if args[:2] == ['cache', 'list']:\n"
+        "    prefix = args[args.index('--key') + 1]\n"
+        "    for row in data['by_prefix'].get(prefix, []):\n"
+        "        print(f\"{row['id']}\\t{row['key']}\\t{row['size']}\")\n"
+        "elif args[:2] == ['cache', 'delete']:\n"
+        "    cid = int(args[2])\n"
+        "    data['all'] = [r for r in data['all'] if r['id'] != cid]\n"
+        f"    Path({str(fixture_file)!r}).write_text(json.dumps(data), encoding='utf-8')\n"
+        "elif args[:2] == ['api', '--paginate']:\n"
+        "    jq = args[args.index('--jq') + 1]\n"
+        "    if '@tsv' in jq:\n"
+        "        for row in data['all']:\n"
+        "            print(f\"{row['id']}\\t{row['key']}\\t{row['ref']}\\t{row['size']}\")\n"
+        "    elif 'startswith(' in jq:\n"
+        "        for row in data['all']:\n"
+        "            if row['key'].startswith(('cua-driver-', 'macOS-aarch64-apple-darwin-desktop-package-', 'macOS-x86_64-apple-darwin-desktop-package-', 'Windows-x86_64-pc-windows-msvc-desktop-package-')):\n"
+        "                print(row['size'])\n"
+        "    else:\n"
+        "        for row in data['all']:\n"
+        "            print(row['size'])\n"
+        "else:\n"
+        "    raise SystemExit(f'unexpected gh call: {args}')\n",
+        encoding="utf-8",
+    )
+    gh.chmod(0o755)
+    summary = tmp_path / "summary.md"
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", prune_step["run"]],
+        env={
+            "PATH": f"{binaries}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "GITHUB_REPOSITORY": "avibe-bot/avibe",
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "RELEASE_CACHE_BUDGET": prune_step["env"]["RELEASE_CACHE_BUDGET"],
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    calls = [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+    list_calls = [call for call in calls if call[:2] == ["cache", "list"]]
+    assert [call[call.index("--key") + 1] for call in list_calls] == [item[0] for item in expected_retention]
+    for call in list_calls:
+        assert call[call.index("--ref") + 1] == "refs/heads/master"
+        assert call[call.index("--sort") + 1] == "created_at"
+        assert call[call.index("--order") + 1] == "desc"
+        assert "--all" not in call
+
+    deleted_ids = [call[2] for call in calls if call[:2] == ["cache", "delete"]]
+    assert deleted_ids == expected_deleted
+    assert "::warning" not in result.stdout
+    assert "| Current desktop release set | 1752000000 |" in summary.read_text(encoding="utf-8")

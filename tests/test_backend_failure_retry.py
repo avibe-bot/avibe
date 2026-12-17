@@ -1438,6 +1438,9 @@ def test_continue_on_vibey_moves_the_session_and_runs_the_unwritten_message(isol
 
     assert client.post(url, headers=headers, json={"continue_on_backend": "vibey", "text": "x"}).status_code == 400
     continue_body = {"retry_for": notice["id"], "continue_on_backend": "vibey"}
+    # The retry action offers only Vibey, not an arbitrary backend switch.
+    invalid = client.post(url, headers=headers, json={**continue_body, "continue_on_backend": "claude"})
+    assert invalid.status_code == 400 and invalid.get_json()["error"] == "invalid continue_on_backend"
     from core.vibe_agents import VibeAgentAccessError
 
     with patch("core.vibe_agents.ensure_agent_selection_access", side_effect=VibeAgentAccessError("denied")):

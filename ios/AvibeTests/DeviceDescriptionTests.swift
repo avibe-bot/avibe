@@ -1,3 +1,4 @@
+import UserNotifications
 import WebKit
 import XCTest
 
@@ -439,6 +440,7 @@ final class DeviceDescriptionTests: XCTestCase {
 private struct WaitTimedOut: Error {}
 
 private final class DeviceTestNotificationCenter: PushNotificationCentering {
+    func authorizationStatus() async -> UNAuthorizationStatus { .notDetermined }
     func deliveredNotifications() async -> [PushNotificationCenterEntry] { [] }
     func pendingNotificationRequests() async -> [PushNotificationCenterEntry] { [] }
     func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {}

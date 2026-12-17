@@ -21,6 +21,7 @@ from storage import vault_service as vs
 from storage.db import create_sqlite_engine
 from storage.models import agent_sessions, metadata, vault_audit, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, cli, internal_client
 
 
@@ -28,9 +29,9 @@ from vibe import api, cli, internal_client
 def engine(tmp_path, monkeypatch):
     from storage import db
 
-    value = create_sqlite_engine(tmp_path / "service.sqlite")
+    value = create_sqlite_engine(tmp_path / "service.sqlite", synchronous_full=True)
     metadata.create_all(value)
-    monkeypatch.setattr(db, "get_cached_sqlite_engine", lambda: value)
+    monkeypatch.setattr(db, "get_cached_sqlite_engine", lambda *_a, **_kw: value)
     monkeypatch.setattr(api, "release_vault_agent_scopes", lambda *a, **kw: None)
     monkeypatch.setattr(cli, "_publish_cli_vaults_updated", lambda **kw: None)
     yield value
@@ -157,7 +158,7 @@ def test_generate_length_help_states_the_accepted_range(capsys):
 ])
 def test_existing_target_guards_precede_custody(engine, monkeypatch, field, kind, protection):
     with engine.begin() as conn:
-        vs.create_secret(conn, name="LOGIN", sealed=Sealed("stored-test-plaintext", "nonce", "wrap"),
+        create_fixture_secret(conn, name="LOGIN", sealed=Sealed("stored-test-plaintext", "nonce", "wrap"),
                          kind=kind, protection=protection, default_field="password" if kind == "static" else None)
     before = _counts(engine)
     custody = Mock(side_effect=AssertionError("custody must not run"))

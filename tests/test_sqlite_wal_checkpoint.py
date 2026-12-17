@@ -298,7 +298,7 @@ def test_checkpoint_sqlite_wal_reuses_symlinked_bound_engine_under_ships_v1(
     sqlite_db.dispose_cached_sqlite_engines()
     try:
         rw_engine = sqlite_db.get_cached_sqlite_engine(link_db)
-        expected_key = (link_db.expanduser().absolute(), False, True, False)
+        expected_key = (link_db.expanduser().absolute(), False, True, False, False)
         assert list(sqlite_db._cached_engines.keys()) == [expected_key]
 
         real_wal = Path(f"{real_db}-wal")

@@ -34,14 +34,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-patched-source:
-    name: Build patched source assets
+  build-patched-source-target:
+    name: Build patched source (${{ matrix.platform }})
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        platform:
+          - darwin-arm64
+          - darwin-x64
+          - linux-amd64
+          - linux-arm64
+          - windows-amd64
+          - windows-arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve manifest Go toolchain
         id: go_pin
@@ -65,11 +78,57 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
         with:
           go-version: ${{ steps.go_pin.outputs.go_version }}
+          cache: false
 
-      - name: Build and verify patched source assets
+      - name: Build and verify patched source target
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
+          set -euo pipefail
           python3 scripts/model_hub_engine_release_guard.py fetch-source \
+            --target "$TARGET_PLATFORM" \
+            --output-dir "$RUNNER_TEMP/model-hub-engine-patched-target"
+
+      - name: Upload patched source target
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: model-hub-engine-patched-target-${{ github.sha }}-${{ matrix.platform }}
+          path: ${{ runner.temp }}/model-hub-engine-patched-target
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  build-patched-source:
+    name: Build patched source assets
+    if: github.event_name == 'workflow_dispatch'
+    needs: [build-patched-source-target]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download patched source targets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: model-hub-engine-patched-target-${{ github.sha }}-*
+          path: ${{ runner.temp }}/model-hub-engine-patched-targets
+          merge-multiple: false
+
+      - name: Assemble and verify patched source assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/model_hub_engine_release_guard.py assemble-source \
+            --artifact-prefix "model-hub-engine-patched-target-${GITHUB_SHA}-" \
+            --input-dir "$RUNNER_TEMP/model-hub-engine-patched-targets" \
             --output-dir "$RUNNER_TEMP/model-hub-engine-patched"
+          python3 scripts/model_hub_engine_release_guard.py verify \
+            --asset-dir "$RUNNER_TEMP/model-hub-engine-patched"
 
       - name: Upload patched source assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
@@ -162,9 +221,11 @@ jobs:
           python3 scripts/model_hub_engine_release_guard.py fetch \
             --output-dir "$RUNNER_TEMP/model-hub-engine-published"
 
-  # Guard master and shipped bundles even when the signed channel withdraws
-  # them. The authenticated index adds live releases and rollback targets, not
-  # former targets retained only to explain an earlier withdrawal.
+  # On push and schedule, guard master and shipped bundles even when the signed
+  # channel withdraws them; the authenticated index adds live releases and
+  # rollback targets, not former targets retained only to explain an earlier
+  # withdrawal. On workflow_dispatch, guard and back up only the dispatched
+  # ref's newly published manifest.
   plan:
     name: List guarded releases
     if: >-
@@ -177,15 +238,37 @@ jobs:
     permissions:
       contents: read
     outputs:
-      releases: ${{ steps.plan.outputs.releases }}
+      releases: ${{ github.event_name == 'workflow_dispatch' && steps.plan_dispatch.outputs.releases || steps.plan.outputs.releases }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Check out dispatched ref
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Check out master and release tags
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: refs/heads/master  # A manual dispatch may select another ref.
+          ref: refs/heads/master
           fetch-depth: 0  # Read pins from the tags that shipped wheels.
+
+      - name: Collect the dispatched manifest to guard
+        id: plan_dispatch
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases="$(
+            python3 scripts/model_hub_engine_release_guard.py \
+              --manifest vibe/model_hub_runtime/cliproxyapi_manifest.json \
+              plan \
+              --single-manifest \
+              --output-dir "$RUNNER_TEMP/guarded-manifests" | jq -ec '.releases'
+          )"
+          printf 'releases=%s\n' "$releases" >> "$GITHUB_OUTPUT"
 
       - name: Collect the manifests to guard
         id: plan
+        if: github.event_name != 'workflow_dispatch'
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -217,7 +300,7 @@ jobs:
   packaged-plan:
     name: Plan bundled recovery after channel guard failure
     needs: [plan]
-    if: "!cancelled() && needs.plan.result == 'failure'"
+    if: "!cancelled() && github.event_name != 'workflow_dispatch' && needs.plan.result == 'failure'"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

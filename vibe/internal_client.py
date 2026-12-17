@@ -860,7 +860,7 @@ def run_opencode_major_upgrade_sync(
     upgrade: dict[str, Any],
     *,
     socket_path: Optional[Path] = None,
-    timeout: float = 330.0,
+    timeout: float = 389.0,
 ) -> dict[str, Any]:
     """Run a manual OpenCode 1.x -> 2.x upgrade under the controller's idle gate."""
     endpoint = _resolve_endpoint(socket_path)
@@ -1608,6 +1608,9 @@ async def browser_channel_request(operation: str, data: dict[str, Any]) -> dict[
 
 
 async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
+    from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
+    from core.mobile_health_contract import MobileError
+
     endpoint = await _resolve_endpoint_async(None)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
@@ -1618,8 +1621,29 @@ async def browser_channel_events(ticket: str) -> AsyncIterator[dict[str, Any]]:
             if response.status_code != 200:
                 await response.aread()
                 _browser_channel_response(response, endpoint)
-            async for line in response.aiter_lines():
-                yield json.loads(line)
+            # Bound each NDJSON frame before decoding it. Unlike aiter_lines(),
+            # this cannot buffer arbitrary controller output waiting for a newline.
+            line = bytearray()
+            async for chunk in response.aiter_bytes():
+                start = 0
+                while start < len(chunk):
+                    newline = chunk.find(b"\n", start)
+                    end = len(chunk) if newline == -1 else newline
+                    if len(line) + end - start > MAX_PROTECTED_FRAME_BYTES:
+                        raise MobileError("invalid_frame")
+                    line.extend(memoryview(chunk)[start:end])
+                    if newline != -1:
+                        try:
+                            frame = json.loads(line.decode("utf-8"))
+                            if not isinstance(frame, dict):
+                                raise ValueError
+                        except (ValueError, RecursionError):
+                            raise MobileError("invalid_frame") from None
+                        line.clear()
+                        yield frame
+                    start = end + 1
+            if line:
+                raise MobileError("invalid_frame")
 
 
 def _browser_channel_response(response, endpoint):

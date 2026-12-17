@@ -3,6 +3,7 @@ row becomes inert (never re-bound by inbound routing or task resolution)."""
 
 from __future__ import annotations
 
+from tests.vault_record_helpers import create_fixture_secret
 import asyncio
 import json
 import sys
@@ -130,16 +131,16 @@ def test_archive_reclaims_bound_resources(tmp_path: Path) -> None:
                 updated_at=NOW,
             )
         )
-        vs.create_secret(conn, name="ARCHIVE_KEY", protection="protected", sealed=Sealed("ct", "nonce", "wrap"))
-        vs.create_secret(conn, name="ARCHIVE_OTHER_KEY", protection="protected", sealed=Sealed("ct-other", "nonce-other", "wrap-other"))
-        vs.create_secret(
+        create_fixture_secret(conn, name="ARCHIVE_KEY", protection="protected", sealed=Sealed("ct", "nonce", "wrap"))
+        create_fixture_secret(conn, name="ARCHIVE_OTHER_KEY", protection="protected", sealed=Sealed("ct-other", "nonce-other", "wrap-other"))
+        create_fixture_secret(
             conn,
             name="ARCHIVE_RESERVED_KEY",
             protection="protected",
             sealed=Sealed("ct-reserved", "nonce-reserved", "wrap-reserved"),
             policy={"always_ask": True},
         )
-        vs.create_secret(
+        create_fixture_secret(
             conn,
             name="ARCHIVE_SIGNING_KEY",
             protection="protected",

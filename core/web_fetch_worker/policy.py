@@ -21,6 +21,7 @@ class FetchFailure(Exception):
         super().__init__(code)
         self.code = code
         self.terminal = terminal
+        self.target_status: int | None = None
         self.retry_after = retry_after
         self.cooldown_suppressed = cooldown_suppressed
 

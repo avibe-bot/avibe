@@ -25,7 +25,7 @@ from core.agent_core.messages import HostedCost
 from .adapter import SearchResponse
 from .events import bounded_diagnostic_detail
 from .hosted_executor import Failure, failed_record
-from .retry import retry_after_deadline, source_identity
+from .retry import parse_retry_advice, source_identity
 
 ATTEMPT_SECONDS = 30.0
 ZERO = HostedCost(basis="list", usd=0)
@@ -402,7 +402,7 @@ class ServiceCooldowns:
             received_at = response.response_received_at or now
             advice = None
             value = next((v for k, v in response.headers.items() if k.lower() == "retry-after"), None)
-            advice = retry_after_deadline(value, received_at)
+            advice = parse_retry_advice(value, received_at)
             reset = next((v for k, v in response.headers.items() if k.lower() == "x-ratelimit-reset"), None)
             reset_deadline = _rate_limit_reset_deadline(reset, received_at)
             if reset_deadline is not None and (advice is None or reset_deadline > advice):

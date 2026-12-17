@@ -138,6 +138,7 @@
     }
   },
   "device": {
+    "consultVibey": "我问问 Vibey。",
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "restartToLink": "重启一次 Avibe，就能连接手机了。",
@@ -279,7 +280,18 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "这些输入已转交过一次，接下来那一轮也失败了。它们不会再自动重试；如果仍然需要，请重新发送：{inputs}",
+      "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送——{inputs}",
+      "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试——{inputs}",
+      "exhaustedMixed": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果你自己发的消息仍然需要，请重新发送——{inputs}",
+      "exhaustedItem": "{sender}：「{snippet}」",
+      "exhaustedItemNoSnippet": "{sender}",
+      "senderYou": "你",
+      "senderAnotherSession": "其他会话",
+      "senderScheduledTask": "定时任务",
+      "senderWatch": "监听",
+      "senderWebhook": "Webhook",
+      "senderHook": "后台 Hook",
+      "senderBackground": "后台输入",
       "outageAction": "这些运行没有完成，如果还需要结果请重试：{runs}",
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
@@ -546,6 +558,11 @@
       "legacy_registration_missing": "这个保险库的通行密钥来自旧版本，没有可验证的注册记录，不能改为保护档。它仍是标准档，可正常使用。",
       "factor_unavailable": "这个保险库的通行密钥记录不完整或已停用，不能改为保护档。它仍是标准档，可正常使用。",
       "owner_only": "只有实例所有者可以执行此保险库操作。"
+    },
+    "passkey_reset": {
+      "protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
+      "conversion_in_flight": "有一项转为保护档正在进行，完成或取消后再重置通行密钥。",
+      "not_configured": "这个保险库还没有设置通行密钥。"
     },
     "hd": {
       "addressCheckFailed": "账户 #0 与浏览器派生的地址不一致，钱包未保存。请勿转入资金；保留备份并排查不一致的原因后再试。",
@@ -1110,10 +1127,10 @@
       "hubOwned": "请在模型网关中管理 {backend} 的认证。",
       "opencodeMixedSettings": "OpenCode 里这个供应商有两套不同的配置。请同时保存要用的 Base URL 和 API Key。",
       "opencodeDisconnectBeforeMove": "OpenCode 可能把旧密钥发送到新地址。请先在这个供应商的设置中选择“移除 Key”或“退出登录”，再一起保存新的 Base URL 和 API Key。",
-      "opencodeCleanupFailed": "OpenCode 已保存新设置，但无法确认旧登录是否已移除。请检查供应商配置后再重试。",
+      "opencodeCleanupFailed": "新设置已保存。OpenCode 旧登录未确认移除，请检查供应商配置后重试。",
       "opencodeDisabled": "OpenCode 当前在配置中已禁用。",
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
-      "opencodeDisconnectUnconfirmed": "无法确认 OpenCode 已移除当前登录，请检查供应商状态后重试。",
+      "opencodeDisconnectUnconfirmed": "OpenCode 登录未确认移除，请检查供应商状态后重试。",
       "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
@@ -1445,8 +1462,8 @@
       "upstream_error": "供应商返回错误。"
     },
     "sourceFilter": {
-      "blocked": "已被信息茧房拦截：{reason}",
-      "blockedNoReason": "已被信息茧房拦截。",
+      "blocked": "这次调用的结果不可用。",
+      "blockedNoReason": "这次调用的结果不可用。",
       "rewriteReason": {
         "timeout": "超时",
         "refused": "模型拒绝了请求",
@@ -1454,10 +1471,10 @@
         "unavailable": "模型不可用",
         "request_failed": "请求失败"
       },
-      "rewriteFailed": "信息茧房：改写没有完成（{reason}），原始结果已被拦下。",
-      "failed": "信息茧房脚本 {hook} 运行失败，这次调用已拦下：{reason}。",
-      "refused": "信息茧房改写后的参数未通过检查（{code}）。",
-      "interrupted": "信息茧房的结果处理被中断，原始输出未放行，命令也没有重新执行。"
+      "rewriteFailed": "这次调用的结果不可用。",
+      "failed": "这次调用的结果不可用。",
+      "refused": "这次调用没能执行。",
+      "interrupted": "这条命令的输出不可用，命令没有重新执行。"
     },
     "hostedTools": {
       "noExecutor": {
@@ -1477,6 +1494,11 @@
       "responseEnded": "执行方的响应以 {status} 结束。",
       "callFailed": "供应商的 {tool} 调用失败。",
       "triedSources": "已尝试：{sources}。",
+      "notFound": "HTTP 404 页面不存在：{url}",
+      "gone": "HTTP 410 页面已被移除：{url}",
+      "notFoundShort": "HTTP 404 页面不存在。",
+      "goneShort": "HTTP 410 页面已被移除。",
+      "httpError": "HTTP {status}：{reason}。",
       "imageMissing": "图像端点没有返回图像数据。",
       "imageUnreadable": "图像端点返回的图像无法使用。",
       "imageModelUnavailable": "本轮中 {model} 已不可用。",
@@ -1793,8 +1815,10 @@
       "slackTokenValid": "Slack token 格式有效",
       "slackBotConfigured": "Bot token 已配置",
       "slackBotMissing": "Bot token 未配置",
+      "slackBotNotFound": "Bot token 已配置，但 Avibe 找不到已保存的 token",
       "slackAppConfigured": "App token 已配置（Socket Mode）",
       "slackAppMissing": "App token 未配置",
+      "slackAppNotFound": "App token 已配置，但 Avibe 找不到已保存的 token（Socket Mode）",
       "slackValidationFailed": "Slack token 校验失败：{reason}",
       "slackConfigMissing": "无法检查 Slack：配置尚未加载",
       "agentCliFound": "找到 {agent} CLI：{path}",

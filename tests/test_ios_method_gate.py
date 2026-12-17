@@ -17,7 +17,15 @@ import pytest
 import yaml
 
 from ios.scripts import method_gate as gate
-from ios.scripts.method_gate_plan import DATA, Policy, RC_BUCKETS, TARGETS, rows
+from ios.scripts.method_gate_plan import (
+    DATA,
+    Policy,
+    RC_BUCKETS,
+    SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS,
+    TARGETS,
+    UNREVIEWED_DEFAULT_TENTHS,
+    rows,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 RC_SET_SHA256 = '786f772ae615919ee228d74a21e5422a13b7296d4c7e02c461bf84f070c66bfc'
@@ -209,12 +217,281 @@ def test_ios_ci_timing_weights_stay_aligned_across_manifests_and_balance_rc_shar
     assert mismatches == {}
 
     p = Policy.load()
+    assert p.rc_set_sha256() == RC_SET_SHA256
+    assert p.dormant_set_sha256() == DORMANT_SET_SHA256
     assert all(m in p.tenths and p.tenths[m] >= 0 for m in p.rc_methods)
     rc = p.select(current_catalog(p), [], 'workflow_dispatch', 'rc')
     assert max(rc['estimated_tenths']) - min(rc['estimated_tenths']) <= 2
     shard_of = {m: idx for idx, shard in enumerate(rc['shards']) for m in shard}
     top4 = sorted(p.rc_methods, key=lambda m: (-p.tenths[m], m))[:4]
     assert len({shard_of[m] for m in top4}) == 4
+    fixture_shards = {shard_of[m] for m in p.rc_methods if m.startswith(UI + '/')}
+    assert len(fixture_shards) == 1
+
+
+def _synthetic_policy(entries: list[tuple[str, int]]) -> Policy:
+    categories = {m: 'GATING' for m, _ in entries}
+    tenths = {m: w for m, w in entries}
+    rc_buckets = {m: 'BOUNDARY_CONFIRMED' for m, _ in entries}
+    return Policy(categories=categories, tenths=tenths, owners={}, rc_buckets=rc_buckets)
+
+
+def test_unreviewed_methods_use_per_class_median_fallback_and_clamp_deterministically():
+    # Odd-count class (median = 300), even-count class (floor average of 100 and 101 = 100),
+    # all-zero class (clamped to max(1, 0) = 1), and unknown class (default 10).
+    entries = [
+        (f'{APP}/HeavyTests/testA', 100),
+        (f'{APP}/HeavyTests/testB', 300),
+        (f'{APP}/HeavyTests/testC', 900),
+        (f'{APP}/EvenTests/testA', 100),
+        (f'{APP}/EvenTests/testB', 101),
+        (f'{APP}/ZeroTests/testA', 0),
+        (f'{APP}/ZeroTests/testB', 0),
+        (f'{UI}/FixtureTests/testOnly', 20),
+    ]
+    p = _synthetic_policy(entries)
+    medians = p._class_median_tenths()
+    assert medians[(APP, 'HeavyTests')] == 300
+    assert medians[(APP, 'EvenTests')] == 100
+    assert medians[(APP, 'ZeroTests')] == 0
+
+    new_heavy = f'{APP}/HeavyTests/testUnreviewedHeavy'
+    new_even = f'{APP}/EvenTests/testUnreviewedEven'
+    new_zero = f'{APP}/ZeroTests/testUnreviewedZero'
+    new_unknown = f'{APP}/BrandNewTests/testUnreviewedBrandNew'
+    assert p._method_tenths(new_heavy, medians) == 300
+    assert p._method_tenths(new_even, medians) == 100
+    assert p._method_tenths(new_zero, medians) == 1
+    assert p._method_tenths(new_unknown, medians) == UNREVIEWED_DEFAULT_TENTHS
+
+    catalog = {
+        APP: [m for m, _ in entries if m.startswith(APP + '/')] + [new_heavy, new_even, new_zero, new_unknown],
+        UI: [m for m, _ in entries if m.startswith(UI + '/')],
+    }
+    res = p.select(catalog, [], 'workflow_dispatch', 'rc')
+    assert set(res['unreviewed_gating']) == {new_heavy, new_even, new_zero, new_unknown}
+    # Total estimated load reflects class-median weights rather than flat 1.0s (10 tenths) defaults.
+    expected_method_sum = (100 + 300 + 900 + 100 + 101 + 1 + 1 + 20) + (300 + 100 + 1 + UNREVIEWED_DEFAULT_TENTHS)
+    # Single UI method (20 + 600 = 620) exceeds fair share ((1934 + 600) // 4 = 633)? 620 <= 633 -> includes +600.
+    assert sum(res['estimated_tenths']) == expected_method_sum + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+
+
+def test_secondary_target_colocation_overhead_toy_safety_oversized_split_and_determinism():
+    # 1. Small 2-method secondary target fitting fair share: co-located on 1 shard with +600 launch overhead.
+    primary_entries = [(f'{APP}/MainTests/testP{i:02d}', 300) for i in range(12)]
+    secondary_small = [
+        (f'{UI}/SheetTests/testS1', 200),
+        (f'{UI}/SheetTests/testS2', 50),
+    ]
+    p_small = _synthetic_policy(primary_entries + secondary_small)
+    cat_small = {
+        APP: [m for m, _ in primary_entries],
+        UI: [m for m, _ in secondary_small],
+    }
+    res_small = p_small.select(cat_small, [], 'workflow_dispatch', 'rc')
+    shard_of = {m: idx for idx, s in enumerate(res_small['shards']) for m in s}
+    assert shard_of[secondary_small[0][0]] == shard_of[secondary_small[1][0]]
+    assert sum(res_small['estimated_tenths']) == (
+        12 * 300 + 250 + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+    )
+    # Deterministic regardless of input catalog order.
+    cat_reversed = {APP: list(reversed(cat_small[APP])), UI: list(reversed(cat_small[UI]))}
+    assert p_small.select(cat_reversed, [], 'workflow_dispatch', 'rc') == res_small
+
+    # 2. Single-method secondary target fitting fair share: still receives +600 launch overhead.
+    secondary_one = [(f'{UI}/SheetTests/testSingle', 200)]
+    p_one = _synthetic_policy(primary_entries + secondary_one)
+    res_one = p_one.select(
+        {APP: [m for m, _ in primary_entries], UI: [secondary_one[0][0]]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    assert sum(res_one['estimated_tenths']) == (
+        12 * 300 + 200 + SECONDARY_TARGET_LAUNCH_OVERHEAD_TENTHS
+    )
+
+    # 3. Toy 4-method catalog (2 primary + 2 secondary): must NOT co-locate into <4 units or raise Empty XCTest shard.
+    p_toy = _synthetic_policy([(A, 60), (B, 50), (C, 40), (D, 30)])
+    res_toy = p_toy.select(BASE, [], 'workflow_dispatch', 'rc')
+    assert res_toy['shards'] == [[A], [B], [C], [D]]
+    assert res_toy['estimated_tenths'] == [60, 50, 40, 30]
+
+    # 4. Oversized secondary target exceeding fair share: splits across multiple shards automatically.
+    secondary_huge = [(f'{UI}/HeavyUITests/testH{i:02d}', 500) for i in range(6)]  # 3000 + 600 = 3600 > fair share
+    p_huge = _synthetic_policy(primary_entries + secondary_huge)
+    res_huge = p_huge.select(
+        {APP: [m for m, _ in primary_entries], UI: [m for m, _ in secondary_huge]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    huge_ui_shards = {idx for idx, s in enumerate(res_huge['shards']) if any(m.startswith(UI + '/') for m in s)}
+    assert len(huge_ui_shards) >= 2
+    assert sum(res_huge['estimated_tenths']) == 12 * 300 + 6 * 500
+
+    # 5. P3 guard: secondary target holding >1 of the top-4 slowest individual methods must NOT be co-located,
+    # even when it fits fair share (14 x 300 primary + 350, 340 secondary -> top 4 land on 4 distinct shards).
+    primary_14 = [(f'{APP}/MainTests/testP{i:02d}', 300) for i in range(14)]
+    secondary_top2 = [
+        (f'{UI}/HeavySheetTests/testSlowA', 350),
+        (f'{UI}/HeavySheetTests/testSlowB', 340),
+    ]
+    p_top2 = _synthetic_policy(primary_14 + secondary_top2)
+    res_top2 = p_top2.select(
+        {APP: [m for m, _ in primary_14], UI: [m for m, _ in secondary_top2]},
+        [], 'workflow_dispatch', 'rc',
+    )
+    shard_of_top2 = {m: idx for idx, s in enumerate(res_top2['shards']) for m in s}
+    top4_methods = sorted(p_top2.rc_methods, key=lambda m: (-p_top2.tenths[m], m))[:4]
+    assert len({shard_of_top2[m] for m in top4_methods}) == 4
+    assert shard_of_top2[secondary_top2[0][0]] != shard_of_top2[secondary_top2[1][0]]
+
+    # 6. Invalid planner_version values (including bool) fail closed.
+    for bad_version in (0, 3, 99, True, False, '2', None):
+        with pytest.raises(ValueError, match='Unsupported iOS gate planner_version'):
+            p_small.select(cat_small, [], 'workflow_dispatch', 'rc', planner_version=bad_version)
+
+
+def test_trusted_load_plan_accepts_supported_planner_versions_without_reading_candidate_planner(
+    tmp_path, monkeypatch,
+):
+    """Cross-SHA trusted load_plan accepts trusted v1 or v2 assignments without reading candidate planner code."""
+    repo = tmp_path / 'cross-sha-repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', repo], check=True)
+    git_cfg = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
+
+    def commit_tree(label: str, files: dict[str, bytes]) -> str:
+        for rel, content in files.items():
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
+        subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '--allow-empty', '-qm', label], check=True)
+        return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
+
+    swift_files = {
+        'ios/Avibe/DeviceLink.swift': (ROOT / 'ios/Avibe/DeviceLink.swift').read_bytes(),
+        'ios/Avibe/TurnActivityCoordinator.swift': (ROOT / 'ios/Avibe/TurnActivityCoordinator.swift').read_bytes(),
+    }
+    current_ci = {
+        f'ios/ci/{name}': (DATA / name).read_bytes()
+        for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
+    }
+    # Intentionally omit ios/scripts/method_gate_plan.py from the candidate commit to prove
+    # load_plan() never reads candidate planner source.
+    candidate_sha = commit_tree('candidate-policy-only', {**current_ci, **swift_files})
+    trusted_tip_sha = commit_tree('trusted-master-tip', {'README.marker': b'tip\n'})
+
+    subprocess.run(['git', '-C', repo, 'checkout', '-q', trusted_tip_sha], check=True)
+    monkeypatch.chdir(repo)
+
+    policy, _ = gate.load_candidate_policy(
+        candidate_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-candidate',
+    )
+    catalog = current_catalog(policy)
+    legacy_v1 = policy.select(catalog, [], 'workflow_dispatch', 'rc', planner_version=1)
+    rebalanced_v2 = policy.select(catalog, [], 'workflow_dispatch', 'rc', planner_version=2)
+    assert legacy_v1 != rebalanced_v2
+    assert len({idx for idx, s in enumerate(legacy_v1['shards']) if any(m.startswith(UI + '/') for m in s)}) == 2
+    assert len({idx for idx, s in enumerate(rebalanced_v2['shards']) if any(m.startswith(UI + '/') for m in s)}) == 1
+    assert rebalanced_v2['estimated_tenths'] == [2841, 2841, 2841, 2841]
+
+    def write_plan_file(case_name: str, *, assignment: dict) -> Path:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        ident = dict(
+            repository='toy/test',
+            workflow_path='.github/workflows/ios-gate.yml',
+            workflow_ref='refs/heads/master',
+            workflow_sha=trusted_tip_sha,
+            source_sha=candidate_sha,
+            run='77',
+            attempt='1',
+            event='workflow_dispatch',
+            mode='rc',
+        )
+        tools = dict(arch='arm64', developer='/toy', xcode='Xcode toy', sdk='toy', sdk_build='toy')
+        plan = dict(
+            version=2, identity=ident, toolchain=tools, products='a' * 64,
+            specs={t: t + '.xctestrun' for t in TARGETS}, catalogs=catalog,
+            assignment=assignment, node_fixture=None,
+        )
+        plan_file = case_dir / 'gate-input/plan.json'
+        plan_file.parent.mkdir()
+        write(plan_file, plan)
+        for key, value in {
+            'SOURCE_SHA': candidate_sha,
+            'WORKFLOW_SHA': trusted_tip_sha,
+            'WORKFLOW_REF': 'refs/heads/master',
+            'WORKFLOW_PATH': '.github/workflows/ios-gate.yml',
+            'GITHUB_REPOSITORY': 'toy/test',
+            'GITHUB_RUN_ID': '77',
+            'GITHUB_RUN_ATTEMPT': '1',
+            'BUILD_ATTEMPT': '1',
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'IOS_GATE_MODE': 'rc',
+            'PLAN_SHA': sha(plan_file),
+        }.items():
+            monkeypatch.setenv(key, value)
+        return plan_file
+
+    git_calls: list[list[str]] = []
+    real_check_output = subprocess.check_output
+
+    def spy_check_output(cmd, *args, **kwargs):
+        cmd_list = [str(part) for part in cmd]
+        git_calls.append(cmd_list)
+        assert not any('method_gate_plan.py' in part for part in cmd_list), (
+            f'Unexpected candidate planner blob read: {cmd_list!r}'
+        )
+        return real_check_output(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'check_output', spy_check_output)
+
+    # 1. Real legacy v1 plan (pre-#5673 shape) is accepted by trusted load_plan().
+    loaded_v1 = gate.load_plan(
+        write_plan_file('legacy-v1-ok', assignment=legacy_v1),
+        mac=False,
+        checkout_role='trusted',
+    )
+    assert loaded_v1['assignment'] == legacy_v1
+
+    # 2. Real v2 plan is accepted by trusted load_plan().
+    loaded_v2 = gate.load_plan(
+        write_plan_file('rebalanced-v2-ok', assignment=rebalanced_v2),
+        mac=False,
+        checkout_role='trusted',
+    )
+    assert loaded_v2['assignment'] == rebalanced_v2
+
+    # 3. Any tampered, swapped, missing, extra, or hybrid assignment fails closed.
+    swapped = {**legacy_v1, 'shards': [list(s) for s in legacy_v1['shards']]}
+    swapped['shards'][0][0], swapped['shards'][1][0] = swapped['shards'][1][0], swapped['shards'][0][0]
+
+    missing = {**rebalanced_v2, 'shards': [list(s) for s in rebalanced_v2['shards']]}
+    missing['shards'][0].pop()
+
+    extra = {**rebalanced_v2, 'shards': [list(s) for s in rebalanced_v2['shards']]}
+    extra['shards'][0].append(f'{APP}/InjectedTests/testFake')
+
+    hybrid_tenths = {**legacy_v1, 'estimated_tenths': list(rebalanced_v2['estimated_tenths'])}
+    bad_policy_hash = {**rebalanced_v2, 'rc_set_sha256': '0' * 64}
+
+    for case_name, bad_assignment in (
+        ('tampered-swapped', swapped),
+        ('tampered-missing', missing),
+        ('tampered-extra', extra),
+        ('tampered-hybrid-tenths', hybrid_tenths),
+        ('tampered-rc-hash', bad_policy_hash),
+    ):
+        with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+            gate.load_plan(
+                write_plan_file(case_name, assignment=bad_assignment),
+                mac=False,
+                checkout_role='trusted',
+            )
+
+    # 4. Confirm load_plan() read Git-authenticated policy manifests and zero method_gate_plan.py blobs.
+    assert any(cmd[:2] == ['git', 'show'] and 'ios/ci/rc-candidate-set.tsv' in cmd[2] for cmd in git_calls)
+    assert not any('method_gate_plan.py' in part for cmd in git_calls for part in cmd)
 
 
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):
@@ -429,6 +706,11 @@ def _write_toy_provenance(
     return prov
 
 
+@pytest.fixture(autouse=True)
+def _isolate_github_actions_env(monkeypatch):
+    monkeypatch.delenv('GITHUB_ACTIONS', raising=False)
+
+
 @pytest.fixture
 def toy(tmp_path, monkeypatch):
     monkeypatch.chdir(DATA.parents[1])
@@ -513,17 +795,33 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
         spec = {target: {'BlueprintName': target, 'TestHostPath': '__TESTROOT__/' + host,
                          'TestBundlePath': f'__TESTHOST__/PlugIns/{target}.xctest'}}
         (products / (target + '.xctestrun')).write_bytes(plistlib.dumps(spec))
+    apps = products / 'Debug-iphonesimulator'
+    build_only = ('libIrohLib.a', 'Avibe.swiftmodule/arm64.swiftmodule', 'Avibe.swiftdoc', 'Avibe.swiftsourceinfo')
+    runtime = (
+        'AvibeLiveActivity.appex/AvibeLiveActivity', 'NotificationService.appex/NotificationService',
+        'Avibe.app/PlugIns/AvibeLiveActivity.appex/AvibeLiveActivity',
+        'Avibe.app/PlugIns/NotificationService.appex/NotificationService',
+        'Avibe.app/Avibe.debug.dylib', 'Avibe.app/MobileApp/example.swiftmodule',
+    )
+    for name in (*build_only, *runtime):
+        (apps / name).parent.mkdir(parents=True, exist_ok=True)
+        (apps / name).write_text(name)
     (products / 'tiny-binary').write_bytes(b'same build for app and fixture')
     (products / 'tiny-binary').chmod(0o755)
     output = producer / 'output'
     monkeypatch.setenv('GITHUB_OUTPUT', str(output))
     monkeypatch.setenv('SIMULATOR_ID', 'toy-device')
     original_run = subprocess.run
+    verified = []
 
     def no_apple_process(cmd, **kwargs):
         if cmd[0] in ('git', 'tar'):
             return original_run(cmd, **kwargs)
-        if cmd[0] == 'diff' or cmd[0] in ('ios/scripts/verify_mobile_bundle.sh', 'ios/scripts/verify_iroh_app_product.sh'):
+        if cmd[0] == 'ios/scripts/verify_iroh_app_product.sh':
+            assert kwargs['check'] and not (producer / 'gate-input/products.tgz').exists()
+            verified.append(cmd[1:])
+            return subprocess.CompletedProcess(cmd, 0)
+        if cmd[0] in ('diff', 'ios/scripts/verify_mobile_bundle.sh'):
             return subprocess.CompletedProcess(cmd, 0)
         assert cmd == ['xcrun', 'simctl', 'bootstatus', 'toy-device', '-b']
         return subprocess.CompletedProcess(cmd, 0)
@@ -532,6 +830,7 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
     monkeypatch.setattr(gate, 'toolchain', lambda: {'xcode': 'toy'})
     monkeypatch.setattr(gate.native, 'enumerate_tests', lambda common, target, temp: (set(BASE[target]), set()))
     gate.prepare(producer)
+    assert verified == [['ios/Avibe/IrohLib', apps / 'Avibe.app/Avibe', apps / 'Avibe.app/Avibe.debug.dylib', 'YES']]
     outs = dict(line.split('=', 1) for line in output.read_text().splitlines())
     assert outs['plan'] == sha(producer / 'gate-input/plan.json')
     assert outs['needs_node'] == 'false'
@@ -562,6 +861,11 @@ def test_producer_packs_both_products_and_four_consumers_replay_prebuilt_tests(t
             assert gate.transport.runfile(root, t) == row['runfile']
             assert (root / 'tiny-binary').read_bytes() == b'same build for app and fixture'
             assert (root / 'tiny-binary').stat().st_mode & 0o111
+            restored = root / 'Debug-iphonesimulator'
+            for name in build_only:
+                assert not (restored / name).exists()
+            for name in runtime:
+                assert (restored / name).read_text() == name
             result.mkdir()
             write(result / 'simulated-tree', report)
             # Shard 0: a passing test's note behind the marker, run into by
@@ -4205,4 +4509,440 @@ def test_optional_pr_workflow_cross_attempt_failed_jobs_rerun_and_negative_contr
         gate.shard_node_mode(toy, 0)
 
 
+def _spawn_stub_popen(real_popen, rc: int, output: str = '', *, delay_s: float = 0.0, **kwargs):
+    script = (
+        f'import sys, time; '
+        f'time.sleep({delay_s!r}) if {delay_s!r} else None; '
+        f'sys.stdout.write({output!r}); sys.stdout.flush(); sys.exit({rc!r})'
+    )
+    return real_popen(
+        [sys.executable, '-c', script],
+        stdout=kwargs.get('stdout'),
+        stderr=kwargs.get('stderr'),
+    )
 
+
+def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and_is_fail_safe(
+    monkeypatch, capsys,
+):
+    # Direct sanitization guard: embedded ::, ::::, ##[, ###[, control chars are neutralized everywhere.
+    sanitized = gate._sanitize_ci_screentime_text(
+        '##[warning]a ##[error]b ::error::c ::::d ###[e\r\n\x00\x1b[31m',
+        limit=200,
+    )
+    assert '::' not in sanitized
+    assert '##[' not in sanitized
+    assert not re.search(r'[\x00-\x1f\x7f-\x9f]', sanitized)
+
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    sleeps: list[float] = []
+    monkeypatch.setattr(gate, '_ci_screentime_sleep', sleeps.append)
+    real_popen = subprocess.Popen
+
+    # 1. Happy path: user/foreground target succeeds, immediate rc=113 -> no legacy fallback, 0 polls,
+    #    and embedded workflow commands (:: and ##[) are neutralized everywhere on the stdout line.
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def stub_popen_gone(cmd, **kwargs):
+        seen.append((list(cmd), dict(kwargs)))
+        verb = cmd[5]
+        if verb == 'list' and len(seen) == 1:
+            return _spawn_stub_popen(
+                real_popen, 0,
+                '{\n\t"Label" = "\x1b[31mcom.apple.ScreenTimeSettingsAgent\x00";\n}\n'
+                '##[warning]w ##[error]e ::error::injected :::: ###[x\n',
+                **kwargs,
+            )
+        if verb in ('disable', 'bootout'):
+            return _spawn_stub_popen(real_popen, 0, '', **kwargs)
+        if verb == 'remove':
+            return _spawn_stub_popen(real_popen, 3, 'No such process\r\n', **kwargs)
+        return _spawn_stub_popen(
+            real_popen, 113, 'Could not find service "com.apple.ScreenTimeSettingsAgent"\n', **kwargs,
+        )
+
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_gone)
+    res = gate.disable_ci_screentime_agent('SIM-42')
+
+    expected_cmds = [
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'disable', 'user/foreground/com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'bootout', 'user/foreground/com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'remove', 'com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
+    ]
+    assert [cmd for cmd, _ in seen] == expected_cmds
+    for _, kw in seen:
+        assert kw['stdout'] is subprocess.PIPE
+        assert kw['stderr'] is subprocess.STDOUT
+    assert sleeps == []
+    assert res['skipped'] is False
+    assert res['gone'] is True
+    assert res['after_state'] == 'absent'
+    assert res['polls'] == 0
+    assert res['steps']['before']['rc'] == 0
+    assert res['steps']['remove']['rc'] == 3
+    assert res['steps']['after']['rc'] == 113
+    assert 'disable_fallback' not in res['steps']
+    assert 'bootout_fallback' not in res['steps']
+
+    out_lines = capsys.readouterr().out.splitlines()
+    assert len(out_lines) == 1
+    line = out_lines[0]
+    assert line.startswith('[ci-screentime] neutralize gone=true after_state=absent polls=0 ')
+    assert 'before=rc:0(' in line and 'disable=rc:0' in line and 'bootout=rc:0' in line
+    assert 'remove=rc:3(No such process)' in line and 'after=rc:113(' in line
+    assert '::' not in line
+    assert '##[' not in line
+    assert not re.search(r'[\x00-\x1f\x7f-\x9f]', line)
+
+    # 2. Async teardown polling: after returns rc=0 twice, then "Could not find service" (rc=3) on poll 2 -> gone=True.
+    sleeps.clear()
+    list_calls = 0
+
+    def stub_popen_delayed(cmd, **kw):
+        nonlocal list_calls
+        if cmd[5] == 'list':
+            list_calls += 1
+            if list_calls <= 3:
+                return _spawn_stub_popen(real_popen, 0, 'running\n', **kw)
+            return _spawn_stub_popen(real_popen, 3, 'Could not find service\n', **kw)
+        return _spawn_stub_popen(real_popen, 0, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_delayed)
+    res_delayed = gate.disable_ci_screentime_agent('SIM-42')
+    assert res_delayed['gone'] is True
+    assert res_delayed['after_state'] == 'absent'
+    assert res_delayed['polls'] == 2
+    assert sleeps == [0.5, 0.5]
+    assert 'gone=true after_state=absent polls=2 ' in capsys.readouterr().out
+
+    # 3. Still loaded after all 4 polls -> after_state=present, polls=4, gone=False.
+    sleeps.clear()
+    monkeypatch.setattr(subprocess, 'Popen', lambda cmd, **kw: _spawn_stub_popen(real_popen, 0, 'loaded\n', **kw))
+    res_present = gate.disable_ci_screentime_agent('SIM-42')
+    assert res_present['gone'] is False
+    assert res_present['after_state'] == 'present'
+    assert res_present['polls'] == 4
+    assert sleeps == [0.5, 0.5, 0.5, 0.5]
+    assert 'gone=false after_state=present polls=4 ' in capsys.readouterr().out
+
+    # 4. Generic non-zero launchctl list (rc=1 "Invalid device") is 'unknown' -> gone=False, NO polling.
+    sleeps.clear()
+
+    def stub_popen_unavailable(cmd, **kw):
+        if cmd[5] == 'list':
+            return _spawn_stub_popen(real_popen, 1, 'Invalid device: unavailable\n', **kw)
+        return _spawn_stub_popen(real_popen, 0, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_unavailable)
+    res_unknown = gate.disable_ci_screentime_agent('SIM-42')
+    assert res_unknown['gone'] is False
+    assert res_unknown['after_state'] == 'unknown'
+    assert res_unknown['polls'] == 0
+    assert sleeps == []
+    assert 'gone=false after_state=unknown polls=0 ' in capsys.readouterr().out
+
+    # 5. Legacy system/ fallback runs ONLY when user/foreground fails with non-zero and NOT "No such process".
+    sleeps.clear()
+    fallback_cmds: list[list[str]] = []
+
+    def stub_popen_fallback(cmd, **kw):
+        fallback_cmds.append(list(cmd))
+        verb, target = cmd[5], cmd[6]
+        if verb == 'disable' and target.startswith('user/foreground/'):
+            return _spawn_stub_popen(real_popen, 64, 'Unrecognized target specifier\n', **kw)
+        if verb == 'bootout' and target.startswith('user/foreground/'):
+            return _spawn_stub_popen(real_popen, 3, 'Boot-out failed: 3: No such process\n', **kw)
+        if verb == 'list' and len(fallback_cmds) > 1:
+            return _spawn_stub_popen(real_popen, 113, '', **kw)
+        return _spawn_stub_popen(real_popen, 0, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', stub_popen_fallback)
+    res_fb = gate.disable_ci_screentime_agent('SIM-42')
+    assert res_fb['gone'] is True
+    assert fallback_cmds == [
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'disable', 'user/foreground/com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'disable', 'system/com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'bootout', 'user/foreground/com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'remove', 'com.apple.ScreenTimeSettingsAgent'],
+        ['xcrun', 'simctl', 'spawn', 'SIM-42', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
+    ]
+    assert 'disable_fallback=rc:0' in capsys.readouterr().out
+    assert 'bootout_fallback' not in res_fb['steps']
+
+    # 6. Bounded subprocess PIPE capture (128 KiB stdout > 16 KiB cap) + timeout + exec error fail-safety.
+    monkeypatch.setattr(subprocess, 'Popen', real_popen)
+    noisy_res = gate._run_ci_screentime_cmd(
+        [sys.executable, '-c', 'import sys; sys.stdout.write("Z" * (128 * 1024)); sys.stdout.flush()'],
+        timeout=5,
+    )
+    assert noisy_res['rc'] == 0
+    assert noisy_res['timed_out'] is False
+    assert len(str(noisy_res['detail'])) == gate.CI_SCREENTIME_DETAIL_CHARS
+
+    sleeps.clear()
+    call_idx = 0
+    monkeypatch.setattr(gate, 'CI_SCREENTIME_CMD_TIMEOUT_S', 0.25)
+
+    def failing_popen(cmd, **kw):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 2:
+            return _spawn_stub_popen(real_popen, 0, 'hanging\n', delay_s=5.0, **kw)
+        if call_idx == 3:
+            return _spawn_stub_popen(real_popen, 3, 'No such process\n', **kw)
+        if call_idx == 5:
+            raise FileNotFoundError('xcrun missing')
+        return _spawn_stub_popen(real_popen, 1, 'failed\n', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', failing_popen)
+    res_err = gate.disable_ci_screentime_agent('SIM-42')
+    assert res_err['gone'] is False
+    assert res_err['after_state'] == 'unknown'
+    assert res_err['polls'] == 0
+    assert sleeps == []
+    assert res_err['steps']['disable']['timed_out'] is True
+    assert 'disable_fallback' not in res_err['steps']
+    assert res_err['steps']['after']['rc'] is None
+    err_out = capsys.readouterr().out
+    assert '[ci-screentime] neutralize gone=false after_state=unknown polls=0 ' in err_out
+    assert 'disable=rc:timeout(' in err_out
+    assert 'after=rc:err(FileNotFoundError: xcrun missing)' in err_out
+
+
+@pytest.mark.parametrize(
+    ('gh_actions', 'sim_id'),
+    [
+        (None, 'SIM-1'),
+        ('false', 'SIM-1'),
+        ('1', 'SIM-1'),
+        ('true', ''),
+        ('true', '   '),
+    ],
+)
+def test_disable_ci_screentime_agent_noop_outside_github_actions_or_without_simulator_id(
+    monkeypatch, capsys, gh_actions, sim_id,
+):
+    if gh_actions is None:
+        monkeypatch.delenv('GITHUB_ACTIONS', raising=False)
+    else:
+        monkeypatch.setenv('GITHUB_ACTIONS', gh_actions)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError(f'Unexpected subprocess call: {args!r}')
+
+    monkeypatch.setattr(subprocess, 'run', forbid)
+    monkeypatch.setattr(subprocess, 'Popen', forbid)
+
+    res = gate.disable_ci_screentime_agent(sim_id)
+    assert res == {'skipped': True, 'gone': False, 'steps': {}}
+    assert capsys.readouterr().out == ''
+
+
+def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, monkeypatch):
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    real_popen = subprocess.Popen
+
+    # 1. Real os.pipe() with closed read end before disable_ci_screentime_agent:
+    #    unbuffered os.write leaves zero bytes in Python's buffered sys.stdout so the child exits 0 on success
+    #    and 1 on a real failure (never exit 120 from interpreter shutdown flush).
+    for fail_after, expected_rc in ((False, 0), (True, 1)):
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        child_script = (
+            'import subprocess, sys\n'
+            'from ios.scripts import method_gate as gate\n'
+            'real_popen = subprocess.Popen\n'
+            'subprocess.Popen = lambda cmd, **kw: real_popen('
+            '[sys.executable, "-c", "import sys; sys.exit(113)"],'
+            ' stdout=kw.get("stdout"), stderr=kw.get("stderr"))\n'
+            'res = gate.disable_ci_screentime_agent("SIM-PIPE")\n'
+            'assert res["gone"] is True\n'
+            + ('raise SystemExit(1)\n' if fail_after else '')
+        )
+        child_env = {**os.environ, 'GITHUB_ACTIONS': 'true', 'PYTHONPATH': str(ROOT)}
+        try:
+            proc = subprocess.run(
+                [sys.executable, '-c', child_script],
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+                env=child_env,
+                timeout=15,
+            )
+        finally:
+            os.close(write_fd)
+        assert proc.returncode == expected_rc, proc.stderr.decode('utf-8', errors='replace')
+        assert b'BrokenPipeError' not in proc.stderr
+        assert b'Exception ignored' not in proc.stderr
+
+    # 2. Closed io.StringIO assigned to sys.stdout (and sys.stdout=None) never raises on
+    #    disable_ci_screentime_agent or masks a subsequent collect() error.
+    import io
+
+    popen_calls = 0
+
+    def counting_stub_popen(cmd, **kw):
+        nonlocal popen_calls
+        popen_calls += 1
+        return _spawn_stub_popen(real_popen, 113, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', counting_stub_popen)
+    closed_out = io.StringIO()
+    closed_out.close()
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, 'stdout', closed_out)
+        res = gate.disable_ci_screentime_agent('SIM-42')
+        assert res['gone'] is True
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, 'stdout', None)
+        gate._safe_ci_screentime_print('[ci-screentime] noop')
+
+    worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
+    calls_before_collect = popen_calls
+
+    def failing_run_methods(*args, **kwargs):
+        raise ValueError('xctest run failed')
+
+    monkeypatch.setattr(gate.transport, 'run_methods', failing_run_methods)
+    monkeypatch.setattr(sys, 'stdout', closed_out)
+    with pytest.raises(ValueError, match='xctest run failed'):
+        gate.collect(worker, 0)
+    assert popen_calls > calls_before_collect
+
+
+def test_collect_invokes_ci_screentime_disable_in_order_including_retries_and_preserves_receipt_and_verdict(
+    toy, monkeypatch, capsys,
+):
+    # 1. Baseline non-CI collect produces receipt & GITHUB_OUTPUT without invoking ScreenTime disable.
+    log_sample = '[gate-notice] ok\n'
+    baseline_worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text=log_sample)
+    baseline_gh_out = baseline_worker / 'gh-out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(baseline_gh_out))
+    gate.collect(baseline_worker, 0)
+    baseline_receipt = (baseline_worker / 'gate-evidence/0/receipt.json').read_bytes()
+    baseline_evidence_files = {p.name for p in (baseline_worker / 'gate-evidence/0').iterdir()}
+    baseline_gh_text = baseline_gh_out.read_text(encoding='utf-8')
+    assert '[ci-screentime]' not in capsys.readouterr().out
+
+    # 2. CI collect on a 2-target shard invokes disable_ci_screentime_agent right after each bootstatus.
+    with monkeypatch.context() as mp:
+        worker_multi, _ = _stage_collect_shard_0(toy, mp, log_text='')
+        plan_file = worker_multi / 'gate-input/plan.json'
+        plan = json.loads(plan_file.read_bytes())
+        plan['assignment']['shards'][0] = [A, B]
+        plan['assignment']['shards'][1] = []
+        write(plan_file, plan)
+        mp.setenv('PLAN_SHA', sha(plan_file))
+        mp.setattr(gate.Policy, 'select', lambda self, *a, **kw: plan['assignment'])
+        reports = {
+            APP: json.loads((toy / f'gate-evidence/0/{APP}.json').read_bytes()),
+            UI: json.loads((toy / f'gate-evidence/1/{UI}.json').read_bytes()),
+        }
+        timeline: list[tuple] = []
+        prev_run = subprocess.run
+
+        def tracking_run(cmd, **kw):
+            if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+                timeline.append(('bootstatus', cmd[3]))
+            return prev_run(cmd, **kw)
+
+        def tracking_run_methods(root, t, row, methods, result, log, temp):
+            timeline.append(('run_methods', t))
+            result.mkdir()
+            write(result / 'simulated-tree', reports[t])
+            log.write_text('ok\n', encoding='utf-8')
+            return subprocess.CompletedProcess([], 0)
+
+        mp.setenv('GITHUB_ACTIONS', 'true')
+        mp.setattr(subprocess, 'run', tracking_run)
+        mp.setattr(gate.transport, 'run_methods', tracking_run_methods)
+        mp.setattr(
+            gate, 'disable_ci_screentime_agent',
+            lambda sim_id: (timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
+        )
+        gate.collect(worker_multi, 0)
+        assert timeline == [
+            ('bootstatus', 'toy-device'),
+            ('disable', 'toy-device'),
+            ('run_methods', APP),
+            ('bootstatus', 'toy-device'),
+            ('disable', 'toy-device'),
+            ('run_methods', UI),
+        ]
+
+    # 3. Isolated retry bootstatus also invokes disable_ci_screentime_agent.
+    with monkeypatch.context() as mp:
+        worker_retry, _ = _stage_collect_shard_0(toy, mp, log_text='')
+        retry_timeline: list[tuple] = []
+        prev_run_r = subprocess.run
+        call_count = 0
+        _t, cls_a, meth_a = A.split('/')
+
+        def retry_tracking_run(cmd, **kw):
+            if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+                retry_timeline.append(('bootstatus', cmd[3]))
+            return prev_run_r(cmd, **kw)
+
+        def retry_run_methods(root, t, row, methods, result, log, temp):
+            nonlocal call_count
+            call_count += 1
+            retry_timeline.append(('run_methods', t, list(methods)))
+            result.mkdir()
+            if call_count == 1:
+                write(result / 'simulated-tree', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': t, 'children': [
+                    {'nodeType': 'Test Case', 'nodeIdentifier': f'{cls_a}/{meth_a}()', 'result': 'Failed'},
+                ]}]})
+                log.write_text(_clean_fail_log([(A, 'Failed', 'transient failure')]), encoding='utf-8')
+                return subprocess.CompletedProcess([], 65)
+            write(result / 'simulated-tree', {'testNodes': [{'nodeType': 'Unit test bundle', 'name': t, 'children': [
+                {'nodeType': 'Test Case', 'nodeIdentifier': f'{cls_a}/{meth_a}()', 'result': 'Passed'},
+            ]}]})
+            log.write_text('passed cleanly\n', encoding='utf-8')
+            return subprocess.CompletedProcess([], 0)
+
+        mp.setenv('GITHUB_ACTIONS', 'true')
+        mp.setattr(subprocess, 'run', retry_tracking_run)
+        mp.setattr(gate.transport, 'run_methods', retry_run_methods)
+        mp.setattr(
+            gate, 'extract_xcresult_case_timings',
+            lambda res, t: _timing_doc_for_method(A, first_failure_message='transient failure'),
+        )
+        mp.setattr(
+            gate, 'disable_ci_screentime_agent',
+            lambda sim_id: (retry_timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
+        )
+        gate.collect(worker_retry, 0)
+        assert retry_timeline == [
+            ('bootstatus', 'toy-device'),
+            ('disable', 'toy-device'),
+            ('run_methods', APP, [A]),
+            ('bootstatus', 'toy-device'),
+            ('disable', 'toy-device'),
+            ('run_methods', APP, [A]),
+        ]
+
+    # 4. Full CI collect with real helper preserves exact receipt, evidence directory, GITHUB_OUTPUT, and verdict.
+    worker_ci, verifier = _stage_collect_shard_0(toy, monkeypatch, log_text=log_sample)
+    ci_gh_out = worker_ci / 'gh-out'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(ci_gh_out))
+    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
+    real_popen = subprocess.Popen
+
+    def ci_stub_popen(cmd, **kw):
+        assert cmd[:5] == ['xcrun', 'simctl', 'spawn', 'toy-device', 'launchctl']
+        rc = 113 if cmd[5] == 'list' else 0
+        return _spawn_stub_popen(real_popen, rc, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', ci_stub_popen)
+    capsys.readouterr()
+    gate.collect(worker_ci, 0)
+    ci_out = capsys.readouterr().out
+    assert '[ci-screentime] neutralize gone=true after_state=absent polls=0 ' in ci_out
+    assert '[ci-screentime] post-shard' not in ci_out
+    assert (worker_ci / 'gate-evidence/0/receipt.json').read_bytes() == baseline_receipt
+    assert {p.name for p in (worker_ci / 'gate-evidence/0').iterdir()} == baseline_evidence_files
+    assert ci_gh_out.read_text(encoding='utf-8') == baseline_gh_text
+    shutil.copytree(worker_ci / 'gate-evidence/0', verifier / 'gate-evidence/0')
+    assert gate.verdict(verifier)['passed_count'] == 4

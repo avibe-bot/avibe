@@ -90,7 +90,6 @@ from modules.agents.catalog import (
     AGENT_BACKENDS,
     NATIVE_CLI_BACKENDS,
     display_name_for_backend,
-    is_agent_backend,
 )
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
@@ -5899,32 +5898,6 @@ async def restore_points_api(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
-@app.get("/api/settings/experimental/bot-replies", include_in_schema=False)
-async def bot_replies_setting_get(starlette_request: FastAPIRequest):
-    async def handler():
-        from storage import bot_reply_setting
-
-        enabled = await _session_db(lambda: _projects_engine().connect(), bot_reply_setting.enabled)
-        return jsonify({"enabled": enabled})
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
-@app.put("/api/settings/experimental/bot-replies", include_in_schema=False)
-async def bot_replies_setting_put(starlette_request: FastAPIRequest):
-    async def handler():
-        from storage import bot_reply_setting
-
-        body = request.json
-        if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
-            return jsonify({"error": "invalid_payload"}), 400
-        enabled = body["enabled"]
-        await _session_db(lambda: _projects_engine().begin(), bot_reply_setting.set_enabled, enabled)
-        return jsonify({"enabled": enabled})
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
-
-
 def _voicebox_settings(model=None):
     """Owner-only, verified here as well as by the route policy (docs/plans/cores3-experimental-settings.md)."""
     from core.bots import BotService, voice_target_refusal
@@ -6515,10 +6488,13 @@ def vault_agent_binding_post():
 def vault_settings_get():
     from vibe import api
 
+    context, session_binding = _vault_owner_session_binding()
     try:
-        return jsonify(api.get_vault_settings())
+        resp = jsonify(api.get_vault_settings(user_context=context, owner_session_ok=session_binding is not None))
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
     except ValueError as exc:
-        return _vault_error_response(exc)
+        return _vault_no_store_error(exc)
 
 
 @app.route("/api/vault/settings", methods=["PATCH"])
@@ -6598,6 +6574,27 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
             return _vault_error_response(exc)
 
     return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post("/api/vault/passkey/reset", include_in_schema=False)
+async def vault_passkey_reset_post(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        context, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
+        try:
+            # Empty body is allowed; JSON null and unparsed bodies are not.
+            if request.has_body and request.json is None:
+                raise api.VaultApiError("Expected JSON", code="invalid_request", message_key="vault.policy.invalid_request")
+            return jsonify(await asyncio.to_thread(api.reset_vault_passkey, request.json, user_context=context))
+        except ValueError as exc:
+            return _vault_error_response(exc)
+
+    response = await _dispatch_native_ui_request(starlette_request, handler)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/vault/secrets/{name}/signing-policy/challenge", include_in_schema=False)
@@ -9716,7 +9713,7 @@ def _device_health_access(viewer, *, clearing=False):
             return None
         return epoch, current_instance_binding_generation(ensure=False)
 
-    engine = get_cached_sqlite_engine()
+    engine = get_cached_sqlite_engine(synchronous_full=clearing)
     config = _load_remote_access_config()
     before = fence(config)
     if before is None:
@@ -11059,7 +11056,7 @@ async def _scope_needs_new_session(result: dict) -> bool | None:
 async def scope_settings_patch(starlette_request: FastAPIRequest):
     async def handler():
         from vibe import api
-        from storage.settings_service import ScopeAgentUnavailableError, StaleScopeAgentBindingError
+        from storage.settings_service import ScopeAgentUnavailableError, ScopeBotUnavailableError, StaleScopeAgentBindingError
 
         body = await starlette_request.body()
         payload = await starlette_request.json() if body else {}
@@ -11068,9 +11065,14 @@ async def scope_settings_patch(starlette_request: FastAPIRequest):
         try:
             result = await asyncio.to_thread(api.patch_scope_settings, payload, user_context=user_context)
             changes = payload.get("changes")
-            if isinstance(changes, dict) and "routing" in changes:
+            if isinstance(changes, dict) and "routing" in changes and not result["settings"].get("expected_bot_handle"):
                 result["needs_new_session"] = await _scope_needs_new_session(result)
             return result
+        except ScopeBotUnavailableError as exc:
+            return _coded_error_response(
+                exc.code, t("error.bots.bot_not_found", _request_ui_language(), handle=exc.handle),
+                400, details={"handle": exc.handle},
+            )
         except api.ScopeSettingsRequestError as exc:
             return _coded_error_response(exc.code, exc.message, exc.status)
         except StaleScopeAgentBindingError as exc:
@@ -14045,13 +14047,9 @@ async def sessions_messages_create(session_id: str):
 
     payload = request.json or {}
     retry_for = payload.get("retry_for")
-    # ``continue_on_backend`` turns a Retry into "continue on another backend": the
-    # session moves to that backend's built-in Agent and the failed input runs there,
-    # in one transaction (a notice whose Agent was disabled or deleted offers it).
+    # Retry offers only "Continue with Vibey". Other switches belong to the Session picker.
     continue_on_backend = payload.get("continue_on_backend")
-    if continue_on_backend is not None and (
-        retry_for is None or not isinstance(continue_on_backend, str) or not is_agent_backend(continue_on_backend)
-    ):
+    if continue_on_backend is not None and (retry_for is None or continue_on_backend != "vibey"):
         return jsonify({"error": "invalid continue_on_backend"}), 400
     if retry_for is not None:
         if not isinstance(retry_for, str) or not retry_for.strip():
@@ -15713,7 +15711,7 @@ def users_delete(user_id):
     forbidden = _access_administration_forbidden()
     if forbidden is not None:
         return forbidden
-    result = api.remove_user(user_id, request.args.get("platform") or None)
+    result = api.remove_user(user_id, request.args.get("platform") or None, user_context=_request_authorization_context())
     if not result.get("ok"):
         return jsonify(result), 400
     return jsonify(result)
@@ -20131,8 +20129,9 @@ def run_ui_server(host: str, port: int) -> None:
                     name="remote-access-reconcile-on-start",
                 ).start()
                 from storage.web_push_cutover import serving_listener
+                from vibe.browser_loopback import serving_browser_loopback
 
-                with serving_listener(), serving_device_listener():
+                with serving_listener(), serving_device_listener(), serving_browser_loopback():
                     _UI_RUNTIME_ACTIVE = True
                     try:
                         with service_claim_binding.serving(_on_claim_bound):

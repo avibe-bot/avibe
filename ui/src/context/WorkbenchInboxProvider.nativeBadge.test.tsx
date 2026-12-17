@@ -9,6 +9,7 @@ import { NotificationPreferencesContext } from './NotificationPreferencesContext
 import { useWorkbenchInbox } from './WorkbenchInboxContext';
 import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
 import { DEFAULT_NOTIFICATION_PREFERENCES as preferences } from '../lib/notificationPreferences';
+import { ANDROID_COMPAT_BRIDGE_READY } from '../lib/native';
 
 // In the native App the icon badge follows the Inbox total through the bridge
 // (`badge.set`, docs/plans/ios-app.md section 4): WKWebView has no Badging API,
@@ -83,11 +84,61 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   Reflect.deleteProperty(window, 'avibeNative');
+  Reflect.deleteProperty(window, 'avibeAndroidVoice');
   Reflect.deleteProperty(document, 'visibilityState');
   vi.restoreAllMocks();
 });
 
 describe('the native App icon badge', () => {
+  it('sends the loaded unread map to late Android and refreshes after returning', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    const { server, listInbox } = fakeServer({ ses_a: 2 });
+    mount();
+    await settle();
+    expect(listInbox).toHaveBeenCalled();
+
+    const call = vi.fn(async (_method: string, _params: unknown) => null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { localNotifications: 1 }, call, on: vi.fn() },
+    });
+    await act(async () => window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY)));
+    expect(call).toHaveBeenLastCalledWith('notifications.unread', { counts: { ses_a: 2 } });
+    await setVisibility('hidden');
+    server.unread = { ses_b: 1 };
+    await setVisibility('visible');
+    await settle();
+    expect(call).toHaveBeenLastCalledWith('notifications.unread', { counts: { ses_b: 1 } });
+  });
+
+  it('ignores the compatibility event in iOS and ordinary browsers', async () => {
+    const late = vi.fn(async () => null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { localNotifications: 1 }, call: late, on: vi.fn() },
+    });
+    const ios = installShell({ badge: 1 });
+    fakeServer({ ses_a: 2 });
+    const iosPage = mount();
+    await settle();
+    expect(badgeCalls(ios)).toEqual([{ count: 2 }]);
+    await act(async () => window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY)));
+    expect(badgeCalls(ios)).toEqual([{ count: 2 }]);
+    iosPage.unmount();
+    Reflect.deleteProperty(window, 'avibeNative');
+
+    Object.defineProperty(navigator, 'setAppBadge', { configurable: true, value: vi.fn(async () => {}) });
+    try {
+      fakeServer({ ses_a: 2 });
+      mount();
+      await settle();
+      expect(navigator.setAppBadge).toHaveBeenCalledWith(2);
+      await act(async () => window.dispatchEvent(new Event(ANDROID_COMPAT_BRIDGE_READY)));
+      expect(late).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(navigator, 'setAppBadge');
+    }
+  });
   it('follows the Inbox total through the bridge, and clears at 0', async () => {
     const call = installShell({ app: 1, badge: 1 });
     const { server, emit } = fakeServer({ ses_a: 2, ses_b: 1 });

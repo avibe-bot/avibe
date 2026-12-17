@@ -844,6 +844,15 @@ Direct Claude Code and Codex offer no fast mode.
 `vibe agent models <agent>` lists the same menu for an Agent.
 `changeable: false` with a `reason` says the caller may not change it.
 
+In Hub mode, when one API-key Source (not a cross-Source union) discovers two
+or more non-retired IDs with distinct effort suffixes (`minimal`, `low`,
+`medium`, `high`, `xhigh`, `max`), its bare ID is offered (not auto-saved) with
+those `reasoning_efforts`. On routes not pinned by hand, any bare menu ID
+picks the matching sibling, or a listed bare ID for unset or unmatched efforts;
+without one, unset effort uses `medium`, `high`, or effort order, and unsupported
+efforts skip that Source. Saved suffixed IDs stay literal; pinned routes,
+OpenCode, and subscriptions are unchanged.
+
 `vibe session update --model`, `--reasoning-effort`, and `--speed` make the same
 change as the Web picker. The reply adds `applies_from`, `turn_running`, and
 any `notes`:

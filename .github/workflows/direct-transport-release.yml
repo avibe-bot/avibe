@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: "Exact master commit (must equal this workflow revision)"
+        description: "Full lowercase SHA of the dispatch master commit or a proven ancestor"
         required: true
         type: string
       qualification_run_id:
@@ -70,6 +70,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # Run trusted code at the dispatch SHA; the helper checks out only proven source data.
       - name: Prove immutable source, full backstop and all qualified artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,3 +124,22 @@ jobs:
             ${{ runner.temp }}/published/direct_transport_runtime_manifest.proposal.json
           if-no-files-found: error
           retention-days: 90
+
+  # Dispatch needs Actions write, not the release writer's Contents permission.
+  dispatch-mirror:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && inputs.publish == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.repository == 'avibe-bot/avibe' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch release mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh workflow run release-mirror.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref master \
+            -f dry_run=false || echo '::warning::Mirror dispatch failed; the hourly mirror will retry. Check the public index.'

@@ -258,8 +258,7 @@ def _append_source(
             "base-url": root,
         }
         if models:
-            # A Gemini Source names a model as Google lists it (``models/<id>``); the executor puts its name in the
-            # upstream path itself, so the name is the bare id and the listed one is the alias it is routed by.
+            # Discovery stores bare ids. Guard legacy/manual names too: the executor adds the collection to the path.
             entry["models"] = [{**model, "name": model["name"].removeprefix("models/")} for model in models]
         else:
             # CPA substitutes its native Gemini catalog for an empty models list.

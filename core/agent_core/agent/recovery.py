@@ -64,9 +64,9 @@ async def settle_open_calls(
     for owner, call in open_tool_calls(rows):
         instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
         job_id = job_ids.get(instance)
-        recorded = recorded_results.get(instance) if recorded_results else None
         message = interrupted_result(call)
         details = {RECOVERED: True}
+        recorded = recorded_results.get(instance) if recorded_results else None
         if recorded is not None:
             message = ToolResultMessage(call.id, call.name, recorded.content, recorded.is_error)
             details.update(recorded.details)

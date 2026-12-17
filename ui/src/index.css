@@ -6,6 +6,34 @@
 @custom-variant welcome-short (@media (height < 780px));
 @custom-variant welcome-tall (@media (height >= 900px));
 
+/* The compatibility WebView lays out the Bot picker as the same bottom sheet
+   without range media queries, individual translate, or dynamic viewport units. */
+.android-compat-bot-sheet {
+  left: 0;
+  right: 0;
+  top: auto;
+  bottom: 0;
+  width: auto;
+  max-width: none;
+  max-height: 90vh;
+  translate: none;
+  padding: 0.75rem;
+  padding-bottom: 1.5rem;
+  border-radius: 1rem 1rem 0 0;
+}
+
+/* Static neutral fills let the compatibility WebView paint the chat placeholder
+   without mixed-color utilities or a moving full-width gradient. */
+.android-compat-chat-skeleton [data-skeleton-block] {
+  background: rgba(120, 128, 144, 0.18);
+}
+.android-compat-chat-skeleton .chat-skeleton-bubble {
+  background: rgba(120, 128, 144, 0.09);
+}
+.android-compat-chat-skeleton .skeleton-shimmer {
+  display: none;
+}
+
 /* iOS visual-viewport height (px), kept in sync by useViewportHeightVar. Consumed
    ONLY by the md+ chat (iPad / landscape), whose desktop layout can't use the
    mobile body-lock; the mobile shell + chat use the static --app-shell-h instead.
@@ -126,6 +154,36 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --text-device-row: 13px;
   --text-device-body: 12px;
   --text-device-meta: 11px;
+}
+/* An IM room bound to a Bot (ui/design: settings/im-bot-binding/*): the route column beside its sentence
+   (the 40% the shipped route picker takes), and the type ramp and sizes of the groups and DM pages around it. */
+:root {
+  --im-binding-route: 40%;
+  --im-binding-columns: minmax(0, var(--im-binding-route)) 1fr;
+}
+@theme {
+  --text-scope-title: 28px;
+  --text-scope-heading: 15px;
+  --text-scope-lead: 14px;
+  --text-scope-row: 13px;
+  --text-scope-sentence: 12.5px;
+  --text-scope-body: 12px;
+  --text-scope-meta: 11px;
+  --text-scope-badge: 10px;
+  --tracking-scope-title: -0.4px;
+  --leading-scope-lead: 1.55;
+  --spacing-scope-icon: 34px;
+  --spacing-scope-avatar: 40px;
+  --spacing-scope-corner: 20px;
+  --spacing-scope-search: 240px;
+}
+/* The Vault's Passkey section and its sandbox cards (ui/design: vault/passkey/*): their type ramp. */
+@theme {
+  --text-passkey-title: 15px;
+  --text-passkey-body: 13px;
+  --text-passkey-note: 11.5px;
+  --text-passkey-meta: 11px;
+  --text-passkey-label: 10px;
 }
 /* The Dynamic Island is the hardware's black cut-out in either theme; the iOS Live Activity frames
    draw it and what sits on it (ui/design: ios/live-activity/island). */

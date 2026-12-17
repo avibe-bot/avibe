@@ -728,10 +728,19 @@ def request_path_is_better(active: dict[str, Any], candidate: dict[str, Any]) ->
     return p95_improved or tail_improved or slow_rate_improved or failure_rate_improved
 
 
+@dataclass(frozen=True)
+class TailCooldown:
+    binding: str
+    deadline: float
+    previous_path: dict[str, Any]
+
+
 class QualityEvaluator:
     """Stateful evaluator shared by status, Doctor, reporting, and recovery."""
 
     def __init__(self) -> None:
+        # Only this live connector may reuse a trial. Never export or restore it.
+        self.tail_cooldown: TailCooldown | None = None
         self._counter_samples: deque[MetricsSample] = deque(maxlen=8)
         self._baseline_samples: deque[tuple[float, float]] = deque(maxlen=BASELINE_RETENTION_SAMPLES)
         self._request_samples: deque[RequestPathSample] = deque(maxlen=REQUEST_PATH_MAX_SAMPLES)

@@ -9,6 +9,7 @@ import pytest
 
 from storage import vault_service
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_via_api, wrapped
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api
 from vibe.ui_server import _merge_csp_frame_src, app
@@ -103,7 +104,7 @@ def test_rest_list_invalid_tag_returns_vault_error():
 
 def test_rest_delete_protected_without_assertion_deletes(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_HTTP_DELETE",
             "protection": "protected",
@@ -233,7 +234,7 @@ def test_rest_vault_settings_roundtrip():
 
 def test_rest_reveal_context_route(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REST_REVEAL",
             "protection": "protected",
@@ -251,7 +252,7 @@ def test_rest_reveal_context_route(monkeypatch):
     assert response.status_code == 200
     body = response.get_json()
     assert body["context"]["purpose"] == "reveal"
-    assert body["envelope"] == {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}
+    assert body["envelope"] == {"ciphertext": "ct", "nonce": "n", "wrap_meta": wrapped("wm")}
     assert body["context"]["release"] == {
         "name": "PROTECTED_REST_REVEAL",
         "envelopeHash": api._envelope_hash(body["envelope"]),
@@ -262,7 +263,7 @@ def test_rest_agent_bindings_batch_route(monkeypatch):
     _mock_avault_p2(monkeypatch)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "pk", "fingerprint": "fp"}))
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REST_BINDING",
             "protection": "protected",
@@ -287,7 +288,7 @@ def test_rest_agent_bindings_batch_route(monkeypatch):
 def test_rest_agent_binding_legacy_route_bridge(monkeypatch):
     _mock_avault_p2(monkeypatch)
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REST_LEGACY_BINDING",
             "protection": "protected",
@@ -376,7 +377,7 @@ def test_rest_requests_and_grants_routes(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 1, "ttl_secs": 300}))
     monkeypatch.setattr(api, "avault_agent_release", Mock(return_value={"released": True}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REST",
             "protection": "protected",
@@ -420,7 +421,7 @@ def test_rest_requests_and_grants_routes(monkeypatch):
 
 def test_rest_request_get_hydrates_browser_unlock_material_for_protected_access(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REST",
             "protection": "protected",
@@ -437,7 +438,7 @@ def test_rest_request_get_hydrates_browser_unlock_material_for_protected_access(
     assert card["secret_unlock_material"] == {
         "name": "PROTECTED_REST",
         "kind": "static",
-        "envelope": {"ciphertext": "ct-protected", "nonce": "n-protected", "wrap_meta": "wm-protected"},
+        "envelope": {"ciphertext": "ct-protected", "nonce": "n-protected", "wrap_meta": wrapped("wm-protected")},
     }
     agent_payload = api.get_vault_request(requested["request"]["id"])
     assert "secret_unlock_material" not in json.dumps(agent_payload)
@@ -447,14 +448,14 @@ def test_rest_grant_rejects_mismatched_request(monkeypatch):
     _mock_avault_p2(monkeypatch)
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 1, "ttl_secs": 300}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "A_KEY",
             "protection": "protected",
             "sealed": {"ciphertext": "ct-a", "nonce": "n-a", "wrap_meta": "wm-a"},
         }
     )
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "B_KEY",
             "protection": "protected",
@@ -494,7 +495,7 @@ def test_rest_fulfill_access_request_route(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REST",
             "protection": "protected",

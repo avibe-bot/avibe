@@ -82,10 +82,25 @@ const installBridge = (
 
 afterEach(() => {
   Reflect.deleteProperty(window, 'avibeNative');
+  Reflect.deleteProperty(window, 'avibeAndroidVoice');
   vi.restoreAllMocks();
 });
 
 describe('native shell bridge', () => {
+  it('uses late haptics only in the Android compatibility shell', async () => {
+    await expect(nativeHapticImpact('light')).resolves.toBe(false);
+    const call = vi.fn(async (_method: string, _params: unknown) => null);
+    Object.defineProperty(window, 'avibeAndroidVoice', {
+      configurable: true,
+      value: { contract: 1, platform: 'android', capabilities: { haptics: 1 }, call, on: vi.fn() },
+    });
+    await expect(nativeHapticImpact('light')).resolves.toBe(false);
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+    await expect(nativeHapticImpact('light')).resolves.toBe(true);
+    expect(call.mock.calls).toEqual([['haptics.impact', { style: 'light' }]]);
+    expect(isNativeShell()).toBe(false);
+  });
+
   it('accepts only the versioned native contract', () => {
     expect(isNativeShell()).toBe(false);
     installBridge();

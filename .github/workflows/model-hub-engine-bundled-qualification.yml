@@ -1,0 +1,428 @@
+name: Qualify Model Hub engine candidate (bundled pin)
+
+# Fast-path read-only qualification for a candidate engine intended for
+# bundled-pin adoption (`vibe/model_hub_runtime/cliproxyapi_manifest.json`),
+# NOT dynamic-channel promotion.
+#
+# Runs deterministic six-platform rebuild, all six native platform-smoke health
+# checks, hosted-tool passthrough comparison against master's packaged pin, and
+# the loopback native Responses regression in parallel. It intentionally skips
+# `released-avibe-e2e`, emits `result: "bundled_pin_rehearsal"` with
+# `channel_eligible: false`, and uploads `model-hub-engine-bundled-rehearsal`.
+#
+# Dynamic-channel promotion (`patches/model-hub-engine-channel.json` and
+# `model-hub-engine-channel.yml`) rejects runs from this workflow at the GitHub
+# Actions API `run.path` layer and requires `.github/workflows/model-hub-engine-qualification.yml`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      asset_release_tag:
+        description: "Candidate record under patches/model-hub-engine-candidates/"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-hub-engine-bundled-qualification-${{ inputs.asset_release_tag }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  ASSET_RELEASE_TAG: ${{ inputs.asset_release_tag }}
+
+jobs:
+  build-target:
+    name: build-target (${{ matrix.platform }})
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        platform:
+          - darwin-arm64
+          - darwin-x64
+          - linux-amd64
+          - linux-arm64
+          - windows-amd64
+          - windows-arm64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate the reviewed candidate record
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$ASSET_RELEASE_TAG" =~ ^model-hub-engine-v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then
+            echo "::error::not an engine release tag"
+            exit 1
+          fi
+          candidate_dir="patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG"
+          python3 scripts/model_hub_engine_qualification.py candidate --candidate-dir "$candidate_dir"
+          raw_go_version="$(
+            python3 scripts/model_hub_engine_release_guard.py \
+              --manifest "$candidate_dir/model-hub-engine-manifest.json" go-version
+          )"
+          printf 'go_version=%s\n' "${raw_go_version#go}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        with:
+          go-version: ${{ steps.candidate.outputs.go_version }}
+          cache: false
+
+      # Strict mode: the rebuilt bytes must equal the digests the record pins.
+      - name: Rebuild target from pinned source and require reviewed digests
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          candidate_dir="patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG"
+          python3 scripts/model_hub_engine_release_guard.py \
+            --manifest "$candidate_dir/model-hub-engine-manifest.json" \
+            fetch-source \
+            --target "$TARGET_PLATFORM" \
+            --output-dir "$RUNNER_TEMP/target-assets"
+
+      - name: Upload target asset
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: model-hub-engine-bundled-target-${{ matrix.platform }}
+          path: ${{ runner.temp }}/target-assets
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  build:
+    name: build
+    if: github.repository == 'avibe-bot/avibe'
+    needs: [build-target]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download target assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: model-hub-engine-bundled-target-*
+          path: ${{ runner.temp }}/target-assets
+          merge-multiple: false
+
+      - name: Assemble and verify all six targets and record build evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$ASSET_RELEASE_TAG" =~ ^model-hub-engine-v[0-9]+\.[0-9]+\.[0-9]+-[1-9][0-9]*$ ]]; then
+            echo "::error::not an engine release tag"
+            exit 1
+          fi
+          candidate_dir="patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG"
+          python3 scripts/model_hub_engine_qualification.py candidate --candidate-dir "$candidate_dir"
+          python3 scripts/model_hub_engine_release_guard.py \
+            --manifest "$candidate_dir/model-hub-engine-manifest.json" \
+            assemble-source \
+            --artifact-prefix "model-hub-engine-bundled-target-" \
+            --input-dir "$RUNNER_TEMP/target-assets" \
+            --output-dir "$RUNNER_TEMP/candidate-assets"
+          python3 scripts/model_hub_engine_release_guard.py \
+            --manifest "$candidate_dir/model-hub-engine-manifest.json" \
+            verify \
+            --asset-dir "$RUNNER_TEMP/candidate-assets"
+          python3 scripts/model_hub_engine_qualification.py evidence-build \
+            --candidate-dir "$candidate_dir" \
+            --asset-dir "$RUNNER_TEMP/candidate-assets" \
+            --output "$RUNNER_TEMP/evidence/build.json"
+
+      - name: Upload the candidate assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: model-hub-engine-bundled-assets
+          path: ${{ runner.temp }}/candidate-assets
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+      - name: Upload build evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bundled-evidence-build
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 3
+
+  # Each archive starts on its own platform, from an isolated runtime and state
+  # directory, and must pass the health check Avibe itself applies.
+  platform-smoke:
+    name: platform-smoke (${{ matrix.platform }})
+    needs: [build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: darwin-arm64, runner: macos-15}
+          - {platform: darwin-x64, runner: macos-15-intel}
+          - {platform: linux-amd64, runner: ubuntu-latest}
+          - {platform: linux-arm64, runner: ubuntu-24.04-arm}
+          # Windows runs x64 Python, as Avibe does there; on Arm that Python
+          # still selects the native arm64 engine (core/windows_arch.py).
+          - {platform: windows-amd64, runner: windows-latest, python_arch: x64, python_build: win-amd64}
+          - {platform: windows-arm64, runner: windows-11-arm, python_arch: x64, python_build: win-amd64}
+    steps:
+      # Manifests are compared byte for byte; a Windows checkout must not
+      # rewrite their line endings.
+      - name: Keep checked-out bytes exact
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare hermetic UI asset placeholder
+        shell: bash
+        run: |
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        id: python
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+
+      - name: Set up Python again if the first attempt installed nothing
+        if: steps.python.outputs.python-path == ''
+        id: python_retry
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.python_arch }}
+
+      - name: Require the requested Python
+        shell: bash
+        env:
+          SETUP_PYTHON: ${{ steps.python.outputs.python-path || steps.python_retry.outputs.python-path }}
+          PYTHON_BUILD: ${{ matrix.python_build }}
+        run: |
+          python - <<'EOF'
+          import os, sys, sysconfig
+
+          setup, wanted = os.environ["SETUP_PYTHON"], os.environ["PYTHON_BUILD"]
+          version, build = "%d.%d" % sys.version_info[:2], sysconfig.get_platform()
+          print(f"python {version} {build} at {sys.executable}; setup-python reported {setup or 'nothing'}")
+          if not setup:
+              raise SystemExit("setup-python reported no interpreter in two attempts")
+          if not os.path.samefile(sys.executable, setup):
+              raise SystemExit("`python` is not the interpreter setup-python reported")
+          if version != "3.12" or (wanted and build != wanted):
+              raise SystemExit(f"this job needs Python 3.12 {wanted}".rstrip())
+          EOF
+
+      - name: Install package
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          uv pip install --system -c vibe/dependency_constraints.txt -e .
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: model-hub-engine-bundled-assets
+          path: ${{ runner.temp }}/candidate-assets
+
+      - name: Start the candidate and require Avibe's health check
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          export AVIBE_HOME="$RUNNER_TEMP/avibe-home"
+          python scripts/model_hub_engine_qualification.py evidence-smoke \
+            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
+            --asset-dir "$RUNNER_TEMP/candidate-assets" \
+            --work-dir "$RUNNER_TEMP/smoke" \
+            --output "$RUNNER_TEMP/evidence/platform-smoke-$PLATFORM.json"
+          python - "$RUNNER_TEMP/evidence/platform-smoke-$PLATFORM.json" <<'EOF'
+          import json, os, sys
+          evidence = json.load(open(sys.argv[1], encoding="utf-8"))
+          if evidence["platform"] != os.environ["PLATFORM"]:
+              raise SystemExit(f"this runner is {evidence['platform']}, not {os.environ['PLATFORM']}")
+          EOF
+
+      - name: Upload smoke evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bundled-evidence-platform-smoke-${{ matrix.platform }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 3
+
+  # Runs in parallel with platform-smoke: compares the hosted passthrough with
+  # master's packaged pin and executes the loopback native Responses suite.
+  hosted-wire:
+    name: hosted-wire
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare hermetic UI asset placeholder
+        run: |
+          mkdir -p ui/dist
+          printf '%s\n' '<!doctype html><html><body></body></html>' > ui/dist/index.html
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . --group dev
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: model-hub-engine-bundled-assets
+          path: ${{ runner.temp }}/candidate-assets
+
+      - name: Compare hosted passthrough with master packaged pin
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/baselines" "$RUNNER_TEMP/evidence"
+          # Always read master's packaged pin separately from the dispatched
+          # branch so an adoption PR branch cannot mask itself as the baseline.
+          git fetch --no-tags --depth=1 origin refs/heads/master
+          packaged="$RUNNER_TEMP/master-packaged-manifest.json"
+          git show FETCH_HEAD:vibe/model_hub_runtime/cliproxyapi_manifest.json > "$packaged"
+          python - "$packaged" <<'EOF'
+          import pathlib, sys
+          from scripts.model_hub_engine_release_guard import load_release_spec
+
+          spec = load_release_spec(pathlib.Path(sys.argv[1]))
+          print(f"Verified master packaged baseline: {spec.asset_release_tag}")
+          EOF
+          baseline_tag="$(jq -er '.asset_release_tag' "$packaged")"
+          baseline_sha="$(sha256sum "$packaged" | awk '{print $1}')"
+          candidate_dir="patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG"
+          candidate_manifest="$candidate_dir/model-hub-engine-manifest.json"
+          candidate_sha="$(sha256sum "$candidate_manifest" | awk '{print $1}')"
+          jq -n --arg tag "$baseline_tag" --arg sha "$baseline_sha" '{($tag): $sha}' \
+            > "$RUNNER_TEMP/baselines/baselines.json"
+          if ! cmp -s "$packaged" "$candidate_manifest"; then
+            if [ "$baseline_tag" = "$ASSET_RELEASE_TAG" ]; then
+              echo "::error::master packaged manifest uses tag $ASSET_RELEASE_TAG with different bytes ($baseline_sha != $candidate_sha)"
+              exit 1
+            fi
+            python scripts/model_hub_hosted_wire_gate.py \
+              --base-manifest "$packaged" \
+              --head-manifest "$candidate_manifest" \
+              --head-assets "$RUNNER_TEMP/candidate-assets" \
+              --evidence-output "$RUNNER_TEMP/evidence/hosted-wire-$baseline_tag.json" \
+              --work-dir "$RUNNER_TEMP/hosted-wire/$baseline_tag" \
+              --loopback-only
+          else
+            echo "master packaged manifest bytes already match $ASSET_RELEASE_TAG ($candidate_sha); skipping self wire comparison."
+          fi
+
+      - name: Run native Responses loopback regression on the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate_dir="patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG"
+          python scripts/model_hub_engine_qualification.py local-manifest \
+            --manifest "$candidate_dir/model-hub-engine-manifest.json" \
+            --asset-dir "$RUNNER_TEMP/candidate-assets" \
+            --output "$RUNNER_TEMP/native-responses-manifest.json"
+          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH="$RUNNER_TEMP/native-responses-manifest.json" \
+            bash scripts/ci_loopback_only.sh python -m pytest -m e2e_model_hub \
+            tests/e2e/qualification_native_responses_e2e.py \
+            -p no:cacheprovider -ra \
+            --junitxml="$RUNNER_TEMP/native-responses-junit.xml"
+          python scripts/model_hub_engine_qualification.py evidence-native-responses \
+            --candidate-dir "$candidate_dir" \
+            --junit "$RUNNER_TEMP/native-responses-junit.xml" \
+            --min-tests 9 \
+            --output "$RUNNER_TEMP/evidence/native-responses.json"
+
+      - name: Upload bundled baseline list
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bundled-baselines
+          path: ${{ runner.temp }}/baselines/baselines.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload hosted-wire evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: bundled-evidence-hosted-wire
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
+          retention-days: 3
+
+  # Fails closed on any missing, misbound, or failing build/smoke/wire/native-responses
+  # evidence. Its output is strictly a bundled-pin rehearsal, never eligible for
+  # dynamic-channel promotion.
+  bundled-rehearsal:
+    name: bundled_pin_rehearsal
+    needs: [build, platform-smoke, hosted-wire]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Collect bundled evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          pattern: bundled-evidence-*
+          path: ${{ runner.temp }}/evidence
+          merge-multiple: false
+
+      - name: Collect bundled baseline context
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
+        with:
+          name: bundled-baselines
+          path: ${{ runner.temp }}/baselines
+
+      - name: Assemble and verify bundled-pin rehearsal result
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/model_hub_engine_qualification.py assemble-bundled-rehearsal \
+            --candidate-dir "patches/model-hub-engine-candidates/$ASSET_RELEASE_TAG" \
+            --evidence-dir "$RUNNER_TEMP/evidence" \
+            --baselines "$RUNNER_TEMP/baselines/baselines.json" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --head-sha "$GITHUB_SHA" \
+            --output "$RUNNER_TEMP/bundled_rehearsal.json"
+
+      - name: Upload bundled-pin rehearsal result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ${{ github.run_attempt == 1 && 'model-hub-engine-bundled-rehearsal' || format('model-hub-engine-bundled-rehearsal-attempt-{0}', github.run_attempt) }}
+          path: ${{ runner.temp }}/bundled_rehearsal.json
+          if-no-files-found: warn
+          retention-days: 3

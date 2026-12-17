@@ -94,10 +94,10 @@ class SearchChain:
             fact["skipped"] = "unavailable"
         elif not slot.enabled:
             fact["skipped"] = "disabled"
-        elif source.state.status in {"needs_action", "error"} and not (
+        elif (state := source.state_for(slot.model_id)).status in {"needs_action", "error"} and not (
             slot.kind == "service" and owner.search_reenable_trial_armed(source.id)
         ):
-            fact.update(skipped="blocked", needs_action=source.state.detail_key or "models.source.error.unclassified")
+            fact.update(skipped="blocked", needs_action=state.detail_key or "models.source.error.unclassified")
         else:
             now = owner.now()
             deadlines = []
@@ -105,16 +105,16 @@ class SearchChain:
                 until = owner._service_cooldowns.until(source, slot.model_id, now)
                 if until is not None:
                     deadlines.append(until)
-            if source.state.status == "cooldown" and source.state.retry_at:
-                until = parse_model_hub_timestamp(source.state.retry_at)
+            if state.status == "cooldown" and state.retry_at:
+                until = parse_model_hub_timestamp(state.retry_at)
                 if until > now:
                     deadlines.append(until)
             # Model Sources also honor the live recovery coordinator, including
             # its retired persisted cooldowns and in-flight half-open requests.
             if source.protocol != "search":
-                annotation = annotations.get(source.id)
+                annotation = annotations.get((source.id, slot.model_id))
                 if annotation is not None:
-                    if annotation.retired_cooldown == (source.state.retry_at, source.state.detail_key):
+                    if annotation.retired_cooldown == (state.retry_at, state.detail_key):
                         deadlines = [d for d in deadlines if service is not None and d == owner._service_cooldowns.until(source, slot.model_id, now)]
                     if annotation.retry_at:
                         deadlines.append(parse_model_hub_timestamp(annotation.retry_at))
@@ -152,8 +152,13 @@ class SearchChain:
                     final, _, final_skip = await self.classify(slot, locked=True)
                     return final if final_skip is None else None
 
+                attempt_deadline = self.deadline
+                if slot.preferred:
+                    # A preferred own-Source search gets its own attempt budget so a hung upstream still leaves
+                    # time for the user's saved search chain.
+                    attempt_deadline = min(self.deadline, asyncio.get_running_loop().time() + ATTEMPT_SECONDS)
                 attempt = await self.owner._executor_attempt(
-                    self.call, slot, deadline=self.deadline, say=self.say, admission=admitted,
+                    self.call, slot, deadline=attempt_deadline, say=self.say, admission=admitted,
                 )
                 skip = final_skip
             if attempt is None:

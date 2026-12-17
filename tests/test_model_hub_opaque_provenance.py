@@ -66,9 +66,9 @@ def test_native_route_metadata_recovers_identity_without_wire_identity(
         backend=backend, token=gateway_token, turn_id=None, route=route,
     )
 
-    assert correlation.gateway_primary_origin(
+    assert correlation.prepared_gateway_route(
         backend=backend, token=gateway_token, request_metadata=metadata,
-    ) is None
+    ) == route
     if request_scoped:
         assert metadata["avibe_turn_id"] == ""
         explicit = correlation._explicit_route(

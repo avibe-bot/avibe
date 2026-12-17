@@ -242,6 +242,91 @@ def test_uncached_initialization_repairs_replacement_before_returning(ready_db, 
     assert report.imported is True
 
 
+@pytest.fixture
+def current_registry(tmp_path, monkeypatch):
+    from config import paths
+    from config.v2_config import V2Config
+    from tests.fixtures.device_fresh_paired import started_pair
+
+    db = paths.get_sqlite_state_path()
+    with started_pair(monkeypatch, V2Config.default(), test_root=tmp_path):
+        pass
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute('INSERT OR REPLACE INTO state_meta(key,value_json,updated_at) VALUES (?,?,?)',
+                     (DATA_MARKER, json.dumps(COMPLETED), COMPLETED['updated_at']))
+    importer.reset_ensured_sqlite_state()
+    assert importer.probe_current_sqlite_state(db)
+    return db
+
+
+@pytest.mark.parametrize('change', ['future', 'previous', 'replaced', 'missing_deferred', 'parent_ceiling'])
+def test_ordinary_recheck_requires_the_same_complete_current_registry(current_registry, monkeypatch, change):
+    from tests.fixtures.registry_positions import PARENT
+
+    db = current_registry
+    if change == 'replaced':
+        # The file that wins the race is itself fully current; only its identity differs.
+        replacement = db.with_suffix('.incoming')
+        db.rename(replacement)
+        db.write_bytes(b'old')
+        acquire = importer.MigrationFileLock.acquire
+        probe = importer.probe_current_sqlite_state
+
+        def acquire_after_other_writer(migration):
+            replacement.replace(db)
+            assert probe(db)
+            acquire(migration)
+
+        monkeypatch.setattr(importer.MigrationFileLock, 'acquire', acquire_after_other_writer)
+    else:
+        with closing(sqlite3.connect(db)) as conn, conn:
+            if change == 'missing_deferred':
+                conn.execute('DELETE FROM state_meta WHERE key=?', (DATA_MARKER,))
+            else:
+                stamp = {'future': '20990101_future', 'previous': '20261215_0119', 'parent_ceiling': PARENT}[change]
+                conn.execute('UPDATE alembic_version SET version_num=?', (stamp,))
+                if change == 'parent_ceiling':
+                    conn.execute("UPDATE state_meta SET value_json='3' WHERE key='compatibility_epoch'")
+
+    class PreflightRequired(Exception):
+        pass
+
+    def preflight(path, **kwargs):
+        assert path == db
+        raise PreflightRequired
+
+    # Cross the actual lock boundary, unlike the entry-only malformed-receipt tests.
+    monkeypatch.setattr(importer, 'probe_current_sqlite_state', lambda path: False)
+    monkeypatch.setattr(importer, 'run_migrations', preflight)
+    with pytest.raises(PreflightRequired):
+        importer.ensure_sqlite_state()
+
+
+def test_ordinary_recheck_preserves_same_file_validation_and_explicit_repair(current_registry, monkeypatch):
+    from config import paths
+
+    db = current_registry
+    key = db.resolve(), paths.get_state_dir().resolve()
+    repair = importer.repair_sqlite_state
+    runs = []
+    migrate = importer.run_migrations
+
+    def validated_in_meantime(*, db_path, state_dir, primary_platform):
+        with importer._ensured_lock:
+            importer._remember_ensure(key, importer.MigrationImportReport(
+                db_path=db, imported=False, backup_attempt_id='own-validation'))
+        return repair(db_path=db_path, state_dir=state_dir, primary_platform=primary_platform)
+
+    monkeypatch.setattr(importer, 'probe_current_sqlite_state', lambda path: False)
+    monkeypatch.setattr(importer, 'repair_sqlite_state', validated_in_meantime)
+    monkeypatch.setattr(importer, 'run_migrations', lambda *a, **kw: runs.append(True) or migrate(*a, **kw))
+    assert not importer.ensure_sqlite_state().imported
+    assert not runs
+    assert importer.validated_sqlite_backup_attempt(db) == 'own-validation'
+    repair(include_counts=False)  # Outside the ordinary miss, even the same file requires full validation.
+    assert runs == [True]
+
+
 def test_startup_waits_for_concurrent_upgrade_instead_of_using_old_revision(ready_db, monkeypatch, historical_parent_writer):
     downgrade_legacy_schema(migrations.alembic_config(ready_db), "20261020_0071")
     before_stamp = threading.Event()

@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, StreamingResponse
 
 from core import device_channel_release
-from core.browser_channel_contract import Click
+from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
 from core.handlers.browser_channel import AccountGrant, BrowserChannel
@@ -50,6 +50,8 @@ async def _events(service, ticket):
                     await asyncio.gather(next_frame, closed, return_exceptions=True)
             if frame["type"] == "handover.offer":
                 frame = await service.offer_frame(connection, frame["request_id"])
+            elif frame["type"] == "browser.read":
+                frame = service.snapshot_frame(connection, frame)
             if frame is not None:
                 yield _frame(frame)
     finally:
@@ -61,7 +63,7 @@ async def _events(service, ticket):
 
 
 def _frame(data):
-    return json.dumps(data, separators=(",", ":")) + "\n"
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
 
 
 def _agent_caller(manager, env):
@@ -86,7 +88,9 @@ def register_browser_channel_ipc(app, manager, read_body):
         try:
             if not device_channel_release.browser_channel_enabled():
                 raise MobileError("not_found", 404)
-            data = await read_body(request, limit=24576 if operation == "account-install" else 16384)
+            # Leave room for the private IPC wrapper and its connection ID.
+            limits = {"account-install": 24576, "snapshot-result": MAX_PROTECTED_FRAME_BYTES + 128}
+            data = await read_body(request, limit=limits.get(operation, 16384))
             if operation == "connection":
                 object_fields(data, {"ticket"})
                 return StreamingResponse(_events(service, data["ticket"]), media_type="application/x-ndjson")
@@ -95,7 +99,10 @@ def register_browser_channel_ipc(app, manager, read_body):
                     raise MobileError("not_found", 404)
                 object_fields(data, {"credential"})
                 return {"ticket": await service.issue_ticket(data["credential"])}
-            if operation in {"account-install", "account-recipient", "account-ticket", "account-revoke", "take-back"}:
+            if operation in {
+                "account-install", "account-recipient", "account-ticket", "account-revoke", "take-back",
+                "snapshot-result",
+            }:
                 if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
                     raise MobileError("not_found", 404)
                 if operation == "account-revoke":
@@ -107,6 +114,12 @@ def register_browser_channel_ipc(app, manager, read_body):
                     if data["reason"] not in ("taken_back", "browser_cancelled"):
                         raise MobileError("invalid_frame")
                     await service.take_back(data["connection_id"], data["hold_id"], data["reason"])
+                    return {"ok": True}
+                if operation == "snapshot-result":
+                    object_fields(data, {"connection_id", "frame"})
+                    if not isinstance(data["connection_id"], str) or not isinstance(data["frame"], dict):
+                        raise MobileError("invalid_frame")
+                    await service.snapshot_result(data["connection_id"], SnapshotResult.from_frame(data["frame"]))
                     return {"ok": True}
                 if operation == "account-recipient":
                     object_fields(data, set())
@@ -133,6 +146,8 @@ def register_browser_channel_ipc(app, manager, read_body):
                     return {"hold_id": target, "code": "waiting_for_user"}
                 if verb == "status":
                     return await service.status(caller, target)
+                if verb == "snapshot" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                    return JSONResponse(await service.snapshot(caller, target), headers={"Cache-Control": "no-store"})
             raise MobileError("not_found", 404)
         except MobileError as error:
             return JSONResponse({"code": error.code}, status_code=error.status)
@@ -146,16 +161,18 @@ async def _account_admission(service, envelopes, operation, data):
     import time
 
     from core.handlers.browser_account_channel import authenticate_browser_link, install_browser_link
-    from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity
+    from vibe.browser_channel_identity import (
+        credential_digest, load_registered_browser_identity, require_current_registration,
+    )
 
-    fields = {"binding_id", "key_version"}
+    fields = {"binding_id", "key_version", "receipt_id"}
     if operation == "account-install":
         fields |= {"assertion", "challenge", "digest"}
     else:
         fields |= {"recipient", "sealed_credential"}
     object_fields(data, fields)
     registration = await asyncio.to_thread(load_registered_browser_identity)
-    if (data["binding_id"] != registration.binding_id
+    if (data["binding_id"] != registration.binding_id or data["receipt_id"] != registration.receipt_id
             or type(data["key_version"]) is not int or data["key_version"] != registration.key_version):
         raise MobileError("invalid_link", 403)
     if operation == "account-install":
@@ -169,7 +186,9 @@ async def _account_admission(service, envelopes, operation, data):
     admission = replace(
         result.admission,
         account=AccountGrant(
-            registration.binding_id, registration.key_version, result.account_session_id, result.authority, checked_at + 10,
+            registration.binding_id, registration.key_version, registration.receipt_id,
+            result.account_session_id, result.authority, checked_at,
         ),
     )
+    await asyncio.to_thread(require_current_registration, registration)
     return {"ticket": await service.issue_admission_ticket(admission)}

@@ -122,7 +122,7 @@ from storage.background import (
     task_schedule_generation,
 )
 from storage.message_deliveries import AGENT_RUN_FAILURE_NOTICE_ACTOR_MARKER, is_failure_notice_run, is_outage_action_run
-from storage.models import agent_sessions, scope_settings
+from storage.models import agent_sessions
 from storage.session_reclaim import SESSION_SETTINGS_SNAPSHOT_KEY
 from storage.session_delegations import has_dispatch_pair
 from vibe import runtime
@@ -244,6 +244,7 @@ from core.task_execution_store import TaskExecutionStore as TaskExecutionStore
 _NOT_PROJECTED = object()
 # Upper bound for the in-memory session_id -> canonical lock key LRU cache.
 _MAX_SESSION_LOCK_CACHE_ENTRIES = 2048
+_OUTAGE_ACTION_PARTITION = "outage-action-summaries"
 
 
 class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
@@ -509,6 +510,20 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
         store = self.service.request_store.sqlite_backend
         if store is None:
             return [], False
+        items: list[RuntimeWorkItem] = []
+        # These Runs deliberately owe no ordinary notice. Reserve one slot at
+        # the head of each pass, not every page: even at capacity one, the
+        # summary's partition serves as a cursor before the first ordinary row.
+        if (cursor is None and _OUTAGE_ACTION_PARTITION not in occupied
+                and time.monotonic() >= getattr(self.service, "_outage_summary_retry_at", 0.0)):
+            controller = getattr(self.service, "controller", None)
+            manager = getattr(controller, "session_turns", None)
+            pending = getattr(manager, "has_pending_outage_action_summaries", None)
+            if callable(pending) and pending() is True:
+                items.append(RuntimeWorkItem(_OUTAGE_ACTION_PARTITION, None))
+                limit -= 1
+                if not limit:
+                    return items, False  # Worker completion resumes the ordinary scan.
         after = None
         if cursor:
             parts = cursor.split("\x1f", 2)
@@ -534,7 +549,6 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
                     "Ignoring invalid failure-notice retry timestamp %r",
                     next_attempt_at,
                 )
-        items: list[RuntimeWorkItem] = []
         for row in rows:
             run_id = str(row.get("id") or "")
             metadata = row.get("metadata")
@@ -591,6 +605,9 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
                 runtime_key,
             )
         if self.lane is RuntimeWorkLane.FAILURE_NOTICES:
+            if item.partition_key == _OUTAGE_ACTION_PARTITION:
+                await self.service._drain_outage_action_summaries()
+                return True
             store = self.service.request_store.sqlite_backend
             if store is not None:
                 await self.service._deliver_one_failure_notice(store, item.observation)
@@ -4783,8 +4800,8 @@ class ScheduledTaskService:
         from storage import vault_service
 
         # Runs every tick, so use the process-local cached engine (never dispose it) rather than
-        # allocating a fresh engine per sweep.
-        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        # allocating a fresh engine per sweep. Vault-only sweeps stay on FULL durability.
+        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
 
         def load_pending() -> list[dict[str, Any]]:
             self._sweep_temporary_vault_secrets(engine)
@@ -4827,7 +4844,7 @@ class ScheduledTaskService:
     ) -> tuple[list[RuntimeWorkItem], bool]:
         from storage import vault_service
 
-        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
         # The existing runtime-work supervisor scans on startup and on its
         # reconciliation tick, off the controller loop. Keep failures isolated
         # from request expiry and callback recovery.
@@ -4886,7 +4903,7 @@ class ScheduledTaskService:
         request_id = str(row.get("id") or "")
         if not request_id:
             return "skipped"
-        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path())
+        engine = get_cached_sqlite_engine(paths.get_sqlite_state_path(), synchronous_full=True)
         try:
             # Decide on the CURRENT row, never the scan snapshot: a waiter may have armed,
             # completed, or died since the scan, and only this decision can see that.
@@ -5724,7 +5741,7 @@ class ScheduledTaskService:
                         self._reserve_runtime_session,
                         agent_name=request.agent_name,
                         agent_id=request.agent_id,
-                        deliver_key=request.deliver_key,
+                        deliver_key=request.deliver_key or request.session_key,
                         metadata=request.metadata,
                         workdir=request.metadata.get("session_workdir") if isinstance(request.metadata, dict) else None,
                         user_context=user_context,
@@ -6660,7 +6677,7 @@ class ScheduledTaskService:
                     self._reserve_runtime_session,
                     agent_name=task.agent_name,
                     agent_id=agent_id,
-                    deliver_key=task.deliver_key,
+                    deliver_key=task.deliver_key or task.session_key,
                     metadata=task.metadata,
                     workdir=task.cwd,
                     user_context=user_context,
@@ -7695,6 +7712,7 @@ class ScheduledTaskService:
 
         # Local, like every other ``core.vibe_agents`` use in this module (the Agent
         # catalog pulls in migrations/importer, which must not run at import time).
+        from config.v2_settings import BotRoute
         from core.vibe_agents import AgentUnavailableError
 
         attempts: list[tuple[dict[str, Any], bool]] = []
@@ -7725,12 +7743,17 @@ class ScheduledTaskService:
         for overrides, preserved in attempts:
             try:
                 session_id = self._reserve_runtime_session(
-                    deliver_key=task.deliver_key,
+                    deliver_key=task.deliver_key or task.session_key,
                     metadata=task.metadata,
                     definition_id=task.id,
                     user_context=self._resource_user_context(task.metadata),
                     **overrides,
                 )
+            except BotRoute as exc:
+                # No implicit Agent can replace this Session. Leave the pin
+                # intact for the ordinary unresolved-target retry/pause policy.
+                logger.warning("Cannot rebind task %s: %s", task.id, exc)
+                return None
             except AgentUnavailableError as exc:
                 # THE ONLY CONDITION THIS FALLBACK IS FOR: a snapshot naming an Agent
                 # the user has since deleted or disabled must degrade to scope
@@ -7990,17 +8013,21 @@ class ScheduledTaskService:
         scope_id = ""
         if isinstance(metadata, dict):
             scope_id = str(metadata.get("session_scope_id") or "").strip()
-        if not scope_id and deliver_key:
-            # Definitions created before session_scope_id stored placement only
-            # in deliver_key. Preserve those recurring definitions while new
-            # definitions continue to persist the explicit metadata field.
+        routing_key = scope_id
+        if deliver_key:
+            # Old definitions keep placement only in the delivery key. For
+            # newer ones, a matching key can refine that placement to a topic,
+            # but a separate output destination must not choose the Agent.
             try:
-                scope_id = parse_scope_id(deliver_key).session_scope
+                delivery = parse_session_key(deliver_key)
             except ValueError:
                 try:
-                    scope_id = parse_session_key(deliver_key).session_scope
+                    delivery = parse_scope_id(deliver_key)
                 except ValueError:
-                    pass
+                    delivery = None
+            if delivery is not None and (not scope_id or delivery.session_scope == scope_id):
+                scope_id = delivery.session_scope
+                routing_key = delivery.to_key()
         from config import paths as config_paths
         from core.vibe_agents import AgentUnavailableError, VibeAgentStore
         from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
@@ -8011,7 +8038,7 @@ class ScheduledTaskService:
         agent_store = VibeAgentStore()
         try:
             scope_target = (
-                self._resolve_scope_agent_target(scope_id)
+                self._resolve_scope_agent_target(routing_key)
                 if scope_id and not agent_name and not agent_id
                 else _ScopeAgentTarget(None)
             )
@@ -8403,19 +8430,11 @@ class ScheduledTaskService:
             except ValueError:
                 return _ScopeAgentTarget(None)
         from config import paths as config_paths
-        from storage.settings_service import make_scope_id
+        from storage.settings_service import scope_agent_for_background_run
 
-        scope_id = make_scope_id(target.platform, target.scope_type, target.scope_id)
         with sqlite_engine_scope(config_paths.get_sqlite_state_path()) as engine:
             with engine.connect() as conn:
-                value = conn.execute(
-                    select(scope_settings.c.agent_name)
-                    .where(scope_settings.c.scope_id == scope_id)
-                    .limit(1)
-                ).first()
-        if value is None:
-            return _ScopeAgentTarget(None)
-        agent_name = str(value.agent_name).strip() if value.agent_name else None
+                agent_name, _ = scope_agent_for_background_run(conn, target)
         return _ScopeAgentTarget(agent_name)
 
     async def _execute_request(

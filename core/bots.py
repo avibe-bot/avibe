@@ -336,37 +336,6 @@ def voice_target_refusal(agent: VibeAgent) -> Optional[str]:
     return None
 
 
-def _session_bot(conn: Connection, session_id: str) -> Bot | None:
-    """The active Bot that owns this permanent Session, not an ordinary Session using its Agent or namespace."""
-    handle = bot_handle_for_session_id(session_id)
-    if handle is None:
-        return None
-    from storage.workbench_sessions_service import (
-        BOT_SESSION_METADATA_VALUE, MAIN_SESSION_METADATA_KEY, MAIN_SESSION_METADATA_VALUE,
-    )
-
-    kind = MAIN_SESSION_METADATA_VALUE if handle == MAIN_BOT_HANDLE else BOT_SESSION_METADATA_VALUE
-    row = conn.execute(
-        select(agents)
-        .select_from(agent_sessions.join(agents, agents.c.id == agent_sessions.c.agent_id))
-        .where(
-            agent_sessions.c.id == session_id, agent_sessions.c.scope_id.is_(None), agent_sessions.c.status == "active",
-            func.json_extract(agent_sessions.c.metadata_json, f"$.{MAIN_SESSION_METADATA_KEY}") == kind,
-            agents.c.enabled.is_(True),
-        )
-    ).mappings().first()
-    bot = bot_from_agent(VibeAgentStore._from_row(row)) if row is not None else None
-    return bot if bot is not None and bot.handle == handle else None
-
-
-def reply_while_working(conn: Connection, session_id: str) -> bool:
-    """Whether to offer the reply tool in this Session's next Turn or preview."""
-    from storage import bot_reply_setting
-
-    return (bot_handle_for_session_id(session_id) is not None
-            and bot_reply_setting.enabled(conn) and _session_bot(conn, session_id) is not None)
-
-
 def bot_display_name(agent: VibeAgent, language: str) -> Optional[str]:
     """The name the Workbench shows for the Bot an Agent is, or None when it is no Bot.
 

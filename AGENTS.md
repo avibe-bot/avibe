@@ -12,14 +12,6 @@ Positioning: Avibe, the local-first Agent OS, leads; Vibey is its built-in AI
 partner, presented right after the OS; Claude Code, Codex, and OpenCode also
 run unchanged. Public copy calls Vibey an "AI partner" ("AI 伙伴"), never a "colleague".
 
-Current product shape:
-
-- V2 config-driven service with a Web UI setup wizard and settings pages
-- multi-platform message transport with shared core orchestration
-- Vibey, the built-in agent (`modules/agents/vibey/`, `core/agent_core/`), plus
-  multi-backend routing to the official OpenCode, Claude Code, and Codex CLIs
-- local Incus-based unified regression environment for real cross-platform verification
-
 ## 2. Design Philosophy and Architecture
 
 ### Product and Technical Decision-Making
@@ -40,13 +32,6 @@ Current product shape:
 - If a behavior should be shared by multiple backends, prefer the shared core or backend abstraction over a single backend implementation.
 - Keep transport/platform details out of core business logic whenever possible.
 
-Decision checklist before writing code:
-
-1. **Scope**: is this platform-specific/backend-specific, or common?
-2. **Abstraction**: can the shared base or core layer own this behavior?
-3. **Call path**: is the code called from controller/handlers/common flow?
-4. **Future-proofing**: would a new platform/backend inherit the correct behavior automatically?
-
 ### Codebase Map
 
 - `main.py` - entry point wiring `config.V2Config` into `core/controller.py`
@@ -55,12 +40,12 @@ Decision checklist before writing code:
   controller and reach controller-owned state over the internal socket;
   `vibe/api.py` builds its own `AgentAuthService`. In-memory registries therefore
   cannot span IM and Web surfaces: cross-surface exclusion needs an explicit IPC
-  hop or a documented per-instance scope. See PR #1417's Known-by-design ledger.
+  hop or a documented per-instance scope.
 - `core/handlers/` - platform/backend-agnostic business workflows
 - `core/message_dispatcher.py` - outbound message routing and reply enhancement flow
 - `core/reply_enhancer.py` - file-link and quick-reply prompt injection helpers
 - `modules/im/` - IM platform adapters (`slack.py`, `discord.py`, `telegram.py`, `feishu.py`, `wechat.py`) plus shared base classes
-- `modules/agents/` - agent backend adapters (`opencode/`, `codex/`, Claude-related modules) plus shared abstractions
+- `modules/agents/` - agent backend adapters (`vibey/` + `core/agent_core/`, `opencode/`, `codex/`, Claude-related modules) plus shared abstractions
 - `modules/im/formatters/` - platform-specific formatting built on shared formatter concepts
 - `config/` - V2 config, settings, sessions, paths, and compatibility conversion
 - `ui/` - React + Vite + TypeScript Web UI
@@ -80,19 +65,13 @@ Decision checklist before writing code:
 
 ### Local `vibe` Service
 
-Common commands:
-
-- install: `uv tool install avibe-os`
-- run: `vibe`
-- inspect: `vibe status`
-- stop: `vibe stop`
-
-Use local `vibe` for local packaging or CLI behavior checks.
+Use local `vibe` for local packaging or CLI behavior checks; see
+`docs/CLI.md` and `docs/UPGRADING.md` for CLI and install commands.
 
 Hard rule:
 
-- **Never restart the local `vibe` service for routine verification.**
-- The local `vibe` process may be the coding agent runtime itself; restarting it can interrupt the session.
+- **Never restart the local `vibe` service for routine verification** (it may be
+  the active coding agent runtime).
 - **Stop only processes you started, by the pid you recorded.** Never
   pattern-kill (`pkill -f`, `killall`, `pgrep ... | xargs kill`): a test service
   or UI runs the same command line as the user's live `vibe`, even under a
@@ -113,15 +92,10 @@ explicitly requested, then let the user verify Slack, Discord, Feishu/Lark, and
 WeChat behavior. The post-merge update under PR Delivery is the standing
 exception and runs without that request.
 
-Entry points:
-
-- default (after holding master): `./scripts/run_regression.sh --hold-owner <you>`
-- direct: `python3 scripts/incus_regression.py up --target master --hold-owner <you>`
-- macOS/Lima: `INCUS_CMD="limactl shell avibe-incus-regression -- sudo incus" ./scripts/run_regression.sh --hold-owner <you>`
-
-For an existing master, use `hold --target master --owner <you> --reason <reason>`
-first, update with `--hold-owner <you>`, then `release --target master` after
-verification. See `docs/regression/README.md` for bootstrap and hold semantics.
+Entry points (`scripts/run_regression.sh`, `scripts/incus_regression.py`),
+bootstrap, and `hold`/`release` usage live in `docs/regression/README.md` (on
+macOS/Lima, prefix with
+`INCUS_CMD="limactl shell avibe-incus-regression -- sudo incus"`).
 
 Hard rules:
 
@@ -144,12 +118,6 @@ Hard rules:
   owner holds it, tell the user who and why, and do not proceed or offer a
   one-click delete. Long-running work must hold its environment for as long as
   it runs.
-- `reconcile` reports every worktree environment held by Incus, including
-  environments created outside the runner, and only forgets metadata for
-  environments that are no longer present. It never deletes an environment.
-- a metadata row is dropped only after a complete, readable listing shows that
-  the daemon holds neither its project nor instance and the row is not a live
-  `up` reservation
 - never use `--reset-config` / `--reset-all`, wipe regression state, or overwrite
   Avibe Cloud pairing / `remote_access` just to make probes pass unless asked
 - after any regression update, verify service health before reporting success
@@ -160,14 +128,8 @@ the runner or diagnosing metadata cleanup.
 
 ## 4. Configuration and Routing Model
 
-Persistent configuration is centered on `config/v2_config.py` and the Web UI.
-
-High-level V2 config areas:
-
-- platform config: Slack / Discord / Telegram / Feishu / WeChat credentials and switches
-- runtime config: default cwd, log level, and related runtime behavior
-- agent config: per-backend enablement and CLI paths
-- UI config: setup host/port and Web UI behavior
+Persistent configuration is centered on `config/v2_config.py` (platform,
+runtime, agent, and UI config) and the Web UI.
 
 Agent routing model:
 
@@ -249,12 +211,10 @@ there rather than expanding this index.
 
 ### Pre-Push Requirements
 
-- run the smallest relevant validation first, then broader checks as needed
-- before `git push`, run `ruff check` on changed Python files at minimum
+- prefer focused local validation (smallest relevant check first) rather than a full local CI run, and let GitHub CI run slow gates asynchronously
+- before `git push`, run `ruff check` on changed Python files at minimum and fix lint errors (CI runs `pre-commit run --all-files` with Ruff)
 - for UI changes, run `npm run build` in `ui/` before pushing
 - for UI changes reachable from `desktop/src/account.tsx`, also run `npm run build` in `desktop/`; its stricter TypeScript configuration checks the full imported graph before building bootstrap and account assets
-- fix lint errors before pushing; CI runs `pre-commit run --all-files` with Ruff
-- do not require a full local CI run before opening or updating a PR; prefer focused local validation and let GitHub CI run the slow gates asynchronously
 
 ## 6. Coding Standards
 
@@ -354,8 +314,7 @@ there rather than expanding this index.
 
 - keep `AGENT_DEFAULT_CWD` scoped to `_tmp/` or another sanitized directory
 - logs may contain sensitive context; scrub before sharing them back
-- be careful with persisted state under `~/.avibe/`, legacy `~/.vibe_remote/`, and `.runtime/incus-regression/`
-- do not reset or wipe regression data unless the user explicitly asks for it
+- treat persisted state under `~/.avibe/`, legacy `~/.vibe_remote/`, and `.runtime/incus-regression/` as live/regression runtime state—never edit or wipe it by hand unless explicitly asked
 
 ## 9. Release Workflow
 

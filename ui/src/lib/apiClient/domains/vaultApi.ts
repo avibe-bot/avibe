@@ -27,6 +27,7 @@ import type {
   VaultGrant,
   VaultGrantDuration,
   VaultMetadataUpdatePayload,
+  VaultPasskeyResetResult,
   VaultRequest,
   VaultRevealContextResult,
   VaultSandboxRootMetadataResult,
@@ -52,8 +53,8 @@ export function createVaultApi(transport: ApiTransport) {
 
   return {
     ...createInitialVaultApi(transport),
-    getVaultVmk: (): Promise<VaultVmkResult> =>
-      getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false }),
+    getVaultVmk: (opts?: { cache?: boolean }): Promise<VaultVmkResult> =>
+      getCachedJson<VaultVmkResult>('/api/vault/vmk', 1500, { handleError: false, ...opts }),
     listVaultSecrets: (
       opts?: { cache?: boolean },
     ): Promise<{ ok: boolean; secrets: VaultSecret[]; capabilities?: VaultCapabilities }> =>
@@ -110,6 +111,8 @@ export function createVaultApi(transport: ApiTransport) {
       getJson<VaultSettingsResult>('/api/vault/settings', { handleError: false }),
     saveVaultSettings: (payload: Partial<VaultSettings>): Promise<VaultSettingsResult> =>
       patchJson<VaultSettingsResult>('/api/vault/settings', payload, { handleError: false }),
+    resetVaultPasskey: (): Promise<VaultPasskeyResetResult> =>
+      postJson<VaultPasskeyResetResult>('/api/vault/passkey/reset', {}, { handleError: false }),
     createVaultRevealContext: (
       name: string,
       payload?: { session_label?: string; field?: string },

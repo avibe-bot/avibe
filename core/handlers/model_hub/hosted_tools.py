@@ -46,12 +46,15 @@ from vibe.backend_model_catalog import (
     HostedToolSpec,
     ImageModelSpec,
     bundled_provider_vendors,
+    executor_wire_protocol,
     hosted_tool_spec,
     provider_image_models,
     provider_overlay_entry,
     source_executor_models,
     source_image_models,
 )
+
+from core.model_hub_engine_manifest import EngineManifestError, release_revision
 
 from .capability_evidence import (
     HOSTED_TOOL_ASPECTS,
@@ -116,6 +119,22 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
     return spec_for(source.vendor, source.protocol, model_id, tool)
 
 
+def _executor_runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for: SpecLookup) -> Optional[HostedToolSpec]:
+    """The declaration a proxied search executor call runs with on this (Source, model), or None.
+
+    It is the same prior lookup as ``runs_on``, on the protocol a search-only executor call speaks
+    (``executor_wire_protocol``): a Gemini hub subscription's executor model runs on ``google``, while
+    the agent hop's own native-tool facts stay on the Source protocol.
+    """
+
+    if source.supply_channel != "hub" or not credential_eligible(source):
+        return None
+    if not _serves(source, model_id):
+        return None
+    protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
+    return spec_for(source.vendor, protocol, model_id, tool)
+
+
 @dataclass(frozen=True)
 class HostedEvidence:
     """A reader over the evidence store that applies the current wire stamp. Take one per resolution."""
@@ -132,6 +151,37 @@ class HostedEvidence:
 
     def unsupported(self, source: ModelHubSourceConfig, model_id: str, feature: EvidenceFeature) -> bool:
         return self.refusal(source, model_id, feature) is not None
+
+
+# The engine release that stops injecting AGY built-in function declarations into a search-only request.
+_ANTIGRAVITY_SEARCH_EXECUTOR_REVISION: Final = (8, 1, 28, 3)
+
+
+def _engine_supports_antigravity_search_executor(engine: str | None) -> bool:
+    if not engine:
+        return False
+    try:
+        return release_revision(engine) >= _ANTIGRAVITY_SEARCH_EXECUTOR_REVISION
+    except EngineManifestError:
+        return False
+
+
+def _executor_on_engine(source: ModelHubSourceConfig, model_id: str, evidence: HostedEvidence) -> bool:
+    """Whether the running engine can serve this Source executor without a wasted upstream rejection.
+
+    Before engine ``v8.1.28-3`` the AGY content profile adds built-in function declarations to a search-only
+    request, so an Antigravity source executor would always be rejected as mixed tools; do not offer it as one.
+    """
+
+    if not (
+        source.vendor.strip().lower() == "gemini"
+        and source.protocol == "openai_chat"
+        and source.kind == "subscription"
+    ):
+        return True
+    if executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) != "google":
+        return True
+    return _engine_supports_antigravity_search_executor(evidence.engine)
 
 
 # A provider's dated snapshot of a model id, as `claude-haiku-4-5-20251001` is of `claude-haiku-4-5`.
@@ -217,6 +267,8 @@ def executor_candidates(
     candidates: dict[str, ExecutorCandidate] = {}
     for source in _vibey_order(config):
         model_id = listed_executor_model(source, tool, spec_for=spec_for)
+        if model_id is not None and not _executor_on_engine(source, model_id, evidence):
+            model_id = None
         candidate = executor_candidate(source, model_id, tool, evidence=evidence, spec_for=spec_for) if model_id else None
         if candidate is not None:
             candidates[source.id] = candidate
@@ -311,13 +363,13 @@ def listed_executor_model(source: ModelHubSourceConfig, tool: str, *, spec_for: 
     of them run a given tool, so one that does not is passed over.
     """
 
-    # Google names a model inside its ``models/`` collection, the name a Gemini Source keeps; an entry is its id.
+    # Match bare ids while tolerating legacy/manual Google resource names.
     listed = {model.id.removeprefix("models/"): model.id for model in source.models if not model.retired}
     for entry in source_executor_models(source.vendor, source.protocol):
         snapshots = sorted(model for model in listed if _DATED_SNAPSHOT.fullmatch(model.removeprefix(entry)) and model != entry)
         bare = entry if entry in listed else snapshots[-1] if snapshots else None
         model_id = listed[bare] if bare is not None else None
-        if model_id is not None and runs_on(source, model_id, tool, spec_for=spec_for) is not None:
+        if model_id is not None and _executor_runs_on(source, model_id, tool, spec_for=spec_for) is not None:
             return model_id
     return None
 
@@ -334,7 +386,11 @@ def refused_executors(
     refused = []
     for source in _vibey_order(config):
         model_id = listed_executor_model(source, tool, spec_for=spec_for)
-        if model_id is not None and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call")):
+        if (
+            model_id is not None
+            and _executor_on_engine(source, model_id, evidence)
+            and evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call"))
+        ):
             refused.append(source)
     return tuple(refused)
 
@@ -351,7 +407,9 @@ def executor_candidate(
 
     if not any(model.id == model_id and not model.retired for model in source.models):
         return None
-    spec = runs_on(source, model_id, tool, spec_for=spec_for)
+    if not _executor_on_engine(source, model_id, evidence):
+        return None
+    spec = _executor_runs_on(source, model_id, tool, spec_for=spec_for)
     if spec is None or evidence.unsupported(source, model_id, EvidenceFeature.hosted(tool, "call")):
         return None
     return ExecutorCandidate(source, model_id, spec.declaration, tuple(spec.include), spec.price)
@@ -473,35 +531,79 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
     return source
 
 
+def _model_uses_own_source_google_search(model_id: str | None) -> bool:
+    """Whether this turn's model takes its Antigravity Source's own Google Search first.
+
+    Product scope (2026-12-17): every model an Antigravity subscription Source serves (Gemini and Claude alike).
+    Narrowing this to ``gemini-*`` is this one condition.
+    """
+
+    return bool(model_id and model_id.strip())
+
+
+def _own_source_google_executor(
+    candidates: tuple[ExecutorCandidate, ...], source_id: str | None, primary_model_id: str | None,
+) -> Optional[ExecutorCandidate]:
+    """The turn's own Source Google Search executor, or None for a Source that has none."""
+
+    if source_id is None or not _model_uses_own_source_google_search(primary_model_id):
+        return None
+    for candidate in candidates:
+        if (
+            candidate.source.id == source_id
+            and candidate.kind == "model"
+            and candidate.source.vendor.strip().lower() == "gemini"
+            and candidate.source.protocol == "openai_chat"
+            and candidate.source.kind == "subscription"
+            and (candidate.settings or {}).get("enabled", True)
+            and executor_wire_protocol(
+                candidate.source.vendor, candidate.source.protocol, candidate.source.kind, candidate.model_id,
+            ) == "google"
+        ):
+            return candidate
+    return None
+
+
 def freeze_turn_tools(
     config: ModelHubConfig, *, evidence: HostedEvidence, spec_for: SpecLookup, source_filter: bool = False,
-    rewrite: RewriteRunner | None = None,
+    rewrite: RewriteRunner | None = None, primary_source_id: str | None = None,
+    primary_model_id: str | None = None,
 ) -> TurnHostedTools:
     """What a Vibey turn's first resolution freezes (§3.4). With no image model, ``image_generate`` is not declared."""
 
     enabled = enabled_tools(config)
     images = image_choices(config, evidence=evidence).models if IMAGE_TOOL in enabled else ()
     tools = frozenset(tool for tool in enabled if tool != IMAGE_TOOL or images)
-    executors = {
-        tool: tuple(
+    search = hosted_tool_setting(config, "web_search")
+    filter_web = source_filter if rewrite is None else "web_search" in rewrite.config.tools
+    prefer_native = False if filter_web else search.prefer_native if SEARCH_SERVICES_ACTIVE else None
+    executors: dict[str, tuple[ExecutorSlot, ...]] = {}
+    for tool in tools:
+        if tool == IMAGE_TOOL:
+            continue
+        candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
+        preferred = (
+            _own_source_google_executor(candidates, primary_source_id, primary_model_id)
+            if tool == "web_search" and prefer_native
+            else None
+        )
+        if preferred is not None:
+            candidates = (preferred, *(candidate for candidate in candidates if candidate is not preferred))
+        executors[tool] = tuple(
             ExecutorSlot(
                 candidate.source.id, candidate.model_id, identity_digest(candidate.source),
                 kind=candidate.kind,
                 results=candidate.settings.get("results") if candidate.settings else None,
                 enabled=candidate.settings["enabled"] if candidate.settings else True,
                 label=candidate.source.display_name[:64] if SEARCH_SERVICES_ACTIVE and tool == "web_search" else "",
+                preferred=candidate is preferred,
             )
-            for candidate in executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
+            for candidate in candidates
         )
-        for tool in tools
-        if tool != IMAGE_TOOL
-    }
-    search = hosted_tool_setting(config, "web_search")
-    filter_web = source_filter if rewrite is None else "web_search" in rewrite.config.tools
     return TurnHostedTools(
         tools, executors, images,
         # Never disable native web search just because a different tool was selected.
-        prefer_native=False if filter_web else search.prefer_native if SEARCH_SERVICES_ACTIVE else None,
+        prefer_native=prefer_native,
         source_filter=source_filter or rewrite is not None, rewrite=rewrite,
     )
 

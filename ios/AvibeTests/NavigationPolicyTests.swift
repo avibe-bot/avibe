@@ -1,4 +1,5 @@
 import SwiftUI
+import UserNotifications
 import XCTest
 import WebKit
 @testable import Avibe
@@ -4589,6 +4590,10 @@ private final class NavigationTestBadgeCenter: AppBadgeCentering {
 private final class NavigationTestPushNotificationCenter:
     PushNotificationCentering
 {
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
+    }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         []
     }

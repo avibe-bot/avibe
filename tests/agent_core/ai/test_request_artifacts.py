@@ -405,31 +405,102 @@ async def test_a_turn_stopped_while_its_pending_write_runs_sends_nothing(store, 
     assert meta["id"] not in request_artifacts._ACTIVE
 
 
-async def test_a_final_write_queued_behind_other_work_survives_its_tasks_cancellation(store):
-    """Cancelling the task that awaits an ending does not cancel the queued write: it still runs, and the attempt
-    is out of ``_ACTIVE`` from the moment it ended."""
+async def test_task_cancellation_during_header_wait_cleanup_leaves_the_sent_request_unknown(store):
+    """Joining the driver's cancelled token waiter must not swallow cancellation of the driver itself."""
 
-    gate = threading.Event()
-    blocker: list[Any] = []
+    sent: list[httpx.Request] = []
+    joining, resume = asyncio.Event(), asyncio.Event()
 
-    def answer(_: httpx.Request) -> httpx.Response:
-        # Occupy the single worker so the ending's write has to queue behind it.
-        blocker.append(request_artifacts._worker().submit(gate.wait, 5))
+    class HoldHeaderCleanup(CancelToken):
+        async def wait(self) -> None:
+            try:
+                await super().wait()
+            finally:
+                if sent and not joining.is_set():
+                    joining.set()
+                    await resume.wait()
+
+    def answer(wire: httpx.Request) -> httpx.Response:
+        sent.append(wire)
         return httpx.Response(400, json=REFUSAL)
 
+    task = asyncio.create_task(_run(_direct_request("anthropic"), answer, store, cancel=HoldHeaderCleanup()))
+    try:
+        await asyncio.wait_for(joining.wait(), timeout=5)
+        assert task.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await _drain_worker()
+
+    (meta,) = _kept(store)
+    assert meta["state"] == "unknown" and meta["id"] not in request_artifacts._ACTIVE
+    assert (store.path(meta["id"]) / REQUEST_FILE).read_bytes() == sent[0].content
+
+
+@pytest.mark.parametrize("phase", ["queued", "writing"])
+async def test_a_final_write_queued_behind_other_work_survives_its_tasks_cancellation(store, monkeypatch, phase):
+    """After the failure is submitted, cancellation interrupts the caller but not the worker."""
+
+    held = _Held()
+    loop = asyncio.get_running_loop()
+    submitted = loop.create_future()
+    release_write = threading.Event()
+    writing = asyncio.Event()
+    sent: list[httpx.Request] = []
+    response = httpx.Response(400, json=REFUSAL)
+    failed, fail = request_artifacts.RequestAttempt.failed, store.fail
+
+    def observe_failed(attempt, **kwargs):
+        future = failed(attempt, **kwargs)
+        if attempt.store is store and future is not None:
+            submitted.set_result(future)
+        return future
+
+    def hold_write(artifact_id, outcome, capture):
+        loop.call_soon_threadsafe(writing.set)
+        if not release_write.wait(5):
+            raise TimeoutError("test did not release the final write")
+        return fail(artifact_id, outcome, capture)
+
+    monkeypatch.setattr(request_artifacts.RequestAttempt, "failed", observe_failed)
+    monkeypatch.setattr(store, "fail", hold_write)
+
+    def answer(wire: httpx.Request) -> httpx.Response:
+        sent.append(wire)
+        held.hold()
+        return response
+
     task = asyncio.create_task(_run(_direct_request("anthropic"), answer, store))
-    while not blocker or request_artifacts._worker()._work_queue.qsize() == 0:
-        await asyncio.sleep(0.005)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    (pending,) = _kept(store)
-    assert pending["id"] not in request_artifacts._ACTIVE
-    gate.set()
-    await _drain_worker()
+    try:
+        written = await asyncio.wait_for(submitted, timeout=5)
+        assert not held.blocker.done()
+        if phase == "writing":
+            held.gate.set()
+            await asyncio.wait_for(writing.wait(), timeout=5)
+        assert task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert not written.done()
+        (pending,) = _kept(store)
+        assert pending["id"] not in request_artifacts._ACTIVE
+    finally:
+        release_write.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await held.release()
 
     (meta,) = _kept(store)
     assert meta["state"] == "failed" and meta["outcome"]["http_status"] == 400
+    directory = store.path(meta["id"])
+    assert (directory / REQUEST_FILE).read_bytes() == sent[0].content
+    assert (directory / RESPONSE_FILE).read_bytes() == response.content
 
 
 class _PrefixThenReset(httpx.AsyncByteStream):

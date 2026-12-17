@@ -86,7 +86,7 @@ from core.agent_core.messages import (
     message_from_dict,
     text as text_block,
 )
-from core.agent_input import AgentInputMetadata
+from core.agent_input import AgentInputMetadata, recovered_steer_text
 from core.agent_session_context import session_model_settings, session_speed_for_context
 from core.services.agent_steering import (
     ActiveSteerTarget,
@@ -98,7 +98,9 @@ from core.services.agent_steering import (
 )
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
-from storage.agent_session_rows import is_bot_session
+from storage.agent_session_rows import is_bot_session, reserve_write_lock
+from core.im_reply import has_bound_room, recorded_send
+from modules.agents.vibey.reply import ReplyTool, receipt_result
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
@@ -130,7 +132,6 @@ from modules.agents.vibey.source_filter import (
     LOCAL_TOOL_HOOKS, RECOVERY_MARKER, LocalFilter, filter_local_tools, filters_jobs, interrupted_local_result,
 )
 from modules.agents.vibey.store import AdapterTranscriptStore
-from modules.agents.vibey.reply import ReplyTool, reply_key, sent_result
 from modules.agents.vibey.tools import ToolSuite, hosted_tools, local_tool_suite
 from modules.agents.base import AGENT_RUNTIME_TURN_KEY, AgentRequest, BaseAgent
 from modules.agents.catalog import display_name_for_backend
@@ -147,7 +148,6 @@ from storage.agent_transcript import (
     final_outcome,
     render_text,
     text_parts,
-    turn_reply_sent,
 )
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_events, agent_runs, agent_sessions, agents, message_deliveries, messages, session_turns
@@ -233,7 +233,6 @@ class _Run:
     errors: list[AgentError] = field(default_factory=list)
     final_row: Optional[str] = None
     tool_calls: dict[str, ToolCallBlock] = field(default_factory=dict)
-    reply_ready: dict[str, asyncio.Future[bool]] = field(default_factory=dict)
     tool_responses: dict[str, str] = field(default_factory=dict)
     # This run's committed responses by row id, for delivering them; released with the run.
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
@@ -255,8 +254,8 @@ class _Run:
     continuation_started_at: Optional[float] = None
     stop_requested: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
-    # When each tool call started (monotonic), for a proxied hosted call's duration.
-    tool_started: dict[str, float] = field(default_factory=dict)
+    # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
+    tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
     # Images the run's hosted calls generated, as (path, label), attached to its final reply.
     hosted_images: list[tuple[str, str]] = field(default_factory=list)
 
@@ -440,7 +439,8 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        self._start_agent(turn, cwd, environment, offer_reply=await asyncio.to_thread(self._offer_reply, session_id))
+        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, environment, offer_reply=offer_reply)
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
         )).state
@@ -480,7 +480,6 @@ class VibeyAgent(BaseAgent):
                     agent_input,
                     turn_id=turn.turn_id,
                     turn_inputs=resume_turn_inputs,
-                    reply_sent=await asyncio.to_thread(self._turn_reply_sent, session_id, turn.turn_id),
                     pending_inputs=await self._recovered_inputs(session_id),
                 )
                 if transcript_resume
@@ -581,10 +580,6 @@ class VibeyAgent(BaseAgent):
         """Whether the service is stopping under a run nobody asked to stop."""
         return not run.stop_requested and getattr(self.controller, "shutdown_requested", False) is True
 
-    def _turn_reply_sent(self, session_id: str, turn_id: str) -> bool:
-        with self._engine.connect() as conn:
-            return turn_reply_sent(conn, session_id, turn_id)
-
     def _resume_turn_inputs(self, session_id: str, source_turn_id: Any) -> tuple[int, ...]:
         """Committed inputs of the failed task, including steers across its retry ancestry."""
         if not isinstance(source_turn_id, str) or not source_turn_id:
@@ -671,12 +666,15 @@ class VibeyAgent(BaseAgent):
         # The native start records the request this Turn runs with, which a restart rerun keeps.
         if request.context.platform_specific is None:
             request.context.platform_specific = {}
+        handoff = request.input_metadata.handoff if request.input_metadata else None
         request.context.platform_specific["vibey_execution"] = {
             "agent_id": request.vibe_agent_id,
             "agent_name": request.vibe_agent_name,
             "model": request.vibe_agent_model,
             "reasoning_effort": request.vibe_agent_reasoning_effort,
             "system_prompt": request.vibe_agent_system_prompt,
+            # Acceptance spends the switch marker before the input enters the transcript.
+            **({"handoff": handoff} if handoff else {}),
         }
         self.bind_agent_session_id(request, session_id)
         mark_backend_dispatch_attempted(request.context)
@@ -1058,23 +1056,59 @@ class VibeyAgent(BaseAgent):
 
     async def _steer(self, run: _Run, request: SteerRequest) -> SteerResult:
         try:
-            message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
+            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
+            # A first binding can arrive after this Turn froze its tools and trust rule.
+            # Refuse before admission so the normal queue starts a fresh Turn instead.
+            if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
+                return steer_result(SteerOutcome.REFUSED, reason="reply_tool_unavailable")
             message = await self._render_input(
                 request.target_session_id, request.text, request.files, request.input_metadata
             )
         except Exception:
             logger.exception("Vibey could not prepare a steer for Session %s", request.target_session_id)
             return steer_result(SteerOutcome.REFUSED, reason="preparation_failed")
+
+        async def admit() -> bool:
+            from core.runtime_work import land_step, rearm_caught_cancellation
+
+            step, cancelled = await land_step(asyncio.to_thread(self._commit_steer_admission, request, message_id))
+            if cancelled:
+                rearm_caught_cancellation()
+            return step.result()
+
         async with run.steer_admission:
             if message_id in run.accepted_input_ids or (
-                run.agent is not None and await run.agent.steer(AgentInput(message_id, message))
+                run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit)
             ):
                 run.accepted_input_ids.add(message_id)
                 run.accepted_steers.add(request.attempt_id)
                 return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
         return steer_result(SteerOutcome.REFUSED, reason="run_closed")
+
+    def _commit_steer_admission(self, request: SteerRequest, message_id: str) -> bool:
+        """Win against any outstanding negative receipt before exposing the input.
+
+        The loop has reserved the queue slot. Persist the existing recovery
+        fence under the same writer as demotion; a second read alone would
+        still let a late negative strand the loop waiting for a missing row.
+        """
+        with self._engine.begin() as conn:
+            reserve_write_lock(conn)
+            leader = delivery_store.get_delivery(conn, message_id)
+            if (
+                not leader or leader["state"] != "steering"
+                or leader["current_attempt_id"] != request.attempt_id
+                or leader["session_id"] != request.target_session_id
+                or leader["current_target_turn_id"] != request.expected_logical_turn_id
+                or leader["current_expected_native_turn_id"] != request.expected_native_turn_id
+            ):
+                return False
+            return bool(delivery_store.mark_attempt_receipt_batch(
+                conn, leader_delivery_id=message_id, outcome="accepted",
+                receipt={"details": {"turn_id": request.expected_logical_turn_id}},
+            ))
 
     def reconciliation_steer_target(self, request: SteerReconcileRequest) -> ActiveSteerTarget:
         return ActiveSteerTarget(
@@ -1088,26 +1122,21 @@ class VibeyAgent(BaseAgent):
     async def reconcile_steer_attempt(self, request: SteerReconcileRequest, target: Any) -> SteerResult:
         """Evidence about a prior steer attempt, as the Codex and OpenCode reconcilers give it.
 
-        ACCEPTED when its row was consumed or the live run accepted it; UNKNOWN only
-        while this instance has the attempt's live call in flight (that call owns the
-        receipt); otherwise NOT_ACTIVE. A live call that starts after a NOT_ACTIVE finds
-        its attempt settled and refuses (``_steer``), and the Turn owner fences any late
-        receipt for an attempt it no longer has, so a second negative changes nothing.
+        A native id is published inside _held, after it installs the run and
+        before it clears it on exit. Only that exit (or a previous instance),
+        not absence from the adapter's set of calls, proves the run ended.
         """
-        message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
+        message_id, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
             return steer_result(SteerOutcome.ACCEPTED, turn_id=request.expected_logical_turn_id)
         run = self._run_for(request.target_session_id, request.expected_logical_turn_id)
-        if (
-            run is not None
-            and run.native_turn_id == request.expected_native_turn_id
-            and request.attempt_id in run.accepted_steers
-        ):
-            # The accepted steer is still queued in the live run that owns it.
-            return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
+        if run is not None and run.native_turn_id == request.expected_native_turn_id:
+            if request.attempt_id in run.accepted_steers:
+                return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
+            return steer_result(SteerOutcome.UNKNOWN, reason="turn_running")
         if request.attempt_id in self._steering:
             return steer_result(SteerOutcome.UNKNOWN, reason="in_progress")
-        return steer_result(SteerOutcome.NOT_ACTIVE, reason="no_live_call")
+        return steer_result(SteerOutcome.NOT_ACTIVE, reason="turn_ended")
 
     # --- one run ---------------------------------------------------------------
 
@@ -1141,7 +1170,7 @@ class VibeyAgent(BaseAgent):
                 # Every resolution names the Turn: the loop's later model calls run in their own tasks.
                 launch = await resolve_model_hub_launch(
                     self.controller, BACKEND, route.model, process_scope=scope, context=context,
-                    turn_id=turn.turn_id, speed=route.speed,
+                    turn_id=turn.turn_id, speed=route.speed, reasoning_effort=route.reasoning_effort,
                 )
             except Exception as error:
                 turn.refusal = launch_refusal_copy(self.controller, error)
@@ -1316,19 +1345,13 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
-    def _offer_reply(self, session_id: str) -> bool:
-        from core.bots import reply_while_working
-
-        with self._engine.connect() as conn:
-            return reply_while_working(conn, session_id)
-
     def _start_agent(
         self,
         turn: _Run,
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool = False,
+        offer_reply: bool,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
@@ -1346,7 +1369,7 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool = False,
+        offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
@@ -1388,25 +1411,11 @@ class VibeyAgent(BaseAgent):
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
         if offer_reply:
-            async def send(call: CallInstance, event: Reply) -> bool:
-                # Side turns/preview have no authority. The live turn's event
-                # consumer presents preceding narration before its reply lands.
+            def live() -> bool:
                 run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-                if run is None or run.request is not request or call.response_id not in run.reply_ready:
-                    return False
-                if not await run.reply_ready[call.response_id] or run.stop_requested or run.settled:
-                    return False
-                try:
-                    receipt = await emit_output(self.controller, request.context, event)
-                except Exception:
-                    # Local publication may fail *after* commit. Its row, not the
-                    # exception from SSE, says whether another send is owed.
-                    if await asyncio.to_thread(self._reply_stored, run.turn_id, call):
-                        return True
-                    raise
-                return receipt.delivered
+                return run is not None and run.request is request and not run.stop_requested and not run.settled
 
-            tools = (*tools, ReplyTool(send))
+            tools = (*tools, ReplyTool(self.controller, self._engine, session_id, live))
         agent.set_tools(tools)
         return agent
 
@@ -1518,7 +1527,9 @@ class VibeyAgent(BaseAgent):
         model = request.subagent_model or request.vibe_agent_model
         if not model:
             raise ValueError("request_preview_model_unset")
-        launch = await self.controller.model_hub_runtime.describe_vibey_request(model)
+        launch = await self.controller.model_hub_runtime.describe_vibey_request(
+            model, reasoning_effort=request.subagent_reasoning_effort or request.vibe_agent_reasoning_effort,
+        )
         selected = budgeted(selection_from_hop(launch.to_hop_resolution()))
 
         async def no_resolve() -> ModelSelection:
@@ -1531,7 +1542,8 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, environment, offer_reply=await asyncio.to_thread(self._offer_reply, session_id),
+            request, session_id, router, cwd, environment,
+            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         prepared = await self._prepare_prompt(
             agent, request, router, sections, files, environment, builtin_agent=builtin_agent, persist=False,
@@ -1548,53 +1560,68 @@ class VibeyAgent(BaseAgent):
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
-            # Release the tool even when the presentation consumer fails or is
-            # cancelled. Failure is not permission to send out of order.
-            presented = False
-            try:
-                # A response's native hosted calls show before the text that reads their results.
-                await self._emit_native_hosted(run, event.message_id)
-                await self.controller.message_dispatcher.publish_tool_projection(
-                    run.request.context, event.message_id, unhosted_only=True,
-                )
-                if event.final:
-                    # Delivered at the end of the run, which decides how the Turn settles.
-                    run.final_row = event.message_id
-                elif event.superseded:
-                    await self._emit_reply(run, event.message_id)
-                else:
-                    await self._emit_narration(run, event.message_id)
-                presented = True
-            finally:
-                ready = run.reply_ready.get(event.message_id)
-                if ready is not None and not ready.done():
-                    ready.set_result(presented)
+            # A response's native hosted calls show before the text that reads their results.
+            await self._emit_native_hosted(run, event.message_id)
+            await self.controller.message_dispatcher.publish_tool_projection(
+                run.request.context, event.message_id, unhosted_only=True,
+            )
+            if event.final:
+                # Delivered at the end of the run, which decides how the Turn settles.
+                run.final_row = event.message_id
+            elif event.superseded:
+                await self._emit_reply(run, event.message_id)
+            else:
+                await self._emit_narration(run, event.message_id)
         elif isinstance(event, ToolStarted):
-            if event.name == "reply":
-                return
-            run.tool_started[event.tool_call_id] = time.monotonic()
-            response_id = run.tool_responses.get(event.tool_call_id)
-            if response_id:
-                await self.controller.message_dispatcher.publish_tool_projection(
-                    run.request.context, response_id, call_id=event.tool_call_id,
-                    facts={"started_at": datetime.now(timezone.utc).isoformat()}, unhosted_only=True,
-                )
+            started_iso = event.started_at or datetime.now(timezone.utc).isoformat()
+            run.tool_started[event.tool_call_id] = (time.monotonic(), started_iso)
             await self._emit_tool_started(run, event)
-        elif isinstance(event, ToolFinished):
-            if (call := run.tool_calls.get(event.tool_call_id)) is not None and call.name == "reply":
-                return
-            started = run.tool_started.pop(event.tool_call_id, None)
-            duration = int((time.monotonic() - started) * 1000) if started is not None else None
             response_id = run.tool_responses.get(event.tool_call_id)
             if response_id:
-                await self.controller.message_dispatcher.publish_tool_projection(
-                    run.request.context, response_id, call_id=event.tool_call_id,
-                    facts={"duration_ms": duration, "ended_at": datetime.now(timezone.utc).isoformat()}, publish=False,
+                response_msg = run.responses.get(response_id)
+                persist_start = (
+                    response_msg is not None
+                    and response_msg.stop_reason in ("error", "aborted")
+                    and not event.started_at_committed
                 )
-            await self._emit_proxy_hosted(run, event, duration=duration)
+                if persist_start:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        facts={"started_at": started_iso}, unhosted_only=True,
+                    )
+                else:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        live_facts={"started_at": started_iso}, unhosted_only=True,
+                    )
+        elif isinstance(event, ToolFinished):
             call = run.tool_calls.get(event.tool_call_id)
-            if response_id and (call is None or call.name not in HOSTED_RESULT_TOOLS):
-                await self.controller.message_dispatcher.publish_tool_projection(run.request.context, response_id, call_id=event.tool_call_id)
+            started = run.tool_started.pop(event.tool_call_id, None)
+            started_mono, started_iso = started if started is not None else (None, None)
+            duration = int((time.monotonic() - started_mono) * 1000) if started_mono is not None else None
+            response_id = run.tool_responses.get(event.tool_call_id)
+            is_hosted = call is not None and call.name in HOSTED_RESULT_TOOLS
+            if event.display_facts_committed:
+                if is_hosted:
+                    await self._emit_proxy_hosted(run, event, duration=duration)
+                elif response_id:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                    )
+            else:
+                fallback_facts: dict[str, Any] = {
+                    "duration_ms": duration,
+                    "ended_at": datetime.now(timezone.utc).isoformat(),
+                }
+                if started_iso is not None:
+                    fallback_facts["started_at"] = started_iso
+                if is_hosted:
+                    await self._emit_proxy_hosted(run, event, duration=duration, extra_facts=fallback_facts)
+                elif response_id:
+                    await self.controller.message_dispatcher.publish_tool_projection(
+                        run.request.context, response_id, call_id=event.tool_call_id,
+                        facts=fallback_facts, publish=True,
+                    )
         elif isinstance(event, AgentError):
             run.errors.append(event)
         elif isinstance(event, RunEnded):
@@ -1834,8 +1861,12 @@ class VibeyAgent(BaseAgent):
 
     async def _recovered_inputs(self, session_id: str, *, turn_id: str | None = None) -> tuple[AgentInput, ...]:
         inputs = []
-        for message_id, text_value, files, delivery in await asyncio.to_thread(self._unconsumed_inputs, session_id, turn_id=turn_id):
-            message = await self._render_input(session_id, text_value, files, await self._input_metadata(delivery))
+        pending = await asyncio.to_thread(self._unconsumed_inputs, session_id, turn_id=turn_id)
+        for message_id, text_value, files, delivery, handoff in pending:
+            metadata = await self._input_metadata(delivery)
+            if handoff:
+                metadata = replace(metadata or AgentInputMetadata(), handoff=handoff)
+            message = await self._render_input(session_id, text_value, files, metadata)
             inputs.append(AgentInput(message_id, message))
         return tuple(inputs)
 
@@ -1909,10 +1940,8 @@ class VibeyAgent(BaseAgent):
             for owner, call in open_calls:
                 if call.name == "reply":
                     instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
-                    if self._reply_stored(owner_turn, instance):
-                        recorded[instance] = sent_result()
-                    else:
-                        recorded[instance] = ToolResult((TextBlock("No stored reply."),), is_error=True)
+                    if (receipt := recorded_send(self._engine, instance)) is not None:
+                        recorded[instance] = receipt_result(receipt)
                     continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
@@ -1985,8 +2014,8 @@ class VibeyAgent(BaseAgent):
                 store=self.store,
                 jobs=suite.jobs,
                 job_ids=job_ids,
-                recorded_results=recorded,
                 render_result=render_recovered,
+                recorded_results=recorded,
                 wait_running=wait_running,
             )
         for instance in legacy:
@@ -2002,18 +2031,6 @@ class VibeyAgent(BaseAgent):
                     run.request.context, owner.row_id, call_id=call.id,
                 )
         return True
-
-    def _reply_stored(self, turn_id: Optional[str], call: CallInstance) -> bool:
-        if not turn_id:
-            return False
-        # The Turn index bounds recovery even if an existing delivery override
-        # placed the receipt on a different surface from the model response.
-        with self._engine.connect() as conn:
-            return conn.execute(select(messages.c.id).where(
-                literal_column(MESSAGE_TURN_ID_SQL) == turn_id,
-                messages.c.native_message_id == f"agent-output:vibey:{reply_key(call)}",
-                messages.c.type == "result", messages.c.author == "agent",
-            ).limit(1)).scalar() is not None
 
     def _work_state(self, turn_id: Optional[str]) -> str:
         """Where the Turn owning an open call stands: ``open``, ``stopped``, or ``settled``.
@@ -2152,7 +2169,7 @@ class VibeyAgent(BaseAgent):
 
     def _unconsumed_inputs(
         self, session_id: str, *, turn_id: str | None = None,
-    ) -> list[tuple[str, str, list[FileAttachment], dict[str, Any]]]:
+    ) -> list[tuple[str, str, list[FileAttachment], dict[str, Any], str | None]]:
         """Inputs accepted into a ``vibey`` Turn but never consumed, in acceptance order.
 
         Only Turns this backend ran count, so history from an earlier backend of the
@@ -2167,8 +2184,10 @@ class VibeyAgent(BaseAgent):
             rows = conn.execute(
                 sql_text(
                     "select messages.id, messages.content_text, messages.content_json, "
+                    "case when messages.source = 'harness' and message_deliveries.turn_role = 'steer' "
+                    "then messages.metadata_json end as steer_metadata, "
                     "message_deliveries.id as delivery_id, message_deliveries.turn_role, "
-                    "session_turns.dispatch_text as turn_dispatch_text "
+                    "session_turns.dispatch_text as turn_dispatch_text, session_turns.start_receipt_json "
                     "from messages cross join message_deliveries "
                     "on message_deliveries.message_id = messages.id "
                     "cross join session_turns on session_turns.id = message_deliveries.turn_id "
@@ -2201,7 +2220,12 @@ class VibeyAgent(BaseAgent):
                     if row["turn_role"] == "initial" and row["turn_dispatch_text"]
                     else row["content_text"] or ""
                 )
-                inputs.append((row["id"], text_value, list(file_attachments_from_specs(specs) or ()), delivery))
+                if row["steer_metadata"]:
+                    text_value = recovered_steer_text(_json_object(row["steer_metadata"]), text_value)
+                handoff = None
+                if row["turn_role"] == "initial":
+                    handoff = delivery_store.recorded_execution(dict(row)).get("handoff")
+                inputs.append((row["id"], text_value, list(file_attachments_from_specs(specs) or ()), delivery, handoff))
         return inputs
 
     # --- rendering ---------------------------------------------------------------
@@ -2613,17 +2637,29 @@ class VibeyAgent(BaseAgent):
         for activity in activities:
             await self._emit_hosted(run, activity)
 
-    async def _emit_proxy_hosted(self, run: _Run, event: ToolFinished, *, duration: int | None = None) -> None:
+    async def _emit_proxy_hosted(
+        self,
+        run: _Run,
+        event: ToolFinished,
+        *,
+        duration: int | None = None,
+        extra_facts: dict[str, Any] | None = None,
+    ) -> None:
         """A proxied hosted call, once its result is committed: the record its executor returned."""
         call = run.tool_calls.get(event.tool_call_id)
         if call is None or call.name not in HOSTED_RESULT_TOOLS:
             return
+        response_id = run.tool_responses.get(call.id)
         try:
             result = await asyncio.to_thread(self._committed_tool_result, event.event_id)
         except Exception:
             logger.exception("Vibey could not read hosted result %s", event.event_id)
             result = None
         if result is None or result.hosted is None:
+            if response_id and extra_facts:
+                await self.controller.message_dispatcher.publish_tool_projection(
+                    run.request.context, response_id, call_id=call.id, facts=extra_facts, publish=False,
+                )
             # A hosted-named call that ended without a record (a plain error result):
             # it still shows, as the tool line its start would have drawn.
             await self._emit_tool_line(run, call.name, dict(call.arguments), call_id=call.id)
@@ -2633,16 +2669,19 @@ class VibeyAgent(BaseAgent):
             call, result.hosted, source_names=names.get, source_state=states.get if states is not None else None,
             duration_ms=duration,
         )
-        response_id = run.tool_responses.get(call.id)
         if response_id:
             source_ids = {
                 activity.source_id, activity.fallback_source_id,
                 *(attempt.source_id for attempt in activity.attempts or ()),
             } - {None}
-            await self.controller.message_dispatcher.publish_tool_projection(run.request.context, response_id, call_id=call.id, facts={
+            facts: dict[str, Any] = {
+                **(extra_facts or {}),
                 "source_names": {key: names[key] for key in source_ids if key in names},
                 "source_states": {key: states[key] for key in source_ids if key in states} if states is not None else None,
-            }, publish=False)
+            }
+            await self.controller.message_dispatcher.publish_tool_projection(
+                run.request.context, response_id, call_id=call.id, facts=facts, publish=False,
+            )
         await self._emit_hosted(run, activity)
 
     def _committed_tool_result(self, event_id: str) -> Optional[ToolResultMessage]:
@@ -2727,8 +2766,6 @@ class VibeyAgent(BaseAgent):
         if run is None:
             return
         run.responses[row_id] = message
-        if any(call.name == "reply" for call in message.tool_calls):
-            run.reply_ready[row_id] = asyncio.get_running_loop().create_future()
         if message.stop_reason not in {"error", "aborted"}:
             run.continuations = 0
             run.continuation_started_at = None
@@ -2888,13 +2925,17 @@ class VibeyAgent(BaseAgent):
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
 
-    def _attempt_leader_id(self, attempt_id: str) -> Optional[str]:
-        """The ``messages.id`` a steer attempt materializes as: its first Delivery."""
+    def _attempt_leader(self, attempt_id: str) -> tuple[Optional[str], bool]:
+        """The steer Message id and whether its first Delivery is a Bot IM input."""
         if not attempt_id:
-            return None
+            return None, False
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id)
-        return str(rows[0]["id"]) if rows else None
+        if not rows:
+            return None, False
+        # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
+        provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
+        return str(rows[0]["id"]), bool(provenance and provenance["platform_specific"].get("im_origin"))
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:

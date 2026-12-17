@@ -15,6 +15,7 @@ from core.handlers import vault_requests
 from storage import vault_service
 from storage.vault_crypto import Sealed
 from storage.vault_service import vault_grants, vault_requests as vault_requests_table
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, cli
 
 
@@ -75,7 +76,7 @@ def _seed_secret(
     if allowed_hosts:
         policy["allowed_hosts"] = list(allowed_hosts)
     with engine.begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name=name,
             sealed=_sealed(name),

@@ -8,6 +8,7 @@ from core.handlers import devices, mobile_health
 from core.mobile_health_contract import MobileError
 from storage.db import get_cached_sqlite_engine
 from storage.models import device_health_links
+from tests.fixtures.device_storage.released_health_days import seed_day
 from tests.test_mobile_health import (  # noqa: F401
     IDENTITY, channel_owner, clock, device_for, mobile_http, pair_device, store, upload_days, upload_payload,
 )
@@ -528,7 +529,9 @@ def _pending_released_signout(prepare_moved_device, legacy):
 
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('answer', ['same', 'other', 'old-cloud', 'offline'])
-def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare_moved_device, monkeypatch, legacy, answer):
+def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(
+    prepare_moved_device, tagged_device_seed, monkeypatch, legacy, answer,
+):
     from storage import device_health_owner_checks as checks
     from tests.test_device_health_service import connect, signed_phones, values
     from tests.test_instance_device_registry import mock_device_access
@@ -552,7 +555,7 @@ def test_deferred_signout_owner_proof_preserves_or_revokes_exact_pairing(prepare
         phones = signed_phones(config)
         successor, _ = phones.add('successor')
         connect(successor, phones.ctx, ['steps'])
-        day = '2026-11-18'
+        day = seed_day(tagged_device_seed('auth-personal-email' if legacy else 'auth-personal-subject'))
         item, = devices.health_read(phones.ctx, ['steps'], start=day, end=day)['metrics']['steps']['items']
         assert item['value'] == {'count': 987654321}
 
@@ -738,7 +741,8 @@ def test_unproven_owner_blocks_consumers_and_status_hides_metadata(prepare_moved
         devices.issue_paired_link(viewer, config.remote_access.vibe_cloud.instance_id, {'challenge': challenge})
         with pytest.raises(MobileError) as exc:
             if command == 'read':
-                devices.health_read(ctx, ['steps'], start='2026-11-17', end='2026-11-17')
+                day = old['days'][0]
+                devices.health_read(ctx, ['steps'], start=day, end=day)
             else:
                 devices.create_request(ctx, 'health.connect', {}, device=did)
         expected = ('device_unavailable', 409) if command == 'connect' else ('instance_eligibility_unavailable', 503)

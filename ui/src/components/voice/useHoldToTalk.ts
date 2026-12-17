@@ -8,8 +8,10 @@ import { appHoldStartMs, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
 import { isDesktopShell } from '../../lib/desktopShell';
 import {
+  watchNativeCompatibilityReady,
   hasNativeVoiceCapture,
   hasNativeVoiceHold,
+  isAndroidCompatibility,
   isAndroidNativeShell,
   nativeHapticImpact,
   nativeHapticNotify,
@@ -456,7 +458,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   // In the iOS App the App records the take (lib/nativeVoiceCapture): its audio session is set
   // up here, with nothing started (no microphone indicator), so a hold starts at once.
   useEffect(() => {
-    if (hasNativeVoiceCapture()) void nativeVoiceCapturePrepare();
+    const prepare = () => {
+      if (hasNativeVoiceCapture()) void nativeVoiceCapturePrepare();
+    };
+    return watchNativeCompatibilityReady(prepare);
   }, []);
 
   const [phase, setPhase] = useState<HoldPhase>('idle');
@@ -1098,6 +1103,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
     }
     setProgress(1);
+    if (isAndroidCompatibility() && !hasNativeVoiceCapture()) {
+      end('mic-failed');
+      return;
+    }
     if (availableRef.current === false) {
       end('unavailable');
       return;
@@ -1715,6 +1724,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const startLocked = useCallback(async () => {
     if (!desktopVoiceLock.allowed() || press.current || phaseRef.current !== 'idle') return;
     if (isAnyVoiceCaptureActive()) return;
+    if (isAndroidCompatibility() && !hasNativeVoiceCapture()) {
+      end('mic-failed');
+      return;
+    }
     if (availableRef.current === false) {
       end('unavailable');
       return;
@@ -2115,7 +2128,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // where a take may record: nothing about the microphone is asked before this account's yes.
     // When the start value is at or above `holdMs`, the microphone opens at recognition instead
     // of racing a second timer against `holdReached`.
-    if (!hasNativeVoiceCapture() && availableRef.current === true && voiceConsentForPress() === 'granted') {
+    if (!isAndroidCompatibility() && !hasNativeVoiceCapture() && availableRef.current === true && voiceConsentForPress() === 'granted') {
       const start = pressMicStart(event.pointerType);
       press.current.holdStart = start;
       if (start.ms < holdMs) {

@@ -14,6 +14,7 @@ import aiohttp
 import discord
 
 from .base import (
+    RoomNotBound,
     BaseIMClient,
     FileDownloadResult,
     MessageContext,
@@ -586,9 +587,18 @@ class DiscordBot(BaseIMClient):
         async def _impl() -> str:
             if not content:
                 raise ValueError("Discord send_message requires non-empty text")
-            target = await self._resolve_target(context)
+            exact = (context.platform_specific or {}).get("exact_room")
+            target = await self._resolve_target(context, thread_strict=True) if exact else await self._resolve_target(context)
             if target is None:
                 raise RuntimeError("Discord channel not found")
+            if exact:
+                if context.thread_id and str(target.parent_id) != context.channel_id:
+                    raise RoomNotBound("Discord thread does not belong to the addressed channel")
+                if context.platform_specific.get("is_dm"):
+                    if not isinstance(target, discord.DMChannel) or str(getattr(target.recipient, "id", "")) != context.user_id:
+                        raise RoomNotBound("Discord DM recipient mismatch")
+                elif not getattr(target, "guild", None) or not self._is_allowed_guild(str(target.guild.id)):
+                    raise RoomNotBound("Discord guild unavailable")
             # suppress_embeds at creation sets the persistent SUPPRESS_EMBEDS
             # flag, so later edit_message() content edits stay embed-free
             # without needing edit(suppress=True) (which requires Manage Messages).
@@ -1085,7 +1095,12 @@ class DiscordBot(BaseIMClient):
 
         # Determine if this is a DM
         is_dm = isinstance(channel, discord.DMChannel)
-        referenced_anchor_base = None if is_dm else await self._get_reply_anchor_base(
+        # An old Agent anchor does not address a Bot (nor does scheduled thread activity).
+        from core.message_context import bound_bot_handle
+
+        scope = MessageContext(str(message.author.id), channel_id, "discord", thread_id)
+        bot_room = not is_dm and await asyncio.to_thread(bound_bot_handle, scope, self.settings_manager)
+        referenced_anchor_base = None if is_dm or bot_room else await self._get_reply_anchor_base(
             channel_id,
             self._get_reference_message_id(message),
         )
@@ -1116,7 +1131,10 @@ class DiscordBot(BaseIMClient):
             )
 
         if effective_require_mention and not is_dm:
-            if isinstance(channel, discord.Thread):
+            if bot_room:
+                if not mentioned_bot:
+                    return
+            elif isinstance(channel, discord.Thread):
                 if not mentioned_bot and not self.is_scheduled_thread_active(channel_id, str(channel.id)):
                     return
             else:

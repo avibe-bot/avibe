@@ -117,9 +117,45 @@ def _verify_sidecar(path: Path, archive: ArchiveSpec) -> None:
         raise ReleaseGuardError(f"Model Hub engine checksum sidecar mismatch: {path.name}")
 
 
+def _verify_canonical_sidecar(path: Path, archive: ArchiveSpec) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ReleaseGuardError(f"missing Model Hub engine checksum: {path.name}")
+    try:
+        actual = path.read_bytes()
+    except OSError as exc:
+        raise ReleaseGuardError(f"cannot read Model Hub engine checksum: {path.name}") from exc
+    expected = f"{archive.sha256}  {archive.name}\n".encode("utf-8")
+    if actual != expected:
+        raise ReleaseGuardError(f"Model Hub engine checksum sidecar is not canonical: {path.name}")
+
+
+def verify_target_release_asset(manifest_path: Path, asset_dir: Path, target: str) -> ReleaseSpec:
+    """Verify one platform target's archive and canonical sidecar against the pinned manifest."""
+    spec = load_release_spec(manifest_path)
+    archive = spec.archive_for(target)
+    if archive is None:
+        raise ReleaseGuardError(f"unsupported Model Hub engine target: {target}")
+    if asset_dir.is_symlink() or not asset_dir.is_dir():
+        raise ReleaseGuardError("Model Hub engine asset directory is missing")
+    entries = list(asset_dir.iterdir())
+    if any(path.is_symlink() or not path.is_file() for path in entries):
+        raise ReleaseGuardError("Model Hub engine asset directory contains unsafe entries")
+    expected_names = {archive.name, f"{archive.name}.sha256"}
+    actual_names = {path.name for path in entries}
+    if actual_names != expected_names:
+        raise ReleaseGuardError(
+            f"Model Hub engine target asset set mismatch ({target}): "
+            f"missing={sorted(expected_names - actual_names)}, "
+            f"unexpected={sorted(actual_names - expected_names)}"
+        )
+    _verify_archive(asset_dir / archive.name, archive)
+    _verify_canonical_sidecar(asset_dir / f"{archive.name}.sha256", archive)
+    return spec
+
+
 def verify_release_assets(manifest_path: Path, asset_dir: Path) -> ReleaseSpec:
     spec = load_release_spec(manifest_path)
-    if not asset_dir.is_dir():
+    if asset_dir.is_symlink() or not asset_dir.is_dir():
         raise ReleaseGuardError("Model Hub engine asset directory is missing")
     entries = list(asset_dir.iterdir())
     if any(path.is_symlink() or not path.is_file() for path in entries):
@@ -360,8 +396,22 @@ def shipped_bundle_manifests(repo: Path, *, allow_inventory_outage: bool) -> Ite
         raise ReleaseGuardError(f"cannot read shipped bundle inventory: {exc}") from exc
 
 
-def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, output_dir: Path, *, repo: Path) -> list[str]:
-    """Union shipped bundles, the checkout's pin and live authenticated channel releases."""
+def plan_guarded_releases(
+    packaged_manifest: Path,
+    listed_dir: Path | None,
+    output_dir: Path,
+    *,
+    repo: Path,
+    single_manifest: bool = False,
+) -> list[str]:
+    """Union shipped bundles, the checkout's pin and live authenticated channel releases.
+
+    When ``single_manifest`` is True, validate and emit only ``packaged_manifest``
+    without scanning shipped release tags or ``listed_dir``.
+    """
+
+    if single_manifest and listed_dir is not None:
+        raise ReleaseGuardError("--single-manifest cannot be combined with --listed-dir")
 
     manifests: dict[str, bytes] = {}
 
@@ -370,15 +420,16 @@ def plan_guarded_releases(packaged_manifest: Path, listed_dir: Path | None, outp
             raise ReleaseGuardError(f"{spec.asset_release_tag} is pinned by two different manifests")
 
     include(load_release_spec(packaged_manifest))
-    for raw in set(shipped_bundle_manifests(repo, allow_inventory_outage=listed_dir is None)):
-        try:
-            include(engine_manifest.parse_release_manifest(raw))
-        except engine_manifest.EngineManifestError as exc:
-            raise ReleaseGuardError(str(exc)) from exc
-    if listed_dir is not None:
-        for path in sorted(listed_dir.glob("*.json")):
-            if path.is_file() and not path.is_symlink():
-                include(load_release_spec(path))
+    if not single_manifest:
+        for raw in set(shipped_bundle_manifests(repo, allow_inventory_outage=listed_dir is None)):
+            try:
+                include(engine_manifest.parse_release_manifest(raw))
+            except engine_manifest.EngineManifestError as exc:
+                raise ReleaseGuardError(str(exc)) from exc
+        if listed_dir is not None:
+            for path in sorted(listed_dir.glob("*.json")):
+                if path.is_file() and not path.is_symlink():
+                    include(load_release_spec(path))
     output_dir.mkdir(parents=True, exist_ok=True)
     for tag, manifest_bytes in manifests.items():
         (output_dir / f"{tag}.json").write_bytes(manifest_bytes)
@@ -431,15 +482,90 @@ def fetch_release_assets(manifest_path: Path, output_dir: Path) -> ReleaseSpec:
     return spec
 
 
-def fetch_upstream_assets(manifest_path: Path, output_dir: Path) -> ReleaseSpec:
+def assemble_source_assets(
+    manifest_path: Path,
+    input_dir: Path,
+    output_dir: Path,
+    *,
+    artifact_prefix: str = "",
+) -> ReleaseSpec:
+    """Assemble six isolated per-target artifact directories with the pinned manifest bytes."""
+    if (
+        not isinstance(artifact_prefix, str)
+        or "/" in artifact_prefix
+        or "\\" in artifact_prefix
+        or ".." in artifact_prefix
+        or artifact_prefix == "."
+    ):
+        raise ReleaseGuardError("Model Hub engine artifact prefix is invalid")
+    spec = load_release_spec(manifest_path)
+    if output_dir.is_symlink():
+        raise ReleaseGuardError("Model Hub engine output path is not a safe directory")
+    if output_dir.exists():
+        if not output_dir.is_dir() or any(output_dir.iterdir()):
+            raise ReleaseGuardError("Model Hub engine assembled output must be a fresh empty directory")
+    if input_dir.is_symlink() or not input_dir.is_dir():
+        raise ReleaseGuardError("Model Hub engine target input directory is missing")
+    entries = list(input_dir.iterdir())
+    if any(path.is_symlink() or not path.is_dir() for path in entries):
+        raise ReleaseGuardError("Model Hub engine target input directory contains unsafe entries")
+    expected_dirs = {f"{artifact_prefix}{archive.platform}": archive for archive in spec.archives}
+    actual_names = {path.name for path in entries}
+    if actual_names != set(expected_dirs):
+        raise ReleaseGuardError(
+            "Model Hub engine target artifact directory mismatch: "
+            f"missing={sorted(set(expected_dirs) - actual_names)}, "
+            f"unexpected={sorted(actual_names - set(expected_dirs))}"
+        )
+    for dir_name, archive in sorted(expected_dirs.items()):
+        verify_target_release_asset(manifest_path, input_dir / dir_name, archive.platform)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}-", dir=output_dir.parent))
     try:
-        from scripts.build_model_hub_engine import build_source_release
+        for dir_name, archive in sorted(expected_dirs.items()):
+            target_dir = input_dir / dir_name
+            shutil.copyfile(target_dir / archive.name, staging / archive.name)
+            shutil.copyfile(target_dir / f"{archive.name}.sha256", staging / f"{archive.name}.sha256")
+        (staging / engine_manifest.MANIFEST_ASSET_NAME).write_bytes(spec.manifest_bytes)
+        verify_release_assets(manifest_path, staging)
+        if output_dir.exists():
+            output_dir.rmdir()
+        staging.replace(output_dir)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging)
+    return spec
+
+
+def fetch_upstream_assets(
+    manifest_path: Path,
+    output_dir: Path,
+    *,
+    target: str | None = None,
+) -> ReleaseSpec:
+    if output_dir.is_symlink():
+        raise ReleaseGuardError("Model Hub engine output path is not a safe directory")
+    try:
+        from scripts.build_model_hub_engine import BuildError, build_source_release
     except ModuleNotFoundError as exc:
         if exc.name != "scripts":
             raise
-        from build_model_hub_engine import build_source_release
+        from build_model_hub_engine import BuildError, build_source_release
 
-    generated_manifest = build_source_release(manifest_path, output_dir)
+    if target is not None:
+        spec = load_release_spec(manifest_path)
+        if spec.archive_for(target) is None:
+            raise ReleaseGuardError(f"unsupported Model Hub engine target: {target}")
+        try:
+            build_source_release(manifest_path, output_dir, target=target)
+        except BuildError as exc:
+            raise ReleaseGuardError(str(exc)) from exc
+        return verify_target_release_asset(manifest_path, output_dir, target)
+
+    try:
+        generated_manifest = build_source_release(manifest_path, output_dir)
+    except BuildError as exc:
+        raise ReleaseGuardError(str(exc)) from exc
     return load_release_spec(generated_manifest)
 
 
@@ -454,6 +580,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Build patched source assets for initial Avibe release publication.",
     )
     fetch_source.add_argument("--output-dir", type=Path, required=True)
+    fetch_source.add_argument(
+        "--target",
+        default=None,
+        help="Build and verify only one platform target instead of all six.",
+    )
+    assemble_source = subparsers.add_parser(
+        "assemble-source",
+        help="Assemble six per-target artifact directories with the pinned manifest and verify all 13 assets.",
+    )
+    assemble_source.add_argument("--input-dir", type=Path, required=True)
+    assemble_source.add_argument("--output-dir", type=Path, required=True)
+    assemble_source.add_argument(
+        "--artifact-prefix",
+        required=True,
+        help="Exact per-platform artifact directory name prefix before <platform>.",
+    )
     verify = subparsers.add_parser("verify", help="Verify a materialized release directory.")
     verify.add_argument("--asset-dir", type=Path, required=True)
     subparsers.add_parser(
@@ -475,7 +617,13 @@ def _build_parser() -> argparse.ArgumentParser:
     plan = subparsers.add_parser(
         "plan", help="Collect manifests for shipped bundles and live channel releases.",
     )
-    plan.add_argument("--listed-dir", type=Path)
+    plan_scope = plan.add_mutually_exclusive_group()
+    plan_scope.add_argument("--listed-dir", type=Path)
+    plan_scope.add_argument(
+        "--single-manifest",
+        action="store_true",
+        help="Validate and emit only --manifest without scanning shipped tags or channel listings.",
+    )
     plan.add_argument("--output-dir", type=Path, required=True)
     return parser
 
@@ -486,14 +634,40 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "fetch":
             spec = fetch_release_assets(args.manifest, args.output_dir)
         elif args.command == "fetch-source":
-            spec = fetch_upstream_assets(args.manifest, args.output_dir)
+            spec = fetch_upstream_assets(args.manifest, args.output_dir, target=args.target)
+            if args.target is not None:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "version": spec.version,
+                            "asset_release_tag": spec.asset_release_tag,
+                            "target": args.target,
+                            "asset_count": 2,
+                        }
+                    )
+                )
+                return 0
+        elif args.command == "assemble-source":
+            spec = assemble_source_assets(
+                args.manifest,
+                args.input_dir,
+                args.output_dir,
+                artifact_prefix=args.artifact_prefix,
+            )
         elif args.command == "publish-draft":
             spec = publish_draft_release(args.manifest, args.asset_dir, repository=args.repo)
         elif args.command == "go-version":
             print(manifest_go_version(args.manifest))
             return 0
         elif args.command == "plan":
-            tags = plan_guarded_releases(args.manifest, args.listed_dir, args.output_dir, repo=REPO_ROOT)
+            tags = plan_guarded_releases(
+                args.manifest,
+                args.listed_dir,
+                args.output_dir,
+                repo=REPO_ROOT,
+                single_manifest=args.single_manifest,
+            )
             print(json.dumps({"ok": True, "releases": tags}))
             return 0
         elif args.command == "guard":

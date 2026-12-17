@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 from .base import (
+    SendRejected,
     BaseIMClient,
     FileDownloadResult,
     FileAttachment,
@@ -328,7 +329,7 @@ class FeishuBot(BaseIMClient):
             reason = f"code: {result.get('code')}, msg: {result.get('msg')}"
             if self.config.app_secret:
                 reason = reason.replace(self.config.app_secret, "***")
-            raise RuntimeError(f"obtain self tenant access token failed, {reason}")
+            raise SendRejected(f"obtain self tenant access token failed, {reason}")
         # Used until 10 minutes before it expires, and never past the lifetime
         # Feishu gave it; a reply without a lifetime is used for this call only.
         expire = result.get("expire")
@@ -497,7 +498,7 @@ class FeishuBot(BaseIMClient):
                 response.code,
                 response.msg,
             )
-            raise RuntimeError(f"Feishu send_message failed: {response.msg}")
+            raise SendRejected(f"Feishu send_message failed: {response.msg}")
 
         message_id = response.data.get("message_id")
         # Post-send bookkeeping must not destroy the delivered message id
@@ -528,7 +529,7 @@ class FeishuBot(BaseIMClient):
                 response.code,
                 response.msg,
             )
-            raise RuntimeError(f"Feishu reply failed: {response.msg}")
+            raise SendRejected(f"Feishu reply failed: {response.msg}")
         return response.data.get("message_id")
 
     def _build_card_json(

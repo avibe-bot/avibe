@@ -67,7 +67,6 @@ function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
     const handler = handlers[key] ?? handlers[key.split('?')[0]];  // The model query reads the same status.
     if (handler) return handler(init);
     if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
-    if (path === '/api/settings/experimental/bot-replies') return answer({ enabled: false });
     if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
     if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
     return answer({ ok: false, error: 'unexpected' }, 500);
@@ -123,7 +122,10 @@ describe('voice hardware settings', () => {
     routeApi({ [`GET ${BASE}`]: () => answer(installed({ enabled: false, paired: true, binding })) });
     await renderPage('owner', 'en', '/settings/experimental');
     const row = await screen.findByRole('link', { name: /Voice hardware/ });
-    expect(within(row).getByText('On')).toBeTruthy();
+    const badge = within(row).getByText('On');
+    expect(within(row).getAllByText('On')).toEqual([badge]);
+    const copy = en.settings.experimental.voicebox;
+    expect(screen.getByRole('link', { name: `${copy.title}On${copy.summary}`, exact: true })).toBe(row);
     expect(within(row).queryByRole('switch')).toBeNull();
     expect(calls().filter((call) => call.includes('voicebox'))).toEqual([`GET ${BASE}`]);
   });
@@ -133,7 +135,6 @@ describe('voice hardware settings', () => {
     apiFetch.mockImplementation(async (path: string) => {
       if (path === BASE) return new Promise<Response>((resolve) => { settleVoicebox = resolve; });
       if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
-      if (path === '/api/settings/experimental/bot-replies') return answer({ enabled: false });
       if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
       return answer({ ok: false, error: 'unexpected' }, 500);

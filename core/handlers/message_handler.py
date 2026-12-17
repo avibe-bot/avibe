@@ -6,13 +6,14 @@ import inspect
 from dataclasses import replace
 from typing import Any, List, Optional, Tuple
 
+from config.v2_settings import BotRoute
 from core.audio_asr import (
     AudioTranscript,
     append_audio_transcripts_to_message,
     format_audio_transcript_echo,
 )
 from core.agent_input import AgentInputMetadata, harness_hints, harness_label, is_voice_input, is_workbench_owner
-from core.input_source import source_label
+from core.input_source import IM_PLATFORMS, source_label
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
     emit_backend_failure,
@@ -23,6 +24,8 @@ from core.delivery_target import routed_delivery_context
 from core.message_output import HARNESS_PROMPT_ECHO_SPEC_KEY
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.message_context import (
+    bound_bot_handle,
+    implicit_scheduled_agent,
     resolve_context_platform,
     resolve_context_thread_id,
 )
@@ -73,6 +76,9 @@ class MessageHandler(BaseHandler):
     def __init__(self, controller):
         """Initialize with reference to main controller"""
         super().__init__(controller)
+        from .im_delivery import ChannelNames
+
+        self._channel_names = ChannelNames()
         self.session_manager = controller.session_manager
         self.session_handler = None  # Will be set after creation
         self.receiver_tasks = controller.receiver_tasks
@@ -212,6 +218,21 @@ class MessageHandler(BaseHandler):
                 and self._is_duplicate_human_delivery(context)
             ):
                 return None
+
+            if (not durable_delivery_owned and (is_human or implicit_scheduled_agent(context))
+                    and resolve_context_platform(context) not in {"", "avibe"}):
+                handle = await asyncio.to_thread(bound_bot_handle, context, self._get_settings_manager(context))
+                if handle:
+                    if not durable_ingress_enabled or not context.message_id:
+                        raise BotRoute("bot_route")
+                    if control_message.strip().lower() in {"stop", "/stop"} or (not message.strip() and not context.files):
+                        return None
+                    try:
+                        await self._deliver_bot_input(context, handle, message)
+                    except Exception:
+                        # Even a failed admission must never emit an Agent error into this room.
+                        logger.exception("Failed to deliver IM input to Bot %s", handle)
+                    return None
 
             # If message is empty AND no files attached (e.g., user just @mentioned bot without text),
             # trigger the /start command instead of sending empty message to agent
@@ -806,7 +827,10 @@ class MessageHandler(BaseHandler):
                 self._stage_harness_prompt_echo(context, control_message)
 
             user_message = self._get_user_message(context, message)
-            audio_transcripts = await self._transcribe_audio_attachments(context, processed_files or [])
+            # Bot IM audio was transcribed before admission, inside the sender's quote.
+            audio_transcripts = [] if payload.get("im_origin") else await self._transcribe_audio_attachments(
+                context, processed_files or []
+            )
             if audio_transcripts:
                 message = append_audio_transcripts_to_message(message, audio_transcripts)
                 user_message = append_audio_transcripts_to_message(user_message, audio_transcripts)
@@ -918,6 +942,9 @@ class MessageHandler(BaseHandler):
                 if request.ack_message_id:
                     await self._delete_ack(context.channel_id, request)
             return None
+        except BotRoute:
+            logger.info("Skipping Agent dispatch for Bot-bound IM scope on %s", resolve_context_platform(context))
+            return None if is_human else BotRoute.agent_required
         except Exception as e:
             logger.error(f"Error processing user message: {e}", exc_info=True)
             # Clean up reaction on any exception
@@ -1096,6 +1123,49 @@ class MessageHandler(BaseHandler):
             logger.debug("Could not resolve whether Vibey can run", exc_info=True)
             return False
 
+    async def _input_names(self, context: MessageContext) -> tuple[str, str | None]:
+        sender = await self._input_user_name(context)
+        platform = resolve_context_platform(context)
+        clients = getattr(self.controller, "im_clients", None)
+        # Don't let the primary transport answer a different platform's lookup.
+        client = clients.get(platform) if isinstance(clients, dict) else self._get_im_client(context)
+        return sender, await self._channel_names.lookup(client, context)
+
+    async def _deliver_bot_input(self, context: MessageContext, handle: str, message: str) -> None:
+        from core.bots import bot_directory
+        from core.runtime_work import land_step
+        from .im_delivery import reserve_bot_input
+
+        manager = self.controller.session_turns
+        sender, channel = await self._input_names(context)
+        batch = await self._materialize_file_attachments(context, str(bot_directory(handle))) if context.files else None
+        lease = batch.lease if batch else None
+        try:
+            files = list(batch.attachments) if batch else []
+            if batch:
+                message = self._append_attachment_errors(message, list(batch.display_errors))
+                transcripts = await self._transcribe_audio_attachments(context, files)
+                message = append_audio_transcripts_to_message(message, transcripts)
+            # Don't release downloaded files while the writer can still commit their tokens.
+            step, cancelled = await land_step(asyncio.to_thread(
+                reserve_bot_input, context, handle, message, sender, files, channel_name=channel,
+            ))
+            row = step.result()
+            if row and lease:
+                lease.adopt()
+            if cancelled:
+                raise asyncio.CancelledError
+            if not row:
+                return
+        finally:
+            if lease:
+                lease.release()
+        # Let the manager build its Avibe execution context from the permanent Session.
+        request = manager._request_from_delivery(row, has_attachments=bool(files))
+        execution = await asyncio.to_thread(manager._delivery_context, row["session_id"])
+        result = await manager.deliver(request, context=execution)
+        await self._report_im_admission(context, result, row["session_id"])
+
     async def _admit_human_delivery(
         self,
         *,
@@ -1135,11 +1205,13 @@ class MessageHandler(BaseHandler):
             admit_input,
         )
         from core.session_turns import DeliveryRequest
-        from storage import message_deliveries, media_service, messages_service
+        from storage import message_deliveries, messages_service
         from storage.agent_session_rows import reserve_write_lock
         from storage.db import get_cached_sqlite_engine
+        from core.im_input import im_address, im_origin
+        from .im_delivery import register_im_files
 
-        author_name = await self._input_user_name(context)
+        author_name, channel = await self._input_names(context)
         scope_id = None
         request = None
         duplicate_delivery_id = None
@@ -1171,32 +1243,7 @@ class MessageHandler(BaseHandler):
                         duplicate_delivery_id = str(existing["id"])
 
                 if duplicate_delivery_id is None:
-                    attachment_refs: list[dict[str, Any]] = []
-                    for attachment in processed_files:
-                        if not attachment.local_path:
-                            continue
-                        token = media_service.register(
-                            conn,
-                            scope_id=scope_id,
-                            session_id=session_id,
-                            kind=(
-                                "image"
-                                if str(attachment.mimetype or "").startswith("image/")
-                                else "file"
-                            ),
-                            source="im_inbound",
-                            local_path=attachment.local_path,
-                            file_name=attachment.name,
-                            content_type=attachment.mimetype,
-                        )
-                        attachment_refs.append(
-                            {
-                                "token": token,
-                                "name": attachment.name,
-                                "mimetype": attachment.mimetype,
-                                "size": attachment.size,
-                            }
-                        )
+                    attachment_refs = register_im_files(conn, session_id, scope_id, processed_files)
 
                     if not message_deliveries.has_substantive_input(
                         dispatch_text,
@@ -1206,6 +1253,15 @@ class MessageHandler(BaseHandler):
                             "Message contains no deliverable text or attachment"
                         )
 
+                    # Host-only admission context, not client metadata or Harness authority.
+                    # Quick-reply echoes and legacy inputs can lack a native message ID.
+                    if platform in IM_PLATFORMS and native_message_id:
+                        origin = im_origin(
+                            conn, context, im_address(context), sender_name=author_name,
+                            channel_name=channel, text=display_text,
+                        )
+                        if origin:
+                            admission_context = {**admission_context, "im_origin": origin}
                     content = {"text": display_text}
                     if attachment_refs:
                         content["attachments"] = attachment_refs
@@ -1301,6 +1357,10 @@ class MessageHandler(BaseHandler):
             attachment_lease.adopt()
             attachment_lease.release()
         result = await manager.deliver(request, context=context)
+        await self._report_im_admission(context, result, session_id)
+        return True
+
+    async def _report_im_admission(self, context: MessageContext, result: Any, session_id: str) -> None:
         payload = dict(context.platform_specific or {})
         payload["delivery_id"] = result.delivery_id
         context.platform_specific = payload
@@ -1318,7 +1378,6 @@ class MessageHandler(BaseHandler):
         # stops, so without a receipt the user sees nothing at all for every
         # message sent while a turn is running.
         await self._ack_delivery_admission(context, result)
-        return True
 
     @staticmethod
     def _reaction_target(context: MessageContext) -> Optional[str]:
@@ -1395,10 +1454,16 @@ class MessageHandler(BaseHandler):
             from storage import message_deliveries, messages_service
             from storage.db import get_cached_sqlite_engine
             from core.message_mirror import scope_id_for_context
+            from core.im_input import bot_im_identity
 
             scope_id = scope_id_for_context(context)
 
             with get_cached_sqlite_engine().connect() as conn:
+                if platform != "avibe":
+                    _, native_id = bot_im_identity(context)
+                    bot_key = message_deliveries.native_dedupe_key("avibe", native_id)
+                    if bot_key and message_deliveries.get_delivery_by_dedupe(conn, bot_key):
+                        return True
                 if messages_service.native_message_exists(
                     conn,
                     platform=platform,
@@ -1611,8 +1676,12 @@ class MessageHandler(BaseHandler):
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec))
-        metadata = (context.platform_specific or {}).get("message_metadata")
+        spec = context.platform_specific or {}
+        metadata = spec.get("message_metadata")
+        admission = spec.get("delivery_admission_context") or {}
+        origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
         return AgentInputMetadata(
+            im_origin=origin,
             user_id=context.user_id,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
@@ -1774,6 +1843,8 @@ class MessageHandler(BaseHandler):
                 await self.controller.agent_service.handle_message("claude", request)
 
             elif callback_data.startswith("quick_reply:"):
+                if await self._skip_bot_room(context):
+                    return
                 # Quick-reply button: treat the button text as a new user message
                 reply_text = callback_data[len("quick_reply:") :]
                 if reply_text:

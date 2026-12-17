@@ -873,8 +873,7 @@ def bundled_provider_vendors() -> Mapping[str, ProviderVendorOverlay]:
 def provider_overlay_entry(vendor: str, model_id: str) -> ProviderModelOverlay | None:
     """Return the first model family of ``vendor`` that matches ``model_id``.
 
-    Google names a model inside its ``models/`` collection (``models/gemini-4-argon``), the name a Gemini Source keeps;
-    a family matches the model's own id.
+    Match the bare id even for legacy/manual Google resource names (``models/gemini-4-argon``).
     """
 
     from core.handlers.model_hub.identifiers import normalized_model_id
@@ -959,6 +958,27 @@ def source_executor_models(vendor: str, protocol: str) -> tuple[str, ...]:
     return tuple(
         dict.fromkeys(model for name in prior_vendors(vendor, protocol) for model in provider_executor_models(name))
     )
+
+
+def executor_wire_protocol(vendor: str, protocol: str, kind: str, model_id: str) -> str:
+    """The wire protocol a Source model speaks when it runs a proxied search as the executor.
+
+    A Gemini hub subscription (Antigravity) is pinned to ``openai_chat`` for agent traffic, but its
+    account runs Google Search only on the search-only Gemini surface, and only on an executor model
+    the google overlay declares ``web_search`` for. Every other model keeps the Source protocol.
+    """
+
+    if vendor.strip().lower() != "gemini" or protocol != "openai_chat" or kind != "subscription":
+        return protocol
+    from core.handlers.model_hub.identifiers import normalized_model_id
+
+    bare = normalized_model_id(model_id).removeprefix("models/")
+    if not any(
+        bare == entry or (bare.startswith(entry) and re.fullmatch(r"-\d{8}", bare[len(entry):]))
+        for entry in provider_executor_models("gemini")
+    ):
+        return protocol
+    return "google" if hosted_tool_spec("gemini", "google", model_id, "web_search") is not None else protocol
 
 
 def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tuple[ImageModelSpec, ...]:

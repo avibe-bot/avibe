@@ -299,10 +299,33 @@ export type VaultSettings = {
   last_grant_ttl: VaultGrantDuration;
 };
 
+export type VaultPasskeyResetBlockedReason =
+  | 'not_owner'
+  | 'protected_items_exist'
+  | 'conversion_in_flight';
+
+export interface VaultPasskeyStatus {
+  configured: boolean;
+  protected_count: number;
+  can_reset: boolean;
+  reset_blocked_reason: VaultPasskeyResetBlockedReason | null;
+  is_owner: boolean;
+  legacy: boolean;
+}
+
+export interface VaultPasskeyResetResult {
+  ok: boolean;
+  reset?: boolean;
+  passkey?: VaultPasskeyStatus;
+  code?: string;
+  message?: string;
+}
+
 export type VaultSettingsResult = {
   ok: boolean;
   settings: VaultSettings;
   policy: VaultSessionPolicy;
+  passkey?: VaultPasskeyStatus;
   code?: string;
   message?: string;
 };

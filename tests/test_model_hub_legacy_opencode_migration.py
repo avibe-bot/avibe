@@ -102,6 +102,10 @@ def test_legacy_selected_models_preserve_sources_routes_and_order(tmp_path, prot
         hub["sources"].append(_source("src_unrelated01", "openai_chat", model_ids))
         agent["sources"]["order"].insert(0, "src_unrelated01")
     expected_sources = [v2_config.ModelHubSourceConfig.from_payload(s).to_payload() for s in hub["sources"]]
+    for expected in expected_sources:
+        # The released example had a server error without any target attribution.
+        assert expected["state"]["status"] == "cooldown"
+        expected["state"] = {"status": "standby", "retry_at": None, "detail_key": None}
     path, original = _write(tmp_path, payload)
 
     loaded = _assert_migrated(path, original)

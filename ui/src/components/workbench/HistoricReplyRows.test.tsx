@@ -1,4 +1,8 @@
 /** @vitest-environment jsdom */
+// Historic conversations written while the retired mid-Turn `reply` tool existed
+// contain both stored `result` rows (metadata.output_id starting "reply:") and
+// `tool_call` activity rows for `reply`. Both must keep rendering as ordinary rows
+// without errors and without the retired mid-task reply bubble label.
 import { createRef } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -13,11 +17,17 @@ import { ToastContext } from '../../context/ToastContext';
 import { WindowManagerProvider } from '../../context/WindowManagerProvider';
 import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 import { DENIED_INSTANCE_CAPABILITIES } from '../../lib/sessionInfo';
-import { isMidTurnReplyMessage } from '../../lib/chatMessageTypes';
 import type { Bot } from '../../lib/bots';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
-import { ChatHeaderBar, Transcript } from './ChatPage';
+import { ActivityChip } from './AgentActivityGroup';
+import { Transcript } from './ChatPage';
+
+// Isolate both native and fallback clipboard paths at their shared entry point.
+vi.mock('../../lib/utils', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../lib/utils')>(),
+  copyTextToClipboard: vi.fn(async () => true),
+}));
 
 const i18n = createInstance();
 void i18n.use(initReactI18next).init({
@@ -26,7 +36,7 @@ void i18n.use(initReactI18next).init({
   interpolation: { escapeValue: false },
 });
 
-const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
+const mainBot: Bot = {
   handle: 'main',
   display_name: '',
   avatar: { kind: 'mascot' },
@@ -35,8 +45,7 @@ const makeBot = (overrides: Partial<Bot> = {}): Bot => ({
   session_id: 'ses_main',
   builtin: true,
   hide_details: true,
-  ...overrides,
-});
+};
 
 const botSession: WorkbenchSession = {
   id: 'ses_main',
@@ -59,29 +68,6 @@ const botSession: WorkbenchSession = {
   updated_at: '2026-12-01T00:00:00Z',
   last_active_at: '2026-12-01T00:00:00Z',
   metadata: {},
-};
-
-const headerProps = {
-  agents: [],
-  defaultAgentName: 'vibey',
-  onPatch: () => {},
-  onBack: () => {},
-  showPageMode: false,
-  showPageBusy: false,
-  onToggleShowPage: () => {},
-  onPrepareShowPageLaunch: () => Promise.resolve(true),
-  annotation: {
-    state: null,
-    setIframe: () => {},
-    handleIframeLoad: () => {},
-    handleShortcutKeyDown: () => {},
-    enable: () => {},
-    disable: () => {},
-    setMode: () => {},
-  },
-  readOnlyReason: null,
-  canOpenShowPage: false,
-  canManageShowPage: false,
 };
 
 const authValue = {
@@ -128,20 +114,20 @@ const makeMessage = (overrides: Partial<WorkbenchMessage> = {}): WorkbenchMessag
   ...overrides,
 });
 
-function wrap(ui: React.ReactNode, bot = makeBot()) {
+function wrap(ui: React.ReactNode) {
   const botsState: BotsState = {
     enabled: true,
     canManage: true,
-    bots: [bot],
+    bots: [mainBot],
     loaded: true,
     listed: true,
-    mainBot: bot,
+    mainBot,
     limit: { count: 0, max: 8 },
     atLimit: false,
     statusBySession: {},
-    botForSession: (sessionId) => (sessionId === bot.session_id ? bot : undefined),
-    botForAgent: (name) => (name === bot.agent_name ? bot : undefined),
-    botForHandle: (handle) => (handle === bot.handle ? bot : undefined),
+    botForSession: (sessionId) => (sessionId === mainBot.session_id ? mainBot : undefined),
+    botForAgent: (name) => (name === mainBot.agent_name ? mainBot : undefined),
+    botForHandle: (handle) => (handle === mainBot.handle ? mainBot : undefined),
     displayName: (each) => each.display_name || 'Vibey',
     afterWrite: async () => undefined,
     holdOrder: () => () => undefined,
@@ -184,43 +170,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('Bot conversation menu after moving opt-in to global Experimental settings', () => {
-  it('omits any per-Bot Reply while working switch while keeping Hide details and destructive Reset conversation', () => {
-    wrap(
-      <ChatHeaderBar
-        {...headerProps}
-        session={botSession}
-        onOpenFind={() => {}}
-        onResetConversation={() => {}}
-      />,
-    );
-
-    fireEvent.click(screen.getAllByRole('button', { name: 'Session actions' })[0]);
-    const switches = screen.getAllByRole('switch');
-    expect(switches.map((el) => el.textContent)).toEqual(['Hide details']);
-    expect(screen.queryByRole('switch', { name: /Reply while working|中途回复/ })).toBeNull();
-    const resetButton = screen.getByRole('button', { name: 'Reset conversation' });
-    expect(resetButton.className.split(/\s+/)).toContain('text-pink-ink');
-  });
-});
-
-describe('temporary mid-Turn reply marker above Bot bubbles', () => {
-  it('matches only stored agent result rows whose metadata.output_id starts with reply:', () => {
-    expect(isMidTurnReplyMessage(makeMessage({ metadata: { output_id: 'reply:resp_1:call_1' } }))).toBe(true);
-    expect(isMidTurnReplyMessage(makeMessage({ metadata: {} }))).toBe(false);
-    expect(isMidTurnReplyMessage(makeMessage({ metadata: { output_id: 'terminal' } }))).toBe(false);
-    expect(isMidTurnReplyMessage(makeMessage({ metadata: { output_id: 'content:abc' } }))).toBe(false);
-    expect(isMidTurnReplyMessage(makeMessage({ type: 'notify', metadata: { output_id: 'reply:resp_1:call_1' } }))).toBe(false);
-    expect(isMidTurnReplyMessage(makeMessage({ author: 'user', type: 'user', metadata: { output_id: 'reply:resp_1:call_1' } }))).toBe(false);
-  });
-
+describe('historic rows from the retired mid-Turn reply tool', () => {
   it.each([
-    { lng: 'en', expected: 'mid-task reply' },
-    { lng: 'zh', expected: '中途回复' },
-  ])('renders the muted tag beside the Bot name above the bubble for stored reply: results ($lng) and omits it on ordinary finals', async ({ lng, expected }) => {
+    { lng: 'en', retiredLabel: 'mid-task reply' },
+    { lng: 'zh', retiredLabel: '中途回复' },
+  ])('renders a historic reply: result row as an ordinary Bot bubble without any mid-task tag ($lng)', async ({ lng, retiredLabel }) => {
     await i18n.changeLanguage(lng);
-    const midTurn = makeMessage({
-      id: 'msg_mid',
+    const historicReplyResult = makeMessage({
+      id: 'msg_historic_reply',
+      native_message_id: 'agent-output:vibey:reply:resp_1:call_1',
       text: 'Security review passed.',
       metadata: { author_backend: 'vibey', output_id: 'reply:resp_1:call_1' },
     });
@@ -234,7 +192,7 @@ describe('temporary mid-Turn reply marker above Bot bubbles', () => {
     followingTailRef.current = true;
     const { container } = wrap(
       <Transcript
-        messages={[midTurn, ordinaryFinal]}
+        messages={[historicReplyResult, ordinaryFinal]}
         session={botSession}
         agentDisplayName={null}
         working={false}
@@ -257,19 +215,60 @@ describe('temporary mid-Turn reply marker above Bot bubbles', () => {
       />,
     );
 
-    const midRow = container.querySelector('[data-message-id="msg_mid"]')!;
+    const historicRow = container.querySelector('[data-message-id="msg_historic_reply"]')!;
     const finalRow = container.querySelector('[data-message-id="msg_final"]')!;
 
-    const tag = midRow.querySelector('[data-mid-turn-reply-tag]');
-    expect(tag).not.toBeNull();
-    expect(tag?.textContent).toBe(expected);
-    // Tag lives in the identity head above the bubble, to the right of the Bot name.
-    const head = midRow.querySelector('[data-transcript-head]');
-    expect(head?.contains(tag)).toBe(true);
-    expect(head?.textContent).toContain('Vibey');
-    expect(head!.textContent!.indexOf('Vibey')).toBeLessThan(head!.textContent!.indexOf(expected));
+    expect(historicRow).not.toBeNull();
+    expect(historicRow.textContent).toContain('Vibey');
+    expect(historicRow.textContent).toContain('Security review passed.');
+    expect(historicRow.querySelector('[data-mid-turn-reply-tag]')).toBeNull();
+    expect(historicRow.textContent).not.toContain(retiredLabel);
 
+    expect(finalRow.textContent).toContain('The full checklist is ready.');
     expect(finalRow.querySelector('[data-mid-turn-reply-tag]')).toBeNull();
-    expect(finalRow.textContent).not.toContain(expected);
+  });
+
+  it('renders a historic reply tool_call activity row as an ordinary tool call without errors', () => {
+    const replyText = 'Security review passed.';
+    const rows = [
+      {
+        id: 'historic-reply-call',
+        kind: 'tool_call' as const,
+        text: `🔧 \`reply\` \`${JSON.stringify({ text: replyText })}\``,
+        created_at: '2026-12-03T12:00:00Z',
+        status: 'completed' as const,
+      },
+    ];
+    wrap(
+      <ActivityChip
+        group={{
+          id: 'completed-turn',
+          anchorMessageId: 'msg_final',
+          anchorPosition: 'before',
+          open: false,
+          status: 'done',
+          steps: 1,
+          durationMs: 1200,
+          rows,
+        }}
+        expanded
+        loading={false}
+        onToggleGroup={vi.fn()}
+        showToolCalls
+        onToggleTools={vi.fn()}
+      />,
+    );
+
+    const toolButton = screen.getByRole('button', { name: /reply/ });
+    expect(toolButton.getAttribute('aria-expanded')).toBe('false');
+    expect(toolButton.textContent).toContain('reply');
+    expect(toolButton.textContent).toContain(replyText);
+    expect(screen.queryByText('Parameters')).toBeNull();
+
+    fireEvent.click(toolButton);
+    expect(toolButton.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText('Parameters')).toBeTruthy();
+    expect(screen.getAllByText(replyText)).toHaveLength(2);
+    expect(document.querySelector('[data-mid-turn-reply-tag]')).toBeNull();
   });
 });

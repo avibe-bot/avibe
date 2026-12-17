@@ -346,6 +346,7 @@ async def resolve_model_hub_launch(
     config: Any = None,
     turn_id: Optional[str] = None,
     speed: Any = _CONTEXT_SPEED,
+    reasoning_effort: str | None = None,
 ) -> ModelHubLaunch:
     """``speed`` is the processing tier this resolution asks for (``"fast"``, or None for standard).
 
@@ -382,6 +383,7 @@ async def resolve_model_hub_launch(
                 process_scope=process_scope,
                 turn_id=turn_id,
                 **snapshot,
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 **({"speed": speed} if speed is not None else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
@@ -951,6 +953,7 @@ class ModelHubRuntimeRouter:
         requested_model: str,
         *,
         supply_channel: Literal["hub"] | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
@@ -963,6 +966,7 @@ class ModelHubRuntimeRouter:
                 now=now,
                 unavailable_source_ids=unavailable_source_ids,
                 supply_channel=supply_channel,
+                reasoning_effort=reasoning_effort,
                 live_recovery=live_recovery,
             )
         )
@@ -1028,9 +1032,16 @@ class ModelHubRuntimeRouter:
         hosted_tools: TurnHostedTools | None = None,
         request_scoped: bool | None = None,
         primary_identity: str | None = None,
+        routing_effort: str | None = None,
         speed: str | None = None,
     ) -> tuple[str, str]:
         if self.turn_gateway is not None:
+            if request_scoped is None:
+                request_scoped = backend in {"codex", "opencode"}
+            # Request-scoped handles use each request's wire effort, not
+            # a selection frozen when the shared process was launched.
+            if request_scoped:
+                routing_effort = None
             return await self.turn_gateway.endpoint(
                 backend,
                 process_scope=process_scope,
@@ -1040,12 +1051,9 @@ class ModelHubRuntimeRouter:
                 source_id=source_id,
                 via_mapping=via_mapping,
                 gateway_request_model_id=gateway_request_model_id,
-                request_scoped=(
-                    request_scoped
-                    if request_scoped is not None
-                    else backend in {"codex", "opencode"}
-                ),
+                request_scoped=request_scoped,
                 **({"primary_origin": primary_origin} if primary_origin is not None else {}),
+                **({"routing_effort": routing_effort} if routing_effort else {}),
                 **({"primary_identity": primary_identity} if primary_identity is not None else {}),
                 **({"hosted_tools": hosted_tools} if hosted_tools is not None else {}),
                 **({"speed": speed} if speed is not None else {}),
@@ -1189,6 +1197,7 @@ class ModelHubRuntimeRouter:
         process_scope: Optional[str],
         turn_id: Optional[str],
         listed_only: bool = False,
+        reasoning_effort: str | None = None,
     ) -> ModelHubError:
         view = None
         if listed_only:
@@ -1200,6 +1209,7 @@ class ModelHubRuntimeRouter:
             backend=backend,
             model_id=requested_model,
             config=view,
+            reasoning_effort=reasoning_effort,
         )
         turn_outcome = self.service._produce_no_candidate_terminal_outcome(
             config=projection_config,
@@ -1345,6 +1355,7 @@ class ModelHubRuntimeRouter:
     def _describe_launch(
         self, config: ModelHubConfig, backend: BackendName, requested_model: str,
         resolution: ModelHubTurnResolution,
+        reasoning_effort: str | None = None,
     ) -> ModelHubLaunch:
         """Route facts only, shared by production activation and read-only diagnostics."""
         source = resolution.source
@@ -1357,6 +1368,11 @@ class ModelHubRuntimeRouter:
             max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
         # Capability read only: the resolver already chose this exact Source and transport member.
         levels = route_metadata(resolution).get("family_efforts") if hub else None
+        if (levels and source.kind == "api_key" and requested_model == resolution.target_model
+                and reasoning_effort and reasoning_effort not in levels):
+            # A real bare endpoint can carry an unmatched native effort. Do
+            # not drop a saved choice just because no sibling encodes it.
+            levels = [*levels, reasoning_effort]
         return ModelHubLaunch(
             backend=backend, channel="hub" if hub else "native_cli",
             requested_model=requested_model, target_model=resolution.target_model,
@@ -1380,7 +1396,7 @@ class ModelHubRuntimeRouter:
             context_price_steps=(self.service.context_price_steps(resolution.target_model) if backend == "vibey" else ()),
         )
 
-    async def describe_vibey_request(self, requested_model: str) -> ModelHubLaunch:
+    async def describe_vibey_request(self, requested_model: str, *, reasoning_effort: str | None = None) -> ModelHubLaunch:
         """Describe current supply without activating a gateway, issuing credentials or emitting events.
 
         The inert address and token are explicit unbound placeholders for wire preparation, not credentials.
@@ -1390,11 +1406,14 @@ class ModelHubRuntimeRouter:
         if config.agents["vibey"].mode != "hub" or self.turn_gateway is None:
             raise ModelHubError("mapping_target_unavailable", status=409)
         requested_model = str(requested_model or "").strip()
-        config, resolution = await self._resolve_turn(config, "vibey", requested_model)
+        config, resolution = await self._resolve_turn(config, "vibey", requested_model, reasoning_effort=reasoning_effort)
         if resolution.source is None or resolution.source.supply_channel != "hub":
             raise ModelHubError("mapping_target_unavailable", status=409)
-        description = self._describe_launch(config, "vibey", requested_model, resolution)
-        frozen = await asyncio.to_thread(self.service.freeze_turn_hosted_tools, config)
+        description = self._describe_launch(config, "vibey", requested_model, resolution, reasoning_effort)
+        frozen = await asyncio.to_thread(
+            self.service.freeze_turn_hosted_tools, config,
+            primary_source_id=resolution.source.id, primary_model_id=resolution.target_model,
+        )
         hosted = await asyncio.to_thread(
             self.service.hosted_tools_for_hop, resolution.source, resolution.target_model, frozen,
         )
@@ -1412,6 +1431,7 @@ class ModelHubRuntimeRouter:
         turn_id: Optional[str] = None,
         config: ModelHubConfig | None = None,
         speed: Optional[str] = None,
+        reasoning_effort: str | None = None,
     ) -> ModelHubLaunch:
         """``speed`` is the processing tier this resolution asks for (``"fast"`` or None).
 
@@ -1432,6 +1452,7 @@ class ModelHubRuntimeRouter:
             config,
             backend,
             requested_model,
+            reasoning_effort=reasoning_effort,
         )
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
@@ -1443,11 +1464,12 @@ class ModelHubRuntimeRouter:
                 requested_model=requested_model,
                 process_scope=process_scope,
                 turn_id=turn_id,
+                reasoning_effort=reasoning_effort,
             )
 
         target_model = resolution.target_model
         source = resolution.source
-        description = self._describe_launch(config, backend, requested_model, resolution)
+        description = self._describe_launch(config, backend, requested_model, resolution, reasoning_effort)
         self._last_supply_state[(backend, requested_model)] = ("ok", None)
         if source.supply_channel == "native_cli":
             if self.service.revocations.list():
@@ -1456,12 +1478,15 @@ class ModelHubRuntimeRouter:
                 except ModelHubError:
                     # Native launch is independent; the durable journal retries later.
                     pass
+            retry_state = source.state_for(description.target_model)
             launch = replace(
                 description,
-                settlement_generation=self.service._reserve_settlement_generation(source.id, source=source),
+                settlement_generation=self.service._reserve_settlement_generation(
+                    source.id, source=source, model_id=description.target_model,
+                ),
                 # Selection already checked the deadline; hold the exact pause the
                 # native request can clear. This is not part of client reuse.
-                native_retry_state=source.state if source.state.status == "cooldown" else None,
+                native_retry_state=retry_state if retry_state.status == "cooldown" else None,
             )
             if self.turn_gateway is not None:
                 self.turn_gateway.correlation.begin_native_attempt(
@@ -1497,6 +1522,7 @@ class ModelHubRuntimeRouter:
                 )
                 frozen = await asyncio.to_thread(
                     self.service.freeze_turn_hosted_tools, config, session_id=session_id, turn_id=turn_id,
+                    primary_source_id=source.id, primary_model_id=target_model,
                 )
             hosted_tools = (
                 await asyncio.to_thread(self.service.hosted_tools_for_hop, source, target_model, frozen)
@@ -1524,6 +1550,7 @@ class ModelHubRuntimeRouter:
                 # The executor endpoint runs only what the turn froze.
                 hosted_tools=frozen,
                 speed=normalized_speed(speed),
+                routing_effort=reasoning_effort,
             )
             if self.turn_gateway is None:
                 prefix = await self._source_prefix(source.id)
@@ -1626,7 +1653,7 @@ class ModelHubRuntimeRouter:
             return
         await self.service.record_native_recovery(
             launch.source_id, launch.native_retry_state, launch.settlement_generation,
-            backend=cast(EventAgent, launch.backend), model_id=launch.requested_model,
+            backend=cast(EventAgent, launch.backend), model_id=launch.requested_model, target_model_id=launch.target_model,
         )
 
     async def record_native_failure(
@@ -1693,7 +1720,7 @@ class ModelHubRuntimeRouter:
             source,
             decision,
             backend=launch.backend,
-            model_id=launch.requested_model,
+            model_id=launch.requested_model, target_model_id=launch.target_model,
             settlement_generation=launch.settlement_generation,
         )
         setattr(context, _CONTEXT_FAILURE_RECORDED_ATTR, True)

@@ -42,7 +42,6 @@ from storage.agent_transcript import (
     _settled_result,
     call_instance_result,
     recovered_watch_ids,
-    turn_reply_sent,
 )
 from storage.db import create_sqlite_engine, dispose_cached_sqlite_engines
 from storage.migration_policy import classify_migration, declared_migration_epoch
@@ -450,8 +449,6 @@ def test_sql_skeleton_preserves_all_queried_json_extract_paths(tmp_path: Path) -
                         "json_extract(content_json, '$.message.tool_name'), "
                         "json_extract(content_json, '$.message.is_error'), "
                         "json_type(content_json, '$.message.is_error'), "
-                        "json_extract(content_json, '$.details.reply_sent'), "
-                        "json_type(content_json, '$.details.reply_sent'), "
                         "json_extract(content_json, '$.details.recovered'), "
                         "json_extract(content_json, '$.details.watch_id') "
                         "FROM agent_events ORDER BY context_seq"
@@ -459,13 +456,11 @@ def test_sql_skeleton_preserves_all_queried_json_extract_paths(tmp_path: Path) -
                 ).all()
                 return (
                     [tuple(r) for r in rows],
-                    turn_reply_sent(conn, "ses_pb", "turn_1"),
                     recovered_watch_ids(conn, "ses_pb", "turn_1"),
                 )
 
             before = _sql_snapshot()
-            assert before[1] is True
-            assert before[2] == ["w_42"]
+            assert before[1] == ["w_42"]
 
             _compact_event_row(conn, ev_reply["id"])
             _compact_event_row(conn, ev_rec["id"])

@@ -12,6 +12,14 @@ from .download_target import open_download_target
 logger = logging.getLogger(__name__)
 
 
+class SendRejected(RuntimeError):
+    """Definitive refusal, distinct from an ambiguous transport failure."""
+
+
+class RoomNotBound(SendRejected):
+    """Native destination does not match the enabled route."""
+
+
 # Data structures for platform-agnostic messaging
 @dataclass
 class FileAttachment:
@@ -188,9 +196,15 @@ class BaseIMClient(ABC):
         if not sessions or not channel_id or not thread_id:
             return False
         exact_checker = getattr(sessions, "is_thread_active_for_user", None)
-        if callable(exact_checker):
-            return bool(exact_checker("scheduled", channel_id, thread_id))
-        return False
+        if not callable(exact_checker) or not exact_checker("scheduled", channel_id, thread_id):
+            return False
+        # A scheduled Agent can keep its own thread open, never address a Bot
+        # on behalf of an unmentioned sender in Slack, Lark or Discord.
+        from core.message_context import bound_bot_handle
+
+        manager = getattr(self, "settings_manager", None)
+        room = MessageContext("", channel_id, getattr(manager, "platform", None), thread_id)
+        return not bound_bot_handle(room, manager)
 
     async def prepare_turn_context(self, context: MessageContext, source: str) -> MessageContext:
         """Allow IM adapters to adjust reply topology for a turn source.

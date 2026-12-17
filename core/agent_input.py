@@ -92,9 +92,63 @@ HARNESS_SOURCE_FIELDS = (
     "callback_mode",
     "no_reply",
     "suppress_report_hint",
+    "im_origin",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
+
+
+def im_dispatch_text(origin: Mapping[str, Any], text: str, *, batch: bool = False) -> str:
+    """Every line is quoted. Only a merged body needs its own attribution."""
+    prefix = f"<{origin['sender_id']}> " if batch else "> "
+    return prefix + "\n> ".join(text.splitlines())
+
+
+def recovered_steer_text(metadata: Mapping[str, Any], text: str) -> str:
+    """Accepted steers retain display text, not the Turn's dispatch copy.
+
+    A merged Message joins nonempty bodies with LF. Slice by the original
+    lengths, never by looking for a delimiter an author could type.
+    """
+    provenance = metadata.get("scheduled_provenance")
+    spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else None
+    sources = metadata.get("merged_harness_sources") or [spec]
+    origins = [source.get("im_origin") if isinstance(source, Mapping) else None for source in sources]
+    if not any(origins):
+        return text
+    if not all(isinstance(origin, Mapping) and origin for origin in origins):
+        # Incomplete attribution: quote the whole batch without guessing boundaries.
+        return "> " + "\n> ".join(text.splitlines())
+    parts = []
+    offset = 0
+    for origin in origins:
+        size = origin["body_chars"]
+        parts.append(im_dispatch_text(origin, text[offset : offset + size], batch=len(origins) > 1))
+        if size:
+            offset += size + 1
+    return "\n".join(parts)
+
+
+def im_name(value: Any) -> str:
+    """Untrusted display text cannot close a field, introduce a label or reorder the line."""
+    name = _token(value).translate(str.maketrans({'"': "'", "\\": "/", "=": ":", ";": ","}))
+    return "".join(char for char in name if unicodedata.category(char) != "Cf").strip()
+
+
+def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
+    # Native IDs are validated at admission. Never shorten a usable room address.
+    fields = ["IM", im["platform"], f"room={im['room']}"]
+    if channel := im_name(im.get("channel_name")):
+        fields.append(f'channel="{channel}"')
+    fields.append(f"message={im['message_id']}")
+    if im.get("is_reply"):
+        fields.append("in_reply=true")
+    if show_sender:
+        name = im_name(im.get("sender_name"))
+        quoted = f'"{name}"' if name else ""
+        fields.append(f"sender={quoted}<{im['sender_id']}>")
+    fields.append(f"role={im['role']}")
+    return " ".join(fields)
 
 
 def harness_source(spec: Mapping[str, Any]) -> str:
@@ -104,6 +158,9 @@ def harness_source(spec: Mapping[str, Any]) -> str:
     run's ``source_kind``), never from the text, so a prompt that quotes a user cannot
     pass for one. Every id and name is one sanitized line; a name is quoted.
     """
+    im = spec.get("im_origin")
+    if isinstance(im, Mapping):
+        return _im_label(im)
     trigger = _token(spec.get("task_trigger_kind"))
     run_id = _token(spec.get("task_execution_id"))
     definition = _token(spec.get("task_definition_id"))
@@ -260,26 +317,30 @@ class AgentInputMetadata:
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False
+    im_origin: Mapping[str, Any] | None = None
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
+        # A person's apparent system header always follows their real identity.
+        im_input = self.im_origin or (self.source or "").startswith("im:")
+        markers = (HARNESS_MARKER, "[IM ") if im_input else (HARNESS_MARKER,)
+        forged = not self.harness_source and text.lstrip().startswith(markers)
+        show_sender = forged or (not self.workbench_owner and getattr(config, "include_user_info", True))
         if self.harness_source:
             lines.append(f"{HARNESS_MARKER} {self.harness_source}]")
             lines.extend(f"[{hint}]" for hint in self.harness_hints)
+        elif self.im_origin:
+            lines.append(f"[{_im_label(self.im_origin, show_sender=show_sender)}]")
         if getattr(config, "include_time_info", True):
             current = now or datetime.now().astimezone()
             lines.append(f"[Now: {format_harness_time(current)}]")
-        # A person's input that begins like a Harness line names its sender even with the
-        # identity switch off, so the marker the system prompt explains cannot be forged.
-        forged = not self.harness_source and text.lstrip().startswith(HARNESS_MARKER)
-        show_sender = not self.workbench_owner and getattr(config, "include_user_info", True)
-        if self.user_id and (show_sender or forged):
+        if self.user_id and show_sender and not self.im_origin:
             user_id = sanitize_identity(self.user_id)
             name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
             lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
         # How to read the words, so no display switch hides it.
         if self.voice:
             lines.append(VOICE_INPUT_LINE)
-        if self.source is not None:
+        if self.source is not None and not self.im_origin:
             lines.append(f"[Source: {self.source}]")
         return "\n".join([*lines, text]) if lines else text

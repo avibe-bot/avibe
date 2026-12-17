@@ -1,3 +1,5 @@
+import type { InstancePin } from './manifest-trust';
+
 export interface Tab {
   id: number;
   title: string;
@@ -12,11 +14,14 @@ export interface Instance {
 }
 
 export interface InstanceRow extends Instance {
-  status: 'available' | 'unavailable' | 'connected' | 'identity-failed';
+  pin?: InstancePin;
+  confirmation?: string;
+  status: 'available' | 'unavailable' | 'connected' | 'identity-failed' | 'key-changed';
 }
 
 export interface Offer {
   requestId: string;
+  target?: string;
   instanceId: string;
   instanceName: string;
   origin: string;
@@ -37,7 +42,7 @@ export interface Snapshot {
   offers: Offer[];
   active?: Active;
   tabs: Tab[];
-  ended?: { reason: 'taken-back' | 'group-emptied'; active: Active };
+  ended?: { reason: 'taken-back' | 'group-emptied' | 'instance-ended' | 'connection-lost'; active: Active };
   tab?: Tab;
   issue?: 'tab-changed' | 'request-ended';
 }
@@ -45,14 +50,21 @@ export interface Snapshot {
 export type PopupCommand =
   | { type: 'snapshot'; windowId: number }
   | { type: 'sign-in' | 'sign-out' | 'not-now' | 'done' }
-  | { type: 'connect'; confirmed: Pick<Instance, 'id' | 'origin'>[] }
+  | { type: 'connect'; confirmed: Pick<InstanceRow, 'id' | 'origin' | 'pin'>[] }
+  | { type: 'confirm-key' | 'decline-key'; instanceId: string; confirmation: string }
   | { type: 'disconnect'; instanceId: string }
   | { type: 'decide'; offer: Offer; windowId: number; tab?: Tab }
   | { type: 'take-back'; holdId: string };
 
 export const isPending = (offer: Offer, now: number) => offer.expiresAt > now;
 
+export function needsReconnectHeading(state?: Snapshot): boolean {
+  if (!state?.account || !state.confirmedSetup || state.active || state.offers.length || state.ended) return false;
+  return state.instances.some((row) => row.status === 'key-changed') &&
+    !state.instances.some((row) => row.status === 'connected');
+}
+
 export function sameOffer(a: Offer, b: Offer) {
-  return a.requestId === b.requestId && a.instanceId === b.instanceId && a.instanceName === b.instanceName &&
+  return a.requestId === b.requestId && a.target === b.target && a.instanceId === b.instanceId && a.instanceName === b.instanceName &&
     a.origin === b.origin && a.expiresAt === b.expiresAt && a.agentName === b.agentName && a.chatTitle === b.chatTitle;
 }

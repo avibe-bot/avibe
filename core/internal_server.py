@@ -290,6 +290,42 @@ def create_app(
         body = await request.body()
         payload = await asyncio.to_thread(_json_object, body)
         arguments = payload.get("arguments")
+        if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
+                and arguments.get("action") in {"chat_stream", "voice_turn"}):
+            async def device_stream():
+                # One request owns all work. Backpressure is bounded and closing
+                # the response cancels the same host operation as ordinary IPC.
+                events = asyncio.Queue(maxsize=4)
+
+                async def produce():
+                    response = await handle_control_request(
+                        controller, payload, run_sync=_run_store_step, device_emit=events.put)
+                    await events.put({"event": "result", "result": response})
+
+                operation = asyncio.create_task(produce())
+                pending_event = None
+                try:
+                    while True:
+                        pending_event = asyncio.create_task(events.get())
+                        await asyncio.wait({operation, pending_event}, return_when=asyncio.FIRST_COMPLETED)
+                        if not pending_event.done():
+                            # An unexpected producer failure ends the response,
+                            # rather than leaving its reader waiting forever.
+                            await operation
+                            await pending_event
+                        event = pending_event.result()
+                        yield _json_bytes(event) + b"\n"
+                        if event["event"] == "result":
+                            await operation
+                            return
+                finally:
+                    operation.cancel()
+                    if pending_event is not None:
+                        pending_event.cancel()
+                    await asyncio.gather(operation, *([pending_event] if pending_event is not None else []),
+                                         return_exceptions=True)
+
+            return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
             payload.get("operation") == "agent.run" and isinstance(arguments, dict)
             and arguments.get("sync_run") is True

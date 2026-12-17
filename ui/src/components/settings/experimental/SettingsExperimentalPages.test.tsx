@@ -17,7 +17,8 @@ import {
   type InstanceAuthorizationValue,
 } from '@/context/InstanceAuthorizationContext';
 import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
-import { SettingsExperimentalPage, SettingsSourceFilterPage } from './SettingsExperimentalPages';
+import { HookRow, SettingsExperimentalPage, SettingsSourceFilterPage } from './SettingsExperimentalPages';
+import { sourceFilterApi, type SourceFilterHook } from './sourceFilterApi';
 
 const { apiFetch, launchApp } = vi.hoisted(() => ({ apiFetch: vi.fn(), launchApp: vi.fn() }));
 
@@ -78,9 +79,6 @@ describe.each([
     use: 'Use information cocoon',
     onAll: 'On · All sessions',
     missing: 'Not Found',
-    botRepliesTitle: 'Bots reply while working',
-    botRepliesDesc: 'A Bot can answer you while it works, then carry on. Applies to every Bot.',
-    botRepliesSaveFailed: "Couldn't save Bots reply while working. Try again.",
     restorePointsTitle: 'Restore points',
     restorePointsDesc: "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",
     restorePointsSaveFailed: "Couldn't save restore points setting. Try again.",
@@ -91,21 +89,14 @@ describe.each([
     use: '启用信息茧房',
     onAll: '已开启 · 所有会话',
     missing: '未找到',
-    botRepliesTitle: '伙伴中途回复',
-    botRepliesDesc: '伙伴干活时可以先回你一条，再接着做。对所有伙伴生效。',
-    botRepliesSaveFailed: '没能保存伙伴中途回复设置，请重试。',
     restorePointsTitle: '存档点',
     restorePointsDesc: '实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。回到过存档点的对话在旧版 Avibe 里不能继续，升级后恢复，内容不丢。',
     restorePointsSaveFailed: '没能保存存档点设置，请重试。',
   },
-])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing, botRepliesTitle, botRepliesDesc, botRepliesSaveFailed, restorePointsTitle, restorePointsDesc, restorePointsSaveFailed }) => {
-  it('lists Information cocoon without a switch in its row and shows the global Bots reply while working switch (default off, persists PUT)', async () => {
+])('Settings › Experimental ($lng)', ({ lng, title, use, onAll, missing, restorePointsTitle, restorePointsDesc, restorePointsSaveFailed }) => {
+  it('lists Information cocoon without a switch in its row, omits the retired bot-replies switch, and persists Restore points', async () => {
     apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === '/api/settings/experimental/source-filter') return answer(status(true));
-      if (path === '/api/settings/experimental/bot-replies' && !init?.method) return answer({ enabled: false });
-      if (path === '/api/settings/experimental/bot-replies' && init?.method === 'PUT') {
-        return answer(JSON.parse(String(init.body)));
-      }
       if (path === '/api/settings/experimental/restore-points' && !init?.method) return answer({ enabled: false });
       if (path === '/api/settings/experimental/restore-points' && init?.method === 'PUT') {
         return answer(JSON.parse(String(init.body)));
@@ -119,31 +110,16 @@ describe.each([
       }
       return answer({ error: 'unexpected' }, 404);
     });
-    await page(lng);
+    const { container } = await page(lng);
     const row = await screen.findByRole('link', { name: new RegExp(title) });
     expect(row.getAttribute('href')).toBe('/settings/experimental/source-filter');
-    await screen.findByText(onAll);
+    const badge = await screen.findByText(onAll);
+    expect(within(row).getAllByText(onAll)).toEqual([badge]);
+    const copy = (lng === 'zh' ? zh : en).settings.experimental.sourceFilter;
+    expect(screen.getByRole('link', { name: `${title}${onAll}${copy.summary}`, exact: true })).toBe(row);
     expect(within(row).queryByRole('switch')).toBeNull();
-
-    await screen.findByText(botRepliesTitle);
-    await screen.findByText(botRepliesDesc);
-    const toggle = screen.getByRole('switch', { name: botRepliesTitle }) as HTMLButtonElement;
-    await waitFor(() => expect(toggle.disabled).toBe(false));
-    expect(toggle.getAttribute('aria-checked')).toBe('false');
-
-    fireEvent.click(toggle);
-    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
-    expect(apiFetch).toHaveBeenCalledWith(
-      '/api/settings/experimental/bot-replies',
-      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
-    );
-
-    fireEvent.click(toggle);
-    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
-    expect(apiFetch).toHaveBeenLastCalledWith(
-      '/api/settings/experimental/bot-replies',
-      expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
-    );
+    expect(container.querySelector('[data-experiment="bot-replies"]')).toBeNull();
+    expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/experimental/bot-replies')).toBe(false);
 
     // Owner-only Restore points switch: default off, ONE plain scope sentence, persists PUT.
     await screen.findByText(restorePointsTitle);
@@ -160,13 +136,9 @@ describe.each([
     );
   });
 
-  it('keeps Bots reply while working off and reports an error when saving fails', async () => {
+  it('keeps Restore points off and reports an error when saving fails', async () => {
     apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === '/api/settings/experimental/source-filter') return answer(status(false));
-      if (path === '/api/settings/experimental/bot-replies' && !init?.method) return answer({ enabled: false });
-      if (path === '/api/settings/experimental/bot-replies' && init?.method === 'PUT') {
-        return answer({ error: 'failed' }, 500);
-      }
       if (path === '/api/settings/experimental/restore-points' && !init?.method) return answer({ enabled: false });
       if (path === '/api/settings/experimental/restore-points' && init?.method === 'PUT') {
         return answer({ ok: false, code: 'unavailable' }, 503);
@@ -181,12 +153,6 @@ describe.each([
       return answer({ error: 'unexpected' }, 404);
     });
     await page(lng);
-    const toggle = screen.getByRole('switch', { name: botRepliesTitle }) as HTMLButtonElement;
-    await waitFor(() => expect(toggle.disabled).toBe(false));
-    fireEvent.click(toggle);
-    expect((await screen.findByRole('alert')).textContent).toBe(botRepliesSaveFailed);
-    expect(toggle.getAttribute('aria-checked')).toBe('false');
-
     const restoreToggle = screen.getByRole('switch', { name: restorePointsTitle }) as HTMLButtonElement;
     await waitFor(() => expect(restoreToggle.disabled).toBe(false));
     fireEvent.click(restoreToggle);
@@ -388,4 +354,148 @@ it('loads persisted context-rewrite flag directly on the source-filter page afte
   await page('zh', true);
   const link = await screen.findByRole('link', { name: /改写会话上下文/ });
   expect(link.getAttribute('href')).toBe('/settings/experimental/source-filter/context');
+});
+
+async function renderHookRow(lng: 'en' | 'zh', hookData: SourceFilterHook, file = 'after_fetch.py') {
+  const i18n = createInstance();
+  await i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
+  return render(
+    <I18nextProvider i18n={i18n}>
+      <HookRow file={file} hook={hookData} onOpen={() => {}} />
+    </I18nextProvider>,
+  );
+}
+
+describe.each([
+  {
+    lng: 'en' as const,
+    foundBadge: 'Found',
+    lastFailedBadge: 'Last run failed',
+    prefix: 'Latest block ',
+    colon: ': ',
+    failureSuffix: 'that call was blocked',
+  },
+  {
+    lng: 'zh' as const,
+    foundBadge: '已找到',
+    lastFailedBadge: '上次运行失败',
+    prefix: '最近一次拦下 ',
+    colon: '：',
+    failureSuffix: '那次调用已拦下',
+  },
+])('HookRow latest block line ($lng)', ({ lng, foundBadge, lastFailedBadge, prefix, colon, failureSuffix }) => {
+  it('renders latest block with reason wrapped up to 3 lines with full text in title, without turning the card red', async () => {
+    const reason = 'blocked domain policy violation for external research query';
+    const { container } = await renderHookRow(lng, {
+      found: true,
+      last_failure: null,
+      last_block: { tool: 'web_fetch', at: '2026-12-16T10:15:00Z', reason },
+    });
+
+    const row = container.querySelector('[data-hook="after_fetch.py"]')!;
+    expect(row.className).not.toContain('bg-destructive');
+    expect(within(row as HTMLElement).getByText(foundBadge)).toBeTruthy();
+    expect(within(row as HTMLElement).queryByText(lastFailedBadge)).toBeNull();
+
+    const line = container.querySelector('[data-hook="after_fetch.py"] > span.text-muted') as HTMLSpanElement | null;
+    expect(line).not.toBeNull();
+    expect(line!.textContent).toMatch(new RegExp(`^${prefix}.+ · web_fetch${colon}${reason}$`));
+    expect(line!.textContent).not.toContain('2026-12-16T10:15:00Z');
+    expect(line!.getAttribute('title')).toBe(line!.textContent);
+    expect(line!.className).toContain('line-clamp-3');
+    expect(line!.className).toContain('break-words');
+    expect(line!.className).not.toContain('truncate');
+    expect(line!.className).toContain('text-[11.5px]');
+  });
+
+  it.each(['', '   '])('renders latest block without reason when reason is %j', async (emptyReason) => {
+    const { container } = await renderHookRow(lng, {
+      found: true,
+      last_failure: null,
+      last_block: { tool: 'bash', at: '2026-12-16T10:15:00Z', reason: emptyReason },
+    }, 'after_bash.py');
+
+    const row = container.querySelector('[data-hook="after_bash.py"]')!;
+    expect(row.className).not.toContain('bg-destructive');
+    const line = container.querySelector('[data-hook="after_bash.py"] > span.text-muted') as HTMLSpanElement | null;
+    expect(line).not.toBeNull();
+    expect(line!.textContent).toMatch(new RegExp(`^${prefix}.+ · bash$`));
+    expect(line!.textContent).not.toContain(colon);
+    expect(line!.getAttribute('title')).toBe(line!.textContent);
+  });
+
+  it('renders no block line when last_block is null or script is not found', async () => {
+    const first = await renderHookRow(lng, { found: true, last_failure: null, last_block: null });
+    expect(first.container.querySelector('[data-hook="after_fetch.py"] > span.text-muted')).toBeNull();
+    expect(screen.queryByText(new RegExp(prefix))).toBeNull();
+    first.unmount();
+
+    const second = await renderHookRow(lng, {
+      found: false,
+      last_failure: null,
+      last_block: { tool: 'web_fetch', at: '2026-12-16T10:15:00Z', reason: 'stale' },
+    });
+    expect(second.container.querySelector('[data-hook="after_fetch.py"] > span.text-muted')).toBeNull();
+    expect(screen.queryByText(new RegExp(prefix))).toBeNull();
+  });
+
+  it('renders both failure and latest block lines in order (failure first) when both exist', async () => {
+    const { container } = await renderHookRow(lng, {
+      found: true,
+      last_failure: { at: '2026-12-16T09:00:00Z', reason: 'timed out after 600 s' },
+      last_block: { tool: 'web_fetch', at: '2026-12-16T08:30:00Z', reason: 'blocked internal host' },
+    });
+
+    const row = container.querySelector('[data-hook="after_fetch.py"]')!;
+    expect(row.className).toContain('bg-destructive');
+    expect(within(row as HTMLElement).getByText(lastFailedBadge)).toBeTruthy();
+
+    const mutedLines = Array.from(row.querySelectorAll(':scope > span.text-muted'));
+    expect(mutedLines).toHaveLength(2);
+    expect(mutedLines[0].textContent).toContain(failureSuffix);
+    expect(mutedLines[0].getAttribute('title')).toBe('timed out after 600 s');
+    expect(mutedLines[1].textContent).toMatch(new RegExp(`^${prefix}.+ · web_fetch${colon}blocked internal host$`));
+    expect(mutedLines[1].getAttribute('title')).toBe(mutedLines[1].textContent);
+  });
+});
+
+it('normalizes missing last_block to null and preserves valid last_block payloads in sourceFilterApi.get()', async () => {
+  apiFetch.mockResolvedValueOnce(answer({
+    ok: true,
+    enabled: true,
+    mode: 'scripts',
+    dir: '/home/demo/.avibe/hooks/source_filter',
+    hooks: {
+      before_search: { found: true, last_failure: null },
+      after_search: {
+        found: true,
+        last_failure: null,
+        last_block: { tool: 'web_search', at: '2026-12-16T10:15:00Z', reason: 'restricted query' },
+      },
+      before_fetch: {
+        found: true,
+        last_failure: null,
+        last_block: { tool: 'web_fetch', at: '2026-12-16T10:10:00Z', reason: '' },
+      },
+      after_fetch: { found: false, last_failure: null, last_block: null },
+      after_read: { found: true, last_failure: null, last_block: { tool: '', at: '2026-12-16T10:00:00Z', reason: 'invalid' } },
+      after_bash: { found: false, last_failure: null },
+    },
+  }));
+
+  const normalized = await sourceFilterApi.get();
+  expect(normalized.hooks.before_search.last_block).toBeNull();
+  expect(normalized.hooks.after_search.last_block).toEqual({
+    tool: 'web_search',
+    at: '2026-12-16T10:15:00Z',
+    reason: 'restricted query',
+  });
+  expect(normalized.hooks.before_fetch.last_block).toEqual({
+    tool: 'web_fetch',
+    at: '2026-12-16T10:10:00Z',
+    reason: '',
+  });
+  expect(normalized.hooks.after_fetch.last_block).toBeNull();
+  expect(normalized.hooks.after_read.last_block).toBeNull();
+  expect(normalized.hooks.after_bash.last_block).toBeNull();
 });

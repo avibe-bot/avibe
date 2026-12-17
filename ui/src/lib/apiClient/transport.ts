@@ -113,7 +113,7 @@ export type ApiTransport = {
   patchJson: <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean },
+    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
   ) => Promise<T>;
   forgetRefusedSession: (sessionId: string, error: unknown) => void;
   localStoreTicketFor: (
@@ -477,7 +477,7 @@ export function createApiTransport(deps: ApiTransportDeps): ApiTransport {
   const patchJson = async <T = ApiJsonPayload>(
     path: string,
     payload: unknown,
-    opts?: { handleError?: boolean },
+    opts?: { handleError?: boolean; expectedCodes?: readonly string[] },
   ): Promise<T> => {
     const { payloadJson } = await requestJson<T>(
       path,

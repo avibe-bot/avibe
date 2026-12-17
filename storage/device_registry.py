@@ -25,12 +25,21 @@ def _cutoff_key(binding, subject):
     return "cutoff:" + hashlib.sha256(json.dumps([binding, subject]).encode()).hexdigest()
 
 
+_RETIRED_REGISTRY = "remote_access.retired_registry.v1:"
+_RETIRED_EPOCH = "remote_access.retired_epoch.v1:"
+
+
+def pairing_retired(conn, *, binding=None, epoch=None):
+    """Check the durable retirement facts by their exact primary keys."""
+    keys = [prefix + value for prefix, value in ((_RETIRED_REGISTRY, binding), (_RETIRED_EPOCH, epoch)) if value]
+    return bool(keys) and conn.scalar(select(state_meta.c.key).where(state_meta.c.key.in_(keys)).limit(1)) is not None
+
+
 def binding_retired(conn, binding):
-    return bool(binding and conn.scalar(select(state_meta.c.key).where(
-        state_meta.c.key == 'remote_access.retired_registry.v1:' + binding)))
+    return pairing_retired(conn, binding=binding)
 
 
-def retire_binding(binding, *, now):
+def retire_binding(binding, *, epoch=None, now):
     """Before config publication: freeze the old registry and stop its remote deliveries.
 
     No account sign-out and no Health unpair. Snapshot unattributed remote endpoints
@@ -43,9 +52,14 @@ def retire_binding(binding, *, now):
 
     with get_cached_sqlite_engine().begin() as conn:
         conn.exec_driver_sql('BEGIN IMMEDIATE')
+        # An older writer may already have fenced the registry. Replay still
+        # records the epoch before returning, in the same transaction.
+        if epoch:
+            conn.execute(insert(state_meta).values(key=_RETIRED_EPOCH + epoch, value_json='true', updated_at=str(now))
+                         .on_conflict_do_nothing(index_elements=[state_meta.c.key]))
         if binding_retired(conn, binding):
             return
-        conn.execute(insert(state_meta).values(key='remote_access.retired_registry.v1:' + binding,
+        conn.execute(insert(state_meta).values(key=_RETIRED_REGISTRY + binding,
                                                value_json='true', updated_at=str(now)))
         if device_channel_release.SHIPS_V1:
             from storage import device_channel_registry as channel

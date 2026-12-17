@@ -19,7 +19,7 @@ import { useToast } from '../../context/ToastContext';
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
 import { isComposingKey } from '../../lib/imeComposition';
-import { hasNativeVoiceCapture, nativeHapticImpact } from '../../lib/native';
+import { hasNativeVoiceCapture, isAndroidCompatibility, nativeHapticImpact } from '../../lib/native';
 import { dismissSoftKeyboard, isSoftKeyboardOpen, isTouchCapableDevice } from '../../lib/softKeyboard';
 import { cn, copyTextToClipboard } from '../../lib/utils';
 import {
@@ -1445,6 +1445,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       // (lib/nativeVoiceCapture): one owner of the audio session, and no microphone of the page's.
       const nativeCapture = await voiceRuntime.nativeCaptureAllowed();
       if (!desktopVoiceLock.current(lockToken)) return;
+      if (isAndroidCompatibility() && !nativeCapture) {
+        captureClaim.release();
+        if (voiceCaptureClaimRef.current === captureClaim) voiceCaptureClaimRef.current = null;
+        showToast(t('voice.micFailed'), 'error');
+        return;
+      }
       micRequestedAt = trace.mark();
       stream = nativeCapture ? voiceRuntime.emptyVoiceStream() : await requestVoiceInputStream();
       // The App's capture settles its own microphone.

@@ -182,6 +182,7 @@ from core.agent_core.messages import (
     text,
     usage_to_dict,
 )
+from core.agent_core.tools.agy_builtins import agy_builtin_result
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
 from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
@@ -451,7 +452,6 @@ class Agent:
         # The images the run's committed tool results generated, which its final delivers: a reply even without text
         # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
         self._generated_images: list[HostedImage] = []
-        self._reply_sent_turn: Optional[str] = None
         # The C-9 cache clock deliberately keys the served provider/model boundary;
         # canonical rows also retain Source identity, but it is not a separate clock.
         self._last_model_at: dict[tuple[str, str], float] = {}
@@ -474,11 +474,16 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    async def steer(self, input: AgentInput) -> bool:
+    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
-            self._steers.append(deepcopy(input))
+            # Reserve this slot before committing external admission. Neither
+            # draining nor closing can take the queue until we append.
+            queued = deepcopy(input)
+            if admit is not None and not await admit():
+                return False
+            self._steers.append(queued)
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
@@ -621,7 +626,6 @@ class Agent:
         *,
         turn_id: str,
         turn_inputs: Iterable[int] | None = None,
-        reply_sent: bool = False,
         pending_inputs: Iterable[AgentInput] = (),
     ) -> AsyncIterator[AgentEvent]:
         """Continue from the committed transcript without consuming another input row.
@@ -632,14 +636,12 @@ class Agent:
         pins only that Turn's inputs. Within the same Turn, newly admitted inputs
         extend the existing pins rather than replacing them. ``pending_inputs`` restores
         accepted but unconsumed steers behind the next response, not into its request.
-        ``reply_sent`` restores a confirmed tool reply of this exact Turn, even if
-        compaction has removed its tool result from the runtime context.
         """
         input = deepcopy(input)
         resume_turn_inputs = None if turn_inputs is None else set(turn_inputs)
         return self._pump(
             turn_id,
-            lambda emit: self._drive(emit, input, consume=False, reply_sent=reply_sent),
+            lambda emit: self._drive(emit, input, consume=False),
             preserve_turn_inputs=True,
             resume_turn_inputs=resume_turn_inputs,
             pending_inputs=deepcopy(tuple(pending_inputs)),
@@ -822,11 +824,8 @@ class Agent:
         input: AgentInput,
         *,
         consume: bool,
-        reply_sent: bool = False,
     ) -> None:
         """One run of ``input`` or one transcript-only continuation."""
-        if reply_sent:
-            self._reply_sent_turn = self._ctx.turn_id
         loaded = False
         try:
             try:
@@ -1521,12 +1520,12 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    delivered_by_tool = bool(self._generated_images) or self._reply_sent_turn == self._ctx.turn_id
-                    replied = has_reply(message, generated_images=delivered_by_tool)
-                    normal_unanswered_stop = message.stop_reason == "stop" and not delivered_by_tool
+                    generated_images = bool(self._generated_images)
+                    replied = has_reply(message, generated_images=generated_images)
+                    normal_unanswered_stop = message.stop_reason == "stop" and not generated_images
                     # A tool_use stop with only thinking or whitespace has no call to execute.
                     blank_stop = (
-                        not delivered_by_tool and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
+                        not generated_images and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
                     )
                     response, final = await self._commit_model_message(
                         message,
@@ -1587,6 +1586,7 @@ class Agent:
                     emit,
                     skip=_SKIPPED if skip or end else None,
                     skip_calls=skip_calls,
+                    persist_tool_start=recovery_message.stop_reason in ("error", "aborted"),
                 )
                 if end or step_end:
                     self._open = False
@@ -1668,7 +1668,12 @@ class Agent:
                 continue
 
             terminate, step_end = await self._calls(
-                message.tool_calls, response, tools, emit, skip=_SKIPPED if skip or end else None
+                message.tool_calls,
+                response,
+                tools,
+                emit,
+                skip=_SKIPPED if skip or end else None,
+                persist_tool_start=message.stop_reason in ("error", "aborted"),
             )
             end = end or step_end
             if end:
@@ -1734,6 +1739,7 @@ class Agent:
         *,
         skip: Optional[str] = None,
         skip_calls: Optional[Mapping[str, str]] = None,
+        persist_tool_start: bool = False,
     ) -> tuple[bool, bool]:
         """A response's calls, group after group (C-3 sections 2 and 3): whether a result terminates the run, and
         whether a hook ended it. ``skip`` settles every call with that text instead, one at a time, running none;
@@ -1751,18 +1757,40 @@ class Agent:
                     continue
                 call, result, ended = await self._gate(call, self.hooks)
                 if result is None and call.name not in tools:
+                    result = agy_builtin_result(call.name, tools)
+                if result is None and call.name not in tools:
                     result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
                 gated.append((call, result, not ended))
                 end = end or ended
             running: dict[int, asyncio.Task[ToolResult]] = {}
+            started_times: dict[int, tuple[float, str]] = {}
             try:
                 for index, (call, result, _) in enumerate(gated):
                     if call.id not in (skip_calls or {}):
+                        started_mono = time.monotonic()
+                        started_iso = datetime.now(timezone.utc).isoformat()
+                        started_times[index] = (started_mono, started_iso)
+                        started_at_committed = False
+                        if persist_tool_start and result is None and response.row_id:
+                            record_started = getattr(self.store, "record_tool_started", None)
+                            if callable(record_started):
+                                started_at_committed = bool(
+                                    await self._scope.call(
+                                        lambda rs=record_started, cid=call.id, iso=started_iso: rs(
+                                            self.session_id,
+                                            response_id=response.row_id,
+                                            call_id=cid,
+                                            started_at=iso,
+                                        ),
+                                    )
+                                )
                         await emit(
                             ToolStarted,
                             tool_call_id=call.id,
                             name=call.name,
                             preview=json.dumps(call.arguments, ensure_ascii=False)[:500],
+                            started_at=started_iso,
+                            started_at_committed=started_at_committed,
                         )
                     if result is None:
                         instance = CallInstance(response.session_id, response.row_id, response.context_seq, call.id)
@@ -1785,6 +1813,8 @@ class Agent:
                         result,
                         emit,
                         emit_finished=call.id not in (skip_calls or {}),
+                        response_id=response.row_id,
+                        started=started_times.get(index),
                     )
                     terminate = terminate or result.terminate
             finally:
@@ -1812,19 +1842,43 @@ class Agent:
         emit: Callable[..., Awaitable[None]],
         *,
         emit_finished: bool = True,
+        response_id: Optional[str] = None,
+        started: Optional[tuple[float, str]] = None,
     ) -> None:
         message = ToolResultMessage(call.id, call.name, result.content, result.is_error, hosted=result.hosted)
         validate_message_append(self._rows, session_id=self.session_id, kind="tool_result", message=message)
         await self._save_state()
-        row = await self._scope.call(
-            lambda: self.store.append_tool_result(self.session_id, deepcopy(message), details=deepcopy(result.details)),
-            interruptible=False,
-        )
+        display_facts: Optional[dict[str, Any]] = None
+        if emit_finished and response_id and started is not None:
+            started_mono, started_iso = started
+            ended_iso = datetime.now(timezone.utc).isoformat()
+            duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
+            display_facts = {
+                "started_at": started_iso,
+                "ended_at": ended_iso,
+                "duration_ms": duration_ms,
+            }
+        commit_with_facts = getattr(self.store, "append_tool_result_with_display_facts", None)
+        if callable(commit_with_facts) and display_facts is not None:
+            row = await self._scope.call(
+                lambda: commit_with_facts(
+                    self.session_id,
+                    deepcopy(message),
+                    details=deepcopy(result.details),
+                    response_id=response_id,
+                    display_facts=display_facts,
+                ),
+                interruptible=False,
+            )
+            facts_committed = True
+        else:
+            row = await self._scope.call(
+                lambda: self.store.append_tool_result(self.session_id, deepcopy(message), details=deepcopy(result.details)),
+                interruptible=False,
+            )
+            facts_committed = False
         self._rows.append(row)
         # The committed result, which a settlement race may have taken from another writer, not this execution's.
-        if (isinstance(row.message, ToolResultMessage) and row.message.tool_name == "reply"
-                and not row.message.is_error and row.payload.get("details", {}).get("reply_sent") is True):
-            self._reply_sent_turn = self._ctx.turn_id
         committed = row.message.hosted if isinstance(row.message, ToolResultMessage) else None
         if (committed is not None and isinstance(committed.record, HostedRecord)
                 and committed.record.status == "completed" and call.name == "image_generate"):
@@ -1837,6 +1891,7 @@ class Agent:
                 event_id=row.row_id,
                 is_error=result.is_error,
                 watch_id=result.details.get("watch_id"),
+                display_facts_committed=facts_committed,
             )
 
     async def _execute(
@@ -2095,6 +2150,7 @@ class Agent:
             await self._commit_context([("context_edit", clear_edit(target)) for target in clearable_results(view)])
             return True
         shrink = refused
+        retry_cut = None
         if not shrink:
             if transition == "checkpoint":
                 cut = self._normal_cut(view, plan, image_sizes=image_sizes)
@@ -2111,13 +2167,16 @@ class Agent:
                             return True
                         # A checkpoint request that overflowed means the whole context cannot fit a fork (b).
                         shrink, ladder.summary_failed = outcome.overflow, not outcome.overflow
+                    if shrink:
+                        retry_cut = cut
             if not shrink and plan.fits:
                 return False
             # With no checkpoint request left to try, a request that can fit at all is sent; the provider judges.
             if not shrink and (ladder.summary_failed or self._stopped) and plan.can_fit:
                 return False
         return await self._shrink(
-            system, selected, request, view, plan, emit, ladder, refused=refused, image_sizes=image_sizes,
+            system, selected, request, view, plan, emit, ladder, refused=refused, retry_cut=retry_cut,
+            image_sizes=image_sizes,
         )
 
     @property
@@ -2228,6 +2287,7 @@ class Agent:
         ladder: _Ladder,
         *,
         refused: bool,
+        retry_cut: Optional[int],
         image_sizes: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """The overflow ladder (section 8), one loop; True when a step changed the context, False to send as it is.
@@ -2239,7 +2299,7 @@ class Agent:
         units = view.units
         while True:
             stopped = self._stopped
-            if stopped and not refused and plan.can_fit:
+            if stopped and not refused and retry_cut is None and plan.can_fit:
                 return False
             if not stopped and not ladder.summary_failed and not ladder.compacted:
                 ladder.compacted = True
@@ -2256,7 +2316,20 @@ class Agent:
                     if outcome.ok:
                         return True
                     ladder.summary_failed = not outcome.overflow
+                if not ladder.summary_failed:
+                    retry_cut = cut
                 continue
+            if not stopped and retry_cut is not None and not ladder.rolls:
+                # The provider may count far more than we estimated. Retry once on recent whole
+                # units, keeping the normal verbatim tail and all the Turn's inputs in the fold.
+                recent = self._recent_checkpoint(system, selected, request, view, plan, retry_cut)
+                if recent is not None:
+                    ladder.rolls = MAX_ROLLS
+                    outcome = await self._checkpoint(system, selected, recent, emit)
+                    if outcome.ok:
+                        return True
+                    ladder.summary_failed = True
+                    continue
             if not stopped and not ladder.summary_failed and ladder.rolls < MAX_ROLLS:
                 def rolling(cut: int) -> SideTurn:
                     return self._checkpoint_turn(request, view, plan, cut, mode="rolling", reason="overflow")
@@ -2425,11 +2498,33 @@ class Agent:
         )
         return _Outcome(True)
 
+    def _recent_checkpoint(
+        self, system: str, selected: ModelSelection, request: ModelRequest, view: ContextView, plan: Budget, cut: int
+    ) -> Optional[SideTurn]:
+        """Keep at most the recent half. Measure fixed costs first, without an anchor from the omitted prefix."""
+        skip = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned)
+        # If nothing between the omission and the verbatim tail could be summarized, use the
+        # prefix roll instead: it can still preserve those earlier messages without loss.
+        if skip is None or skip >= cut:
+            return None
+        turn = self._checkpoint_turn(request, view, plan, cut, mode="rolling", reason="overflow", skip_units=skip)
+        empty = replace(turn, skip_units=len(view.units))
+        fixed = self._side_request(system, selected, empty, view, (), None)[2]
+        room = fixed.input_limit - fixed.output - fixed.margin - fixed.est
+        start = len(view.units)
+        while start > skip:
+            room -= unit_tokens(view.units[start - 1])
+            if room < 0:
+                break
+            start -= 1
+        return replace(turn, skip_units=start) if start < cut else None
+
     def _checkpoint_turn(
-        self, request: ModelRequest, view: ContextView, plan: Budget, cut: int, *, mode: str, reason: str
+        self, request: ModelRequest, view: ContextView, plan: Budget, cut: int, *, mode: str, reason: str,
+        skip_units: int = 0,
     ) -> SideTurn:
-        """The checkpoint turn for ``cut`` as a side turn (C-10 section 12): the whole view, or for a rolling one its
-        prefix, then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
+        """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
+        then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
         first v5 checkpoint) and this cut's memo list in its scratch root (section 6). Its check accepts a final reply
         holding one checkpoint block above the floor of the route it was planned on, and asks one repair for a mind or
         memo the validators reject (section 10); its fold commits the checkpoint row."""
@@ -2455,6 +2550,7 @@ class Agent:
             mind=prior,
             scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
             window=window,
+            trimmed=bool(skip_units),
         )
 
         def check(message: AssistantMessage, files: Files, final: bool) -> Optional[str]:
@@ -2515,7 +2611,8 @@ class Agent:
         return SideTurn(
             purpose="checkpoint",
             detail=CheckpointDetail(reason=reason, mode=mode),
-            units=None if mode == "normal" else cut,
+            units=None if mode == "normal" or skip_units else cut,
+            skip_units=skip_units,
             prompt=prompt,
             policy=DREAMING,
             max_tokens=lambda capabilities: checkpoint_max_tokens(capabilities, self.max_tokens),
@@ -2692,7 +2789,8 @@ class Agent:
     def side_turn_fits(self, turn: SideTurn, route: ModelSelection, *, system: str) -> bool:
         """A dry compose of the first request ``turn`` would send on ``route``, budgeted: a choice, not admission."""
         view = _borrowed_context_view(self._rows)
-        return self._side_request(system, route, turn, view, (), borrowed_last_anchor(self._rows, view))[2].can_fit
+        plan = self._side_request(system, route, turn, view, (), borrowed_last_anchor(self._rows, view))[2]
+        return plan.can_start_checkpoint
 
     async def side_turn(self, turn: SideTurn, route: ModelSelection, *, system: str) -> SideTurnResult:
         """``turn`` inside the caller's run, first on ``route``, with the run's ``system`` (section 7).
@@ -2725,7 +2823,7 @@ class Agent:
 
         async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool]]:
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
-            if not plan.can_fit:
+            if not (plan.can_fit if so_far else plan.can_start_checkpoint):
                 raise _SideTurnTooLarge()
             measured[:] = [plan]
             messages = await self._scope.call(lambda: read_in_worker(deepcopy, request.messages))
@@ -2863,6 +2961,9 @@ class Agent:
         """A side turn's request on ``route`` and its budget (section 7 step 1): after the caller's rehydrated
         messages, its view through the turn's units, the turn's prompt, and the turn so far. The dry run and the
         turn itself compose it here, so they cannot differ."""
+        if turn.skip_units:
+            view = replace(view, units=view.units[turn.skip_units:], pinned=0)
+            anchor = None
         base = view.prefix(len(view.units) if turn.units is None else turn.units)
         transcript = (*base, turn.prompt, *so_far)
         request, tools = self._built(

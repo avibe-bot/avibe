@@ -958,6 +958,7 @@ const NON_KEY_LITERALS = [
   'liveActivity.setting',
   'liveActivity.setSetting',
   'notifications.reconcile',
+  'notifications.unread',
   'page.reloadReason',
   'page.streamReconnect',
   'session.bootstrap',

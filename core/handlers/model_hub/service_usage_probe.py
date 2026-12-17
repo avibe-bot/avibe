@@ -146,13 +146,14 @@ _QUOTA_PAUSE_REASONS: Final = frozenset({"quota_exhausted", "rate_limited"})
 _ACCOUNT_QUOTA_WINDOWS: Final = frozenset({"session", "weekly", "monthly"})
 
 
-def _paused_for_quota(source: ModelHubSourceConfig, live: SourceRecoveryAnnotation | None) -> bool:
-    """Whether requests are held from this Source for quota or rate, on disk or in the live deadline."""
+def _paused_for_quota(source: ModelHubSourceConfig, target: str, live: SourceRecoveryAnnotation | None) -> bool:
+    """Only resume models paused for quota, never unrelated failures."""
 
-    if source.state.status == "cooldown":
-        return (source.state.detail_key or "").rsplit(".", 1)[-1] in _QUOTA_PAUSE_REASONS
+    saved = source.state_for(target)
+    if saved.status == "cooldown":
+        return (saved.detail_key or "").rsplit(".", 1)[-1] in _QUOTA_PAUSE_REASONS
     return (
-        source.state.status in {"active", "standby"}
+        saved.status in {"active", "standby"}
         and live is not None
         and live.retry_at is not None
         and live.reason in _QUOTA_PAUSE_REASONS
@@ -914,21 +915,26 @@ class _ModelHubUsageAndProbeMixin:
                 if (
                     reading is None
                     or source.supply_channel != "hub"
-                    or not _paused_for_quota(source, annotations.get(source.id))
                     or _quota_used_up(reading, now)
                 ):
+                    continue
+                targets = {
+                    target for (sid, target), live in annotations.items()
+                    if sid == source.id and _paused_for_quota(source, target, live)
+                }
+                if not targets:
                     continue
                 # The same retirement a verified response makes, on the user's word.
                 # Like it, the refresh outranks every attempt admitted before it:
                 # a refusal the vendor gave before the reset must not pause the
                 # account again when it settles afterwards.
-                self._latest_source_attempt_generation[source.id] = self._mint_settlement_generation()
-                self.recovery.succeeded(source)
+                for target in targets:
+                    self._model_attempts[source.id, target] = self._mint_settlement_generation(), source_identity(source)
+                    self.recovery.succeeded(source, target)
                 resumed.append(source)
-                if source.state.status == "cooldown":
-                    updated = self._replace_source(
-                        updated, replace(source, state=ModelHubSourceStateConfig(status="standby")),
-                    )
+                if targets.intersection(source.model_states):
+                    remaining = {key: value for key, value in source.model_states.items() if key not in targets}
+                    updated = self._replace_source(updated, replace(source, model_states=remaining))
             if updated is not config:
                 try:
                     await self._save_runtime_config(config, updated)
@@ -1014,7 +1020,7 @@ class _ModelHubUsageAndProbeMixin:
         *,
         now: Optional[datetime] = None,
         unavailable_source_ids: Optional[frozenset[str]] = None,
-        live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
+        live_recovery: Mapping[tuple[str, str], SourceRecoveryAnnotation] | None = None,
     ) -> dict:
         agent = self._agent(config, backend)
         if agent.mode == "direct":
@@ -1052,7 +1058,7 @@ class _ModelHubUsageAndProbeMixin:
                     }
                 )
                 continue
-            status = source.state.status
+            status = source.state_for(inspection.model_id).status
             health = (
                 "backoff" if inspection.backoff
                 else "cooldown" if inspection.cooldown
@@ -1534,6 +1540,7 @@ class _ModelHubUsageAndProbeMixin:
         detail_key: str,
         reason: EventReason,
         emit_event: bool = True,
+        target_model_id: str | None = None,
         renewal: SignInRequired | None = None,
     ) -> bool:
         status: Literal["error", "needs_action"] = (
@@ -1541,19 +1548,24 @@ class _ModelHubUsageAndProbeMixin:
             if reason == "unclassified_error"
             else "needs_action"
         )
-        unchanged = (
-            source.state.status == status
-            and source.state.detail_key == detail_key
-        )
-        if unchanged:
+        saved = source.state_for(target_model_id) if target_model_id is not None else source.state
+        if saved.status == status and saved.detail_key == detail_key:
             return False
-        updated = self._replace_source(config, replace(source, state=ModelHubSourceStateConfig(
-            status=status,
-            detail_key=detail_key,
-        )))
+        state = ModelHubSourceStateConfig(status=status, detail_key=detail_key)
+        updated = self._replace_source(
+            config, source.with_model_state(target_model_id, state) if target_model_id is not None
+            else replace(source, state=state),
+        )
         persisted = await self._save_runtime_config(config, updated)
-        if persisted:
-            # A blocked grant must not keep reporting the windows it had while usable.
+        if persisted and target_model_id is not None:
+            self.recovery.succeeded(source, target_model_id)
+        if persisted and (target_model_id is None or not any(
+            not model.retired and model.id != target_model_id
+            and source.state_for(model.id).status not in {"needs_action", "error"}
+            for model in source.models
+        )):
+            # Don't discard a usable sibling's reading. If the grant or the last
+            # listed model is blocked, refresh the reading on the next request.
             self.quota.forget(source.id)
             await self.quota.flush_persisted()
         if persisted and emit_event:
@@ -1676,7 +1688,7 @@ class _ModelHubUsageAndProbeMixin:
             decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
             if decision.action == "refresh":
                 await handle.close_stream()
-                self.recovery.release(source.id, settlement_generation)
+                self.recovery.release(source.id, resolved_model, settlement_generation)
                 handle = await self._invoke_admitted(
                     source=source,
                     model_id=resolved_model,
@@ -1699,7 +1711,7 @@ class _ModelHubUsageAndProbeMixin:
                 if self._verified_recovery_outcome(outcome):
                     await self._record_recovery_success(
                         source.id, settlement_generation,
-                        backend=cast(BackendName, backend), model_id=chain_payload["model_id"],
+                        backend=cast(BackendName, backend), model_id=chain_payload["model_id"], target_model_id=resolved_model,
                     )
                 await self._verify_successful_source(
                     source.id, source.credential_ref, verification_pending, outcome,
@@ -1715,7 +1727,7 @@ class _ModelHubUsageAndProbeMixin:
                         source,
                         decision,
                         backend=cast(BackendName, backend),
-                        model_id=chain_payload["model_id"],
+                        model_id=chain_payload["model_id"], target_model_id=resolved_model,
                         detail_key=error_key,
                         settlement_generation=settlement_generation,
                         outcome=outcome,
@@ -1735,7 +1747,7 @@ class _ModelHubUsageAndProbeMixin:
                 if handle is not None:
                     await await_owned_task(asyncio.create_task(handle.close_stream()))
             finally:
-                self.recovery.release(source.id, settlement_generation)
+                self.recovery.release(source.id, resolved_model, settlement_generation)
 
     @staticmethod
     def note_turn_mode(

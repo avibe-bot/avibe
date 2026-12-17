@@ -51,7 +51,7 @@ def _generate(request: ControlRequest) -> dict[str, Any]:
                 recipe = vs.normalize_generate_recipe(args.recipe)
             except vs.VaultServiceError as exc:
                 raise cli.TaskCliError(str(exc), code="invalid_generate_recipe", help_command=HELP) from exc
-            engine = get_cached_sqlite_engine()
+            engine = get_cached_sqlite_engine(synchronous_full=True)
             with engine.connect() as conn:
                 snapshot = generation.capture_target(conn, args.name, args.field)
                 current = vs._meta_payload(snapshot["row"]) if snapshot["row"] else {}

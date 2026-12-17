@@ -1279,6 +1279,21 @@ scenarios:
       - tests/test_vault_setup.py
       - tests/test_vault_policy_authorization.py
       - tests/test_vault_policy_context.py
+  - id: AUTH-SETUP-950
+    name: Owner replaces a forgotten Vault Passkey after the last Protected item is removed
+    status: covered
+    kind: recovery_path
+    layer: scenario
+    backend: shared
+    test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_passkey_reset_reenrollment_restores_signing_policy
+    reason: >-
+      Real management HTTP and storage preserve enrollment on last deletion,
+      refuse Member reset, and require fresh setup after explicit Owner reset.
+      Reload checks root removal; synthetic WebAuthn registration rotates the
+      user handle and a new assertion authorizes lowering the signing policy.
+      No browser consent, hardware credential or custody operation is simulated.
+    supporting_tests:
+      - tests/test_vault_passkey_reset.py
   - id: AUTH-SETUP-406
     name: Guided Passkey setup recovers from a lost commit reply and from a refused registration without a second credential
     status: covered
@@ -1937,4 +1952,20 @@ scenarios:
       Avibe build-for-testing product and AVIBE_IOS_AUTH_SCENARIO_SIMULATOR
       set to the isolated simulator UUID. The loopback server records writes
       and reads, and the bundled WebView exercises the real native bridge.
+  - id: AUTH-SETUP-949
+    name: Android compatibility sign-out retires local account storage when the server cannot sign out
+    status: partial
+    kind: recovery
+    layer: scenario
+    surface: mobile
+    test: tests/scenarios/auth_setup/test_android_compat_account_scenario.py::test_android_compat_account_retires_storage_after_failed_sign_out
+    reason: >-
+      The isolated API 35 fixture signs in as account A, verifies a reply, forces
+      the authenticated server sign-out to return 503, and checks that a new
+      process starts signed out. Account B opens the same instance without A's
+      cookie, draft storage, or chat history. A cold launch restores B's
+      instance without another credential submission.
+    notes: >-
+      Run on an isolated API 35 emulator with AVIBE_ANDROID_COMPAT_SCENARIO=1
+      as documented in android/README.md. Ordinary CI skips this emulator test.
 next_priority: []

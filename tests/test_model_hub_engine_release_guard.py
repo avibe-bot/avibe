@@ -146,7 +146,7 @@ def _run_workflow_go_pin_step(tmp_path: Path, build: dict | None) -> tuple[subpr
             encoding="utf-8"
         )
     )
-    steps = workflow["jobs"]["build-patched-source"]["steps"]
+    steps = workflow["jobs"]["build-patched-source-target"]["steps"]
     producer = next(step for step in steps if step.get("id") == "go_pin")["run"]
     staged = tmp_path / "workflow"
     (staged / "scripts").mkdir(parents=True)
@@ -183,7 +183,7 @@ def test_publication_workflow_produces_bare_go_semver_for_setup_go(tmp_path: Pat
             encoding="utf-8"
         )
     )
-    steps = workflow["jobs"]["build-patched-source"]["steps"]
+    steps = workflow["jobs"]["build-patched-source-target"]["steps"]
     resolve_index = next(index for index, step in enumerate(steps) if step.get("id") == "go_pin")
     resolve = steps[resolve_index]
     setup_index = next(
@@ -195,6 +195,7 @@ def test_publication_workflow_produces_bare_go_semver_for_setup_go(tmp_path: Pat
     assert "raw_go_version" in resolve["run"]
     assert "${raw_go_version#go}" in resolve["run"]
     assert setup["with"]["go-version"] == "${{ steps.go_pin.outputs.go_version }}"
+    assert setup["with"]["cache"] is False
     assert 'go-version: "1.26.9"' not in (guard.REPO_ROOT / ".github/workflows/model-hub-engine-release-guard.yml").read_text(
         encoding="utf-8"
     )
@@ -250,9 +251,8 @@ def test_fetch_source_verifies_upstream_bytes_and_builds_publishable_release(
             name = Path(raw["url"]).name
             archive = built[name]
             (output / name).write_bytes(archive)
-            (output / f"{name}.sha256").write_text(
-                f"{hashlib.sha256(archive).hexdigest()}  {name}\n",
-                encoding="utf-8",
+            (output / f"{name}.sha256").write_bytes(
+                f"{hashlib.sha256(archive).hexdigest()}  {name}\n".encode("utf-8")
             )
         return output_manifest
 
@@ -262,6 +262,218 @@ def test_fetch_source_verifies_upstream_bytes_and_builds_publishable_release(
 
     assert spec.upstream_release_tag == "v7.2.149"
     guard.verify_release_assets(manifest_path, tmp_path / "publish")
+
+
+def test_fetch_source_single_target_verifies_target_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, _owned, built = _manifest(tmp_path)
+    seen_targets: list[str | None] = []
+
+    def build_target_source(manifest: Path, output: Path, *, target: str | None = None) -> Path:
+        seen_targets.append(target)
+        output.mkdir(parents=True, exist_ok=True)
+        spec = guard.load_release_spec(manifest)
+        archive_spec = spec.archive_for(str(target))
+        assert archive_spec is not None
+        archive = built[archive_spec.name]
+        (output / archive_spec.name).write_bytes(archive)
+        (output / f"{archive_spec.name}.sha256").write_bytes(
+            f"{hashlib.sha256(archive).hexdigest()}  {archive_spec.name}\n".encode("utf-8")
+        )
+        return output / archive_spec.name
+
+    monkeypatch.setattr(build_model_hub_engine, "build_source_release", build_target_source)
+
+    target_dir = tmp_path / "single-target"
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "fetch-source", "--target", "linux-amd64", "--output-dir", str(target_dir),
+    ]) == 0
+    assert seen_targets == ["linux-amd64"]
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True and out["target"] == "linux-amd64" and out["asset_count"] == 2
+    guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
+    # Unknown target fails closed before invoking builder.
+    seen_targets.clear()
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "fetch-source", "--target", "freebsd-amd64", "--output-dir", str(tmp_path / "bad-target"),
+    ]) == 1
+    assert seen_targets == []
+    assert "unsupported Model Hub engine target" in capsys.readouterr().err
+
+    # Symlink output directory fails closed before invoking builder and writes zero files to target.
+    if os.name != "nt":
+        real_target = tmp_path / "symlink-fetch-real"
+        real_target.mkdir()
+        symlink_out = tmp_path / "symlink-fetch-out"
+        symlink_out.symlink_to(real_target)
+        assert guard.main([
+            "--manifest", str(manifest_path),
+            "fetch-source", "--target", "linux-amd64", "--output-dir", str(symlink_out),
+        ]) == 1
+        assert seen_targets == []
+        assert list(real_target.iterdir()) == []
+        assert "not a safe directory" in capsys.readouterr().err
+
+    # Extra file, tampered archive, wrong sidecar, or whitespace-padded sidecar fails closed.
+    (target_dir / "unexpected.txt").write_text("extra", encoding="utf-8")
+    with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*unexpected.txt"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+    (target_dir / "unexpected.txt").unlink()
+
+    archive_file = next(target_dir.glob("*.tar.gz"))
+    original_archive = archive_file.read_bytes()
+    archive_file.write_bytes(original_archive[:-1] + bytes([original_archive[-1] ^ 0xFF]))
+    with pytest.raises(guard.ReleaseGuardError, match="archive checksum mismatch"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+    archive_file.write_bytes(original_archive)
+
+    sidecar_file = next(target_dir.glob("*.sha256"))
+    original_sidecar = sidecar_file.read_bytes()
+    padded_sidecar = original_sidecar[:-1] + (b" " * (257 - len(original_sidecar))) + b"\n"
+    assert len(padded_sidecar) == 257
+    sidecar_file.write_bytes(padded_sidecar)
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
+    sidecar_file.write_bytes(original_sidecar[:-1] + b"\r\n")
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
+    sidecar_file.write_text("0" * 64 + f"  {archive_file.name}\n", encoding="utf-8")
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.verify_target_release_asset(manifest_path, target_dir, "linux-amd64")
+
+
+def test_assemble_source_verifies_all_thirteen_assets_and_rejects_tampering(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, _owned, built = _manifest(tmp_path)
+    spec = guard.load_release_spec(manifest_path)
+    prefix = "model-hub-engine-patched-target-deadbeef-"
+
+    def make_inputs(dest: Path) -> Path:
+        dest.mkdir()
+        for archive in spec.archives:
+            target_dir = dest / f"{prefix}{archive.platform}"
+            target_dir.mkdir()
+            data = built[archive.name]
+            (target_dir / archive.name).write_bytes(data)
+            (target_dir / f"{archive.name}.sha256").write_bytes(
+                f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n".encode("utf-8")
+            )
+        return dest
+
+    isolated = make_inputs(tmp_path / "isolated-ok")
+    assembled = tmp_path / "assembled-ok"
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "assemble-source",
+        "--artifact-prefix", prefix,
+        "--input-dir", str(isolated),
+        "--output-dir", str(assembled),
+    ]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and payload["asset_count"] == 13
+    assert (assembled / "model-hub-engine-manifest.json").read_bytes() == manifest_path.read_bytes()
+    guard.verify_release_assets(manifest_path, assembled)
+
+    # Missing platform directory fails closed and leaves output directory uncreated.
+    missing_dir = make_inputs(tmp_path / "isolated-missing")
+    missing_platform = spec.archives[0].platform
+    shutil.rmtree(missing_dir / f"{prefix}{missing_platform}")
+    missing_out = tmp_path / "out-missing"
+    with pytest.raises(guard.ReleaseGuardError, match=f"missing=.*{prefix}{missing_platform}"):
+        guard.assemble_source_assets(manifest_path, missing_dir, missing_out, artifact_prefix=prefix)
+    assert not missing_out.exists()
+
+    # Extra/7th matching artifact directory fails closed.
+    seventh_dir = make_inputs(tmp_path / "isolated-seventh")
+    (seventh_dir / f"{prefix}extra").mkdir()
+    with pytest.raises(guard.ReleaseGuardError, match=f"unexpected=.*{prefix}extra"):
+        guard.assemble_source_assets(manifest_path, seventh_dir, tmp_path / "out-seventh", artifact_prefix=prefix)
+
+    # Loose file in input_dir fails closed as unsafe entry.
+    loose_dir = make_inputs(tmp_path / "isolated-loose")
+    (loose_dir / "model-hub-engine-manifest.json").write_bytes(manifest_path.read_bytes())
+    with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
+        guard.assemble_source_assets(manifest_path, loose_dir, tmp_path / "out-loose", artifact_prefix=prefix)
+
+    # Extra file smuggled inside one platform directory fails closed.
+    smuggled_dir = make_inputs(tmp_path / "isolated-smuggled")
+    first_platform_dir = smuggled_dir / f"{prefix}{spec.archives[0].platform}"
+    (first_platform_dir / "model-hub-engine-manifest.json").write_bytes(manifest_path.read_bytes())
+    with pytest.raises(guard.ReleaseGuardError, match="unexpected=.*model-hub-engine-manifest.json"):
+        guard.assemble_source_assets(manifest_path, smuggled_dir, tmp_path / "out-smuggled", artifact_prefix=prefix)
+
+    # Whitespace-padded 257-byte sidecar inside one platform directory fails closed.
+    padded_dir = make_inputs(tmp_path / "isolated-padded")
+    padded_sidecar_path = padded_dir / f"{prefix}{spec.archives[0].platform}" / f"{spec.archives[0].name}.sha256"
+    raw_sidecar = padded_sidecar_path.read_bytes()
+    padded_sidecar = raw_sidecar[:-1] + (b" " * (257 - len(raw_sidecar))) + b"\n"
+    assert len(padded_sidecar) == 257
+    padded_sidecar_path.write_bytes(padded_sidecar)
+    padded_out = tmp_path / "out-padded"
+    with pytest.raises(guard.ReleaseGuardError, match="not canonical"):
+        guard.assemble_source_assets(manifest_path, padded_dir, padded_out, artifact_prefix=prefix)
+    assert not padded_out.exists()
+
+    # Tampered archive digest inside one platform directory fails closed and leaves output uncreated.
+    tampered_dir = make_inputs(tmp_path / "isolated-tampered")
+    target_path = tampered_dir / f"{prefix}{spec.archives[0].platform}" / spec.archives[0].name
+    original = target_path.read_bytes()
+    target_path.write_bytes(original[:-1] + bytes([original[-1] ^ 0x01]))
+    tampered_out = tmp_path / "out-tampered"
+    with pytest.raises(guard.ReleaseGuardError, match="archive checksum mismatch"):
+        guard.assemble_source_assets(manifest_path, tampered_dir, tampered_out, artifact_prefix=prefix)
+    assert not tampered_out.exists()
+
+    # Non-empty output directory and invalid artifact prefix fail closed.
+    nonempty_out = tmp_path / "out-nonempty"
+    nonempty_out.mkdir()
+    (nonempty_out / "stale.txt").write_text("stale", encoding="utf-8")
+    with pytest.raises(guard.ReleaseGuardError, match="fresh empty directory"):
+        guard.assemble_source_assets(manifest_path, isolated, nonempty_out, artifact_prefix=prefix)
+
+    with pytest.raises(guard.ReleaseGuardError, match="artifact prefix is invalid"):
+        guard.assemble_source_assets(manifest_path, isolated, tmp_path / "out-bad-prefix", artifact_prefix="../escape-")
+
+    # Symlinked platform directory, symlinked file inside target dir, and symlinked output_dir fail closed (POSIX).
+    if os.name != "nt":
+        sym_platform_in = make_inputs(tmp_path / "isolated-sym-dir")
+        victim_dir = sym_platform_in / f"{prefix}{spec.archives[0].platform}"
+        moved_dir = tmp_path / "elsewhere-platform-dir"
+        victim_dir.rename(moved_dir)
+        victim_dir.symlink_to(moved_dir)
+        with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
+            guard.assemble_source_assets(
+                manifest_path, sym_platform_in, tmp_path / "out-sym-dir", artifact_prefix=prefix,
+            )
+
+        sym_file_in = make_inputs(tmp_path / "isolated-sym-file")
+        sym_archive = sym_file_in / f"{prefix}{spec.archives[0].platform}" / spec.archives[0].name
+        real_copy = tmp_path / "elsewhere.tar.gz"
+        real_copy.write_bytes(sym_archive.read_bytes())
+        sym_archive.unlink()
+        sym_archive.symlink_to(real_copy)
+        with pytest.raises(guard.ReleaseGuardError, match="unsafe entries"):
+            guard.assemble_source_assets(
+                manifest_path, sym_file_in, tmp_path / "out-sym-file", artifact_prefix=prefix,
+            )
+
+        sym_out_real = tmp_path / "symlink-assemble-real"
+        sym_out_real.mkdir()
+        sym_out = tmp_path / "symlink-assemble-out"
+        sym_out.symlink_to(sym_out_real)
+        with pytest.raises(guard.ReleaseGuardError, match="not a safe directory"):
+            guard.assemble_source_assets(manifest_path, isolated, sym_out, artifact_prefix=prefix)
+        assert list(sym_out_real.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -701,32 +913,189 @@ def test_release_inventory_outage_fails_primary_but_leaves_master_recoverable(tm
     assert guard.plan_guarded_releases(packaged, None, tmp_path / "fallback", repo=tmp_path) == ["model-hub-engine-v7.2.149-1"]
 
 
+def test_plan_single_manifest_copies_dispatched_manifest_byte_identically_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    expected_bytes = manifest_path.read_bytes()
+
+    def unexpected_history_scan(*_args, **_kwargs):
+        raise AssertionError("single-manifest plan must not scan shipped release tags")
+
+    monkeypatch.setattr(guard, "shipped_bundle_manifests", unexpected_history_scan)
+
+    api_out = tmp_path / "api-out"
+    assert guard.plan_guarded_releases(
+        manifest_path, None, api_out, repo=tmp_path, single_manifest=True,
+    ) == ["model-hub-engine-v7.2.149-1"]
+    assert {p.name: p.read_bytes() for p in api_out.iterdir()} == {
+        "model-hub-engine-v7.2.149-1.json": expected_bytes,
+    }
+
+    cli_out = tmp_path / "cli-out"
+    assert guard.main([
+        "--manifest", str(manifest_path),
+        "plan", "--single-manifest", "--output-dir", str(cli_out),
+    ]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"ok": True, "releases": ["model-hub-engine-v7.2.149-1"]}
+    assert {p.name: p.read_bytes() for p in cli_out.iterdir()} == {
+        "model-hub-engine-v7.2.149-1.json": expected_bytes,
+    }
+
+    with pytest.raises(guard.ReleaseGuardError, match="cannot be combined"):
+        guard.plan_guarded_releases(
+            manifest_path, tmp_path / "listed", tmp_path / "both-out", repo=tmp_path, single_manifest=True,
+        )
+    with pytest.raises(SystemExit) as exc_info:
+        guard.main([
+            "--manifest", str(manifest_path),
+            "plan", "--single-manifest", "--listed-dir", str(tmp_path / "listed"), "--output-dir", str(tmp_path / "both-cli"),
+        ])
+    assert exc_info.value.code == 2
+
+    invalid_manifest = tmp_path / "invalid.json"
+    invalid_manifest.write_text('{"asset_release_tag": "model-hub-engine-v7.2.149-1"}\n', encoding="utf-8")
+    invalid_out = tmp_path / "invalid-out"
+    assert guard.main([
+        "--manifest", str(invalid_manifest),
+        "plan", "--single-manifest", "--output-dir", str(invalid_out),
+    ]) == 1
+    assert not invalid_out.exists()
+
+
+def _run_workflow_dispatch_plan_step(
+    tmp_path: Path,
+    manifest_bytes: bytes,
+) -> tuple[subprocess.CompletedProcess[str], bytes, Path]:
+    import yaml
+
+    workflow = yaml.safe_load(
+        (guard.REPO_ROOT / ".github/workflows/model-hub-engine-release-guard.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = workflow["jobs"]["plan"]["steps"]
+    step_run = next(step for step in steps if step.get("id") == "plan_dispatch")["run"]
+    staged = tmp_path / "workflow"
+    (staged / "scripts").mkdir(parents=True)
+    (staged / "vibe/model_hub_runtime").mkdir(parents=True)
+    for name in ("model_hub_engine_release_guard.py", "release_asset_download.py"):
+        shutil.copy2(guard.REPO_ROOT / "scripts" / name, staged / "scripts" / name)
+    (staged / "core").mkdir()
+    for name in ("__init__.py", "model_hub_engine_manifest.py"):
+        shutil.copy2(guard.REPO_ROOT / "core" / name, staged / "core" / name)
+    manifest = staged / "vibe/model_hub_runtime/cliproxyapi_manifest.json"
+    manifest.write_bytes(manifest_bytes)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    output = staged / "github-output"
+    environment = os.environ.copy()
+    environment["GITHUB_OUTPUT"] = str(output)
+    environment["RUNNER_TEMP"] = str(runner_temp)
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", step_run],
+        cwd=staged,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return result, output.read_bytes() if output.exists() else b"", runner_temp / "guarded-manifests"
+
+
+def test_workflow_dispatch_plan_step_emits_only_dispatched_manifest_and_fails_closed(tmp_path: Path) -> None:
+    manifest_path, _owned, _built = _manifest(tmp_path)
+    manifest_bytes = manifest_path.read_bytes()
+
+    result, output, guarded_dir = _run_workflow_dispatch_plan_step(tmp_path / "valid", manifest_bytes)
+    assert result.returncode == 0, result.stderr
+    assert output == b'releases=["model-hub-engine-v7.2.149-1"]\n'
+    assert {p.name: p.read_bytes() for p in guarded_dir.iterdir()} == {
+        "model-hub-engine-v7.2.149-1.json": manifest_bytes,
+    }
+
+    bad_result, bad_output, bad_guarded_dir = _run_workflow_dispatch_plan_step(
+        tmp_path / "invalid", b'{"schema_version": 1}\n',
+    )
+    assert bad_result.returncode != 0
+    assert bad_output == b""
+    assert not bad_guarded_dir.exists()
+
+
 def test_the_guard_workflow_plans_every_guarded_release_and_recovers_each_through_the_script() -> None:
     import yaml
 
     text = (guard.REPO_ROOT / ".github/workflows/model-hub-engine-release-guard.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
     plan, job = workflow["jobs"]["plan"], workflow["jobs"]["guard"]
-    plan_run = "\n".join(step.get("run", "") for step in plan["steps"])
+    dispatch_plan_step = next(step for step in plan["steps"] if step.get("id") == "plan_dispatch")
+    sweep_plan_step = next(step for step in plan["steps"] if step.get("id") == "plan")
     guard_run = "\n".join(step.get("run", "") for step in job["steps"])
 
     assert "schedule" in workflow[True] and len(workflow[True]["schedule"]) == 2
+    # Six-way parallel clean-from-source build feeds assembly before publication.
+    build_target = workflow["jobs"]["build-patched-source-target"]
+    build_assemble = workflow["jobs"]["build-patched-source"]
+    assert build_target["if"] == "github.event_name == 'workflow_dispatch'"
+    assert build_target["permissions"] == {"contents": "read"}
+    assert build_target["strategy"]["fail-fast"] is True
+    assert set(build_target["strategy"]["matrix"]["platform"]) == set(guard.EXPECTED_PLATFORMS)
+    target_go = next(step for step in build_target["steps"] if str(step.get("uses", "")).startswith("actions/setup-go@"))
+    assert target_go["with"]["cache"] is False
+    target_run = "\n".join(step.get("run", "") for step in build_target["steps"])
+    assert 'fetch-source \\\n' in target_run and '--target "$TARGET_PLATFORM"' in target_run
+    target_upload = next(step for step in build_target["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+    assert target_upload["with"]["retention-days"] == 1 and target_upload["with"]["compression-level"] == 0
+
+    assert build_assemble["if"] == "github.event_name == 'workflow_dispatch'"
+    assert build_assemble["needs"] == ["build-patched-source-target"]
+    assert build_assemble["permissions"] == {"contents": "read"}
+    assemble_download = next(step for step in build_assemble["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@"))
+    assert assemble_download["with"].get("merge-multiple", False) is False
+    assert assemble_download["with"]["pattern"] == "model-hub-engine-patched-target-${{ github.sha }}-*"
+    assemble_run = "\n".join(step.get("run", "") for step in build_assemble["steps"])
+    assert "assemble-source" in assemble_run and "verify" in assemble_run
+    assert '--artifact-prefix "model-hub-engine-patched-target-${GITHUB_SHA}-"' in assemble_run
+    for job_id in ("build-patched-source-target", "build-patched-source"):
+        for step in workflow["jobs"][job_id].get("steps", []):
+            assert "${{" not in str(step.get("run", "")), f"unquoted expression in run block of {job_id}"
+    assert workflow["jobs"]["publish-patched-source"]["needs"] == "build-patched-source"
     # The publication path is unchanged, and the guard still follows it on a dispatch.
     assert plan["needs"] == ["publish-patched-source"]
     assert "needs.publish-patched-source.result == 'success'" in plan["if"]
     assert text.count("model_hub_engine_release_guard.py publish-draft") == 1
     assert '--target "$GITHUB_SHA"' in text and "--latest=false" in text and "--clobber" not in text
-    # The plan reads the channel through the shipped keys and keeps the packaged engine in the list.
+    # workflow_dispatch checks out the dispatched ref and guards only its manifest;
+    # push/schedule keep the full master + shipped tags + live channel sweep.
     assert plan["permissions"] == {"contents": "read"}
-    assert "model_hub_engine_channel.py commissioned" in plan_run
-    assert "model_hub_engine_channel.py listed" in plan_run
-    assert "model_hub_engine_release_guard.py plan" in plan_run
+    assert plan["outputs"]["releases"] == (
+        "${{ github.event_name == 'workflow_dispatch' && steps.plan_dispatch.outputs.releases || steps.plan.outputs.releases }}"
+    )
+    plan_checkouts = [step for step in plan["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert len(plan_checkouts) == 2
+    dispatch_checkout = next(step for step in plan_checkouts if step.get("if") == "github.event_name == 'workflow_dispatch'")
+    sweep_checkout = next(step for step in plan_checkouts if step.get("if") == "github.event_name != 'workflow_dispatch'")
+    assert "ref" not in dispatch_checkout.get("with", {}) and "fetch-depth" not in dispatch_checkout.get("with", {})
+    assert sweep_checkout["with"]["ref"] == "refs/heads/master" and sweep_checkout["with"]["fetch-depth"] == 0
+    assert dispatch_plan_step["if"] == "github.event_name == 'workflow_dispatch'"
+    assert "model_hub_engine_release_guard.py" in dispatch_plan_step["run"]
+    assert "--single-manifest" in dispatch_plan_step["run"]
+    assert "model_hub_engine_channel.py" not in dispatch_plan_step["run"]
+    assert "--listed-dir" not in dispatch_plan_step["run"]
+    assert sweep_plan_step["if"] == "github.event_name != 'workflow_dispatch'"
+    assert "model_hub_engine_channel.py commissioned" in sweep_plan_step["run"]
+    assert "model_hub_engine_channel.py listed" in sweep_plan_step["run"]
+    assert "model_hub_engine_release_guard.py plan" in sweep_plan_step["run"]
+    assert "--listed-dir" in sweep_plan_step["run"]
     # Each release is verified and recovered by the tested script, then backed up under its manifest digest.
     fallback = workflow["jobs"]["packaged-plan"]
-    for job_name in ("plan", "packaged-plan"):
-        checkout = workflow["jobs"][job_name]["steps"][0]["with"]
-        assert checkout["ref"] == "refs/heads/master" and checkout["fetch-depth"] == 0
-    assert fallback["needs"] == ["plan"] and fallback["if"] == "!cancelled() && needs.plan.result == 'failure'"
+    fallback_checkout = fallback["steps"][0]["with"]
+    assert fallback_checkout["ref"] == "refs/heads/master" and fallback_checkout["fetch-depth"] == 0
+    assert fallback["needs"] == ["plan"]
+    assert fallback["if"] == "!cancelled() && github.event_name != 'workflow_dispatch' && needs.plan.result == 'failure'"
     assert fallback["permissions"] == {"contents": "read"}
     fallback_run = "\n".join(step.get("run", "") for step in fallback["steps"])
     assert "release_guard.py plan" in fallback_run and "--listed-dir" not in fallback_run

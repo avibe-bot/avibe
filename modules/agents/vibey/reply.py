@@ -1,43 +1,137 @@
-"""A Bot's reply tool. The call's result is a receipt, never a second copy of its text."""
+"""Send only to an explicitly addressed IM room; never emit a Turn output."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+import asyncio
+from collections.abc import Callable, Mapping
+import json
+import re
 from typing import Any
 
+from sqlalchemy.engine import Engine
+
 from core.agent_core.messages import text
-from core.agent_core.tools.base import CallInstance, ToolContext, ToolResult, ToolSpec
-from core.agent_output import Reply
-from core.message_output import MessageOutput
+from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
+from core.im_input import _NATIVE_ID
+from core.im_reply import Refused, claim, destination, parse_room
+from core.reply_enhancer import process_reply
+from modules.im.base import RoomNotBound, SendRejected
 
 
-def reply_key(call: CallInstance) -> str:
-    # Response row ids are generated locally; a provider call id alone can recur.
-    return f"reply:{call.response_id}:{call.tool_call_id}"
+def _failure(exc: Exception) -> dict:
+    # Only a definite rejection allows the model to consider sending again.
+    # Never echo SDK exceptions containing request URLs or headers.
+    if isinstance(exc, RoomNotBound):
+        return {"ok": False, "code": "not_bound"}
+    response = getattr(exc, "response", None)
+    status = getattr(exc, "status", None) or getattr(response, "status_code", None)
+    if isinstance(exc, SendRejected):
+        reason = str(exc)
+    elif isinstance(status, int) and 400 <= status < 500:
+        detail = response.get("error") if hasattr(response, "get") else None
+        reason = detail or getattr(exc, "text", None) or getattr(exc, "message", None) or f"HTTP {status}"
+    elif status == 200 and hasattr(response, "get") and response.get("error"):
+        reason = response.get("error")  # Slack API rejection in a successful HTTP envelope.
+    else:
+        return {"ok": False, "code": "uncertain"}
+    return {"ok": False, "code": "failed", "reason": str(reason)[:300]}
 
 
-def sent_result() -> ToolResult:
-    return ToolResult((text("Reply sent."),), details={"reply_sent": True})
+def _without_broadcast(platform: str, body: str) -> str:
+    if platform == "lark":
+        return re.sub(r'''<(?=at\s+[^>]*?\bid\s*=\s*['"]?all\b)''', "＜", body, flags=re.I)
+    return body
+
+
+def receipt_result(receipt: dict) -> ToolResult:
+    return ToolResult((text(json.dumps(receipt, ensure_ascii=False)),), is_error=not receipt["ok"])
 
 
 class ReplyTool:
     spec = ToolSpec(
         "reply",
-        "Send the user a message in the middle of your work and keep working. Use it only when you have something "
-        "that helps them: the answer they asked for, or news that changes what they will do. Not to acknowledge, "
-        "not to describe what you are doing. It is not your final reply: end the Turn as you otherwise would, "
-        "leaving out what you already said here.",
-        {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "additionalProperties": False},
+        "Send plain text into an IM room bound to you: `room` is an IM line's `room=` verbatim (thread included), "
+        "`reply_to` its `message=` id; never invent either. Not for acknowledging. After `uncertain`, or `failed` with "
+        "`parts_sent`, some text may have arrived: do not resend. After `not_bound`, `unknown_thread`, "
+        "`unknown_reply_to` or `invalid_room`, do not guess another address.",
+        {"type": "object", "properties": {key: {"type": "string"} for key in ("room", "text", "reply_to")},
+         "required": ["room", "text"], "additionalProperties": False},
     )
 
-    def __init__(self, send: Callable[[CallInstance, Reply], Awaitable[bool]]) -> None:
-        self._send = send
+    def __init__(self, controller, engine: Engine, session_id: str, live: Callable[[], bool]) -> None:
+        self.controller = controller
+        self.engine = engine
+        self.session_id = session_id
+        self.live = live
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
-        body = arguments.get("text")
-        if ctx.call is None or not isinstance(body, str):
-            return ToolResult((text("No reply sent."),), is_error=True)
-        output = MessageOutput(completes_run=False, idempotency_key=reply_key(ctx.call), durable_call_reply=True)
-        if await self._send(ctx.call, Reply(body, output=output)):
-            return sent_result()
-        return ToolResult((text("No reply sent."),))
+        call = ctx.call
+        if not call or call.session_id != self.session_id or not self.live() or ctx.cancel.cancelled:
+            return receipt_result({"ok": False, "code": "bot_unavailable"})
+        previous = await asyncio.to_thread(claim, self.engine, call)
+        if previous:
+            return receipt_result(previous)
+        sent = []
+        try:
+            receipt = await self._send(arguments, ctx, sent)
+        except Refused as exc:
+            receipt = {"ok": False, "code": str(exc)}
+            if str(exc) in {"unknown_thread", "unknown_reply_to"}:
+                receipt["reason"] = "That thread or message is not known in this room; use ids from an IM line of the room."
+        except Exception as exc:
+            receipt = _failure(exc)
+        if sent and not receipt["ok"]:
+            receipt.update(message_id=sent[0], parts_sent=len(sent))
+        await asyncio.to_thread(claim, self.engine, call, receipt)
+        return receipt_result(receipt)
+
+    async def _send(self, arguments: Mapping[str, Any], ctx: ToolContext, sent: list[str]) -> dict:
+        room = parse_room(arguments.get("room", ""))
+        body = arguments["text"].strip() if isinstance(arguments.get("text"), str) else ""
+        reply_to = arguments.get("reply_to")
+        if "reply_to" in arguments and (not isinstance(reply_to, str) or not _NATIVE_ID.fullmatch(reply_to)):
+            raise Refused("unknown_reply_to")
+        parsed = process_reply("\n" + body)
+        if not body or parsed.files or parsed.buttons or parsed.secret_requests or parsed.visible_text.strip() != body:
+            raise Refused("unsupported")
+        platform = room.platform
+        body = _without_broadcast(platform, body)
+        target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
+        # Validate the requested message above, but send and report the same native
+        # parent. Slack and Lark address the thread root, not a nested reply.
+        threaded = platform in {"slack", "lark"}
+        if threaded:
+            parent = target.thread_id or reply_to
+        elif platform == "telegram":
+            parent = reply_to
+        else:
+            parent = None
+        client = self.controller.im_clients.get(platform)
+        if not client or not self.controller.is_im_transport_ready(platform):
+            raise Refused("platform_unavailable")
+        if platform == "wechat":
+            body = await asyncio.to_thread(client.format_markdown, body)
+        splitter = self.controller.message_dispatcher.split_room_reply
+        chunks = await asyncio.to_thread(splitter, target, body)
+        for chunk in chunks:
+            current = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
+            if current.channel_id != target.channel_id:
+                raise Refused("not_bound")
+            if ctx.cancel.cancelled or not self.live():
+                raise Refused("bot_unavailable")
+            if self.controller.im_clients.get(platform) is not client or not self.controller.is_im_transport_ready(platform):
+                raise Refused("platform_unavailable")
+            mid = await client.send_message(target, chunk, parse_mode="markdown", reply_to=parent)
+            if not mid:
+                raise Refused("uncertain")
+            sent.append(str(mid))
+        receipt = {"ok": True, "room": room.to_key(), "message_id": sent[0]}
+        if len(sent) > 1:
+            receipt["parts"] = len(sent)
+        if reply_to:
+            receipt["reply_to_applied"] = parent == reply_to
+            if threaded:
+                receipt["threaded"] = True
+        if platform == "wechat" and sent[0].startswith("wc-"):
+            receipt["message_id_native"] = False
+        return receipt

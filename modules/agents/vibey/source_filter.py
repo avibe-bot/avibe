@@ -14,7 +14,7 @@ from typing import Any, Mapping, Sequence
 
 from core.agent_core.messages import UserMessage, message_from_dict, message_to_dict, text
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
-from core.handlers.model_hub.source_filter import PROTOCOL_VERSION, REASON_MAX_CHARS, HookFailed, Say, SourceFilterHooks
+from core.handlers.model_hub.source_filter import PROTOCOL_VERSION, HookFailed, Say, SourceFilterHooks
 from core.handlers.model_hub.source_filter_rewrite import RewriteFailed, RewriteRunner
 from core.tool_activity import step_id
 
@@ -84,10 +84,7 @@ class _AfterLocalTool:
                 return result
             logger.info("Source filter %s: %s", hook, answer["action"])
             if answer["action"] == "block":
-                reason = answer.get("reason", "").strip()[:REASON_MAX_CHARS] if answer.get("reason") else ""
-                message = (self._say("modelHub.sourceFilter.blocked", reason=reason) if reason
-                           else self._say("modelHub.sourceFilter.blockedNoReason"))
-                return replace(result, content=(text(message),), is_error=True)
+                return replace(result, content=(text(self._say("modelHub.sourceFilter.blocked")),), is_error=True)
             return await asyncio.to_thread(_replacement, answer["output"], result)
         except HookFailed as error:
             self._hooks.note_failure(hook, error)

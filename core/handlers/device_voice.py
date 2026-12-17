@@ -8,6 +8,7 @@ import binascii
 from html.parser import HTMLParser
 import io
 import re
+import time
 from urllib.parse import urlsplit
 import wave
 
@@ -24,6 +25,8 @@ VOICE_FAILURE_REASONS = {
     "voice_unavailable": "voice_unavailable", "voice_upstream_unavailable": "voice_upstream_unavailable",
     "voice_response_too_large": "voice_response_too_large", "audio_too_large": "audio_too_large",
     "invalid_speech": "invalid_speech", "speech_withheld": "speech_withheld", "invalid_device_id": "invalid_device_id",
+    "device_realtime_unavailable": "voice_upstream_unavailable",
+    "device_chat_tools_forbidden": "chat_failed",
     "device_chat_unavailable": "chat_failed", "device_chat_not_active": "chat_failed", "device_chat_closed": "chat_failed",
 }
 
@@ -127,6 +130,76 @@ def speech_projection(text: str) -> str:
     return "".join(chosen).strip()
 
 
+class SentenceProjection:
+    """Emit a stable plain-prose prefix; defer structured text to final projection."""
+
+    def __init__(self):
+        self.buffer = ""
+        self.sent = ""
+        self.count = 0
+
+    def feed(self, delta: str) -> list[str]:
+        self.buffer += delta
+        if len(self.buffer) > 8000:
+            raise ValueError("invalid_speech")
+        # A period may belong to an address/decimal; newlines or Markdown may
+        # change a paragraph's meaning. Only unambiguous plain prose goes early.
+        if any(not (c.isalnum() or c in " ,，、（）()。！？!?") for c in self.buffer):
+            return []
+        return self._take(speech_projection(self.buffer))
+
+    def finish(self, answer: str) -> list[str]:
+        return self._take(speech_projection(answer))
+
+    def _take(self, projected: str) -> list[str]:
+        if not projected.startswith(self.sent):
+            raise ValueError("speech_withheld")
+        remaining = projected[len(self.sent):]
+        sentences = re.findall(r"[^。！？.!?]+[。！？.!?]", remaining)
+        self.count += len(sentences)
+        if self.count > 2 or len(projected) > MAX_SPEECH_CHARS:
+            raise ValueError("invalid_speech")
+        self.sent = projected
+        return sentences
+
+
+async def stream_answer(chat, args: dict, emit, *, generate=None) -> str:
+    """Only projected complete sentences and numeric timing cross private IPC."""
+    projection = SentenceProjection()
+    first_text = True
+
+    async def sentences(values):
+        for sentence in values:
+            await emit({"event": "sentence", "text": sentence, "at_ns": time.monotonic_ns()})
+
+    async def on_text(delta):
+        nonlocal first_text
+        if first_text:
+            first_text = False
+            await emit({"event": "first_text", "at_ns": time.monotonic_ns()})
+        await sentences(projection.feed(delta))
+
+    # Preserve the existing handoff before any sentence is emitted. A late tool
+    # call cannot append a fallback sentence to already-started speech.
+    from core.handlers.device_chat import ToolsForbidden
+
+    try:
+        answer = (await generate(on_text) if generate is not None else
+                  await chat.answer(args["conversation_id"], args["request_id"], args["text"], on_text=on_text))
+    except ToolsForbidden:
+        if projection.count:
+            raise
+        from vibe.i18n import t
+
+        answer = t("device.chatOnly", getattr(chat.controller.config, "language", "en"))
+    if first_text:  # Some adapters only supply final text.
+        await emit({"event": "first_text", "at_ns": time.monotonic_ns()})
+    await sentences(projection.finish(answer))
+    if not projection.sent:
+        raise ValueError("speech_withheld")
+    return answer
+
+
 def _wav(data: bytes, *, input_audio: bool) -> None:
     try:
         with wave.open(io.BytesIO(data), "rb") as audio:
@@ -180,7 +253,10 @@ async def cloud_audio(config, action: str, value: str) -> dict:
                 if response.status != 200:
                     raise ValueError("voice_upstream_unavailable")
                 data = bytearray()
+                first_audio_at_ns = None
                 async for chunk in response.content.iter_chunked(16384):
+                    if chunk and first_audio_at_ns is None:
+                        first_audio_at_ns = time.monotonic_ns()
                     data.extend(chunk)
                     if len(data) > MAX_AUDIO_BYTES:
                         raise ValueError("voice_response_too_large")
@@ -188,7 +264,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
                     if response.content_type != "audio/wav":
                         raise ValueError("invalid_audio")
                     _wav(bytes(data), input_audio=False)
-                    return {"audio": base64.b64encode(data).decode("ascii")}
+                    return {"audio": base64.b64encode(data).decode("ascii"), "first_audio_at_ns": first_audio_at_ns}
                 import json
 
                 payload = json.loads(data)
@@ -202,7 +278,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
         raise ValueError("voice_upstream_unavailable") from None
 
 
-async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread) -> dict:
+async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
     """Trusted private IPC; model execution is always the isolated chat-only path."""
     from core.handlers.device_chat import DeviceChat, ToolsForbidden, TargetBotError
     from vibe import cli
@@ -223,12 +299,19 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         "close_device": {"action", "device_id"},
         "close": {"action", "conversation_id"},
         "chat": {"action", "conversation_id", "request_id", "text"},
+        "chat_stream": {"action", "conversation_id", "request_id", "text"},
+        "voice_turn": {"action", "conversation_id", "request_id", "audio"},
+        "playback": {"action", "conversation_id", "request_id", "segment_ids"},
         "history": {"action", "conversation_id"},
     }
     if not isinstance(action, str) or action not in allowed:
         return _failure(controller, "invalid_device_request", "invalidRequest")
     fields = set(args) - ({"bot"} if action == "open" else set())
+    if action == "transcribe" and {"conversation_id", "request_id"} <= fields:
+        fields = fields - {"conversation_id", "request_id"}
     if fields != allowed[action]:
+        return _failure(controller, "invalid_device_request", "invalidRequest")
+    if action in {"chat_stream", "voice_turn"} and emit is None:
         return _failure(controller, "invalid_device_request", "invalidRequest")
     try:
         if action == "status":
@@ -237,13 +320,21 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             chat = getattr(controller, "device_chat", None)
             payload = {"asr_available": AudioAsrService(controller.config).is_available(),
                        "tts_available": "requires_cloud_capability", "bot": chat.active.bot_handle if chat and chat.active else None,
-                       "execution_policy": "device_chat_only_v1",
+                       "execution_policy": "device_voice_chat_v2",
                        "conversation_id": chat.active.id if chat and chat.active else None}
         elif action in {"transcribe", "speech"}:
             value = args["audio" if action == "transcribe" else "text"]
             if not isinstance(value, str):
                 raise ValueError("invalid_device_request")
+            chat = None
+            if action == "transcribe" and "conversation_id" in args:
+                chat = getattr(controller, "device_chat", None)
+                if chat is None:
+                    raise ValueError("device_chat_not_active")
+                await chat.start_fallback(args["conversation_id"], args["request_id"])
             payload = await cloud_audio(controller.config, action, value)
+            if chat is not None:
+                await chat.transcribed(args["conversation_id"], args["request_id"], payload["text"])
         else:
             chat = getattr(controller, "device_chat", None)
             if chat is None:
@@ -268,6 +359,23 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 payload = {}
             elif action == "history":
                 payload = {"transcript": await run_sync(lambda: chat.history(args["conversation_id"]))}
+            elif action == "voice_turn":
+                # RealtimeSession bounds the Cloud exchange. The listener owns
+                # the remaining processing budget and cancels this IPC request
+                # on expiry; a slow consultation must not start another answer.
+                payload = await chat.voice_turn(
+                    args["conversation_id"], args["request_id"], args["audio"], emit)
+            elif action == "playback":
+                await chat.playback(args["conversation_id"], args["request_id"], args["segment_ids"])
+                payload = {}
+            elif action == "chat_stream":
+                async def projected(event):
+                    if event["event"] == "sentence":
+                        await chat.segment(args["request_id"], event, emit)
+                    else:
+                        await emit(event)
+                await stream_answer(chat, args, projected)
+                payload = {"request_id": args["request_id"]}
             else:
                 try:
                     answer = await chat.answer(args["conversation_id"], args["request_id"], args["text"])
@@ -286,7 +394,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
 
         response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
         return response
-    except (ValueError, TypeError, OSError) as error:
+    except (ValueError, TypeError, OSError, asyncio.TimeoutError) as error:
         response = _failure(controller, "device_voice_unavailable", "unavailable")
         # A fixed reason helps tell why a voice step failed; never an upstream body or message.
         reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None

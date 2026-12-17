@@ -483,3 +483,127 @@ def test_source_repository_is_derived_from_the_manifest_source() -> None:
     )
     with pytest.raises(builder.BuildError, match="source is invalid"):
         builder._manifest_source({"source": "someone/else"})
+
+
+def test_single_target_build_is_byte_identical_to_serial_and_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "source"
+    (source / "cmd" / "server").mkdir(parents=True)
+    for name, data in FIXTURE_DOCUMENTS.items():
+        (source / name).write_bytes(data)
+    subprocess.run(["git", "init", "--quiet", str(source)], check=True)
+    subprocess.run(["git", "-C", str(source), "config", "user.email", "test@example.com"], check=True)
+    subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(source), "commit", "--quiet", "-m", "fixture"], check=True)
+    source_sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    patch = _patch(
+        tmp_path / "single.patch",
+        "diff --git a/patched-marker.txt b/patched-marker.txt",
+        "new file mode 100644",
+        "--- /dev/null",
+        "+++ b/patched-marker.txt",
+        "@@ -0,0 +1 @@",
+        "+patched",
+    )
+    manifest = _manifest(tmp_path, source_sha=source_sha, patches=[patch])
+    monkeypatch.setattr(builder, "REPO_ROOT", tmp_path)
+
+    commands: list[tuple[list[str], dict[str, str] | None]] = []
+    real_run = builder._run
+
+    def fake_run(command, *, cwd=None, env=None):
+        commands.append((list(command), dict(env) if env is not None else None))
+        if command[:2] == ["go", "version"]:
+            return "go version go1.26.0 linux/amd64\n"
+        if command[:2] == ["go", "build"]:
+            assert (cwd / "patched-marker.txt").read_text(encoding="utf-8") == "patched\n"
+            binary = Path(command[command.index("-o") + 1])
+            binary.write_bytes(FIXTURE_BINARY)
+            return ""
+        if Path(command[0]).name.startswith("cli-proxy-api") and command[1:] == ["--help"]:
+            return "CLIProxyAPI Version: v7.3.16, Commit: fixture\n"
+        return real_run(command, cwd=cwd, env=env)
+
+    monkeypatch.setattr(builder, "_run", fake_run)
+
+    # Invalid target and --candidate + --target fail closed before running commands or creating output.
+    bad_output = tmp_path / "bad-target"
+    with pytest.raises(builder.BuildError, match="unsupported Model Hub build target"):
+        builder.build_source_release(manifest, bad_output, target="freebsd-amd64", source_repository=str(source))
+    assert not bad_output.exists()
+    assert commands == []
+
+    assert builder.main([
+        "--manifest", str(manifest),
+        "--source-repository", str(source),
+        "--target", "freebsd-amd64",
+        str(bad_output),
+    ]) == 1
+    assert not bad_output.exists()
+    assert commands == []
+
+    with pytest.raises(builder.BuildError, match="cannot be combined with --candidate"):
+        builder.build_source_release(
+            manifest, tmp_path / "cand-target", candidate=True, target="linux-amd64", source_repository=str(source),
+        )
+    assert commands == []
+
+    # Symlink output_dir fails closed before running commands or writing into symlink target (POSIX).
+    if hasattr(Path, "symlink_to"):
+        import os
+        if os.name != "nt":
+            symlink_target = tmp_path / "symlink-real-dir"
+            symlink_target.mkdir()
+            symlink_output = tmp_path / "symlink-output"
+            symlink_output.symlink_to(symlink_target)
+            with pytest.raises(builder.BuildError, match="must not be a symlink"):
+                builder.build_source_release(
+                    manifest, symlink_output, target="linux-amd64", source_repository=str(source), go_binary="go",
+                )
+            assert list(symlink_target.iterdir()) == []
+            assert commands == []
+
+    # Serial reference build across all 6 targets.
+    serial_out = tmp_path / "serial"
+    builder.build_source_release(manifest, serial_out, source_repository=str(source), go_binary="go")
+    serial_files = {path.name: path.read_bytes() for path in serial_out.iterdir()}
+
+    # Six independent single-target builds, then isolated per-target assembly into a full release directory.
+    artifact_prefix = "model-hub-engine-bundled-target-"
+    isolated_targets = tmp_path / "isolated-targets"
+    isolated_targets.mkdir()
+    for target, (asset_arch, expected_goos, expected_goarch, expected_bin) in FIXTURE_TARGETS.items():
+        commands.clear()
+        target_out = isolated_targets / f"{artifact_prefix}{target}"
+        archive_path = builder.build_source_release(
+            manifest,
+            target_out,
+            target=target,
+            source_repository=str(source),
+            go_binary="go",
+        )
+        expected_archive = f"CLIProxyAPI_7.3.16_{asset_arch}.tar.gz"
+        assert archive_path == (target_out / expected_archive).resolve()
+        # Strictly 1 target built, 2 files emitted, no partial manifest written.
+        assert {path.name for path in target_out.iterdir()} == {expected_archive, f"{expected_archive}.sha256"}
+        assert not (target_out / "model-hub-engine-manifest.json").exists()
+        go_builds = [(cmd, env) for cmd, env in commands if cmd[:2] == ["go", "build"]]
+        assert len(go_builds) == 1
+        cmd, env = go_builds[0]
+        assert env is not None
+        assert (env["GOOS"], env["GOARCH"], env["CGO_ENABLED"]) == (expected_goos, expected_goarch, "0")
+        assert Path(cmd[cmd.index("-o") + 1]).name == expected_bin
+        assert "-mod=readonly" in cmd and "-trimpath" in cmd and "-buildvcs=false" in cmd
+        # Byte-for-byte identity with serial output for both archive and sidecar.
+        assert (target_out / expected_archive).read_bytes() == serial_files[expected_archive]
+        assert (target_out / f"{expected_archive}.sha256").read_bytes() == serial_files[f"{expected_archive}.sha256"]
+
+    assembled_out = tmp_path / "assembled"
+    guard.assemble_source_assets(
+        manifest, isolated_targets, assembled_out, artifact_prefix=artifact_prefix,
+    )
+    assembled_files = {path.name: path.read_bytes() for path in assembled_out.iterdir()}
+    assert assembled_files == serial_files

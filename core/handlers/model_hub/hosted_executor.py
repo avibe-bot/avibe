@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Final, Mapping
 
 from config.v2_config import ModelHubSourceConfig
+from vibe.backend_model_catalog import executor_wire_protocol
 from core.agent_core.ai.hosted import reported_cost, reported_counts
 from core.agent_core.ai.sse import SSEParser
 
@@ -143,7 +144,8 @@ def executor_request(
         if chosen:
             query = f"{query}\n\n(Search with {chosen}.)"
     instructions = _SEARCH_INSTRUCTIONS[call.tool]
-    if source.protocol == "google":
+    protocol = executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id)
+    if protocol == "google":
         # Gemini runs Google Search for a built-in tool it is asked to use; nothing forces it, so the instruction
         # names it. The model is in the path (the engine client's), not the body.
         key = _GOOGLE_TOOL_KEYS.get(declaration.get("type"))
@@ -156,8 +158,8 @@ def executor_request(
             "tools": [{key: {}}],
             "generationConfig": {"maxOutputTokens": _GOOGLE_OUTPUT_TOKENS},
         }
-        return ModelHubRequest(payload, protocol=source.protocol)
-    if source.protocol == "anthropic":
+        return ModelHubRequest(payload, protocol=protocol)
+    if protocol == "anthropic":
         payload = {
             "model": model_id,
             "max_tokens": _ANTHROPIC_OUTPUT_TOKENS,
@@ -178,7 +180,7 @@ def executor_request(
         }
         if include:
             payload["include"] = list(include)
-    return ModelHubRequest(payload, protocol=source.protocol)
+    return ModelHubRequest(payload, protocol=protocol)
 
 
 # Renders one of this module's failure keys (``modelHub.hostedTools.*``) in the user's language.
