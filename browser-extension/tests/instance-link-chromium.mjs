@@ -121,12 +121,14 @@ try {
     await expect.poll(async () => (await control()).attached).toEqual([hold]);
     return hold;
   }
-  async function takeBack() {
+  const actionFailed = () => popup.getByText('Avibe couldn’t finish that action. Try again.');
+  async function takeBack({ clearsFailure = false } = {}) {
     const before = (await control()).ended.length;
     await popup.getByRole('button', { name: 'Take back', exact: true }).click();
     await expect.poll(async () => (await control()).ended.length).toBe(before + 1);
     assert.equal((await control()).ended.at(-1), 'taken_back');
     assert.equal((await control()).active.length, 0);
+    if (clearsFailure) await expect(actionFailed()).toHaveCount(0);
     const closed = popup.waitForEvent('close');
     await popup.getByRole('button', { name: 'Done', exact: true }).click();
     await closed;
@@ -134,6 +136,58 @@ try {
   }
   async function snapshot(hold) {
     return control({ snapshot: hold });
+  }
+  async function checkDisconnectFailure() {
+    const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+    await background.evaluate(() => {
+      const local = chrome.storage.local;
+      const set = local.set.bind(local);
+      local.set = (values) => Object.keys(values.avibeBrowserAccount?.pendingRevokes ?? {}).length
+        ? Promise.reject(new Error('Synthetic Disconnect write failure')) : set(values);
+      globalThis.restoreFixtureStorage = () => { local.set = set; };
+    });
+    try {
+      await control({ route_offline: true });
+      await popup.evaluate(() => {
+        const runtime = chrome.runtime;
+        const send = runtime.sendMessage.bind(runtime);
+        let failed = false;
+        let changed = false;
+        const release = new Promise((resolve) => { globalThis.releaseFixtureSnapshot = resolve; });
+        const listen = (message, sender) => {
+          if (message.type === 'browser-changed' && sender.id === runtime.id) changed = true;
+        };
+        runtime.onMessage.addListener(listen);
+        runtime.sendMessage = async (message) => {
+          const result = await send(message);
+          if (message.type === 'disconnect') failed = result === false;
+          if (message.type === 'snapshot' && changed) {
+            await release;
+            globalThis.fixtureSnapshotReturned = failed && Boolean(result);
+          }
+          return result;
+        };
+        globalThis.restoreFixturePopup = () => {
+          runtime.sendMessage = send;
+          runtime.onMessage.removeListener(listen);
+        };
+      });
+      await popup.getByRole('button', { name: 'Disconnect', exact: true }).click();
+      await popup.getByRole('button', { name: /Disconnect.*take back|Take back.*disconnect/i }).click();
+      await expect(actionFailed()).toBeVisible();
+      await popup.evaluate(() => globalThis.releaseFixtureSnapshot());
+      await popup.waitForFunction(() => globalThis.fixtureSnapshotReturned === true);
+      await popup.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await expect(actionFailed()).toBeVisible({ timeout: 500 });
+      await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
+    } finally {
+      await popup.evaluate(() => {
+        globalThis.releaseFixtureSnapshot?.();
+        globalThis.restoreFixturePopup?.();
+      });
+      await background.evaluate(() => globalThis.restoreFixtureStorage());
+      await control({ route_offline: false });
+    }
   }
   const startupStream = (await control()).local_gets;
   await duringRestore({ create: true });
@@ -154,7 +208,34 @@ try {
     assert.equal(result.code, 'ok');
     assert.match(result.snapshot, /Example invoice café/);
   }
-  await takeBack();
+  await checkDisconnectFailure();
+  const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+  const credentialDigest = () => background.evaluate(async () => {
+    const { avibeBrowserAccount } = await chrome.storage.local.get('avibeBrowserAccount');
+    const [link] = Object.values(avibeBrowserAccount.links);
+    if (!link) return null;
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(link.credential));
+    return Array.from(new Uint8Array(digest));
+  });
+  const originalCredential = await credentialDigest();
+  assert.ok(originalCredential);
+  const beforeRace = await control({ wait_for_user: firstHold });
+  const userWaiting = popup.getByText('Waiting for your reply in chat.');
+  await expect(userWaiting).toBeVisible();
+  await control({ reconnect_during_registration_change: true });
+  await expect.poll(async () => {
+    const state = await control();
+    return { race: state.registration_race, attached: state.attached };
+  }, { timeout: 16_000 }).toEqual({
+    race: { stream_version: beforeRace.key_version, current_version: beforeRace.key_version + 1,
+      code: 'authorization_unavailable' },
+    attached: [firstHold],
+  });
+  assert.deepEqual(await credentialDigest(), originalCredential);
+  assert.deepEqual((await control()).ended, beforeRace.ended);
+  await expect(userWaiting).toBeVisible();
+  await expect(actionFailed()).toBeVisible();
+  await takeBack({ clearsFailure: true });
   if (snapshotMode === '1') {
     assert.deepEqual(await snapshot(firstHold), { code: 'hold_inactive' });
     await page.goto(site + '/fixture/sensitive');
@@ -176,8 +257,8 @@ try {
     await page.goto(site + '/fixture/page');
   }
   const localHold = await accept();
-  const endsBeforeFallback = (await control()).ended;
-  const readsBeforeFallback = (await control()).dispatched_reads.length;
+  const beforeFallback = await control();
+  const readsBeforeFallback = beforeFallback.dispatched_reads.length;
   const localDisconnect = Date.now();
   const acrossCut = await control({ stop_loopback: true, ...(snapshotMode === '1' ? { snapshot: localHold } : {}) });
   if (snapshotMode === '1') {
@@ -193,14 +274,14 @@ try {
   }, { timeout: 29_500 }).toBe(true);
   const localFallbackMs = Date.now() - localDisconnect;
   const fallback = await control();
-  assert.equal(fallback.local_gets, startupStream);
+  assert.equal(fallback.local_gets, beforeFallback.local_gets);
   const localPosts = fallback.requests.filter(({ method, loopback, status }) => method === 'POST' && loopback && status === 204);
   const localPostPreflights = fallback.requests.filter(({ preflight_method, loopback, status }) =>
     preflight_method === 'POST' && loopback && status === 204);
   assert.ok(localPosts.length > 1);
   assert.equal(localPostPreflights.length, 1, `Expected ${localPosts.length} loopback POSTs to reuse one preflight`);
   assert.deepEqual(fallback.active, [localHold]);
-  assert.deepEqual(fallback.ended, endsBeforeFallback);
+  assert.deepEqual(fallback.ended, beforeFallback.ended);
   if (snapshotMode === '1') {
     const result = await snapshot(localHold);
     assert.equal(result.code, 'ok');
@@ -279,6 +360,8 @@ try {
     admittedPosts: final.posts, silenceMs: final.silence_ms,
     resumedAfterSilence: true, lostAcceptanceAndRecoveryReceipts: final.dropped_replies.length, activeHolds: final.active.length, deniedOriginAndCredentials: true,
     offerAndEndedSurvivedBackgroundRestore: true,
+    popupDisconnectFailureSurvivedPassiveSnapshot: true,
+    registrationRaceRecoveredWaitingHold: { ...(await control()).registration_race, sameCredential: true },
     archiveEndedBeforeAcceptedOfferOnSameStream: true,
     localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };

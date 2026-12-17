@@ -2125,7 +2125,32 @@ def test_revoke_ends_the_detached_grant_in_the_registry_transaction(account_sock
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
 
 
-def test_retirement_proof_is_exact_and_keeps_a_newer_browser_link(account_socket, monkeypatch):
+@pytest.mark.parametrize("waiting", [False, True])
+def test_reconnect_retries_when_registration_changes_before_account_ticket(account_socket, monkeypatch, waiting):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+    if waiting:
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+
+    version = identity._KEY_VERSION
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        monkeypatch.setattr(identity, "_KEY_VERSION", version + 1)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "error", "code": "authorization_unavailable"}
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": waiting,
+        }
+
+
+def test_retirement_proof_is_exact_and_keeps_a_newer_browser_link(account_socket):
     state = account_socket
     old_credential = _encoded(bytes(range(32)))
     new_credential = _encoded(bytes(range(32, 64)))
@@ -2133,14 +2158,6 @@ def test_retirement_proof_is_exact_and_keeps_a_newer_browser_link(account_socket
         _, old_hold = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
         old_connection, = state.service._by_device.values()
 
-    current = identity._KEY_VERSION
-    with _connect_http(state) as stream:
-        peer = _NoiseClient(stream, state.key)
-        with monkeypatch.context() as patch:
-            patch.setattr(identity, "_KEY_VERSION", current + 1)
-            peer.send({"type": "authenticate", "credential": old_credential})
-            assert peer.receive() == {"type": "error", "code": "invalid_link"}
-        assert browser_channel._read_grant(hold_id=old_hold)["ended_reason"] is None
     with _connect_http(state) as stream:
         peer = _NoiseClient(stream, state.key)
         peer.send({"type": "authenticate", "credential": _encoded(bytes(32))})

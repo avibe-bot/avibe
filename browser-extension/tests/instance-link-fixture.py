@@ -85,6 +85,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     route_offline = False
     drop_revoke_receipt = False
     track_revocation = False
+    race_on_ticket = False
+    registration_race = None
     read_frame = ui_browser_account_channel._ProtectedStream.read
     send_frame = ui_browser_account_channel._ProtectedStream.send
 
@@ -131,7 +133,19 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     original_events = internal_client.browser_channel_events
 
     async def controller_request(operation, data):
+        nonlocal race_on_ticket, registration_race
         call = child.request if child is not None else original_request
+        if race_on_ticket and operation == "account-ticket":
+            race_on_ticket = False
+            next_version = state.claims["key_version"] + 1
+            assert data["key_version"] == next_version - 1
+            state.claims["key_version"] = next_version
+            monkeypatch.setattr(browser_channel_identity, "_KEY_VERSION", next_version)
+            try:
+                return await call(operation, data)
+            except MobileError as error:
+                registration_race = {"stream_version": data["key_version"], "current_version": next_version, "code": error.code}
+                raise
         return await call(operation, data)
 
     async def controller_events(ticket):
@@ -159,7 +173,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
 
         async def fixture(request):
             nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting, child
-            nonlocal route_offline, drop_revoke_receipt, track_revocation
+            nonlocal route_offline, drop_revoke_receipt, track_revocation, race_on_ticket
             params = request.query_params
             path = request.url.path
             if path == "/fixture/control":
@@ -171,6 +185,12 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 if action.get("replace_connection"):
                     connection, = state.service._by_device.values()
                     await state.service.detach(connection)
+                if action.get("reconnect_during_registration_change"):
+                    connection, = state.service._by_device.values()
+                    race_on_ticket = True
+                    await state.service.detach(connection)
+                if action.get("wait_for_user"):
+                    await state.service.wait_for_user(caller, action["wait_for_user"])
                 if action.get("version_increase"):
                     claims["key_version"] += 1
                     monkeypatch.setattr(browser_channel_identity, "_KEY_VERSION", claims["key_version"])
@@ -270,6 +290,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     "dropped_replies": dropped_replies, "dispatched_reads": dispatched_reads,
                     "handover_frames": handover_frames,
                     "disconnect_frames": disconnect_frames, "retirement_frames": retirement_frames,
+                    "registration_race": registration_race,
                     "key_version": claims["key_version"],
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })
