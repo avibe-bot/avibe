@@ -37,6 +37,8 @@ from typing import Any, Callable, Final, Mapping, Optional
 
 from vibe.backend_model_catalog import catalog_model_id
 
+from .reasoning_tiers import EFFORT_SUFFIXES
+
 logger = logging.getLogger(__name__)
 
 PRICE_OVERRIDE_FILENAME: Final = "model_hub_prices.json"
@@ -47,8 +49,8 @@ _MAX_PRICE_PER_MTOK: Final = 100_000.0
 _MAX_FEE_USD: Final = 100_000.0
 _MAX_KEY_CHARS: Final = 128
 _MAX_INT_DIGITS: Final = 400  # below Python's lowest settable int-to-str digit limit (640)
-# An alias may point at another alias, but not forever.
-_MAX_ALIAS_HOPS: Final = 4
+# Bound the entire chain, including aliases that point back through a spelling fallback.
+_MAX_RESOLUTION_HOPS: Final = 4
 # One-hour cache writes cost twice the input price where the table says nothing.
 _CACHE_WRITE_1H_INPUT_MULTIPLE: Final = 2.0
 # The context size models.dev's legacy `cost.context_over_200k` names.
@@ -350,7 +352,7 @@ class SourcePlan:
     renewal_day: Optional[int] = None
 
 
-_MISSING: Final = object()
+_Resolution = tuple[Optional[str], Optional[ModelPrice]]
 _MAX_MEMO_ENTRIES: Final = 512
 
 
@@ -443,60 +445,54 @@ class PriceTable:
                     ),
                 )
         self._sources: Mapping[str, SourcePlan] = MappingProxyType(sources_map)
-        self._memo: dict[str, Optional[ModelPrice]] = {}
+        self._memo: dict[str, _Resolution] = {}
 
     def price(self, model_id: str) -> Optional[ModelPrice]:
-        key = normalize_model_id(model_id)
-        cached = self._memo.get(key, _MISSING)
-        if cached is _MISSING:
-            resolved = self._resolve(key, hops=0)
-            if len(self._memo) < _MAX_MEMO_ENTRIES:
-                self._memo[key] = resolved
-            return resolved
-        return cached  # type: ignore[return-value]
+        return self._lookup(model_id)[1]
 
     def price_key(self, model_id: str) -> Optional[str]:
         """The concrete table/override key used by ``price(model_id)``."""
-        return self._resolve_key(normalize_model_id(model_id), hops=0)
+        return self._lookup(model_id)[0]
 
-    def _resolve_key(self, key: str, *, hops: int) -> Optional[str]:
-        if hops > _MAX_ALIAS_HOPS or not key:
-            return None
-        override = self._model_overrides.get(key)
-        if override is not None:
-            alias, price = override
-            if alias is not None:
-                return self._resolve_key(alias, hops=hops + 1)
-            if price is not None:
-                return key
-        if self._catalog_price(key) is not None:
-            return key
-        alias = MODEL_ALIASES.get(key)
-        return self._resolve_key(alias, hops=hops + 1) if alias is not None else None
+    def _lookup(self, model_id: str) -> _Resolution:
+        key = normalize_model_id(model_id)
+        cached = self._memo.get(key)
+        if cached is None:
+            cached = self._resolve(key, hops=0)
+            if len(self._memo) < _MAX_MEMO_ENTRIES:
+                self._memo[key] = cached
+        return cached
 
-    def _resolve(self, key: str, *, hops: int) -> Optional[ModelPrice]:
-        if hops > _MAX_ALIAS_HOPS or not key:
-            return None
+    def _resolve(self, key: str, *, hops: int) -> _Resolution:
+        if hops > _MAX_RESOLUTION_HOPS or not key:
+            return None, None
         override = self._model_overrides.get(key)
         if override is not None:
             alias, price = override
             if alias is not None:
                 return self._resolve(alias, hops=hops + 1)
             if price is not None:
-                return price
-        price = self._catalog_price(key)
+                return key, price
+        vendor = _first_party(key, self._vendor_map)
+        prices = self._prices.get(vendor, {}) if vendor else {}
+        price = prices.get(key)
         if price is not None:
-            return price
+            return key, price
         alias = MODEL_ALIASES.get(key)
         if alias is not None:
             return self._resolve(alias, hops=hops + 1)
-        return None
 
-    def _catalog_price(self, key: str) -> Optional[ModelPrice]:
-        vendor = _first_party(key, self._vendor_map)
-        if vendor is None:
-            return None
-        return self._prices.get(vendor, {}).get(key)
+        # Relays meter fixed efforts; Antigravity also exposes Gemini -tiered
+        # endpoints, sometimes with an effort of their own. Keep the ledger ID.
+        base, _, suffix = key.rpartition("-")
+        if base and (suffix in EFFORT_SUFFIXES or (vendor == "google" and suffix == "tiered")):
+            return self._resolve(base, hops=hops + 1)
+        # A listed model with missing rates is not its preview. Require the
+        # exact preview spelling in this same first-party catalog.
+        preview = f"{key}-preview"
+        if key not in prices and not key.endswith("-preview") and preview in prices:
+            return self._resolve(preview, hops=hops + 1)
+        return None, None
 
     def fields(self) -> dict[str, Any]:
         """The table's own part of every priced block: currency, date, and a first fetch still running."""
