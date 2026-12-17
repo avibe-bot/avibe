@@ -608,16 +608,16 @@ def test_hub_connection_does_not_create_missing_state_or_accept_staged_grant(hub
 
 
 @pytest.mark.parametrize("expired", [False, True])
-def test_hub_cooldown_uses_existing_retry_time_not_model_entitlement(hub_connection, expired):
+def test_connection_observes_credentials_not_one_targets_retry_time(hub_connection, expired):
     source = _hub_source()
-    source.state = ModelHubSourceStateConfig(
+    source.model_states["one-target"] = ModelHubSourceStateConfig(
         status="cooldown",
         retry_at=(datetime.now(timezone.utc) + timedelta(hours=-1 if expired else 1)).isoformat(),
         detail_key="models.source.cooldown.rate_limited",
     )
     _place_hub_source(hub_connection, "claude", source)
     state = asyncio.run(api.get_backend_connection("claude"))
-    assert state["ready"] is expired and state["entry_eligible"] is expired
+    assert state["ready"] and state["entry_eligible"]
 
 
 @pytest.mark.parametrize("backend,vendor", [("claude", "anthropic"), ("codex", "openai")])
@@ -630,7 +630,7 @@ def test_retained_native_subscription_uses_only_its_explicit_owner(
     source = _hub_source(kind="subscription", channel="native_cli", vendor=vendor)
     source.state.status = "active"
     if recovered_cooldown:
-        source.state = ModelHubSourceStateConfig(
+        source.model_states["one-target"] = ModelHubSourceStateConfig(
             status="cooldown", retry_at=(datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
             detail_key="models.source.cooldown.rate_limited",
         )

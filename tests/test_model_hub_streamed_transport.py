@@ -69,7 +69,7 @@ async def test_transport_replay_scope(tmp_path, first, prefix, tools, retry, cap
             await gateway._drain_turn_requests("turn_lifecycle")
     assert calls == [calls[0]] * (2 if retry else 1)
     assert clock.delays == []
-    assert service.store.load().sources[0].state.status != "cooldown"
+    assert service.store.load().sources[0].state_for("shared-model").status != "cooldown"
     audited = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Responses transport failure")]
     if retry:
         assert audited == ["Responses transport failure text_delivered=no hosted_tool_seen=False resent=True resend_outcome=succeeded"]
@@ -122,7 +122,7 @@ async def test_stream_read_error_uses_private_replay_scope(tmp_path, wire, prefi
                 assert gateway.correlation.terminal_projection("turn_lifecycle", backend="codex") is None
     assert calls == [calls[0]] * (2 if retry else 1)
     assert clock.delays == []
-    assert service.store.load().sources[0].state.status != "cooldown"
+    assert service.store.load().sources[0].state_for("shared-model").status != "cooldown"
     replay_logs = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Responses transport failure")]
     assert len(replay_logs) == int(audited)
     if replay_logs:
@@ -198,7 +198,9 @@ async def test_replacement_refusal_settles_source_without_another_send(tmp_path,
                 assert response.status == status
             await gateway._drain_turn_requests("turn_lifecycle")
     assert calls == [calls[0], calls[0]] and clock.delays == []
-    assert service.store.load().sources[0].state.status == source_state
+    primary = service.store.load().sources[0]
+    assert primary.state_for("shared-model").status == source_state
+    assert primary.state.status == "standby"
 
 
 async def test_stop_before_replacement_admission(tmp_path, monkeypatch, caplog):

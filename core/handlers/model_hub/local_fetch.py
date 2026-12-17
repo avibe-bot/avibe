@@ -21,7 +21,7 @@ import psutil
 
 from .async_owner import await_owned_task
 from core.web_fetch_worker.policy import FetchFailure, parse_url
-from .retry import retry_after_deadline
+from .retry import parse_retry_advice
 from .service_diagnostics import log_local_failure
 
 
@@ -172,7 +172,7 @@ class LocalFetchEngine:
         if host and not result.get("skipped") and not suppressed:
             now = datetime.now(timezone.utc)
             if cooldown_code in {"fetch_timeout", "fetch_unavailable", "service_rate_limited"}:
-                deadline_at = retry_after_deadline(retry_after, now)
+                deadline_at = parse_retry_advice(retry_after, now)
                 previous = self._cooldowns.get(host, (0, 0))
                 backoff = min(300, max(30, previous[1] * 2))
                 until = max(now.timestamp() + backoff, deadline_at.timestamp() if deadline_at else 0)

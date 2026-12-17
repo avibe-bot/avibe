@@ -126,6 +126,10 @@ async def test_each_source_keeps_its_own_levels_and_only_matching_hops_run(hub):
     )
     assert settled.turn_outcome.source_transition_persisted is True
     assert settled.turn_outcome.next_current_changed is False
+    affected = svc.store.load().sources[1]
+    assert set(affected.model_states) == {"moon-high"}
+    assert affected.state_for("moon-high").status == "cooldown"
+    assert affected.state_for("moon-xhigh").status == "standby"
 
 
 @pytest.mark.asyncio
@@ -197,6 +201,13 @@ async def test_vibey_launch_and_gateway_keep_selection_before_wire_normalization
 
     async def respond(request):
         captured.append((request.path, await request.json()))
+        if protocol == "openai_responses":
+            # Unlike the direct renderer fixture, the engine requires named SSE events.
+            from tests.test_model_hub_streamed_overload import ending, event
+
+            body = event({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": "msg_1"}})
+            body += event({"type": "response.output_text.delta", "output_index": 0, "delta": "hi"})
+            return web.Response(body=body + ending(), content_type="text/event-stream")
         return web.Response(text=_TEXT_STREAMS[protocol][1], content_type="text/event-stream")
 
     gateway = ModelHubTurnGateway(svc)

@@ -62,11 +62,12 @@ def retry_after_deadline(
     milliseconds: int | None = None,
 ) -> datetime | None:
     """Ordinary retry advice cannot defer an attempt for more than ten minutes."""
-    deadline = _advice(value, received_at, milliseconds=milliseconds)
+    deadline = parse_retry_advice(value, received_at, milliseconds=milliseconds)
     return min(deadline, received_at + MAX_RETRY_AFTER) if deadline else None
 
 
-def _advice(value: str | None, received_at: datetime, *, milliseconds: int | None = None) -> datetime | None:
+def parse_retry_advice(value: str | None, received_at: datetime, *, milliseconds: int | None = None) -> datetime | None:
+    """Parse wire values independently of inference policy (also used by web tools)."""
 
     deadlines: list[datetime] = []
     if value is not None:
@@ -107,7 +108,7 @@ def quota_notice(source: str, decision: ResolutionDecision, outcome: RawCallOutc
     reset = decision.retry_at
     if outcome and received and received.tzinfo is not None:
         if decision.reason == "quota_exhausted" and outcome.quota_reset_advice:
-            reset = _advice(outcome.quota_reset_advice, received)
+            reset = parse_retry_advice(outcome.quota_reset_advice, received)
             if reset and reset - received > _MAX_RESET_WINDOW:
                 reset = None
         elif reset is None:
@@ -340,7 +341,7 @@ class RecoveryPolicy:
         ordinary = min(upstream, now + MAX_RETRY_AFTER) if upstream else now
         reset = now
         if reason == "quota_exhausted":
-            for candidate in (upstream_retry_at, _advice(quota_reset_advice, received)):
+            for candidate in (upstream_retry_at, parse_retry_advice(quota_reset_advice, received)):
                 if candidate and received < candidate <= received + _MAX_RESET_WINDOW:
                     reset = max(reset, min(candidate, now + _MAX_RESET_WINDOW))
         deadline = max(now + timedelta(seconds=local), ordinary, reset)
