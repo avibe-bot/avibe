@@ -98,8 +98,8 @@ from core.services.agent_steering import (
 )
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
-from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
-from core.im_reply import recorded_send
+from storage.agent_session_rows import is_bot_session, reserve_write_lock
+from core.im_reply import has_bound_room, recorded_send
 from modules.agents.vibey.reply import ReplyTool, receipt_result
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
@@ -439,7 +439,8 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
-        self._start_agent(turn, cwd, environment, bot=await asyncio.to_thread(self._bot_session, session_id))
+        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, environment, offer_reply=offer_reply)
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, sections, files, environment, builtin_agent=builtin_agent, catalog=skill_catalog,
         )).state
@@ -1055,9 +1056,13 @@ class VibeyAgent(BaseAgent):
 
     async def _steer(self, run: _Run, request: SteerRequest) -> SteerResult:
         try:
-            message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
+            message_id, bot_im = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
             if message_id is None:
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
+            # A first binding can arrive after this Turn froze its tools and trust rule.
+            # Refuse before admission so the normal queue starts a fresh Turn instead.
+            if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
+                return steer_result(SteerOutcome.REFUSED, reason="reply_tool_unavailable")
             message = await self._render_input(
                 request.target_session_id, request.text, request.files, request.input_metadata
             )
@@ -1122,7 +1127,7 @@ class VibeyAgent(BaseAgent):
         receipt); otherwise NOT_ACTIVE. An outstanding negative and a later live
         admission serialize on the same durable attempt: only one can win.
         """
-        message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
+        message_id, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
             return steer_result(SteerOutcome.ACCEPTED, turn_id=request.expected_logical_turn_id)
         run = self._run_for(request.target_session_id, request.expected_logical_turn_id)
@@ -1169,7 +1174,7 @@ class VibeyAgent(BaseAgent):
                 # Every resolution names the Turn: the loop's later model calls run in their own tasks.
                 launch = await resolve_model_hub_launch(
                     self.controller, BACKEND, route.model, process_scope=scope, context=context,
-                    turn_id=turn.turn_id, speed=route.speed,
+                    turn_id=turn.turn_id, speed=route.speed, reasoning_effort=route.reasoning_effort,
                 )
             except Exception as error:
                 turn.refusal = launch_refusal_copy(self.controller, error)
@@ -1344,24 +1349,19 @@ class VibeyAgent(BaseAgent):
         backoff = min(policy.max_delay_s, policy.initial_delay_s * 2**turn.continuations)
         return elapsed + backoff >= policy.max_elapsed_s
 
-
-    def _bot_session(self, session_id: str) -> bool:
-        with self._engine.connect() as conn:
-            return visible_bot_session_agent_id(conn, session_id) is not None
-
     def _start_agent(
         self,
         turn: _Run,
         cwd: str,
         environment: Mapping[str, str],
         *,
-        bot: bool = False,
+        offer_reply: bool,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, bot=bot,
+            source_filter_hooks=hooks, offer_reply=offer_reply,
         )
         turn.cwd = cwd
 
@@ -1373,7 +1373,7 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        bot: bool = False,
+        offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
     ) -> Agent:
         """Production construction shared with detached previews; this does not register or start a Turn.
@@ -1414,7 +1414,7 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
-        if bot:
+        if offer_reply:
             def live() -> bool:
                 run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
                 return run is not None and run.request is request and not run.stop_requested and not run.settled
@@ -1531,7 +1531,9 @@ class VibeyAgent(BaseAgent):
         model = request.subagent_model or request.vibe_agent_model
         if not model:
             raise ValueError("request_preview_model_unset")
-        launch = await self.controller.model_hub_runtime.describe_vibey_request(model)
+        launch = await self.controller.model_hub_runtime.describe_vibey_request(
+            model, reasoning_effort=request.subagent_reasoning_effort or request.vibe_agent_reasoning_effort,
+        )
         selected = budgeted(selection_from_hop(launch.to_hop_resolution()))
 
         async def no_resolve() -> ModelSelection:
@@ -1544,7 +1546,8 @@ class VibeyAgent(BaseAgent):
         environment = await asyncio.to_thread(self._turn_environment, request, cwd)
         files = await asyncio.to_thread(load_instruction_files, cwd, paths.get_global_instructions_path(), include_empty=True)
         agent = self._build_agent(
-            request, session_id, router, cwd, environment, bot=await asyncio.to_thread(self._bot_session, session_id),
+            request, session_id, router, cwd, environment,
+            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         prepared = await self._prepare_prompt(
             agent, request, router, sections, files, environment, builtin_agent=builtin_agent, persist=False,
@@ -2926,13 +2929,17 @@ class VibeyAgent(BaseAgent):
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
 
-    def _attempt_leader_id(self, attempt_id: str) -> Optional[str]:
-        """The ``messages.id`` a steer attempt materializes as: its first Delivery."""
+    def _attempt_leader(self, attempt_id: str) -> tuple[Optional[str], bool]:
+        """The steer Message id and whether its first Delivery is a Bot IM input."""
         if not attempt_id:
-            return None
+            return None, False
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id)
-        return str(rows[0]["id"]) if rows else None
+        if not rows:
+            return None, False
+        # Bot IM deliveries never batch with other sources. Trust only stored Harness provenance.
+        provenance = delivery_store.scheduled_delivery_provenance(delivery_store.delivery_payload(rows[0]))
+        return str(rows[0]["id"]), bool(provenance and provenance["platform_specific"].get("im_origin"))
 
     def _consumed(self, message_id: str) -> bool:
         with self._engine.connect() as conn:

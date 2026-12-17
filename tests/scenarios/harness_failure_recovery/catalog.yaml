@@ -4447,7 +4447,7 @@ scenarios:
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_model_outage_does_not_turn_notices_into_work_or_lose_an_input
   - id: HFR-491
-    name: an idle half-open route trials its oldest retained Harness input without a dummy message
+    name: an idle route trials its oldest retained input and closes the episode after the last success
     status: covered
     kind: failure_recovery
     layer: scenario
@@ -4482,7 +4482,7 @@ scenarios:
     backend: shared
     test: tests/scenarios/harness_failure_recovery/test_model_outage.py::test_trial_with_an_action_is_not_carried_again
   - id: HFR-496
-    name: a cooling held input does not monopolize its Session partition or delay fresh input
+    name: retained inputs keep their place ahead of queued automation without delaying fresh human messages
     status: covered
     kind: failure_recovery
     layer: scenario

@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection, Engine
 
 from config.v2_settings import make_thread_native_id
@@ -92,6 +92,32 @@ def _last_dm_channel(conn: Connection, room: ParsedSessionKey) -> str | None:
         return None
     origin = _witness(conn, source, last["message_id"])
     return origin.get("channel_id") if origin else None
+
+
+# Probe only the room settings ranges of the scope_id primary key, never Session history.
+_ROOM_KEYS = (
+    *(make_scope_id(platform, "user", "*") for platform in sorted(IM_PLATFORMS - {"feishu"})),
+    *(make_scope_id(platform, "channel", "*") for platform in sorted(IM_PLATFORMS - {"feishu", "wechat"})),
+    make_scope_id("telegram", "thread", "*"),
+)
+
+
+def has_bound_room(engine: Engine, session_id: str) -> bool:
+    """Turn-start offer only. Transport readiness and exact send authorization stay live."""
+    handle = bot_handle_for_session_id(session_id)
+    if not handle:
+        return False
+    with engine.connect() as conn:
+        if not visible_bot_session_agent_id(conn, session_id):
+            return False
+        row = scope_settings.c
+        settings = case((func.json_valid(row.settings_json), row.settings_json))
+        return conn.scalar(select(row.scope_id).where(
+            or_(*(row.scope_id.op("GLOB")(key) for key in _ROOM_KEYS)),
+            row.enabled == 1,
+            or_(row.agent_name.is_(None), row.agent_name == ""),
+            func.json_extract(settings, "$.routing.bot_handle") == handle,
+        ).limit(1)) is not None
 
 
 def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:

@@ -123,10 +123,11 @@ async def test_trial_with_an_action_is_not_carried_again(monkeypatch, tmp_path):
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, trial_fails=True, prior_action=True)
 
 
+@pytest.mark.parametrize("follower", ["queued-run", "scheduled", "scheduled-then-human"])
 @pytest.mark.asyncio
-async def test_held_delivery_scan_leaves_its_session_partition_free(monkeypatch, tmp_path):
-    """HFR-496: a cooling held head must not rewind the real delivery supervisor over fresh work."""
-    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, fresh_while_held=True)
+async def test_held_delivery_scan_leaves_its_session_partition_free(monkeypatch, tmp_path, follower):
+    """HFR-496: only fresh human input can pass retained work in the ordinary queue."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, fresh_while_held=follower)
 
 
 @pytest.mark.parametrize("exit_mode", ["ambiguous_raise", "no_receipt_return", "prewrite_raise"])
@@ -424,8 +425,10 @@ async def _exercise_outage(
         for projection in list(gate.in_flight.values()):
             await projection.task
 
-    async def finish_new_turns():
+    async def finish_new_turns(*, skip_peer=False):
         for sid, turn_id, _ in started[:]:
+            if skip_peer and sid == peer_recipient:
+                continue
             with sqlite.engine.connect() as conn:
                 turn = deliveries.get_turn(conn, turn_id)
                 if turn["state"] == "terminal":
@@ -505,8 +508,21 @@ async def _exercise_outage(
     initial = ["original event", "peer event"] if peer else ["original event"]
     if fresh_while_held:
         line.now += timedelta(seconds=1)
-        with sqlite.engine.begin() as conn:
-            deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh user input")
+        if fresh_while_held == "queued-run":
+            later = requests.enqueue_agent_run(session_id=recipient, message="later work", delivery_intent="queue")
+            await dispatch_pending()  # Idle P3 admission itself must not claim past the outage.
+            later_id = requests.get_run(later.id)["delivery_id"]
+        else:
+            with sqlite.engine.begin() as conn:
+                later_id = deliveries.enqueue_queued(
+                    conn, scope_id=None, session_id=recipient, text="later work", source="harness", author="harness",
+                    metadata={"scheduled_provenance": {"platform_specific": {"trigger_kind": "scheduled"}}},
+                )["id"]
+                if fresh_while_held == "scheduled-then-human":
+                    line.now += timedelta(seconds=1)
+                    deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh user input")
+        with sqlite.engine.connect() as conn:
+            assert deliveries.get_delivery(conn, later_id)["state"] == "queued"
     else:
         line.now = line.retry_at
     await dispatch_pending()
@@ -548,7 +564,12 @@ async def _exercise_outage(
                 conn.execute(agent_runs.update().where(agent_runs.c.id == peer_run.id).values(
                     metadata_json=json.dumps({"resource_user_context": {**authority, "sub": "other-member"}}),
                 ))
+    def route_state():
+        with sqlite.engine.connect() as conn:
+            return deliveries.outage_route_state(conn, ("codex", line.model_id))
+
     if idle_trial:
+        episode = route_state()["episode"]
         # Register the production scan/worker: manually calling its worker can
         # mask a held head that dominates a partition or never gets a future wake.
         supervisor = _ScenarioSupervisor(line)
@@ -602,12 +623,32 @@ async def _exercise_outage(
                 await until(lambda: has_started(recipient, "original event"), "the restored trial")
                 assert started[-1] == (recipient, owner["id"], "original event")
                 return
-            await until(lambda: len(started) > len(initial), "the first recovery launch")
             if fresh_while_held:
-                assert [text for _, _, text in started] == [*initial, "fresh user input"]
+                await until(lambda: bool(supervisor.wakes), "the cooling head's recheck")
+                expected = [*initial]
+                if fresh_while_held == "scheduled-then-human":
+                    await until(lambda: len(started) > len(initial), "a human message past the held queue")
+                    expected.append("fresh user input")
+                else:
+                    lane = supervisor._registrations[RuntimeWorkLane.SESSION_DELIVERIES]
+                    await until(lambda: not (lane.event.is_set() or lane.workers or lane.scan_started_at is not None),
+                                "the deferred delivery scan")
+                assert [text for _, _, text in started] == expected
                 assert not line.hub.adapter.invocations
                 assert metrics() == (1, 0)
+                line.now = line.retry_at
+                await line.recover()
+                await finish_new_turns()
+                for text in ("original event", "steered event", "later work"):
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                    await until(lambda: has_started(recipient, text), text, drive_wakes=True)
+                    expected.append(text)
+                    assert [prompt for _, _, prompt in started] == expected
+                    await finish_new_turns()
+                with sqlite.engine.connect() as conn:
+                    assert deliveries.get_delivery(conn, later_id)["state"] == "accepted"
                 return
+            await until(lambda: len(started) > len(initial), "the first recovery launch")
             if blocked == "parked_ahead":
                 await until(lambda: has_started(peer_recipient, "peer event"), "the unblocked peer", drive_wakes=True)
                 assert "old generic hold" not in [text for _, _, text in started]
@@ -803,7 +844,10 @@ async def _exercise_outage(
                     await line.recover()
                     await until(lambda: has_started(recipient, "steered event"), "the remaining steered input", drive_wakes=True)
                     await finish_new_turns()
+                    assert gate.has_pending_outage_action_summaries()
+                    assert not route_state().get("closed"), "the summary drain still owns this episode"
                     assert gate.flush_outage_action_summaries()
+                    assert route_state()["closed"]
                     assert [run.prompt for run in requests.list_pending() if run.session_id == sender and "retry them" in run.prompt] == [
                         f"Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {first.id}"
                     ]
@@ -814,20 +858,38 @@ async def _exercise_outage(
                 assert [text for _, _, text in started] == ["original event", "original event"]
                 return
             await line.recover()
-            await finish_new_turns()
+            assert not route_state().get("closed"), "verification is not delivery"
+            await finish_new_turns(skip_peer=True)
+            assert not route_state().get("closed"), "the steered input still belongs to this episode"
             supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
             await until(lambda: has_started(recipient, "steered event"), "the released steered input", drive_wakes=True)
-            await finish_new_turns()
+            await finish_new_turns(skip_peer=True)
             assert [text for sid, _, text in started[len(initial):] if sid == recipient] == ["original event", "steered event"]
             if peer:
                 await until(lambda: has_started(peer_recipient, "peer event"), "the released peer input", drive_wakes=True)
+                assert not route_state().get("closed"), "a verified peer trial is still live"
                 await finish_new_turns()
                 assert [text for sid, _, text in started[len(initial):] if sid == peer_recipient] == ["peer event"]
                 assert requests.get_run(peer_run.id)["status"] == "succeeded"
             assert len(line.hub.adapter.invocations) == 1
             assert requests.get_run(first.id)["status"] == requests.get_run(collateral.id)["status"] == "succeeded"
+            assert not gate.has_pending_outage_action_summaries()
+            recovered = route_state()
+            assert recovered["episode"] == episode and recovered.get("closed")
         finally:
             await supervisor.stop()
+        if not peer:
+            # HFR-491: a separate outage hours later must not inherit successful Runs.
+            controller.runtime_work_supervisor = None
+            line.now += timedelta(hours=3)
+            line.retry_at = line.now + timedelta(minutes=1)
+            line.recovered = False
+            later = requests.enqueue_agent_run(session_id=recipient, message="later event", callback_session_id=sender)
+            await dispatch_pending()
+            await finish_new_turns()
+            current = route_state()
+            assert current["episode"] != episode and not current.get("closed")
+            assert current["retained"] == {sender: [later.id]}
         return
 
     # A qualifying inference elsewhere on the route verifies the same queued inputs.

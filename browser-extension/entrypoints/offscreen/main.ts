@@ -1,7 +1,14 @@
 import { type ChannelEvent, type LiveTransport, type OffscreenEvent, type OffscreenRequest } from '../../lib/channel-messages';
 import { encryptedFixture } from '../../config';
+import { credentialGeneration } from '../../lib/encoding';
 
-const transports = new Map<string, LiveTransport & { worker: Worker; ready: boolean }>();
+interface Transport extends Omit<LiveTransport, 'generation'> {
+  worker: Worker;
+  ready: boolean;
+  disposable: boolean;
+  generation?: Promise<string | undefined>;
+}
+const transports = new Map<string, Transport>();
 
 function remove(id: string) {
   transports.get(id)?.worker.terminate();
@@ -13,15 +20,19 @@ if (encryptedFixture) chrome.runtime.onMessage.addListener((message: OffscreenRe
       sender.url !== chrome.runtime.getURL('background.js')) return;
   const { command } = message;
   if (command.type === 'list') {
-    respond([...transports.values()].filter(({ ready }) => ready).map(({ channelId, pin }) => ({ channelId, pin })));
-    return;
+    for (const [id, transport] of transports) if (transport.disposable) remove(id);
+    void Promise.all([...transports.values()].filter(({ ready }) => ready).map(async ({ channelId, pin, generation }) => {
+      const value = await generation;
+      return value ? { channelId, pin, generation: value } : undefined;
+    })).then((items) => respond(items.filter(Boolean)));
+    return true;
   }
   if (!('channelId' in message)) return;
   const id = message.channelId;
   if (command.type === 'open') {
     if (transports.has(id) || transports.size >= 32) { respond(false); return; }
     const worker = new Worker(new URL('./transport.worker.ts', import.meta.url), { type: 'module' });
-    const transport = { channelId: id, worker, pin: command.pin, ready: false };
+    const transport: Transport = { channelId: id, worker, pin: command.pin, ready: false, disposable: command.disposable === true };
     transports.set(id, transport);
     const forward = (event: ChannelEvent) => {
       if (transports.get(id) !== transport) return;
@@ -38,6 +49,9 @@ if (encryptedFixture) chrome.runtime.onMessage.addListener((message: OffscreenRe
     respond(true);
   } else {
     const transport = transports.get(id);
+    if (transport && !transport.generation && command.frame.type === 'authenticate' && typeof command.frame.credential === 'string') {
+      transport.generation = credentialGeneration(command.frame.credential).catch(() => undefined);
+    }
     transport?.worker.postMessage(command);
     respond(Boolean(transport));
   }

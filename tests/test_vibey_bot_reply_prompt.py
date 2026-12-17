@@ -11,6 +11,7 @@ from core.bots import BotService
 from modules.agents.vibey import prompt
 from storage.models import state_meta
 from tests.agent_core.fakes import assistant
+from tests.test_vibey_bot_reply import bind
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, engine, published, session  # noqa: F401
 
 
@@ -46,6 +47,7 @@ async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published,
     store = _agent_store(engine)
     try:
         bot = BotService(store).create_bot(handle="research", display_name="Research")
+        bind(engine, "slack::channel::C")
         with engine.begin() as conn:
             conn.execute(state_meta.insert().values(key=key, value_json=value, updated_at=datetime.now(timezone.utc).isoformat()))
         h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("Done"))]], session_id=bot.session_id)

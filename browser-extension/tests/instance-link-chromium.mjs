@@ -283,6 +283,53 @@ try {
     localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
   if (snapshotMode === '1') {
+    const priorVersion = (await control()).key_version;
+    const oldHold = await accept();
+    await control({ route_offline: true, replace_connection: true });
+    await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+    await control({ version_increase: true, route_offline: false });
+    await expect.poll(async () => (await control()).attached, { timeout: 16_000 }).toEqual([oldHold]);
+    assert.equal((await control()).key_version, priorVersion + 1);
+    assert.equal((await snapshot(oldHold)).code, 'ok');
+
+    await control({ route_offline: true, drop_revoke_receipt: true });
+    await popup.getByRole('button', { name: 'Disconnect', exact: true }).click();
+    const confirm = popup.getByRole('button', { name: /Disconnect.*take back|Take back.*disconnect/i });
+    await expect(confirm).toBeVisible();
+    await confirm.click();
+    async function savedRevokes() {
+      const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+      return background.evaluate(async () => {
+        const { avibeBrowserAccount } = await chrome.storage.local.get('avibeBrowserAccount');
+        return Object.values(avibeBrowserAccount.pendingRevokes ?? {}).length;
+      });
+    }
+    await expect.poll(savedRevokes).toBe(1);
+    await expect(popup.getByText('Handed over', { exact: true })).toHaveCount(0);
+    assert.deepEqual((await control()).active, [oldHold]);
+    await popup.goto('about:blank');
+    await stopBackground();
+    await control({ version_increase: true, route_offline: false });
+    await popup.goto(popupUrl);
+    await expect.poll(async () => (await control()).retirement_frames, { timeout: 12_000 }).toEqual(['receipt_dropped']);
+    assert.deepEqual((await control()).active, []);
+    assert.equal(await savedRevokes(), 1);
+    assert.equal((await snapshot(oldHold)).code, 'hold_inactive');
+    await popup.goto('about:blank');
+    await stopBackground();
+    await control({ route_offline: false });
+    await popup.goto(popupUrl);
+    await expect.poll(savedRevokes, { timeout: 12_000 }).toBe(0);
+    const retired = await control();
+    assert.deepEqual(retired.retirement_frames, ['receipt_dropped', 'credential_retired']);
+    assert.deepEqual(retired.disconnect_frames, ['authenticate', 'link.revoke', 'authenticate']);
+    assert.equal(retired.key_version, priorVersion + 2);
+    result.offlineDisconnect = { spontaneousRecovery: true, retainedAfterReceiptLoss: true,
+      oldHoldDenied: true, cleanupFrames: retired.disconnect_frames, retirementFrames: retired.retirement_frames };
+
+    // Set up a fresh credential for the existing real-controller restart case.
+    await popup.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
     const initial = await control({ start_controller: true });
     assert.equal(initial.started.length, 1);
     await expect.poll(async () => (await control({ controller: {} })).connections, { timeout: 12_000 }).toBe(1);

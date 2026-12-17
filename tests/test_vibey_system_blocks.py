@@ -18,6 +18,7 @@ from sqlalchemy import event
 from sqlalchemy.engine import Engine
 
 from config import paths
+from config.v2_settings import SettingsStore
 from core.agent_core.ai.provider import Done
 from core.agent_core.messages import UserMessage, text
 from core.bots import BotService
@@ -127,7 +128,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 # for the same two prompt lines.
 @pytest.mark.parametrize("case,digest", [
     ("web", "2b804921134bc818a550a72579a0bc26ae1c4fd559f66fe684125c7ae2515b5d"),
-    # Permanent Bot Sessions now include the room-addressed reply tool and its prompt rule.
+    # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
     ("main", "a0b219813b4ad769e0d3b51f512762864b8f5369e197cc475300d1b153d0925f"),
     ("truncated", "b8c868d2a6518dd1804da36e082f951b46cdc80c7b25580e208c095bd7777045"),
 ])
@@ -143,6 +144,8 @@ async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session,
             bot = BotService(store).ensure_main_bot()
             session = bot.session_id
             assert session == "ses_main"
+            settings = SettingsStore()
+            assert settings.bind_user_with_code("U", "Pat", settings.create_bind_code().code, platform="slack")[0]
         h = _Harness(engine, tmp_path, "avibe", [], tools=tools, session_id=session)
         launch = await h.controller._resolve("vibey", "test-model")
         h.controller.model_hub_runtime.describe_vibey_request = AsyncMock(return_value=launch)

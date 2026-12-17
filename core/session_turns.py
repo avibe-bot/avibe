@@ -19,6 +19,7 @@ import inspect
 import itertools
 import json
 import logging
+import re
 import time
 import uuid
 import weakref
@@ -91,6 +92,7 @@ from storage.models import (
     agent_runs,
     agent_sessions,
     message_deliveries as delivery_rows,
+    messages,
     session_turns as session_turn_rows,
     state_meta,
 )
@@ -5164,7 +5166,7 @@ class SessionTurnManager:
                     with self._sqlite_engine().connect() as conn:
                         head = delivery_store.ordering_head(conn, session_id)
                         segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
                         )
                     return head, segment_payloads
 
@@ -5283,7 +5285,7 @@ class SessionTurnManager:
                                 _NO_START_COMPENSATION,
                             )
                         current_segment_payloads = _collect_delivery_segment(
-                            delivery_store.claimable_fifo_prefix(conn, session_id)
+                            delivery_store.claimable_fifo_prefix(conn, session_id, automatic=False)
                         )
                         if [str(row["id"]) for row in current_segment_payloads[: len(observed_segment_ids)]] != observed_segment_ids:
                             return (
@@ -7732,6 +7734,21 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as reader:
             return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
 
+    def _close_recovered_outage(self, conn: Connection, claim: dict[str, Any]) -> None:
+        """Last successful trial, under the terminal writer. Pending actions own their own close."""
+        episode, route = claim.get("episode"), claim.get("route")
+        if not (isinstance(episode, str) and episode and isinstance(route, list) and len(route) == 2
+                and all(isinstance(part, str) and part for part in route)):
+            return
+        # Seek only this episode's caller keys, not other episodes or done/bad markers.
+        prefix = f"{self._OUTAGE_ACTION_PREFIX}{episode}"
+        if conn.scalar(select(state_meta.c.key).where(
+            state_meta.c.key >= f"{prefix}:", state_meta.c.key < f"{prefix};",
+        ).limit(1)) is not None:
+            return
+        if not delivery_store.outage_episode_busy(conn, episode, tuple(route)):
+            delivery_store.close_outage_episode(conn, tuple(route), episode)
+
     def _record_outage_action_summary(
         self, conn: Connection, session_id: str, turn_id: str, *, run_ids: Iterable[str], retained: Iterable[str] = (),
         admitted: Mapping[str, Any] | None = None,
@@ -7860,13 +7877,7 @@ class SessionTurnManager:
             episode = entry["episode"]
             if episode not in busy:
                 route = tuple(entry["route"]) if entry["route"] else None
-                busy[episode] = delivery_store.outage_episode_has_live_trial(conn, episode) or bool(
-                    route is not None and any(
-                        (delivery_store.current_parked_carry(row) or {}).get("outage_episode", episode) == episode
-                        and not delivery_store.outage_hold_needs_external_input(conn, row)
-                        for row in delivery_store.outage_holds(conn, route)
-                    )
-                )
+                busy[episode] = delivery_store.outage_episode_busy(conn, episode, route, for_summary=True)
             return not busy[episode] and not any(
                 delivery_store.turn_has_unresolved_steer(conn, turn) for turn in entry["turn_ids"]
             )
@@ -7955,15 +7966,232 @@ class SessionTurnManager:
                 _conn=conn,
             )
 
+    @staticmethod
+    def _carry_notice_snippet(text: str, *, max_chars: int = 48) -> str:
+        """One sanitized single-line excerpt of the opening words of an input."""
+        if not text:
+            return ""
+        cleaned = "".join(
+            " " if (ch in "\n\r\t" or not ch.isprintable()) else ch
+            for ch in text
+        )
+        normalized = " ".join(cleaned.split())
+        if not normalized:
+            return ""
+        if len(normalized) <= max_chars:
+            return normalized
+        ends = [m.start() for m in re.finditer(r"\s|(?<=[。！？；，、])", normalized[:max_chars])]
+        cut = normalized[: ends[-1]].rstrip() if ends and ends[-1] > 0 else normalized[:max_chars].rstrip()
+        return f"{cut}…"
+
+    @staticmethod
+    def _carry_notice_session_display_name(
+        conn: Connection,
+        target_session_id: str,
+        *,
+        language: str,
+    ) -> str:
+        """Human-readable display name for a Bot or Session, never a raw id."""
+        from core.bots import bot_display_name, bot_handle_for_session_id, list_bots_in
+
+        if bot_handle_for_session_id(target_session_id) is not None:
+            for bot in list_bots_in(conn):
+                if bot.session_id == target_session_id:
+                    name = (bot_display_name(bot.agent, language) or bot.display_name or "").strip()
+                    if name:
+                        return " ".join(name.split())
+        row = conn.execute(
+            select(agent_sessions.c.title).where(agent_sessions.c.id == target_session_id).limit(1)
+        ).first()
+        title = " ".join(str((row[0] if row else "") or "").split())
+        if title and title != target_session_id and not SessionTurnManager._carry_notice_looks_like_raw_id(title):
+            return title
+        return ""
+
+    @staticmethod
+    def _carry_notice_looks_like_raw_id(value: str) -> bool:
+        """Reject opaque ids as human-readable sender labels."""
+        token = value.strip()
+        if not token or any(ch.isspace() for ch in token):
+            return False
+        return bool(
+            re.fullmatch(
+                r"(?:msg|ses|trn|atm|run|task|watch|hook|wh|bot|usr|org|proj)_[A-Za-z0-9._-]+|ses[a-z0-9]{8,}",
+                token,
+            )
+        )
+
+    def _describe_exhausted_carry_input(
+        self,
+        conn: Connection,
+        *,
+        session_id: str,
+        input_id: str,
+        info: Mapping[str, Any] | None,
+        run_rows: Mapping[str, Mapping[str, Any]],
+        language: str,
+    ) -> tuple[bool, str]:
+        """Describe one exhausted input for the chat owner without raw ids.
+
+        Returns ``(is_owner_message, formatted_item)``.
+        """
+        from storage.background import definition_owner_session_id
+
+        snapshot_raw = (info or {}).get("snapshot_json")
+        snapshot = delivery_store._json_object(snapshot_raw)
+        if not snapshot:
+            original_delivery = delivery_store.get_delivery(conn, input_id)
+            if original_delivery:
+                snapshot = delivery_store._json_object(original_delivery.get("snapshot_json"))
+        metadata = delivery_store._json_object(snapshot.get("metadata_json"))
+        content = delivery_store._json_object(snapshot.get("content_json"))
+        provenance = metadata.get("scheduled_provenance")
+        spec = provenance.get("platform_specific") if isinstance(provenance, Mapping) else {}
+        if not isinstance(spec, Mapping):
+            spec = {}
+
+        raw_text = str(
+            snapshot.get("content_text")
+            or content.get("text")
+            or (info or {}).get("dispatch_text")
+            or ""
+        )
+        if not raw_text.strip():
+            msg_row = conn.execute(
+                select(messages.c.content_text, messages.c.content_json)
+                .where(messages.c.id == input_id, messages.c.session_id == session_id)
+                .limit(1)
+            ).mappings().first()
+            if msg_row:
+                msg_content = delivery_store._json_object(msg_row.get("content_json"))
+                raw_text = str(msg_row.get("content_text") or msg_content.get("text") or "")
+
+        im_origin = spec.get("im_origin") if isinstance(spec.get("im_origin"), Mapping) else None
+        if im_origin is not None and raw_text:
+            # Strip leading quote marker if dispatch_text was the only available text.
+            if not (snapshot.get("content_text") or content.get("text")) and raw_text.startswith("> "):
+                raw_text = raw_text[2:]
+        snippet = self._carry_notice_snippet(raw_text)
+
+        source = str(snapshot.get("source") or "")
+        msg_type = str(snapshot.get("type") or "")
+        author = str(snapshot.get("author") or "")
+        is_owner = (
+            (source != "harness" and msg_type != "harness" and author == "user")
+            or snapshot.get("author_name") == "show_intent"
+        )
+        if is_owner:
+            sender_label = i18n_t("harness.turnCarry.senderYou", language)
+        elif im_origin is not None:
+            from core.agent_input import im_name
+
+            raw_im_name = im_name(im_origin.get("sender_name"))
+            sender_id = str(im_origin.get("sender_id") or "").strip()
+            if raw_im_name and raw_im_name != sender_id and not self._carry_notice_looks_like_raw_id(raw_im_name):
+                sender_label = raw_im_name
+            else:
+                platform_key = str(im_origin.get("platform") or "").strip()
+                platform_label = (
+                    i18n_t(f"harness.notice.platform.{platform_key}", language)
+                    if platform_key in {"slack", "discord", "telegram", "lark", "wechat"}
+                    else ""
+                )
+                sender_label = platform_label or i18n_t("harness.turnCarry.senderBackground", language)
+        else:
+            trigger = str(spec.get("task_trigger_kind") or "").strip()
+            def_name = " ".join(str(spec.get("task_definition_name") or "").split())
+            if self._carry_notice_looks_like_raw_id(def_name):
+                def_name = ""
+            sender_label = ""
+            if trigger == "scheduled":
+                kind_label = i18n_t("harness.turnCarry.senderScheduledTask", language)
+                sender_label = f"{kind_label} ({def_name})" if def_name else kind_label
+            elif trigger == "watch":
+                kind_label = i18n_t("harness.turnCarry.senderWatch", language)
+                sender_label = f"{kind_label} ({def_name})" if def_name else kind_label
+            elif trigger == "webhook":
+                kind_label = i18n_t("harness.turnCarry.senderWebhook", language)
+                sender_label = f"{kind_label} ({def_name})" if def_name else kind_label
+            elif trigger == "hook":
+                kind_label = i18n_t("harness.turnCarry.senderHook", language)
+                sender_label = f"{kind_label} ({def_name})" if def_name else kind_label
+            else:
+                source_title = " ".join(str(spec.get("source_session_title") or "").split())
+                source_kind = str(spec.get("source_kind") or "").strip()
+                source_actor = str(spec.get("source_actor") or "").strip()
+                sender_session_id = str(
+                    spec.get("source_session_id")
+                    or (source_actor if source_kind == "agent" else "")
+                    or spec.get("callback_session_id")
+                    or ""
+                ).strip()
+                if not sender_session_id:
+                    for run_id in (info or {}).get("run_ids") or ():
+                        run = run_rows.get(run_id)
+                        if not run:
+                            continue
+                        try:
+                            run_meta = json.loads(run["metadata_json"] or "{}")
+                        except (TypeError, ValueError):
+                            run_meta = {}
+                        if not isinstance(run_meta, dict):
+                            run_meta = {}
+                        candidate = str(
+                            run["callback_session_id"]
+                            or (run["source_actor"] if run["source_kind"] == "agent" else "")
+                            or (run_meta.get("source_session_id") if run["source_kind"] == "callback" else "")
+                            or definition_owner_session_id(run_meta)
+                            or ""
+                        ).strip()
+                        if candidate:
+                            sender_session_id = candidate
+                            break
+                if sender_session_id:
+                    sender_label = self._carry_notice_session_display_name(
+                        conn, sender_session_id, language=language,
+                    )
+                if (
+                    not sender_label
+                    and source_title
+                    and source_title != sender_session_id
+                    and not self._carry_notice_looks_like_raw_id(source_title)
+                ):
+                    sender_label = source_title
+                if not sender_label:
+                    sender_label = (
+                        i18n_t("harness.turnCarry.senderAnotherSession", language)
+                        if (sender_session_id or trigger == "agent_run")
+                        else i18n_t("harness.turnCarry.senderBackground", language)
+                    )
+
+        if snippet:
+            rendered = i18n_t(
+                "harness.turnCarry.exhaustedItem",
+                language,
+                sender=sender_label,
+                snippet=snippet,
+            )
+        else:
+            rendered = i18n_t(
+                "harness.turnCarry.exhaustedItemNoSnippet",
+                language,
+                sender=sender_label,
+            )
+        return is_owner, rendered
+
     def _record_turn_carry_notices(
         self, conn: Connection, session_id: str, turn_id: str, settled: dict[str, Any],
     ) -> None:
         """In the terminal transaction, so each notice is written exactly once.
 
-        The Session's owner is told which inputs a second failure left. Each sender
-        is told once, with its own inputs only: that its input waits behind a failing
-        model (parked), or that it will not be retried (exhausted). A notice is itself
-        never a cause of another notice, nor new work that releases parked inputs.
+        A Harness input whose carry budget is spent returns to its sender's Session
+        as that run's failure callback, with no line in the person's chat. Any
+        remaining exhausted input that stays in the chat names who sent it and its
+        first words — never a raw id — and asks the person to resend only their own
+        messages. Each sender is told once, with its own inputs only: that its input
+        waits behind a failing model (parked), or that it will not be retried
+        (exhausted). A notice is itself never a cause of another notice, nor new
+        work that releases parked inputs.
         """
         action_run_ids = settled.get("outage_runs", ())
         self._record_outage_action_summary(
@@ -7992,23 +8220,10 @@ class SessionTurnManager:
             entry["input"] for runs in runs_by_kind.values() for run_id, entry in runs.items()
             if run_id in rows and delivery_store.is_failure_notice_run(rows[run_id]["source_kind"], rows[run_id]["source_actor"])
         }
-        exhausted = [
-            input_id for input_id in dict.fromkeys(settled.get("exhausted_input_ids") or [])
-            if input_id not in notice_inputs
-        ]
-        if exhausted:
-            scope_id = conn.execute(
-                select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id)
-            ).scalar_one_or_none()
-            messages_service.append(
-                conn, scope_id=scope_id, session_id=session_id, platform="avibe", author="agent",
-                source="agent", message_type="notify",
-                text=i18n_t("harness.turnCarry.exhausted", self._controller_language(), inputs=", ".join(exhausted)),
-                metadata={"event": "turn_carry_exhausted", "turn_id": turn_id, "input_ids": exhausted},
-            )
         # One notice per kind, sender and authority: a notice never carries more
         # authority, or names more inputs, than each Run it answers (#4010 review).
         owed: dict[tuple[str, str, str], dict[str, Any]] = {}
+        exhausted_details = settled.get("exhausted_inputs") or {}
         for kind, runs in runs_by_kind.items():
             for run_id, carried in runs.items():
                 input_id = carried["input"]
@@ -8041,38 +8256,145 @@ class SessionTurnManager:
                 entry = owed.setdefault(key, {"run_ids": [], "inputs": [], "authority": authority})
                 entry["run_ids"].append(run_id)
                 entry["inputs"].append(input_id)
-        if not owed:
-            return
-        from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
-        from storage.background import enqueue_run_in_connection
 
-        now = datetime.now(timezone.utc).isoformat()
-        for (kind, sender, _authority_key), entry in owed.items():
-            try:
-                target = resolve_session_id_target(sender, db_path=Path(str(self._sqlite_engine().url.database)))
-            except UnresolvableSessionTarget:
+        routed_exhausted_inputs: set[str] = set()
+        if owed:
+            from core.scheduled_tasks import UnresolvableSessionTarget, resolve_session_id_target
+            from storage.background import enqueue_run_in_connection
+
+            now = datetime.now(timezone.utc).isoformat()
+            for (kind, sender, _authority_key), entry in owed.items():
+                try:
+                    target = resolve_session_id_target(sender, _serving_conn=conn)
+                except UnresolvableSessionTarget:
+                    continue
+                if kind == "parked":
+                    inputs = ", ".join(dict.fromkeys(entry["inputs"]))
+                    prompt = f"{delivery_store.TURN_CARRY_PARKED_NOTICE}\n{inputs}"
+                else:
+                    callback_items: list[str] = []
+                    for inp_id in dict.fromkeys(entry["inputs"]):
+                        info = exhausted_details.get(inp_id) or {}
+                        snap = delivery_store._json_object(info.get("snapshot_json"))
+                        snap_content = delivery_store._json_object(snap.get("content_json"))
+                        raw = str(snap.get("content_text") or snap_content.get("text") or info.get("dispatch_text") or "")
+                        excerpt = self._carry_notice_snippet(raw)
+                        if excerpt:
+                            callback_items.append(f'"{excerpt}"')
+                    if callback_items:
+                        template = (
+                            delivery_store.TURN_CARRY_EXHAUSTED_NOTICE_PLURAL
+                            if len(callback_items) > 1
+                            else delivery_store.TURN_CARRY_EXHAUSTED_NOTICE
+                        )
+                        prompt = template.format(inputs=", ".join(callback_items))
+                    else:
+                        prompt = delivery_store.TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET
+                metadata: dict[str, Any] = {"source_session_id": session_id, "turn_carry_run_ids": entry["run_ids"]}
+                if entry["authority"] is not None:
+                    metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = entry["authority"]
+                first = entry["run_ids"][0]
+                callback_run_id = uuid.uuid4().hex[:12]
+                enqueue_run_in_connection(conn, {
+                    "id": callback_run_id, "run_type": "agent_run", "status": "queued",
+                    "source_kind": "callback",
+                    "source_actor": f"{first}{delivery_store.TURN_CARRY_NOTICE_ACTOR_MARKER}{kind}",
+                    "parent_run_id": first, "session_policy": "existing",
+                    "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
+                    "agent_id": target.agent_id, "agent_name": target.agent_name,
+                    "agent_backend": target.agent_backend, "model": target.model,
+                    "reasoning_effort": target.reasoning_effort,
+                    "prompt": prompt,
+                    "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
+                })
+                if kind == "exhausted":
+                    routed_exhausted_inputs.update(entry["inputs"])
+                    # Mark each parent Run's callback as delivered so the turn's
+                    # generic failure callback does not duplicate this exhausted callback.
+                    conn.execute(
+                        update(agent_runs)
+                        .where(
+                            agent_runs.c.id.in_(entry["run_ids"]),
+                            agent_runs.c.callback_session_id.is_not(None),
+                            agent_runs.c.callback_session_id != "",
+                            or_(
+                                agent_runs.c.callback_status.is_(None),
+                                agent_runs.c.callback_status.notin_(("sent", "skipped")),
+                            ),
+                        )
+                        .values(
+                            callback_status="sent",
+                            callback_error=None,
+                            callback_run_id=callback_run_id,
+                            callback_completed_at=now,
+                            updated_at=now,
+                        )
+                    )
+
+        # An exhausted Harness input that belongs to another sender Session (even if
+        # that Session is archived/unresolvable) is never dumped into this person's
+        # chat as something for them to resend. Inputs owned by this same Session
+        # (e.g. a Task/Watch created in and targeting this Session) or with no sender
+        # Session remain eligible for the labelled chat notice.
+        harness_session_inputs: set[str] = set()
+        for run_id, carried in runs_by_kind["exhausted"].items():
+            run = rows.get(run_id)
+            if run is None or delivery_store.is_failure_notice_run(run["source_kind"], run["source_actor"]):
                 continue
-            inputs = ", ".join(dict.fromkeys(entry["inputs"]))
-            prompt = (
-                f"{delivery_store.TURN_CARRY_PARKED_NOTICE}\n{inputs}" if kind == "parked"
-                else delivery_store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs=inputs)
+            try:
+                run_meta = json.loads(run["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                run_meta = {}
+            if not isinstance(run_meta, dict):
+                run_meta = {}
+            sender = str(
+                run["callback_session_id"]
+                or (run["source_actor"] if run["source_kind"] == "agent" else "")
+                or (run_meta.get("source_session_id") if run["source_kind"] == "callback" else "")
+                or definition_owner_session_id(run_meta)
+                or ""
+            ).strip()
+            if sender and sender != session_id:
+                harness_session_inputs.add(carried["input"])
+
+        exhausted = [
+            input_id for input_id in dict.fromkeys(settled.get("exhausted_input_ids") or [])
+            if input_id not in notice_inputs
+            and input_id not in routed_exhausted_inputs
+            and input_id not in harness_session_inputs
+        ]
+        if exhausted:
+            language = self._controller_language()
+            described = [
+                self._describe_exhausted_carry_input(
+                    conn,
+                    session_id=session_id,
+                    input_id=input_id,
+                    info=exhausted_details.get(input_id),
+                    run_rows=rows,
+                    language=language,
+                )
+                for input_id in exhausted
+            ]
+            has_owner = any(is_owner for is_owner, _ in described)
+            has_other = any(not is_owner for is_owner, _ in described)
+            if has_owner and has_other:
+                key = "harness.turnCarry.exhaustedMixed"
+            elif has_owner:
+                key = "harness.turnCarry.exhausted"
+            else:
+                key = "harness.turnCarry.exhaustedOther"
+            sep = i18n_t("modelHub.hostedTools.listSeparator", language)
+            formatted_inputs = sep.join(item for _, item in described)
+            scope_id = conn.execute(
+                select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id)
+            ).scalar_one_or_none()
+            messages_service.append(
+                conn, scope_id=scope_id, session_id=session_id, platform="avibe", author="agent",
+                source="agent", message_type="notify",
+                text=i18n_t(key, language, inputs=formatted_inputs),
+                metadata={"event": "turn_carry_exhausted", "turn_id": turn_id, "input_ids": exhausted},
             )
-            metadata: dict[str, Any] = {"source_session_id": session_id, "turn_carry_run_ids": entry["run_ids"]}
-            if entry["authority"] is not None:
-                metadata[RESOURCE_USER_CONTEXT_METADATA_KEY] = entry["authority"]
-            first = entry["run_ids"][0]
-            enqueue_run_in_connection(conn, {
-                "id": uuid.uuid4().hex[:12], "run_type": "agent_run", "status": "queued",
-                "source_kind": "callback",
-                "source_actor": f"{first}{delivery_store.TURN_CARRY_NOTICE_ACTOR_MARKER}{kind}",
-                "parent_run_id": first, "session_policy": "existing",
-                "session_id": target.session_id, "legacy_session_key": target.session_key.to_key(),
-                "agent_id": target.agent_id, "agent_name": target.agent_name,
-                "agent_backend": target.agent_backend, "model": target.model,
-                "reasoning_effort": target.reasoning_effort,
-                "prompt": prompt,
-                "metadata_json": json.dumps(metadata), "created_at": now, "updated_at": now,
-            })
 
     @staticmethod
     def _apply_accepted_steer_receipts(
@@ -8406,6 +8728,8 @@ class SessionTurnManager:
                 )
                 if settled.get("changed"):
                     self._record_turn_carry_notices(conn, session_id, turn_id, settled)
+                    if outcome == "completed" and settled.get("outage_trial"):
+                        self._close_recovered_outage(conn, settled["outage_trial"])
                 browser_wait_prompt = None
                 if settled.get("browser_parked"):
                     scope_id = conn.scalar(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == session_id))

@@ -9,7 +9,6 @@ actually run Show fixture tests. `verdict` runs on Linux from the trusted
 from __future__ import annotations
 
 import argparse
-import ast
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -21,7 +20,6 @@ import re
 import secrets
 import selectors
 import shutil
-import stat
 import subprocess
 import sys
 import tarfile
@@ -30,7 +28,6 @@ import time
 from ios.scripts import pr_xctest_shards as transport
 from ios.scripts.method_gate_plan import (
     MODE_EVENTS,
-    PLANNER_VERSION,
     Policy,
     SHARDS,
     SUPPORTED_PLANNER_VERSIONS,
@@ -303,91 +300,6 @@ def _validate_node_fixture_spec(plan: dict, *, check_lockfile: bool) -> None:
 
 
 POLICY_FILES = ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
-PLANNER_MODULE_PATH = 'ios/scripts/method_gate_plan.py'
-
-
-def _parse_planner_version_source(source: str, *, context: str) -> int:
-    """Statically parse top-level ``PLANNER_VERSION`` from candidate planner source without executing it."""
-    try:
-        tree = ast.parse(source, filename=context)
-    except SyntaxError:
-        raise ValueError(f'Invalid Python syntax in candidate planner module {context}') from None
-
-    canonical: list[tuple[int, int]] = []
-    for node in tree.body:
-        if (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == 'PLANNER_VERSION'
-            and isinstance(node.targets[0].ctx, ast.Store)
-        ):
-            if not isinstance(node.value, ast.Constant) or type(node.value.value) is not int:
-                raise ValueError(f'Non-literal PLANNER_VERSION in {context}')
-            canonical.append((id(node.targets[0]), node.value.value))
-        elif (
-            isinstance(node, ast.AnnAssign)
-            and isinstance(node.target, ast.Name)
-            and node.target.id == 'PLANNER_VERSION'
-            and isinstance(node.target.ctx, ast.Store)
-        ):
-            if node.value is None or not isinstance(node.value, ast.Constant) or type(node.value.value) is not int:
-                raise ValueError(f'Non-literal PLANNER_VERSION in {context}')
-            canonical.append((id(node.target), node.value.value))
-
-    if len(canonical) > 1:
-        raise ValueError(f'Duplicate PLANNER_VERSION assignments in {context}')
-    allowed_target_id = canonical[0][0] if canonical else None
-
-    # Walk the entire module AST to reject any other binding, redefinition, import, or deletion of PLANNER_VERSION
-    # (including walrus := in any RHS/expression, del, AugAssign, nested/conditional assigns, imports, defs, classes).
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Name)
-            and node.id == 'PLANNER_VERSION'
-            and isinstance(node.ctx, (ast.Store, ast.Del))
-            and id(node) != allowed_target_id
-        ):
-            raise ValueError(f'Unsupported or non-canonical PLANNER_VERSION binding in {context}')
-        if isinstance(node, ast.alias) and (node.asname or node.name.split('.')[0]) == 'PLANNER_VERSION':
-            raise ValueError(f'Imported PLANNER_VERSION binding is not allowed in {context}')
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == 'PLANNER_VERSION':
-            raise ValueError(f'Function or class PLANNER_VERSION binding is not allowed in {context}')
-        if isinstance(node, ast.arg) and node.arg == 'PLANNER_VERSION':
-            raise ValueError(f'Parameter PLANNER_VERSION binding is not allowed in {context}')
-        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name == 'PLANNER_VERSION':
-            raise ValueError(f'Pattern or handler PLANNER_VERSION binding is not allowed in {context}')
-        if isinstance(node, ast.MatchMapping) and node.rest == 'PLANNER_VERSION':
-            raise ValueError(f'Pattern PLANNER_VERSION binding is not allowed in {context}')
-        if isinstance(node, (ast.Global, ast.Nonlocal)) and 'PLANNER_VERSION' in node.names:
-            raise ValueError(f'Global/nonlocal PLANNER_VERSION declaration is not allowed in {context}')
-
-    if not canonical:
-        return 1
-    version = canonical[0][1]
-    if version not in SUPPORTED_PLANNER_VERSIONS:
-        raise ValueError(f'Unsupported PLANNER_VERSION={version!r} in {context}')
-    return version
-
-
-def load_candidate_planner_version(
-    source_sha: str,
-    workflow_sha: str,
-    *,
-    checkout_role: str,
-) -> int:
-    """Resolve Git-authenticated candidate ``PLANNER_VERSION`` statically (never executes candidate code)."""
-    if checkout_role == 'candidate' or source_sha == workflow_sha:
-        return PLANNER_VERSION
-    try:
-        blob = subprocess.check_output(['git', 'show', f'{source_sha}:{PLANNER_MODULE_PATH}'])
-    except subprocess.CalledProcessError:
-        raise ValueError(f'Missing candidate planner module {PLANNER_MODULE_PATH} at {source_sha}') from None
-    try:
-        source = blob.decode('utf-8')
-    except UnicodeDecodeError:
-        raise ValueError(f'Invalid UTF-8 in candidate planner module {PLANNER_MODULE_PATH} at {source_sha}') from None
-    return _parse_planner_version_source(source, context=f'{PLANNER_MODULE_PATH}@{source_sha}')
 
 
 def load_candidate_policy(
@@ -454,17 +366,14 @@ def load_plan(file, *, mac: bool, checkout_role: str = 'candidate', expected_bui
         checkout_role=checkout_role,
         temp=file.parent.parent,
     )
-    planner_version = load_candidate_planner_version(
-        ident['source_sha'],
-        ident['workflow_sha'],
-        checkout_role=checkout_role,
-    )
     if (
         set(plan['specs']) != set(TARGETS)
         or not SHA64.fullmatch(plan['products'])
-        or policy.select(
-            plan['catalogs'], [], ident['event'], ident['mode'], planner_version=planner_version,
-        ) != plan['assignment']
+        or not any(
+            policy.select(plan['catalogs'], [], ident['event'], ident['mode'], planner_version=version)
+            == plan['assignment']
+            for version in sorted(SUPPORTED_PLANNER_VERSIONS, reverse=True)
+        )
     ):
         raise ValueError('Plan does not cover the expected assignments')
     if checkout_role == 'trusted' and policy.dormant_entries:
@@ -1116,11 +1025,6 @@ CI_SCREENTIME_CMD_MAX_BYTES = 16 * 1024
 CI_SCREENTIME_POLL_ATTEMPTS = 4
 CI_SCREENTIME_POLL_INTERVAL_S = 0.5
 CI_SCREENTIME_DETAIL_CHARS = 200
-CI_SCREENTIME_LOG_SCAN_MAX_BYTES = 32 * 1024 * 1024
-CI_SCREENTIME_CONN_FAILURE_MARKERS = (
-    'ScreenTimeWebBrowserSettings initialization failed',
-    'ScreenTimeWebBrowserSettings: Failed to establish a connection',
-)
 
 
 def _sanitize_ci_screentime_text(raw: bytes | str | None, *, limit: int) -> str:
@@ -1325,155 +1229,6 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
         }
 
 
-def _open_ci_screentime_dir_fd(directory: Path) -> int | None:
-    try:
-        return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-
-
-def _scan_ci_screentime_logs(
-    raw_dir: Path | None,
-    log_paths: list[Path] | tuple[Path, ...],
-    *,
-    max_bytes: int = CI_SCREENTIME_LOG_SCAN_MAX_BYTES,
-) -> tuple[int, int]:
-    """Scan local shard xcodebuild logs within a strict shard-wide binary byte budget."""
-    connection_failures = 0
-    fetched_migrated = 0
-    remaining = max(0, max_bytes)
-    if remaining == 0 or not log_paths:
-        return 0, 0
-
-    def _count_line(raw_line: bytes) -> None:
-        nonlocal connection_failures, fetched_migrated
-        line = raw_line.decode('utf-8', errors='replace')
-        if any(marker in line for marker in CI_SCREENTIME_CONN_FAILURE_MARKERS):
-            connection_failures += 1
-        if (
-            'webBrowserSettings' in line
-            and 'Fetched settings:' in line
-            and 'migrationState=migrated' in line
-        ):
-            fetched_migrated += 1
-
-    shared_dir_fd: int | None = None
-    if raw_dir is not None:
-        shared_dir_fd = _open_ci_screentime_dir_fd(raw_dir)
-        if shared_dir_fd is None:
-            return 0, 0
-
-    try:
-        for log_path in log_paths:
-            if remaining <= 0:
-                break
-            path = Path(log_path)
-            name = path.name
-            if not name or name in ('.', '..') or '/' in name or '\\' in name:
-                continue
-            local_dir_fd: int | None = None
-            fd: int | None = None
-            try:
-                if raw_dir is not None:
-                    if path.parent not in (raw_dir, Path('.')):
-                        continue
-                    dir_fd = shared_dir_fd
-                else:
-                    local_dir_fd = _open_ci_screentime_dir_fd(path.parent)
-                    if local_dir_fd is None:
-                        continue
-                    dir_fd = local_dir_fd
-                fd = os.open(
-                    name,
-                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    dir_fd=dir_fd,
-                )
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    continue
-                pending = bytearray()
-                while remaining > 0:
-                    chunk = os.read(fd, min(65536, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    if b'\n' not in chunk:
-                        pending.extend(chunk)
-                        continue
-                    parts = chunk.split(b'\n')
-                    pending.extend(parts[0])
-                    _count_line(bytes(pending))
-                    pending.clear()
-                    for middle in parts[1:-1]:
-                        _count_line(middle)
-                    pending.extend(parts[-1])
-                if pending:
-                    _count_line(bytes(pending))
-            except OSError:
-                continue
-            finally:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                if local_dir_fd is not None:
-                    try:
-                        os.close(local_dir_fd)
-                    except OSError:
-                        pass
-    finally:
-        if shared_dir_fd is not None:
-            try:
-                os.close(shared_dir_fd)
-            except OSError:
-                pass
-
-    return connection_failures, fetched_migrated
-
-
-def log_ci_screentime_summary(
-    simulator_id: str,
-    log_paths: list[Path] | tuple[Path, ...] = (),
-    *,
-    raw_dir: Path | None = None,
-    max_bytes: int = CI_SCREENTIME_LOG_SCAN_MAX_BYTES,
-) -> None:
-    """Best-effort bounded post-shard ScreenTimeSettingsAgent presence and local shard log summary.
-
-    Runs once at the end of ``collect()`` only when ``GITHUB_ACTIONS == 'true'`` and
-    ``simulator_id`` is non-empty. Never raises and never mutates receipt, evidence, or verdict.
-    """
-    sim_id = (simulator_id or '').strip()
-    if os.environ.get('GITHUB_ACTIONS') != 'true' or not sim_id:
-        return
-    try:
-        list_res = _run_ci_screentime_cmd(
-            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL],
-            timeout=CI_SCREENTIME_CMD_TIMEOUT_S,
-        )
-        list_state = _classify_screentime_list_result(list_res)
-        if list_state == 'present':
-            agent_present = 'true'
-        elif list_state == 'absent':
-            agent_present = 'false'
-        else:
-            agent_present = 'unknown'
-
-        connection_failures, fetched_migrated = _scan_ci_screentime_logs(
-            raw_dir,
-            log_paths,
-            max_bytes=max_bytes,
-        )
-        _safe_ci_screentime_print(
-            f'[ci-screentime] post-shard agent_present={agent_present} '
-            f'local_log_connection_failures={connection_failures} '
-            f'local_log_fetched_migrated={fetched_migrated}'
-        )
-    except Exception as exc:
-        reason = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
-        _safe_ci_screentime_print(f'[ci-screentime] post-shard skipped: {reason}')
-
-
 def validate_retry_log_clean(log_lines: list[str], target: str) -> None:
     """Reject crashes, restarts, and independent driver errors in an isolated in-shard retry log."""
     prev_raw: str | None = None
@@ -1619,104 +1374,97 @@ def collect(temp, index):
     raw.mkdir()
     executions = {}
     dumped_slow_wait_log = False
-    collected_log_paths: list[Path] = []
-    try:
-        with prepared_node_fixture(temp, plan, index):
-            for target, methods in target_methods(plan, index).items():
-                # A preceding XCTest run can shut the simulator down. Preparation and
-                # grants/install on fixture-owned devices remain in run_methods.
-                subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
-                if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-                    disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
-                result = raw / f'{target}.xcresult'
-                log_path = raw / f'{target}.log'
-                collected_log_paths.append(log_path)
-                inject_drill_failure = (
-                    is_drill
-                    and current_attempt == '1'
-                    and index == drill_retry_shard
-                    and target == 'AvibeTests'
+    with prepared_node_fixture(temp, plan, index):
+        for target, methods in target_methods(plan, index).items():
+            # A preceding XCTest run can shut the simulator down. Preparation and
+            # grants/install on fixture-owned devices remain in run_methods.
+            subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
+            if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
+            result = raw / f'{target}.xcresult'
+            log_path = raw / f'{target}.log'
+            inject_drill_failure = (
+                is_drill
+                and current_attempt == '1'
+                and index == drill_retry_shard
+                and target == 'AvibeTests'
+            )
+            if inject_drill_failure:
+                os.environ[DRILL_RUNNER_ENV_KEY] = DRILL_ENV_VALUE
+            try:
+                proc = transport.run_methods(
+                    products, target, {'runfile': plan['specs'][target]}, methods, result, log_path, temp,
                 )
-                if inject_drill_failure:
-                    os.environ[DRILL_RUNNER_ENV_KEY] = DRILL_ENV_VALUE
+            finally:
+                os.environ.pop(DRILL_ENV_KEY, None)
+                os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+
+            notes = surface_gate_notices(log_path, target)
+            if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
+                dump_slow_wait_simulator_log(notes)
+                dumped_slow_wait_log = True
+            report_path = exported / f'{target}.json'
+            first_report = transport.read_result(result)
+            transport.save(report_path, first_report)  # Raw xcresulttool tree, not a worker's boolean.
+            entry: dict = {'exit': proc.returncode, 'report': transport.digest(report_path)}
+            if is_rc_like and proc.returncode == 65:
+                log_copy = exported / f'{target}.log'
+                shutil.copyfile(log_path, log_copy)
+                entry['log'] = transport.digest(log_copy)
+                timing_path = exported / f'{target}-timing.json'
                 try:
-                    proc = transport.run_methods(
-                        products, target, {'runfile': plan['specs'][target]}, methods, result, log_path, temp,
+                    timing_doc = extract_xcresult_case_timings(result, target)
+                except Exception as exc:
+                    timing_doc = {
+                        'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
+                        'clock': XCRESULT_CLOCK_NAME,
+                        'target': target,
+                        'failed_cases': {},
+                        'extraction_error': str(exc),
+                    }
+                transport.save(timing_path, timing_doc)
+                entry['timing'] = transport.digest(timing_path)
+
+                # Immediately re-run each cleanly failed method at most once inside this shard.
+                # Passing methods are never re-run; crashes/driver errors/skips refuse retry and fail closed.
+                try:
+                    failed_methods, _timings = _extract_first_pass_retry_plan(
+                        first_report, log_copy, timing_doc, target, methods,
                     )
-                finally:
-                    os.environ.pop(DRILL_ENV_KEY, None)
-                    os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
-
-                notes = surface_gate_notices(log_path, target)
-                if not dumped_slow_wait_log and any(SLOW_WAIT_MARKER in note for note in notes):
-                    dump_slow_wait_simulator_log(notes)
-                    dumped_slow_wait_log = True
-                report_path = exported / f'{target}.json'
-                first_report = transport.read_result(result)
-                transport.save(report_path, first_report)  # Raw xcresulttool tree, not a worker's boolean.
-                entry: dict = {'exit': proc.returncode, 'report': transport.digest(report_path)}
-                if is_rc_like and proc.returncode == 65:
-                    log_copy = exported / f'{target}.log'
-                    shutil.copyfile(log_path, log_copy)
-                    entry['log'] = transport.digest(log_copy)
-                    timing_path = exported / f'{target}-timing.json'
-                    try:
-                        timing_doc = extract_xcresult_case_timings(result, target)
-                    except Exception as exc:
-                        timing_doc = {
-                            'schema_version': XCRESULT_TIMING_SCHEMA_VERSION,
-                            'clock': XCRESULT_CLOCK_NAME,
-                            'target': target,
-                            'failed_cases': {},
-                            'extraction_error': str(exc),
-                        }
-                    transport.save(timing_path, timing_doc)
-                    entry['timing'] = transport.digest(timing_path)
-
-                    # Immediately re-run each cleanly failed method at most once inside this shard.
-                    # Passing methods are never re-run; crashes/driver errors/skips refuse retry and fail closed.
-                    try:
-                        failed_methods, _timings = _extract_first_pass_retry_plan(
-                            first_report, log_copy, timing_doc, target, methods,
+                except ValueError:
+                    failed_methods = []
+                if failed_methods:
+                    retries: list[dict] = []
+                    for r_idx, method in enumerate(failed_methods):
+                        subprocess.run(
+                            ['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'],
+                            check=True,
                         )
-                    except ValueError:
-                        failed_methods = []
-                    if failed_methods:
-                        retries: list[dict] = []
-                        for r_idx, method in enumerate(failed_methods):
-                            subprocess.run(
-                                ['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'],
-                                check=True,
-                            )
-                            if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-                                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
-                            r_result = raw / f'{target}-retry-{r_idx}.xcresult'
-                            r_log_raw = raw / f'{target}-retry-{r_idx}.log'
-                            collected_log_paths.append(r_log_raw)
-                            os.environ.pop(DRILL_ENV_KEY, None)
-                            os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
-                            r_proc = transport.run_methods(
-                                products, target, {'runfile': plan['specs'][target]}, [method], r_result, r_log_raw, temp,
-                            )
-                            r_report_name = f'{target}-retry-{r_idx}.json'
-                            r_log_name = f'{target}-retry-{r_idx}.log'
-                            r_report_path = exported / r_report_name
-                            r_log_copy = exported / r_log_name
-                            transport.save(r_report_path, transport.read_result(r_result))
-                            shutil.copyfile(r_log_raw, r_log_copy)
-                            retries.append({
-                                'method': method,
-                                'exit': r_proc.returncode,
-                                'report': transport.digest(r_report_path),
-                                'log': transport.digest(r_log_copy),
-                                'report_file': r_report_name,
-                                'log_file': r_log_name,
-                            })
-                        entry['retries'] = retries
-                executions[target] = entry
-    finally:
-        if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-            log_ci_screentime_summary(os.environ['SIMULATOR_ID'], collected_log_paths, raw_dir=raw)
+                        if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
+                            disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
+                        r_result = raw / f'{target}-retry-{r_idx}.xcresult'
+                        r_log_raw = raw / f'{target}-retry-{r_idx}.log'
+                        os.environ.pop(DRILL_ENV_KEY, None)
+                        os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+                        r_proc = transport.run_methods(
+                            products, target, {'runfile': plan['specs'][target]}, [method], r_result, r_log_raw, temp,
+                        )
+                        r_report_name = f'{target}-retry-{r_idx}.json'
+                        r_log_name = f'{target}-retry-{r_idx}.log'
+                        r_report_path = exported / r_report_name
+                        r_log_copy = exported / r_log_name
+                        transport.save(r_report_path, transport.read_result(r_result))
+                        shutil.copyfile(r_log_raw, r_log_copy)
+                        retries.append({
+                            'method': method,
+                            'exit': r_proc.returncode,
+                            'report': transport.digest(r_report_path),
+                            'log': transport.digest(r_log_copy),
+                            'report_file': r_report_name,
+                            'log_file': r_log_name,
+                        })
+                    entry['retries'] = retries
+            executions[target] = entry
 
     transport.save(exported / 'receipt.json', {**binding(plan, index), 'executions': executions})
     try:

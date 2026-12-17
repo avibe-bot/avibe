@@ -39,7 +39,8 @@ O    = the request's max_tokens: for a conversation request max_output_tokens (8
        Agent's output budget; for a checkpoint request min(64,000, that)
 M    = min(max(8,000, ceil(0.03 * W)), floor(W / 8))
 P    = the smallest context_price_steps size of at least 100,000 and below W   (none when there is none)
-T    = min(L_in - O - M, floor(0.9 * W), floor(0.9 * P))     the compaction threshold; without P, the first two
+C    = max(M, floor(min(L_in, W) / 8))             checkpoint prompt and safety allowance
+T    = min(L_in - O - M, L_in - min(64,000, O) - C, floor(0.9 * W), floor(0.9 * P))   omit the last term without P
 keep = min(20,000, floor(0.25 * T))                the verbatim tail of a normal checkpoint
 ```
 
@@ -70,8 +71,10 @@ compact almost every request, and a dearer step above it still counts. A step at
 the Source bills (a subscription's request is as slow). With no price, or a flat one, `T` is as before.
 
 A conversation request **fits** when `est + O + M <= L_in`, where `est` is its estimate (§2); `M` absorbs the
-estimate's error. A request **can fit** when `est + O <= L_in`. A checkpoint request (§6) is sent only when it can
-fit: at `est = T` it uses a few hundred tokens of `M` for the checkpoint request, and the provider remains the judge.
+estimate's error. A request **can fit** when `est + O <= L_in`. For a checkpoint's first request, count the
+actual prompt (including the variable mind and memo) and still reserve 3% of the smaller of the input limit and
+window. For example, on a 1M window with 128k output, the checkpoint reserves 64k output and 125k for its prompt
+and estimation error, triggering at 811k. A tool batch can still jump past this and the provider remains the judge.
 
 ## 2. Token estimate
 
@@ -245,8 +248,8 @@ A checkpoint is written by a **side turn** of the conversation (C-10 `fork.md` �
   context; a checkpoint near `T` on a 1,000,000-token window reads about three times those contexts. Output is billed
   as produced, so an unused budget costs nothing, and `T` already reserves `O` (§1), so the request can fit at
   `est = T`.
-- **Normal**: the prefix is the whole projected conversation. **Rolling**: the prefix is the projected context up to
-  the cut, which is a prefix of the original request.
+- **Normal**: the whole projected conversation. **Rolling**: the recent units of the view for an overflow
+  retry (§8 b), otherwise the original prefix up to the cut.
 - One user message is appended: the checkpoint request (§11). It takes the user role, but it comes from the harness,
   not the user, and its text says so. It ends with the memo list, so it is built for its cut.
 - **The turn's files.** When the turn opens its scratch root, before its first call, the loop writes two files into
@@ -521,9 +524,12 @@ once the request fits:
 
 - (a) **Normal checkpoint**, unless one already ran for this request, there is nothing to summarize, or the whole
   context cannot fit a forked request. A checkpoint request the provider rejects as overflow moves on to (b).
-- (b) **Rolling**: fork-summarize the prefix up to the cut nearest half the tokens, moved earlier until its fork can
-  fit (§5), so the context becomes checkpoint + the rest verbatim; roll again while the request still does not fit,
-  at most 2 rolls per request.
+- (b) **Rolling**: if the full checkpoint would overflow or the provider refused it for size, retry once with
+  the recent half by tokens, omitting more whole units from the front to fit with `M`. Keep the previous checkpoint,
+  forget the old usage anchor, and say what was omitted in the prompt. Fold at the normal cut, so verbatim recent
+  messages and current inputs stay. A failed retry goes to (c). If no units to summarize would remain before the
+  verbatim tail, or a successful checkpoint still leaves too much context, roll the old prefix up to the cut nearest
+  half the tokens, moved earlier until its fork fits (§5), at most twice per request.
 - (c) **Dropped**: when no checkpoint request can help (one failed for this request other than by overflow, a rolling
   one failed, no rolling prefix can fit, the rolls are used up, or the run takes no more checkpoints, §10), no model
   is called:
@@ -750,7 +756,9 @@ history. The only user-visible text is the stop message after (d) (§9).
 ## 11. Checkpoint request (prompt `checkpoint-v5.2`)
 
 The request, verbatim (`harness/context.py` `CHECKPOINT_REQUEST`, then `CHECKPOINT_REQUEST_END`), with its fields filled
-by `checkpoint_request`: `{scratch}` is the absolute path of the Session's scratch directory (`SCRATCH_UNAVAILABLE` without one); `{mind_file}` says what `mind.md` holds (`MIND_FILE_PREVIOUS`, or at a first v5 checkpoint
+by `checkpoint_request`: `{look_back}` asks for the conversation since the last checkpoint (all at first), or on a
+trimmed retry says older messages were omitted and asks only for the available conversation.
+`{scratch}` is the absolute path of the Session's scratch directory (`SCRATCH_UNAVAILABLE` without one); `{mind_file}` says what `mind.md` holds (`MIND_FILE_PREVIOUS`, or at a first v5 checkpoint
 `MIND_FILE_FIRST`, which gives the template in place); `{limit_1}` to `{limit_4}` are the mind's section limits
 and `{memo_budget}` the memo's (§7); `{mind_sizes}` is empty at a first v5 checkpoint and for a mind that lost its
 structure, else what the previous mind's sections hold now, as their limits count them, which of them are past their
@@ -901,7 +909,7 @@ Your scratch directory is {scratch}. It holds two files, and you already have bo
 - {scratch}/memo.md: {memo_file}
 
 1. Look back
-Go through what happened since the previous checkpoint, in order; at your first consolidation, go through the whole conversation. For each layer, ask yourself:
+{look_back} For each layer, ask yourself:
 - Where I stand: does my understanding of whom I do this for and why, of what I own, and of how the user and I work together still hold? Can I point to where the user said or accepted each agreement? One I cannot is my own view, and it belongs in Lessons.
 - Goals: has the end result the user wants changed? Which goals and workstreams finished? Where does each live one stand, and what comes next in it?
 - Key decisions: what was newly decided, and was any earlier decision overturned?

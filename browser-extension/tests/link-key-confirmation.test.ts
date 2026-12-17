@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { InstancePin, KnownPin } from '../lib/manifest-trust';
 import type { PopupCommand, Snapshot } from '../lib/popup-state';
+import { ChannelError } from '../lib/secure-frame';
 
-const account = vi.hoisted(() => ({ directory: vi.fn(), manifest: vi.fn(), assertion: vi.fn() }));
+const account = vi.hoisted(() => ({ directory: vi.fn(), manifest: vi.fn(), assertion: vi.fn(), signOut: vi.fn() }));
 const channel = vi.hoisted(() => ({ beginRestore: vi.fn(), finishRestore: vi.fn(), existing: vi.fn(), adopt: vi.fn(), open: vi.fn() }));
 vi.mock('../lib/account', () => ({ AccountClient: class { constructor() { return account; } }, ExpiredAccountError: class extends Error {} }));
 vi.mock('../lib/channel', () => ({ BrowserChannel: channel }));
@@ -22,6 +23,7 @@ const origin = 'https://instance.fixture.test';
 const original: InstancePin = { id, origin, bindingId: 'binding-a', keyVersion: 1, publicKey: 'old-key' };
 const rotated = { ...original, keyVersion: 2, publicKey: 'new-key' };
 const rebound = { ...rotated, bindingId: 'binding-b', keyVersion: 1 };
+const priorGeneration = createHash('sha256').update(Buffer.alloc(32, 81)).digest('base64url');
 const session = { account: { id: 'account', email: 'owner@example.test' }, token: 'fixture', expiresAt: Number.MAX_SAFE_INTEGER };
 const offer = { instanceId: id, instanceName: 'Fixture', origin, requestId: 'request', target: 'target', expiresAt: Date.now() / 1_000 + 60 };
 
@@ -36,7 +38,7 @@ function fixture(staged = false) {
   account.assertion.mockResolvedValue('fixture-assertion');
   const old = mockChannel('old');
   const next = mockChannel('new');
-  channel.existing.mockResolvedValue([{ pin: original, channelId: old.id }]);
+  channel.existing.mockResolvedValue([{ pin: original, channelId: old.id, generation: priorGeneration }]);
   channel.adopt.mockReturnValue(old);
   channel.open.mockResolvedValue(next);
   const credential = Buffer.alloc(32, 81).toString('base64url');
@@ -47,10 +49,13 @@ function fixture(staged = false) {
   const storage = {
     account: { session, links: { [id]: { bindingId: original.bindingId, credential } } as Record<string, unknown>,
       pins: { [id]: { pin: original, issued: 100, retired: [] } } as Record<string, KnownPin>,
-      confirmed: true, expectsConsent: true },
+      confirmed: true, expectsConsent: true, pendingRevokes: {} as Record<string, {
+        pin: InstancePin; accountId: string; secret: { bindingId: string; credential: string };
+      }> },
     hold: (staged ? { pending: { ...consent, offer, clickedAt: Date.now() / 1000 } } :
       { handover: { ...consent, active: { ...offer, holdId: 'old-hold', startedAt: 0 }, waiting: false } }) as unknown,
   };
+  let localWriteError = false;
   const serve = (pin: InstancePin, issued: number) => {
     account.directory.mockResolvedValue([{ id, origin, available: true, linkable: true, relationship: 'owner', name: offer.instanceName }]);
     account.manifest.mockResolvedValue({ instances: new Map([[id, pin]]), issued });
@@ -63,7 +68,10 @@ function fixture(staged = false) {
     vi.stubGlobal('chrome', {
       storage: {
         local: { setAccessLevel: vi.fn(), get: async () => ({ avibeBrowserAccount: structuredClone(storage.account) }),
-          set: async ({ avibeBrowserAccount }: { avibeBrowserAccount: typeof storage.account }) => { storage.account = structuredClone(avibeBrowserAccount); } },
+          set: async ({ avibeBrowserAccount }: { avibeBrowserAccount: typeof storage.account }) => {
+            if (localWriteError) throw new Error('Synthetic local storage failure');
+            storage.account = structuredClone(avibeBrowserAccount);
+          } },
         session: { get: async () => ({ encryptedBrowserConsent: structuredClone(storage.hold) }),
           set: async ({ encryptedBrowserConsent }: { encryptedBrowserConsent: unknown }) => { storage.hold = structuredClone(encryptedBrowserConsent); },
           remove: async () => { storage.hold = undefined; } },
@@ -86,9 +94,11 @@ function fixture(staged = false) {
       onInstalled.mock.calls[0]![0]({ reason: 'update', previousVersion: '0.9.0' });
       return snapshot();
     };
-    return { send, snapshot, refresh, confirm, updated };
+    const disconnect = async () => send({ type: 'disconnect', instanceId: id,
+      generation: (await snapshot()).instances[0]!.disconnectGeneration! });
+    return { send, snapshot, refresh, confirm, updated, disconnect };
   };
-  return { serve, boot, old, next, storage };
+  return { serve, boot, old, next, storage, rejectLocalWrites: () => { localWriteError = true; } };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -176,7 +186,7 @@ describe('instance identity confirmation through the background worker', () => {
     const otherPin = { ...original, id: 'another-instance' };
     const other = mockChannel('other');
     f.storage.account.links[otherPin.id] = f.storage.account.links[id];
-    channel.existing.mockResolvedValue([{ pin: original, channelId: f.old.id }, { pin: otherPin, channelId: other.id }]);
+    channel.existing.mockResolvedValue([{ pin: original, channelId: f.old.id, generation: priorGeneration }, { pin: otherPin, channelId: other.id, generation: priorGeneration }]);
     channel.adopt.mockImplementation((channelId) => channelId === other.id ? other : f.old);
     account.directory.mockResolvedValue([original, otherPin].map(pin => ({ id: pin.id, origin, available: true,
       linkable: true, relationship: 'owner', name: offer.instanceName })));
@@ -236,30 +246,133 @@ describe('instance identity confirmation through the background worker', () => {
     expect((await worker.snapshot()).active).toBeUndefined();
   });
 
-  it.each([original, rotated])('retries offline unlink only under the original pin', async (reachablePin) => {
+  it.each([original, { ...original, keyVersion: 2 }, rotated, rebound])('retries only the approved identity after restart (%j)', async (reachablePin) => {
     const f = fixture();
     const worker = f.boot();
     expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    const oldConsent = structuredClone(f.storage.hold);
     channel.open.mockRejectedValueOnce(new Error('Browser route offline'));
-    await worker.send({ type: 'disconnect', instanceId: id });
+    expect(await worker.disconnect()).toBe(true);
     expect((await worker.snapshot()).active).toBeUndefined();
     expect(f.storage.account.links).not.toHaveProperty(id);
-    expect(f.storage.account).toMatchObject({ pendingRevokes: { [id]: { pin: original } } });
-    channel.existing.mockResolvedValue([]);
+    const [record] = Object.values(f.storage.account.pendingRevokes);
+    expect(record!.pin).toEqual(original);
+
+    // Prior versions stored these records by instance ID. Simulate a crash before session cleanup.
+    f.storage.account.pendingRevokes = { [id]: record! };
+    f.storage.hold = oldConsent;
+    channel.existing.mockResolvedValue([{ pin: original, channelId: f.old.id, generation: priorGeneration }]);
     channel.open.mockClear();
+    f.old.send.mockClear();
     f.serve(reachablePin, 101);
     const nextWorker = f.boot();
-    await nextWorker.snapshot();
-    expect(f.storage.account).toMatchObject({ pendingRevokes: {} });
+    expect((await nextWorker.snapshot()).active).toBeUndefined();
+    expect(f.old.send).not.toHaveBeenCalled();
     expect(f.storage.account.links).not.toHaveProperty(id);
-    if (reachablePin === original) {
-      expect(f.next.exchange).toHaveBeenCalledWith(expect.objectContaining({ type: 'authenticate' }), 'ready');
-      expect(f.next.exchange).toHaveBeenCalledWith({ type: 'link.revoke' }, 'link.revoked', 1_500);
+    if (reachablePin.publicKey === original.publicKey) {
+      expect(channel.open).toHaveBeenCalledExactlyOnceWith(reachablePin, true);
+      expect(f.next.exchange.mock.calls).toEqual([
+        [{ type: 'authenticate', credential: record!.secret.credential }, 'ready'],
+        [{ type: 'link.revoke' }, 'link.revoked', 1_500],
+      ]);
       expect(f.next.send).not.toHaveBeenCalled();
+      expect(f.storage.account.pendingRevokes).toEqual({});
     } else {
       expect(channel.open).not.toHaveBeenCalled();
       expect(f.next.exchange).not.toHaveBeenCalled();
+      expect(f.storage.account.pendingRevokes).toEqual({ [id]: record });
     }
+  });
+
+  it.each(['invalid_link', 'authorization_unavailable', 'connection_closed'])(
+    'retains intent after %s and clears it on a precise retired credential response', async (code) => {
+    const f = fixture();
+    const worker = f.boot();
+    await worker.snapshot();
+    f.next.exchange.mockRejectedValue(new ChannelError(code));
+    expect(await worker.disconnect()).toBe(true);
+    expect(Object.keys(f.storage.account.pendingRevokes)).toHaveLength(1);
+    f.next.exchange.mockRejectedValue(new ChannelError('credential_retired'));
+    await worker.refresh();
+    expect(f.storage.account.pendingRevokes).toEqual({});
+    expect(f.next.exchange.mock.calls.every(([frame]) => frame.type === 'authenticate')).toBe(true);
+  });
+
+  it('parks revocation through missing or rolled-back authority and while another account is signed in', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    await worker.snapshot();
+    channel.open.mockRejectedValue(new Error('Route unavailable'));
+    expect(await worker.disconnect()).toBe(true);
+    const versionTwo = { ...original, keyVersion: 2 };
+    f.serve(versionTwo, 101);
+    await worker.refresh();
+    expect(f.storage.account.pins[id]?.pin).toEqual(versionTwo);
+    expect(Object.keys(f.storage.account.pendingRevokes)).toHaveLength(1);
+    channel.open.mockClear();
+    channel.open.mockResolvedValue(f.next);
+    const assertWithheld = async (instance: ReturnType<typeof f.boot>) => {
+      await instance.refresh();
+      expect(channel.open).not.toHaveBeenCalled();
+      expect(f.next.exchange).not.toHaveBeenCalled();
+      expect(Object.keys(f.storage.account.pendingRevokes)).toHaveLength(1);
+    };
+    f.serve(original, 102);
+    await assertWithheld(worker);
+    f.serve(versionTwo, 103);
+    account.directory.mockResolvedValue([]);
+    await assertWithheld(worker);
+    f.serve(versionTwo, 104);
+    account.manifest.mockRejectedValue(new Error('Synthetic invalid manifest'));
+    await assertWithheld(worker);
+    f.serve(versionTwo, 105);
+    await worker.send({ type: 'sign-out' });
+    expect(Object.keys(f.storage.account.pendingRevokes)).toHaveLength(1);
+    f.storage.account.session = { ...session, account: { ...session.account, id: 'other-account' } };
+    await assertWithheld(f.boot());
+    f.storage.account.session = session;
+    await f.boot().snapshot();
+    expect(channel.open).toHaveBeenCalledExactlyOnceWith(versionTwo, true);
+    expect(f.storage.account.pendingRevokes).toEqual({});
+  });
+
+  it('requires a current generation and reports a failed local commit without unlinking', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    expect(await worker.send({ type: 'disconnect', instanceId: id, generation: 'stale' })).toBe(false);
+    f.rejectLocalWrites();
+    expect(await worker.disconnect()).toBe(false);
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    expect(f.storage.account.links).toHaveProperty(id);
+    expect(f.storage.account.pendingRevokes).toEqual({});
+    expect(f.old.close).not.toHaveBeenCalled();
+  });
+
+  it('refuses a surviving transport whose authentication belongs to an older credential', async () => {
+    const f = fixture();
+    f.storage.account.links[id] = { bindingId: original.bindingId, credential: Buffer.alloc(32, 82).toString('base64url') };
+    const worker = f.boot();
+    expect((await worker.snapshot()).active).toBeUndefined();
+    expect(f.old.close).toHaveBeenCalledOnce();
+    expect(f.old.send).not.toHaveBeenCalled();
+    expect(f.next.exchange).toHaveBeenCalledWith({ type: 'authenticate', credential: Buffer.alloc(32, 82).toString('base64url') }, 'ready');
+  });
+
+  it('allows a newly approved identity with a fresh link while the old revoke is parked', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    await worker.snapshot();
+    channel.open.mockRejectedValueOnce(new Error('Route unavailable'));
+    expect(await worker.disconnect()).toBe(true);
+    const [old] = Object.values(f.storage.account.pendingRevokes);
+    f.serve(rotated, 101);
+    const confirmation = (await worker.refresh()).instances[0]!.confirmation!;
+    await worker.confirm(confirmation);
+    expect(f.next.exchange).not.toHaveBeenCalledWith({ type: 'authenticate', credential: old!.secret.credential }, 'ready');
+    expect(f.next.exchange).toHaveBeenCalledWith({ type: 'link_challenge' }, 'link_challenge');
+    expect(Object.values(f.storage.account.pendingRevokes)).toEqual([old]);
+    expect(f.storage.account.links).toHaveProperty(id);
   });
 
   it('rejects declined, superseded and pre-restart confirmations and refuses rollback', async () => {

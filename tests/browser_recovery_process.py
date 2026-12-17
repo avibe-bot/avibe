@@ -35,7 +35,7 @@ from storage.models import agent_sessions
 from sqlalchemy import select
 from tests.test_internal_server import _bind_test_native_start
 from tests.test_session_delivery_fsm import _Controller, _context
-from vibe import internal_client, remote_access
+from vibe import browser_channel_identity, internal_client, remote_access
 
 
 class RestartableBrowserController:
@@ -53,7 +53,7 @@ class RestartableBrowserController:
         ], stdin=subprocess.PIPE, text=True)
         with self.process.stdin:
             json.dump({
-                **{name: self.claims[name] for name in ("sub", "instance_id", "binding_id")},
+                **{name: self.claims[name] for name in ("sub", "instance_id", "binding_id", "key_version")},
                 "defer_rerun": defer_rerun,
             }, self.process.stdin)
         deadline = time.monotonic() + 10
@@ -105,6 +105,7 @@ def child(path, session_id, claims):
     )
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
     device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
+    browser_channel_identity._KEY_VERSION = claims["key_version"]
     cloud = V2Config.load().remote_access.vibe_cloud
     assert cloud.instance_id == claims["instance_id"] and cloud.backend_url == "https://backend.test"
     devices.live_owner = lambda _: {"id": cloud.instance_id, "owner_subject": "owner"}

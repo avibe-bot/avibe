@@ -82,7 +82,7 @@ function Popup() {
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [windowId, setWindowId] = useState<number>();
   const [busy, setBusy] = useState(false);
-  const [disconnecting, setDisconnecting] = useState<string>();
+  const [disconnecting, setDisconnecting] = useState<{ instanceId: string; generation: string }>();
   const [keyReview, setKeyReview] = useState<string>();
   const [switching, setSwitching] = useState(false);
   const [connectionResult, setConnectionResult] = useState(false);
@@ -90,7 +90,7 @@ function Popup() {
 
   async function send(message: PopupCommand) {
     const result: unknown = await chrome.runtime.sendMessage(message);
-    if (result == null) throw new Error('The popup action failed');
+    if (result == null || result === false) throw new Error('The popup action failed');
     return result;
   }
 
@@ -144,11 +144,12 @@ function Popup() {
     if (row.status === 'key-changed' && row.confirmation && keyReview !== row.confirmation) {
       return <Button size="compact" variant="outline" disabled={busy} onClick={() => setKeyReview(row.confirmation)}>{t('reviewInstanceKey')}</Button>;
     }
-    if (row.status === 'connected') {
-      if (live?.instanceId === row.id && disconnecting === row.id) return null;
+    if (row.status === 'connected' && row.disconnectGeneration) {
+      const target = { instanceId: row.id, generation: row.disconnectGeneration };
+      if (live?.instanceId === row.id && disconnecting?.instanceId === row.id) return null;
       return <Button size="compact" variant="ghost" disabled={busy} onClick={() => {
-        if (live?.instanceId === row.id) setDisconnecting(row.id);
-        else void act({ type: 'disconnect', instanceId: row.id });
+        if (live?.instanceId === row.id) setDisconnecting(target);
+        else void act({ type: 'disconnect', ...target });
       }}>{t('disconnect')}</Button>;
     }
     if (row.status === 'available' || row.status === 'identity-failed') return <Button size="compact" variant="outline" disabled={busy}
@@ -216,8 +217,8 @@ function Popup() {
           {state.paused && <Note>{t('handoverPaused')}</Note>}
           {state.waiting && <Note>{t('handoverWaiting')}</Note>}
           <Button variant="outline" onClick={() => void act({ type: 'take-back', holdId: live.holdId })}><Undo2 />{t('takeBack')}</Button>
-          {disconnecting === live.instanceId && <><Note>{t('disconnectHelp')}</Note><div className="flex gap-2">
-            <Button onClick={() => { setDisconnecting(undefined); void act({ type: 'disconnect', instanceId: live.instanceId }); }}>{t('disconnectTakeBack')}</Button>
+          {disconnecting?.instanceId === live.instanceId && <><Note>{t('disconnectHelp')}</Note><div className="flex gap-2">
+            <Button onClick={() => { setDisconnecting(undefined); void act({ type: 'disconnect', ...disconnecting }); }}>{t('disconnectTakeBack')}</Button>
             <Button variant="ghost" onClick={() => setDisconnecting(undefined)}>{t('cancel')}</Button>
           </div></>}
         </>}

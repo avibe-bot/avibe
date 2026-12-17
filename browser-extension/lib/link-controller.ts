@@ -1,7 +1,7 @@
 import { AccountClient, ExpiredAccountError, type AccountConfig, type AccountSession, type DirectoryEntry } from './account';
 import { BrowserGroup } from './browser-group';
 import { BrowserChannel } from './channel';
-import { base64url, decodeBase64url } from './encoding';
+import { base64url, credentialGeneration, decodeBase64url } from './encoding';
 import { asInteger, asString, currentLocalCandidate, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
 import { isPending, sameOffer, type Active, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from './popup-state';
 import { ChannelError, type Frame } from './secure-frame';
@@ -9,13 +9,14 @@ import { snapshotPage } from './snapshot';
 import { encodeProtectedFrame, maxProtectedFrameBytes } from './protected-frame';
 
 interface Secret { bindingId: string; credential: string }
+interface PendingRevoke { pin: InstancePin; accountId: string; secret: Secret }
 interface SavedAccount {
   session?: AccountSession;
   links: Record<string, Secret>;
   pins: Record<string, KnownPin>;
   confirmed: boolean;
   pendingSignOut?: AccountSession;
-  pendingRevokes?: Record<string, { pin: InstancePin; accountId: string; secret: Secret }>;
+  pendingRevokes?: Record<string, PendingRevoke>;
   expectsConsent?: boolean;
 }
 interface ConsentScope { pin: InstancePin; accountId: string; credentialDigest: string }
@@ -133,13 +134,25 @@ export class LinkController {
     this.handover = saved?.handover;
     this.pending = saved?.pending;
     this.takeBacks = saved?.takeBacks ?? {};
+    const consent = this.handover ?? this.pending;
+    if (consent) {
+      const known = this.saved.pins[consent.scope.pin.id];
+      const scope = known && !known.pending ? await this.consentScope(known.pin) : undefined;
+      if (!scope || !keepsConsent(consent.scope.pin, scope.pin) || scope.accountId !== consent.scope.accountId ||
+          scope.credentialDigest !== consent.scope.credentialDigest) {
+        this.handover = undefined;
+        this.clearPending();
+        await this.persistHandover();
+      }
+    }
     if (!this.handover && !this.pending && this.saved.expectsConsent) this.issue = 'consent-lost';
     for (const item of await BrowserChannel.existing()) {
       const channel = BrowserChannel.adopt(item.channelId);
       if (!channel) continue;
       const current = this.pins.get(item.pin.id) ?? this.saved.pins[item.pin.id]?.pin;
       const link = Object.hasOwn(this.saved.links, item.pin.id) && this.saved.links[item.pin.id];
-      if (!current || !matchesPin(current, item.pin) || !link || link.bindingId !== current.bindingId || this.live.has(current.id)) {
+      if (!current || !matchesPin(current, item.pin) || !link || link.bindingId !== current.bindingId ||
+          item.generation !== await credentialGeneration(link.credential) || this.live.has(current.id)) {
         channel.close();
         continue;
       }
@@ -163,8 +176,7 @@ export class LinkController {
     const link = this.saved.links[pin.id];
     const accountId = this.saved.session?.account.id;
     if (!accountId || !link || link.bindingId !== pin.bindingId) return;
-    const credentialDigest = base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', decodeBase64url(link.credential))));
-    return { pin, accountId, credentialDigest };
+    return { pin, accountId, credentialDigest: await credentialGeneration(link.credential) };
   }
 
   private async reconcile(pin: InstancePin, channel: BrowserChannel) {
@@ -205,20 +217,27 @@ export class LinkController {
     return { account: this.saved.session.account, confirmedSetup: this.saved.confirmed, tabs, tab, issue: this.issue,
       ended: this.ended, active: this.handover?.active, offers: [...this.offers.values()].filter((offer) => isPending(offer, now())),
       staged: this.pending?.offer, paused: !!consent && !this.attachment, waiting: this.handover?.waiting,
-      instances: this.directory.map((row): InstanceRow => {
+      instances: await Promise.all(this.directory.map(async (row): Promise<InstanceRow> => {
         const confirmation = this.confirmations.get(row.id);
+        const secret = this.live.has(row.id) ? this.saved.links[row.id] : undefined;
         return { id: row.id, origin: row.origin, name: row.name,
           kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
           confirmation: confirmation && canDial(row, confirmation.pin) ? confirmation.token : undefined,
+          disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
             this.failed.has(row.id) ? 'identity-failed' : canDial(row, this.pins.get(row.id)) ? 'available' : 'unavailable' };
-      }),
+      })),
     };
   }
 
   private async handle(command: PopupCommand) {
     if (command.type === 'snapshot') return this.snapshot(command.windowId);
     this.issue = undefined;
+    if (command.type === 'disconnect') {
+      try { return await this.unlink(command.instanceId, command.generation); }
+      catch { return false; }
+      finally { this.changed(); }
+    }
     try {
       if (command.type === 'sign-in' && !this.saved.session) {
         await this.flushSignOut();
@@ -238,7 +257,6 @@ export class LinkController {
             }
             break;
           }
-          case 'disconnect': await this.unlink(command.instanceId); break;
           case 'decide': await this.decide(command.offer, command.windowId, command.tab); break;
           case 'take-back':
             if ((this.handover?.active.holdId ?? this.pending?.offer.requestId) === command.holdId) await this.takeBack('taken-back');
@@ -263,7 +281,8 @@ export class LinkController {
   private async signOut() {
     const session = this.saved.session;
     await this.takeBack('taken-back');
-    this.saved = { ...blank(), pendingSignOut: session };
+    this.saved = { ...blank(), pendingSignOut: session, pins: this.saved.pins,
+      pendingRevokes: this.saved.pendingRevokes };
     this.directory = [];
     this.pins.clear();
     this.confirmations.clear();
@@ -380,7 +399,8 @@ export class LinkController {
   }
 
   private async dial(pin: InstancePin, session: AccountSession, confirmed: boolean) {
-    if (this.live.has(pin.id) || Object.hasOwn(this.saved.pendingRevokes ?? {}, pin.id)) return;
+    if (this.live.has(pin.id) || Object.values(this.saved.pendingRevokes ?? {}).some((revoke) =>
+      revoke.accountId === session.account.id && keepsConsent(revoke.pin, pin))) return;
     let channel: BrowserChannel | undefined;
     try {
       this.failed.delete(pin.id);
@@ -404,7 +424,7 @@ export class LinkController {
       await this.reconcile(pin, channel);
       channel = undefined;
     } catch (error) {
-      if (error instanceof ChannelError && ['invalid_link', 'invalid_assertion', 'credential_reused'].includes(error.code)) {
+      if (error instanceof ChannelError && ['invalid_link', 'invalid_assertion', 'credential_reused', 'credential_retired'].includes(error.code)) {
         if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
         delete this.saved.links[pin.id];
         await this.persist();
@@ -422,44 +442,53 @@ export class LinkController {
     }, 1_000));
   }
 
-  private async unlink(id: string) {
+  private async unlink(id: string, generation: string) {
     const secret = this.saved.links[id];
-    const pin = this.pins.get(id) ?? this.saved.pins[id]?.pin;
+    const known = this.saved.pins[id];
+    const pin = known?.pin;
     const session = this.saved.session;
-    if (!secret || !pin || pin.bindingId !== secret.bindingId || !session) return;
+    if (!secret || !pin || known.pending || pin.bindingId !== secret.bindingId || !session ||
+        await credentialGeneration(secret.credential) !== generation) return false;
+    const key = JSON.stringify([session.account.id, id, pin.origin, pin.bindingId, pin.publicKey, generation]);
+    const links = { ...this.saved.links };
+    delete links[id];
+    const hadConsent = (this.handover ?? this.pending)?.scope.pin.id === id;
+    const next: SavedAccount = { ...this.saved, links, expectsConsent: hadConsent ? false : this.saved.expectsConsent,
+      pendingRevokes: { ...this.saved.pendingRevokes, [key]: { pin, accountId: session.account.id, secret } } };
+    await chrome.storage.local.set({ avibeBrowserAccount: next });
+    this.saved = next;
     this.confirmations.delete(id);
-    this.saved.pendingRevokes = {
-      ...this.saved.pendingRevokes, [id]: { pin, accountId: session.account.id, secret },
-    };
-    delete this.saved.links[id];
-    await this.persist();
-    if ((this.handover ?? this.pending)?.scope.pin.id === id) await this.takeBack('taken-back', false);
-    this.live.get(id)?.close();
-    this.live.delete(id);
-    await this.flushRevokes(session);
+    clearTimeout(this.retry.get(id));
+    this.retry.delete(id);
+    const channel = this.live.get(id);
+    const clearing = hadConsent ? this.takeBack('taken-back', false) : undefined;
+    if (channel) {
+      channel.close();
+      await this.closed(id, channel);
+    }
+    await clearing?.catch(() => {});
+    await this.refresh().catch(() => {});
+    return true;
   }
 
   private async flushRevokes(session: AccountSession) {
-    const revokes = this.saved.pendingRevokes ?? {};
-    for (const [id, { pin, accountId, secret }] of Object.entries(revokes)) {
-      const known = this.saved.pins[id];
-      const current = this.pins.get(id);
-      if (accountId !== session.account.id || (known && !matchesPin(known.pending ?? known.pin, pin))) {
-        delete revokes[id];
-        await this.persist();
-        continue;
-      }
-      if (!this.authorityReady || !current || !matchesPin(pin, current)) continue;
+    for (const [key, { pin, accountId, secret }] of Object.entries(this.saved.pendingRevokes ?? {})) {
+      const current = this.pins.get(pin.id);
+      if (accountId !== session.account.id || !this.authorityReady || !current || !keepsConsent(pin, current) ||
+          secret.bindingId !== current.bindingId || !this.directory.some((row) => row.id === pin.id && canDial(row, current))) continue;
       let channel: BrowserChannel | undefined;
       try {
-        channel = await BrowserChannel.open(current);
+        channel = await BrowserChannel.open(current, true);
         await channel.exchange({ type: 'authenticate', credential: secret.credential }, 'ready');
         await channel.exchange({ type: 'link.revoke' }, 'link.revoked', 1_500);
       } catch (error) {
-        if (!(error instanceof ChannelError) || error.code !== 'invalid_link') continue;
+        if (!(error instanceof ChannelError) || error.code !== 'credential_retired') continue;
       } finally { channel?.close(); }
-      delete revokes[id];
-      await this.persist();
+      const pendingRevokes = { ...this.saved.pendingRevokes };
+      delete pendingRevokes[key];
+      const next = { ...this.saved, pendingRevokes };
+      await chrome.storage.local.set({ avibeBrowserAccount: next });
+      this.saved = next;
     }
   }
 

@@ -53,7 +53,7 @@ _FRAME_TIMEOUT = 5
 _CHALLENGE_TTL = 60
 _SILENCE_TIMEOUT = 30
 _BOOTSTRAP_TIMEOUT = 90
-_LINK_ERRORS = {"invalid_assertion", "credential_reused", "authorization_unavailable"}
+_LINK_ERRORS = {"invalid_assertion", "credential_reused", "credential_retired", "authorization_unavailable"}
 _INVALID_ATTACH_LINK = {"account_changed", "target_changed", "invalid_link"}
 
 

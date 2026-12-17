@@ -80,10 +80,30 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     dropped_replies = []
     dispatched_reads = []
     handover_frames = []
+    disconnect_frames = []
+    retirement_frames = []
+    route_offline = False
+    drop_revoke_receipt = False
+    track_revocation = False
+    read_frame = ui_browser_account_channel._ProtectedStream.read
     send_frame = ui_browser_account_channel._ProtectedStream.send
 
+    async def read_for_disconnect(stream):
+        frame = await read_frame(stream)
+        if track_revocation:
+            disconnect_frames.append(frame["type"])
+        return frame
+
     async def send_with_fixture_cut(stream, frame):
+        nonlocal route_offline, drop_revoke_receipt
         kind = frame["type"]
+        if track_revocation and kind == "link.revoked" and drop_revoke_receipt:
+            drop_revoke_receipt = False
+            route_offline = True
+            retirement_frames.append("receipt_dropped")
+            raise ui_browser_account_channel.InvalidBrowserTransport
+        if track_revocation and kind == "error" and frame.get("code") == "credential_retired":
+            retirement_frames.append("credential_retired")
         if drop_replies and (kind, frame.get("code")) == drop_replies[0]:
             dropped_replies.append({"type": kind, "hold_id": frame.get("hold_id")})
             drop_replies.pop(0)
@@ -96,6 +116,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                                     "request_id": frame.get("request_id"), "code": frame.get("code")})
 
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "send", send_with_fixture_cut)
+    monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "read", read_for_disconnect)
     assert browser_channel_identity.load_registered_browser_identity().public_key == encode(state.key)
     caller = _account_caller(state, "ses_extension_chromium_fixture")
     if os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1":
@@ -138,12 +159,23 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
 
         async def fixture(request):
             nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting, child
+            nonlocal route_offline, drop_revoke_receipt, track_revocation
             params = request.query_params
             path = request.url.path
             if path == "/fixture/control":
                 if request.headers.get("X-Fixture-Control") != control:
                     return Response(status_code=403)
                 action = (await request.json())
+                if "route_offline" in action:
+                    route_offline = action["route_offline"]
+                if action.get("replace_connection"):
+                    connection, = state.service._by_device.values()
+                    await state.service.detach(connection)
+                if action.get("version_increase"):
+                    claims["key_version"] += 1
+                    monkeypatch.setattr(browser_channel_identity, "_KEY_VERSION", claims["key_version"])
+                if action.get("drop_revoke_receipt"):
+                    track_revocation = drop_revoke_receipt = True
                 if action.get("start_controller"):
                     accept_instance_account(claims["instance_id"], claims["sub"], "member", kind="personal")
                     with settings_writer() as db:
@@ -237,6 +269,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     "requests": requests, "manifest_waiting": manifest_waiting,
                     "dropped_replies": dropped_replies, "dispatched_reads": dispatched_reads,
                     "handover_frames": handover_frames,
+                    "disconnect_frames": disconnect_frames, "retirement_frames": retirement_frames,
+                    "key_version": claims["key_version"],
                     "silence_ms": round((silence_ended - silence_started) * 1000) if silence_ended is not None else None,
                 })
             if path == "/fixture/seed":
@@ -320,6 +354,10 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             if method == "OPTIONS":
                 trace["preflight_method"] = headers.get(b"access-control-request-method", b"").decode()
             requests.append(trace)
+            if route_offline and method == "GET":
+                trace["status"] = 503
+                response = Response(status_code=503, headers={"Access-Control-Allow-Origin": origin})
+                return await response(scope, receive, send)
             if method == "POST" and stalled_stream is not None and headers.get(b"x-avibe-stream") == stalled_stream:
                 # Simulate a lost uplink after TLS. The browser still receives HTTP acknowledgments.
                 trace["dropped"] = True

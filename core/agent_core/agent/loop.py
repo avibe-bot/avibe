@@ -2150,6 +2150,7 @@ class Agent:
             await self._commit_context([("context_edit", clear_edit(target)) for target in clearable_results(view)])
             return True
         shrink = refused
+        retry_cut = None
         if not shrink:
             if transition == "checkpoint":
                 cut = self._normal_cut(view, plan, image_sizes=image_sizes)
@@ -2166,13 +2167,16 @@ class Agent:
                             return True
                         # A checkpoint request that overflowed means the whole context cannot fit a fork (b).
                         shrink, ladder.summary_failed = outcome.overflow, not outcome.overflow
+                    if shrink:
+                        retry_cut = cut
             if not shrink and plan.fits:
                 return False
             # With no checkpoint request left to try, a request that can fit at all is sent; the provider judges.
             if not shrink and (ladder.summary_failed or self._stopped) and plan.can_fit:
                 return False
         return await self._shrink(
-            system, selected, request, view, plan, emit, ladder, refused=refused, image_sizes=image_sizes,
+            system, selected, request, view, plan, emit, ladder, refused=refused, retry_cut=retry_cut,
+            image_sizes=image_sizes,
         )
 
     @property
@@ -2283,6 +2287,7 @@ class Agent:
         ladder: _Ladder,
         *,
         refused: bool,
+        retry_cut: Optional[int],
         image_sizes: Optional[Mapping[str, int]] = None,
     ) -> bool:
         """The overflow ladder (section 8), one loop; True when a step changed the context, False to send as it is.
@@ -2294,7 +2299,7 @@ class Agent:
         units = view.units
         while True:
             stopped = self._stopped
-            if stopped and not refused and plan.can_fit:
+            if stopped and not refused and retry_cut is None and plan.can_fit:
                 return False
             if not stopped and not ladder.summary_failed and not ladder.compacted:
                 ladder.compacted = True
@@ -2311,7 +2316,20 @@ class Agent:
                     if outcome.ok:
                         return True
                     ladder.summary_failed = not outcome.overflow
+                if not ladder.summary_failed:
+                    retry_cut = cut
                 continue
+            if not stopped and retry_cut is not None and not ladder.rolls:
+                # The provider may count far more than we estimated. Retry once on recent whole
+                # units, keeping the normal verbatim tail and all the Turn's inputs in the fold.
+                recent = self._recent_checkpoint(system, selected, request, view, plan, retry_cut)
+                if recent is not None:
+                    ladder.rolls = MAX_ROLLS
+                    outcome = await self._checkpoint(system, selected, recent, emit)
+                    if outcome.ok:
+                        return True
+                    ladder.summary_failed = True
+                    continue
             if not stopped and not ladder.summary_failed and ladder.rolls < MAX_ROLLS:
                 def rolling(cut: int) -> SideTurn:
                     return self._checkpoint_turn(request, view, plan, cut, mode="rolling", reason="overflow")
@@ -2480,11 +2498,33 @@ class Agent:
         )
         return _Outcome(True)
 
+    def _recent_checkpoint(
+        self, system: str, selected: ModelSelection, request: ModelRequest, view: ContextView, plan: Budget, cut: int
+    ) -> Optional[SideTurn]:
+        """Keep at most the recent half. Measure fixed costs first, without an anchor from the omitted prefix."""
+        skip = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned)
+        # If nothing between the omission and the verbatim tail could be summarized, use the
+        # prefix roll instead: it can still preserve those earlier messages without loss.
+        if skip is None or skip >= cut:
+            return None
+        turn = self._checkpoint_turn(request, view, plan, cut, mode="rolling", reason="overflow", skip_units=skip)
+        empty = replace(turn, skip_units=len(view.units))
+        fixed = self._side_request(system, selected, empty, view, (), None)[2]
+        room = fixed.input_limit - fixed.output - fixed.margin - fixed.est
+        start = len(view.units)
+        while start > skip:
+            room -= unit_tokens(view.units[start - 1])
+            if room < 0:
+                break
+            start -= 1
+        return replace(turn, skip_units=start) if start < cut else None
+
     def _checkpoint_turn(
-        self, request: ModelRequest, view: ContextView, plan: Budget, cut: int, *, mode: str, reason: str
+        self, request: ModelRequest, view: ContextView, plan: Budget, cut: int, *, mode: str, reason: str,
+        skip_units: int = 0,
     ) -> SideTurn:
-        """The checkpoint turn for ``cut`` as a side turn (C-10 section 12): the whole view, or for a rolling one its
-        prefix, then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
+        """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
+        then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
         first v5 checkpoint) and this cut's memo list in its scratch root (section 6). Its check accepts a final reply
         holding one checkpoint block above the floor of the route it was planned on, and asks one repair for a mind or
         memo the validators reject (section 10); its fold commits the checkpoint row."""
@@ -2510,6 +2550,7 @@ class Agent:
             mind=prior,
             scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
             window=window,
+            trimmed=bool(skip_units),
         )
 
         def check(message: AssistantMessage, files: Files, final: bool) -> Optional[str]:
@@ -2570,7 +2611,8 @@ class Agent:
         return SideTurn(
             purpose="checkpoint",
             detail=CheckpointDetail(reason=reason, mode=mode),
-            units=None if mode == "normal" else cut,
+            units=None if mode == "normal" or skip_units else cut,
+            skip_units=skip_units,
             prompt=prompt,
             policy=DREAMING,
             max_tokens=lambda capabilities: checkpoint_max_tokens(capabilities, self.max_tokens),
@@ -2747,7 +2789,8 @@ class Agent:
     def side_turn_fits(self, turn: SideTurn, route: ModelSelection, *, system: str) -> bool:
         """A dry compose of the first request ``turn`` would send on ``route``, budgeted: a choice, not admission."""
         view = _borrowed_context_view(self._rows)
-        return self._side_request(system, route, turn, view, (), borrowed_last_anchor(self._rows, view))[2].can_fit
+        plan = self._side_request(system, route, turn, view, (), borrowed_last_anchor(self._rows, view))[2]
+        return plan.can_start_checkpoint
 
     async def side_turn(self, turn: SideTurn, route: ModelSelection, *, system: str) -> SideTurnResult:
         """``turn`` inside the caller's run, first on ``route``, with the run's ``system`` (section 7).
@@ -2780,7 +2823,7 @@ class Agent:
 
         async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool]]:
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
-            if not plan.can_fit:
+            if not (plan.can_fit if so_far else plan.can_start_checkpoint):
                 raise _SideTurnTooLarge()
             measured[:] = [plan]
             messages = await self._scope.call(lambda: read_in_worker(deepcopy, request.messages))
@@ -2918,6 +2961,9 @@ class Agent:
         """A side turn's request on ``route`` and its budget (section 7 step 1): after the caller's rehydrated
         messages, its view through the turn's units, the turn's prompt, and the turn so far. The dry run and the
         turn itself compose it here, so they cannot differ."""
+        if turn.skip_units:
+            view = replace(view, units=view.units[turn.skip_units:], pinned=0)
+            anchor = None
         base = view.prefix(len(view.units) if turn.units is None else turn.units)
         transcript = (*base, turn.prompt, *so_far)
         request, tools = self._built(

@@ -396,13 +396,16 @@ def _prove_ios_for_commit(
     backstop_proof: BackstopProof | None = None,
     backstop_jobs: list[dict[str, Any]] | None = None,
     require_legacy_simulator: bool = True,
+    allow_ancestor: bool = False,
 ) -> ios_proof.IosCandidateProof | None:
     """Fail-closed iOS verification: trusted ios-gate RC OR verified legacy ios-shell / simulator."""
     try:
         commit_mode = ios_proof.classify_commit_ios_gate(api, source_sha)
         if commit_mode == "ios-gate":
             repository = getattr(api, "repository", "")
-            return ios_proof.prove_ios_candidate(api, repository=repository, source_sha=source_sha)
+            return ios_proof.prove_ios_candidate(
+                api, repository=repository, source_sha=source_sha, allow_ancestor=allow_ancestor,
+            )
         if require_legacy_simulator:
             if backstop_proof is None or backstop_jobs is None:
                 raise ReleaseBackstopError(
@@ -424,8 +427,8 @@ def prove_backstop(api: GitHubApi, *, tag: str) -> BackstopProof:
     return prove_backstop_sha(api, source_sha=resolve_tag_sha(api, tag))
 
 
-def prove_backstop_sha(api: GitHubApi, *, source_sha: str) -> BackstopProof:
-    """Prove an exact commit before a release workflow creates its tag."""
+def prove_backstop_sha(api: GitHubApi, *, source_sha: str, allow_ancestor: bool = False) -> BackstopProof:
+    """Prove the exact master backstop. Only a trusted rehearsal may opt into iOS ancestor reuse."""
     source_sha = _sha(source_sha, context="source")
     proof, _state, _run_id, run_jobs = _backstop(api, source_sha)
     if proof is None:
@@ -435,7 +438,7 @@ def prove_backstop_sha(api: GitHubApi, *, source_sha: str) -> BackstopProof:
             "A coalesced-away SHA cannot release without exact full proof."
         )
     ios_gate = _prove_ios_for_commit(
-        api, source_sha, backstop_proof=proof, backstop_jobs=run_jobs, require_legacy_simulator=True,
+        api, source_sha, backstop_proof=proof, backstop_jobs=run_jobs, allow_ancestor=allow_ancestor,
     )
     if ios_gate is not None:
         return BackstopProof(
@@ -682,11 +685,15 @@ def unverified_from_notes(api: GitHubApi, tag: str, source_sha: str) -> Unverifi
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY", ""))
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--tag", help="Resolve an existing release tag before checking its source")
     source.add_argument("--source-sha", help="Check the source commit before creating a tag")
+    parser.add_argument(
+        "--allow-ancestor", action="store_true",
+        help="trusted --source-sha rehearsal only: allow a verified iOS RC ancestor when no exact RC run exists",
+    )
     parser.add_argument("--unpublished-tag", help="With --source-sha, require an unused tag ref and no published release")
     parser.add_argument("--token", default=os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", ""))
     parser.add_argument(
@@ -709,6 +716,11 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
+        # Never infer this opt-in from environment, tag, release notes or dispatch inputs.
+        if args.allow_ancestor and (
+            args.tag is not None or (args.unpublished_tag is not None and not RC_TAG_RE.fullmatch(args.unpublished_tag))
+        ):
+            raise ReleaseBackstopError("--allow-ancestor is only permitted for --source-sha checks and unpublished RC dry runs")
         api = GitHubApi(args.repository, args.token)
         unverified = _unverified_from(args.unverified_job, args.unverified_reason, args.unverified_go)
         if args.unpublished_tag is not None:
@@ -738,7 +750,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.source_sha is not None:
             if unverified is not None:
                 raise ReleaseBackstopError("An unverified-job exception is checked against a tag, not a bare SHA")
-            proof = prove_backstop_sha(api, source_sha=args.source_sha)
+            proof = prove_backstop_sha(api, source_sha=args.source_sha, allow_ancestor=args.allow_ancestor)
         else:
             proof = prove_release(
                 api, tag=args.tag, rc_pull_request_gate=args.rc_pull_request_gate, unverified=unverified
@@ -803,7 +815,33 @@ def main(argv: list[str] | None = None) -> int:
             f"ios_gate_run_id={ios_gate.run_id}",
             f"ios_gate_run_attempt={ios_gate.run_attempt}",
             f"ios_rc_set_sha256={ios_gate.rc_set_sha256}",
+            f"ios_gate_proof_sha={ios_gate.proof_sha}",
+            f"ios_gate_proof_mode={ios_gate.proof_mode}",
+            f"ios_gate_compared_files_count={ios_gate.compared_files_count}",
+            f"ios_gate_trigger_list_sha256={ios_gate.trigger_list_sha256}",
         ])
+        print(
+            "iOS RC proof provenance: "
+            f"ios_gate_proof_mode={ios_gate.proof_mode} "
+            f"ios_gate_proof_sha={ios_gate.proof_sha} "
+            f"ios_gate_compared_files_count={ios_gate.compared_files_count} "
+            f"ios_gate_trigger_list_sha256={ios_gate.trigger_list_sha256}"
+        )
+        if ios_gate.proof_mode == "ancestor":
+            summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary:
+                with open(summary, "a", encoding="utf-8") as handle:
+                    handle.write(
+                        "\n### iOS RC Ancestor Proof\n"
+                        f"- `proof_mode`: `ancestor`\n"
+                        f"- `proof_sha`: `{ios_gate.proof_sha}`\n"
+                        f"- `compared_files_count`: `{ios_gate.compared_files_count}`\n"
+                        f"- `compared_commits_count`: `{ios_gate.compared_commits_count}`\n"
+                        f"- `trigger_list_sha256`: `{ios_gate.trigger_list_sha256}`\n"
+                        "- **Rollout shadow validation**: For the first two candidates tagged on an ancestor proof, "
+                        "dispatch a non-blocking exact-SHA `ios-gate` beside the candidate; any disagreement escalates "
+                        "to Product and turns ancestor mode off until explained.\n"
+                    )
         retry_notice = ios_gate.retry_notice()
         if is_rc_tag and retry_notice is not None:
             print(f"::warning title=iOS RC passed on retry::{retry_notice}")

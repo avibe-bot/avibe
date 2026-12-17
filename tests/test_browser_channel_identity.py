@@ -497,7 +497,7 @@ def test_account_authority_unavailability_keeps_link_but_offline_sign_out_retire
     with pytest.raises(MobileError, match="invalid_link"):
         browser_account_channel.authenticate_browser_link(registration, digest)
     outcome = "available"
-    with pytest.raises(MobileError, match="link_revoked"):
+    with pytest.raises(MobileError, match="credential_retired"):
         browser_account_channel.authenticate_browser_link(registration, digest)
 
 
@@ -994,7 +994,8 @@ def _link(client, state, credential):
     client.send({"type": "link_challenge"})
     challenge = client.receive()
     assert challenge["type"] == "link_challenge" and challenge["expires_in"] == 60
-    assertion = state.make_token({**state.claims, "challenge": challenge["challenge"]})
+    assertion = state.make_token({**state.claims, "challenge": challenge["challenge"],
+                                  "credential_digest": identity.credential_digest(credential)})
     request = {"type": "link", "assertion": assertion, "credential": credential}
     client.send(request)
     assert client.receive() == {"type": "linked"}
@@ -1189,7 +1190,7 @@ def assert_account_link_and_reconnect_keep_credentials_inside_noise(account_sock
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
-        assert client.receive() == {"type": "error", "code": "invalid_link"}
+        assert client.receive() == {"type": "error", "code": "credential_retired"}
     assert state.calls[0] == ("account-install", {"binding_id", "key_version", "receipt_id", "assertion", "digest", "challenge"})
     assert state.calls[1] == ("account-recipient", set())
     assert state.calls[2] == ("account-ticket", {"binding_id", "key_version", "receipt_id", "recipient", "sealed_credential"})
@@ -1650,7 +1651,7 @@ def test_definitive_authority_denial_ends_a_live_hold(account_socket, monkeypatc
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
         client.send({"type": "authenticate", "credential": credential})
-        assert client.receive() == {"type": "error", "code": "invalid_link"}
+        assert client.receive() == {"type": "error", "code": "credential_retired"}
 
 
 def _accept_reply(caller, turn_id, *, source="user"):
@@ -2122,6 +2123,45 @@ def test_revoke_ends_the_detached_grant_in_the_registry_transaction(account_sock
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
     browser_account_channel.revoke_browser_link(connection.admission)
     assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "device_removed"
+
+
+def test_retirement_proof_is_exact_and_keeps_a_newer_browser_link(account_socket, monkeypatch):
+    state = account_socket
+    old_credential = _encoded(bytes(range(32)))
+    new_credential = _encoded(bytes(range(32, 64)))
+    with _connect_http(state) as stream:
+        _, old_hold = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+        old_connection, = state.service._by_device.values()
+
+    current = identity._KEY_VERSION
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        with monkeypatch.context() as patch:
+            patch.setattr(identity, "_KEY_VERSION", current + 1)
+            peer.send({"type": "authenticate", "credential": old_credential})
+            assert peer.receive() == {"type": "error", "code": "invalid_link"}
+        assert browser_channel._read_grant(hold_id=old_hold)["ended_reason"] is None
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": _encoded(bytes(32))})
+        assert peer.receive() == {"type": "error", "code": "invalid_link"}
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        _link(peer, state, new_credential)
+        peer.send({"type": "authenticate", "credential": new_credential})
+        assert peer.receive() == {"type": "ready"}
+        successor = replace(_account_caller(state), session_id="new-link-session", turn_id="new-link-turn")
+        new_hold = _take_hold(state, peer, successor)
+        browser_account_channel.revoke_browser_link(old_connection.admission)
+        with _connect_http(state) as retry:
+            old_peer = _NoiseClient(retry, state.key)
+            old_peer.send({"type": "authenticate", "credential": old_credential})
+            assert old_peer.receive() == {"type": "error", "code": "credential_retired"}
+        assert browser_channel._read_grant(hold_id=old_hold)["ended_reason"] == "device_removed"
+        grant = browser_channel._read_grant(hold_id=new_hold)
+        assert grant["ended_reason"] is None and grant["link_epoch"] != old_connection.admission.link.link_epoch
+        peer.send({"type": "ping", "seq": 1})
+        assert peer.receive() == {"type": "pong", "seq": 1}
 
 
 def test_archive_ends_a_parked_handover_while_the_browser_is_offline(account_socket):

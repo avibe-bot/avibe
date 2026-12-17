@@ -19,6 +19,7 @@ from config.v2_config import (
 
 
 from modules.agents.catalog import AgentBackend
+from .relay_families import relay_families
 
 BackendName = AgentBackend
 ResolutionChannel = Literal["direct", "native_cli", "hub", "unavailable"]
@@ -238,6 +239,7 @@ def matching_v1_model_id(
     requested_model: str,
     source: ModelHubSourceConfig,
     include_manual: bool = False,
+    reasoning_effort: str | None = None,
 ) -> str | None:
     """Match one inventory id using the established literal/native Claude policy.
 
@@ -246,6 +248,10 @@ def matching_v1_model_id(
     selects the newest observed member of its family on every Source, and falls
     back to literal identity only where a Hub Source lists no such member.
     """
+
+    relay = relay_families(source, backend).get(requested_model)
+    if relay is not None:
+        return relay.target(reasoning_effort)
 
     observed_models = tuple(
         model
@@ -420,6 +426,8 @@ def effective_model_route(
     config: ModelHubConfig,
     backend: BackendName,
     requested_model: str,
+    *,
+    reasoning_effort: str | None = None,
 ) -> EffectiveModelRoute:
     """Choose one route tier before live health or transport restriction."""
 
@@ -443,6 +451,7 @@ def effective_model_route(
             requested_model=requested_model,
             source=source,
             include_manual=True,
+            reasoning_effort=reasoning_effort,
         )) is not None
     )
     # Inventory absence is not evidence of supply. Unlisted API-key targets
@@ -600,6 +609,7 @@ def resolve_model_hub_turn(
     now: datetime | None = None,
     unavailable_source_ids: frozenset[str] = frozenset(),
     supply_channel: Literal["hub"] | None = None,
+    reasoning_effort: str | None = None,
     excluded_runnable_sources: frozenset[str] = frozenset(),
     excluded_runnable_hops: frozenset[tuple[str, str]] = frozenset(),
     live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
@@ -628,7 +638,7 @@ def resolve_model_hub_turn(
                 supply_status="interrupted",
             )
 
-    route = effective_model_route(config, backend, requested_model)
+    route = effective_model_route(config, backend, requested_model, reasoning_effort=reasoning_effort)
 
     inspected_hops = tuple(
         inspect_exact_hop(

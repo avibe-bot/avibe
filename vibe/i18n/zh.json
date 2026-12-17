@@ -138,6 +138,7 @@
     }
   },
   "device": {
+    "consultVibey": "我问问 Vibey。",
     "chatOnly": "我在这里可以陪你聊、提供建议。要实际办事，请到已登录的 Avibe 网页发送具体任务。",
     "pluginMissing": "此 Avibe 环境尚未安装可选的 avibe-device 插件。",
     "restartToLink": "重启一次 Avibe，就能连接手机了。",
@@ -279,7 +280,18 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "这些输入已转交过一次，接下来那一轮也失败了。它们不会再自动重试；如果仍然需要，请重新发送：{inputs}",
+      "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送——{inputs}",
+      "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试——{inputs}",
+      "exhaustedMixed": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果你自己发的消息仍然需要，请重新发送——{inputs}",
+      "exhaustedItem": "{sender}：「{snippet}」",
+      "exhaustedItemNoSnippet": "{sender}",
+      "senderYou": "你",
+      "senderAnotherSession": "其他会话",
+      "senderScheduledTask": "定时任务",
+      "senderWatch": "监听",
+      "senderWebhook": "Webhook",
+      "senderHook": "后台 Hook",
+      "senderBackground": "后台输入",
       "outageAction": "这些运行没有完成，如果还需要结果请重试：{runs}",
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },

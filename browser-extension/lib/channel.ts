@@ -55,7 +55,7 @@ export class BrowserChannel {
 
   static finishRestore() { restoring = undefined; }
 
-  static async open(pin: InstancePin) {
+  static async open(pin: InstancePin, disposable = false) {
     await ensureOffscreen();
     const channel = new BrowserChannel(crypto.randomUUID());
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -63,7 +63,7 @@ export class BrowserChannel {
       await new Promise<void>((resolve, reject) => {
         timeout = setTimeout(() => channel.close('handshake_timeout'), 10_000);
         channel.opening = { resolve, reject };
-        void channel.command({ type: 'open', pin }).catch(() => channel.close());
+        void channel.command({ type: 'open', pin, disposable }).catch(() => channel.close());
       });
       return channel;
     } catch (error) {
