@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Building2, Check, Globe, Hand, Lock, Undo2, UserRound, TriangleAlert, ChevronDown } from 'lucide-react';
 import logo from '@/assets/logo.png';
+import { BrowserInstanceRow } from '@/components/BrowserInstanceRow';
 import { BrowserKeyConfirmationActions } from '@/components/BrowserKeyConfirmationActions';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -60,20 +61,19 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
     available: '', connected: t('connected'), unavailable: t('unavailable'), 'identity-failed': t('identityFailed'),
     'key-changed': t('instanceKeyChanged'),
   }[row.status];
-  return <div className="group flex items-center gap-3 px-3 py-2.5">
-    {toggle && <Checkbox checked={toggle.value} disabled={row.status === 'unavailable' || row.status === 'key-changed'} label={row.name} onCheckedChange={toggle.change} />}
-    <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><Icon className="size-4" /></div>
-    <div className="min-w-0 flex-1">
-      <div className="flex items-center gap-1.5"><span className="truncate text-sm font-medium">{row.name}</span>
-        <Badge variant="secondary">{personal ? t('personal') : t('organization')}</Badge>
-      </div>
-      <div className="mt-0.5 break-all font-mono text-2xs text-muted">{row.origin}</div>
-      {status && <div className="mt-1 flex items-center gap-1.5 text-2xs text-muted">
+  return (
+    <BrowserInstanceRow
+      name={row.name}
+      kindLabel={personal ? t('personal') : t('organization')}
+      origin={row.origin}
+      icon={<Icon className="size-4" />}
+      selection={toggle && <Checkbox checked={toggle.value} disabled={row.status === 'unavailable' || row.status === 'key-changed'} label={row.name} onCheckedChange={toggle.change} />}
+      status={status && <>
         {row.status === 'connected' && <span className="size-1.5 rounded-full bg-mint" />}{status}
-      </div>}
-    </div>
-    {action}
-  </div>;
+      </>}
+      action={action}
+    />
+  );
 }
 
 function Popup() {

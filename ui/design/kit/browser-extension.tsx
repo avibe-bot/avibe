@@ -36,6 +36,7 @@ import {
 } from 'lucide-react';
 
 import logo from '@/assets/logo.png';
+import { BrowserInstanceRow } from '@/components/BrowserInstanceRow';
 import { StatusDot } from '@/components/SidebarStatusRow';
 import { BrowserKeyConfirmationActions } from '@/components/BrowserKeyConfirmationActions';
 import { ToggleSwitch } from '@/components/settings/SettingsPrimitives';
@@ -148,9 +149,14 @@ export function BrowserKeyChangePopup({ expanded }: { expanded: boolean }) {
     <div className="flex flex-col gap-2">
       <div className="text-2xs font-medium uppercase tracking-wide text-muted">{t('browserExtensionPopup.instances')}</div>
       <div className="overflow-hidden rounded-xl border border-edge bg-surface">
-        <InstanceRow instance={MAX} action={!expanded && <Button size="compact" variant="outline">{t('browserExtensionPopup.reviewInstanceKey')}</Button>}>
-          <div className="mt-1 text-2xs text-muted">{t('browserExtensionPopup.instanceKeyChanged')}</div>
-        </InstanceRow>
+        <BrowserInstanceRow
+          name={MAX.name}
+          kindLabel={t('browserExtensionPopup.personal')}
+          origin="https://max-personal-browser-instance.example.test"
+          icon={<UserRound className="size-4" />}
+          status={t('browserExtensionPopup.instanceKeyChanged')}
+          action={!expanded && <Button size="compact" variant="outline">{t('browserExtensionPopup.reviewInstanceKey')}</Button>}
+        />
         {expanded && <BrowserKeyConfirmationActions explanation={t('browserExtensionPopup.instanceKeyChangeHelp')}
           confirmLabel={t('browserExtensionPopup.confirmInstanceKey')} declineLabel={t('browserExtensionPopup.notNow')} />}
       </div>
