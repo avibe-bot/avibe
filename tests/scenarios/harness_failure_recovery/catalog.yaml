@@ -1105,14 +1105,11 @@ scenarios:
     # FIX: both filters become SQL TERMS. The anchor is a ROW VALUE
     # (``(created_at, id) < (?, ?)``) for the reason ``failure_streak_decision`` spells
     # out -- ``created_at`` alone is not a position, because several writers stamp a whole
-    # batch with one value, and a row value keeps the tie-break IN the comparison where
-    # SQLite can constrain it with the index. The staleness cap becomes a lexicographic
-    # ``created_at >= cutoff``, and ``LIMIT 1`` states in the statement what the docstring
-    # already claimed. Served by ``ix_agent_runs_definition_streak``
-    # (``definition_id, created_at, id``): under the older two-column index SQLite
-    # decomposes the row value into a weaker scalar range and recovers the tie-break with
-    # ``USE TEMP B-TREE FOR LAST TERM OF ORDER BY``, which defeats the ``LIMIT 1``'s early
-    # exit -- so the third key is what makes the bound real, not tidiness.
+    # batch with one value. The staleness cap becomes a lexicographic
+    # ``created_at >= cutoff``. Seek ``ix_agent_runs_definition_status`` by
+    # definition and live status first: walking the chronological index up to
+    # the anchor can visit every settled Run on every tick. Rank only the
+    # qualifying unsettled rows and return at most one.
     # ONE DIVERGENCE IS DOCUMENTED RATHER THAN HIDDEN, and it is a deliberate behaviour
     # change: the Python filter asked ``_parse_iso_instant`` and SKIPPED the staleness test
     # when the answer was ``None``, so a row whose ``created_at`` cannot be parsed read as

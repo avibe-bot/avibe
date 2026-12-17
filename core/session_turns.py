@@ -30,7 +30,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iterable, Iterator, Literal, Mapping, Optional, TypeVar
 
-from sqlalchemy import and_, exists, func, literal, or_, select, text, update
+from sqlalchemy import and_, bindparam, exists, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso as _utc_now_iso
@@ -798,6 +798,17 @@ class _RuntimeStartOwner:
 
 
 
+# Without statistics SQLite otherwise starts at every accepted Delivery in
+# history. CROSS JOIN keeps the live Run seek first, then two primary keys.
+_LIVE_ACCEPTED_OWNERS = """
+    FROM agent_runs
+    CROSS JOIN message_deliveries ON message_deliveries.id = agent_runs.delivery_id
+    CROSS JOIN session_turns ON session_turns.id = message_deliveries.turn_id
+    WHERE unlikely(agent_runs.status IN ('queued', 'pending', 'running', 'processing'))
+      AND message_deliveries.state = 'accepted'
+"""
+
+
 class SessionTurnManager:
     """Owns the live per-session turn state + lifecycle for avibe sessions.
 
@@ -1350,25 +1361,11 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             pairs = list(
                 conn.execute(
-                    select(
-                        agent_runs.c.id.label("run_id"),
-                        delivery_rows.c.turn_id,
+                    text(
+                        "SELECT agent_runs.id AS run_id, message_deliveries.turn_id"
+                        + _LIVE_ACCEPTED_OWNERS
+                        + " AND session_turns.state = 'terminal'"
                     )
-                    .join(
-                        delivery_rows,
-                        delivery_rows.c.id == agent_runs.c.delivery_id,
-                    )
-                    .join(
-                        session_turn_rows,
-                        session_turn_rows.c.id == delivery_rows.c.turn_id,
-                    )
-                    .where(
-                        agent_runs.c.status.in_(
-                            ["queued", "pending", "running", "processing"]
-                        )
-                    )
-                    .where(delivery_rows.c.state == "accepted")
-                    .where(session_turn_rows.c.state == "terminal")
                 ).mappings()
             )
             run_ids_by_turn: dict[str, list[str]] = {}
@@ -13473,32 +13470,12 @@ class SessionTurnManager:
         def live_owners() -> dict[str, dict[str, Any]]:
             with self._sqlite_engine().connect() as conn:
                 rows = conn.execute(
-                    select(
-                        session_turn_rows.c.id.label("turn_id"),
-                        session_turn_rows.c.session_id,
-                        session_turn_rows.c.backend,
-                        session_turn_rows.c.control_mode,
-                        agent_runs.c.cancel_requested,
-                    )
-                    .join(
-                        delivery_rows,
-                        delivery_rows.c.turn_id == session_turn_rows.c.id,
-                    )
-                    .join(
-                        agent_runs,
-                        agent_runs.c.delivery_id == delivery_rows.c.id,
-                    )
-                    .where(
-                        session_turn_rows.c.state.in_(
-                            delivery_store.TURN_OWNER_STATES
-                        )
-                    )
-                    .where(delivery_rows.c.state == "accepted")
-                    .where(
-                        agent_runs.c.status.in_(
-                            ["queued", "pending", "running", "processing"]
-                        )
-                    )
+                    text(
+                        "SELECT session_turns.id AS turn_id, session_turns.session_id, "
+                        "session_turns.backend, session_turns.control_mode, agent_runs.cancel_requested"
+                        + _LIVE_ACCEPTED_OWNERS
+                        + " AND session_turns.state IN :owners"
+                    ).bindparams(bindparam("owners", delivery_store.TURN_OWNER_STATES, expanding=True))
                 ).mappings()
                 owners: dict[str, dict[str, Any]] = {}
                 for row in rows:

@@ -1981,6 +1981,13 @@ def _like_contains_pattern(value: str) -> str:
     return "%" + "%".join(escape(part) for part in parts) + "%"
 
 
+# Unary + disqualifies SQLite's type and chronological index alternatives:
+# seek (definition_id, status), then rank only unsettled candidates. These
+# comparisons are all text-to-text, independent of column affinity.
+_UNSETTLED_TYPE = literal_column("+agent_runs.run_type")
+_UNSETTLED_ORDER = (literal_column("+agent_runs.created_at"), literal_column("+agent_runs.id"))
+
+
 class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureNoticeMixin):
     def __init__(
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
@@ -3885,7 +3892,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             row = conn.execute(
                 select(agent_runs)
                 .where(agent_runs.c.definition_id == definition_id)
-                .where(agent_runs.c.run_type == "watch")
+                .where(_UNSETTLED_TYPE == "watch")
                 # A retrying notice informs; it is not a follow-up the next cycle waits on.
                 .where(_not_a_retrying_notice())
                 .where(
@@ -3894,7 +3901,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                         + _status_query_values("running")
                     )
                 )
-                .order_by(agent_runs.c.created_at, agent_runs.c.id)
+                .order_by(*_UNSETTLED_ORDER)
                 .limit(1)
             ).mappings().first()
             return self._run_from_row(row) if row is not None else None

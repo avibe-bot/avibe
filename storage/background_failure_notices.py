@@ -2004,26 +2004,22 @@ class _BackgroundFailureNoticeMixin:
         for the definition made a definition holding a large nonterminal backlog — a
         paused ``create_per_run`` task, a queue drained slower than it fills — pay that
         whole backlog per notice per tick to answer a question whose answer is at most
-        one row. ``ORDER BY created_at, id LIMIT 1`` over ``ix_agent_runs_definition_streak``
-        (``(definition_id, created_at, id)``, migration ``20260729_0042``) is the same
-        answer as the first row the loop accepted.
+        one row. Seek on definition and status, not chronology: usually
+        there are no blockers at all and the entire history is settled.
         """
         bg = _background()
 
         instant = bg._parse_iso_instant(now) or bg.datetime.now(timezone.utc)
-        # The anchor position as a ROW VALUE, for the reason ``failure_streak_decision``
-        # spells out: ``created_at`` alone is not a position, because several writers stamp
-        # a whole batch with one value, and a row value keeps the tie-break IN the
-        # comparison where SQLite can constrain it with the index.
-        position = tuple_(agent_runs.c.created_at, agent_runs.c.id)
+        # The anchor and the order must both include id for batched timestamps.
+        position = tuple_(*bg._UNSETTLED_ORDER)
         here = tuple_(literal(str(created_at)), literal(str(run_id)))
         stmt = (
             select(agent_runs.c.id, agent_runs.c.created_at, agent_runs.c.status)
             .where(agent_runs.c.definition_id == definition_id)
             .where(
                 or_(
-                    agent_runs.c.run_type.is_(None),
-                    agent_runs.c.run_type != bg._WATCH_RUNTIME_RUN_TYPE,
+                    bg._UNSETTLED_TYPE.is_(None),
+                    bg._UNSETTLED_TYPE != bg._WATCH_RUNTIME_RUN_TYPE,
                 )
             )
             .where(
@@ -2032,7 +2028,7 @@ class _BackgroundFailureNoticeMixin:
                 )
             )
             .where(position < here)
-            .order_by(agent_runs.c.created_at, agent_runs.c.id)
+            .order_by(*bg._UNSETTLED_ORDER)
             .limit(1)
         )
         if stale_after_seconds is not None:
@@ -2049,7 +2045,7 @@ class _BackgroundFailureNoticeMixin:
             # ``>=`` because the Python test skipped on ``> stale_after_seconds``: a row
             # exactly at the cap was kept, and it still is.
             cutoff = (instant - timedelta(seconds=stale_after_seconds)).isoformat()
-            stmt = stmt.where(agent_runs.c.created_at >= cutoff)
+            stmt = stmt.where(bg._UNSETTLED_ORDER[0] >= cutoff)
         with self.engine.connect() as conn:
             row = conn.execute(stmt).mappings().first()
         if row is None:
