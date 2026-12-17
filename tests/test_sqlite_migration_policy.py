@@ -9,6 +9,7 @@ from alembic.operations import Operations
 import pytest
 import sqlalchemy as sa
 
+from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.migration_policy import classify_migration, classify_migration_source, declared_migration_epoch
 
 
@@ -105,6 +106,23 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
     assert decision.declared == "additive"
     assert decision.permitted == "breaking"
     assert decision.reason
+
+
+def test_job_watch_partial_index_exception_rejects_other_operations():
+    def classify(predicate, *, table="run_definitions", keys=("created_at", "id"), unique=False):
+        body = (
+            f'op.create_index("{UNRELEASED_JOB_WATCH_INDEX}", "{table}", {list(keys)!r}, '
+            f'unique={unique}, sqlite_where=sa.text({predicate!r}))'
+        )
+        return classify_migration_source(migration(body)).permitted
+
+    predicate = UNRELEASED_JOB_WATCH_PREDICATE
+    assert classify(predicate) == "additive"
+    assert classify(predicate, table="agent_runs") == "breaking"
+    assert classify(predicate, keys=("id",)) == "breaking"
+    assert classify(predicate, unique=True) == "breaking"
+    assert classify(predicate.replace("json_valid(metadata_json) = 1", "1")) == "breaking"
+    assert classify(predicate + " OR json_extract(metadata_json, '$.other')") == "breaking"
 
 
 @pytest.mark.parametrize(

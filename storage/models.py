@@ -21,6 +21,7 @@ from sqlalchemy import (
 )
 
 from storage.delivery_states import DELIVERY_STATES
+from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 from vibe.message_types import build_partial_index_predicate
 
@@ -413,6 +414,12 @@ run_definitions = Table(
     Column("last_run_id", String, nullable=True),
     Column("metadata_json", Text, nullable=False),
     Index("ix_run_definitions_type_enabled", "definition_type", "enabled"),
+    Index(
+        UNRELEASED_JOB_WATCH_INDEX,
+        "created_at",
+        "id",
+        sqlite_where=text(UNRELEASED_JOB_WATCH_PREDICATE),
+    ),
     # Live definitions only (migration 0070): a removed one keeps ``enabled``.
     Index(
         "ix_run_definitions_live",
