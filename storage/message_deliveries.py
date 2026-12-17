@@ -2779,6 +2779,28 @@ def has_verified_outage_recovery(conn: Connection, delivery: dict[str, Any], rou
     return bool(terminal_at and _utc_instant(terminal_at) <= _utc_instant(row.updated_at))
 
 
+def run_waits_for_outage_recovery(conn: Connection, run_id: str) -> bool:
+    """Read the recorded recovery wait for one already-authorized Run, without probing the Hub."""
+    run, delivery, session = agent_runs.c, message_deliveries.c, agent_sessions.c
+    row = _one(conn, select(
+        delivery.id, delivery.session_id, delivery.submitted_at, delivery.delivery_history_json, session.agent_backend,
+    ).select_from(agent_runs.join(message_deliveries, delivery.id == run.delivery_id).join(
+        agent_sessions, session.id == delivery.session_id,
+    )).where(
+        run.id == run_id, run.status.in_(("queued", "pending", "running", "processing")),
+        run.cancel_requested == 0, delivery.state == "queued", session.status == "active",
+    ))
+    if row is None:
+        return False
+    route = outage_route(conn, row)
+    return (
+        route is not None
+        and route[0] == row["agent_backend"]
+        and not outage_hold_needs_external_input(conn, row)
+        and not has_verified_outage_recovery(conn, row, route)
+    )
+
+
 def _utc_instant(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
