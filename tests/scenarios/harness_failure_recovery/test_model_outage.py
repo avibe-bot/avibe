@@ -26,7 +26,7 @@ from core.services.agent_steering import SteerOutcome, result as steer_result
 from core.session_turns import SessionTurnManager
 from storage import agent_events_service
 from storage import message_deliveries as deliveries
-from storage.models import agent_runs, agent_sessions, session_turns
+from storage.models import agent_runs, agent_sessions, session_turns, state_meta
 from tests import test_message_dispatcher_result_fallback as dispatcher_fixtures
 from tests.test_model_hub_l3 import NOW, _canonicalize_fixed_test_routes, _outcome, _service, _source
 from tests.test_scheduled_tasks import _avibe_controller_double, _make_avibe_session
@@ -152,9 +152,9 @@ async def test_completed_outage_episode_wakes_caller_once(monkeypatch, tmp_path,
     )
 
 
-@pytest.mark.parametrize("case", ["idle", "restart", "busy-backlog", "ready-backlog"])
+@pytest.mark.parametrize("case", ["idle", "restart", "busy-backlog", "ready-backlog", "bad-json", "bad-fields", "bad-authority"])
 @pytest.mark.asyncio
-async def test_supervised_outage_summary(monkeypatch, tmp_path, case):
+async def test_supervised_outage_summary(monkeypatch, tmp_path, caplog, case):
     """HFR-499 / HFR-501: scheduler startup, not a manual flush, must wake the caller once."""
     caller, worker = [_make_avibe_session(monkeypatch, tmp_path, scope_native_id=name) for name in ("caller", "worker")]
     requests = TaskExecutionStore()
@@ -241,6 +241,17 @@ async def test_supervised_outage_summary(monkeypatch, tmp_path, case):
             assert deliveries.terminalize_turn(
                 conn, "last", outcome="completed", settled_by="terminal_result", evidence_kind="terminal_result",
             )["changed"]
+        if case.startswith("bad-"):
+            # Corrupt a separate episode in the same ready batch, never the good row.
+            poison_key = f"harness_outage_action:broken:{caller}"
+            poison = {
+                "bad-json": "{private-value",
+                "bad-fields": json.dumps({"episode": "broken", "caller": caller, "run_ids": ["private-value"]}),
+                "bad-authority": json.dumps({"episode": "broken", "caller": caller, "route": None,
+                                             "run_ids": ["untrusted"], "turn_ids": ["broken"], "authorities": ["private-value"]}),
+            }[case]
+            with sqlite.engine.begin() as conn:
+                conn.execute(state_meta.insert().values(key=poison_key, value_json=poison, updated_at=deliveries.turn_now_iso()))
         if case in {"restart", "ready-backlog"}:
             service.start()
             await supervisor.activate()
@@ -263,6 +274,13 @@ async def test_supervised_outage_summary(monkeypatch, tmp_path, case):
         supervisor.notify(RuntimeWorkLane.FAILURE_NOTICES, reset_cursor=True)
         await asyncio.wait_for(settled(), 5)
         assert [row["id"] for row in requests.list_runs() if row["source_kind"] == "callback"] == [claimed[0].id]
+        if case.startswith("bad-"):
+            with sqlite.engine.connect() as conn:
+                assert conn.scalar(select(state_meta.c.key).where(state_meta.c.key == poison_key)) is None
+                bad_key = f"harness_outage_action_bad:broken:{caller}"
+                assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == bad_key)) == poison
+            assert caplog.text.count(poison_key) == 1
+            assert "private-value" not in caplog.text
     finally:
         await service.stop()
         await supervisor.stop()
