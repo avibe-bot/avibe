@@ -7344,7 +7344,15 @@ def _persist_pairing_impl(
                         predecessor = device_binding(current_config)
                         if record.get("source_registry_binding", predecessor) != predecessor:
                             return {"ok": False, "error": "local_binding_changed", "status": 409}
-                        device_registry.retire_binding(predecessor, now=int(time.time()))
+                        from vibe.account_session_revoke import pairing_epoch, pairing_epoch_for_identity
+
+                        source_epoch = pairing_epoch(current_config)
+                        target_epoch = pairing_epoch_for_identity(
+                            target_identity['backend_url'], target_identity['instance_id'], target_identity['instance_secret'],
+                        )
+                        device_registry.retire_binding(
+                            predecessor, epoch=source_epoch if source_epoch != target_epoch else None, now=int(time.time()),
+                        )
                     from vibe import connection_settings as cs
                     version, pins = cs.journal.for_binding_cutover(current_config)
                     if version is not None or 'connection_file' in record:
