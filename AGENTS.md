@@ -314,6 +314,7 @@ there rather than expanding this index.
 
 - keep `AGENT_DEFAULT_CWD` scoped to `_tmp/` or another sanitized directory
 - logs may contain sensitive context; scrub before sharing them back
+- treat persisted state under `~/.avibe/`, legacy `~/.vibe_remote/`, and `.runtime/incus-regression/` as live/regression runtime state—never edit or wipe it by hand unless explicitly asked
 
 ## 9. Release Workflow
 
