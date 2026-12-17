@@ -25,6 +25,7 @@ VOICE_FAILURE_REASONS = {
     "voice_unavailable": "voice_unavailable", "voice_upstream_unavailable": "voice_upstream_unavailable",
     "voice_response_too_large": "voice_response_too_large", "audio_too_large": "audio_too_large",
     "invalid_speech": "invalid_speech", "speech_withheld": "speech_withheld", "invalid_device_id": "invalid_device_id",
+    "device_realtime_unavailable": "voice_upstream_unavailable",
     "device_chat_tools_forbidden": "chat_failed",
     "device_chat_unavailable": "chat_failed", "device_chat_not_active": "chat_failed", "device_chat_closed": "chat_failed",
 }
@@ -162,7 +163,7 @@ class SentenceProjection:
         return sentences
 
 
-async def stream_answer(chat, args: dict, emit) -> None:
+async def stream_answer(chat, args: dict, emit, *, generate=None) -> str:
     """Only projected complete sentences and numeric timing cross private IPC."""
     projection = SentenceProjection()
     first_text = True
@@ -183,7 +184,8 @@ async def stream_answer(chat, args: dict, emit) -> None:
     from core.handlers.device_chat import ToolsForbidden
 
     try:
-        answer = await chat.answer(args["conversation_id"], args["request_id"], args["text"], on_text=on_text)
+        answer = (await generate(on_text) if generate is not None else
+                  await chat.answer(args["conversation_id"], args["request_id"], args["text"], on_text=on_text))
     except ToolsForbidden:
         if projection.count:
             raise
@@ -195,6 +197,7 @@ async def stream_answer(chat, args: dict, emit) -> None:
     await sentences(projection.finish(answer))
     if not projection.sent:
         raise ValueError("speech_withheld")
+    return answer
 
 
 def _wav(data: bytes, *, input_audio: bool) -> None:
@@ -297,14 +300,18 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         "close": {"action", "conversation_id"},
         "chat": {"action", "conversation_id", "request_id", "text"},
         "chat_stream": {"action", "conversation_id", "request_id", "text"},
+        "voice_turn": {"action", "conversation_id", "request_id", "audio"},
+        "playback": {"action", "conversation_id", "request_id", "segment_ids"},
         "history": {"action", "conversation_id"},
     }
     if not isinstance(action, str) or action not in allowed:
         return _failure(controller, "invalid_device_request", "invalidRequest")
     fields = set(args) - ({"bot"} if action == "open" else set())
+    if action == "transcribe" and {"conversation_id", "request_id"} <= fields:
+        fields = fields - {"conversation_id", "request_id"}
     if fields != allowed[action]:
         return _failure(controller, "invalid_device_request", "invalidRequest")
-    if action == "chat_stream" and emit is None:
+    if action in {"chat_stream", "voice_turn"} and emit is None:
         return _failure(controller, "invalid_device_request", "invalidRequest")
     try:
         if action == "status":
@@ -313,13 +320,21 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
             chat = getattr(controller, "device_chat", None)
             payload = {"asr_available": AudioAsrService(controller.config).is_available(),
                        "tts_available": "requires_cloud_capability", "bot": chat.active.bot_handle if chat and chat.active else None,
-                       "execution_policy": "device_chat_only_v1",
+                       "execution_policy": "device_voice_chat_v2",
                        "conversation_id": chat.active.id if chat and chat.active else None}
         elif action in {"transcribe", "speech"}:
             value = args["audio" if action == "transcribe" else "text"]
             if not isinstance(value, str):
                 raise ValueError("invalid_device_request")
+            chat = None
+            if action == "transcribe" and "conversation_id" in args:
+                chat = getattr(controller, "device_chat", None)
+                if chat is None:
+                    raise ValueError("device_chat_not_active")
+                chat.fallback_record(args["conversation_id"], args["request_id"])
             payload = await cloud_audio(controller.config, action, value)
+            if chat is not None:
+                await chat.transcribed(args["conversation_id"], args["request_id"], payload["text"])
         else:
             chat = getattr(controller, "device_chat", None)
             if chat is None:
@@ -344,8 +359,19 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 payload = {}
             elif action == "history":
                 payload = {"transcript": await run_sync(lambda: chat.history(args["conversation_id"]))}
+            elif action == "voice_turn":
+                payload = await asyncio.wait_for(chat.voice_turn(
+                    args["conversation_id"], args["request_id"], args["audio"], emit), 15)
+            elif action == "playback":
+                await chat.playback(args["conversation_id"], args["request_id"], args["segment_ids"])
+                payload = {}
             elif action == "chat_stream":
-                await stream_answer(chat, args, emit)
+                async def projected(event):
+                    if event["event"] == "sentence":
+                        await chat.segment(args["request_id"], event, emit)
+                    else:
+                        await emit(event)
+                await stream_answer(chat, args, projected)
                 payload = {"request_id": args["request_id"]}
             else:
                 try:
@@ -365,7 +391,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
 
         response["payload"]["hint"] = t("device.targetHint", getattr(controller.config, "language", "en"))
         return response
-    except (ValueError, TypeError, OSError) as error:
+    except (ValueError, TypeError, OSError, asyncio.TimeoutError) as error:
         response = _failure(controller, "device_voice_unavailable", "unavailable")
         # A fixed reason helps tell why a voice step failed; never an upstream body or message.
         reason = VOICE_FAILURE_REASONS.get(str(error)) if isinstance(error, ValueError) else None

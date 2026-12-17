@@ -1,0 +1,181 @@
+"""Host-owned device conversation transport; provider credentials stay in Cloud."""
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+import io
+import json
+import time
+from urllib.parse import urlsplit
+import wave
+
+import aiohttp
+
+REALTIME_SECONDS = 10
+MAX_OUTPUT_PCM = 24000 * 2 * 30
+
+
+@dataclass(frozen=True)
+class VoiceResponse:
+    wav: bytes
+    transcript: str
+    question: str | None
+    first_audio_at_ns: int | None
+
+
+def pcm_wav(pcm: bytes) -> bytes:
+    out = io.BytesIO()
+    with wave.open(out, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(24000)
+        audio.writeframes(pcm)
+    return out.getvalue()
+
+
+class RealtimeSession:
+    """One reusable Cloud socket; an unsuccessful turn always discards it."""
+
+    def __init__(self, config, instructions: str):
+        self.config, self.instructions = config, instructions
+        self.client = None
+        self.socket = None
+        self.context_task = None
+
+    async def close(self):
+        pending, self.context_task = self.context_task, None
+        if pending is not None and pending is not asyncio.current_task():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        socket, self.socket = self.socket, None
+        client, self.client = self.client, None
+        try:
+            if socket is not None:
+                await socket.close()
+        finally:
+            if client is not None:
+                await client.close()
+
+    def save_context(self, request_id: str, text: str):
+        """Update the retained session without delaying already validated speech."""
+        async def update():
+            try:
+                if not text.strip() or len(text.encode("utf-8")) > 8192:
+                    raise ValueError("invalid_transcript")
+                await self.socket.send_json({"type": "handoff_context", "turn_id": request_id, "text": text})
+                event = await asyncio.wait_for(self.socket.receive_json(), 2)
+                if event != {"type": "context_saved", "turn_id": request_id}:
+                    raise ValueError("voice_upstream_unavailable")
+            except Exception:
+                await self.close()
+
+        self.context_task = asyncio.create_task(update())
+
+    async def _connect(self):
+        from core.audio_asr import AudioAsrService
+
+        if self.socket is not None and not self.socket.closed:
+            return
+        await self.close()
+        runtime = AudioAsrService(self.config)._runtime_config()
+        if runtime is None:
+            raise ValueError("voice_unavailable")
+        url = runtime.base_url.rstrip("/") + "/v1/voice/conversations"
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" and not (
+            parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "::1", "localhost"}
+        ):
+            raise ValueError("voice_unavailable")
+        async def reject_redirect(*_):
+            # Custom device-secret headers must never follow a redirect.
+            raise ValueError("voice_unavailable")
+
+        trace = aiohttp.TraceConfig()
+        trace.on_request_redirect.append(reject_redirect)
+        self.client = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=3),
+            trace_configs=[trace],
+        )
+        self.socket = await self.client.ws_connect(
+            url, headers={"X-Vibe-Instance-Id": runtime.instance_id,
+                          "X-Vibe-Device-Secret": runtime.device_secret},
+            max_msg_size=2_000_000,
+        )
+        await self.socket.send_json({"type": "start", "instructions": self.instructions})
+        if await self.socket.receive_json() != {"type": "ready", "protocol": "avibe-device-voice-v1"}:
+            raise ValueError("voice_upstream_unavailable")
+
+    async def turn(self, request_id: str, wav: bytes, on_response):
+        try:
+            return await asyncio.wait_for(self._turn(request_id, wav, on_response), REALTIME_SECONDS)
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _turn(self, request_id: str, wav: bytes, on_response):
+        from core.handlers.device_voice import _wav
+
+        _wav(wav, input_audio=True)
+        with wave.open(io.BytesIO(wav), "rb") as audio:
+            pcm = audio.readframes(audio.getnframes())
+        if self.context_task is not None:
+            await self.context_task
+            self.context_task = None
+        await self._connect()
+        for offset in range(0, len(pcm), 49152):
+            await self.socket.send_json({
+                "type": "audio", "turn_id": request_id,
+                "audio": base64.b64encode(pcm[offset:offset + 49152]).decode("ascii"),
+            })
+        await self.socket.send_json({"type": "commit", "turn_id": request_id})
+        output = bytearray()
+        response = None
+        first_audio = None
+        while True:
+            message = await self.socket.receive()
+            if message.type != aiohttp.WSMsgType.TEXT:
+                raise ValueError("voice_upstream_unavailable")
+            event = json.loads(message.data)
+            if not isinstance(event, dict) or event.get("turn_id") != request_id:
+                raise ValueError("voice_upstream_unavailable")
+            kind = event.get("type")
+            if kind == "audio" and response is None and set(event) == {"type", "turn_id", "audio"}:
+                if not isinstance(event["audio"], str):
+                    raise ValueError("invalid_audio")
+                chunk = base64.b64decode(event["audio"], validate=True)
+                if not chunk or len(chunk) % 2:
+                    raise ValueError("invalid_audio")
+                if first_audio is None:
+                    first_audio = time.monotonic_ns()
+                output.extend(chunk)
+                if len(output) > MAX_OUTPUT_PCM:
+                    raise ValueError("audio_too_large")
+            elif kind == "response" and response is None:
+                if set(event) not in ({"type", "turn_id", "transcript"}, {"type", "turn_id", "transcript", "handoff"}):
+                    raise ValueError("voice_upstream_unavailable")
+                transcript = event["transcript"]
+                if not isinstance(transcript, str) or len(transcript) > 4000:
+                    raise ValueError("invalid_transcript")
+                question = None
+                if "handoff" in event:
+                    call = event["handoff"]
+                    if (not isinstance(call, dict) or set(call) != {"name", "question"}
+                            or call["name"] != "ask_vibey" or not isinstance(call["question"], str)
+                            or not call["question"].strip() or len(call["question"]) > 4000):
+                        raise ValueError("device_chat_tools_forbidden")
+                    question = call["question"]
+                if (bool(output) != bool(transcript.strip())) or (not output and question is None):
+                    raise ValueError("invalid_audio")
+                response = VoiceResponse(pcm_wav(bytes(output)) if output else b"", transcript,
+                                         question, first_audio)
+                await on_response(response)
+            elif kind == "turn_done" and response is not None:
+                if set(event) != {"type", "turn_id", "input_transcript"}:
+                    raise ValueError("voice_upstream_unavailable")
+                text = event["input_transcript"]
+                if not isinstance(text, str) or len(text) > 4000:
+                    raise ValueError("invalid_transcript")
+                return text.strip(), response
+            else:
+                raise ValueError("voice_upstream_unavailable")

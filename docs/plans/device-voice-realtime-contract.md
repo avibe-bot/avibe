@@ -1,7 +1,7 @@
 # Host device voice contract
 
 Backend source: `avibe-backend` commit
-`cc9186990c5e184eafc7485856735a6f613a91c3`,
+`3538c5aadff4b1dc32b78b69f8d4961cae116346`,
 `docs/device-voice-realtime.md`. The backend document owns the wire format.
 
 ## Cloud boundary
@@ -17,17 +17,22 @@ that response. Only `ask_vibey` with one nonempty `question` is an accepted hand
 Both direct speech and a confirmed handoff transition are released at `response`.
 If the later `turn_done` input transcript explicitly requests Vibey and the model
 did not consult it, append one transition and consultation after the direct audio.
-Record this as a post-response handoff; already spoken direct audio is retained. Realtime never
-receives Vibey's text. Input transcription and response completion are separate
+Record this as a post-response handoff; already spoken direct audio is retained.
+Vibey's original text is synthesized through the existing projection, never regenerated
+by the realtime model. Input transcription and response completion are separate
 barriers, and an incomplete turn never becomes a completed transcript record.
 
 One bounded realtime attempt is allowed per turn; no within-turn reconnect/retry.
-Its socket is discarded after an error. The next turn may lazily reconnect. After handoff, send no acknowledgement,
-cancellation, or function result; wait for `turn_done` before the next audio/commit.
-Keep the attempt below the existing processing deadline so fallback has time.
-A model connection is per committed turn in the backend; the host/Cloud socket
-may persist across turns. This implementation does not assume provider context
-survives a turn.
+Its socket is discarded after an error. The next turn may lazily reconnect.
+One upstream model session retains up to four recent question-answer pairs until
+the Cloud socket closes.
+After `turn_done` and successful consultation, asynchronously send `handoff_context`
+with the original Vibey text (up to 8,192 UTF-8 bytes). Require the matching
+`context_saved` before the next recording. Updating context does not generate speech.
+If this update fails, discard the socket while finishing the already obtained answer;
+the next turn reconnects. Send no provider-native acknowledgement, cancellation or
+function result. Keep the realtime attempt below the existing processing deadline
+so fallback has time.
 
 ## Private host/listener boundary
 
@@ -47,7 +52,9 @@ control-result terminal envelope, local admission and cancellation ownership.
 - An error before turn completion drops pending realtime segments and starts the
   existing recorded-audio transcription/answer/synthesis fallback once. Complete
   segments already sent are not replayed; audible prefixes cannot be recalled.
-  Abort/disconnect cancels the work rather than starting fallback.
+  Abort/disconnect cancels the work rather than starting fallback. Consultation
+  provider/refusal and synthesis failures preserve the existing terminal sentence
+  behavior. A context-only update failure preserves the obtained speech.
 
 ## Durable transcript
 

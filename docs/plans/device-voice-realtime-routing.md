@@ -25,6 +25,12 @@ If the later input transcript explicitly requests Vibey and no consultation occu
 append a transition and consultation after the direct audio and record a post-response
 handoff. This preserves first-sound latency when input transcription arrives late,
 as approved on 2026-12-17 at 14:10. Only one consultation is permitted per turn.
+The backend retains one upstream session for continuous context. Successful
+consultations append original Vibey text using the acknowledged `handoff_context`
+update after `turn_done`; this runs alongside playback and never generates speech.
+A context-update error closes only that socket, preserving the obtained answer.
+Consultation provider/refusal and synthesis failures retain the sentence pipeline's
+terminal close behavior, including late tools; they do not re-run the failed answer.
 
 ## Boundaries
 
@@ -71,8 +77,27 @@ After that PR merges, rebase only realtime commits onto current master. Open one
 separate English PR with the five approved behavior changes, exact-head CI and
 Codex review. Keep #5735's independent review/CI loop alive until it is delivered.
 
-- [ ] Align the backend WS contract and reusable segment event shapes.
-- [ ] Implement host session lifecycle, routing, v2 records and cancellation.
-- [ ] Extend the existing listener pipeline with realtime-first fallback.
-- [ ] Add replay/contract/timing fixtures and update user documentation.
+- [x] Align the backend WS contract and reusable segment event shapes.
+- [x] Implement host session lifecycle, routing, v2 records and cancellation.
+- [x] Extend the existing listener pipeline with realtime-first fallback.
+- [x] Add replay/contract/timing fixtures and update user documentation.
 - [ ] Rebase onto merged dependencies, open PR, complete exact-head gates.
+
+## Local validation evidence
+
+Hermetic voice suites passed 271 tests on 2026-12-17, followed by 33 focused
+transport/routing/provenance checks after the final fallback admission changes.
+Fixtures run real local WebSockets, private Unix IPC, provider protocol parsing,
+WAV conversion and Opus playback with synthetic data. No provider or device was
+contacted. The final 29 realtime cases passed after aligning the backend output chunk
+contract. The projected-handoff case checks that original Vibey text is retained
+as context while only its existing speech projection is played.
+
+With synthetic model-tail delay 600 ms and whole-reply synthesis delay 400 ms,
+serial answer plus TTS reached encoded audio in 1.152 s; the realtime replay
+reached the first device frame in 0.071 s (1.081 s sooner). The replay's final
+input transcript was deliberately blocked until that first frame. This comparison
+excludes endpointing and serial ASR, and is neither a cloud benchmark nor physical
+first-sound evidence. Production first sound still includes the 480 ms endpoint,
+connection/upload cost and completion of the realtime response audio; playback
+starts at `response`, not at the first provider PCM chunk.

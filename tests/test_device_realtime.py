@@ -1,0 +1,446 @@
+"""Synthetic Cloud replay through private IPC and the unchanged device codec."""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from uuid import uuid4
+
+import aiohttp
+from aiohttp import web
+import pytest
+
+from tests.fixtures.voice_codec import voice_codec  # noqa: F401
+from tests.test_device_voice import audio, controller, plugin, site  # noqa: F401
+from tests.test_device_sentence_pipeline import FIRST, SECOND, Upstream, serving, start_turn
+
+
+class Replay(Upstream):
+    def __init__(self, mode="normal"):
+        super().__init__()
+        self.mode = mode
+        self.release_input = asyncio.Event()
+        self.input_sent = asyncio.Event()
+        self.context_saved = asyncio.Event()
+        self.context = []
+        self.uploads = []
+        self.commits = 0
+        self.closed = asyncio.Event()
+
+    async def voice(self, request):
+        assert request.headers["X-Vibe-Instance-Id"] == "synthetic"
+        assert request.headers["X-Vibe-Device-Secret"] == "synthetic"
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        try:
+            start = await ws.receive_json()
+            assert set(start) == {"type", "instructions"}
+            assert start["type"] == "start"
+            assert len(start["instructions"].encode()) <= 1024
+            await ws.send_json({"type": "ready", "protocol": "avibe-device-voice-v1"})
+            async for message in ws:
+                if message.type != aiohttp.WSMsgType.TEXT:
+                    break
+                frame = json.loads(message.data)
+                turn = frame["turn_id"]
+                if frame["type"] == "audio":
+                    pcm = base64.b64decode(frame["audio"], validate=True)
+                    assert 2 <= len(pcm) <= 49152 and len(pcm) % 2 == 0
+                    self.uploads.append(pcm)
+                    continue
+                if frame["type"] == "handoff_context":
+                    self.context.append(frame["text"])
+                    await ws.send_json({"type": "context_saved", "turn_id": turn})
+                    self.context_saved.set()
+                    continue
+                assert frame["type"] == "commit"
+                self.commits += 1
+                if self.mode == "early_error":
+                    await ws.send_json({"type": "error", "turn_id": turn, "code": "upstream_unavailable"})
+                    break
+                await asyncio.sleep(0.04)
+                await ws.send_json({"type": "audio", "turn_id": turn,
+                                    "audio": base64.b64encode(b"\0\0" * 2880).decode()})
+                response = {"type": "response", "turn_id": turn, "transcript": "A complete reply."}
+                if self.mode in {"handoff", "unknown_function"}:
+                    response["handoff"] = {
+                        "name": "ask_vibey" if self.mode == "handoff" else "shell",
+                        "question": "A synthetic consultation",
+                    }
+                await ws.send_json(response)
+                if self.mode == "unknown_function":
+                    break
+                await self.release_input.wait()
+                if self.mode == "late_error":
+                    await ws.send_json({"type": "error", "turn_id": turn, "code": "upstream_unavailable"})
+                    break
+                await ws.send_json({"type": "turn_done", "turn_id": turn,
+                                    "input_transcript": "Ask Vibey." if self.mode == "late_handoff" else "Hello."})
+                self.input_sent.set()
+        except (ConnectionError, RuntimeError):
+            pass
+        finally:
+            self.closed.set()
+            await ws.close()
+        return ws
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["normal", "handoff", "projected_handoff", "late_handoff",
+                                  "early_error", "late_error", "unknown_function"])
+async def test_replay_routing_and_drained_transcripts(plugin, controller, monkeypatch, tmp_path, mode):  # noqa: F811
+    from avibe_device.codec import Codec
+
+    replay = Replay("handoff" if mode == "projected_handoff" else mode)
+    original_answer = FIRST + SECOND
+    if mode == "projected_handoff":
+        from tests.test_device_chat import served_headers, text_stream
+
+        original_answer = "**第一句**话。<silent>Hidden.</silent>" + SECOND
+
+        async def projected_model(request):
+            body = await request.json()
+            assert not body.get("tools") and not body.get("functions")
+            return web.Response(body=text_stream(original_answer), headers=served_headers())
+
+        replay.model = projected_model
+    async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, stopped = await start_turn(client, runtime)
+            try:
+                tts = await ws.receive_json(timeout=5)
+                assert (tts["type"], tts["state"]) == ("tts", "start")
+                await ws.send_json({**tts, "type": "playback", "state": "started"})
+                frame = await ws.receive(timeout=5)
+                assert frame.type == aiohttp.WSMsgType.BINARY
+                first_frame = time.monotonic() - stopped
+                assert not replay.input_sent.is_set()
+                if mode not in {"early_error", "unknown_function"}:
+                    # A blocked final input event cannot hold back complete speech.
+                    assert not replay.release_input.is_set()
+                    assert first_frame < 1.0
+                replay.release_input.set()
+                decoder = Codec()
+                assert len(decoder.decode(frame.data)) == 1920
+                packets = 1
+                while True:
+                    frame = await ws.receive(timeout=5)
+                    if frame.type == aiohttp.WSMsgType.TEXT:
+                        assert json.loads(frame.data) == {**tts, "state": "stop"}
+                        break
+                    assert frame.type == aiohttp.WSMsgType.BINARY
+                    assert len(decoder.decode(frame.data)) == 1920
+                    packets += 1
+                await ws.send_json({**tts, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                followup = await ws.receive_json(timeout=5)
+                assert followup["type"] == "listen"
+                conversation = controller.device_chat.active
+                record = controller.device_chat.history(conversation.id)
+                assert record["version"] == 2
+                turn, = record["turns"]
+                assert turn["playback_status"] == "drained"
+                assert turn["status"] == "completed"
+                assert replay.commits == 1 and replay.uploads
+                if mode == "normal":
+                    assert packets == 2 and replay.synthesis == []
+                    assert turn["route"] == "realtime" and not turn["handoff"]
+                    assert turn["input"] == "Hello." and turn["vibey_output"] is None
+                    assert turn["spoken_transcript"] == "A complete reply."
+                elif mode in {"handoff", "projected_handoff", "late_handoff"}:
+                    await asyncio.wait_for(replay.context_saved.wait(), 3)
+                    assert replay.context == [original_answer]
+                    assert turn["handoff"] and turn["post_response_handoff"] == (mode == "late_handoff")
+                    assert turn["vibey_output"] == original_answer
+                    assert turn["spoken_transcript"].startswith("A complete reply.")
+                    assert turn["spoken_transcript"].endswith(FIRST + SECOND)
+                    assert "Hidden" not in turn["spoken_transcript"]
+                    assert packets == (8 if mode == "late_handoff" else 6)
+                else:
+                    assert turn["route"] == "fallback" and turn["fallback"]
+                    assert turn["vibey_output"] == FIRST + SECOND
+                    assert turn["spoken_transcript"] == (
+                        ("A complete reply." if mode == "late_error" else "") + FIRST + SECOND)
+                    assert packets == (6 if mode == "late_error" else 4)
+                assert controller.scheduled_task_service.request_store.list_runs() == []
+                print(f"synthetic mode={mode} first_frame={first_frame:.3f}s packets={packets}")
+            finally:
+                replay.release_input.set()
+                await ws.close()
+
+
+@asynccontextmanager
+async def transport(monkeypatch, handler):
+    from core.handlers.device_realtime import RealtimeSession
+
+    app = web.Application()
+    app.router.add_get("/v1/voice/conversations", handler)
+    runner, port = await site(app)
+    monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(
+        base_url=f"http://127.0.0.1:{port}", instance_id="synthetic", device_secret="synthetic"))
+    session = RealtimeSession(None, "Synthetic persona")
+    try:
+        yield session
+    finally:
+        await session.close()
+        await runner.cleanup()
+
+
+async def accepted(request):
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    assert (await ws.receive_json())["type"] == "start"
+    await ws.send_json({"type": "ready", "protocol": "avibe-device-voice-v1"})
+    while True:
+        value = await ws.receive_json()
+        if value["type"] == "commit":
+            return ws, value["turn_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["odd_pcm", "oversized_output", "bad_base64", "wrong_turn", "unknown_function",
+                                  "extra_keys", "done_before_response", "missing_done", "duplicate_response"])
+async def test_transport_rejects_invalid_replay_and_discards_socket(monkeypatch, fault):
+    released = []
+
+    async def handler(request):
+        ws, turn = await accepted(request)
+        chunk = {"type": "audio", "turn_id": turn, "audio": "AAA="}
+        response = {"type": "response", "turn_id": turn, "transcript": "Hi."}
+        if fault == "odd_pcm":
+            chunk["audio"] = "AA=="
+        elif fault == "oversized_output":
+            chunk["audio"] = base64.b64encode(b"\0" * (24000 * 2 * 30 + 2)).decode()
+        elif fault == "bad_base64":
+            chunk["audio"] = "not base64!"
+        elif fault == "wrong_turn":
+            chunk["turn_id"] = "previous"
+        elif fault == "unknown_function":
+            response["handoff"] = {"name": "run_tool", "question": "run"}
+        elif fault == "extra_keys":
+            response["tool"] = "unrequested"
+        try:
+            if fault == "done_before_response":
+                await ws.send_json({"type": "turn_done", "turn_id": turn, "input_transcript": "Hi"})
+            else:
+                await ws.send_json(chunk)
+                await ws.send_json(response)
+                if fault == "duplicate_response":
+                    await ws.send_json(response)
+        finally:
+            await ws.close()
+        return ws
+
+    async def emit(value):
+        released.append(value)
+
+    async with transport(monkeypatch, handler) as session:
+        with pytest.raises(ValueError):
+            await session.turn(str(uuid4()), audio(rate=16000), emit)
+        assert session.socket is None and session.client is None
+    assert len(released) == (1 if fault in {"missing_done", "duplicate_response"} else 0)
+
+
+@pytest.mark.asyncio
+async def test_credentials_do_not_follow_redirects(monkeypatch):
+    reached = []
+
+    async def redirected(request):
+        reached.append(dict(request.headers))
+        return web.Response()
+
+    other = web.Application()
+    other.router.add_get("/redirected", redirected)
+    runner, port = await site(other)
+
+    async def handler(_):
+        raise web.HTTPFound(f"http://127.0.0.1:{port}/redirected")
+
+    async def emit(_):
+        pytest.fail("A redirect cannot produce speech")
+
+    try:
+        async with transport(monkeypatch, handler) as session:
+            with pytest.raises(ValueError, match="voice_unavailable"):
+                await session.turn(str(uuid4()), audio(rate=16000), emit)
+        assert reached == []
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_output_chunk_size_is_not_the_upload_frame_limit(monkeypatch):
+    pcm = b"\0\0" * 48000  # Cloud preserves provider chunks; only uploads use 49,152 bytes.
+
+    async def handler(request):
+        ws, turn = await accepted(request)
+        await ws.send_json({"type": "audio", "turn_id": turn, "audio": base64.b64encode(pcm).decode()})
+        await ws.send_json({"type": "response", "turn_id": turn, "transcript": "A complete sentence."})
+        await ws.send_json({"type": "turn_done", "turn_id": turn, "input_transcript": "Hi"})
+        await ws.close()
+        return ws
+
+    emitted = []
+
+    async def emit(value):
+        emitted.append(value.wav)
+
+    async with transport(monkeypatch, handler) as session:
+        await session.turn(str(uuid4()), audio(rate=16000), emit)
+    assert len(emitted) == 1 and emitted[0].endswith(pcm)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["cancel", "timeout"])
+async def test_incomplete_turn_closes_and_joins_transport(monkeypatch, end):
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    async def handler(request):
+        ws, _ = await accepted(request)
+        entered.set()
+        async for _ in ws:
+            pass
+        closed.set()
+        return ws
+
+    async def emit(_):
+        pytest.fail("An unfinished turn has no response")
+
+    if end == "timeout":
+        monkeypatch.setattr("core.handlers.device_realtime.REALTIME_SECONDS", 0.2)
+    async with transport(monkeypatch, handler) as session:
+        task = asyncio.create_task(session.turn(str(uuid4()), audio(rate=16000), emit))
+        await asyncio.wait_for(entered.wait(), 3)
+        if end == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if end == "cancel" else asyncio.TimeoutError):
+            await task
+        await asyncio.wait_for(closed.wait(), 3)
+        assert session.socket is None and session.client is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_context", [False, True])
+async def test_next_turn_reuses_session_after_context_ack(monkeypatch, save_context):
+    replay = Replay("handoff" if save_context else "normal")
+    replay.release_input.set()
+
+    async def emit(_):
+        pass
+
+    async with transport(monkeypatch, replay.voice) as session:
+        first_id = str(uuid4())
+        await session.turn(first_id, audio(rate=16000), emit)
+        original = session.socket
+        if save_context:
+            session.save_context(first_id, "Original Vibey answer.")
+        await session.turn(str(uuid4()), audio(rate=16000), emit)
+        assert session.socket is original and replay.commits == 2
+        assert replay.context == (["Original Vibey answer."] if save_context else [])
+
+
+def test_version_one_transcript_remains_readable(controller):  # noqa: F811
+    from core.handlers.device_chat import DeviceChat, LEGACY_POLICY
+
+    chat = DeviceChat(controller)
+    identity = str(uuid4())
+    legacy = {"version": 1, "policy": LEGACY_POLICY, "conversation_id": identity,
+              "turns": [{"input": "Hi", "output": "Hello", "status": "completed"}]}
+    chat.root.mkdir(parents=True, exist_ok=True)
+    (chat.root / f"{identity}.json").write_text(json.dumps(legacy))
+    assert chat.history(identity) == legacy and chat.active is None
+
+
+@pytest.mark.asyncio
+async def test_context_update_failure_preserves_answer_and_next_turn_reconnects(monkeypatch):
+    connections = 0
+
+    async def handler(request):
+        nonlocal connections
+        connections += 1
+        ws, turn = await accepted(request)
+        await ws.send_json({"type": "audio", "turn_id": turn, "audio": "AAA="})
+        await ws.send_json({"type": "response", "turn_id": turn, "transcript": "Hello."})
+        await ws.send_json({"type": "turn_done", "turn_id": turn, "input_transcript": "Hi"})
+        frame = await ws.receive()
+        if frame.type == aiohttp.WSMsgType.TEXT:
+            assert json.loads(frame.data)["type"] == "handoff_context"
+        await ws.close()
+        return ws
+
+    emitted = []
+
+    async def emit(value):
+        emitted.append(value.transcript)
+
+    async with transport(monkeypatch, handler) as session:
+        turn = str(uuid4())
+        await session.turn(turn, audio(rate=16000), emit)
+        session.save_context(turn, "Original answer.")
+        await session.turn(str(uuid4()), audio(rate=16000), emit)
+        assert emitted == ["Hello.", "Hello."] and connections == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["tool", "model", "second_tts", "invalid_wav"])
+async def test_consultation_failure_keeps_terminal_sentence_behavior(
+        plugin, controller, monkeypatch, tmp_path, fault):  # noqa: F811
+    replay = Replay("handoff")
+    replay.fault = fault
+    replay.release_input.set()
+    async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                packets = 0
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}:
+                        break
+                    if message.type == aiohttp.WSMsgType.TEXT:
+                        value = json.loads(message.data)
+                        assert (value["type"], value["state"]) == ("tts", "start")
+                        await ws.send_json({**value, "type": "playback", "state": "started"})
+                    else:
+                        assert message.type == aiohttp.WSMsgType.BINARY
+                        packets += 1
+                assert packets == 4  # Complete transition and first Vibey sentence.
+            finally:
+                await ws.close()
+        turn = next(fields for action, fields in runtime.records if action == "turn")
+        assert turn["outcome"] == "failed" and not turn.get("realtime_fallback")
+        assert controller.scheduled_task_service.request_store.list_runs() == []
+        assert controller.device_chat.active is None
+
+
+@pytest.mark.asyncio
+async def test_synthetic_realtime_first_frame_beats_the_serial_route(
+        plugin, controller, monkeypatch, tmp_path):  # noqa: F811
+    from avibe_device.codec import Codec
+
+    replay = Replay()
+    async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
+        opened = await runtime.host.call("open", device_id="synthetic-baseline")
+        began = time.monotonic()
+        text = await runtime.host.answer(opened["conversation_id"], str(uuid4()), "Synthetic question")
+        speech = await runtime.host.call("speech", text=text)
+        Codec().output_frames(base64.b64decode(speech["audio"]))
+        baseline = time.monotonic() - began
+        await runtime.host.call("close", conversation_id=opened["conversation_id"])
+        async with aiohttp.ClientSession() as client:
+            ws, stopped = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY
+                realtime = time.monotonic() - stopped
+                assert realtime < baseline * 0.5, (baseline, realtime)
+                assert not replay.input_sent.is_set()
+                print(f"synthetic serial_answer_tts={baseline:.3f}s realtime_frame={realtime:.3f}s "
+                      f"saved={baseline-realtime:.3f}s; excludes endpointing and serial ASR")
+            finally:
+                replay.release_input.set()
+                await ws.close()

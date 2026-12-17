@@ -64,6 +64,7 @@ class Host:
                 connector=aiohttp.UnixConnector(path=str(path)),
                 request_class=OwnedRequest,
                 timeout=aiohttp.ClientTimeout(total=65),
+                read_bufsize=3_000_000,
             ) as client:
                 async with client.post("http://localhost/internal/control", json=request.to_payload()) as response:
                     if response.status != 200:
@@ -83,7 +84,7 @@ class Host:
                         total = 0
                         async for line in response.content:
                             total += len(line)
-                            if total > 32_000:
+                            if total > (3_000_000 if action == "voice_turn" else 32_000):
                                 raise ValueError("host_response_too_large")
                             event = json.loads(line)
                             if not isinstance(event, dict):
@@ -92,14 +93,21 @@ class Host:
                             if kind == "result":
                                 terminal = validate_result(event.get("result"))
                                 break
-                            if kind not in {"first_text", "sentence"} or type(event.get("at_ns")) is not int:
+                            if kind not in {"first_text", "sentence", "audio"} or type(event.get("at_ns")) is not int:
                                 raise ValueError("host_voice_unavailable")
                             if kind == "sentence":
                                 sentences += 1
                                 text = event.get("text")
-                                if (sentences > 2 or not isinstance(text, str) or not text.strip()
+                                if (sentences > (3 if action == "voice_turn" else 2) or not isinstance(text, str) or not text.strip()
                                         or len(text) > 120 or text.rstrip()[-1] not in "。！？.!?"):
                                     raise ValueError("host_voice_unavailable")
+                            if kind == "audio":
+                                if (action != "voice_turn" or not isinstance(event.get("audio"), str)
+                                        or len(event["audio"]) > 2_666_672 or not isinstance(event.get("text"), str)
+                                        or len(event["text"]) > 4000):
+                                    raise ValueError("host_voice_unavailable")
+                            if "segment_id" in event and event["segment_id"] not in {f"s{i}" for i in range(1, 9)}:
+                                raise ValueError("host_voice_unavailable")
                             await _emit(event)
                         if terminal is None:
                             raise ValueError("host_voice_unavailable")
@@ -135,3 +143,10 @@ class Host:
         if response.get("request_id") != request_id:
             raise ValueError("request_mismatch")
         return response.get("text", "")
+
+    async def voice_turn(self, conversation_id: str, request_id: str, audio: str, *, emit) -> dict:
+        response = await self.call("voice_turn", _emit=emit, conversation_id=conversation_id,
+                                   request_id=request_id, audio=audio)
+        if response.get("request_id") != request_id:
+            raise ValueError("request_mismatch")
+        return response

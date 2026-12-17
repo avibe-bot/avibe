@@ -125,6 +125,8 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
     from core.internal_server import create_app, _create_controller_loop_server
 
     cloud = web.Application()
+    if hasattr(upstream, "voice"):
+        cloud.router.add_get("/v1/voice/conversations", upstream.voice)
     cloud.router.add_post("/v1/chat/completions", upstream.model)
     cloud.router.add_post("/v1/audio/speech", upstream.speech)
     cloud.router.add_post("/v1/audio/transcriptions", lambda _: web.json_response({"text": "Synthetic question"}))
