@@ -1777,7 +1777,7 @@ export const ChannelList: React.FC<ChannelListProps> = ({ data = {}, onNext, onB
                                 scopeKind="topic"
                                 bindTurnedOn={Boolean(bindTurnedOnRows[topicRowKey])}
                                 inheritsFromKey="telegram"
-                                containerClass="border-t border-cyan/20 bg-background/35 px-5 py-4"
+                                containerClass="border-t border-cyan/20 bg-background/35 px-5 py-2"
                               />
                             );
                           }}
