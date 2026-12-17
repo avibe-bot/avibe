@@ -223,8 +223,9 @@ def fetch_document(url: str, locale: str, exchange, *, remaining_seconds: float 
         target_status = None
         try:
             response = hop(target, headers, budget, allowance, mark_hop_sent)
-            # Only a completed hop, not a partial header or a missing Markdown alternate.
-            if "alternate" not in used_follow:
+            # Only a completed HTTP error for the page itself, not an intermediate
+            # redirect, a 200 followed by extraction failure, or an optional alternate.
+            if 400 <= response.status < 600 and "alternate" not in used_follow:
                 target_status = response.status
             cookies.receive(address, response.headers)
             # Explicit WAF headers are authoritative on any status (including
@@ -242,7 +243,6 @@ def fetch_document(url: str, locale: str, exchange, *, remaining_seconds: float 
                     raise FetchFailure("fetch_target_unreadable")
                 previous, current = address.origin, urljoin(address.url, location)
                 # Always gate the selected redirect, even at the hop bound.
-                target_status = None  # The redirect is not the destination's status.
                 resolve(current)
                 continue
             if response.status in {403, 404, 410, 408}:

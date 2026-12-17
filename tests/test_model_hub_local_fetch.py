@@ -330,8 +330,9 @@ def test_one_markdown_alternate_retains_original_except_policy_refusal(local_fix
                 raise FetchFailure("fetch_dns_unverified", terminal=True)
             return original(url)
         monkeypatch.setattr(worker, "resolve_target", resolve)
-        with pytest.raises(FetchFailure, match="fetch_dns_unverified"):
+        with pytest.raises(FetchFailure, match="fetch_dns_unverified") as raised:
             worker.fetch_document("https://example.com/", "en", events.append)
+        assert raised.value.target_status is None  # The HTML's 200 is not the alternate's status.
         assert len(calls) == 1
     else:
         result = worker.fetch_document("https://example.com/", "en", events.append)

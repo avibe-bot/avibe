@@ -17,6 +17,7 @@ from config.v2_config import (
     is_keyless_exa_source,
     model_hub_builtin_source,
 )
+from core.agent_core.ai.errors import redact_provider_url
 from core.agent_core.messages import HostedAttempt, HostedCost, WebFetchRecord
 from core.web_fetch_worker.policy import FetchFailure
 
@@ -223,7 +224,7 @@ class FetchChain:
             status = raw.get("target_status")
             if status in {404, 410} and not moves_on:
                 key = "modelHub.hostedTools.notFound" if status == 404 else "modelHub.hostedTools.gone"
-                message = self.say(key, url=self.requested_url)
+                message = self.say(key, url=redact_provider_url(self.requested_url))
                 if len(message) > 1000:  # Never fabricate a shortened URL; requested_url retains it.
                     message = self.say(key + "Short")
             elif status is not None:

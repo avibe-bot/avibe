@@ -738,6 +738,25 @@ def _service(tmp_path: Path, *, enabled: dict[str, bool], order=(LOCAL, EXA), ve
 
 
 @pytest.mark.asyncio
+async def test_missing_page_message_never_copies_url_credentials(tmp_path):
+    """Exercise the diagnostic boundary even though the live gate rejects userinfo first."""
+    service, config = _service(tmp_path, enabled={LOCAL: True, EXA: False, FREE_EXA: False, JINA: False})
+    url = "https://user:pass@example.com/page?token=private#fragment"
+
+    async def missing(url, *, deadline, on_sent):
+        on_sent()
+        return {"error_code": "fetch_target_unreadable", "terminal": True, "target_status": 404}
+
+    service._local_fetch_engine.fetch = missing
+    result = await service.run_hosted_tool(
+        "web_fetch", {"arguments": {"url": url}}, turn=service.freeze_turn_hosted_tools(config),
+    )
+    record = result["record"]
+    assert record["requested_url"] == url
+    assert record["error"] == record["content"] == "HTTP 404 Not Found: https://example.com/page"
+
+
+@pytest.mark.asyncio
 async def test_flag_off_rejects_fetch_without_running_gate_or_adapter(tmp_path, monkeypatch):
     service, config = _service(tmp_path, enabled={LOCAL: True, EXA: True, FREE_EXA: False, JINA: False})
     turn = service.freeze_turn_hosted_tools(config)

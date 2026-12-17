@@ -250,6 +250,7 @@ async def test_local_failure_logs_one_redacted_warning_from_real_worker(stub, mo
     (410, "zh", "HTTP 410 页面已被移除："),
     (500, "en", "recovered"),
     (403, "zh", "HTTP 403"),
+    (200, "en", "service_refused"),
 ])
 async def test_target_status_through_fetch_chain_and_hooks(stub, monkeypatch, tmp_path, status, language, expected):
     """Exercise worker IPC through the actual gateway, not a canned terminal flag."""
@@ -261,7 +262,11 @@ async def test_target_status_through_fetch_chain_and_hooks(stub, monkeypatch, tm
 
     _use_stub_worker(monkeypatch, native=False)
     port, requests = stub
-    path = "/diagnostic?" + "a" * 1000 if (status, language) == (404, "zh") else f"/status/{status}"
+    path = f"/status/{status}"
+    if status == 404:
+        path = "/diagnostic/webhooks/id/private-path?token=private-query#private-fragment" if language == "en" else "/diagnostic/" + "a" * 1000
+    elif status == 200:
+        path = "/empty"
     url = f"http://public.example:{port}{path}"
     service, config = _service(
         tmp_path, enabled={LOCAL: True, EXA: False, FREE_EXA: False, JINA: True}, order=(LOCAL, JINA),
@@ -285,7 +290,7 @@ async def test_target_status_through_fetch_chain_and_hooks(stub, monkeypatch, tm
     turn = replace(service.freeze_turn_hosted_tools(config), source_filter=True)
     answer = await service.run_hosted_tool("web_fetch", {"arguments": {"url": url}}, turn=turn, language=language)
     record = answer["record"]
-    assert requests[-1][0] == f"/status/{status}"
+    assert requests[-1][0] == ("/empty" if status == 200 else f"/status/{status}")
     assert [item["hook"] for item in hooks] == ["before_fetch", "after_fetch"]
     assert calls == ([] if status in (404, 410) else [JINA])
     if status == 500:
@@ -295,7 +300,14 @@ async def test_target_status_through_fetch_chain_and_hooks(stub, monkeypatch, tm
     if status in (404, 410):
         assert record["error_code"] == "fetch_target_unreadable"
         assert record["requested_url"] == url
-        assert record["content"] == record["error"] == (expected if len(url) > 1000 else expected + url)
+        if status == 404 and language == "en":
+            expected += f"http://public.example:{port}/diagnostic/webhooks/id/[redacted]"
+        elif status == 410:
+            expected += url
+        assert record["content"] == record["error"] == expected
+    elif status == 200:
+        assert record["error_code"] == expected
+        assert "HTTP 200" not in record["error"] and "HTTP 200" not in record["content"]
     else:
         assert expected in record["content"] and expected in record["error"]
         assert "404" not in record["error"]

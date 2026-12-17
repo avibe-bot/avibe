@@ -642,9 +642,11 @@ and `elapsed_ms`. Causes are closed categories: `loop` (including hop exhaustion
 (including unusable/rejected extraction), `timeout`, `dns`, or `policy`.
 The parent receives status before body reading so timeout/size aborts retain it.
 The diagnostic facts do not add record or attempt fields. On final failure,
-include the local page's HTTP status in the error text when available, not
-an API's status. If the full URL would exceed the 1,000-character error limit,
-keep it in `requested_url` rather than cutting it. Never log URL, host, query, cookie/digest, headers,
+include the local page's HTTP error status (4xx/5xx) in the error text, not
+an API's status or a 200 preceding an extraction failure. The echoed URL omits
+userinfo, query, and fragment and masks known credential paths. If it exceeds
+the 1,000-character error limit, omit it rather than cutting it. `requested_url`
+remains intact. Never log URL, host, query, cookie/digest, headers,
 exception prose or body content. For Exa MCP failures, `isError: true` plus the
 `Error fetching URL(s): <url>: <tag>` wrapper can supply a bounded terminal tag
 matching `CRAWL_[A-Z_]{1,40}` as `transport_cause`. Neither successful document
