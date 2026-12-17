@@ -2612,6 +2612,10 @@ private final class FakePushNotificationCenter: PushNotificationCentering {
         self.pending = pending
     }
 
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        .notDetermined
+    }
+
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
         delivered
     }
