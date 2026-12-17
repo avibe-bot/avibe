@@ -2987,9 +2987,7 @@ class Agent:
                 lambda: to_thread_joined(gate.run, call, decision.scratch), interruptible=False
             )
         elif (tool := tools.get(call.name)) is None:
-            result = agy_builtin_result(call.name, tools)
-            if result is None:
-                result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
+            result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
         else:
             # A side turn's call has no committed response, so no instance: it starts no job (F4).
             result = await self._execute(tool, call, None, _silent)

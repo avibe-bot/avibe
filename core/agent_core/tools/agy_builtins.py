@@ -30,17 +30,26 @@ def agy_builtin_result(name: str, available: Iterable[str]) -> ToolResult | None
         return ToolResult(
             (text(
                 'call_mcp_tool expects {"ServerName": string, "ToolName": string, "Arguments": object}. '
-                f"Available tools: {tool_names}."
+                f"ToolName is one of: {tool_names}."
             ),),
             is_error=True,
         )
     if name == "list_resources":
         return ToolResult((text("There are no readable MCP resources here. Use the available tools instead."),))
     if name == "read_resource":
-        return ToolResult((text("There is no readable MCP resource here. Use the available tools instead."),))
+        return ToolResult(
+            (text("There is no readable MCP resource here. Use the available tools instead."),),
+            is_error=True,
+        )
     if "bash" in names:
-        return ToolResult((text(
-            "Tasks are not managed through manage_task. Use bash with watch=true to run a background command; "
-            "it notifies you when it finishes."
-        ),))
-    return ToolResult((text("Tasks are not managed through manage_task. Use the available tools instead."),))
+        return ToolResult(
+            (text(
+                "Tasks are not managed through manage_task. Use bash with watch=true to run a background command; "
+                "it notifies you when it finishes."
+            ),),
+            is_error=True,
+        )
+    return ToolResult(
+        (text("Tasks are not managed through manage_task. Use the available tools instead."),),
+        is_error=True,
+    )
