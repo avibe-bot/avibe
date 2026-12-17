@@ -40,6 +40,7 @@ FUTURE = "2099-01-01T00:00:00.000Z"
 EMPTY = {
     "configured": False, "protected_count": 0, "can_reset": False,
     "reset_blocked_reason": None, "is_owner": True, "legacy": False,
+    "can_change": False, "change_blocked_reason": "no_protected_items", "staged_change_state": None,
 }
 READY = {**EMPTY, "configured": True, "can_reset": True}
 
@@ -110,6 +111,7 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     assert http("POST", "/api/vault/secrets", json=protected).status_code == 200
     assert status(http) == {
         **READY, "can_reset": False, "protected_count": 1, "reset_blocked_reason": "protected_items_exist",
+        "can_change": True, "change_blocked_reason": None,
     }
     refused(http, "vault_passkey_reset_protected_items_exist")
     assert http("DELETE", "/api/vault/secrets/REMOVE").status_code == 200
@@ -193,6 +195,7 @@ def test_every_protected_item_blocks_even_without_setup_or_factor(http, kind):
         insert_legacy_record(conn, name="KEEP", kind=kind, sealed=Sealed("opaque", "nonce", "wrap"))
     assert status(http) == {
         **EMPTY, "configured": True, "legacy": True, "protected_count": 1, "reset_blocked_reason": "protected_items_exist",
+        "change_blocked_reason": "factor_unavailable",
     }
     refused(http, "vault_passkey_reset_protected_items_exist")
 
@@ -221,7 +224,8 @@ def test_live_stage_or_commit_blocks_and_refusal_rolls_back_expired_purge(http, 
         if blocker != "stage":
             challenge(conn, blocker)
     before = snapshot()
-    assert status(http) == {**READY, "can_reset": False, "reset_blocked_reason": "conversion_in_flight"}
+    assert status(http) == {**READY, "can_reset": False, "reset_blocked_reason": "conversion_in_flight",
+                            "change_blocked_reason": "conversion_in_flight"}
     assert snapshot() == before
     refused(http, "vault_passkey_reset_conversion_in_flight")
 
@@ -328,7 +332,8 @@ def test_service_refuses_member_and_unbound_owner_cannot_reset_over_http(http, m
     monkeypatch.setattr(ui_server, "_is_direct_loopback_connection", lambda: False)
     monkeypatch.setattr(ui_server, "_is_trusted_docker_loopback_request", lambda: False)
     monkeypatch.setattr(ui_server, "_trusted_public_origin_local_request", lambda config: False)
-    assert status(http) == {**READY, "is_owner": False, "can_reset": False, "reset_blocked_reason": "not_owner"}
+    assert status(http) == {**READY, "is_owner": False, "can_reset": False, "reset_blocked_reason": "not_owner",
+                            "change_blocked_reason": "not_owner"}
     refused(http, "vault_secret_access_denied", status_code=403)
 
 

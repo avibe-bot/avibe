@@ -7246,6 +7246,42 @@ def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loo
         assert factor["disabled_at"] is None and factor["sign_count"] == 3
 
 
+def test_vault_passkey_change_replaces_live_policy_authority():
+    """AUTH-SETUP-960: a fresh policy challenge accepts only the new credential after live rotation."""
+    import base64
+
+    from storage import vault_policy, vault_service
+    from storage.vault_crypto import Sealed
+    from tests.vault_passkey_change_helpers import PasskeyChange
+    from vibe import api
+
+    flow = PasskeyChange()
+    with api._vault_engine().begin() as conn:
+        vault_service.create_secret(
+            conn, name="CONFIRM_KEY", kind="keypair", signer_kind="local", policy={"always_ask": True},
+            sealed=Sealed("synthetic", "nonce", "wrap"), public_meta={"signing_public_key": {
+                "curve": "secp256k1", "public_key": "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            }},
+        )
+    flow.post("commit", flow.stage(flow.authorize(flow.begin())))
+    assert flow.status()["protected_count"] == 1
+    path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
+    context = flow.post(path + "/challenge", {"always_ask": False})["context"]
+    factor, = context["factors"]
+    assert factor["credentialId"] == flow.new.credential_id_b64
+
+    def lower(credential, status):
+        authorization = credential.assertion_authz(
+            challenge_id=context["challengeId"], factor_id=factor["factorId"], sign_count=3,
+            challenge_b64=base64.b64encode(vault_policy.challenge_bytes(context)).decode(),
+            user_handle=flow.handle,
+        )
+        return flow.post(path, {"context": context, "authorization": authorization}, status)
+
+    assert lower(flow.old, 403)["code"] == "vault_policy_authz_invalid"
+    assert lower(flow.new, 200)["secret"]["policy"]["always_ask"] is False
+
+
 def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, tmp_path):
     """AUTH-SETUP-950: only explicit Owner reset forgets setup; replacement proof works.
 

@@ -4381,6 +4381,8 @@ def complete_vault_standard_reveal(
 
 
 def _vault_standard_upgrade_api_error(exc) -> VaultApiError:
+    if exc.code == "vault_standard_upgrade_passkey_change_in_flight":
+        return VaultApiError(str(exc), code="passkey_change_in_flight", status=409, message_key="vault.policy.factor_unavailable")
     return VaultApiError(
         str(exc),
         code=exc.code,
@@ -4966,6 +4968,32 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
+def change_vault_passkey(
+    action: str, payload: Any, *, origin: str, vault_host: str, user_context: Any = None,
+) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+        context = _vault_webauthn_context(origin)
+        with _vault_engine().begin() as conn:
+            result = vault_service.change_vault_passkey(
+                conn, action, payload, origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
+                load_binding_key=_load_or_create_vault_daemon_binding_key, user_context=user_context,
+            )
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    except vault_service.VaultPasskeyChangeError as exc:
+        # Refusal rolls back the entire attempt. Retire an expired slot even on refusal.
+        with _vault_engine().begin() as conn:
+            vault_service.purge_expired_passkey_change(conn)
+        key = "vault.standard_reveal.authz_invalid" if exc.status == 403 else "vault.policy.factor_unavailable"
+        raise VaultApiError(str(exc), code=exc.reason, status=exc.status, message_key=key) from exc
+    if action == "commit":
+        _publish_vaults_updated(scope="setup")
+    return result
+
+
 def reset_vault_passkey(payload: Any = None, *, user_context: Any = None) -> dict:
     from storage import vault_service
 
@@ -4975,6 +5003,10 @@ def reset_vault_passkey(payload: Any = None, *, user_context: Any = None) -> dic
         with _vault_engine().begin() as conn:
             result = vault_service.reset_vault_passkey(conn, user_context=user_context)
     except vault_service.VaultPasskeyResetError as exc:
+        with _vault_engine().begin() as conn:
+            vault_service.purge_expired_passkey_change(conn)
+        if exc.reason == "passkey_change_in_flight":
+            raise VaultApiError(str(exc), code=exc.reason, status=409, message_key="vault.policy.factor_unavailable") from exc
         code = "vault_passkey_not_configured" if exc.reason == "not_configured" else f"vault_passkey_reset_{exc.reason}"
         raise VaultApiError(str(exc), code=code, status=409, message_key=f"vault.passkey_reset.{exc.reason}") from exc
     except vault_service.InvalidRequestError as exc:

@@ -15,6 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+_ROTATION_PIN = "2210a6e1e31de20a5212fb97a8cb29058ff456fb9856e43b3978d0fd7a574a33"
 _TYPES = ("p2pkh", "p2wpkh", "p2tr")
 _PIN_KEYS = {"schema", "algorithm", "sandboxOrigin", "sandboxVersion", "buildHash", "resources", "manifestHash"}
 _SUPPORT_KEYS = {"ordinary_input_types", "hd_input_types", "ecdsa_return_types"}
@@ -72,10 +73,16 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
         "hd_input_types": _TYPES,
         "ecdsa_return_types": _TYPES,
     }),
+    _ROTATION_PIN: MappingProxyType({
+        "ordinary_input_types": _TYPES,
+        "hd_input_types": _TYPES,
+        "ecdsa_return_types": _TYPES,
+    }),
 })
 
-# Only the reviewed 7f90ab8f sandbox supports Protected TOTP reveal; match the full canonical pin ID.
+PASSKEY_CHANGE_PIN_IDS: frozenset[str] = frozenset({_ROTATION_PIN})
 TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset({
+    _ROTATION_PIN,
     "d0f87242c7d3e08c59dca829ddd6d3c666579bfdb36d90f85327ced2cde45f90",
 })
 
@@ -89,6 +96,7 @@ class PinSupport:
     hd_input_types: tuple[str, ...]
     ecdsa_return_types: tuple[str, ...]
     totp_reveal: bool = False
+    passkey_change: bool = False
 
     @property
     def cohort(self) -> dict[str, str]:
@@ -169,6 +177,7 @@ def support_for_pin(pin: Any) -> PinSupport | None:
         pin["buildHash"],
         pin["manifestHash"],
         totp_reveal=pin_id in TOTP_REVEAL_PIN_IDS,
+        passkey_change=pin_id in PASSKEY_CHANGE_PIN_IDS,
         **value,
     )
 
@@ -180,3 +189,8 @@ def current_support() -> PinSupport | None:
 def supports_totp_reveal() -> bool:
     support = current_support()
     return bool(support and support.totp_reveal)
+
+
+def supports_passkey_change() -> bool:
+    support = current_support()
+    return bool(support and support.passkey_change)
