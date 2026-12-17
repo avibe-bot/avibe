@@ -4,7 +4,7 @@ import clsx from 'clsx';
 
 import { annotationTitleKey, type AnnotationView } from '../../lib/annotationView';
 import { SIDE_ATTRIBUTE } from '../../lib/transcriptMotion';
-import { AGENT_BUBBLE, USER_BUBBLE } from './chatBubble';
+import { agentBubble, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
 
 // A Show Page annotation, in chat. Both directions are the same message type —
@@ -107,7 +107,7 @@ export const AnnotationMessage: React.FC<AnnotationMessageProps> = ({
           )}
         </div>
         {/* Rule 03: the bubble is the column's existing bubble, not a new shape. */}
-        <div className={fromUser ? USER_BUBBLE : AGENT_BUBBLE} style={bodyStyle}>
+        <div className={fromUser ? USER_BUBBLE : agentBubble()} style={bodyStyle}>
           {quoteNode}
           {body}
           {attachments}

@@ -34,6 +34,21 @@
   display: none;
 }
 
+/* Tailwind's opacity utilities fall back to opaque mint without color-mix(). */
+@supports not (color: color-mix(in srgb, red, transparent)) {
+  .android-compat-agent-tint {
+    background-color: rgba(var(--mint-rgb), 0.09);
+    border-color: rgba(var(--mint-rgb), 0.25);
+  }
+
+  @media (hover: hover) {
+    button.android-compat-agent-tint:hover {
+      background-color: rgba(var(--mint-rgb), 0.14);
+      border-color: rgba(var(--mint-rgb), 0.45);
+    }
+  }
+}
+
 /* iOS visual-viewport height (px), kept in sync by useViewportHeightVar. Consumed
    ONLY by the md+ chat (iPad / landscape), whose desktop layout can't use the
    mobile body-lock; the mobile shell + chat use the static --app-shell-h instead.
@@ -640,6 +655,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --illustration-card-border: #ffffff1c;
 
   --mint: #5bffa0;
+  --mint-rgb: 91, 255, 160;
   --route-manual: #8bb4ff;
   --mint-soft: rgba(91, 255, 160, 0.16);
   --surface-mint: color-mix(in srgb, var(--mint) 8%, var(--surface));
@@ -870,6 +886,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --illustration-card-border: #08081212;
 
     --mint: #10b981;
+    --mint-rgb: 16, 185, 129;
     --route-manual: #245bcd;
     --mint-soft: rgba(16, 185, 129, 0.14);
     --surface-mint: color-mix(in srgb, var(--mint) 7%, var(--surface));
@@ -1051,6 +1068,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --illustration-card-border: #08081212;
 
   --mint: #10b981;
+  --mint-rgb: 16, 185, 129;
   --route-manual: #245bcd;
   --mint-soft: rgba(16, 185, 129, 0.14);
   --surface-mint: color-mix(in srgb, var(--mint) 7%, var(--surface));

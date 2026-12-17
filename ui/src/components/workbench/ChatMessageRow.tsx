@@ -27,7 +27,7 @@ import { FailureResetConversation } from './FailureResetConversation';
 import { WorkspaceNoticeActions } from './WorkspaceNoticeActions';
 import { workspaceNoticeSource } from '../../lib/workspaceNoticeSource';
 import { FailureNextStep } from './FailureNextStep';
-import { AGENT_BUBBLE, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
+import { agentBubble, agentBubbleTint, SYSTEM_BUBBLE, USER_BUBBLE } from './chatBubble';
 import { RoleAvatar } from './RoleAvatar';
 import { HARNESS_GROUP_RAIL, HarnessGroup, HarnessGroupCollapse } from './HarnessGroup';
 import { SenderHead } from './SenderHead';
@@ -176,12 +176,12 @@ export const ThinkingBubble: React.FC<{
             onClick={onShowActivity}
             aria-label={t('chat.agentActivity.enable')}
             title={t('chat.agentActivity.enable')}
-            className="w-fit cursor-pointer rounded-2xl rounded-tl-md border border-mint/25 bg-mint/[0.09] px-3.5 py-2.5 transition-colors hover:border-mint/45 hover:bg-mint/[0.14]"
+            className={clsx('w-fit cursor-pointer rounded-2xl rounded-tl-md border px-3.5 py-2.5 transition-colors hover:border-mint/45 hover:bg-mint/[0.14]', agentBubbleTint())}
           >
             {dots}
           </button>
         ) : (
-          <div className="w-fit rounded-2xl rounded-tl-md border border-mint/25 bg-mint/[0.09] px-3.5 py-2.5">
+          <div className={clsx('w-fit rounded-2xl rounded-tl-md border px-3.5 py-2.5', agentBubbleTint())}>
             {dots}
           </div>
         )}
@@ -821,7 +821,7 @@ const MessageRowInner = memo(function MessageRowInner({
         )}
       </div>
       {bodyNode || attachmentsNode ? (
-        <div className={isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE} style={messageFontStyle}>
+        <div className={isAgent ? agentBubble() : SYSTEM_BUBBLE} style={messageFontStyle}>
           {bodyNode}
           {attachmentsNode}
         </div>

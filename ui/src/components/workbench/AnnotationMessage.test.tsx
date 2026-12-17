@@ -2,13 +2,15 @@ import { createInstance } from 'i18next';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import type { AnnotationView } from '../../lib/annotationView';
 import { AnnotationMessage } from './AnnotationMessage';
-import { AGENT_BUBBLE, USER_BUBBLE } from './chatBubble';
+import { agentBubble, USER_BUBBLE } from './chatBubble';
+
+afterEach(() => vi.unstubAllGlobals());
 
 const instance = (lng: 'en' | 'zh') => {
   const i18n = createInstance();
@@ -69,7 +71,16 @@ describe('AnnotationMessage', () => {
     // match, so this stays an assertion about the WHOLE class string.
     const asAttr = (cls: string) => cls.replaceAll('&', '&amp;');
     expect(render(USER)).toContain(asAttr(USER_BUBBLE));
-    expect(render(AGENT)).toContain(asAttr(AGENT_BUBBLE));
+    expect(render(AGENT)).toContain(asAttr(agentBubble()));
+  });
+
+  it('applies the legacy tint only to agent annotations in Android compatibility mode', () => {
+    const legacyTint = 'android-compat-agent-tint';
+    for (const userAgent of ['AvibeAndroidCompat/1', 'AvibeIOS/1', 'Mozilla/5.0']) {
+      vi.stubGlobal('navigator', { userAgent });
+      expect(render(AGENT).includes(legacyTint)).toBe(userAgent === 'AvibeAndroidCompat/1');
+      expect(render(USER)).not.toContain(legacyTint);
+    }
   });
 
   // Rule 04: quoted only when the anchor carried copy the reader can find.

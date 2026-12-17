@@ -1,3 +1,5 @@
+import { isAndroidCompatibility } from '../../lib/native';
+
 // The two message-bubble shapes the chat column draws, in one place.
 //
 // The annotation card's rule 03 says its bubble IS the existing
@@ -20,8 +22,16 @@ const BUBBLE_LEFT = `${BUBBLE_BASE} rounded-tl-md`;
 /** Right-aligned neutral bubble — the user's own words. */
 export const USER_BUBBLE = `${BUBBLE_RIGHT} border-border-strong bg-foreground/[0.06]`;
 
+/** The agent tint is shared by replies, annotations, and the thinking indicator. */
+export function agentBubbleTint(): string {
+  const tint = 'border-mint/25 bg-mint/[0.09]';
+  return isAndroidCompatibility() ? `${tint} android-compat-agent-tint` : tint;
+}
+
 /** Left-aligned mint bubble — the agent's own words. */
-export const AGENT_BUBBLE = `${BUBBLE_LEFT} border-mint/25 bg-mint/[0.09]`;
+export function agentBubble(): string {
+  return `${BUBBLE_LEFT} ${agentBubbleTint()}`;
+}
 
 /** Left-aligned neutral bubble — a system row, quieter than the agent's. */
 export const SYSTEM_BUBBLE = `${BUBBLE_LEFT} border-border bg-foreground/[0.03]`;
