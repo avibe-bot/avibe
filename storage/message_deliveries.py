@@ -645,13 +645,22 @@ def _next_segment_rows(
     before the receipt lands. Queued P3 work must not steal that slot.
     """
     urgent, ordinary = [], []
+    fence = None
     with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
         for candidate in rows.mappings():
             row = dict(candidate)
-            if row["state"] != "queued":
-                if not urgent and (not ordinary or (row["priority"] == "p1" and _person_to_bot(conn, row))):
+            if row["state"] != "queued" and fence is None:
+                if urgent:
+                    break
+                if not ordinary:
                     return [row]
-                break
+                fence = row
+            if fence is not None:
+                # Look past the fence only to reserve the next slot, never
+                # to claim it. A different sender's earlier write may settle last.
+                if row["priority"] == "p1" and (row["state"] == "queued" or _person_to_bot(conn, row)):
+                    return [fence]
+                continue
             if row["priority"] == "p1":
                 if can_start_carried_batch(conn, session_id, [row]):
                     if head_only:
@@ -2608,12 +2617,23 @@ def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any
     return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
 
 
+def queued_head_id(session_id: str | ColumnElement[str]) -> ColumnElement[str]:
+    """Observe the same head in the idle scan and the cross-Session outage gate.
+
+    Both probes use Session/state FIFO order, without sorting live work.
+    """
+    c = message_deliveries.c
+    head = (
+        select(c.id).where(c.session_id == session_id, c.state == "queued")
+        .order_by(c.submitted_at, c.id).limit(1).correlate_except(message_deliveries)
+    )
+    return func.coalesce(head.where(c.priority == "p1").scalar_subquery(), head.scalar_subquery())
+
+
 def _session_outage_queue_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
     row = conn.execute(select(
         message_deliveries.c.id, message_deliveries.c.session_id, message_deliveries.c.delivery_history_json,
-    ).where(
-        message_deliveries.c.session_id == session_id, message_deliveries.c.state == "queued",
-    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1)).mappings().first()
+    ).where(message_deliveries.c.id == queued_head_id(session_id))).mappings().first()
     return dict(row) if row is not None else None
 
 

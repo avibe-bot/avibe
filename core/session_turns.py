@@ -8331,7 +8331,10 @@ class SessionTurnManager:
                                 receipt["requires_explicit_retry"] = True
                             # Stop ends the Turn, not a person's unwritten input.
                             # Keep the batch's immediate successor wake below.
-                            stopped_person = settled_by == SETTLED_BY_STOPPED and delivery_store.person_input(conn, initial)
+                            stopped_person = (
+                                settled_by == SETTLED_BY_STOPPED and receipt.get("retire_input") is not True
+                                and delivery_store.person_input(conn, initial)
+                            )
                             retire_unwritten = str(initial["id"]) in forced_retire_ids and not stopped_person
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
@@ -10526,22 +10529,7 @@ class SessionTurnManager:
                     delivery_store.live_turn_predicate(),
                 )
             )
-            queued_head = (
-                select(delivery_rows.c.id)
-                .where(
-                    delivery_rows.c.session_id == queued_sessions.c.session_id,
-                    delivery_rows.c.state == "queued",
-                )
-                .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
-                .limit(1)
-                .correlate(queued_sessions)
-            )
-            # Both probes stream from the Session/state FIFO index. Don't
-            # sort all waiting work or observe a P3 the claim will reject.
-            head_id = func.coalesce(
-                queued_head.where(delivery_rows.c.priority == "p1").scalar_subquery(),
-                queued_head.scalar_subquery(),
-            )
+            head_id = delivery_store.queued_head_id(queued_sessions.c.session_id)
             open_query = (
                 select(
                     queued_sessions.c.session_id,

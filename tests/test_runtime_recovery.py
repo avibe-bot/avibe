@@ -1248,6 +1248,22 @@ def _held_for_explicit_retry(conn, delivery_id: str) -> None:
     )
 
 
+def test_held_person_does_not_pin_an_unobservable_older_outage_head(tmp_path):
+    """A route must not wait on work hidden by the Session's P1 retry hold."""
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        _session(conn, "ses_main")
+        _delivery(conn, "a-older", "ses_main", now="2026-01-01T00:00:00Z")
+        _delivery(conn, "b-person", "ses_main", now="2026-01-01T00:00:01Z")
+        table = delivery_store.message_deliveries
+        conn.execute(update(table).where(table.c.id == "b-person").values(priority="p1"))
+        _held_for_explicit_retry(conn, "b-person")
+        older = delivery_store.get_delivery(conn, "a-older")
+        assert not delivery_store.is_session_outage_head(conn, older)
+        assert delivery_store.outage_hold_needs_external_input(conn, older)
+    engine.dispose()
+
+
 @pytest.mark.anyio
 async def test_a_head_held_for_explicit_retry_is_left_to_its_owner(tmp_path: Path, monkeypatch) -> None:
     """A queued head that only its owner's explicit retry can start is not recovery work.

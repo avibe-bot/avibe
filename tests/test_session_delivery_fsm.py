@@ -3961,7 +3961,7 @@ async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery"])
+@pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
 async def test_refused_bot_input_starts_before_older_harness_work(managers, order):
     """MESSAGE-DELIVERY-339: a Turn ending during the steer can't give the next slot away."""
     manager, _, engine, _, starts = managers
@@ -3976,6 +3976,13 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
         session_id="ses_main", priority="p3", source="harness", author="harness", content="scheduled",
     ), context=_context("ses_main"))
 
+    if order == "intervening_fence":
+        manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+        fence = await manager.deliver(DeliveryRequest(
+            session_id="ses_main", priority="p1", source="harness", content="uncertain",
+        ), context=_context("ses_main"))
+        assert fence.state == "reconciling_steer"
+
     async def refuse(backend, request):
         if order == "terminal_first":
             assert await manager.terminalize_turn(first.turn_id)
@@ -3985,7 +3992,11 @@ async def test_refused_bot_input_starts_before_older_harness_work(managers, orde
     person = await manager.deliver(DeliveryRequest(
         session_id="ses_main", priority="p1", content="please check",
     ), context=_context("ses_main"))
-    if order != "terminal_first":
+    if order == "intervening_fence":
+        assert await manager.terminalize_turn(first.turn_id)
+        assert starts == [(first.turn_id, "first")]
+        await manager._finish_steer(fence.delivery_id, steer_result(SteerOutcome.REFUSED), context=None)
+    elif order != "terminal_first":
         with engine.connect() as conn:
             assert delivery_store.ordering_head(conn, "ses_main")["id"] == person.delivery_id
             assert delivery_store.list_queued(conn, "ses_main")[0]["id"] == person.delivery_id
@@ -5919,14 +5930,15 @@ def test_a_prewrite_failure_notice_settles_its_turn_as_unwritten(
     assert (turn["state"], turn["terminal_outcome"]) == ("terminal", "not_written")
 
 
-@pytest.mark.parametrize("with_terminal_commit", [True, False])
+@pytest.mark.parametrize("with_terminal_commit, stopped", [(True, False), (False, False), (False, True)])
 def test_an_input_the_user_was_told_to_resend_is_retired_when_its_runner_is_cancelled(
     managers,
     monkeypatch,
     with_terminal_commit,
+    stopped,
 ) -> None:
     """A chat app's notice told the user to send the message again, then the runner was
-    cancelled (a shutdown) before the Turn settled. The input is retired all the same:
+    cancelled (Stop or shutdown) before the Turn settled. The input is retired all the same:
     left for restart to replay, it could run twice."""
     manager, _other, engine, _engine_b, _starts = managers
     manager._run = SessionTurnManager._run.__get__(manager, SessionTurnManager)
@@ -5959,7 +5971,12 @@ def test_an_input_the_user_was_told_to_resend_is_retired_when_its_runner_is_canc
             dispatch_text="hello",
         )
 
+    capture_successor = _other._run
+
     async def told_then_cancelled(_controller, context, *_args, **_kwargs):
+        if stopped:
+            manager.in_flight["ses_fsm"].cancel_settled_by = SETTLED_BY_STOPPED
+            manager._run = capture_successor
         set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
         mark_prewrite_input_retired(context, "agent_unavailable")
         if with_terminal_commit:
