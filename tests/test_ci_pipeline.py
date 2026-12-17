@@ -749,11 +749,11 @@ def test_ios_gate_selects_only_the_pinned_simulator(tmp_path: Path, inventory: s
         (index, step) for index, step in enumerate(steps)
         if step.get("name") == "Select the pinned iPhone 18 Pro / iOS 27.2 simulator"
     )
-    assert steps[selection_index + 1]['name'] == 'Request early simulator boot'
+    assert steps[selection_index + 1]['name'] == 'Build both simulator test schemes once'
     boot_index = next(i for i, step in enumerate(steps) if step.get('name') == 'Boot the pinned simulator')
     boot = steps[boot_index]
     assert 'if' not in boot and not boot.get('continue-on-error')
-    assert boot["run"] == 'xcrun simctl bootstatus "$SIMULATOR_ID" -b'
+    assert boot["run"].splitlines()[-1] == 'xcrun simctl bootstatus "$SIMULATOR_ID" -b'
     after_boot = steps[boot_index + 1:]
     assert after_boot[0]['id'] == 'prepare'
     assert 'python3 -m ios.scripts.method_gate prepare' in after_boot[0]['run']
@@ -797,9 +797,15 @@ def test_ios_gate_selects_only_the_pinned_simulator(tmp_path: Path, inventory: s
         assert f"No available iPhone 18 Pro simulator for {pinned}" in result.stderr
 
 
-def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention() -> None:
+@pytest.mark.parametrize(("workflow_name", "cache_action"), [
+    ("ios-gate", "actions/cache"),
+    ("ios-optional-pr", "actions/cache/restore"),
+])
+def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention(
+    workflow_name: str, cache_action: str,
+) -> None:
     workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/ios-gate.yml").read_text(encoding="utf-8")
+        (ROOT / f".github/workflows/{workflow_name}.yml").read_text(encoding="utf-8")
     )
     assert workflow["permissions"] == {"contents": "read"}
     assert "permissions" not in workflow["jobs"]["gate-build"]
@@ -808,11 +814,11 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     build_steps = workflow["jobs"]["gate-build"]["steps"]
     cache_steps = [
         (index, step) for index, step in enumerate(build_steps)
-        if step.get("uses", "").startswith("actions/cache@")
+        if step.get("uses", "").startswith("actions/cache")
     ]
     assert len(cache_steps) == 1
     cache_index, cache_step = cache_steps[0]
-    assert cache_step["uses"] == "actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+    assert cache_step["uses"] == f"{cache_action}@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
     assert cache_step["with"] == {
         "path": "ios/Avibe/IrohLib",
         "key": "ios-iroh-app-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packaging/iroh-apple/release.json') }}",
@@ -832,11 +838,12 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     build_licenses_index = step_index(build_steps, "Generate the App's license notices")
     build_verify_mobile_ui_index = step_index(build_steps, "Verify bundled mobile UI")
     build_select_index = step_index(build_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
-    build_early_boot_index = step_index(build_steps, "Request early simulator boot")
     build_schemes_index = step_index(build_steps, "Build both simulator test schemes once")
     build_boot_index = step_index(build_steps, "Boot the pinned simulator")
 
     assert cache_index + 1 == prepare_index
+    assert "if" not in build_steps[prepare_index]
+    assert build_steps[prepare_index]["run"] == "python3 ios/scripts/prepare_iroh_app.py stage --staging ios/Avibe/IrohLib"
     assert (
         prepare_index
         < build_setup_node_index
@@ -845,13 +852,19 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
         < build_verify_mobile_ui_index
         < build_select_index
     )
-    assert build_select_index + 1 == build_early_boot_index
-    assert build_early_boot_index < build_schemes_index < build_boot_index
+    assert build_select_index + 1 == build_schemes_index
+    assert build_schemes_index + 1 == build_boot_index
+    build = build_steps[build_schemes_index]["run"]
+    assert '-destination "platform=iOS Simulator,id=$SIMULATOR_ID"' in build
+    assert "COMPILER_INDEX_STORE_ENABLE=NO" in build and "build-for-testing" in build
+    assert "verify_iroh_app_product.sh" not in yaml.safe_dump(build_steps)
+    assert "method_gate prepare" in build_steps[build_boot_index + 1]["run"]
+    upload, = [step for step in build_steps if step.get("id") == "products"]
+    assert upload["with"]["compression-level"] == 0
 
     shard_steps = workflow["jobs"]["gate-shard"]["steps"]
     shard_toolchain_index = step_index(shard_steps, "Check pinned Xcode toolchain")
     shard_select_index = step_index(shard_steps, "Select the pinned iPhone 18 Pro / iOS 27.2 simulator")
-    shard_early_boot_index = step_index(shard_steps, "Request early simulator boot")
     shard_download_products = step_index(shard_steps, "Download prebuilt test products and gate plan")
     shard_inspect_node = step_index(shard_steps, "Inspect shard Node fixture requirement")
     shard_download_node = step_index(shard_steps, "Download sealed pinned Node fixture bundle (consumer shard only)")
@@ -859,55 +872,34 @@ def test_ios_gate_caches_verified_iroh_and_avoids_simulator_boot_io_contention()
     assert shard_steps[shard_setup_node_index]["uses"].startswith("actions/setup-node@")
     assert shard_steps[shard_setup_node_index]["with"]["node-version"] == "26.13.1"
     shard_install_ui_index = step_index(shard_steps, "Install UI dependencies (consumer shard fallback only)")
-    shard_fallback_early_boot_index = step_index(
-        shard_steps, "Request early simulator boot (consumer shard fallback only)",
-    )
     shard_boot_index = step_index(shard_steps, "Boot the pinned simulator")
 
     assert (
         shard_toolchain_index
-        < shard_select_index
-        < shard_early_boot_index
         < shard_download_products
         < shard_inspect_node
         < shard_download_node
         < shard_setup_node_index
         < shard_install_ui_index
-        < shard_fallback_early_boot_index
+        < shard_select_index
         < shard_boot_index
     )
-    assert shard_select_index + 1 == shard_early_boot_index
-    assert shard_install_ui_index + 1 == shard_fallback_early_boot_index
-    assert shard_fallback_early_boot_index + 1 == shard_boot_index
+    assert shard_steps[shard_download_node]["if"] == "steps.shard_node.outputs.mode == 'artifact'"
+    for index in (shard_setup_node_index, shard_install_ui_index):
+        assert shard_steps[index]["if"] == "steps.shard_node.outputs.mode == 'setup'"
+    assert shard_steps[shard_install_ui_index]["run"] == "npm ci"
+    assert "method_gate collect" in shard_steps[shard_boot_index + 1]["run"]
 
-    early_boot = shard_steps[shard_early_boot_index]
-    fallback_boot = shard_steps[shard_fallback_early_boot_index]
-    boot_step = shard_steps[shard_boot_index]
-    assert early_boot.get("id") == "early_boot"
-    assert early_boot["if"].strip() == (
-        "needs.gate-build.outputs.node_fixture != '' || "
-        "(needs.gate-build.outputs.node_fixture_shards != '' && "
-        "!contains(fromJSON(needs.gate-build.outputs.node_fixture_shards), matrix.shard))"
-    )
-    assert fallback_boot["if"] == "steps.early_boot.outcome == 'skipped'"
-    expected_early_boot_cmd = 'xcrun simctl boot "$SIMULATOR_ID" || echo "Early boot did not start; checking readiness below."'
-    assert early_boot["run"] == expected_early_boot_cmd
-    assert fallback_boot["run"] == expected_early_boot_cmd
-    assert "if" not in boot_step and not boot_step.get("continue-on-error")
-    assert boot_step["run"] == 'xcrun simctl bootstatus "$SIMULATOR_ID" -b'
-
-    # Verify the early-boot gating truth table: normal/artifact/non-consumer shards overlap
-    # simulator boot with artifact download & inspection; fallback shards defer until after npm ci.
-    def eval_early_boot(node_fixture: str, node_fixture_shards: str, shard: int) -> bool:
-        return bool(node_fixture) or (
-            bool(node_fixture_shards) and shard not in json.loads(node_fixture_shards)
-        )
-
-    assert eval_early_boot("", "[]", 0) is True
-    assert eval_early_boot("12345", "[2]", 2) is True
-    assert eval_early_boot("", "[2]", 0) is True
-    assert eval_early_boot("", "[2]", 2) is False
-    assert eval_early_boot("", "", 0) is False
+    for steps, boot_index in ((build_steps, build_boot_index), (shard_steps, shard_boot_index)):
+        checkout, = [step for step in steps if step.get("uses", "").startswith("actions/checkout@")]
+        assert checkout["with"] == {"ref": "${{ needs.prepare.outputs.source_sha }}", "fetch-depth": 1}
+        assert not any("simctl boot" in step.get("run", "") for step in steps[:boot_index])
+        boot = steps[boot_index]
+        assert "if" not in boot and not boot.get("continue-on-error")
+        assert boot["run"].splitlines() == [
+            'xcrun simctl boot "$SIMULATOR_ID" || echo "Checking simulator readiness below."',
+            'xcrun simctl bootstatus "$SIMULATOR_ID" -b',
+        ]
 
 
 @pytest.mark.parametrize("pin_state", ["pending", "published"])
