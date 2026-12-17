@@ -1409,7 +1409,12 @@ def test_retirement_ends_a_ready_stream_and_withholds_a_late_snapshot(account_so
         assert connection.id not in state.service._connections
 
 
-def test_snapshot_refreshes_before_request_and_refuses_stale_authority_at_delivery(account_socket):
+@pytest.mark.parametrize(("outcome", "error_code"), [
+    (None, None),
+    ((403, "access_denied"), "invalid_link"),
+    ((503, "authorization_unavailable"), "authorization_unavailable"),
+], ids=["allowed", "denied", "unavailable"])
+def test_snapshot_refreshes_stale_authority_before_request_and_delivery(account_socket, outcome, error_code):
     state = account_socket
     with _connect_http(state) as stream:
         client = _NoiseClient(stream, state.key)
@@ -1418,7 +1423,9 @@ def test_snapshot_refreshes_before_request_and_refuses_stale_authority_at_delive
         admission = connection.admission
 
         def expire_grant():
-            connection.admission = replace(admission, account=replace(admission.account, checked_at=-1e9))
+            current = connection.admission
+            stale_at = time.monotonic() - browser_channel.ACCOUNT_OPERATION_MAX_AGE - 1
+            connection.admission = replace(current, account=replace(current.account, checked_at=stale_at))
 
         async def call_snapshot():
             return await _snapshot_call(state, caller, hold_id)
@@ -1427,12 +1434,40 @@ def test_snapshot_refreshes_before_request_and_refuses_stale_authority_at_delive
         pending = state.client.portal.start_task_soon(call_snapshot)
         read = client.receive()
         assert state.authorization_reads == 3
-        assert connection.admission.account.checked_at > admission.account.checked_at
+        assert connection.admission.account is not admission.account
         state.client.portal.call(expire_grant)
-        client.send(_snapshot_reply(read, "ok", snapshot="must not escape after expiry"))
-        with pytest.raises(MobileError, match="authorization_unavailable"):
-            pending.result(timeout=4)
+        state.outcome = outcome
+        client.send(_snapshot_reply(read, "ok", snapshot="fixture snapshot"))
+        if error_code is None:
+            assert pending.result(timeout=4)["snapshot"] == "fixture snapshot"
+        else:
+            with pytest.raises(MobileError, match=error_code):
+                pending.result(timeout=4)
+        assert state.authorization_reads == 4
         assert connection.snapshot is None
+
+
+def test_snapshot_delivery_refresh_obeys_the_snapshot_deadline(account_socket, monkeypatch):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        monkeypatch.setattr(browser_channel, "SNAPSHOT_TIMEOUT", 2.0)
+        state.refresh_gate = threading.Event()
+        try:
+            pending = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            read = client.receive()
+            admission = connection.admission
+            stale = replace(admission.account, checked_at=time.monotonic() - browser_channel.ACCOUNT_OPERATION_MAX_AGE - 1)
+            state.client.portal.call(setattr, connection, "admission", replace(admission, account=stale))
+            client.send(_snapshot_reply(read, "ok", snapshot="fixture snapshot"))
+            assert state.refresh_started.wait(3)
+            with pytest.raises(MobileError, match="operation_timeout"):
+                pending.result(timeout=3)
+            assert connection.snapshot is None
+        finally:
+            state.refresh_gate.set()
 
 
 @pytest.mark.parametrize("end", ["take-back", "turn-finish", "disconnect", "wait", "timeout"])

@@ -9,9 +9,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
-from sqlalchemy import case, func, insert, select, update
+from sqlalchemy import bindparam, case, func, insert, select, text, update
+from sqlalchemy.engine import Connection, CursorResult
 
 from storage.agent_session_rows import reserve_write_lock
+from storage.db import try_read_index
+from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
 from storage.models import agent_runs, agent_sessions, command_failure_incidents, run_definitions
 from storage.pagination import PageRequest, PageResult
 
@@ -23,6 +26,33 @@ def _background():
     from storage import background
 
     return background
+
+
+def _unreleased_job_watch_rows(conn: Connection, job_ids: list[str] | None = None) -> CursorResult[Any]:
+    # Even with identical WHERE terms, SQLite can prefer the broad type_enabled
+    # index and a sort. Pin the small partial index, except on pre-0121 readers.
+    def read(hint: str) -> CursorResult[Any]:
+        source = f"FROM run_definitions {hint} WHERE {UNRELEASED_JOB_WATCH_PREDICATE}"
+        if job_ids is None:
+            return conn.execute(text(
+                "SELECT id, enabled, deleted_at, metadata_json, "
+                "(SELECT status FROM agent_sessions WHERE id = run_definitions.session_id LIMIT 1) AS session_status "
+                f"{source} ORDER BY created_at, id"
+            ))
+        job_id = (
+            "CASE WHEN json_valid(metadata_json) = 1 "
+            "THEN json_extract(metadata_json, '$.watch_target.job_id') END"
+        )
+        return conn.execute(
+            text(f"SELECT {job_id} {source} AND ({job_id}) IN :job_ids").bindparams(
+                bindparam("job_ids", expanding=True)
+            ),
+            {"job_ids": job_ids},
+        )
+
+    with try_read_index(UNRELEASED_JOB_WATCH_INDEX):
+        return read(f"INDEXED BY {UNRELEASED_JOB_WATCH_INDEX}")
+    return read("")
 
 
 class _BackgroundDefinitionsMixin:
@@ -439,28 +469,9 @@ class _BackgroundDefinitionsMixin:
         """
         bg = _background()
 
-        session_status = (
-            select(agent_sessions.c.status)
-            .where(agent_sessions.c.id == run_definitions.c.session_id)
-            .limit(1)
-            .scalar_subquery()
-        )
-        stmt = (
-            select(
-                run_definitions.c.id,
-                run_definitions.c.enabled,
-                run_definitions.c.deleted_at,
-                run_definitions.c.metadata_json,
-                session_status.label("session_status"),
-            )
-            .where(run_definitions.c.definition_type == "watch")
-            .where(bg._watch_target_sql("kind") == bg.WATCH_TARGET_KIND_JOB)
-            .where(bg._watch_target_sql("released_at").is_(None))
-            .order_by(run_definitions.c.created_at, run_definitions.c.id)
-        )
         targets: list[dict[str, Any]] = []
         with self.engine.connect() as conn:
-            for row in conn.execute(stmt).mappings():
+            for row in _unreleased_job_watch_rows(conn).mappings():
                 target = bg.watch_job_target(bg._json_loads(row["metadata_json"], {}))
                 if target is None:
                     continue
@@ -482,16 +493,8 @@ class _BackgroundDefinitionsMixin:
 
     def unsettled_job_watches(self, job_ids: list[str]) -> set[str]:
         """Which candidate jobs have an unreleased Watch, including paused/deleted Watches."""
-        bg = _background()
-        job_id = bg._watch_target_sql("job_id")
         with self.engine.connect() as conn:
-            return set(conn.execute(
-                select(job_id)
-                .where(run_definitions.c.definition_type == "watch")
-                .where(bg._watch_target_sql("kind") == bg.WATCH_TARGET_KIND_JOB)
-                .where(job_id.in_(job_ids))
-                .where(bg._watch_target_sql("released_at").is_(None))
-            ).scalars())
+            return set(_unreleased_job_watch_rows(conn, job_ids).scalars())
 
     def release_job_watch(self, watch_id: str, *, released_at: str) -> bool:
         """Record that ``watch_id`` no longer has a job to manage; one key, whatever else the row holds."""
