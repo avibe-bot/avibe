@@ -2345,8 +2345,12 @@ TURN_CARRY_PARKED_NOTICE = (
 )
 #: To a sender whose carried input failed again (approved copy, model input).
 TURN_CARRY_EXHAUSTED_NOTICE = (
-    "These inputs were carried forward once and the next Turn failed too. They will not be "
-    "retried automatically; send them again if they still matter: {inputs}"
+    "Your message was carried forward once and the next Turn failed too. It will not be "
+    "retried automatically; send it again if it still matters: {inputs}"
+)
+TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
+    "Your message was carried forward once and the next Turn failed too. It will not be "
+    "retried automatically; send it again if it still matters."
 )
 
 
@@ -2767,6 +2771,7 @@ def carry_accepted_inputs(
     reason = _carry_reason(turn)
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
+    exhausted_inputs: dict[str, dict[str, Any]] = {}
     exhausted_runs: dict[str, dict[str, Any]] = {}
     outage_runs: dict[str, dict[str, Any]] = {}
     retained_run_ids: list[str] = []
@@ -2816,10 +2821,18 @@ def carry_accepted_inputs(
             and reason in {"failed", "failed_user"}
         ):
             # Its one carry is spent and the next Turn failed too.
-            exhausted_input_ids.append(str(prior.get("original_id") or row["id"]))
+            original_id = str(prior.get("original_id") or row["id"])
+            exhausted_input_ids.append(original_id)
+            run_ids = agent_run_ids_for_delivery(conn, row)
+            exhausted_inputs.setdefault(original_id, {
+                "input": original_id,
+                "snapshot_json": envelope[0],
+                "dispatch_text": str(envelope[1] or ""),
+                "run_ids": list(run_ids),
+            })
             exhausted_runs.update({
-                run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
-                for run_id in agent_run_ids_for_delivery(conn, row)
+                run_id: {"input": original_id, "authority": admitted_authority(envelope[0])}
+                for run_id in run_ids
             })
         if envelope is not None and reason is not None and eligible and (run_ids := _carriable_run_ids(conn, row)) is not None:
             # Consecutive provider failures only: a Stop or other carry starts no count.
@@ -2880,6 +2893,7 @@ def carry_accepted_inputs(
             ))
     result = {
         "parked_runs": parked_runs, "exhausted_input_ids": exhausted_input_ids,
+        "exhausted_inputs": exhausted_inputs,
         "exhausted_runs": exhausted_runs,
         "outage_runs": outage_runs,
         "outage_retained_run_ids": retained_run_ids,
@@ -2887,11 +2901,12 @@ def carry_accepted_inputs(
     if late and (parked_runs or exhausted_input_ids or outage_runs):
         owed = conn.info.setdefault(LATE_CARRY_NOTICES_KEY, {})
         entry = owed.setdefault(turn_id, {
-            "parked_runs": {}, "exhausted_input_ids": [], "exhausted_runs": {},
+            "parked_runs": {}, "exhausted_input_ids": [], "exhausted_inputs": {}, "exhausted_runs": {},
             "outage_runs": {}, "outage_retained_run_ids": [],
         })
         entry["parked_runs"].update(parked_runs)
         entry["exhausted_input_ids"].extend(exhausted_input_ids)
+        entry["exhausted_inputs"].update(exhausted_inputs)
         entry["exhausted_runs"].update(exhausted_runs)
         entry["outage_runs"].update(outage_runs)
         entry["outage_retained_run_ids"].extend(retained_run_ids)

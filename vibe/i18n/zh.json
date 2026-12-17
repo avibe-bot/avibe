@@ -279,7 +279,18 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "这些输入已转交过一次，接下来那一轮也失败了。它们不会再自动重试；如果仍然需要，请重新发送：{inputs}",
+      "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送：{inputs}",
+      "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试：{inputs}",
+      "exhaustedMixed": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果你自己发的消息仍然需要，请重新发送：{inputs}",
+      "exhaustedItem": "{sender}：「{snippet}」",
+      "exhaustedItemNoSnippet": "{sender}",
+      "senderYou": "你",
+      "senderAnotherSession": "其他会话",
+      "senderScheduledTask": "定时任务",
+      "senderWatch": "监听",
+      "senderWebhook": "Webhook",
+      "senderHook": "后台 Hook",
+      "senderBackground": "后台输入",
       "outageAction": "这些运行没有完成，如果还需要结果请重试：{runs}",
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
