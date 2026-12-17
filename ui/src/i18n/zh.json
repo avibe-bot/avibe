@@ -2771,6 +2771,7 @@
         "removeHop": "移除这个路由项",
         "editHop": "修改这个路由项",
         "addHop": "添加路由项",
+        "followsEffort": "随推理强度",
         "add": {
           "source": "供应商",
           "model": "模型",

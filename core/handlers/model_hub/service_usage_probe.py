@@ -51,6 +51,7 @@ from .identifiers import (
     canonical_model_id,
     normalized_model_id,
 )
+from .relay_families import relay_families
 from .member_declarations import record_listing
 from .migration import (
     MigrationConflictError,
@@ -1070,7 +1071,7 @@ class _ModelHubUsageAndProbeMixin:
             chain.append(
                 {
                     "source_id": source.id,
-                    "model_id": inspection.model_id,
+                    "model_id": inspection.relay_selector.base if inspection.relay_selector else inspection.model_id,
                     "channel": source.supply_channel,
                     "health": health,
                     "runnable": inspection.runnable,
@@ -1088,7 +1089,15 @@ class _ModelHubUsageAndProbeMixin:
             ),
             None,
         )
+        # Editing needs all eligible Sources, including ones outside the current chain.
+        # Health is inspected on the default member; the editor round-trips the selector.
+        family_members = {
+            source.id: list(family.members.values()) for source in config.sources
+            if self._eligible_for_agent(source, backend)
+            and (family := relay_families(source, backend).get(resolution.requested_model)) is not None
+        }
         return {
+            **({"relay_family_members": family_members} if family_members else {}),
             "contract_version": _service().AGENT_CHAIN_CONTRACT_VERSION,
             "backend": backend,
             "model_id": resolution.requested_model or model_id,
@@ -1635,6 +1644,10 @@ class _ModelHubUsageAndProbeMixin:
         source = self._source(config, candidate_payload["source_id"])
         verification_pending = source.verification_pending
         resolved_model = candidate_payload["model_id"]
+        # The editor exposes a selector, but probes must exercise the concrete default.
+        family = relay_families(source, backend).get(resolved_model)
+        if family is not None:
+            resolved_model = family.target(None)
         if source.supply_channel == "native_cli":
             ready = self.native_source_ready(
                 cast(BackendName, backend),

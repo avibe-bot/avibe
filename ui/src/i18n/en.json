@@ -2771,6 +2771,7 @@
         "removeHop": "Remove hop",
         "editHop": "Edit hop",
         "addHop": "Add a hop",
+        "followsEffort": "Follows effort",
         "add": {
           "source": "Provider",
           "model": "Model",

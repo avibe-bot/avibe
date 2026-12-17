@@ -166,20 +166,20 @@ def _backend_fields(fields, backend):
 
 
 def route_metadata(route, declarations=None):
-    def fields(source, member):
-        if route.route_origin == "automatic":
-            family = relay_families(source, route.backend).get(route.requested_model)
-            if family is not None:
-                return family.fields()
+    def fields(source, member, selector):
+        if selector is not None:
+            return selector.fields()
         members = member_metadata(source) if declarations is None else declarations.get(source.id, {})
         return _backend_fields(members.get(member, {}), route.backend)
 
     if route.source is not None:
-        return fields(route.source, route.target_model)
+        primary = next((hop for hop in (*route.candidate_hops, *route.inspected_hops)
+                        if hop.source_id == route.source.id and hop.model_id == route.target_model), None)
+        return fields(route.source, route.target_model, primary.relay_selector if primary else None)
     # A saved row remains identifiable while its registered hop is temporarily off line.
     for hop in route.inspected_hops:
         if hop.source and hop.model_id:
-            return fields(hop.source, hop.model_id)
+            return fields(hop.source, hop.model_id, hop.relay_selector)
     return {}
 
 

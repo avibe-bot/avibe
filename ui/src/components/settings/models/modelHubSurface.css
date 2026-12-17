@@ -1186,6 +1186,13 @@
 .model-hub-route-hop-model { white-space: normal; overflow-wrap: anywhere; }
 .model-hub-route-hop-name { font-size: 12px; }
 .model-hub-route-hop-model { font-size: 10.5px; }
+.model-hub-route-effort-tag {
+  border-radius: 4px;
+  padding: 0 5px;
+  font-size: 9.5px;
+  font-weight: 500;
+  line-height: 15px;
+}
 .model-hub-route-grip { width: 14px; height: 14px; color: var(--model-hub-ink-4d); }
 .model-hub-route-grip > svg { width: 14px; height: 14px; }
 .model-hub-route-grip[aria-grabbed="true"] { color: var(--mint-ink); }
@@ -1418,13 +1425,19 @@
 }
 .model-hub-route-selector-group [cmdk-group-items] { grid-area: 1 / 1 / 2 / -1; }
 .model-hub-route-candidate { min-height: 28px; font-size: 11.5px; line-height: 16px; }
-.model-hub-route-candidate-model { grid-column: 2; color: var(--model-hub-ink-73); }
+.model-hub-route-candidate-cell { grid-column: 2; }
+.model-hub-route-candidate-model { color: var(--model-hub-ink-73); }
 .model-hub-route-candidate:hover { background: var(--model-hub-wash-0a); }
 .model-hub-route-candidate[data-selected="true"] {
   background: var(--model-hub-mint-1a);
   color: var(--mint-ink);
 }
 .model-hub-route-candidate[data-selected="true"] .model-hub-route-candidate-model { color: inherit; }
+.model-hub-route-candidate[data-selected="true"] .model-hub-route-effort-tag {
+  border-color: currentColor;
+  background: transparent;
+  color: inherit;
+}
 .model-hub-route-selector-foot {
   padding: var(--model-hub-route-selector-foot-pad-block) 10px;
   border-color: var(--model-hub-wash-14);

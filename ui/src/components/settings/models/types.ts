@@ -713,6 +713,10 @@ export type AgentChain = {
   /** v4 pins this to the array it summarises: `ok` iff some member is runnable,
    *  the two blocked values iff none is. */
   supply_state: 'ok' | 'waiting' | 'interrupted';
+  /** Server-derived, read-only: eligible relay Sources where `model_id` is a
+   *  bare relay effort family base, mapped to their suffixed member IDs.
+   *  Omitted when empty; never written back. */
+  relay_family_members?: Record<string, string[]>;
 };
 
 export type ResponseCorrelationHeader = 'request-id' | 'x-request-id';

@@ -20,7 +20,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import type { RouteCandidate } from "./routeChainDraft";
+import type { RelayFamilyMembers, RouteCandidate } from "./routeChainDraft";
 import type { RouteHop, Source } from "./types";
 
 const candidateKey = (hop: RouteHop): string =>
@@ -31,6 +31,8 @@ export const RouteCandidatePopover: React.FC<{
   sources: Source[];
   confirmLabel: string;
   initialHop?: RouteHop;
+  menuModel?: string;
+  relayFamilyMembers?: RelayFamilyMembers;
   label: string;
   onApply: (candidate: RouteCandidate) => void;
   onReturnFocus?: () => void;
@@ -48,6 +50,8 @@ export const RouteCandidatePopover: React.FC<{
   sources,
   confirmLabel,
   initialHop,
+  menuModel,
+  relayFamilyMembers,
   label,
   onApply,
   onReturnFocus,
@@ -94,9 +98,12 @@ export const RouteCandidatePopover: React.FC<{
   }, []);
   const typedSources = sources.filter((source) => source.kind === 'api_key' && source.protocol !== 'search');
   const typedSource = typedSources.find((source) => source.id === customSource);
+  const admittedRelayBase = Boolean(
+    typedSource && menuModel && customModel === menuModel && relayFamilyMembers?.[typedSource.id]?.length,
+  );
   const typedCandidate: RouteCandidate | null = customModel && typedSource
     && customModel === customModel.trim()
-    && !typedSource.models.some((model) => model.id === customModel && model.retired)
+    && (admittedRelayBase || !typedSource.models.some((model) => model.id === customModel && model.retired))
     ? { source: typedSource, hop: { source_id: typedSource.id, model_id: customModel } } : null;
   const selected = customModel ? typedCandidate : candidate;
   const unchanged =
@@ -246,18 +253,32 @@ export const RouteCandidatePopover: React.FC<{
                 heading={group.source.display_name}
                 className="model-hub-route-selector-group"
               >
-                {group.items.map((item) => (
-                  <CommandItem
-                    key={candidateKey(item.hop)}
-                    value={candidateKey(item.hop)}
-                    onSelect={() => { setCustomModel(''); setCandidate(item); }}
-                    className="model-hub-route-candidate model-hub-route-selector-row text-foreground"
-                  >
-                    <span className="model-hub-route-candidate-model truncate font-mono">
-                      {item.hop.model_id}
-                    </span>
-                  </CommandItem>
-                ))}
+                {group.items.map((item) => {
+                  const followsEffort = Boolean(
+                    menuModel &&
+                    item.hop.model_id === menuModel &&
+                    relayFamilyMembers?.[item.source.id]?.length,
+                  );
+                  return (
+                    <CommandItem
+                      key={candidateKey(item.hop)}
+                      value={candidateKey(item.hop)}
+                      onSelect={() => { setCustomModel(''); setCandidate(item); }}
+                      className="model-hub-route-candidate model-hub-route-selector-row text-foreground"
+                    >
+                      <span className="model-hub-route-candidate-cell flex min-w-0 items-center gap-1.5">
+                        <span className="model-hub-route-candidate-model truncate font-mono">
+                          {item.hop.model_id}
+                        </span>
+                        {followsEffort && (
+                          <span className="model-hub-route-effort-tag model-hub-accent-pill--neutral shrink-0 border font-sans">
+                            {t("settings.models.routeDialog.followsEffort")}
+                          </span>
+                        )}
+                      </span>
+                    </CommandItem>
+                  );
+                })}
               </CommandGroup>
             ))}
           </CommandList>

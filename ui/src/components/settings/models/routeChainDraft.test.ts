@@ -103,6 +103,100 @@ describe("routeChainDraft", () => {
     ).toEqual({ invalidIndexes: [0, 1], valid: false });
   });
 
+  it("offers bare relay family hop first alongside literal siblings and validates bare even over a retired tombstone", () => {
+    const relay = source("src_relay", [
+      "alpha-model",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh",
+    ]);
+    const relayAgent: AgentSupply = {
+      ...agent,
+      backend: "vibey",
+      sources: {
+        order: ["src_relay"],
+        eligibility: [{ source_id: "src_relay", eligible: true }],
+      },
+    };
+    const members = {
+      src_relay: [
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+      ],
+    };
+
+    const candidates = routeCandidates(relayAgent, [relay], [], "gemini-4-neon", members);
+    expect(candidates.map(({ hop }) => hop.model_id)).toEqual([
+      "gemini-4-neon",
+      "alpha-model",
+      "gemini-4-neon-high",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-xhigh",
+    ]);
+
+    // A relay that also lists live bare gemini-4-neon must not duplicate it and still puts it first.
+    const relayWithBare: Source = {
+      ...relay,
+      models: [
+        ...relay.models,
+        { id: "gemini-4-neon", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null },
+      ],
+    };
+    expect(
+      routeCandidates(relayAgent, [relayWithBare], [], "gemini-4-neon", members).map(({ hop }) => hop.model_id),
+    ).toEqual([
+      "gemini-4-neon",
+      "alpha-model",
+      "gemini-4-neon-high",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-xhigh",
+    ]);
+
+    // Explicit suffix or unrelated menus omit relay_family_members and stay literal.
+    expect(
+      routeCandidates(relayAgent, [relay], [], "gemini-4-neon-high").map(({ hop }) => hop.model_id),
+    ).toEqual([
+      "alpha-model",
+      "gemini-4-neon-high",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-xhigh",
+    ]);
+
+    // Bare hop is admitted even when a retired bare tombstone sits beside live suffixed siblings.
+    const relayRetiredBare: Source = {
+      ...relay,
+      models: [
+        ...relay.models,
+        { id: "gemini-4-neon", origin: "discovered", reasoning_efforts: [], reasoning_efforts_source: null, retired: true },
+      ],
+    };
+    expect(
+      validateRouteDraft(
+        relayAgent,
+        [relayRetiredBare],
+        [],
+        [{ source_id: "src_relay", model_id: "gemini-4-neon" }],
+        "gemini-4-neon",
+        members,
+      ).valid,
+    ).toBe(true);
+    expect(
+      validateRouteDraft(
+        relayAgent,
+        [relayRetiredBare],
+        [],
+        [{ source_id: "src_relay", model_id: "gemini-4-neon" }],
+        "gemini-4-neon",
+      ).valid,
+    ).toBe(false);
+  });
+
   it("sorts listed sources first and preserves stable order for ties", () => {
     const draft: RouteHop[] = [
       { source_id: "missing", model_id: "stale-1" },
