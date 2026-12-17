@@ -5,6 +5,7 @@
   if (!port || typeof port.postMessage !== 'function') return;
 
   const metadata = __AVIBE_METADATA__;
+  const documentKey = __AVIBE_DOCUMENT__;
   const pending = new Map();
   const listeners = new Map();
   let nextId = 0;
@@ -45,7 +46,7 @@
       const id = String(++nextId);
       let data;
       try {
-        data = JSON.stringify({ id, method, params });
+        data = JSON.stringify(documentKey ? { id, method, params, document: documentKey } : { id, method, params });
       } catch {
         reject({ code: 'invalid_request', message: 'Unable to encode native request.' });
         return;
@@ -79,12 +80,18 @@
   }
 
   Object.freeze(metadata.capabilities);
-  Object.defineProperty(window, 'avibeNative', {
+  Object.defineProperty(window, documentKey ? 'avibeAndroidVoice' : 'avibeNative', {
     value: Object.freeze({ ...metadata, call, on }),
+    configurable: Boolean(documentKey),
   });
   // Each document gets its own reply proxy. Re-register after a history restore.
   function register() {
-    port.postMessage(JSON.stringify({ subscribe: true }));
+    port.postMessage(JSON.stringify(documentKey ? { subscribe: true, document: documentKey } : { subscribe: true }));
   }
-  window.addEventListener('pageshow', register);
+  if (documentKey) {
+    register();
+    window.dispatchEvent(new Event('avibe:android-compat-bridge-ready'));
+  } else {
+    window.addEventListener('pageshow', register);
+  }
 })();

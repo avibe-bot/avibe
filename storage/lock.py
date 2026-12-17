@@ -18,7 +18,24 @@ _WAIT_LOG_INTERVAL_SECONDS = 15.0
 
 
 class MigrationLockTimeout(TimeoutError):
-    pass
+    # Advisory only: a new lock owner may not have written its PID yet.
+    holder_pid: int | None = None
+
+
+def _refused_holder_pid(handle: IO[str]) -> int | None:
+    """Sample only the refused descriptor. Windows locks byte zero against reads."""
+    if os.name == 'nt':
+        return None
+    try:
+        handle.seek(0)
+        raw = os.read(handle.fileno(), 32)
+        if 0 < len(raw) <= 10 and raw.isdigit() and not raw.startswith(b'0'):
+            pid = int(raw)
+            if pid < 2**32:
+                return pid
+    except Exception:
+        pass  # Diagnostics must never change the refusal.
+    return None
 
 
 def migration_lock_path_for(db_path: Path) -> Path:
@@ -242,7 +259,10 @@ def _acquire_file_lock(
                 return handle
             now = time.monotonic()
             if deadline is not None and now >= deadline:
-                raise MigrationLockTimeout(f"Timed out waiting for migration lock: {lock_path}")
+                error = MigrationLockTimeout(f"Timed out waiting for migration lock: {lock_path}")
+                if lock_path.name == 'migration.lock':
+                    error.holder_pid = _refused_holder_pid(handle)
+                raise error
             if now >= next_log:
                 next_log = now + _WAIT_LOG_INTERVAL_SECONDS
                 logger.info(

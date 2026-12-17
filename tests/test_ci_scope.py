@@ -3016,14 +3016,44 @@ def test_cross_domain_file_reads_have_no_routing_drift():
         f"scripts/check_show_router.mjs references repo files not routed to show-router-integration: {sorted(missing_show_inputs)}"
     )
 
-    # Full-history migration-release-guard targets (and fixtures they import) must route all
-    # direct repo Python imports to migration-release-guard.
+    # Full-history guard inputs include probes launched in isolated interpreters,
+    # not just modules imported by the pytest process.
     import ast
 
     lint_text = (ROOT / ".github/workflows/lint.yml").read_text(encoding="utf-8")
     mg_match = re.search(r"  migration-release-guard:\n([\s\S]+?)(?=\n  [a-z][a-z0-9-]+:\n)", lint_text)
     assert mg_match is not None
-    mg_targets = sorted(set(re.findall(r"tests/[a-zA-Z0-9_./-]+\.py", mg_match.group(1))))
+    mg_targets = set(re.findall(r"tests/[a-zA-Z0-9_./-]+\.py", mg_match.group(1)))
+    mg_targets.update({"scripts/migration_release_guard.py", "scripts/ci_migration_release_guard_lanes.py"})
+
+    def _by_path_inputs(file_path: Path) -> set[str]:
+        # ROOT / 'tests/fixtures/…', Path(...).parent / 'fixtures' / '…',
+        # with_name(...), subprocess argv and bare released_home probe names.
+        # Resolve only real fixtures/scripts, not generated files in test homes.
+        found = set()
+        for node in ast.walk(ast.parse(file_path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                name = node.value
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                # Also handle a nested fixture directory split over several / operands.
+                parts = []
+                while isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+                    if not isinstance(node.right, ast.Constant) or not isinstance(node.right.value, str):
+                        break
+                    parts.append(node.right.value)
+                    node = node.left
+                name = "/".join(reversed(parts))
+            else:
+                continue
+            if not re.fullmatch(r"[\w./-]+", name) or ".." in name or name.startswith("/"):
+                continue
+            if name.startswith("fixtures/"):
+                name = f"tests/{name}"
+            for base in ("tests/fixtures", "scripts"):
+                candidate = name if name.startswith(base + "/") else f"{base}/{name}"
+                if (ROOT / candidate).is_file():
+                    found.add(candidate)
+        return found
 
     def _py_imports(file_path: Path) -> set[str]:
         tree = ast.parse(file_path.read_text(encoding="utf-8", errors="ignore"))
@@ -3038,19 +3068,19 @@ def test_cross_domain_file_reads_have_no_routing_drift():
                     mods.add(f"{node.module}.{alias.name}")
         return mods
 
-    def _resolve_repo_mod(mod: str) -> str | None:
+    def _resolve_repo_mod(mod: str, base: Path = ROOT) -> str | None:
         parts = mod.split(".")
         for n in range(len(parts), 0, -1):
-            cand_py = ROOT.joinpath(*parts[:n]).with_suffix(".py")
+            cand_py = base.joinpath(*parts[:n]).with_suffix(".py")
             if cand_py.is_file():
                 return cand_py.relative_to(ROOT).as_posix()
-            cand_pkg = ROOT.joinpath(*parts[:n]) / "__init__.py"
+            cand_pkg = base.joinpath(*parts[:n]) / "__init__.py"
             if cand_pkg.is_file():
                 return cand_pkg.relative_to(ROOT).as_posix()
         return None
 
     mg_inputs: set[str] = set()
-    for target in [*mg_targets, "scripts/migration_release_guard.py"]:
+    for target in mg_targets:
         p = ROOT / target
         if not p.is_file():
             continue
@@ -3059,15 +3089,27 @@ def test_cross_domain_file_reads_have_no_routing_drift():
             resolved = _resolve_repo_mod(mod)
             if resolved and not resolved.startswith("tests/test_"):
                 mg_inputs.add(resolved)
+    # Keep the existing depth: direct imports of tests/ inputs, not the
+    # imports of scripts called by path. A probe can select a tagged checkout
+    # at runtime; conservatively route its repo imports even in that case.
+    by_path = set(mg_targets)
+    for f in mg_inputs:
+        if f.startswith("tests/") or f in mg_targets:
+            by_path.update(_by_path_inputs(ROOT / f))
+    mg_inputs.update(by_path)
     for f in list(mg_inputs):
-        if f.startswith("tests/"):
+        if f.startswith("tests/") and f.endswith(".py"):
             for mod in _py_imports(ROOT / f):
                 resolved = _resolve_repo_mod(mod)
+                if not resolved and f.startswith("tests/fixtures/"):
+                    # Isolated probes also import siblings via their own directory.
+                    resolved = _resolve_repo_mod(mod, (ROOT / f).parent)
                 if resolved:
                     mg_inputs.add(resolved)
 
-    # The historical writer probe is executed by path, not imported by the guard test.
+    # Positive controls for discovery from the job and from a target's source.
     for path in ("tests/release_vault_measurement.py", "tests/fixtures/vault_measurement_writer.py"):
+        assert path in by_path, path
         assert "migration-release-guard" in fast_selected(scope(path))[1], path
 
     missing_mg_inputs = sorted(
@@ -3075,7 +3117,7 @@ def test_cross_domain_file_reads_have_no_routing_drift():
         if "migration-release-guard" not in fast_selected(scope(f))[1]
     )
     assert not missing_mg_inputs, (
-        f"migration-release-guard targets/fixtures import repo files not routed to migration-release-guard: {missing_mg_inputs}"
+        f"migration-release-guard inputs not routed to migration-release-guard: {missing_mg_inputs}"
     )
 
 

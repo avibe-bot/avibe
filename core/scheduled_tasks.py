@@ -244,6 +244,7 @@ from core.task_execution_store import TaskExecutionStore as TaskExecutionStore
 _NOT_PROJECTED = object()
 # Upper bound for the in-memory session_id -> canonical lock key LRU cache.
 _MAX_SESSION_LOCK_CACHE_ENTRIES = 2048
+_OUTAGE_ACTION_PARTITION = "outage-action-summaries"
 
 
 class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
@@ -509,6 +510,20 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
         store = self.service.request_store.sqlite_backend
         if store is None:
             return [], False
+        items: list[RuntimeWorkItem] = []
+        # These Runs deliberately owe no ordinary notice. Reserve one slot at
+        # the head of each pass, not every page: even at capacity one, the
+        # summary's partition serves as a cursor before the first ordinary row.
+        if (cursor is None and _OUTAGE_ACTION_PARTITION not in occupied
+                and time.monotonic() >= getattr(self.service, "_outage_summary_retry_at", 0.0)):
+            controller = getattr(self.service, "controller", None)
+            manager = getattr(controller, "session_turns", None)
+            pending = getattr(manager, "has_pending_outage_action_summaries", None)
+            if callable(pending) and pending() is True:
+                items.append(RuntimeWorkItem(_OUTAGE_ACTION_PARTITION, None))
+                limit -= 1
+                if not limit:
+                    return items, False  # Worker completion resumes the ordinary scan.
         after = None
         if cursor:
             parts = cursor.split("\x1f", 2)
@@ -534,7 +549,6 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
                     "Ignoring invalid failure-notice retry timestamp %r",
                     next_attempt_at,
                 )
-        items: list[RuntimeWorkItem] = []
         for row in rows:
             run_id = str(row.get("id") or "")
             metadata = row.get("metadata")
@@ -591,6 +605,9 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
                 runtime_key,
             )
         if self.lane is RuntimeWorkLane.FAILURE_NOTICES:
+            if item.partition_key == _OUTAGE_ACTION_PARTITION:
+                await self.service._drain_outage_action_summaries()
+                return True
             store = self.service.request_store.sqlite_backend
             if store is not None:
                 await self.service._deliver_one_failure_notice(store, item.observation)

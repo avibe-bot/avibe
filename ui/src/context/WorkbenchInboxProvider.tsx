@@ -15,11 +15,14 @@ import {
 } from './WorkbenchInboxContext';
 import { useNotificationPreferences } from './NotificationPreferencesContext';
 import { useBotRoster } from './BotRosterContext';
-import { badgeTotal as loudUnread, unreadByCategory as splitUnread } from '../lib/notificationPreferences';
+import { badgeTotal as loudUnread, inboxCategory, isCategoryLoud, unreadByCategory as splitUnread } from '../lib/notificationPreferences';
 import { sessionActivityInboxAction } from '../lib/inboxActivity';
 import { syncFaviconBadge } from '../lib/faviconBadge';
 import { useConsumerActivation } from '../lib/useConsumerActivation';
-import { hasNativeCapability, reconcileNativeNotifications, setNativeBadge } from '../lib/native';
+import {
+  hasAndroidLocalNotifications, hasNativeCapability, reconcileNativeNotifications, setNativeBadge,
+  syncAndroidLocalNotifications, watchNativeCompatibilityReady,
+} from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
 import {
   createWorkbenchSessionReadOwnership,
@@ -1359,7 +1362,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       setAppBadge?: (contents?: number) => Promise<void>;
       clearAppBadge?: () => Promise<void>;
     };
-    if (!badgeKnown) return;
+    if (!badgeKnown || hasAndroidLocalNotifications()) return;
     if (setNativeBadge(badgeTotal)) return;
     if (!('setAppBadge' in nav)) return;
     const op = badgeTotal > 0 ? nav.setAppBadge?.(badgeTotal) : nav.clearAppBadge?.();
@@ -1376,6 +1379,16 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // The direct badge write above still works without a controlling worker.
     }
   }, [unreadReassertEpoch, unreadBySession, badgeTotal, badgeKnown]);
+
+  useEffect(() => {
+    if (!badgeKnown) return;
+    return watchNativeCompatibilityReady(() => {
+      if (!hasAndroidLocalNotifications()) return;
+      syncAndroidLocalNotifications(Object.fromEntries(Object.entries(unreadBySession).filter(
+        ([sessionId, count]) => count > 0 && isCategoryLoud(preferences, inboxCategory(sessionId, roster.sessionIds)),
+      )));
+    });
+  }, [badgeKnown, preferences, roster.sessionIds, unreadBySession, unreadReassertEpoch]);
 
   // A worker can finish a background badge write after this page's last
   // unread update. Revalidate on its completion signal and whenever the page
@@ -1398,8 +1411,16 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // read the counts again: the fresh map reasserts the badge above, so the icon
   // never keeps a number from while the App was away.
   useEffect(() => {
-    if (!hasNativeCapability('badge')) return;
-    return onPageReactivated(() => void refreshUnread());
+    let unsubscribe: (() => void) | undefined;
+    const stopWatching = watchNativeCompatibilityReady(() => {
+      if (!unsubscribe && (hasNativeCapability('badge') || hasAndroidLocalNotifications())) {
+        unsubscribe = onPageReactivated(() => void refreshUnread());
+      }
+    });
+    return () => {
+      stopWatching?.();
+      unsubscribe?.();
+    };
   }, [refreshUnread]);
 
   // Browser tabs have no Badging API. Keep their favicon useful while the

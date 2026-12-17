@@ -61,30 +61,43 @@ fixed, and every supported archive records its published byte size, archive
 SHA-256, and extracted binary SHA-256. The verified upstream bytes are published
 under an Avibe-owned release tag before the manifest pin lands. For patched
 dependencies, the assets are built from the reviewed source and patches before
-publication. A scheduled guard verifies that release and preserves a
-manifest-keyed backup that can restore missing assets without overwriting a
-mismatched asset.
+publication. For bundled-pin adoption (without dynamic-channel promotion),
+qualify the candidate record with
+`.github/workflows/model-hub-engine-bundled-qualification.yml` (deterministic
+six-platform rebuild, six native `platform-smoke` checks, hosted-tool wire
+comparison against `master`'s pin, and the loopback native Responses suite);
+bundled-pin rehearsals are structurally ineligible for dynamic-channel
+promotion (`model-hub-engine-qualification.yml` remains mandatory for
+`patches/model-hub-engine-channel.json`). A scheduled guard verifies that
+release and preserves a manifest-keyed backup that can restore missing assets
+without overwriting a mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.28-2`: `avibe-bot/CLIProxyAPI`
-`v8.1.28` at `f980f54fa1da9be349bbd2cf5e84b5fed6c37637` (upstream
-`v8.1.21..v8.1.28` plus the carried-forward fork commits, `perf(kvstore)` safe
-periodic defaults/corrupt-db recovery/zero-write no-ops, the Antigravity
-stream logging `gin.Context` race fix, and Antigravity native web search for
-models outside `webSearchModelIds` from fork PR #14 on top of `-1`), built with
-Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The packaged manifest
-is an exact copy of the
-[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-2/model-hub-engine-manifest.json).
+The packaged target is `model-hub-engine-v8.1.28-4`: `avibe-bot/CLIProxyAPI`
+`v8.1.28` (`avibe/v8.1.28-fixes`) at `d2eeed23994146dd01da6c0e1f0f2b1705a34a64`
+(5 commits on top of `-3` `e1f7a89e9`: deciding official `web_search` envelope
+conversion once in `prepareAntigravityRequest` strictly for the exact Avibe
+hosted-executor search shape—`systemInstruction`/`contents`/`tools`/`generationConfig`
+only, single plain user query, empty `googleSearch`, positive `maxOutputTokens`,
+model in `SupportsWebSearch`—with output-cap exemption applied solely to that
+converted request so every other request remains byte-identical to `-3`, plus
+the redacted `antigravity_web_search_request_1_5_32.json` fixture, on top of
+`-3`'s upstream `v8.1.21..v8.1.28` + carried-forward fork commits,
+`perf(kvstore)` hardening, Antigravity native web-search routing/fallback and
+AGY search-only tool boundary fixes, and shared stream logging fixes), built
+with Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The packaged
+manifest is an exact copy of the
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-4/model-hub-engine-manifest.json).
 The seven-patch build series reuses five unchanged overlays from earlier pins
 (four from `patches/model-hub-cpa-v8.1.2/` and the Claude retry-header patch
 from `patches/model-hub-cpa-v8.1.20/`) together with two minimally ported
 overlays under `patches/model-hub-cpa-v8.1.28/`
 (`oauth-callback-forwarder-loopback.patch` and
 `codex-compat-upstream-item-ids.patch`); the Gemini Antigravity tool schema,
-CLI/AGY content-profile, negotiated native Responses, kvstore hardening,
-Antigravity stream logging, and Antigravity native web search fixes live in the
-fork source. Reverting the pin and its frozen contract restores the previous
-engine target in subsequent Avibe builds; it does not alter already published
-releases.
+CLI/AGY content-profile and search-only tool boundary, negotiated native
+Responses, kvstore hardening, Antigravity stream logging, and Antigravity
+native web search fixes live in the fork source. Reverting the pin and its
+frozen contract restores the previous engine target in subsequent Avibe builds;
+it does not alter already published releases.
 
 ### Hosted passthrough
 

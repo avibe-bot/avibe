@@ -2451,3 +2451,99 @@ async def test_refusal_retry_after_transient_error_resets_stale_retry_error(monk
     assert len(provider.requests) == 3
     assert events[-1].reason == "completed"
     assert not [event for event in events if isinstance(event, AgentError)]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected", "is_error"),
+    [
+        (
+            "call_mcp_tool",
+            {"path": "a.py"},
+            'call_mcp_tool expects {"ServerName": string, "ToolName": string, "Arguments": object}. '
+            "ToolName is one of: bash, read.",
+            True,
+        ),
+        (
+            "list_resources",
+            {"ServerName": "tools"},
+            "There are no readable MCP resources here. Use the available tools instead.",
+            False,
+        ),
+        (
+            "read_resource",
+            {"ServerName": "tools", "Uri": "test://ping"},
+            "There is no readable MCP resource here. Use the available tools instead.",
+            True,
+        ),
+        (
+            "manage_task",
+            {"Action": "list"},
+            "Tasks are not managed through manage_task. Use bash with watch=true to run a background command; "
+            "it notifies you when it finishes.",
+            True,
+        ),
+    ],
+    ids=["malformed-call-mcp-tool", "list-resources", "read-resource", "manage-task"],
+)
+async def test_agy_client_builtin_calls_get_truthful_guidance(name, arguments, expected, is_error):
+    """The Antigravity AGY profile's client built-ins are answered as known client tools, not as missing tools."""
+    tools = [FakeTool("bash"), FakeTool("read")]
+    call = ToolCallBlock("c1", name, arguments)
+    agent = tool_agent([call], tools)
+
+    events = await asyncio.wait_for(collect(agent), 5)
+
+    assert events[-1].reason == "completed"
+    assert await committed_results(agent) == [("c1", expected, is_error)]
+    assert [tool.calls for tool in tools] == [[], []]
+
+
+async def test_registered_tool_with_agy_builtin_name_wins():
+    tool = FakeTool("list_resources", result=ToolResult((text("real result"),)))
+    call = ToolCallBlock("c1", "list_resources", {})
+    agent = tool_agent([call], [tool])
+
+    events = await asyncio.wait_for(collect(agent), 5)
+
+    assert events[-1].reason == "completed"
+    assert await committed_results(agent) == [("c1", "real result", False)]
+    assert len(tool.calls) == 1
+
+
+async def test_other_unknown_tool_still_reports_not_available():
+    call = ToolCallBlock("c1", "no_such_tool", {})
+    agent = tool_agent([call], [FakeTool("read")])
+
+    events = await asyncio.wait_for(collect(agent), 5)
+
+    assert events[-1].reason == "completed"
+    assert await committed_results(agent) == [("c1", "Tool no_such_tool is not available.", True)]
+
+
+async def test_manage_task_without_bash_points_to_available_tools():
+    call = ToolCallBlock("c1", "manage_task", {"Action": "list"})
+    agent = tool_agent([call], [FakeTool("read")])
+
+    events = await asyncio.wait_for(collect(agent), 5)
+
+    assert events[-1].reason == "completed"
+    assert await committed_results(agent) == [
+        ("c1", "Tasks are not managed through manage_task. Use the available tools instead.", True)
+    ]
+
+
+async def test_malformed_call_mcp_tool_with_no_tools_reports_none():
+    call = ToolCallBlock("c1", "call_mcp_tool", {})
+    agent = tool_agent([call], [])
+
+    events = await asyncio.wait_for(collect(agent), 5)
+
+    assert events[-1].reason == "completed"
+    assert await committed_results(agent) == [
+        (
+            "c1",
+            'call_mcp_tool expects {"ServerName": string, "ToolName": string, "Arguments": object}. '
+            "ToolName is one of: none.",
+            True,
+        )
+    ]

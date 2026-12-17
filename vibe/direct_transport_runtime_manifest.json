@@ -2,60 +2,60 @@
   "archives": {
     "darwin-arm64": {
       "bin_path": "avibe-direct-transport",
-      "binary_sha256": "511e25ca5e3094c7ef9f174858ded2af3ffe569cc4fa09c532f8f0e4868d39d1",
+      "binary_sha256": "80ac1a1f27ed389a97f2046cc5870b08ea616a971133754079b4ce7968986bea",
       "format": "tar.gz",
       "name": "avibe-direct-transport-aarch64-apple-darwin.tar.gz",
-      "sha256": "1777e23f206acb47cfc9143c6af1ac6873ab19443bf6a4c802b7ba7a16a4dbb5",
-      "size": 4580836,
-      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-4/avibe-direct-transport-aarch64-apple-darwin.tar.gz"
+      "sha256": "a0dfd6e0bcc4f1adf57ac22dceca1384d3c2ecf78be68eff3e273547e62f048b",
+      "size": 4582298,
+      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-5/avibe-direct-transport-aarch64-apple-darwin.tar.gz"
     },
     "darwin-x64": {
       "bin_path": "avibe-direct-transport",
-      "binary_sha256": "42ea0102a60eb5f1fc91498c93d70204448f3675bac53296e3b461d019ba5ec2",
+      "binary_sha256": "8f8ab859f72a0f1770f51edb2f068f21b77b72aaa7176510a0c1f9d09315fbe1",
       "format": "tar.gz",
       "name": "avibe-direct-transport-x86_64-apple-darwin.tar.gz",
-      "sha256": "ffa1789d2504956862167385bfe9f43fe156305e74f6e5cc622065d19af35ff5",
-      "size": 4966446,
-      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-4/avibe-direct-transport-x86_64-apple-darwin.tar.gz"
+      "sha256": "400ebb6238fb3349d9254a0f03f9f82f96c2d38f2e875d0c0b2944fc75ecac0c",
+      "size": 4967874,
+      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-5/avibe-direct-transport-x86_64-apple-darwin.tar.gz"
     },
     "linux-arm64": {
       "bin_path": "avibe-direct-transport",
-      "binary_sha256": "2c38f84c877b8f998b40282bd8462cc1a4498ce36ea40f9cf1d78c2c33c07620",
+      "binary_sha256": "ab2df34e7633fe9dc8768028d5d977f71f72c0f52c9fe4b049371857c0d37b89",
       "format": "tar.gz",
       "name": "avibe-direct-transport-aarch64-unknown-linux-musl.tar.gz",
-      "sha256": "52bb3a6ba497f1a210d405f77d2ecc4b03d8fc5f1bf592017b15c111e0091b66",
-      "size": 5513508,
-      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-4/avibe-direct-transport-aarch64-unknown-linux-musl.tar.gz"
+      "sha256": "17d57cadc266724e6af7a5d2c99f4c5bef1b1d3411cc07963351ef80189480d4",
+      "size": 5515437,
+      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-5/avibe-direct-transport-aarch64-unknown-linux-musl.tar.gz"
     },
     "linux-x64": {
       "bin_path": "avibe-direct-transport",
-      "binary_sha256": "56486dab5facd136b0cd8a21d86df537a98f4cad61cdc782c9689c8221500043",
+      "binary_sha256": "c7b59ccc9b9238a10eb87425e6d76c0b93931490ddea3a9c4ed14e16abe2c758",
       "format": "tar.gz",
       "name": "avibe-direct-transport-x86_64-unknown-linux-musl.tar.gz",
-      "sha256": "33bbff3a20d2afed81d0be5789dbf2d611eb4f7220b193d6c3e8b8f25f6dc54b",
-      "size": 5969241,
-      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-4/avibe-direct-transport-x86_64-unknown-linux-musl.tar.gz"
+      "sha256": "8903185148c2f71fe6b754d78685dd0c985fe2c7a7a754460365a24a15b6cbd6",
+      "size": 5972292,
+      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-5/avibe-direct-transport-x86_64-unknown-linux-musl.tar.gz"
     },
     "win32-x64": {
       "bin_path": "avibe-direct-transport.exe",
-      "binary_sha256": "218582f1ff6c3baaaae987b345111a1e5e6262c00e05d16caee826ff07712428",
+      "binary_sha256": "dac7eb0f92904b0091825388eac4e5648dfc4b4b7047c6e0dac89bc646fc5a4a",
       "format": "tar.gz",
       "name": "avibe-direct-transport-x86_64-pc-windows-msvc.tar.gz",
-      "sha256": "1a6cca6f60bab671610aee8a4dbc4ab36db074768f73bf6d2fcf92577a5a2c2f",
-      "size": 4868928,
-      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-4/avibe-direct-transport-x86_64-pc-windows-msvc.tar.gz"
+      "sha256": "f50353cf3f99be6536e02bd941c6c0be58857f63b32e6dac73d101d8f1c6ff4b",
+      "size": 4873699,
+      "url": "https://github.com/avibe-bot/avibe/releases/download/direct-transport-v0.1.0-5/avibe-direct-transport-x86_64-pc-windows-msvc.tar.gz"
     }
   },
   "direct_transport_version": "0.1.0",
   "provenance": {
-    "qualification_attempt": 1,
-    "qualification_run_id": "44856428173",
-    "release_record_sha256": "4314c1bfa4d983c48c16a5cea75292c0609c21f30edd17bf3d7efb31fd5a8b3c",
-    "source_sha": "9d382198906d3e7ae92d02453efbdc5e0db33fea"
+    "qualification_attempt": 3,
+    "qualification_run_id": "49796458855",
+    "release_record_sha256": "fe6d66f22ca645495e48601dd4c639c22cbeaf6fa49d88614be0106f22bdc4f9",
+    "source_sha": "ea09c2e1674a7c5c539a3b6d9bce88a03575f260"
   },
   "release_state": "published",
-  "release_tag": "direct-transport-v0.1.0-4",
+  "release_tag": "direct-transport-v0.1.0-5",
   "schema_version": 1,
   "source": "avibe-bot/avibe",
-  "source_url": "https://github.com/avibe-bot/avibe/releases/tag/direct-transport-v0.1.0-4"
+  "source_url": "https://github.com/avibe-bot/avibe/releases/tag/direct-transport-v0.1.0-5"
 }

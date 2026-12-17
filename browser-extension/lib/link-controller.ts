@@ -1,11 +1,12 @@
 import { AccountClient, ExpiredAccountError, type AccountConfig, type AccountSession, type DirectoryEntry } from './account';
 import { BrowserGroup } from './browser-group';
 import { BrowserChannel } from './channel';
-import { base64url, decodeBase64url, utf8 } from './encoding';
-import { asInteger, asString, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
+import { base64url, decodeBase64url } from './encoding';
+import { asInteger, asString, currentLocalCandidate, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
 import { isPending, sameOffer, type Active, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from './popup-state';
 import { ChannelError, type Frame } from './secure-frame';
 import { snapshotPage } from './snapshot';
+import { encodeProtectedFrame, maxProtectedFrameBytes } from './protected-frame';
 
 interface Secret { bindingId: string; credential: string }
 interface SavedAccount {
@@ -22,6 +23,7 @@ const empty: Snapshot = { instances: [], confirmedSetup: false, offers: [], tabs
 const now = () => Date.now() / 1000;
 const refreshAlarm = 'avibe-browser-directory';
 const offerKey = (id: string, request: string) => JSON.stringify([id, request]);
+const canDial = (row: DirectoryEntry, pin?: InstancePin) => Boolean(pin && (row.available || currentLocalCandidate(pin)));
 
 export class LinkController {
   private readonly account: AccountClient;
@@ -29,6 +31,7 @@ export class LinkController {
   private saved = blank();
   private directory: DirectoryEntry[] = [];
   private pins = new Map<string, InstancePin>();
+  private confirmations = new Map<string, { pin: InstancePin; token: string }>();
   private readonly live = new Map<string, BrowserChannel>();
   private readonly failed = new Set<string>();
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
@@ -133,10 +136,14 @@ export class LinkController {
     const [tabs, tab] = await Promise.all([this.group.list(this.handover?.groupId), this.group.activeTab(windowId)]);
     return { account: this.saved.session.account, confirmedSetup: this.saved.confirmed, tabs, tab, issue: this.issue,
       ended: this.ended, active: this.handover?.active, offers: [...this.offers.values()].filter((offer) => isPending(offer, now())),
-      instances: this.directory.map((row): InstanceRow => ({ id: row.id, origin: row.origin, name: row.name,
-        kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
-        status: this.live.has(row.id) ? 'connected' : this.failed.has(row.id) ? 'identity-failed' :
-          row.available && this.pins.has(row.id) ? 'available' : 'unavailable' })),
+      instances: this.directory.map((row): InstanceRow => {
+        const confirmation = this.confirmations.get(row.id);
+        return { id: row.id, origin: row.origin, name: row.name,
+          kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
+          confirmation: confirmation && canDial(row, confirmation.pin) ? confirmation.token : undefined,
+          status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
+            this.failed.has(row.id) ? 'identity-failed' : canDial(row, this.pins.get(row.id)) ? 'available' : 'unavailable' };
+      }),
     };
   }
 
@@ -154,6 +161,14 @@ export class LinkController {
           case 'sign-out': await this.signOut(); break;
           case 'not-now': this.saved.confirmed = true; await this.persist(); break;
           case 'connect': await this.connect(command.confirmed); break;
+          case 'confirm-key': await this.confirmKey(command.instanceId, command.confirmation); break;
+          case 'decline-key': {
+            const pending = this.confirmations.get(command.instanceId);
+            if (pending?.token === command.confirmation) {
+              this.confirmations.set(command.instanceId, { pin: pending.pin, token: crypto.randomUUID() });
+            }
+            break;
+          }
           case 'disconnect': await this.unlink(command.instanceId); break;
           case 'decide': await this.decide(command.offer, command.windowId, command.tab); break;
           case 'take-back': if (this.handover?.active.holdId === command.holdId) this.takeBack('taken-back'); break;
@@ -181,6 +196,7 @@ export class LinkController {
     this.saved = { ...blank(), pendingSignOut: session };
     this.directory = [];
     this.pins.clear();
+    this.confirmations.clear();
     this.offers.clear();
     this.failed.clear();
     this.ended = undefined;
@@ -197,6 +213,7 @@ export class LinkController {
       const [directory, manifest] = await Promise.all([this.account.directory(session), this.account.manifest(session)]);
       this.directory = directory;
       const next = new Map<string, InstancePin>();
+      const confirmations = new Map<string, { pin: InstancePin; token: string }>();
       for (const row of directory) {
         const pin = manifest.instances.get(row.id);
         if (!row.linkable || !pin || pin.origin !== row.origin || new URL(pin.origin).hostname !== 'instance.fixture.test') continue;
@@ -204,21 +221,29 @@ export class LinkController {
           const previous = Object.hasOwn(this.saved.pins, row.id) ? this.saved.pins[row.id] : undefined;
           const known = updateKnownPin(previous, pin, manifest.issued);
           this.saved.pins = { ...this.saved.pins, [row.id]: known };
+          if (known.pending) {
+            const pending = this.confirmations.get(row.id);
+            const existing = pending && matchesPin(pending.pin, pin) ? pending : undefined;
+            confirmations.set(row.id, { pin, token: existing?.token ?? crypto.randomUUID() });
+            this.retireIdentity(row.id);
+            continue;
+          }
           if (previous && !matchesPin(previous.pin, pin)) this.live.get(row.id)?.close();
-          if (previous && previous.pin.bindingId !== pin.bindingId) delete this.saved.links[row.id];
           next.set(row.id, pin);
         } catch { this.failed.add(row.id); }
       }
       this.pins = next;
+      this.confirmations = confirmations;
       for (const [id, channel] of this.live) if (!next.has(id)) channel.close();
       await this.persist();
       if (reconnect) for (const row of directory) {
         const pin = next.get(row.id);
-        if (row.available && pin && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
+        if (pin && canDial(row, pin) && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
       }
     } catch (error) {
       if (error instanceof ExpiredAccountError) { await this.signOut(); return; }
       this.pins.clear();
+      this.confirmations.clear();
       for (const channel of this.live.values()) channel.close();
     } finally { this.changed(); }
   }
@@ -231,10 +256,46 @@ export class LinkController {
     await this.persist();
     for (const entry of confirmed) {
       const pin = this.pins.get(entry.id);
-      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && row.available)) {
+      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && canDial(row, pin))) {
         await this.dial(pin, session, true);
       } else this.failed.add(entry.id);
     }
+  }
+
+  private retireIdentity(id: string) {
+    delete this.saved.links[id];
+    clearTimeout(this.retry.get(id));
+    this.retry.delete(id);
+    const channel = this.live.get(id);
+    if (this.handover?.active.instanceId === id) {
+      try { this.takeBack('connection-lost'); }
+      catch { /* The old channel may already have closed. */ }
+    }
+    if (channel && this.pending?.channel === channel) this.clearPending();
+    for (const [key, offer] of this.offers) if (offer.instanceId === id) this.offers.delete(key);
+    this.live.delete(id);
+    channel?.close();
+  }
+
+  private async confirmKey(id: string, token: string) {
+    await this.refresh(false);
+    const confirmation = this.confirmations.get(id);
+    const session = this.saved.session;
+    const known = Object.hasOwn(this.saved.pins, id) ? this.saved.pins[id] : undefined;
+    if (!confirmation || confirmation.token !== token || !session || !known?.pending ||
+        !matchesPin(known.pending, confirmation.pin) ||
+        !this.directory.some((row) => row.id === id && canDial(row, confirmation.pin))) return;
+
+    const { pending, ...previous } = known;
+    this.saved.pins = { ...this.saved.pins, [id]: { ...previous, pin: pending } };
+    try { await this.persist(); }
+    catch (error) {
+      this.saved.pins = { ...this.saved.pins, [id]: known };
+      throw error;
+    }
+    this.confirmations.delete(id);
+    this.pins.set(id, pending);
+    await this.dial(pending, session, true);
   }
 
   private async dial(pin: InstancePin, session: AccountSession, confirmed: boolean) {
@@ -279,6 +340,7 @@ export class LinkController {
   }
 
   private async unlink(id: string) {
+    this.confirmations.delete(id);
     delete this.saved.links[id];
     await this.persist();
     const channel = this.live.get(id);
@@ -305,7 +367,8 @@ export class LinkController {
     const key = offerKey(expected.instanceId, expected.requestId);
     const offer = this.offers.get(key);
     const channel = this.live.get(expected.instanceId);
-    if (!offer || !channel || !isPending(offer, now()) || !sameOffer(offer, expected) || !offer.target) {
+    if (!offer || !channel || !this.pins.has(expected.instanceId) || !Object.hasOwn(this.saved.links, expected.instanceId) ||
+        !isPending(offer, now()) || !sameOffer(offer, expected) || !offer.target) {
       this.issue = 'request-ended';
       return;
     }
@@ -342,7 +405,9 @@ export class LinkController {
   }
 
   private async receive(pin: InstancePin, channel: BrowserChannel, frame: Frame) {
-    if (this.live.get(pin.id) !== channel) return;
+    const current = this.pins.get(pin.id);
+    if (this.live.get(pin.id) !== channel || !current || !matchesPin(pin, current) ||
+        !Object.hasOwn(this.saved.links, pin.id)) return;
     const active = this.handover;
     const ownsHold = active && active.active.instanceId === pin.id && active.active.holdId === frame.hold_id;
     switch (frame.type) {
@@ -397,7 +462,9 @@ export class LinkController {
     try {
       const original = await chrome.tabs.get(hold.tab.id);
       if (original.groupId !== hold.groupId || original.url !== hold.tab.url || original.pendingUrl) throw new Error('Tab changed');
-      const [result] = await chrome.scripting.executeScript({ target: { tabId: hold.tab.id }, func: snapshotPage });
+      const [result] = await chrome.scripting.executeScript({
+        target: { tabId: hold.tab.id }, func: snapshotPage, args: [maxProtectedFrameBytes],
+      });
       const current = await chrome.tabs.get(hold.tab.id);
       if (!result?.result || result.result.url !== hold.tab.url || current.groupId !== hold.groupId || current.url !== hold.tab.url || current.pendingUrl) {
         throw new Error('Tab changed');
@@ -407,7 +474,7 @@ export class LinkController {
       const read = result.result.result;
       if (read.code !== 'ok') { channel.send({ ...reply, code: read.code }); return; }
       const payload = { ...reply, code: 'ok', snapshot: read.text };
-      channel.send(utf8.encode(JSON.stringify(payload)).length <= 65_519 ? payload : { ...reply, code: 'result_too_large' });
+      channel.send(encodeProtectedFrame(payload) ? payload : { ...reply, code: 'result_too_large' });
     } catch { channel.send({ ...reply, code: 'target_changed' }); }
   }
 }

@@ -408,6 +408,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'reorderProjects',
   'requestDesktopUpdate',
   'requestUpdateControl',
+  'resetVaultPasskey',
   'restartBackend',
   'revokeVaultGrant',
   'saveAntigravityAuth',

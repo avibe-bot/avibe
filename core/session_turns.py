@@ -30,12 +30,12 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iterable, Iterator, Literal, Mapping, Optional, TypeVar
 
-from sqlalchemy import and_, exists, literal, or_, select, update
+from sqlalchemy import and_, exists, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
-from core.agent_input import AgentInputMetadata, harness_hint, harness_source
+from core.agent_input import AgentInputMetadata, harness_hint, harness_source, im_dispatch_text
 from core.backend_failure import backend_failure_notification_output, harness_run_identity
 from core.message_context import (
     TERMINAL_COMMIT_KEY,
@@ -87,6 +87,7 @@ from storage.background import (
 from storage.session_reclaim import reconcile_explicit_overrides
 from storage.session_delegations import has_dispatch_pair
 from storage.models import (
+    DELIVERY_SESSION_ORDER_PREDICATE,
     agent_runs,
     agent_sessions,
     message_deliveries as delivery_rows,
@@ -496,7 +497,12 @@ def _collect_delivery_segment(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     return segment
 
 
-def _delivery_dispatch_text(delivery: dict[str, Any]) -> str:
+def _delivery_dispatch_text(delivery: dict[str, Any], *, batch: bool = False) -> str:
+    if batch:
+        payload = delivery_store.delivery_payload(delivery) if "snapshot_json" in delivery else delivery
+        provenance = _scheduled_provenance(payload)
+        if provenance and (origin := provenance["platform_specific"].get("im_origin")):
+            return im_dispatch_text(origin, payload["text"], batch=True)
     text = str(delivery.get("dispatch_text") or "")
     admission = delivery_store.delivery_admission_context(delivery)
     route = admission.get("message_handler_route")
@@ -517,7 +523,7 @@ def _delivery_dispatch_text(delivery: dict[str, Any]) -> str:
 
 
 def _segment_dispatch_text(segment: list[dict[str, Any]]) -> str:
-    texts = [_delivery_dispatch_text(row) for row in segment]
+    texts = [_delivery_dispatch_text(row, batch=len(segment) > 1) for row in segment]
     texts = [text for text in texts if text.strip()]
     leader = segment[0] if segment else {}
     if "snapshot_json" in leader:
@@ -760,6 +766,7 @@ class _InFlightAdmission:
     task: asyncio.Task[Any] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     shutdown_fenced: bool = False
+    steer_attempt_id: str | None = None
 
 
 @dataclass
@@ -838,6 +845,8 @@ class SessionTurnManager:
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
+        self._dispatching_steers: set[str] = set()
+        self._dispatching_starts: set[str] = set()
         self._shutting_down: bool = False
         self._native_terminal_tasks: set[asyncio.Task[None]] = set()
         self._pending_native_starts: dict[str, _PendingNativeStart] = {}
@@ -4006,6 +4015,28 @@ class SessionTurnManager:
         attempt_id: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        # Off-loop claims are covered by _inflight_admissions until this
+        # handoff (no intervening yield). Pending steers claim on this loop.
+        # The adapter alone cannot see preparation or receipt persistence.
+        self._dispatching_steers.add(attempt_id)
+        try:
+            return await self._send_steer_batch(
+                backend, deliveries, logical_turn_id=logical_turn_id, native_turn_id=native_turn_id,
+                attempt_id=attempt_id, context=context,
+            )
+        finally:
+            self._dispatching_steers.discard(attempt_id)
+
+    async def _send_steer_batch(
+        self,
+        backend: str,
+        deliveries: list[dict[str, Any]],
+        *,
+        logical_turn_id: str,
+        native_turn_id: str,
+        attempt_id: str,
+        context: "MessageContext",
+    ) -> DeliveryResult:
         delivery_id = str(deliveries[0]["id"])
         # The steering claim has committed. Other viewers must see the same
         # read-only pending row while the native write is in flight.
@@ -4030,7 +4061,7 @@ class SessionTurnManager:
                 return await self._finish_steer(
                     delivery_id,
                     steer_result(SteerOutcome.REFUSED, reason="attachments_unavailable"),
-                    context=context,
+                    context=context, expected_attempt_id=attempt_id,
                 )
             metadata = await self._steer_input_metadata(deliveries)
             request = SteerRequest(
@@ -4817,6 +4848,7 @@ class SessionTurnManager:
                         )
                         if same_active:
                             tx_attempt_id = delivery_store.new_attempt_id()
+                            inflight.steer_attempt_id = tx_attempt_id
                             tx_native_id = str(identity[1])
                             tx_turn_id = observed_id
                             tx_steer_backend = str(current["backend"])
@@ -5354,6 +5386,7 @@ class SessionTurnManager:
                         ):
                             tx_turn_id = observed_turn_id
                             tx_attempt_id = delivery_store.new_attempt_id()
+                            inflight.steer_attempt_id = tx_attempt_id
                             tx_native_id = str(identity[1])
                             tx_steer_backend = str(current_turn["backend"])
                             tx_claimed_rows = delivery_store.open_steer_attempt_batch(
@@ -5799,7 +5832,9 @@ class SessionTurnManager:
                     # or reconciling. A late or duplicate one for an attempt already settled
                     # would otherwise move a Delivery a newer Turn has since claimed.
                     if not attempt_id or not attempt_rows or any(
-                        row["state"] not in {"steering", "reconciling_steer"} for row in attempt_rows
+                        row["state"] not in {"steering", "reconciling_steer"}
+                        or row.get("current_receipt_outcome") == "accepted"
+                        for row in attempt_rows
                     ):
                         return (
                             DeliveryResult(
@@ -5877,6 +5912,10 @@ class SessionTurnManager:
                     if outcome_value == SteerOutcome.ACCEPTED.value
                     else "unknown"
                 )
+                if expected_attempt_id is not None:
+                    current = delivery_store.get_delivery(conn, delivery_id)
+                    if not current or current.get("current_attempt_id") != expected_attempt_id:
+                        return
                 persisted_rows = delivery_store.mark_attempt_receipt_batch(
                     conn,
                     leader_delivery_id=delivery_id,
@@ -6841,6 +6880,22 @@ class SessionTurnManager:
         projected = self.in_flight.get(str(turn["session_id"]))
         if projected is not None and not projected.task.done():
             return projected.logical_turn_id == turn_id
+        # Shared Bot validation and launch can yield before in_flight exists.
+        if attempt_id in self._dispatching_starts:
+            return False
+        self._dispatching_starts.add(attempt_id)
+        try:
+            return await self._launch_persisted_turn(turn, deliveries, context)
+        finally:
+            self._dispatching_starts.discard(attempt_id)
+
+    async def _launch_persisted_turn(
+        self, turn: dict[str, Any], deliveries: list[dict[str, Any]], context: Optional["MessageContext"],
+    ) -> bool:
+        turn_id = str(turn["id"])
+        backend = str(turn.get("backend") or "").strip()
+        attempt_id = str(turn["start_attempt_id"])
+        delivery = deliveries[0]
         try:
             resolved = (
                 self._delivery_context(str(turn["session_id"]))
@@ -7666,6 +7721,17 @@ class SessionTurnManager:
             self._record_turn_carry_notices(conn, session_id, turn_id, notices)
         return carried
 
+    # A key range, not LIKE: seek directly to pending work and exclude done tombstones.
+    _OUTAGE_ACTION_PREFIX = "harness_outage_action:"
+    _BAD_OUTAGE_ACTION_PREFIX = "harness_outage_action_bad:"
+    _PENDING_OUTAGE_ACTIONS = and_(
+        state_meta.c.key >= _OUTAGE_ACTION_PREFIX, state_meta.c.key < "harness_outage_action;",
+    )
+
+    def has_pending_outage_action_summaries(self) -> bool:
+        with self._sqlite_engine().connect() as reader:
+            return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
+
     def _record_outage_action_summary(
         self, conn: Connection, session_id: str, turn_id: str, *, run_ids: Iterable[str], retained: Iterable[str] = (),
         admitted: Mapping[str, Any] | None = None,
@@ -7739,9 +7805,10 @@ class SessionTurnManager:
                     conn.execute(update(agent_runs).where(agent_runs.c.id == row["id"]).values(
                         metadata_json=json.dumps(metadata), callback_status="skipped",
                     ))
-            entry_key = f"harness_outage_action:{episode}:{caller}"
+            entry_key = f"{self._OUTAGE_ACTION_PREFIX}{episode}:{caller}"
             finalized_key = f"harness_outage_action_done:{episode}:{caller}"
-            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == finalized_key)):
+            bad_key = f"{self._BAD_OUTAGE_ACTION_PREFIX}{episode}:{caller}"
+            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((finalized_key, bad_key)))):
                 continue  # Neither reopen nor create a second waking prompt.
             stored = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == entry_key))
             entry = json.loads(stored) if stored else {
@@ -7762,8 +7829,33 @@ class SessionTurnManager:
         from storage.background import enqueue_run_in_connection
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
-        prefix = "harness_outage_action:"
-        predicate = and_(state_meta.c.key >= prefix, state_meta.c.key < "harness_outage_action;")
+        def decode(key: str, raw: str) -> tuple[dict[str, Any], list[Any]] | str:
+            # Return only fixed reasons for malformed payloads. Storage and
+            # target failures must still retry, not quarantine valid work.
+            def strings(values: Any) -> bool:
+                # SQLite text bindings must be encodable even after JSON unescaping.
+                return isinstance(values, list) and bool(values) and all(
+                    isinstance(value, str) and value.strip().encode("utf-8") for value in values
+                )
+
+            try:
+                entry = json.loads(raw)
+                if not isinstance(entry, dict) or not strings([entry.get("episode"), entry.get("caller")]):
+                    return "invalid episode or caller"
+                if key != f"{self._OUTAGE_ACTION_PREFIX}{entry['episode']}:{entry['caller']}":
+                    return "episode or caller does not match key"
+                route = entry.get("route")
+                if "route" not in entry or (route is not None and not (strings(route) and len(route) == 2)):
+                    return "invalid route"
+                if not all(strings(entry.get(field)) for field in ("turn_ids", "run_ids", "authorities")):
+                    return "invalid refs or authorities"
+                snapshots = [json.loads(value) for value in entry["authorities"]]
+                if not all(isinstance(snapshot, list) for snapshot in snapshots):
+                    return "invalid authority snapshot"
+                return entry, snapshots[0] if len(snapshots) == 1 else []
+            except (ValueError, RecursionError):
+                return "invalid JSON or text encoding"
+
         def ready(conn: Connection, entry: dict[str, Any], busy: dict[str, bool]) -> bool:
             episode = entry["episode"]
             if episode not in busy:
@@ -7781,17 +7873,31 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as reader:
             busy: dict[str, bool] = {}
-            keys = [row.key for row in reader.execute(select(state_meta.c.key, state_meta.c.value_json).where(predicate))
-                    if ready(reader, json.loads(row.value_json), busy)]
+            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_OUTAGE_ACTIONS)
+            keys = []
+            for row in reader.execute(pending):
+                decoded = decode(row.key, row.value_json)
+                if isinstance(decoded, str) or ready(reader, decoded[0], busy):
+                    keys.append(row.key)
         if not keys:
             return False
         enqueued = False
+        quarantined = []
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             entries = conn.execute(select(state_meta).where(state_meta.c.key.in_(keys))).mappings().all()
             busy = {}
             for row in entries:
-                entry = json.loads(row["value_json"])
+                decoded = decode(row["key"], row["value_json"])
+                if isinstance(decoded, str):
+                    # Rechecked under the writer lock. Preserve the original value for diagnosis.
+                    bad_key = row["key"].replace(self._OUTAGE_ACTION_PREFIX, self._BAD_OUTAGE_ACTION_PREFIX, 1)
+                    if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == bad_key)):
+                        bad_key = f"{bad_key}:{uuid.uuid4().hex}"
+                    conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(key=bad_key))
+                    quarantined.append((row["key"], decoded))
+                    continue
+                entry, snapshot = decoded
                 if not ready(conn, entry, busy):
                     continue
                 route = tuple(entry["route"]) if entry["route"] else None
@@ -7804,8 +7910,6 @@ class SessionTurnManager:
                 run_ids = entry["run_ids"]
                 # A single wake runs as one principal. Do not promote mixed,
                 # missing, or malformed authority to trusted local work.
-                authorities = entry.get("authorities", ())
-                snapshot = json.loads(authorities[0]) if len(authorities) == 1 else []
                 authority = snapshot[1] if len(snapshot) == 2 and snapshot[0] == "remote" else None
                 if target is not None and run_ids and (snapshot == ["local"] or isinstance(authority, dict) and authority):
                     retained = set((current.get("retained") or {}).get(caller, ())) - set(run_ids)
@@ -7832,8 +7936,10 @@ class SessionTurnManager:
                     delivery_store.close_outage_episode(conn, route, entry["episode"])
                 # Tombstone is outside the pending scan: restart cannot send this episode twice.
                 conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(
-                    key=row["key"].replace(prefix, "harness_outage_action_done:", 1), value_json="{}",
+                    key=row["key"].replace(self._OUTAGE_ACTION_PREFIX, "harness_outage_action_done:", 1), value_json="{}",
                 ))
+        for key, reason in quarantined:
+            logger.warning("Quarantined outage summary %r: %s", key, reason)
         return enqueued
 
     def _settle_outage_action_runs(self, conn: Connection, turn_id: str, run_ids: Iterable[str]) -> None:
@@ -10369,15 +10475,10 @@ class SessionTurnManager:
             if queued is not None:
                 return True
             successor = conn.execute(
-                select(session_turn_rows.c.id)
-                .where(session_turn_rows.c.session_id == session_id)
-                .where(session_turn_rows.c.id != completed_turn_id)
-                .where(
-                    session_turn_rows.c.state.in_(
-                        ("waiting",) + delivery_store.TURN_OWNER_STATES
-                    )
-                )
-                .limit(1)
+                delivery_store.open_turn_keys(
+                    session_turn_rows.c.session_id == session_id,
+                    session_turn_rows.c.id != completed_turn_id,
+                ).limit(1)
             ).first()
             return successor is not None
 
@@ -10393,29 +10494,41 @@ class SessionTurnManager:
 
         page_limit = max(1, int(limit))
         with self._sqlite_engine().connect() as conn:
-            predecessor_rows = session_turn_rows.alias("recovery_predecessor")
-            live_turn = exists(
-                select(session_turn_rows.c.id)
-                .where(
-                    session_turn_rows.c.session_id == agent_sessions.c.id,
-                    session_turn_rows.c.state.in_(delivery_store.TURN_OWNER_STATES),
+            # Probe owners and FIFO heads only for sessions with queued work.
+            queued = select(delivery_rows.c.session_id).where(delivery_rows.c.state == "queued")
+            if cursor:
+                queued = queued.where(delivery_rows.c.session_id > cursor)
+            if occupied:
+                queued = queued.where(~delivery_rows.c.session_id.in_(occupied))
+            queued_sessions = queued.distinct().subquery("queued_sessions")
+            # A correlated semi-join keeps SQLite from driving the query from
+            # all active sessions when ANALYZE overestimates the queued set.
+            active_session = exists(
+                select(agent_sessions.c.id).where(
+                    agent_sessions.c.id == queued_sessions.c.session_id,
+                    agent_sessions.c.status == "active",
                 )
-                .correlate(agent_sessions)
+            )
+            live_turn = exists(
+                select(session_turn_rows.c.id).where(
+                    session_turn_rows.c.session_id == queued_sessions.c.session_id,
+                    delivery_store.live_turn_predicate(),
+                )
             )
             head_id = (
                 select(delivery_rows.c.id)
                 .where(
-                    delivery_rows.c.session_id == agent_sessions.c.id,
+                    delivery_rows.c.session_id == queued_sessions.c.session_id,
                     delivery_rows.c.state == "queued",
                 )
                 .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
                 .limit(1)
-                .correlate(agent_sessions)
+                .correlate(queued_sessions)
                 .scalar_subquery()
             )
             open_query = (
                 select(
-                    agent_sessions.c.id.label("session_id"),
+                    queued_sessions.c.session_id,
                     literal("open_head").label("kind"),
                     delivery_rows.c.id.label("delivery_id"),
                     delivery_rows.c.state.label("delivery_state"),
@@ -10434,22 +10547,16 @@ class SessionTurnManager:
                     literal(None).label("start_attempt_id"),
                     literal(None).label("native_turn_id"),
                 )
+                .select_from(queued_sessions)
                 .join(delivery_rows, delivery_rows.c.id == head_id)
-                .where(
-                    agent_sessions.c.status == "active",
-                    ~live_turn,
-                )
+                .where(active_session, ~live_turn)
                 .order_by(
-                    agent_sessions.c.id,
+                    queued_sessions.c.session_id,
                     delivery_rows.c.submitted_at,
                     delivery_rows.c.id,
                 )
                 .limit(page_limit + 1)
             )
-            if cursor:
-                open_query = open_query.where(agent_sessions.c.id > cursor)
-            if occupied:
-                open_query = open_query.where(~agent_sessions.c.id.in_(occupied))
             open_rows = [dict(row) for row in conn.execute(open_query).mappings()]
             for row in open_rows:
                 row["outage_route"] = delivery_store.outage_route(conn, row)
@@ -10467,6 +10574,21 @@ class SessionTurnManager:
                             delivery_history_json=ordinary["delivery_history_json"], outage_route=None,
                         )
 
+            # The inclusive lower bound covers every NOT NULL text key, including
+            # the empty string, and gives SQLite an index range even on page one.
+            sid = session_turn_rows.c.session_id
+            turn_page = sid > cursor if cursor else sid >= ""
+            if occupied:
+                turn_page = and_(turn_page, ~sid.in_(occupied))
+            # Merge the two indexes in session order. OFFSET 0 keeps SQLite
+            # from flattening the union and sorting via terminal history.
+            owners = (
+                delivery_store.open_turn_keys(turn_page)
+                .order_by("session_id")
+                .offset(0)
+                .subquery("open_turns")
+            )
+            predecessor_rows = session_turn_rows.alias("recovery_predecessor")
             turn_candidates = (
                 select(
                     session_turn_rows.c.session_id.label("session_id"),
@@ -10524,6 +10646,8 @@ class SessionTurnManager:
                     session_turn_rows.c.created_at.label("sort_at"),
                     literal(0).label("sort_kind"),
                 )
+                .select_from(owners)
+                .join(session_turn_rows, session_turn_rows.c.id == owners.c.id)
                 .join(
                     delivery_rows,
                     delivery_rows.c.id == session_turn_rows.c.initial_delivery_id,
@@ -10556,20 +10680,12 @@ class SessionTurnManager:
                     )
                 )
                 .order_by(
-                    session_turn_rows.c.session_id,
+                    owners.c.session_id,
                     session_turn_rows.c.created_at,
                     session_turn_rows.c.id,
                 )
                 .limit(page_limit + 1)
             )
-            if cursor:
-                turn_candidates = turn_candidates.where(
-                    session_turn_rows.c.session_id > cursor
-                )
-            if occupied:
-                turn_candidates = turn_candidates.where(
-                    ~session_turn_rows.c.session_id.in_(occupied)
-                )
             fence_candidates = (
                 select(
                     delivery_rows.c.session_id.label("session_id"),
@@ -10599,7 +10715,11 @@ class SessionTurnManager:
                         == delivery_rows.c.current_target_turn_id,
                     )
                 )
-                .where(delivery_rows.c.state.in_(delivery_store.FENCE_STATES))
+                # Match the ordered partial index, but keep the narrower FSM filter.
+                # Both hints discourage a state-first search and sort before ANALYZE.
+                .where(delivery_rows.c.session_id > cursor if cursor else delivery_rows.c.session_id >= "")
+                .where(func.likely(text(f"message_deliveries.{DELIVERY_SESSION_ORDER_PREDICATE}")))
+                .where(func.likely(delivery_rows.c.state.in_(delivery_store.FENCE_STATES)))
                 .order_by(
                     delivery_rows.c.session_id,
                     delivery_rows.c.submitted_at,
@@ -10607,10 +10727,6 @@ class SessionTurnManager:
                 )
                 .limit(page_limit + 1)
             )
-            if cursor:
-                fence_candidates = fence_candidates.where(
-                    delivery_rows.c.session_id > cursor
-                )
             if occupied:
                 fence_candidates = fence_candidates.where(
                     ~delivery_rows.c.session_id.in_(occupied)
@@ -11059,6 +11175,9 @@ class SessionTurnManager:
             )
             return True
         if delivery["state"] in {"steering", "reconciling_steer"}:
+            attempt_id = str(delivery.get("current_attempt_id") or "")
+            if not attempt_id or attempt_id in self._dispatching_steers:
+                return False
             if (
                 delivery["state"] == "reconciling_steer"
                 and delivery.get("current_receipt_outcome") == "accepted"
@@ -11066,14 +11185,13 @@ class SessionTurnManager:
                 result = await self._finish_steer(
                     str(delivery["id"]),
                     _accepted_steer_receipt(delivery),
-                    context=None,
+                    context=None, expected_attempt_id=attempt_id,
                 )
                 return result.state != "reconciling_steer"
-            attempt_id = str(delivery.get("current_attempt_id") or "")
             expected_native = str(
                 delivery.get("current_expected_native_turn_id") or ""
             )
-            if not target_turn_id or not attempt_id or not expected_native:
+            if not target_turn_id or not expected_native:
                 return False
             with self._sqlite_engine().connect() as conn:
                 target_turn = delivery_store.get_turn(conn, target_turn_id)
@@ -11567,9 +11685,12 @@ class SessionTurnManager:
                 expected_native_id = str(
                     attempt.get("current_expected_native_turn_id") or ""
                 )
+                admission = self._inflight_admissions.get(str(attempt["session_id"]))
                 if (
                     not attempt_id
                     or attempt_id in seen_attempt_ids
+                    or attempt_id in self._dispatching_steers
+                    or (admission is not None and admission.steer_attempt_id == attempt_id)
                     or not attempt_target
                     or (target_turn_id is not None and attempt_target != target_turn_id)
                 ):
@@ -11592,7 +11713,7 @@ class SessionTurnManager:
             result = await self._finish_steer(
                 str(attempt["id"]),
                 _accepted_steer_receipt(attempt),
-                context=None,
+                context=None, expected_attempt_id=str(attempt["current_attempt_id"]),
             )
             if result.state != "reconciling_steer":
                 recovered.append(str(attempt["session_id"]))
@@ -11762,6 +11883,12 @@ class SessionTurnManager:
                 is not None
             )
 
+    def _start_is_live(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
+        projected = self.in_flight.get(session_id)
+        return attempt_id in self._dispatching_starts or (
+            projected is not None and projected.logical_turn_id == turn_id and not projected.task.done()
+        )
+
     async def recover_durable_delivery_state(
         self,
         session_id: str | None = None,
@@ -11894,6 +12021,12 @@ class SessionTurnManager:
                         ):
                             pending_steers.append((target_session, turn_id))
                     continue
+                # A live launch explains missing evidence, not a persisted Stop
+                # or a deferred native binding. Honor both of those above.
+                if latest["state"] == "starting" and self._start_is_live(
+                    target_session, turn_id, str(latest["start_attempt_id"]),
+                ):
+                    continue
                 delivery = delivery_store.delivery_for_turn(conn, turn_id)
                 if delivery is None:
                     raise RuntimeError(f"durable Turn {turn_id} lost its initial Delivery")
@@ -11994,6 +12127,8 @@ class SessionTurnManager:
                 await self._start_persisted_turn(successor_turn_id)
 
         for target_session, turn_id, attempt_id in unresolved_starts:
+            if self._start_is_live(target_session, turn_id, attempt_id):
+                continue
             terminal = await self._terminalize_durable_turn_async(
                 turn_id,
                 "failed",

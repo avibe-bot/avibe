@@ -547,6 +547,11 @@
       "factor_unavailable": "This Vault's Passkey record is incomplete or disabled, so this can't be moved to Protected. It is still Standard and works as before.",
       "owner_only": "Only the instance owner can perform this Vault action."
     },
+    "passkey_reset": {
+      "protected_items_exist": "This vault still has Protected items, so the passkey can't be reset.",
+      "conversion_in_flight": "A move to Protected is in progress. Finish or cancel it before resetting the passkey.",
+      "not_configured": "No passkey is set up for this vault."
+    },
     "hd": {
       "addressCheckFailed": "The wallet was not saved because account #0 does not match the browser-derived addresses. Do not send funds; keep your backup and resolve the mismatch before retrying.",
       "invalidWallet": "This operation requires a standard-tier HD wallet with valid account metadata. To sign, select evm, bitcoin or solana and an enabled account (0–19); the signing scheme must match the chain. Create or import the wallet in Vault without sending words or seed bytes to the server.",
@@ -1477,6 +1482,11 @@
       "responseEnded": "The executor's response ended as {status}.",
       "callFailed": "The provider's {tool} call failed.",
       "triedSources": "Tried: {sources}.",
+      "notFound": "HTTP 404 Not Found: {url}",
+      "gone": "HTTP 410 Gone: {url}",
+      "notFoundShort": "HTTP 404 Not Found.",
+      "goneShort": "HTTP 410 Gone.",
+      "httpError": "HTTP {status}: {reason}.",
       "imageMissing": "The image endpoint returned no image data.",
       "imageUnreadable": "The image endpoint returned an image that could not be used.",
       "imageModelUnavailable": "{model} is no longer available this turn.",
@@ -1793,8 +1803,10 @@
       "slackTokenValid": "Slack token format is valid",
       "slackBotConfigured": "Bot token is configured",
       "slackBotMissing": "Bot token is not configured",
+      "slackBotNotFound": "Bot token is configured, but Avibe cannot find the stored token",
       "slackAppConfigured": "App token is configured (Socket Mode)",
       "slackAppMissing": "App token is not configured",
+      "slackAppNotFound": "App token is configured, but Avibe cannot find the stored token (Socket Mode)",
       "slackValidationFailed": "Slack token validation failed: {reason}",
       "slackConfigMissing": "Cannot check Slack: configuration not loaded",
       "agentCliFound": "{agent} CLI found: {path}",

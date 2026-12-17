@@ -1,8 +1,9 @@
 name: Rehearse the released-wheel Model Hub E2E
 
-# Rehearse the minimum wheel with its own tests, and this checkout's tests with
-# a published wheel that implements their contract. Both pairs are pinned and
-# must pass the same absolute checks. This does not qualify or publish an engine.
+# Rehearse the pinned released wheel with its own tag tests to catch harness
+# regressions in .github/actions/model-hub-released-e2e. HEAD tests against
+# HEAD code are already covered by .github/workflows/model-hub-e2e.yml. This
+# does not qualify or publish an engine.
 
 on:
   pull_request:
@@ -36,10 +37,6 @@ jobs:
             version: '3.2.8'
             commit: 643075b3fa441939e4aa476e53cff747703e22a3
             sha256: 71f37919f62ad76d4355ce6f226d288811a278a0b83250a9b7f9e0f3cb199d66
-          - tests: head
-            version: '3.2.10'
-            commit: d65d94d61e15d8dc06d8971f85c49be150318d04
-            sha256: cdbcf924ec02b5340e92741a689fc75f178aff21abc2b6b6e17555ae79fcbaad
     env:
       RC_TAG: v${{ matrix.version }}
       RC_TAG_COMMIT: ${{ matrix.commit }}
@@ -100,7 +97,7 @@ jobs:
         uses: ./.github/actions/model-hub-released-e2e
         with:
           wheel: ${{ runner.temp }}/rehearsal/${{ env.RC_WHEEL }}
-          tests-source: ${{ matrix.tests == 'tag' && 'released-src' || '.' }}
+          tests-source: released-src
           engine-manifest: ${{ runner.temp }}/rehearsal/local-manifest.json
           work-dir: ${{ runner.temp }}/rehearsal/run
 

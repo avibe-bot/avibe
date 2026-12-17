@@ -1,4 +1,4 @@
-"""Admission facts for an IM room speaking to a Bot in its Avibe Session."""
+"""Admission facts for an IM room speaking to an Agent or a Bot."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
-from core.agent_input import im_dispatch_text
+from core.agent_input import im_dispatch_text, im_name
 from core.input_admission import AdmittedInput, InputEnvelope, InputProvenance, InputSender, admit_input
 from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_context
@@ -54,13 +54,47 @@ def _is_reply(context: MessageContext, platform: str) -> bool:
     return bool(context.thread_id and context.thread_id != context.message_id)
 
 
+def im_address(context: MessageContext) -> ParsedSessionKey:
+    address = build_session_key_for_context(context, include_thread=True)
+    return replace(address, platform="lark") if address.platform == "feishu" else address
+
+
 def bot_im_identity(context: MessageContext) -> tuple[ParsedSessionKey, str | None]:
     """Also checked before routing: an IM retry may arrive after unbinding."""
-    address = build_session_key_for_context(context, include_thread=True)
-    if address.platform == "feishu":
-        address = replace(address, platform="lark")
+    address = im_address(context)
     # Both Deliveries and accepted Messages use the same room-qualified identity.
     return address, message_deliveries.native_dedupe_key(address.platform, context.message_id, scope_id=address.to_key())
+
+
+def im_origin(
+    conn: Connection, context: MessageContext, address: ParsedSessionKey, *,
+    sender_name: str, channel_name: str | None, text: str,
+) -> dict[str, Any] | None:
+    """Capture native facts under the admission lock, never on dispatch or replay."""
+    sender = context.user_id
+    message_id = context.message_id
+    ids = [sender, message_id, address.scope_id, context.channel_id]
+    if address.thread_id is not None:
+        ids.append(address.thread_id)
+    if address.platform not in IM_PLATFORMS or not all(
+        isinstance(value, str) and _NATIVE_ID.fullmatch(value) for value in ids
+    ):
+        return None
+    origin = {
+        "platform": address.platform,
+        "room": address.to_key(),
+        # A DM's room names the user, but a reaction needs the native chat.
+        "channel_id": context.channel_id,
+        "message_id": message_id,
+        "sender_id": sender,
+        "sender_name": sender_name,
+        "role": _sender_role(conn, address.platform, sender),
+        "is_reply": _is_reply(context, address.platform),
+        "body_chars": len(text),
+    }
+    if not address.is_dm and (name := im_name(channel_name)):
+        origin["channel_name"] = name
+    return origin
 
 
 def admit_bot_im_input(
@@ -69,6 +103,7 @@ def admit_bot_im_input(
     *,
     session_id: str,
     sender_name: str,
+    channel_name: str | None = None,
     text: str,
     attachments: list[dict[str, Any]] | None = None,
     delivery_id: str | None = None,
@@ -81,28 +116,9 @@ def admit_bot_im_input(
     if not message_deliveries.has_substantive_input(text, has_attachments=bool(attachments)):
         raise ValueError("Message contains no deliverable text or attachment")
     address, native_id = bot_im_identity(context)
-    sender = context.user_id
-    message_id = context.message_id
-    ids = [sender, message_id, address.scope_id, context.channel_id]
-    if address.thread_id is not None:
-        ids.append(address.thread_id)
-    if address.platform not in IM_PLATFORMS or not all(
-        isinstance(value, str) and _NATIVE_ID.fullmatch(value) for value in ids
-    ):
+    origin = im_origin(conn, context, address, sender_name=sender_name, channel_name=channel_name, text=text)
+    if not origin:
         raise ValueError("Invalid IM origin")
-    room = address.to_key()
-    origin = {
-        "platform": address.platform,
-        "room": room,
-        # A DM's room names the user, but a reaction needs the native chat.
-        "channel_id": context.channel_id,
-        "message_id": message_id,
-        "sender_id": sender,
-        "sender_name": sender_name,
-        "role": _sender_role(conn, address.platform, sender),
-        "is_reply": _is_reply(context, address.platform),
-        "body_chars": len(text),
-    }
     envelope = InputEnvelope(
         session_id=session_id,
         scope_id=None,
@@ -128,6 +144,6 @@ def admit_bot_im_input(
         # lexical message id. The immutable origin remains the source of the chat id.
         conn.execute(scopes.update().where(scopes.c.id == address.session_scope).values(
             metadata_json=func.json_set(scopes.c.metadata_json, "$.last_bot_dm",
-                                        func.json_object("room", room, "message_id", message_id)),
+                                        func.json_object("room", origin["room"], "message_id", origin["message_id"])),
         ))
     return admitted

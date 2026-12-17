@@ -5,12 +5,11 @@ import json
 import re
 
 from core.mobile_health_contract import MobileError, object_fields
-from vibe.browser_noise import MAX_PLAINTEXT_BYTES
-
 CHANNEL_PROTOCOL = "avibe-browser-v1"
 TICKET_PREFIX = "ticket."
 TICKET_TTL = 30
 MAX_FRAME_BYTES = 4096
+MAX_PROTECTED_FRAME_BYTES = 4 * 1024 * 1024
 
 _REQUEST_ID = re.compile(r"bhreq_[a-f0-9]{32}")
 _TARGET = re.compile(r"[a-f0-9]{32}")
@@ -58,7 +57,7 @@ class SnapshotResult:
                            for key in ("hold_id", "operation_id"))
                     or (code == "ok" and not isinstance(frame["snapshot"], str))
                     or len(json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-                    > MAX_PLAINTEXT_BYTES):
+                    > MAX_PROTECTED_FRAME_BYTES):
                 raise ValueError
         except (MobileError, ValueError, TypeError, RecursionError):
             raise MobileError("invalid_frame") from None

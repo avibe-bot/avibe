@@ -50,12 +50,12 @@ export function VoiceboxExperimentRow() {
       <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
         <Cpu aria-hidden className="size-4 text-mint-ink" />
       </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="flex flex-wrap items-center justify-between gap-2">
+      <span className={clsx('flex min-w-0 flex-1 flex-col gap-1', paired && 'md:grid md:grid-cols-[minmax(0,1fr)_auto] md:gap-x-3')}>
+        <span className="flex flex-wrap items-center justify-between gap-2 md:contents">
           <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.voicebox.title')}</span>
-          {paired && <Badge variant="success" className="font-mono">{t('settings.experimental.voicebox.paired.on')}</Badge>}
+          {paired && <Badge variant="success" className="shrink-0 font-mono md:col-start-2 md:row-span-2 md:row-start-1 md:self-center">{t('settings.experimental.voicebox.paired.on')}</Badge>}
         </span>
-        <span className="text-[12px] leading-relaxed text-muted">
+        <span className="text-[12px] leading-relaxed text-muted md:col-start-1 md:row-start-2">
           {unsupported ? t('settings.experimental.voicebox.row.unsupported') : t('settings.experimental.voicebox.summary')}
         </span>
         {status === null && !failed && (

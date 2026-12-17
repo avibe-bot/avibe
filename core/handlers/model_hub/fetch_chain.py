@@ -17,6 +17,7 @@ from config.v2_config import (
     is_keyless_exa_source,
     model_hub_builtin_source,
 )
+from core.agent_core.ai.errors import redact_provider_url
 from core.agent_core.messages import HostedAttempt, HostedCost, WebFetchRecord
 from core.web_fetch_worker.policy import FetchFailure
 
@@ -76,6 +77,7 @@ class FetchChain:
         self.facts: list[dict[str, Any]] = []
         self.tried: list[FetchAttempt] = []
         self._gate_error: str | None = None
+        self._target_error: str | None = None
 
     @property
     def _engine(self):
@@ -206,7 +208,7 @@ class FetchChain:
                 await self._record_local_usage(source, slot)
             raise
         except FetchFailure as exc:
-            raw = {"error_code": exc.code, "terminal": exc.terminal, "sent": sent}
+            raw = {"error_code": exc.code, "terminal": exc.terminal, "target_status": exc.target_status, "sent": sent}
         sent = bool(raw.get("sent", sent))
         skipped = raw.get("skipped")
         if skipped and not sent:
@@ -217,12 +219,18 @@ class FetchChain:
             }
         code = raw.get("error_code") or ("fetch_unavailable" if skipped else None)
         if code:
-            record = {
-                "status": "failed", "error_code": code,
-                "error": self.say(f"hostedTools.errorCode.{code}"),
-                "content": self.say(f"hostedTools.errorCode.{code}"),
-            }
             moves_on = not raw.get("terminal", False)
+            message = self.say(f"hostedTools.errorCode.{code}")
+            status = raw.get("target_status")
+            if status in {404, 410} and not moves_on:
+                key = "modelHub.hostedTools.notFound" if status == 404 else "modelHub.hostedTools.gone"
+                message = self.say(key, url=redact_provider_url(self.requested_url))
+                if len(message) > 1000:  # Never fabricate a shortened URL; requested_url retains it.
+                    message = self.say(key + "Short")
+            elif status is not None:
+                message = self.say("modelHub.hostedTools.httpError", status=str(status), reason=message)
+                self._target_error = message
+            record = {"status": "failed", "error_code": code, "error": message, "content": message}
         else:
             record = {"status": "completed", **raw}
             moves_on = False
@@ -492,6 +500,10 @@ class FetchChain:
                 raw = dict(raw)
                 tried = ", ".join(dict.fromkeys(item.source.display_name for item in self.tried))
                 raw["error"] = f"{raw.get('error', '')} {self.say('modelHub.hostedTools.triedSources', sources=tried)}".strip()[:1000]
+        # Keep the page's HTTP response distinct from the last service or gate failure.
+        if self._target_error and raw.get("status") == "failed" and (last is None or last.kind != "local"):
+            raw = {**raw, "error": f"{self._target_error} {raw['error']}"[:1000],
+                   "content": f"{self._target_error} {raw['content']}"}
         record = self._record(raw)
         if self.facts:
             record["attempts"] = self.facts

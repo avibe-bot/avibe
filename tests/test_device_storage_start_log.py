@@ -27,6 +27,13 @@ def child_reply(monkeypatch, program):
     ('print("quiet")', 'quiet', 'unknown'),  # Old or missing detail.
     ('print("quiet private@example.invalid")', 'waiting', 'unknown'),
     ('print("ready junk")', 'waiting', 'unknown'),
+    ('print("waiting lock_held file 4294967296")', 'waiting', 'unknown'),
+    ('print("waiting lock_held file 0007")', 'waiting', 'unknown'),
+    ('print("waiting lock_held sqlite 12")', 'waiting', 'unknown'),
+    ('print("waiting low_space file 12")', 'waiting', 'unknown'),
+    ('print("waiting lock_held file 1 junk")', 'waiting', 'unknown'),
+    ('print("waiting lock_held file -")', 'waiting', 'lock_held source=file holder_pid=unknown holder_role=unknown'),
+    ('print("waiting lock_held sqlite")', 'waiting', 'lock_held source=sqlite'),
     ('print("waiting low_space")', 'waiting', 'low_space'),
     ('import sys;sys.stdout.buffer.write(b"quiet "+b"\\xff"*200000+b"\\n")', 'waiting', 'unknown'),
     ('print("not-a-state")', 'waiting', 'unknown'),
@@ -45,6 +52,20 @@ def test_untrusted_worker_reply(monkeypatch, caplog, program, state, why):
     timing.assert_within_budget()
     assert ('quiet' if result.quiet else result.state) == state
     logged(caplog, state, ' reason=' + why if why else '')
+
+
+def test_longest_holder_frame_and_page_role(monkeypatch, caplog):
+    pid = 4294967295
+    frame = f'waiting lock_held file {pid}\n'
+    assert len(frame.encode('ascii')) < 64
+    child_reply(monkeypatch, f'print({frame!r}, end="")')
+    caplog.set_level('INFO', logger=handoff.__name__)
+    monkeypatch.setattr(handoff.runtime, 'process_start_token', lambda requested: 'birth' if requested == pid else None)
+    monkeypatch.setattr(handoff.runtime, 'read_service_instance_lock_record', lambda: {})
+    monkeypatch.setattr(handoff.runtime, 'read_json', lambda path: {'pid': pid, 'birth': 'birth'})
+    monkeypatch.setattr(handoff.processes.psutil, 'pids', lambda: pytest.fail('no census for a diagnostic'))
+    assert handoff.prepare_device_storage() == handoff.WAITING
+    logged(caplog, 'waiting', f' reason=lock_held source=file holder_pid={pid} holder_role=page')
 
 
 def test_broken_logger_cannot_change_the_result(monkeypatch):
@@ -108,6 +129,8 @@ def test_census_refusal_logs_the_parent_observation(monkeypatch, caplog, reason)
 @pytest.mark.parametrize(('why', 'hook'), [
     ('low_space', 'from storage import device_move_space as s; s.move_has_space = lambda *_: False'),
     ('reset_pending', 'from vibe.binding_admission import reset_intent_path; reset_intent_path().touch()'),
+    ('address_cutoff_pending source=sqlite', 'from storage import device_health_address as a; '
+     'a.settle = lambda *_: (_ for _ in ()).throw(__import__("sqlite3").OperationalError("database is locked"))'),
     ('address_cutoff_pending', 'from storage import device_health_address as a; a.settle = fail'),
     ('transient_io', 'from storage import device_move_space as s; s.disk_usage = fail'),
     ('lock_held', 'pass'),
@@ -139,6 +162,9 @@ def test_storage_refusal_survives_real_worker_pipe(tmp_path, monkeypatch, releas
                 monkeypatch.setattr(main, 'prepare_sqlite_state', lock_after_repair)
             prepare(cfg)
         assert prepare.device_storage == handoff.WAITING
+        if why == 'lock_held':
+            holder = 'unknown holder_role=unknown' if os.name == 'nt' else f'{os.getpid()} holder_role=service'
+            why += ' source=file holder_pid=' + holder
         logged(caplog, 'waiting', ' reason=' + why)
     finally:
         handoff.runtime.release_service_instance_lock()

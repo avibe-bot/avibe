@@ -55,7 +55,7 @@ SHM_REGION_BYTES = 32 * 1024
 STRICT_PREDECESSOR = 'v3.2.12'
 PREVIEW_LIMIT = '3.2.13 fall-back: NOT PROVED (stable v3.2.12 unpublished)'
 # Independent release-proof expectations for revisions strictly after the device cut.
-# A UNIQUE index or constraint, or an index a query pins with INDEXED BY, is never "needs nothing".
+# A UNIQUE index or constraint, or an INDEXED BY without a fallback, is never "needs nothing".
 OPENER_NEEDS_NOTHING = frozenset({
     '20261209_0108',  # Five performance indexes; no required schema.
     '20261213_0111',  # Optional restore-point tables; no ordinary opener depends on them.
@@ -65,6 +65,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261213_0115',  # Covering index on messages for unread_counts() scope aggregation; no required schema.
     '20261214_0117',  # Browser handovers belong to the optional browser connection.
     '20261216_0120',  # Covering index on agent_runs for recall sessions parent_session_id lookup; no required schema.
+    '20261217_0121',  # Job-watch reads retry unpinned via try_read_index on pre-upgrade homes.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

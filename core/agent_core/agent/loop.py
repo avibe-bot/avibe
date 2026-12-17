@@ -182,6 +182,7 @@ from core.agent_core.messages import (
     text,
     usage_to_dict,
 )
+from core.agent_core.tools.agy_builtins import agy_builtin_result
 from core.agent_core.tools.base import CallInstance, JobHost, Tool, ToolContext, ToolResult
 from core.agent_input import format_harness_time
 from core.loop_watchdog import model_stream_closed, model_stream_opened
@@ -473,11 +474,16 @@ class Agent:
         if self._run_tools is not None:
             self._run_tools = dict(self._tools)
 
-    async def steer(self, input: AgentInput) -> bool:
+    async def steer(self, input: AgentInput, *, admit: Callable[[], Awaitable[bool]] | None = None) -> bool:
         async with self._lock:
             if not self._open or self._ctx.cancel.cancelled:
                 return False
-            self._steers.append(deepcopy(input))
+            # Reserve this slot before committing external admission. Neither
+            # draining nor closing can take the queue until we append.
+            queued = deepcopy(input)
+            if admit is not None and not await admit():
+                return False
+            self._steers.append(queued)
             return True
 
     async def follow_up(self, input: AgentInput) -> bool:
@@ -1750,6 +1756,8 @@ class Agent:
                     gated.append((call, ToolResult((text(call_skip or skip or _SKIPPED),), is_error=True), False))
                     continue
                 call, result, ended = await self._gate(call, self.hooks)
+                if result is None and call.name not in tools:
+                    result = agy_builtin_result(call.name, tools)
                 if result is None and call.name not in tools:
                     result = ToolResult((text(f"Tool {call.name} is not available."),), is_error=True)
                 gated.append((call, result, not ended))

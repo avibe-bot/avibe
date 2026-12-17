@@ -259,12 +259,19 @@ class SystemSecretStore:
     def delete_and_commit(self, keys) -> None:
         self.put_and_commit({key: None for key in keys})
 
+    def reference_path(self, item: CredentialField, ref: str, generation: str | None) -> Path | None:
+        """Resolve a field-bound reference without opening the envelope or starting avault."""
+        if ref != item.key or not valid_generation(generation):
+            return None
+        return self.path(ref, generation)
+
     def _read(self, item: CredentialField, owner: Any, ref: str, generation: str) -> tuple[tuple[str, dict] | None, str | None]:
         for attempt in range(3):
-            if ref != item.key or not valid_generation(generation):
+            path = self.reference_path(item, ref, generation)
+            if path is None:
                 return None, "corrupt_envelope"
             try:
-                doc = json.loads(read_snapshot(self.path(ref, generation)))
+                doc = json.loads(read_snapshot(path))
                 if (
                     not isinstance(doc, dict)
                     or doc.get("schema_version") != 1

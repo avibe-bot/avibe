@@ -312,6 +312,12 @@ class SigningPolicyDowngradeUnavailableError(InvalidRequestError):
     """Metadata alone cannot lower ask-before-signing."""
 
 
+class VaultPasskeyResetError(VaultServiceError):
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 class SigningPolicyError(VaultServiceError):
     """Stable public failure contract for the dedicated policy ceremony."""
 
@@ -3939,10 +3945,17 @@ def _reserve_vault_setup(conn: Connection) -> None:
     ))
 
 
+def _vault_setup_row(conn: Connection):
+    # Presence, not decodability, determines whether setup blocks a fresh enrollment.
+    return conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == vault_setup.META_KEY)).first()
+
+
 def _read_vault_setup(conn: Connection) -> dict[str, Any] | None:
-    raw = conn.execute(select(state_meta.c.value_json).where(state_meta.c.key == vault_setup.META_KEY)).scalar_one_or_none()
-    if raw is None:
-        return None
+    row = _vault_setup_row(conn)
+    return _parse_vault_setup(row.value_json) if row is not None else None
+
+
+def _parse_vault_setup(raw: str) -> dict[str, Any]:
     try:
         stored = json.loads(raw)
         if (
@@ -3954,12 +3967,12 @@ def _read_vault_setup(conn: Connection) -> dict[str, Any] | None:
             raise ValueError("invalid durable Vault setup")
         vault_setup.base_wrap_meta(stored["wrap_meta"])
         return stored
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise SigningPolicyError("factor_unavailable", "Stored shared Vault setup is not usable") from exc
 
 
-def _require_protected_hd_current_root(conn: Connection, wrap_meta: str) -> None:
-    """Bind the new HD branch to the current root without enrolling/promoting it.
+def _require_protected_current_root(conn: Connection, wrap_meta: str, fields: list[dict[str, Any]]) -> None:
+    """Bind every record to the reserved root, without enrolling or promoting it.
 
     Legacy factorless custody remains usable. The policy proof codec is not the
     root codec: HD permits finite extension numbers and deeper bounded JSON.
@@ -3976,13 +3989,19 @@ def _require_protected_hd_current_root(conn: Connection, wrap_meta: str) -> None
             current = _legacy_protected_vmk_wrap_meta(conn)
             if current is not None:
                 vault_protected_hd.root_meta(current)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise SigningPolicyError("factor_unavailable", "Stored shared Vault root is not usable") from exc
     if current is None:
         if _has_any_webauthn_factor(conn):
             raise SigningPolicyError("factor_unavailable", "The existing authorization factor has no shared Vault root")
-        raise ProtectedAuthzSetupRequiredError("protected HD creation requires the existing shared Vault root")
-    if not vault_protected_hd.same_root(current, wrap_meta):
+        raise ProtectedAuthzSetupRequiredError("protected creation requires the existing shared Vault root")
+    try:
+        matches = vault_protected_hd.same_root(current, wrap_meta) and all(
+            vault_protected_hd.same_root(current, field["wrap_meta"]) for field in fields
+        )
+    except (ValueError, TypeError, RecursionError):
+        matches = False
+    if not matches:
         raise VaultAlreadyInitializedError("a different shared Vault root is already established")
 
 
@@ -4076,6 +4095,102 @@ def complete_vault_setup(
     with conn.begin_nested():
         stored = _establish_vault_setup(conn, payload["wrap_meta"], payload["authz_factor_registration"], rp_id=rp_id, origin=origin)
         return {"ok": True, "exists": True, "wrap_meta": stored["wrap_meta"]}
+
+
+def _protected_item_count(conn: Connection) -> int:
+    return conn.execute(
+        select(func.count()).select_from(vault_secrets).where(vault_secrets.c.protection == "protected")
+    ).scalar_one()
+
+
+def _standard_upgrade_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _conversion_in_flight(conn: Connection, cutoff: str) -> bool:
+    staged = vault_standard_upgrade_staged.c
+    if conn.execute(select(staged.verify_challenge_id).where(staged.expires_at > cutoff).limit(1)).first():
+        return True
+    # Only post-rebox commits block reset. Earlier challenges are invalidated by reset itself.
+    challenge = vault_operation_challenges.c
+    return conn.execute(select(challenge.id).where(
+        challenge.consumed_at.is_(None), challenge.expires_at > cutoff,
+        challenge.operation.in_((vault_standard_upgrade.COMMIT_OPERATION, vault_standard_upgrade.KEY_COMMIT_OPERATION)),
+    ).limit(1)).first() is not None
+
+
+def get_vault_passkey_status(
+    conn: Connection, *, user_context: Any = None, owner_session_ok: bool | None = None,
+) -> dict[str, Any]:
+    if owner_session_ok is not None:
+        is_owner = bool(owner_session_ok)
+    else:
+        is_owner = user_context is None or bool(getattr(user_context, "is_instance_owner", False))
+    # Pin one read snapshot even on SQLite connections where SELECT alone doesn't begin a transaction.
+    with conn.begin_nested():
+        protected_count = _protected_item_count(conn)
+        setup = _vault_setup_row(conn)
+        configured = setup is not None or protected_count > 0 or _has_any_webauthn_factor(conn)
+        reason = None
+        if configured:
+            if not is_owner:
+                reason = "not_owner"
+            elif protected_count:
+                reason = "protected_items_exist"
+            elif _conversion_in_flight(conn, _standard_upgrade_now_iso()):
+                reason = "conversion_in_flight"
+
+    legacy = configured
+    if setup is not None:
+        try:
+            legacy = _parse_vault_setup(setup.value_json).get("source") != "setup"
+        except SigningPolicyError:
+            # Unusable metadata is still an enrollment artifact, never a fresh vault.
+            legacy = True
+    return {
+        "configured": configured,
+        "protected_count": protected_count,
+        "can_reset": configured and reason is None,
+        "reset_blocked_reason": reason,
+        "is_owner": is_owner,
+        "legacy": legacy,
+    }
+
+
+def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[str, Any]:
+    """Forget enrollment only under the same writer reservation as setup and Protected writes."""
+    require_instance_owner_access(user_context=user_context)
+    _reserve_vault_setup(conn)
+    with conn.begin_nested():
+        cutoff = _standard_upgrade_now_iso()
+        purge_expired_standard_upgrade_staged(conn, now_iso=cutoff)
+        if _protected_item_count(conn):
+            raise VaultPasskeyResetError(
+                "protected_items_exist", "This vault still has Protected items, so the passkey can't be reset."
+            )
+        if _conversion_in_flight(conn, cutoff):
+            raise VaultPasskeyResetError(
+                "conversion_in_flight", "A move to Protected is in progress. Finish or cancel it before resetting the passkey."
+            )
+        if _vault_setup_row(conn) is None and not _has_any_webauthn_factor(conn):
+            raise VaultPasskeyResetError("not_configured", "No passkey is set up for this vault.")
+
+        setup = conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
+        factors = conn.execute(vault_auth_factors.delete().where(vault_auth_factors.c.kind == "webauthn"))
+        challenges = conn.execute(
+            vault_operation_challenges.delete().where(vault_operation_challenges.c.consumed_at.is_(None))
+        )
+        handle = conn.execute(state_meta.delete().where(state_meta.c.key == WEBAUTHN_USER_HANDLE_META_KEY))
+        audit(conn, "vault-passkey-reset", delivery={
+            "had_setup_row": setup.rowcount > 0,
+            "removed_factor_count": factors.rowcount,
+            "cleared_open_challenge_count": challenges.rowcount,
+            "cleared_user_handle": handle.rowcount > 0,
+        })
+        return {
+            "ok": True, "reset": True,
+            "passkey": get_vault_passkey_status(conn, user_context=user_context, owner_session_ok=True),
+        }
 
 
 def _new_challenge() -> tuple[str, str]:
@@ -5361,7 +5476,7 @@ def purge_expired_standard_upgrade_staged(
     now_iso: str | None = None,
 ) -> int:
     """Purge expired staged conversion rows under PRAGMA secure_delete = ON."""
-    cutoff = now_iso or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    cutoff = now_iso or _standard_upgrade_now_iso()
     secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
     conn.exec_driver_sql("PRAGMA secure_delete=ON")
     try:
@@ -7412,12 +7527,11 @@ def create_secret(
     registration or root from a failed first create.
     """
     temporary = provision_request_id is not None and is_temporary_provision(conn, provision_request_id)
-    establishing = establishing_vmk and protection == "protected" and not temporary
-    protected_hd = signer_kind == vault_hd.SIGNER_KIND and protection == "protected" and not temporary
-    atomic = establishing or protected_hd or provision_request_id is not None
+    protected = protection == "protected" and not temporary
+    atomic = protected or provision_request_id is not None
     if atomic:
         require_secret_create_access(user_context=user_context)
-        if establishing:
+        if protected:
             _reserve_vault_setup(conn)
         else:
             conn.execute(vault_secrets.update().where(vault_secrets.c.name == name).values(use_count=vault_secrets.c.use_count))
@@ -7507,15 +7621,12 @@ def _create_secret(
     establishing_protected_vault = establishing_vmk and protection == "protected"
     if establishing_protected_vault:
         require_instance_owner_access(user_context=user_context)
-        _reserve_vault_setup(conn)
         try:
             authz_context = vault_webauthn.rp_context_from_origin(authz_factor_origin or "")
         except vault_webauthn.WebAuthnVerificationError as exc:
             raise InvalidProtectedAuthzError(str(exc)) from exc
         _establish_vault_setup(conn, sealed.wrap_meta, authz_factor_registration,
                                rp_id=authz_context.rp_id, origin=authz_context.origin)
-    elif protected_hd:
-        _require_protected_hd_current_root(conn, sealed.wrap_meta)
 
     provision_row, _existing_secret = _preflight_secret_create_name(conn, name=name, provision_request_id=provision_request_id)
     temporary_minutes = (
@@ -7602,6 +7713,10 @@ def _create_secret(
             "created_at": now,
             "updated_at": now,
         })
+    # The setup reservation spans validation and INSERT. A stale browser may
+    # have sealed the default record or any extra field before a reset.
+    if protection == "protected":
+        _require_protected_current_root(conn, sealed.wrap_meta, stored_fields)
     if normalized_default_field == "value":
         public_meta.pop("default_field", None)
     else:
