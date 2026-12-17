@@ -11856,10 +11856,6 @@ class SessionTurnManager:
             # A read: ``_terminalize_durable_turn`` rechecks it under the writer.
             with self._sqlite_engine().connect() as conn:
                 latest = delivery_store.get_turn(conn, turn_id)
-                if latest is not None and latest["state"] == "starting" and self._start_is_live(
-                    target_session, turn_id, str(latest["start_attempt_id"]),
-                ):
-                    continue
                 terminal_stop_receipt = bool(
                     latest is not None
                     and latest["state"] in delivery_store.TURN_OWNER_STATES
@@ -11957,6 +11953,12 @@ class SessionTurnManager:
                             turn_id,
                         ):
                             pending_steers.append((target_session, turn_id))
+                    continue
+                # A live launch explains missing evidence, not a persisted Stop
+                # or a deferred native binding. Honor both of those above.
+                if latest["state"] == "starting" and self._start_is_live(
+                    target_session, turn_id, str(latest["start_attempt_id"]),
+                ):
                     continue
                 delivery = delivery_store.delivery_for_turn(conn, turn_id)
                 if delivery is None:

@@ -1394,6 +1394,13 @@ async def test_recovery_does_not_rotate_a_start_before_projection(managers):
         assert turn["start_attempt_id"] == observation.start_attempt_id
         assert turn["start_receipt_outcome"] is None
         assert not await asyncio.wait_for(manager.recover_runtime_delivery_observation(observation), timeout=2)
+        # A deferred native binding is positive evidence even while launch is live.
+        manager._active_identity = lambda _backend, _session, logical: (logical, "native-deferred")
+        await manager.recover_durable_delivery_state("ses_fsm")
+        with engine.connect() as conn:
+            turn = delivery_store.get_turn(conn, observation.turn_id)
+        assert turn["state"] == "active" and turn["native_turn_id"] == "native-deferred"
+        assert _row(engine, turn["initial_delivery_id"])["state"] == "accepted"
     finally:
         resume.set()
         await dispatch
