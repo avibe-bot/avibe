@@ -18,8 +18,8 @@ import {
 
 const orange = bot('main', '阿橙', "The user's main Bot and first point of contact.", { kind: 'emoji', emoji: '🍊', hue: 30 });
 const pm = bot('pm', '产品经理', '需求池整理与优先级', { kind: 'emoji', emoji: '🧭', hue: 42 });
-const cso = bot('cso', '首席安全官', '依赖与权限的安全审计', { kind: 'emoji', emoji: '🛡️', hue: 200 });
-const research = bot('research', '市场研究员', '竞品与市场动态', { kind: 'emoji', emoji: '🔭', hue: 265 });
+const cso = bot('cso', '首席安全官', '依赖与权限的安全审计，每周汇报', { kind: 'emoji', emoji: '🛡️', hue: 200 });
+const research = bot('research', '市场研究员', '竞品与市场动态，每周五一份简报，重点看海外三家的定价、功能更新和招聘动向', { kind: 'emoji', emoji: '🔭', hue: 265 });
 const bots = [orange, pm, cso, research];
 
 const memberCapabilities = {
@@ -93,21 +93,49 @@ const designFrames: FrameSpec[] = frames([
     click: ['text=ai-bots', 'role=radio[name="{t:channelList.bindTargetBot}"]'],
     render: groupsPage,
   },
-  // 2. Bound: the sentence beside the Bot follows the room's 仅绑定用户 and 需要 @提及, then clause A.
+  // 2. Bound: two titled columns (谁来回应 | 谁能和它说话); the binding sentence lives behind ⓘ beside 仅绑定用户.
   {
     ...D,
     name: 'groups-bot-m',
-    title: '群组 · 已绑定伙伴 · 提示句：中',
+    title: '群组 · 已绑定伙伴（双列）',
     fixtures: groupsFixtures({ C04AIBOTS: botChannel('main', { require_bind: true }) }),
     click: ['text=ai-bots'],
     render: groupsPage,
   },
   {
     ...D,
+    name: 'groups-bot-info',
+    title: '群组 · 已绑定伙伴 · 点开「仅绑定用户」旁的 ⓘ 说明（绿色提示行不被遮挡）',
+    fixtures: groupsFixtures(
+      { C04AIBOTS: { ...scopeSettings.slack.channels.C04AIBOTS, enabled: false } },
+      {},
+      {
+        'PATCH /api/settings/scope': {
+          ok: true,
+          settings: botChannel('main', { require_bind: true }),
+        },
+      },
+    ),
+    click: [
+      'div.rounded-xl:has-text("ai-bots") >> role=switch >> nth=0',
+      'role=button[name="{t:channelList.botBindingInfoLabel}"]',
+    ],
+    render: groupsPage,
+  },
+  {
+    ...D,
+    name: 'groups-bot-picker',
+    title: '群组 · 伙伴选择器打开：名字一行、说明一行（仅说明截断）',
+    fixtures: groupsFixtures({ C04AIBOTS: botChannel('research', { require_bind: true }) }),
+    click: ['text=ai-bots', 'button[aria-expanded]:has-text("市场研究员")'],
+    render: groupsPage,
+  },
+  {
+    ...D,
     name: 'groups-bot-m-open',
-    title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：提示句跟着变',
+    title: '群组 · 已绑定伙伴 · 关掉「仅绑定用户」：ⓘ 说明跟着变成「任何人」',
     fixtures: groupsFixtures({ C04AIBOTS: botChannel('main', { require_bind: false }) }),
-    click: ['text=ai-bots'],
+    click: ['text=ai-bots', 'role=button[name="{t:channelList.botBindingInfoLabel}"]'],
     render: groupsPage,
   },
   // 2b. Owner enables a newly discovered group: PATCH sends default_bot_on_enable, server binds main Bot + 仅绑定用户 on.
@@ -197,7 +225,7 @@ const designFrames: FrameSpec[] = frames([
   // 7. Telegram topic bound to a Bot.
   {
     ...D,
-    height: 1180,
+    height: 1560,
     name: 'topic-bot',
     title: 'Telegram 话题 · 一个话题绑定到伙伴（话题里同样的选择）',
     fixtures: groupsFixtures(
@@ -245,11 +273,11 @@ const designFrames: FrameSpec[] = frames([
     click: ['text=研发论坛', 'role=button[name="{t:channelList.topicExpand}"]'],
     render: groupsPage,
   },
-  // 8. Bound DM user (admin): no 仅绑定用户 switch; admin DM sentence.
+  // 8. Bound DM user (admin): no 仅绑定用户 switch; ⓘ sits on the 伙伴 row with the admin DM sentence.
   {
     ...D,
     name: 'dm-bot',
-    title: '私聊 · 一位用户绑定到伙伴（没有「仅绑定用户」开关）',
+    title: '私聊 · 一位用户绑定到伙伴（没有「仅绑定用户」开关，ⓘ 在「伙伴」行）',
     route: '/settings/platforms/users?platform=slack&user=U04ALEXLIU',
     fixtures: settingsFixtures(
       {
@@ -268,6 +296,31 @@ const designFrames: FrameSpec[] = frames([
       },
       { bots },
     ),
+    render: usersPage,
+  },
+  {
+    ...D,
+    name: 'dm-bot-info',
+    title: '私聊 · 已绑定伙伴 · 点开「伙伴」旁的 ⓘ 说明',
+    route: '/settings/platforms/users?platform=slack&user=U04ALEXLIU',
+    fixtures: settingsFixtures(
+      {
+        ...scopeSettingsApi,
+        ...usersApi,
+        ...bindCodesApi,
+        '/api/users?platform=slack': {
+          ok: true,
+          users: {
+            U04ALEXLIU: {
+              ...usersApi['/api/users?platform=slack'].users.U04ALEXLIU,
+              ...botChannel('main'),
+            },
+          },
+        },
+      },
+      { bots },
+    ),
+    click: ['role=button[name="{t:channelList.botBindingInfoLabel}"]'],
     render: usersPage,
   },
   // 8b. Newly bound non-admin DM user routed to the main Bot by default.
@@ -309,16 +362,83 @@ const designFrames: FrameSpec[] = frames([
     ),
     render: usersPage,
   })),
-  // 9. Phone: the same panel stacked.
+  // 9. Phone: the same two sections stacked (谁来回应 then 谁能和它说话).
   {
     ...D,
     width: 390,
-    height: 960,
+    height: 1100,
     name: 'phone-groups-bot',
     title: '手机 · 群组 · 已绑定伙伴',
     fixtures: groupsFixtures({ C04AIBOTS: botChannel('main', { require_bind: true }) }),
     click: ['text=ai-bots'],
     render: groupsPage,
+  },
+  {
+    ...D,
+    width: 390,
+    height: 1100,
+    name: 'phone-groups-bot-info',
+    title: '手机 · 群组 · 点开 ⓘ 说明（不遮挡绿色提示行、距视口边 >= 16px）',
+    fixtures: groupsFixtures(
+      { C04AIBOTS: { ...scopeSettings.slack.channels.C04AIBOTS, enabled: false } },
+      {},
+      {
+        'PATCH /api/settings/scope': {
+          ok: true,
+          settings: botChannel('main', { require_bind: true }),
+        },
+      },
+    ),
+    click: [
+      'div.rounded-xl:has-text("ai-bots") >> role=switch >> nth=0',
+      'role=button[name="{t:channelList.botBindingInfoLabel}"]',
+    ],
+    render: groupsPage,
+  },
+  {
+    ...D,
+    width: 390,
+    height: 1300,
+    name: 'phone-groups-agent',
+    title: '手机 · 群组 · 绑定到 Agent',
+    fixtures: groupsFixtures(),
+    click: ['text=ai-bots'],
+    render: groupsPage,
+  },
+  {
+    ...D,
+    width: 390,
+    height: 960,
+    name: 'phone-dm-bot',
+    title: '手机 · 私聊 · 折叠卡片头保留完整伙伴名',
+    route: '/settings/platforms/users',
+    fixtures: settingsFixtures(
+      {
+        ...scopeSettingsApi,
+        ...usersApi,
+        ...bindCodesApi,
+        '/api/users?platform=slack': {
+          ok: true,
+          users: {
+            U04ALEXLIU: {
+              ...usersApi['/api/users?platform=slack'].users.U04ALEXLIU,
+              ...botChannel('main'),
+            },
+          },
+        },
+        '/api/users?platform=telegram': {
+          ok: true,
+          users: {
+            '58181121': {
+              ...usersApi['/api/users?platform=telegram'].users['58181121'],
+              ...botChannel('pm'),
+            },
+          },
+        },
+      },
+      { bots },
+    ),
+    render: usersPage,
   },
 ]);
 

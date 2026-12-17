@@ -329,8 +329,8 @@ async def test_refused_checkpoints_are_silent_and_a_context_that_then_cannot_fit
 ):
     # Cross the threshold twice while leaving room for each full checkpoint's
     # framing and the real system prompt; the final read must exceed the hard limit.
-    # The former 11,200-token first read left only 24 tokens of checkpoint headroom.
-    sizes = iter((10_000, 500, 4_000))
+    # Leave the checkpoint's 3% safety margin on both attempts as well.
+    sizes = iter((9_500, 350, 5_000))
 
     async def read(arguments, ctx):
         return ToolResult((text(tokens(next(sizes))),))
@@ -574,7 +574,7 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         harness = _Harness(engine, tmp_path, "avibe", [], providers=registry_providers(media_loader=None, client=client))
         harness.controller.hub_source_id = "src_threshold01"
-        for turn, body in ((1, tokens(11_000)), (2, tokens(11_400)), (3, "and now?")):
+        for turn, body in ((1, tokens(11_000)), (2, tokens(10_700)), (3, "and now?")):
             phase["turn"] = turn
             await _turn(harness, body)
 

@@ -220,9 +220,14 @@ class FakeApi:
             assert query is not None and query["head_sha"] == SHA and query["branch"] == "master"
             return {"workflow_runs": self.runs.get(query["event"], []) if query["page"] == 1 else []}
         if path == "actions/workflows/ios-gate.yml/runs":
-            event = (query or {}).get("event")
-            rows = [r for r in self.ios_runs if event is None or r.get("event") == event]
-            return {"workflow_runs": rows if (query or {}).get("page", 1) == 1 else []}
+            q = query or {}
+            assert "created" not in q and "status" not in q  # TestFlight never enters ancestor discovery.
+            rows = [
+                r for r in self.ios_runs
+                if ("head_sha" not in q or r["head_sha"] == q["head_sha"])
+                and ("branch" not in q or r["head_branch"] == q["branch"])
+            ]
+            return {"workflow_runs": rows if q.get("page", 1) == 1 else []}
         if path.startswith("actions/runs/") and path.endswith("/artifacts"):
             run_id = int(path.split("/")[2])
             return {"artifacts": self.ios_artifacts.get(run_id, []) if (query or {}).get("page", 1) == 1 else []}
@@ -474,3 +479,28 @@ def test_main_writes_the_proven_sha_for_the_build_job_and_fails_closed(tmp_path,
     assert gate.main(["--repository", "o/r", "--token", "t", "--source-sha", "c" * 7]) == 1
     assert output.read_text() == ""
     assert "::error::" in capsys.readouterr().err
+
+
+def test_testflight_source_gate_enforces_exact_sha_only_never_ancestor(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen_kwargs: list[dict[str, Any]] = []
+    real_prove = ios_proof.prove_ios_candidate
+
+    def spy_prove(api: Any, **kwargs: Any) -> ios_proof.IosCandidateProof:
+        seen_kwargs.append(kwargs)
+        return real_prove(api, **kwargs)
+
+    monkeypatch.setattr(ios_proof, "prove_ios_candidate", spy_prove)
+
+    # Exact-SHA candidate succeeds and explicitly passes allow_ancestor=False.
+    api_exact = _post_cutover_api()
+    proof = gate.prove(api_exact, SHA)
+    assert proof.source_sha == SHA
+    assert seen_kwargs[-1]["allow_ancestor"] is False
+
+    # Ancestor-only candidate (green ios-gate run on OTHER_SHA, none on SHA) is refused with allow_ancestor=False.
+    ancestor_run = _ios_run(display_title=ios_proof.expected_rc_run_name(OTHER_SHA))
+    ancestor_run["updated_at"] = "2026-12-15T12:00:00Z"
+    api_ancestor_only = _post_cutover_api(ios_run=ancestor_run, proof_overrides={"source_sha": OTHER_SHA})
+    with pytest.raises(gate.TestFlightSourceError, match="No passing trusted iOS RC candidate proof"):
+        gate.prove(api_ancestor_only, SHA)
+    assert seen_kwargs[-1]["allow_ancestor"] is False

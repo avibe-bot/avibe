@@ -349,27 +349,24 @@ def test_secondary_target_colocation_overhead_toy_safety_oversized_split_and_det
             p_small.select(cat_small, [], 'workflow_dispatch', 'rc', planner_version=bad_version)
 
 
-def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_shas(tmp_path, monkeypatch):
-    """Cross-SHA trusted verdict reads candidate PLANNER_VERSION statically from Git without executing candidate code."""
+def test_trusted_load_plan_accepts_supported_planner_versions_without_reading_candidate_planner(
+    tmp_path, monkeypatch,
+):
+    """Cross-SHA trusted load_plan accepts trusted v1 or v2 assignments without reading candidate planner code."""
     repo = tmp_path / 'cross-sha-repo'
     repo.mkdir()
     subprocess.run(['git', 'init', '-q', repo], check=True)
     git_cfg = ['-c', 'user.name=test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false']
 
-    def commit_tree(label: str, files: dict[str, bytes | None]) -> str:
+    def commit_tree(label: str, files: dict[str, bytes]) -> str:
         for rel, content in files.items():
             dst = repo / rel
-            if content is None:
-                if dst.exists():
-                    dst.unlink()
-                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(content)
         subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
         subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '--allow-empty', '-qm', label], check=True)
         return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
 
-    legacy_planner_src = b'"""Legacy v1 planner without PLANNER_VERSION."""\nSHARDS = {"rc": 4}\n'
     swift_files = {
         'ios/Avibe/DeviceLink.swift': (ROOT / 'ios/Avibe/DeviceLink.swift').read_bytes(),
         'ios/Avibe/TurnActivityCoordinator.swift': (ROOT / 'ios/Avibe/TurnActivityCoordinator.swift').read_bytes(),
@@ -378,69 +375,26 @@ def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_sha
         f'ios/ci/{name}': (DATA / name).read_bytes()
         for name in ('reviewed-tests.tsv', 'test-owners.tsv', 'rc-candidate-set.tsv', 'dormant-feature-rc.tsv')
     }
-    legacy_sha = commit_tree(
-        'pre-5673-v1',
-        {**current_ci, **swift_files, 'ios/scripts/method_gate_plan.py': legacy_planner_src},
-    )
-    current_planner_src = (ROOT / 'ios/scripts/method_gate_plan.py').read_bytes()
-    rebalanced_sha = commit_tree(
-        'post-5673-v2',
-        {**current_ci, **swift_files, 'ios/scripts/method_gate_plan.py': current_planner_src},
-    )
+    # Intentionally omit ios/scripts/method_gate_plan.py from the candidate commit to prove
+    # load_plan() never reads candidate planner source.
+    candidate_sha = commit_tree('candidate-policy-only', {**current_ci, **swift_files})
     trusted_tip_sha = commit_tree('trusted-master-tip', {'README.marker': b'tip\n'})
-
-    # Negative-control candidate commits for static AST planner_version parsing.
-    bad_commits = {
-        'missing-module': commit_tree('missing-module', {'ios/scripts/method_gate_plan.py': None}),
-        'syntax-error': commit_tree('syntax-error', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = (\n'}),
-        'unsupported-int': commit_tree('unsupported-int', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 99\n'}),
-        'bool-literal': commit_tree('bool-literal', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = True\n'}),
-        'non-literal-expr': commit_tree('non-literal-expr', {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 1 + 1\n'}),
-        'duplicate-assign': commit_tree(
-            'duplicate-assign',
-            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\nPLANNER_VERSION = 2\n'},
-        ),
-        'conditional-assign': commit_tree(
-            'conditional-assign',
-            {'ios/scripts/method_gate_plan.py': b'if True:\n    PLANNER_VERSION = 2\n'},
-        ),
-        'walrus-only': commit_tree(
-            'walrus-only',
-            {'ios/scripts/method_gate_plan.py': b'ALSO = (PLANNER_VERSION := 2)\n'},
-        ),
-        'walrus-rebind': commit_tree(
-            'walrus-rebind',
-            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\nALSO = (PLANNER_VERSION := 1)\n'},
-        ),
-        'from-import': commit_tree(
-            'from-import',
-            {'ios/scripts/method_gate_plan.py': b'from foo import PLANNER_VERSION\n'},
-        ),
-        'import-as': commit_tree(
-            'import-as',
-            {'ios/scripts/method_gate_plan.py': b'import foo as PLANNER_VERSION\n'},
-        ),
-        'def-rebind': commit_tree(
-            'def-rebind',
-            {'ios/scripts/method_gate_plan.py': b'def PLANNER_VERSION():\n    return 2\n'},
-        ),
-        'del-binding': commit_tree(
-            'del-binding',
-            {'ios/scripts/method_gate_plan.py': b'PLANNER_VERSION = 2\ndel PLANNER_VERSION\n'},
-        ),
-    }
 
     subprocess.run(['git', '-C', repo, 'checkout', '-q', trusted_tip_sha], check=True)
     monkeypatch.chdir(repo)
 
-    assert gate.load_candidate_planner_version(legacy_sha, trusted_tip_sha, checkout_role='trusted') == 1
-    assert gate.load_candidate_planner_version(rebalanced_sha, trusted_tip_sha, checkout_role='trusted') == 2
+    policy, _ = gate.load_candidate_policy(
+        candidate_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-candidate',
+    )
+    catalog = current_catalog(policy)
+    legacy_v1 = policy.select(catalog, [], 'workflow_dispatch', 'rc', planner_version=1)
+    rebalanced_v2 = policy.select(catalog, [], 'workflow_dispatch', 'rc', planner_version=2)
+    assert legacy_v1 != rebalanced_v2
+    assert len({idx for idx, s in enumerate(legacy_v1['shards']) if any(m.startswith(UI + '/') for m in s)}) == 2
+    assert len({idx for idx, s in enumerate(rebalanced_v2['shards']) if any(m.startswith(UI + '/') for m in s)}) == 1
+    assert rebalanced_v2['estimated_tenths'] == [2841, 2841, 2841, 2841]
 
-    for case_name, bad_sha in bad_commits.items():
-        with pytest.raises(ValueError, match='PLANNER_VERSION|planner module|syntax'):
-            gate.load_candidate_planner_version(bad_sha, trusted_tip_sha, checkout_role='trusted')
-
-    def write_plan_file(case_name: str, *, source_sha: str, assignment: dict, catalog: dict) -> Path:
+    def write_plan_file(case_name: str, *, assignment: dict) -> Path:
         case_dir = tmp_path / case_name
         case_dir.mkdir()
         ident = dict(
@@ -448,7 +402,7 @@ def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_sha
             workflow_path='.github/workflows/ios-gate.yml',
             workflow_ref='refs/heads/master',
             workflow_sha=trusted_tip_sha,
-            source_sha=source_sha,
+            source_sha=candidate_sha,
             run='77',
             attempt='1',
             event='workflow_dispatch',
@@ -464,7 +418,7 @@ def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_sha
         plan_file.parent.mkdir()
         write(plan_file, plan)
         for key, value in {
-            'SOURCE_SHA': source_sha,
+            'SOURCE_SHA': candidate_sha,
             'WORKFLOW_SHA': trusted_tip_sha,
             'WORKFLOW_REF': 'refs/heads/master',
             'WORKFLOW_PATH': '.github/workflows/ios-gate.yml',
@@ -479,65 +433,65 @@ def test_trusted_load_plan_reproduces_pre_and_post_rebalance_planners_across_sha
             monkeypatch.setenv(key, value)
         return plan_file
 
-    # 1. Pre-#5673 source_sha: trusted verdict reproduces v1 bit-for-bit, rejects v2 or tampered assignment.
-    legacy_policy, _ = gate.load_candidate_policy(
-        legacy_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-legacy',
-    )
-    legacy_cat = current_catalog(legacy_policy)
-    legacy_v1 = legacy_policy.select(legacy_cat, [], 'workflow_dispatch', 'rc', planner_version=1)
-    legacy_v2 = legacy_policy.select(legacy_cat, [], 'workflow_dispatch', 'rc', planner_version=2)
-    assert legacy_v1 != legacy_v2
-    legacy_ui_shards_v1 = {
-        idx for idx, s in enumerate(legacy_v1['shards']) if any(m.startswith(UI + '/') for m in s)
-    }
-    assert len(legacy_ui_shards_v1) == 2
+    git_calls: list[list[str]] = []
+    real_check_output = subprocess.check_output
 
+    def spy_check_output(cmd, *args, **kwargs):
+        cmd_list = [str(part) for part in cmd]
+        git_calls.append(cmd_list)
+        assert not any('method_gate_plan.py' in part for part in cmd_list), (
+            f'Unexpected candidate planner blob read: {cmd_list!r}'
+        )
+        return real_check_output(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, 'check_output', spy_check_output)
+
+    # 1. Real legacy v1 plan (pre-#5673 shape) is accepted by trusted load_plan().
     loaded_v1 = gate.load_plan(
-        write_plan_file('legacy-ok', source_sha=legacy_sha, assignment=legacy_v1, catalog=legacy_cat),
+        write_plan_file('legacy-v1-ok', assignment=legacy_v1),
         mac=False,
         checkout_role='trusted',
     )
     assert loaded_v1['assignment'] == legacy_v1
 
-    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
-        gate.load_plan(
-            write_plan_file('legacy-wrong-v2', source_sha=legacy_sha, assignment=legacy_v2, catalog=legacy_cat),
-            mac=False,
-            checkout_role='trusted',
-        )
-
-    tampered_v1 = {**legacy_v1, 'shards': [list(s) for s in legacy_v1['shards']]}
-    tampered_v1['shards'][0][0], tampered_v1['shards'][1][0] = tampered_v1['shards'][1][0], tampered_v1['shards'][0][0]
-    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
-        gate.load_plan(
-            write_plan_file('legacy-tampered', source_sha=legacy_sha, assignment=tampered_v1, catalog=legacy_cat),
-            mac=False,
-            checkout_role='trusted',
-        )
-
-    # 2. Post-#5673 source_sha: trusted verdict requires v2 and rejects v1.
-    new_policy, _ = gate.load_candidate_policy(
-        rebalanced_sha, trusted_tip_sha, checkout_role='trusted', temp=tmp_path / 'stage-new',
-    )
-    new_cat = current_catalog(new_policy)
-    new_v2 = new_policy.select(new_cat, [], 'workflow_dispatch', 'rc', planner_version=2)
-    new_v1 = new_policy.select(new_cat, [], 'workflow_dispatch', 'rc', planner_version=1)
-    assert new_v2 != new_v1
-    assert new_v2['estimated_tenths'] == [2841, 2841, 2841, 2841]
-
+    # 2. Real v2 plan is accepted by trusted load_plan().
     loaded_v2 = gate.load_plan(
-        write_plan_file('rebalanced-ok', source_sha=rebalanced_sha, assignment=new_v2, catalog=new_cat),
+        write_plan_file('rebalanced-v2-ok', assignment=rebalanced_v2),
         mac=False,
         checkout_role='trusted',
     )
-    assert loaded_v2['assignment'] == new_v2
+    assert loaded_v2['assignment'] == rebalanced_v2
 
-    with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
-        gate.load_plan(
-            write_plan_file('rebalanced-wrong-v1', source_sha=rebalanced_sha, assignment=new_v1, catalog=new_cat),
-            mac=False,
-            checkout_role='trusted',
-        )
+    # 3. Any tampered, swapped, missing, extra, or hybrid assignment fails closed.
+    swapped = {**legacy_v1, 'shards': [list(s) for s in legacy_v1['shards']]}
+    swapped['shards'][0][0], swapped['shards'][1][0] = swapped['shards'][1][0], swapped['shards'][0][0]
+
+    missing = {**rebalanced_v2, 'shards': [list(s) for s in rebalanced_v2['shards']]}
+    missing['shards'][0].pop()
+
+    extra = {**rebalanced_v2, 'shards': [list(s) for s in rebalanced_v2['shards']]}
+    extra['shards'][0].append(f'{APP}/InjectedTests/testFake')
+
+    hybrid_tenths = {**legacy_v1, 'estimated_tenths': list(rebalanced_v2['estimated_tenths'])}
+    bad_policy_hash = {**rebalanced_v2, 'rc_set_sha256': '0' * 64}
+
+    for case_name, bad_assignment in (
+        ('tampered-swapped', swapped),
+        ('tampered-missing', missing),
+        ('tampered-extra', extra),
+        ('tampered-hybrid-tenths', hybrid_tenths),
+        ('tampered-rc-hash', bad_policy_hash),
+    ):
+        with pytest.raises(ValueError, match='Plan does not cover the expected assignments'):
+            gate.load_plan(
+                write_plan_file(case_name, assignment=bad_assignment),
+                mac=False,
+                checkout_role='trusted',
+            )
+
+    # 4. Confirm load_plan() read Git-authenticated policy manifests and zero method_gate_plan.py blobs.
+    assert any(cmd[:2] == ['git', 'show'] and 'ios/ci/rc-candidate-set.tsv' in cmd[2] for cmd in git_calls)
+    assert not any('method_gate_plan.py' in part for cmd in git_calls for part in cmd)
 
 
 def test_shipping_flags_require_dormant_rc_methods(tmp_path):
@@ -1362,9 +1316,6 @@ def test_verdict_uses_git_authenticated_candidate_policy_when_source_differs_fro
             f'enum DeviceChannelRelease {{\n    static let shipsV1 = {"true" if flag_enabled else "false"}\n}}\n',
             encoding='utf-8',
         )
-        planner_path = repo / 'ios/scripts/method_gate_plan.py'
-        planner_path.parent.mkdir(parents=True, exist_ok=True)
-        planner_path.write_text('PLANNER_VERSION = 2\n', encoding='utf-8')
         subprocess.run(['git', '-C', repo, 'add', '-A'], check=True)
         subprocess.run(['git', '-C', repo, *git_cfg, 'commit', '-qm', label], check=True)
         return subprocess.check_output(['git', '-C', repo, 'rev-parse', 'HEAD'], text=True).strip()
@@ -4771,7 +4722,7 @@ def test_disable_ci_screentime_agent_runs_exact_launchctl_commands_sanitizes_and
         ('true', '   '),
     ],
 )
-def test_ci_screentime_helpers_noop_outside_github_actions_or_without_simulator_id(
+def test_disable_ci_screentime_agent_noop_outside_github_actions_or_without_simulator_id(
     monkeypatch, capsys, gh_actions, sim_id,
 ):
     if gh_actions is None:
@@ -4787,135 +4738,14 @@ def test_ci_screentime_helpers_noop_outside_github_actions_or_without_simulator_
 
     res = gate.disable_ci_screentime_agent(sim_id)
     assert res == {'skipped': True, 'gone': False, 'steps': {}}
-    gate.log_ci_screentime_summary(sim_id, [])
     assert capsys.readouterr().out == ''
-
-
-def test_log_ci_screentime_summary_bounded_safe_scan_classification_and_zero_replay(
-    tmp_path, monkeypatch, capsys,
-):
-    monkeypatch.setenv('GITHUB_ACTIONS', 'true')
-    real_popen = subprocess.Popen
-    raw_dir = tmp_path / 'gate-xcresults'
-    raw_dir.mkdir()
-
-    # 1. Classification: rc=113 -> false; rc=0 -> true; rc=1 ("Invalid device") -> unknown;
-    #    FileNotFoundError -> unknown; NO log show subprocess and ZERO raw log sample lines replayed.
-    seen_cmds: list[list[str]] = []
-    first_log = raw_dir / 'pass1.log'
-    first_log.write_text(
-        'ordinary line\n'
-        '[xpc] ScreenTimeWebBrowserSettings: Failed to establish a connection ##[error]evil ::error::evil\n'
-        '[webBrowserSettings] ScreenTimeWebBrowserSettings initialization failed: connectionFailure\n'
-        '[com.apple.ScreenTimeSettingsFoundation:webBrowserSettings] Fetched settings: <obj> migrationState=migrated\n'
-        '[webBrowserSettings] Fetched settings: <obj> migrationState=migrated\n'
-        '[com.apple.ScreenTimeSettingsFoundation:webBrowserSettings] Fetched settings: <obj> migrationState=unmigrated\n'
-        '[webBrowserSettings] Fetched settings: <obj> (no migration state)\n'
-        'Fetched settings: migrationState=migrated (missing category)\n',
-        encoding='utf-8',
-    )
-
-    monkeypatch.setattr(
-        subprocess, 'Popen',
-        lambda cmd, **kw: (seen_cmds.append(list(cmd)), _spawn_stub_popen(real_popen, 113, '', **kw))[1],
-    )
-    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
-    assert seen_cmds == [
-        ['xcrun', 'simctl', 'spawn', 'SIM-99', 'launchctl', 'list', 'com.apple.ScreenTimeSettingsAgent'],
-    ]
-    out_lines = capsys.readouterr().out.splitlines()
-    assert out_lines == [
-        '[ci-screentime] post-shard agent_present=false '
-        'local_log_connection_failures=2 local_log_fetched_migrated=2',
-    ]
-
-    # rc=1 generic error -> agent_present=unknown (NOT false).
-    monkeypatch.setattr(
-        subprocess, 'Popen',
-        lambda cmd, **kw: _spawn_stub_popen(real_popen, 1, 'Invalid device: unavailable\n', **kw),
-    )
-    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
-    assert capsys.readouterr().out.splitlines() == [
-        '[ci-screentime] post-shard agent_present=unknown '
-        'local_log_connection_failures=2 local_log_fetched_migrated=2',
-    ]
-
-    # rc=0 -> agent_present=true.
-    monkeypatch.setattr(
-        subprocess, 'Popen',
-        lambda cmd, **kw: _spawn_stub_popen(real_popen, 0, 'loaded\n', **kw),
-    )
-    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
-    assert capsys.readouterr().out.splitlines() == [
-        '[ci-screentime] post-shard agent_present=true '
-        'local_log_connection_failures=2 local_log_fetched_migrated=2',
-    ]
-
-    # FileNotFoundError -> agent_present=unknown, never raises.
-    monkeypatch.setattr(
-        subprocess, 'Popen',
-        lambda cmd, **kw: (_ for _ in ()).throw(FileNotFoundError('xcrun missing')),
-    )
-    gate.log_ci_screentime_summary('SIM-99', [first_log], raw_dir=raw_dir)
-    assert capsys.readouterr().out.splitlines() == [
-        '[ci-screentime] post-shard agent_present=unknown '
-        'local_log_connection_failures=2 local_log_fetched_migrated=2',
-    ]
-
-    # 2. Strict shard-wide binary byte budget: max_bytes=80 on a 16 KiB unterminated line reads <= 80 bytes total
-    #    and never counts markers past byte 80 or in subsequent files.
-    huge_unterminated = raw_dir / 'huge.log'
-    huge_unterminated.write_bytes(
-        b'A' * 80 + b'ScreenTimeWebBrowserSettings initialization failed' + b'B' * 16384
-    )
-    second_log = raw_dir / 'second.log'
-    second_log.write_bytes(b'ScreenTimeWebBrowserSettings initialization failed\n')
-    bytes_read_total = 0
-    real_os_read = os.read
-
-    def counting_read(fd, n):
-        nonlocal bytes_read_total
-        data = real_os_read(fd, n)
-        bytes_read_total += len(data)
-        return data
-
-    with monkeypatch.context() as mp:
-        mp.setattr(os, 'read', counting_read)
-        assert gate._scan_ci_screentime_logs(raw_dir, [huge_unterminated, second_log], max_bytes=80) == (0, 0)
-    assert bytes_read_total == 80
-
-    # Shared budget across 2 files: file A uses 56 bytes (1 hit), file B can read at most 24 bytes (marker past byte 24 skipped).
-    short_a = raw_dir / 'short_a.log'
-    short_a.write_bytes(b'ScreenTimeWebBrowserSettings initialization failed\n' + b'x' * 5)  # 56 bytes
-    short_b = raw_dir / 'short_b.log'
-    short_b.write_bytes(b'y' * 30 + b'ScreenTimeWebBrowserSettings initialization failed\n')
-    bytes_read_total = 0
-    with monkeypatch.context() as mp:
-        mp.setattr(os, 'read', counting_read)
-        assert gate._scan_ci_screentime_logs(raw_dir, [short_a, short_b], max_bytes=80) == (1, 0)
-    assert bytes_read_total == 80
-
-    # 3. Symlink, FIFO, directory, missing file, and outside-raw_dir paths are all skipped cleanly without blocking.
-    outside_secret = tmp_path / 'outside-secret.log'
-    outside_secret.write_text('ScreenTimeWebBrowserSettings initialization failed\n', encoding='utf-8')
-    symlink_log = raw_dir / 'symlink.log'
-    symlink_log.symlink_to(outside_secret)
-    fifo_log = raw_dir / 'fifo.log'
-    os.mkfifo(fifo_log)
-    dir_entry = raw_dir / 'subdir.log'
-    dir_entry.mkdir()
-    missing_log = raw_dir / 'missing.log'
-    assert gate._scan_ci_screentime_logs(
-        raw_dir,
-        [symlink_log, fifo_log, dir_entry, missing_log, outside_secret],
-    ) == (0, 0)
 
 
 def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, monkeypatch):
     monkeypatch.setenv('GITHUB_ACTIONS', 'true')
     real_popen = subprocess.Popen
 
-    # 1. Real os.pipe() with closed read end before disable_ci_screentime_agent + log_ci_screentime_summary:
+    # 1. Real os.pipe() with closed read end before disable_ci_screentime_agent:
     #    unbuffered os.write leaves zero bytes in Python's buffered sys.stdout so the child exits 0 on success
     #    and 1 on a real failure (never exit 120 from interpreter shutdown flush).
     for fail_after, expected_rc in ((False, 0), (True, 1)):
@@ -4930,7 +4760,6 @@ def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, mon
             ' stdout=kw.get("stdout"), stderr=kw.get("stderr"))\n'
             'res = gate.disable_ci_screentime_agent("SIM-PIPE")\n'
             'assert res["gone"] is True\n'
-            'gate.log_ci_screentime_summary("SIM-PIPE", [])\n'
             + ('raise SystemExit(1)\n' if fail_after else '')
         )
         child_env = {**os.environ, 'GITHUB_ACTIONS': 'true', 'PYTHONPATH': str(ROOT)}
@@ -4948,48 +4777,46 @@ def test_ci_screentime_broken_pipe_never_escapes_or_masks_collect_error(toy, mon
         assert b'BrokenPipeError' not in proc.stderr
         assert b'Exception ignored' not in proc.stderr
 
-    # 2. Closed io.StringIO assigned to sys.stdout (and sys.stdout=None) never raises or masks
-    #    a ValueError from prepared_node_fixture inside collect()'s finally:.
-    from contextlib import contextmanager
+    # 2. Closed io.StringIO assigned to sys.stdout (and sys.stdout=None) never raises on
+    #    disable_ci_screentime_agent or masks a subsequent collect() error.
     import io
 
-    monkeypatch.setattr(
-        subprocess, 'Popen',
-        lambda cmd, **kw: _spawn_stub_popen(real_popen, 113, '', **kw),
-    )
+    popen_calls = 0
+
+    def counting_stub_popen(cmd, **kw):
+        nonlocal popen_calls
+        popen_calls += 1
+        return _spawn_stub_popen(real_popen, 113, '', **kw)
+
+    monkeypatch.setattr(subprocess, 'Popen', counting_stub_popen)
     closed_out = io.StringIO()
     closed_out.close()
     with monkeypatch.context() as mp:
         mp.setattr(sys, 'stdout', closed_out)
         res = gate.disable_ci_screentime_agent('SIM-42')
         assert res['gone'] is True
-        gate.log_ci_screentime_summary('SIM-42', [])
     with monkeypatch.context() as mp:
         mp.setattr(sys, 'stdout', None)
         gate._safe_ci_screentime_print('[ci-screentime] noop')
 
     worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text='')
+    calls_before_collect = popen_calls
 
-    @contextmanager
-    def failing_node_fixture(*args, **kwargs):
-        raise ValueError('node fixture mismatch')
-        yield
+    def failing_run_methods(*args, **kwargs):
+        raise ValueError('xctest run failed')
 
-    monkeypatch.setattr(gate, 'prepared_node_fixture', failing_node_fixture)
+    monkeypatch.setattr(gate.transport, 'run_methods', failing_run_methods)
     monkeypatch.setattr(sys, 'stdout', closed_out)
-    with pytest.raises(ValueError, match='node fixture mismatch'):
+    with pytest.raises(ValueError, match='xctest run failed'):
         gate.collect(worker, 0)
+    assert popen_calls > calls_before_collect
 
 
-def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_preserves_receipt_and_verdict(
+def test_collect_invokes_ci_screentime_disable_in_order_including_retries_and_preserves_receipt_and_verdict(
     toy, monkeypatch, capsys,
 ):
-    # 1. Baseline non-CI collect produces receipt & GITHUB_OUTPUT without invoking ScreenTime helpers.
-    log_sample = (
-        '[gate-notice] ok\n'
-        '[xpc] ScreenTimeWebBrowserSettings: Failed to establish a connection\n'
-        '[webBrowserSettings] ScreenTimeWebBrowserSettings initialization failed: connectionFailure\n'
-    )
+    # 1. Baseline non-CI collect produces receipt & GITHUB_OUTPUT without invoking ScreenTime disable.
+    log_sample = '[gate-notice] ok\n'
     baseline_worker, _ = _stage_collect_shard_0(toy, monkeypatch, log_text=log_sample)
     baseline_gh_out = baseline_worker / 'gh-out'
     monkeypatch.setenv('GITHUB_OUTPUT', str(baseline_gh_out))
@@ -4997,10 +4824,9 @@ def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_pr
     baseline_receipt = (baseline_worker / 'gate-evidence/0/receipt.json').read_bytes()
     baseline_evidence_files = {p.name for p in (baseline_worker / 'gate-evidence/0').iterdir()}
     baseline_gh_text = baseline_gh_out.read_text(encoding='utf-8')
-    capsys.readouterr()
+    assert '[ci-screentime]' not in capsys.readouterr().out
 
-    # 2. CI collect on a 2-target shard invokes disable_ci_screentime_agent right after each bootstatus
-    #    and log_ci_screentime_summary once in finally with raw_dir and both target log paths.
+    # 2. CI collect on a 2-target shard invokes disable_ci_screentime_agent right after each bootstatus.
     with monkeypatch.context() as mp:
         worker_multi, _ = _stage_collect_shard_0(toy, mp, log_text='')
         plan_file = worker_multi / 'gate-input/plan.json'
@@ -5036,12 +4862,6 @@ def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_pr
             gate, 'disable_ci_screentime_agent',
             lambda sim_id: (timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
         )
-        mp.setattr(
-            gate, 'log_ci_screentime_summary',
-            lambda sim_id, log_paths=(), *, raw_dir=None: timeline.append(
-                ('summary', sim_id, [Path(p).name for p in log_paths], raw_dir == worker_multi / 'gate-xcresults'),
-            ),
-        )
         gate.collect(worker_multi, 0)
         assert timeline == [
             ('bootstatus', 'toy-device'),
@@ -5050,10 +4870,9 @@ def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_pr
             ('bootstatus', 'toy-device'),
             ('disable', 'toy-device'),
             ('run_methods', UI),
-            ('summary', 'toy-device', [f'{APP}.log', f'{UI}.log'], True),
         ]
 
-    # 3. Isolated retry bootstatus also invokes disable_ci_screentime_agent and includes retry log in summary.
+    # 3. Isolated retry bootstatus also invokes disable_ci_screentime_agent.
     with monkeypatch.context() as mp:
         worker_retry, _ = _stage_collect_shard_0(toy, mp, log_text='')
         retry_timeline: list[tuple] = []
@@ -5094,12 +4913,6 @@ def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_pr
             gate, 'disable_ci_screentime_agent',
             lambda sim_id: (retry_timeline.append(('disable', sim_id)), {'skipped': False, 'gone': True, 'steps': {}})[1],
         )
-        mp.setattr(
-            gate, 'log_ci_screentime_summary',
-            lambda sim_id, log_paths=(), *, raw_dir=None: retry_timeline.append(
-                ('summary', sim_id, [Path(p).name for p in log_paths]),
-            ),
-        )
         gate.collect(worker_retry, 0)
         assert retry_timeline == [
             ('bootstatus', 'toy-device'),
@@ -5108,10 +4921,9 @@ def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_pr
             ('bootstatus', 'toy-device'),
             ('disable', 'toy-device'),
             ('run_methods', APP, [A]),
-            ('summary', 'toy-device', [f'{APP}.log', f'{APP}-retry-0.log']),
         ]
 
-    # 4. Full CI collect with real helpers preserves exact receipt, evidence directory, GITHUB_OUTPUT, and verdict.
+    # 4. Full CI collect with real helper preserves exact receipt, evidence directory, GITHUB_OUTPUT, and verdict.
     worker_ci, verifier = _stage_collect_shard_0(toy, monkeypatch, log_text=log_sample)
     ci_gh_out = worker_ci / 'gh-out'
     monkeypatch.setenv('GITHUB_OUTPUT', str(ci_gh_out))
@@ -5128,11 +4940,7 @@ def test_collect_invokes_ci_screentime_helpers_in_order_including_retries_and_pr
     gate.collect(worker_ci, 0)
     ci_out = capsys.readouterr().out
     assert '[ci-screentime] neutralize gone=true after_state=absent polls=0 ' in ci_out
-    assert (
-        '[ci-screentime] post-shard agent_present=false '
-        'local_log_connection_failures=2 local_log_fetched_migrated=0'
-    ) in ci_out
-    assert '[ci-screentime] sample' not in ci_out
+    assert '[ci-screentime] post-shard' not in ci_out
     assert (worker_ci / 'gate-evidence/0/receipt.json').read_bytes() == baseline_receipt
     assert {p.name for p in (worker_ci / 'gate-evidence/0').iterdir()} == baseline_evidence_files
     assert ci_gh_out.read_text(encoding='utf-8') == baseline_gh_text

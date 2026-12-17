@@ -931,6 +931,8 @@ class PreparedGatewayRoute:
     # without it, but a route under another identity is another route, so its
     # credential carries the launch identity the gateway compares against.
     primary_identity: str = ""
+    # The request's pre-translation selection, not the provider's wire spelling.
+    routing_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -977,9 +979,11 @@ class GatewayTurnTerminalizer:
             request_metadata=self._request_metadata,
         )
         self._prepared_turn_id = self.turn_id
-        self.primary_origin = registry.gateway_primary_origin(
+        route = registry.prepared_gateway_route(
             backend=backend, token=token, request_metadata=self._request_metadata,
         )
+        self.primary_origin = route.primary_origin if route else None
+        self.routing_effort = route.routing_effort if route else None
         self._stream_started = False
         self._attempt_started = False
         self._downstream_canceled = False
@@ -1910,25 +1914,25 @@ class TurnCorrelationRegistry:
             trace = self._traces.get(owner[0])
             return owner[0], trace.hosted_tools if trace is not None else None
 
-    def gateway_primary_origin(
+    def prepared_gateway_route(
         self,
         *,
         backend: str,
         token: str,
         request_metadata: Mapping[str, str] | None = None,
-    ) -> HopOrigin | None:
-        """Read the immutable launch origin, including an explicit route handle."""
+    ) -> PreparedGatewayRoute | None:
+        """Read the immutable launch route, including an explicit route handle."""
 
         with self._lock:
             credential = self._credential(backend, token)
             if credential is None:
                 return None
             if credential.route is not None:
-                return credential.route.primary_origin
+                return credential.route
             explicit = self._explicit_route(
                 backend=backend, token=token, request_metadata=request_metadata,
             )
-            return explicit[2].primary_origin if explicit is not None else None
+            return explicit[2] if explicit is not None else None
 
     def _explicit_route(
         self,
@@ -2219,6 +2223,7 @@ class TurnCorrelationRegistry:
         gateway_request_model_id: str | None = None,
         primary_origin: HopOrigin | None = None,
         primary_identity: str | None = None,
+        routing_effort: str | None = None,
         hosted_tools: TurnHostedTools | None = None,
         speed: str | None = None,
     ) -> str:
@@ -2244,6 +2249,7 @@ class TurnCorrelationRegistry:
                 resolved_model_id=resolved_model_id,
                 source_id=source_id,
                 gateway_request_model_id=request_model_id,
+                routing_effort=routing_effort,
                 primary_origin=primary_origin,
                 primary_identity=(
                     primary_identity

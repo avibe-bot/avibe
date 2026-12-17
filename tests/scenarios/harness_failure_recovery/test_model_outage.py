@@ -123,10 +123,11 @@ async def test_trial_with_an_action_is_not_carried_again(monkeypatch, tmp_path):
     await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, trial_fails=True, prior_action=True)
 
 
+@pytest.mark.parametrize("follower", ["queued-run", "scheduled", "scheduled-then-human"])
 @pytest.mark.asyncio
-async def test_held_delivery_scan_leaves_its_session_partition_free(monkeypatch, tmp_path):
-    """HFR-496: a cooling held head must not rewind the real delivery supervisor over fresh work."""
-    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, fresh_while_held=True)
+async def test_held_delivery_scan_leaves_its_session_partition_free(monkeypatch, tmp_path, follower):
+    """HFR-496: only fresh human input can pass retained work in the ordinary queue."""
+    await _exercise_outage(monkeypatch, tmp_path, idle_trial=True, fresh_while_held=follower)
 
 
 @pytest.mark.parametrize("exit_mode", ["ambiguous_raise", "no_receipt_return", "prewrite_raise"])
@@ -505,8 +506,21 @@ async def _exercise_outage(
     initial = ["original event", "peer event"] if peer else ["original event"]
     if fresh_while_held:
         line.now += timedelta(seconds=1)
-        with sqlite.engine.begin() as conn:
-            deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh user input")
+        if fresh_while_held == "queued-run":
+            later = requests.enqueue_agent_run(session_id=recipient, message="later work", delivery_intent="queue")
+            await dispatch_pending()  # Idle P3 admission itself must not claim past the outage.
+            later_id = requests.get_run(later.id)["delivery_id"]
+        else:
+            with sqlite.engine.begin() as conn:
+                later_id = deliveries.enqueue_queued(
+                    conn, scope_id=None, session_id=recipient, text="later work", source="harness", author="harness",
+                    metadata={"scheduled_provenance": {"platform_specific": {"trigger_kind": "scheduled"}}},
+                )["id"]
+                if fresh_while_held == "scheduled-then-human":
+                    line.now += timedelta(seconds=1)
+                    deliveries.enqueue_queued(conn, scope_id=None, session_id=recipient, text="fresh user input")
+        with sqlite.engine.connect() as conn:
+            assert deliveries.get_delivery(conn, later_id)["state"] == "queued"
     else:
         line.now = line.retry_at
     await dispatch_pending()
@@ -602,12 +616,32 @@ async def _exercise_outage(
                 await until(lambda: has_started(recipient, "original event"), "the restored trial")
                 assert started[-1] == (recipient, owner["id"], "original event")
                 return
-            await until(lambda: len(started) > len(initial), "the first recovery launch")
             if fresh_while_held:
-                assert [text for _, _, text in started] == [*initial, "fresh user input"]
+                await until(lambda: bool(supervisor.wakes), "the cooling head's recheck")
+                expected = [*initial]
+                if fresh_while_held == "scheduled-then-human":
+                    await until(lambda: len(started) > len(initial), "a human message past the held queue")
+                    expected.append("fresh user input")
+                else:
+                    lane = supervisor._registrations[RuntimeWorkLane.SESSION_DELIVERIES]
+                    await until(lambda: not (lane.event.is_set() or lane.workers or lane.scan_started_at is not None),
+                                "the deferred delivery scan")
+                assert [text for _, _, text in started] == expected
                 assert not line.hub.adapter.invocations
                 assert metrics() == (1, 0)
+                line.now = line.retry_at
+                await line.recover()
+                await finish_new_turns()
+                for text in ("original event", "steered event", "later work"):
+                    supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
+                    await until(lambda: has_started(recipient, text), text, drive_wakes=True)
+                    expected.append(text)
+                    assert [prompt for _, _, prompt in started] == expected
+                    await finish_new_turns()
+                with sqlite.engine.connect() as conn:
+                    assert deliveries.get_delivery(conn, later_id)["state"] == "accepted"
                 return
+            await until(lambda: len(started) > len(initial), "the first recovery launch")
             if blocked == "parked_ahead":
                 await until(lambda: has_started(peer_recipient, "peer event"), "the unblocked peer", drive_wakes=True)
                 assert "old generic hold" not in [text for _, _, text in started]

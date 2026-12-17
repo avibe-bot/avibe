@@ -212,7 +212,7 @@ Your scratch directory is {scratch}. It holds two files, and you already have bo
 - {scratch}/memo.md: {memo_file}
 
 1. Look back
-Go through what happened since the previous checkpoint, in order; at your first consolidation, go through the whole conversation. For each layer, ask yourself:
+{look_back} For each layer, ask yourself:
 - Where I stand: does my understanding of whom I do this for and why, of what I own, and of how the user and I work together still hold? Can I point to where the user said or accepted each agreement? One I cannot is my own view, and it belongs in Lessons.
 - Goals: has the end result the user wants changed? Which goals and workstreams finished? Where does each live one stand, and what comes next in it?
 - Key decisions: what was newly decided, and was any earlier decision overturned?
@@ -733,6 +733,11 @@ class Budget:
         return self.est + self.output <= self.input_limit
 
     @property
+    def can_start_checkpoint(self) -> bool:
+        """Even with the entire prompt counted, leave 3% for estimation error on the first request."""
+        return self.est + self.output + math.ceil(MARGIN_RATIO * min(self.input_limit, self.window)) <= self.input_limit
+
+    @property
     def over_image_guardrail(self) -> bool:
         """The request reached the generous image-count or raw image-byte auto-compaction guardrail."""
         return self.image_count >= MAX_CONTEXT_IMAGES or self.image_bytes >= MAX_CONTEXT_IMAGE_BYTES
@@ -756,7 +761,15 @@ def budget(
     limit = window if capabilities.input_limit is None else capabilities.input_limit
     output = request.max_tokens
     margin = min(max(MARGIN_MIN, math.ceil(MARGIN_RATIO * window)), math.floor(MARGIN_CAP_RATIO * window))
-    threshold = min(limit - output - margin, math.floor(THRESHOLD_RATIO * window))
+    # The fork also has to send the consolidation instructions, mind and memo. Give that prompt
+    # and estimation error a full eighth of the route, even where the conversation margin is only 3%.
+    # The actual prompt (including variable memo lines) is measured again before the fork goes out.
+    checkpoint_room = max(margin, math.floor(MARGIN_CAP_RATIO * min(limit, window)))
+    threshold = min(
+        limit - output - margin,
+        limit - min(CHECKPOINT_MAX_TOKENS, output) - checkpoint_room,
+        math.floor(THRESHOLD_RATIO * window),
+    )
     # A step at or past the window cannot lower T, and is never multiplied: a hand-edited price may name any size.
     step = min((size for size in capabilities.context_price_steps if PRICE_STEP_MIN <= size < window), default=None)
     if step is not None:
@@ -1039,6 +1052,7 @@ def checkpoint_request(
     mind: str = "",
     scratch: Optional[str] = None,
     window: Optional[int] = None,
+    trimmed: bool = False,
 ) -> UserMessage:
     """The checkpoint request (section 11). ``memo`` is memo.md's lines (``MemoList.lines``), given whole at the end;
     with none, the file is empty and the request says to leave it so, showing no list. ``mind`` is what mind.md holds,
@@ -1049,6 +1063,11 @@ def checkpoint_request(
     section holds now (``mind_sizes``)."""
     limits = {f"limit_{index}": limit for index, limit in enumerate(mind_limits(window), start=1)}
     body = CHECKPOINT_REQUEST.format(
+        look_back=(
+            "Older messages were omitted to fit this request. Review the available conversation in order."
+            if trimmed else "Go through what happened since the previous checkpoint, in order; "
+            "at your first consolidation, go through the whole conversation."
+        ),
         scratch=scratch or SCRATCH_UNAVAILABLE,
         mind_file=MIND_FILE_PREVIOUS if mind else MIND_FILE_FIRST,
         memo_file=MEMO_FILE_LISTED if memo else MEMO_FILE_EMPTY,

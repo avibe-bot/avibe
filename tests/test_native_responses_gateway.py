@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import asyncio
+from dataclasses import replace
 from functools import wraps
 import json
 from types import SimpleNamespace
@@ -90,7 +91,8 @@ async def settle(db, router, turn):
 
 
 @asynccontextmanager
-async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, protocol="responses.native.v2", ready_frame=None):
+async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, protocol="responses.native.v2", ready_frame=None,
+                      relay=False):
     frames = []
     connections = []
     store = EngineStateStore(tmp / "engine-state")
@@ -101,7 +103,13 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
         alternate = _source("src_ordinary002", "Ordinary HTTP fixture")
         alternate.credential_ref = store.store_api_key("synthetic-alternate", vendor="openai", protocol="openai_responses")
         sources.append(alternate)
+    if relay:
+        source.models = [replace(source.models[0], id=f"{MODEL}-{level}") for level in ("medium", "high")]
     service = _vibey_service(tmp, sources)
+    if relay:
+        agent = service.store.config.agents["vibey"]
+        agent.models[0].id = MODEL
+        agent.routes = {}
     installed = service.adapter.ensure_installed  # Synthetic package boundary shared with the ordinary HTTP fixture.
     # Only the owner of this synthetic Avibe instance opts in, before constructing its supervisor.
     state_dir = get_state_dir()  # same per-test instance as the Turn/Delivery SQLite fixture
@@ -115,7 +123,7 @@ async def fixture_hub(tmp, monkeypatch, *, mode="ok", with_alternate=False, prot
     await service._ensure_engine_synced()
     record = store.get_source(source.id)
     assert record is not None
-    routed = f"{record.prefix}/{MODEL}"
+    routed = f"{record.prefix}/{MODEL}" + ("-high" if relay else "")
 
     async def strict_peer(sock):
         connections.append(sock)
@@ -281,6 +289,23 @@ async def exchange(client, hop, parent=None, items=("first",), *, grant=None):
     ) as response:
         assert response.status == 200, (response.status, await response.text())
         return [json.loads(line) for line in (await response.read()).splitlines()]
+
+
+@pytest.mark.asyncio
+async def test_native_admission_and_commit_recheck_the_selected_relay_member(engine, tmp_path, monkeypatch):
+    from vibe import system_secrets
+
+    monkeypatch.setattr(system_secrets, "live_sealing_enabled", lambda: False)
+    async with fixture_hub(tmp_path, monkeypatch, relay=True) as hub, aiohttp.ClientSession() as client:
+        ctx = claim(engine, "session_relay", "turn_relay")
+        selected = await resolve_model_hub_launch(
+            hub.controller, "vibey", MODEL, process_scope="vibey:session_relay", context=ctx,
+            turn_id="turn_relay", reasoning_effort="high",
+        )
+        assert selected.target_model == "shared-model-high" and selected.native_responses_grant
+        accept(engine, "turn_relay")
+        _, result = await exchange(client, selected.to_hop_resolution())
+        assert result["disposition"] == "committed"
 
 
 @pytest.mark.asyncio

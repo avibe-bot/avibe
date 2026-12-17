@@ -395,7 +395,7 @@
         "id": {"type": "string", "minLength": 1},
         "display_name": {"type": ["string", "null"]},
         "reasoning_efforts": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 64}, "uniqueItems": true},
-        "family_id": {"type": "string", "minLength": 1, "readOnly": true, "description": "Display identity only. All actions use the exact member id."},
+        "family_id": {"type": "string", "minLength": 1, "readOnly": true, "description": "Display identity only. Actions use the row id: an exact subscription member or a relay menu key."},
         "family_default": {"const": true, "readOnly": true},
         "selectable": {"const": "no", "readOnly": true},
         "family_efforts": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "uniqueItems": true},

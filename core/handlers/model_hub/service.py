@@ -258,6 +258,7 @@ from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_per
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
 from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
+from .relay_families import offered_models, relay_families
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
@@ -601,6 +602,14 @@ def _sent_effort(backend: str, source: ModelHubSourceConfig, model_id: str, effo
     if backend == "vibey":
         return sent_effort(source.protocol, model_id, effort)
     return effort
+
+
+def _routing_effort(request: Mapping[str, Any] | None) -> str | None:
+    if request is None:
+        return None
+    # Vibey knows the original selection even when the vendor maps two
+    # levels to the same wire token. Native clients supply their own token.
+    return getattr(request, "routing_effort", None) or wire_effort(request, getattr(request, "protocol", ""))
 
 
 def _google_admission_skip_reason(
@@ -5447,7 +5456,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if agent.mode == "hub":
             config = registered_picker_config(config, registered)
             declarations = {s.id: member_metadata(s) for s in config.sources}
-            if registered is not None or any(declarations.values()):
+            if registered is not None or any(declarations.values()) or any(
+                relay_families(source, backend) for source in config.sources
+            ):
                 for row in rows:
                     route = resolve_model_hub_turn(config, cast(BackendName, backend), row["id"])
                     if registered is not None:
@@ -5685,6 +5696,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             for effort in proposed_efforts:
                 if effort not in reasoning_efforts:
                     reasoning_efforts.append(effort)
+        # The primary relay's choices seed a new catalog row as well as its
+        # live display. Do not union different Sources' fixed tiers.
+        if suppliers and config.agents[backend].mode == "hub":
+            primary = source_by_id[suppliers[0]["source_id"]]
+            family = relay_families(primary, backend).get(candidate_id)
+            if family:
+                reasoning_efforts = list(family.members)
         return suppliers, display_name, reasoning_efforts
 
     def _models_dev_descriptions(self, model_ids: list[str], *, fetch_catalog: bool = True) -> dict[str, dict]:
@@ -5833,12 +5851,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             source = source_by_id.get(source_id)
             if source is None or not self._eligible_for_agent(source, backend):
                 continue
-            for model in source.models:
-                if backend == "vibey" and model.provenance == "discovered" and not model.retired:
-                    hint_listings.setdefault(source_id, set()).add(model.id)
-                if model.retired:
-                    continue
-                candidate_id = model.id
+            for model, candidate_id in offered_models(source, backend, fold=agent.mode == "hub"):
+                if backend == "vibey" and model.provenance == "discovered":
+                    hint_listings.setdefault(source_id, set()).add(candidate_id)
                 if (
                     candidate_id in withdrawn
                     or candidate_id in menu_ids
@@ -6168,11 +6183,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source_by_id = {source.id: source for source in config.sources}
         listed = list(
             dict.fromkeys(
-                model.id
+                candidate_id
                 for source_id in config.agents["vibey"].sources.order
                 if (source := source_by_id.get(source_id)) is not None
-                for model in source.models
-                if not model.retired
+                for _, candidate_id in offered_models(source, "vibey")
             )
         )
         # The flagship among them when the built-in menus know one, so a new install
@@ -6462,8 +6476,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             effort: _sent_effort(backend, primary.source, primary.model_id, effort)
             for effort in model.reasoning_efforts
         }
+        families = {
+            hop.source.id: family for hop in hops
+            if resolution.route_origin == "automatic"
+            and (family := relay_families(hop.source, backend).get(model.id)) is not None
+        }
         for effort, token in tokens.items():
-            refusing = [hop.source.id for hop in hops if self._refuses_effort(hop.source, hop.model_id, token, now)]
+            refusing = []
+            for hop in hops:
+                family = families.get(hop.source.id)
+                target = family.target(effort) if family else hop.model_id
+                if target is None or self._refuses_effort(hop.source, target, token, now):
+                    refusing.append(hop.source.id)
             if refusing and len(refusing) == len(hops):
                 omitted.append(effort)
             elif refusing:
@@ -6474,6 +6498,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             and primary.source.kind == "api_key"
             and primary.source.vendor == "gemini"
             and primary.source.protocol == "google"
+            and primary.source.id not in families
         ):
             # Prefer the declared spelling matching the level/budget; otherwise keep the first.
             # No token means no known control, not evidence that two custom values are equivalent.
@@ -6493,7 +6518,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         """Whether a temporarily blocked hop of this route does not refuse the request's effort."""
 
         resolution = self._invocation_resolution(
-            self.store.load(), cast(BackendName, backend), model_id, supply_channel,
+            self.store.load(), cast(BackendName, backend), model_id, supply_channel, request=request,
         )
         return any(
             hop.source is not None
@@ -8186,6 +8211,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig | None = None,
         refused_source_ids: frozenset[str] = frozenset(),
         unsupported_hops: frozenset[tuple[str, str]] = frozenset(),
+        reasoning_effort: str | None = None,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         """Inspect the complete effective chain used by the next turn.
 
@@ -8203,6 +8229,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 config,
                 backend,
             ),
+            reasoning_effort=reasoning_effort,
             excluded_runnable_sources=refused_source_ids,
             excluded_runnable_hops=unsupported_hops,
             live_recovery=self.recovery_annotations(config),
@@ -8220,6 +8247,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         decision: ResolutionDecision,
         source_transition_persisted: bool | None = None,
         inventory_member: bool = True,
+        reasoning_effort: str | None = None,
     ) -> TurnOutcomeProjectionInput | None:
         """Produce the sole complete terminal projection after attempt settlement."""
 
@@ -8239,7 +8267,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         if category == "served":
             return produce_turn_outcome("turn.served")
         if category == "request_nonfallback":
-            config, resolution = self._inspect_terminal_chain(backend=backend, model_id=model_id)
+            config, resolution = self._inspect_terminal_chain(
+                backend=backend, model_id=model_id, reasoning_effort=reasoning_effort,
+            )
             return produce_turn_outcome(
                 "turn.request_nonfallback",
                 config=config,
@@ -8275,6 +8305,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config, resolution = self._inspect_terminal_chain(
             backend=backend,
             model_id=model_id,
+            reasoning_effort=reasoning_effort,
         )
         return produce_turn_outcome(
             "turn.streamed_fallback",
@@ -8523,6 +8554,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=resolved.requested_model_id,
                     source_id=resolved.source_id,
                     source_model_id=resolved.model_id,
+                    reasoning_effort=resolved.routing_effort,
                     outcome=outcome,
                     decision=decision,
                 ),
@@ -8559,6 +8591,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 model_id=resolved.requested_model_id,
                 source_id=resolved.source_id,
                 source_model_id=resolved.model_id,
+                reasoning_effort=resolved.routing_effort,
                 outcome=outcome,
                 decision=decision,
                 source_transition_persisted=source_transition_persisted,
@@ -8623,6 +8656,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         backend: BackendName,
         model_id: str,
         supply_channel: Literal["hub"] | None = None,
+        *,
+        request: Mapping[str, Any] | None = None,
     ) -> ModelHubTurnResolution:
         if config.agents[backend].mode != "hub":
             # Only Hub turns reach the gateway. One admitted before a switch to
@@ -8638,6 +8673,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             now=self.now(),
             unavailable_source_ids=self._unavailable_native_sources(config, backend),
             supply_channel=supply_channel,
+            reasoning_effort=_routing_effort(request),
             live_recovery=live_recovery,
         )
         if resolution.channel == "direct":
@@ -8684,7 +8720,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             try:
                 config = self.store.load()
                 resolution = self._invocation_resolution(
-                    config, backend, requested_model_id, supply_channel,
+                    config, backend, requested_model_id, supply_channel, request=request,
                 )
                 pinned_hop = _pinned_hop(request, backend)
                 candidates = [
@@ -9161,7 +9197,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         async with self._mutation_lock:
             config = self.store.load()
             resolution = self._invocation_resolution(
-                config, cast(BackendName, backend), model_id, supply_channel,
+                config, cast(BackendName, backend), model_id, supply_channel, request=request,
             )
         event_agent = cast(EventAgent, backend)
         candidate_hops = list(resolution.candidate_hops)
@@ -9178,7 +9214,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if supply_channel is not None:
                 projection_config, projection_resolution = self._inspect_terminal_chain(
                     backend=cast(BackendName, backend),
-                    model_id=model_id,
+                    model_id=model_id, reasoning_effort=_routing_effort(request),
                 )
             # A request that attempted in an earlier walk exhausted those attempts.
             attempted = recovery_request is not None and recovery_request.attempt_count > 0
@@ -9228,7 +9264,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     break
                 config = self.store.load()
                 resolution = self._invocation_resolution(
-                    config, cast(BackendName, backend), model_id, supply_channel,
+                    config, cast(BackendName, backend), model_id, supply_channel, request=request,
                 )
                 inspection = next(
                     (
@@ -9378,6 +9414,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     thread_attempt=thread_attempt,
                     hosted_calls=frozenset(tool for tool, _type in hosted.calls),
                     fast_requested=_asks_fast_tier(fast_catalog, source, target_model, request),
+                    routing_effort=_routing_effort(request),
                     inventory_member=inventory_member,
                 )
             decision = await self._classify_source_outcome(source, outcome, inventory_member=inventory_member)
@@ -9462,6 +9499,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         thread_attempt=thread_attempt,
                         hosted_calls=frozenset(tool for tool, _type in hosted.calls),
                         fast_requested=_asks_fast_tier(fast_catalog, source, target_model, request),
+                        routing_effort=_routing_effort(request),
                         inventory_member=inventory_member,
                     )
                 decision = classify_outcome(outcome, refresh_attempted=True, inventory_member=inventory_member)
@@ -9521,6 +9559,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     origin=origin,
                     source_identity=identity,
                     fast_requested=_asks_fast_tier(fast_catalog, source, target_model, request),
+                    routing_effort=_routing_effort(request),
                     inventory_member=inventory_member,
                 )
             if (
@@ -9569,6 +9608,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         model_id=model_id,
                         source_id=source.id,
                         source_model_id=target_model,
+                        reasoning_effort=_routing_effort(request),
                         outcome=outcome,
                         decision=decision,
                         source_transition_persisted=source_transition_persisted,
@@ -9665,6 +9705,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
         final_config, final_resolution = self._inspect_terminal_chain(
             backend=cast(BackendName, backend), model_id=model_id,
+            reasoning_effort=_routing_effort(request),
             refused_source_ids=frozenset(refused_sources), unsupported_hops=frozenset(unsupported_hops),
         )
         if only_refusals and failed_reason == "model_unavailable" and not any(not hop.runnable for hop in final_resolution.inspected_hops):
@@ -9773,10 +9814,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if pending.expired:
                         raise self._recovery_exhausted(exc, pending) from exc
                     config = self.store.load()
-                    resolution = self._invocation_resolution(
-                        config, kwargs["backend"], kwargs["model_id"], supply_channel,
-                    )
                     request = kwargs.get("request")
+                    resolution = self._invocation_resolution(
+                        config, kwargs["backend"], kwargs["model_id"], supply_channel, request=request,
+                    )
                     if any(
                         hop.source is not None
                         and hop.model_id is not None
@@ -9831,6 +9872,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     turn_outcome=self._produce_attempt_terminal_outcome(
                         backend=resolved.backend, model_id=resolved.requested_model_id,
                         source_id=resolved.source_id, source_model_id=resolved.model_id,
+                        reasoning_effort=resolved.routing_effort,
                         source_transition_persisted=False,  # no replacement was admitted
                         outcome=retry_outcome, decision=ResolutionDecision(
                             "surface", reason="unclassified_error", error_code="stream_interrupted",

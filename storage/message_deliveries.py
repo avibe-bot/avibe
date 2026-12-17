@@ -4,7 +4,7 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Literal
 
@@ -617,39 +617,58 @@ def _ordering_rows(conn: Connection, session_id: str, *, include_claimable: bool
     return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=False), params)
 
 
+def _fifo_candidates(
+    conn: Connection, rows: CursorResult[Any], *, automatic: bool,
+) -> Iterator[dict[str, Any]]:
+    """Stream the same eligible rows for the head probe and the batch claim."""
+    behind_outage = False
+    for candidate in rows.mappings():
+        row = dict(candidate)
+        if row["state"] != "queued":
+            yield row  # An unresolved ordering fence stops even a fresh user message.
+            return
+        if waiting_for_external_input(row):
+            # Ordinary parked carries still need fresh work to release them.
+            # A route hold instead has its own recovery owner and keeps its place.
+            if automatic and not behind_outage and outage_route(conn, row) is not None:
+                behind_outage = True
+            continue
+        if behind_outage and failure_retry_binding(row, unclaimed_only=True) is None:
+            snapshot = _json_object(row.get("snapshot_json"))
+            if snapshot.get("author") != "user" or snapshot.get("source") == "harness":
+                continue
+        yield row
+
+
 def ordering_head(
     conn: Connection,
     session_id: str,
     *,
     include_claimable: bool = True,
+    automatic: bool = False,
 ) -> dict[str, Any] | None:
-    """Oldest runnable queued row or unresolved ordering fence."""
-    # The index streams live work in FIFO order. Skip parked inputs, but never
-    # skip a fence. Close the cursor even when returning the first row.
+    """Oldest runnable queued row or unresolved ordering fence.
+
+    Explicit promotion and the outage owner's fence check use the underlying
+    order. Automatic work must use the same filter as its batch claim.
+    """
     with _ordering_rows(conn, session_id, include_claimable=include_claimable) as rows:
-        for candidate in rows.mappings():
-            row = dict(candidate)
-            if row["state"] != "queued" or can_start_carried_batch(conn, session_id, [row]):
-                return row
-    return None
+        return next(_fifo_candidates(conn, rows, automatic=automatic), None)
 
 
 def claimable_fifo_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
-    head = ordering_head(conn, session_id)
+    head = ordering_head(conn, session_id, automatic=True)
     return head if head is not None and head["state"] == "queued" else None
 
 
-def claimable_fifo_prefix(conn: Connection, session_id: str) -> list[dict[str, Any]]:
+def claimable_fifo_prefix(conn: Connection, session_id: str, *, automatic: bool = True) -> list[dict[str, Any]]:
     """Queued prefix before the first unresolved ordering fence."""
-
     with _ordering_rows(conn, session_id) as rows:
         prefix: list[dict[str, Any]] = []
-        for row in rows.mappings():
-            current = dict(row)
-            if current["state"] != "queued":
+        for row in _fifo_candidates(conn, rows, automatic=automatic):
+            if row["state"] != "queued":
                 break
-            if can_start_carried_batch(conn, session_id, [current]):
-                prefix.append(delivery_payload(current))
+            prefix.append(delivery_payload(row))
     return prefix
 
 
@@ -2345,8 +2364,16 @@ TURN_CARRY_PARKED_NOTICE = (
 )
 #: To a sender whose carried input failed again (approved copy, model input).
 TURN_CARRY_EXHAUSTED_NOTICE = (
-    "These inputs were carried forward once and the next Turn failed too. They will not be "
+    "Your message was carried forward once and the next Turn failed too. It will not be "
+    "retried automatically; send it again if it still matters: {inputs}"
+)
+TURN_CARRY_EXHAUSTED_NOTICE_PLURAL = (
+    "Your messages were carried forward once and the next Turn failed too. They will not be "
     "retried automatically; send them again if they still matter: {inputs}"
+)
+TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
+    "Your message was carried forward once and the next Turn failed too. It will not be "
+    "retried automatically; send it again if it still matters."
 )
 
 
@@ -2767,6 +2794,7 @@ def carry_accepted_inputs(
     reason = _carry_reason(turn)
     parked_runs: dict[str, dict[str, Any]] = {}
     exhausted_input_ids: list[str] = []
+    exhausted_inputs: dict[str, dict[str, Any]] = {}
     exhausted_runs: dict[str, dict[str, Any]] = {}
     outage_runs: dict[str, dict[str, Any]] = {}
     retained_run_ids: list[str] = []
@@ -2816,10 +2844,18 @@ def carry_accepted_inputs(
             and reason in {"failed", "failed_user"}
         ):
             # Its one carry is spent and the next Turn failed too.
-            exhausted_input_ids.append(str(prior.get("original_id") or row["id"]))
+            original_id = str(prior.get("original_id") or row["id"])
+            exhausted_input_ids.append(original_id)
+            run_ids = agent_run_ids_for_delivery(conn, row)
+            exhausted_inputs.setdefault(original_id, {
+                "input": original_id,
+                "snapshot_json": envelope[0],
+                "dispatch_text": str(envelope[1] or ""),
+                "run_ids": list(run_ids),
+            })
             exhausted_runs.update({
-                run_id: {"input": str(prior.get("original_id") or row["id"]), "authority": admitted_authority(envelope[0])}
-                for run_id in agent_run_ids_for_delivery(conn, row)
+                run_id: {"input": original_id, "authority": admitted_authority(envelope[0])}
+                for run_id in run_ids
             })
         if envelope is not None and reason is not None and eligible and (run_ids := _carriable_run_ids(conn, row)) is not None:
             # Consecutive provider failures only: a Stop or other carry starts no count.
@@ -2880,6 +2916,7 @@ def carry_accepted_inputs(
             ))
     result = {
         "parked_runs": parked_runs, "exhausted_input_ids": exhausted_input_ids,
+        "exhausted_inputs": exhausted_inputs,
         "exhausted_runs": exhausted_runs,
         "outage_runs": outage_runs,
         "outage_retained_run_ids": retained_run_ids,
@@ -2887,11 +2924,12 @@ def carry_accepted_inputs(
     if late and (parked_runs or exhausted_input_ids or outage_runs):
         owed = conn.info.setdefault(LATE_CARRY_NOTICES_KEY, {})
         entry = owed.setdefault(turn_id, {
-            "parked_runs": {}, "exhausted_input_ids": [], "exhausted_runs": {},
+            "parked_runs": {}, "exhausted_input_ids": [], "exhausted_inputs": {}, "exhausted_runs": {},
             "outage_runs": {}, "outage_retained_run_ids": [],
         })
         entry["parked_runs"].update(parked_runs)
         entry["exhausted_input_ids"].extend(exhausted_input_ids)
+        entry["exhausted_inputs"].update(exhausted_inputs)
         entry["exhausted_runs"].update(exhausted_runs)
         entry["outage_runs"].update(outage_runs)
         entry["outage_retained_run_ids"].extend(retained_run_ids)

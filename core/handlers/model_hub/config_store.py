@@ -443,6 +443,8 @@ class ResolvedInvocation:
     thread_attempt: bool = False
     # Frozen at final transport admission, including inventory/alias revalidation.
     inventory_member: bool = True
+    # Stream settlement must re-inspect the same tier, not the default member.
+    routing_effort: str | None = None
 
 
 @dataclass(frozen=True)
