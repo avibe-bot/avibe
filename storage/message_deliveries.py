@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Text,
     and_,
+    bindparam,
     func,
     literal,
     literal_column,
@@ -3490,46 +3491,42 @@ def recoverable_terminal_turn_agent_run_owners(
     """
 
     from storage.background import NOTICE_PENDING, OWED_NOTICE_STATE_SQL, RUN_STATUS_ALIASES
+    from storage.messages_service import _supports_materialized_cte
+
+    materialized = "MATERIALIZED" if _supports_materialized_cte(conn) else ""
 
     live_statuses = sorted(
         {"queued", "running"}
         | {raw for raw, public in RUN_STATUS_ALIASES.items() if public in {"queued", "running"}}
     )
-    candidate_deliveries = union(
-        select(agent_runs.c.delivery_id).where(agent_runs.c.status.in_(live_statuses)),
-        # Verbatim, so the planner matches ``ix_agent_runs_owed_notice``'s expression.
-        select(agent_runs.c.delivery_id).where(literal_column(OWED_NOTICE_STATE_SQL) == NOTICE_PENDING),
-    )
-    recoverable_turns = (
-        select(message_deliveries.c.turn_id)
-        .where(message_deliveries.c.id.in_(candidate_deliveries))
-        .where(message_deliveries.c.state == "accepted")
-    )
-    query = (
-        select(
-            session_turns.c.id.label("turn_id"),
-            session_turns.c.terminal_outcome,
-            session_turns.c.settled_by,
-            session_turns.c.terminal_evidence_kind,
-            session_turns.c.terminal_evidence_json,
-            session_turns.c.terminal_at,
-            agent_runs.c.id.label("run_id"),
+    # Neither accepted Delivery lookup should drive this join. Deduplicate
+    # Turns before expanding back to all participants (even settled siblings).
+    # Unary + keeps the state-only index out of both lookup decisions.
+    # Equal range bounds are an equality, but avoid ANALYZE pricing the
+    # pending seek like the dominant NULL key when no notices are owed.
+    query = text(f"""
+        WITH candidate_deliveries AS {materialized} (
+            SELECT delivery_id FROM agent_runs WHERE unlikely(status IN :live)
+            UNION ALL
+            SELECT delivery_id FROM agent_runs WHERE ({OWED_NOTICE_STATE_SQL}) BETWEEN :pending AND :pending
+        ), recoverable_turns AS {materialized} (
+            SELECT DISTINCT d.turn_id
+            FROM candidate_deliveries
+            CROSS JOIN message_deliveries d ON d.id = candidate_deliveries.delivery_id
+            WHERE +d.state = 'accepted'
         )
-        .join(
-            message_deliveries,
-            message_deliveries.c.turn_id == session_turns.c.id,
-        )
-        .join(agent_runs, agent_runs.c.delivery_id == message_deliveries.c.id)
-        .where(session_turns.c.state == "terminal")
-        .where(message_deliveries.c.state == "accepted")
-        .where(session_turns.c.id.in_(recoverable_turns))
-    )
-    if session_id:
-        query = query.where(session_turns.c.session_id == session_id)
+        SELECT t.id AS turn_id, t.terminal_outcome, t.settled_by, t.terminal_evidence_kind,
+               t.terminal_evidence_json, t.terminal_at, agent_runs.id AS run_id
+        FROM recoverable_turns
+        CROSS JOIN session_turns t ON t.id = recoverable_turns.turn_id
+        CROSS JOIN message_deliveries d ON d.turn_id = t.id
+        CROSS JOIN agent_runs ON agent_runs.delivery_id = d.id
+        WHERE t.state = 'terminal' AND +d.state = 'accepted'
+          AND (:session_id IS NULL OR t.session_id = :session_id)
+        ORDER BY t.terminal_at, t.id
+    """).bindparams(bindparam("live", live_statuses, expanding=True))
     owners: dict[str, tuple[dict[str, Any], list[str]]] = {}
-    rows = conn.execute(
-        query.order_by(session_turns.c.terminal_at, session_turns.c.id)
-    ).mappings()
+    rows = conn.execute(query, {"pending": NOTICE_PENDING, "session_id": session_id or None}).mappings()
     for row in rows:
         turn_id = str(row["turn_id"])
         run_id = str(row["run_id"])
