@@ -10369,15 +10369,10 @@ class SessionTurnManager:
             if queued is not None:
                 return True
             successor = conn.execute(
-                select(session_turn_rows.c.id)
-                .where(session_turn_rows.c.session_id == session_id)
-                .where(session_turn_rows.c.id != completed_turn_id)
-                .where(
-                    session_turn_rows.c.state.in_(
-                        ("waiting",) + delivery_store.TURN_OWNER_STATES
-                    )
-                )
-                .limit(1)
+                delivery_store.open_turn_keys(
+                    session_turn_rows.c.session_id == session_id,
+                    session_turn_rows.c.id != completed_turn_id,
+                ).limit(1)
             ).first()
             return successor is not None
 
@@ -10393,29 +10388,41 @@ class SessionTurnManager:
 
         page_limit = max(1, int(limit))
         with self._sqlite_engine().connect() as conn:
-            predecessor_rows = session_turn_rows.alias("recovery_predecessor")
-            live_turn = exists(
-                select(session_turn_rows.c.id)
-                .where(
-                    session_turn_rows.c.session_id == agent_sessions.c.id,
-                    session_turn_rows.c.state.in_(delivery_store.TURN_OWNER_STATES),
+            # Probe owners and FIFO heads only for sessions with queued work.
+            queued = select(delivery_rows.c.session_id).where(delivery_rows.c.state == "queued")
+            if cursor:
+                queued = queued.where(delivery_rows.c.session_id > cursor)
+            if occupied:
+                queued = queued.where(~delivery_rows.c.session_id.in_(occupied))
+            queued_sessions = queued.distinct().subquery("queued_sessions")
+            # A correlated semi-join keeps SQLite from driving the query from
+            # all active sessions when ANALYZE overestimates the queued set.
+            active_session = exists(
+                select(agent_sessions.c.id).where(
+                    agent_sessions.c.id == queued_sessions.c.session_id,
+                    agent_sessions.c.status == "active",
                 )
-                .correlate(agent_sessions)
+            )
+            live_turn = exists(
+                select(session_turn_rows.c.id).where(
+                    session_turn_rows.c.session_id == queued_sessions.c.session_id,
+                    delivery_store.live_turn_predicate(),
+                )
             )
             head_id = (
                 select(delivery_rows.c.id)
                 .where(
-                    delivery_rows.c.session_id == agent_sessions.c.id,
+                    delivery_rows.c.session_id == queued_sessions.c.session_id,
                     delivery_rows.c.state == "queued",
                 )
                 .order_by(delivery_rows.c.submitted_at, delivery_rows.c.id)
                 .limit(1)
-                .correlate(agent_sessions)
+                .correlate(queued_sessions)
                 .scalar_subquery()
             )
             open_query = (
                 select(
-                    agent_sessions.c.id.label("session_id"),
+                    queued_sessions.c.session_id,
                     literal("open_head").label("kind"),
                     delivery_rows.c.id.label("delivery_id"),
                     delivery_rows.c.state.label("delivery_state"),
@@ -10434,22 +10441,16 @@ class SessionTurnManager:
                     literal(None).label("start_attempt_id"),
                     literal(None).label("native_turn_id"),
                 )
+                .select_from(queued_sessions)
                 .join(delivery_rows, delivery_rows.c.id == head_id)
-                .where(
-                    agent_sessions.c.status == "active",
-                    ~live_turn,
-                )
+                .where(active_session, ~live_turn)
                 .order_by(
-                    agent_sessions.c.id,
+                    queued_sessions.c.session_id,
                     delivery_rows.c.submitted_at,
                     delivery_rows.c.id,
                 )
                 .limit(page_limit + 1)
             )
-            if cursor:
-                open_query = open_query.where(agent_sessions.c.id > cursor)
-            if occupied:
-                open_query = open_query.where(~agent_sessions.c.id.in_(occupied))
             open_rows = [dict(row) for row in conn.execute(open_query).mappings()]
             for row in open_rows:
                 row["outage_route"] = delivery_store.outage_route(conn, row)
@@ -10467,6 +10468,21 @@ class SessionTurnManager:
                             delivery_history_json=ordinary["delivery_history_json"], outage_route=None,
                         )
 
+            # The inclusive lower bound covers every NOT NULL text key, including
+            # the empty string, and gives SQLite an index range even on page one.
+            sid = session_turn_rows.c.session_id
+            turn_page = sid > cursor if cursor else sid >= ""
+            if occupied:
+                turn_page = and_(turn_page, ~sid.in_(occupied))
+            # Merge the two indexes in session order. OFFSET 0 keeps SQLite
+            # from flattening the union and sorting via terminal history.
+            owners = (
+                delivery_store.open_turn_keys(turn_page)
+                .order_by("session_id")
+                .offset(0)
+                .subquery("open_turns")
+            )
+            predecessor_rows = session_turn_rows.alias("recovery_predecessor")
             turn_candidates = (
                 select(
                     session_turn_rows.c.session_id.label("session_id"),
@@ -10524,6 +10540,8 @@ class SessionTurnManager:
                     session_turn_rows.c.created_at.label("sort_at"),
                     literal(0).label("sort_kind"),
                 )
+                .select_from(owners)
+                .join(session_turn_rows, session_turn_rows.c.id == owners.c.id)
                 .join(
                     delivery_rows,
                     delivery_rows.c.id == session_turn_rows.c.initial_delivery_id,
@@ -10556,20 +10574,12 @@ class SessionTurnManager:
                     )
                 )
                 .order_by(
-                    session_turn_rows.c.session_id,
+                    owners.c.session_id,
                     session_turn_rows.c.created_at,
                     session_turn_rows.c.id,
                 )
                 .limit(page_limit + 1)
             )
-            if cursor:
-                turn_candidates = turn_candidates.where(
-                    session_turn_rows.c.session_id > cursor
-                )
-            if occupied:
-                turn_candidates = turn_candidates.where(
-                    ~session_turn_rows.c.session_id.in_(occupied)
-                )
             fence_candidates = (
                 select(
                     delivery_rows.c.session_id.label("session_id"),
