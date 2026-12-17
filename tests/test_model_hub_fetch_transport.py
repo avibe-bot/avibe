@@ -192,19 +192,9 @@ def test_cookie_setting_signin_redirect_revisits_original_url(stub, monkeypatch,
     assert len(requests) == 1  # No cookie change: a genuine loop is still rejected.
 
 
-@pytest.mark.parametrize("native", [True, False])
-@pytest.mark.parametrize("path,status,hops,cause,code", [
-    ("/diagnostic?private-query=do-not-log", 404, 2, "http_status", "fetch_target_unreadable"),
-    ("/loop", 302, 1, "loop", "fetch_target_unreadable"),
-    ("/challenge", 202, 1, "challenge", "fetch_challenge"),
-    ("/empty", 200, 1, "extract_empty", "fetch_target_unreadable"),
-    ("/slow-body", 200, 1, "timeout", "fetch_timeout"),
-])
-async def test_local_failure_logs_one_redacted_warning_from_real_worker(stub, monkeypatch, caplog, native, path, status, hops, cause, code):
-    """The worker/parent IPC must preserve facts without persisting URL or headers."""
+def _use_stub_worker(monkeypatch, native):
     if native:
         pytest.importorskip("curl_cffi")
-    port, _ = stub
     script = '''import sys
 sys.path.insert(0, sys.argv.pop(1))
 from core.web_fetch_worker import worker, transport
@@ -223,6 +213,20 @@ else:
 worker.main()
 '''.replace("NATIVE", repr(native))
     monkeypatch.setattr(local_fetch, "_WORKER", script)
+
+
+@pytest.mark.parametrize("native", [True, False])
+@pytest.mark.parametrize("path,status,hops,cause,code", [
+    ("/diagnostic?private-query=do-not-log", 404, 2, "http_status", "fetch_target_unreadable"),
+    ("/loop", 302, 1, "loop", "fetch_target_unreadable"),
+    ("/challenge", 202, 1, "challenge", "fetch_challenge"),
+    ("/empty", 200, 1, "extract_empty", "fetch_target_unreadable"),
+    ("/slow-body", 200, 1, "timeout", "fetch_timeout"),
+])
+async def test_local_failure_logs_one_redacted_warning_from_real_worker(stub, monkeypatch, caplog, native, path, status, hops, cause, code):
+    """The worker/parent IPC must preserve facts without persisting URL or headers."""
+    _use_stub_worker(monkeypatch, native)
+    port, _ = stub
     caplog.set_level(logging.WARNING, logger="core.handlers.model_hub.service_diagnostics")
     url = f"http://public.example:{port}{path}"
     result = await local_fetch.LocalFetchEngine().fetch(url, deadline=time.monotonic() + 10)
@@ -238,6 +242,64 @@ worker.main()
     for private in (url, "public.example", "accounts.example", "private-query", "private-cookie", "never-log-this", "not gzip"):
         assert private not in message
     assert "http_status" not in result and "hop_count" not in result and "cause" not in result
+
+
+@pytest.mark.parametrize("status,language,expected", [
+    (404, "en", "HTTP 404 Not Found: "),
+    (404, "zh", "HTTP 404 页面不存在。"),
+    (410, "zh", "HTTP 410 页面已被移除："),
+    (500, "en", "recovered"),
+    (403, "zh", "HTTP 403"),
+])
+async def test_target_status_through_fetch_chain_and_hooks(stub, monkeypatch, tmp_path, status, language, expected):
+    """Exercise worker IPC through the actual gateway, not a canned terminal flag."""
+    from dataclasses import replace
+
+    from core.handlers.model_hub.adapter import SearchResponse
+    from core.handlers.model_hub.source_filter import HookAnswer
+    from tests.test_model_hub_fetch_chain import EXA, FREE_EXA, JINA, LOCAL, _service
+
+    _use_stub_worker(monkeypatch, native=False)
+    port, requests = stub
+    path = "/diagnostic?" + "a" * 1000 if (status, language) == (404, "zh") else f"/status/{status}"
+    url = f"http://public.example:{port}{path}"
+    service, config = _service(
+        tmp_path, enabled={LOCAL: True, EXA: False, FREE_EXA: False, JINA: True}, order=(LOCAL, JINA),
+    )
+    service._local_fetch_engine = local_fetch.LocalFetchEngine()
+    calls, hooks = [], []
+
+    async def fallback(source_id, *args, on_sent):
+        calls.append(source_id)
+        await on_sent()
+        if status == 500:
+            return SearchResponse(200, {}, b'{"data":{"content":"recovered"}}')
+        return SearchResponse(404, {}, b'{}')
+
+    async def hook(name, request):
+        hooks.append(request)
+        return HookAnswer({"action": "pass"})
+
+    service.adapter.fetch = fallback
+    monkeypatch.setattr(service.source_filter_hooks, "run", hook)
+    turn = replace(service.freeze_turn_hosted_tools(config), source_filter=True)
+    answer = await service.run_hosted_tool("web_fetch", {"arguments": {"url": url}}, turn=turn, language=language)
+    record = answer["record"]
+    assert requests[-1][0] == f"/status/{status}"
+    assert [item["hook"] for item in hooks] == ["before_fetch", "after_fetch"]
+    assert calls == ([] if status in (404, 410) else [JINA])
+    if status == 500:
+        assert record["status"] == "completed" and record["content"] == expected
+        return
+    assert record["status"] == "failed"
+    if status in (404, 410):
+        assert record["error_code"] == "fetch_target_unreadable"
+        assert record["requested_url"] == url
+        assert record["content"] == record["error"] == (expected if len(url) > 1000 else expected + url)
+    else:
+        assert expected in record["content"] and expected in record["error"]
+        assert "404" not in record["error"]
+    assert hooks[-1]["output"] == {"ok": False, "error": {"code": record["error_code"], "message": record["error"]}}
 
 
 @pytest.mark.parametrize("native", [True, False])

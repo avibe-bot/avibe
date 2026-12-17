@@ -616,7 +616,8 @@ is a no-send `service_busy` skip, not a provider fault, cost or shared cooldown.
 | Local attempt budget exhausted during admission/revalidation | no-send `service_busy` skip, or `fetch_timeout` after a local send; no cooldown; re-gate only the original requested URL before the next candidate |
 | Usable content | end with completed record |
 | Local explicit WAF challenge, JS shell, empty page, unsupported type | next enabled candidate, no local retry/headless path |
-| Local bare 403/404/410, connect/TLS/timeout/server failure | next; bounded host cooldown where transient |
+| Local bare 404/410 | terminal `fetch_target_unreadable`; give the HTTP status and requested URL, without trying another Source. A missing optional Markdown alternate is not a missing page. |
+| Local bare 403, connect/TLS/timeout/server failure | next; bounded host cooldown where transient |
 | Local 401/login wall | terminal `fetch_refused`, no forwarding or credential access |
 | Configured 401 / catalog credential-403; 402; named spend limit | Source needs-action with existing generation fences, next |
 | Provider URL refusal / proven target failure | `service_refused` / `fetch_target_unreadable`, next; no service health write |
@@ -640,8 +641,10 @@ and `elapsed_ms`. Causes are closed categories: `loop` (including hop exhaustion
 `http_status` (including HTTP exchange failures), `challenge`, `extract_empty`
 (including unusable/rejected extraction), `timeout`, `dns`, or `policy`.
 The parent receives status before body reading so timeout/size aborts retain it.
-These are internal IPC/log facts only, not persisted record/attempt fields; no
-contract version change. Never log URL, host, query, cookie/digest, headers,
+The diagnostic facts do not add record or attempt fields. On final failure,
+include the local page's HTTP status in the error text when available, not
+an API's status. If the full URL would exceed the 1,000-character error limit,
+keep it in `requested_url` rather than cutting it. Never log URL, host, query, cookie/digest, headers,
 exception prose or body content. For Exa MCP failures, `isError: true` plus the
 `Error fetching URL(s): <url>: <tag>` wrapper can supply a bounded terminal tag
 matching `CRAWL_[A-Z_]{1,40}` as `transport_cause`. Neither successful document

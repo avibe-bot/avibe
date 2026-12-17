@@ -220,8 +220,12 @@ def fetch_document(url: str, locale: str, exchange, *, remaining_seconds: float 
                 exchange({"event": "hop"})
                 hop_sent = True
 
+        target_status = None
         try:
             response = hop(target, headers, budget, allowance, mark_hop_sent)
+            # Only a completed hop, not a partial header or a missing Markdown alternate.
+            if "alternate" not in used_follow:
+                target_status = response.status
             cookies.receive(address, response.headers)
             # Explicit WAF headers are authoritative on any status (including
             # AWS's 202/405). Do not broaden status-only detection or scan prose.
@@ -238,10 +242,11 @@ def fetch_document(url: str, locale: str, exchange, *, remaining_seconds: float 
                     raise FetchFailure("fetch_target_unreadable")
                 previous, current = address.origin, urljoin(address.url, location)
                 # Always gate the selected redirect, even at the hop bound.
+                target_status = None  # The redirect is not the destination's status.
                 resolve(current)
                 continue
             if response.status in {403, 404, 410, 408}:
-                raise FetchFailure("fetch_target_unreadable")
+                raise FetchFailure("fetch_target_unreadable", terminal=target_status in {404, 410})
             if response.status != 200:
                 raise FetchFailure("fetch_unavailable" if response.status >= 500 else "fetch_target_unreadable",
                                    retry_after=response.header("retry-after") or None)
@@ -271,6 +276,7 @@ def fetch_document(url: str, locale: str, exchange, *, remaining_seconds: float 
             result = {**page.payload(), "final_url": address.url, "source_size_bytes": len(response.body)}
             break
         except FetchFailure as error:
+            error.target_status = target_status
             if error.code == "fetch_timeout" and (hop_sent or allowance < 5):
                 error.cooldown_suppressed = True
             if error.terminal or retained is None:
@@ -325,7 +331,8 @@ def main() -> None:
         emit({"event": "result", "result": result})
     except FetchFailure as error:
         emit({"event": "failure", "error_code": error.code, "terminal": error.terminal,
-              "retry_after": error.retry_after, "cooldown_suppressed": error.cooldown_suppressed})
+              "target_status": error.target_status, "retry_after": error.retry_after,
+              "cooldown_suppressed": error.cooldown_suppressed})
     except Exception:
         emit({"event": "failure", "error_code": "fetch_unavailable", "terminal": False})
 

@@ -258,7 +258,7 @@ def test_native_load_failure_selects_honest_transport_before_send(local_fixture,
 
 @pytest.mark.parametrize("status,code,terminal", [
     (401, "fetch_refused", True), (403, "fetch_target_unreadable", False),
-    (404, "fetch_target_unreadable", False), (410, "fetch_target_unreadable", False),
+    (404, "fetch_target_unreadable", True), (410, "fetch_target_unreadable", True),
     (429, "service_rate_limited", False), (503, "fetch_unavailable", False),
 ])
 def test_local_http_outcome_table(local_fixture, status, code, terminal):
@@ -293,6 +293,7 @@ def test_503_explicit_challenge_has_no_transient_host_class(local_fixture):
     (503, "cf-mitigated", "other", "fetch_unavailable"),
     (403, "cf-mitigated", "other", "fetch_target_unreadable"),
     (403, "cf-mitigated", "challenge", "fetch_challenge"),
+    (404, "cf-mitigated", "challenge", "fetch_challenge"),
 ])
 def test_explicit_waf_challenge_headers_on_any_status(local_fixture, status, header, value, code):
     """Header facts, not page prose or a broad status set, identify challenges."""
