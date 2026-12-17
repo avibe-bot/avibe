@@ -77,7 +77,7 @@ class Codec:
             raise ValueError("invalid_frame_duration")
         return pack_audio(self.encoder.encode(pcm, 960))
 
-    def output_frames(self, data: bytes) -> list[bytes]:
+    def output_frames(self, data: bytes, *, reset: bool = True) -> list[bytes]:
         if len(data) > 2_000_000:
             raise ValueError("audio_too_large")
         with wave.open(io.BytesIO(data), "rb") as audio:
@@ -91,7 +91,8 @@ class Codec:
             if len(pcm) != audio.getnframes() * 2:
                 raise ValueError("truncated_cloud_wav")
         pcm, _ = audioop.ratecv(pcm, 2, 1, 24000, 16000, None)
-        self.encoder.reset_state()
+        if reset:
+            self.encoder.reset_state()
         return [
             self.encode(pcm[offset:offset + FRAME_BYTES].ljust(FRAME_BYTES, b"\0"))
             for offset in range(0, len(pcm), FRAME_BYTES)

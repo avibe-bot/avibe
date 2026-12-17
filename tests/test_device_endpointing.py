@@ -459,11 +459,16 @@ class ScriptedScope:
         assert action == "speech"
         return {"audio": tts_wav()}
 
-    async def answer(self, conversation_id, request_id, text):
+    async def answer(self, conversation_id, request_id, text, *, emit=None):
         self.calls.append(("answer", text))
         await asyncio.sleep(self.delays.get("answer", 0))
         if "answer" in self.fail:
             raise self.fail["answer"]
+        if emit is not None:
+            import time
+
+            await emit({"event": "first_text", "at_ns": time.monotonic_ns()})
+            await emit({"event": "sentence", "text": "你好。", "at_ns": time.monotonic_ns()})
         return "你好。"
 
 
@@ -582,9 +587,9 @@ async def test_controls_the_phase_does_not_expect_end_the_connection_at_once(voi
                 await stall()
             return await original_call(action, **arguments)
 
-        async def answer(*args):
+        async def answer(*args, **kwargs):
             await stall()
-            return await original_answer(*args)
+            return await original_answer(*args, **kwargs)
         scope.call, scope.answer = call, answer
     else:  # The device says something after it echoed tts/start, while frames are going out.
         async def started(device, value):

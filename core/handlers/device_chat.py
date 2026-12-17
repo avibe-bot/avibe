@@ -13,7 +13,7 @@ import json
 import re
 from uuid import UUID, uuid4
 
-from core.agent_core.ai.provider import Done, ProviderError, ToolCallStart, ToolCallDelta
+from core.agent_core.ai.provider import Done, ProviderError, TextDelta, ToolCallStart, ToolCallDelta
 from core.agent_core.ai.registry import create_adapter
 from core.agent_core.ai.provider import ModelRequest
 from core.agent_core.cancel import CancelToken
@@ -174,7 +174,7 @@ class DeviceChat:
             raise ValueError("device_chat_record_unsupported")
         return value
 
-    async def answer(self, conversation_id: str, request_id: str, text: str) -> str:
+    async def answer(self, conversation_id: str, request_id: str, text: str, *, on_text=None) -> str:
         conversation = self.active
         identifier(conversation_id)
         identifier(request_id)
@@ -189,7 +189,7 @@ class DeviceChat:
         conversation.records.append(record)
         try:
             await self._save(conversation)
-            answer = await asyncio.wait_for(self._generate(conversation, request_id, text), 45)
+            answer = await asyncio.wait_for(self._generate(conversation, request_id, text, on_text=on_text), 45)
             if conversation.closed:
                 raise ValueError("device_chat_closed")
             record.update(status="completed", output=answer)
@@ -211,7 +211,7 @@ class DeviceChat:
             finally:
                 conversation.task = None
 
-    async def _generate(self, conversation: Conversation, request_id: str, text: str) -> str:
+    async def _generate(self, conversation: Conversation, request_id: str, text: str, *, on_text=None) -> str:
         from modules.agents.vibey.models import selection_from_hop
         from core.agent_core.messages import Origin
 
@@ -244,12 +244,19 @@ class DeviceChat:
                 ),
             )
             adapter = create_adapter(endpoint.protocol, gateway=True)
+            streamed_chars = 0
             async with aclosing(adapter.stream(request, cancel)) as events:
                 async for event in events:
                     if isinstance(event, (ToolCallStart, ToolCallDelta)):
                         raise ToolsForbidden("device_chat_tools_forbidden")
                     if isinstance(event, ProviderError):
                         raise ValueError("device_chat_response_refused")
+                    if isinstance(event, TextDelta) and event.delta:
+                        streamed_chars += len(event.delta)
+                        if streamed_chars > 8000:
+                            raise ValueError("invalid_device_answer")
+                        if on_text is not None:
+                            await on_text(event.delta)
                     if isinstance(event, Done):
                         message = event.message
                         if message.stop_reason == "tool_use" or any(

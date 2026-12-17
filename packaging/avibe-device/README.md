@@ -29,6 +29,28 @@ redacted, not copied. The owner-only log is bounded to 128 KiB. It contains no l
 requests, pairing codes or credentials. Logging does not restart a listener. Exit records require
 its parent to still be running; an abrupt shutdown can leave an incomplete timeline.
 
+Each turn records content-free latency milestones in milliseconds from the acknowledged
+capture stop: `first_text_ms`, `first_sentence_ms`, `first_audio_ms` (first Cloud response
+bytes, including the WAV header), `first_audio_ready_ms` (complete host-validated WAV),
+`first_audio_validated_ms` (plugin conversion complete), `playback_started_ms`,
+`first_frame_ms` (first Opus send), and `answer_complete_ms`. Missing milestones were not reported before the turn ended. These measure transport and processing, not physical audible sound. Phase
+intervals now overlap work: `answer_ms` ends when the first sentence is available,
+`tts_ms` when its audio is ready, and `playback_ms` includes later sentence waits.
+
+## Spoken responses
+
+Vibey can begin a complete plain sentence while the rest of its answer is generated.
+Each sentence uses the existing Cloud synthesis endpoint and waits for its entire WAV
+to pass validation. Structured text still waits for the final answer's speech filter.
+The response stays within two sentences and 120 characters, with one playback start
+and one final drain. A sentence exceeding the remaining 30-second audio budget is
+refused whole instead of truncated. No firmware update is required by this protocol.
+
+If a later sentence, model result or connection fails, the conversation closes; an
+already spoken sentence cannot be recalled. Failed synthesis is never partially played
+or retried. A failure may interrupt preceding playback. Capture resumes only after a
+successful final drain. Device voice still cannot execute tools or authorize actions.
+
 ## Local lifecycle
 
 Pairing and diagnostics work without cloud pairing. Pairing uses local host
