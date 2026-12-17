@@ -784,7 +784,7 @@ class _ModelHubHostedToolsMixin:
             return failed(unavailable)
         # Its reference images become data URLs: megabytes, built off the controller loop.
         request = ModelHubRequest(await asyncio.to_thread(
-            image_request, call, choice.spec, xai_key=source.vendor == "xai" and source.kind == "api_key",
+            image_request, call, choice.spec, api_key=source.kind == "api_key",
         ), protocol="openai_images")
         body = bytearray()
 

@@ -114,10 +114,15 @@ SERVED = (200, {"created": 1, "data": [{"b64_json": PNG}], "size": "1536x1024", 
      {"model": "grok-imagine-image-quality", "prompt": "a cat", "images": [PNG]},
      ("/v1/images/edits", {"model": "grok-imagine-image-quality", "prompt": "a cat", "response_format": "b64_json",
                            "image": {"type": "image_url", "url": f"data:image/png;base64,{PNG}"}})),
+    # Custom keys also pass JSON through: the routed Grok family, not the Source label, dictates edit refs.
+    ("custom", "openai_responses", "chat", "/v1",
+     {"model": "xai/grok-imagine-image", "prompt": "a cat", "images": [PNG, PNG]},
+     ("/v1/images/edits", {"model": "xai/grok-imagine-image", "prompt": "a cat", "response_format": "b64_json",
+                           "images": [{"type": "image_url", "url": f"data:image/png;base64,{PNG}"}] * 2})),
     ("gemini", "google", "gemini-3-flash", "",
      {"model": "imagen-next", "prompt": "a cat"},
      ("/v1beta/openai/images/generations", {"model": "imagen-next", "prompt": "a cat", "response_format": "b64_json"})),
-], ids=["openai-generate", "openai-edit", "gemini-generate", "future", "xai-responses", "xai-chat", "imagen"])
+], ids=["openai-generate", "openai-edit", "gemini-generate", "future", "xai-responses", "xai-chat", "custom-grok-edit", "imagen"])
 async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
     tmp_path, monkeypatch, vendor, protocol, chat_model, base_path, arguments, upstream,
 ):

@@ -986,7 +986,7 @@ def image_key_route(vendor: str, protocol: str) -> bool:
             and (protocol != "google" or vendor in {"gemini", CUSTOM_VENDOR}))
 
 
-def _image_family(model_id: str) -> str | None:
+def image_model_family(model_id: str) -> str | None:
     name = model_id.rsplit("/", 1)[-1].lower()
     if name.startswith("gpt-image-"):
         return "openai"
@@ -1016,7 +1016,7 @@ def listed_image_spec(model_id: str, family: str | None = None) -> ImageModelSpe
     """Request defaults for a listed id. Never copy a sibling's price or token estimate."""
 
     if family in {"openai", "gemini"}:
-        template = next((m for m in provider_image_models(family) if _image_family(m.id) == family), None)
+        template = next((m for m in provider_image_models(family) if image_model_family(m.id) == family), None)
         if template is not None:
             return replace(template, id=model_id, description=model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS],
                            prices=(), tokens_per_image=None)
@@ -1040,7 +1040,7 @@ def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tu
     outputs = _image_outputs(stamp, ids) if stamp and ids else ()
     choices = []
     for model_id in dict.fromkeys((*known, *ids)):
-        family = _image_family(model_id)
+        family = image_model_family(model_id)
         if model_id not in known and not family and model_id not in outputs:
             continue
         spec = known.get(model_id) or listed_image_spec(model_id, family)

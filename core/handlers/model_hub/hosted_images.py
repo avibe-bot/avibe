@@ -18,7 +18,7 @@ from core.agent_core.messages import IMAGE_MIME_TYPES
 # Vibey checks a call by the same bounds and size grammar before sending, so nothing it sends is refused here.
 from core.agent_core.tools.hosted import MAX_IMAGES, size_form
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES, detect_supported_image_mime_type
-from vibe.backend_model_catalog import ImageModelSpec
+from vibe.backend_model_catalog import ImageModelSpec, image_model_family
 
 from .hosted_executor import ExecutorCallRefused, Say, failed_record, failure
 
@@ -105,7 +105,7 @@ def unsupported_argument(call: ImageCall, spec: ImageModelSpec) -> str | None:
     return None
 
 
-def image_request(call: ImageCall, spec: ImageModelSpec, *, xai_key: bool = False) -> dict[str, Any]:
+def image_request(call: ImageCall, spec: ImageModelSpec, *, api_key: bool) -> dict[str, Any]:
     """The images-endpoint body: the model's fixed fields, then what the call names.
 
     The engine routes a body with reference images to ``/v1/images/edits``.
@@ -118,7 +118,7 @@ def image_request(call: ImageCall, spec: ImageModelSpec, *, xai_key: bool = Fals
         body[_SIZE_FIELDS[size_form(call.size)]] = call.size
     if call.images:
         urls = [f"data:{mime};base64,{data}" for mime, data in call.images]
-        if xai_key:
+        if api_key and image_model_family(spec.id) == "xai":
             # The compatibility executor passes JSON through. Mirror CPA's native
             # appendXAIImagesEditRefsDoc: singular image, plural images.
             refs = [{"type": "image_url", "url": url} for url in urls]
