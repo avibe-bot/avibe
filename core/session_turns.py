@@ -760,6 +760,7 @@ class _InFlightAdmission:
     task: asyncio.Task[Any] | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     shutdown_fenced: bool = False
+    steer_attempt_id: str | None = None
 
 
 @dataclass
@@ -838,6 +839,8 @@ class SessionTurnManager:
         self._pending_terminals: dict[str, _PendingDurableTerminal] = {}
         self._inflight_terminals: dict[str, _InFlightTerminalize] = {}
         self._inflight_admissions: dict[str, _InFlightAdmission] = {}
+        self._dispatching_steers: set[str] = set()
+        self._dispatching_starts: set[str] = set()
         self._shutting_down: bool = False
         self._native_terminal_tasks: set[asyncio.Task[None]] = set()
         self._pending_native_starts: dict[str, _PendingNativeStart] = {}
@@ -4006,6 +4009,28 @@ class SessionTurnManager:
         attempt_id: str,
         context: "MessageContext",
     ) -> DeliveryResult:
+        # Off-loop claims are covered by _inflight_admissions until this
+        # handoff (no intervening yield). Pending steers claim on this loop.
+        # The adapter alone cannot see preparation or receipt persistence.
+        self._dispatching_steers.add(attempt_id)
+        try:
+            return await self._send_steer_batch(
+                backend, deliveries, logical_turn_id=logical_turn_id, native_turn_id=native_turn_id,
+                attempt_id=attempt_id, context=context,
+            )
+        finally:
+            self._dispatching_steers.discard(attempt_id)
+
+    async def _send_steer_batch(
+        self,
+        backend: str,
+        deliveries: list[dict[str, Any]],
+        *,
+        logical_turn_id: str,
+        native_turn_id: str,
+        attempt_id: str,
+        context: "MessageContext",
+    ) -> DeliveryResult:
         delivery_id = str(deliveries[0]["id"])
         # The steering claim has committed. Other viewers must see the same
         # read-only pending row while the native write is in flight.
@@ -4030,7 +4055,7 @@ class SessionTurnManager:
                 return await self._finish_steer(
                     delivery_id,
                     steer_result(SteerOutcome.REFUSED, reason="attachments_unavailable"),
-                    context=context,
+                    context=context, expected_attempt_id=attempt_id,
                 )
             metadata = await self._steer_input_metadata(deliveries)
             request = SteerRequest(
@@ -4817,6 +4842,7 @@ class SessionTurnManager:
                         )
                         if same_active:
                             tx_attempt_id = delivery_store.new_attempt_id()
+                            inflight.steer_attempt_id = tx_attempt_id
                             tx_native_id = str(identity[1])
                             tx_turn_id = observed_id
                             tx_steer_backend = str(current["backend"])
@@ -5354,6 +5380,7 @@ class SessionTurnManager:
                         ):
                             tx_turn_id = observed_turn_id
                             tx_attempt_id = delivery_store.new_attempt_id()
+                            inflight.steer_attempt_id = tx_attempt_id
                             tx_native_id = str(identity[1])
                             tx_steer_backend = str(current_turn["backend"])
                             tx_claimed_rows = delivery_store.open_steer_attempt_batch(
@@ -5799,7 +5826,9 @@ class SessionTurnManager:
                     # or reconciling. A late or duplicate one for an attempt already settled
                     # would otherwise move a Delivery a newer Turn has since claimed.
                     if not attempt_id or not attempt_rows or any(
-                        row["state"] not in {"steering", "reconciling_steer"} for row in attempt_rows
+                        row["state"] not in {"steering", "reconciling_steer"}
+                        or row.get("current_receipt_outcome") == "accepted"
+                        for row in attempt_rows
                     ):
                         return (
                             DeliveryResult(
@@ -5877,6 +5906,10 @@ class SessionTurnManager:
                     if outcome_value == SteerOutcome.ACCEPTED.value
                     else "unknown"
                 )
+                if expected_attempt_id is not None:
+                    current = delivery_store.get_delivery(conn, delivery_id)
+                    if not current or current.get("current_attempt_id") != expected_attempt_id:
+                        return
                 persisted_rows = delivery_store.mark_attempt_receipt_batch(
                     conn,
                     leader_delivery_id=delivery_id,
@@ -6841,6 +6874,22 @@ class SessionTurnManager:
         projected = self.in_flight.get(str(turn["session_id"]))
         if projected is not None and not projected.task.done():
             return projected.logical_turn_id == turn_id
+        # Shared Bot validation and launch can yield before in_flight exists.
+        if attempt_id in self._dispatching_starts:
+            return False
+        self._dispatching_starts.add(attempt_id)
+        try:
+            return await self._launch_persisted_turn(turn, deliveries, context)
+        finally:
+            self._dispatching_starts.discard(attempt_id)
+
+    async def _launch_persisted_turn(
+        self, turn: dict[str, Any], deliveries: list[dict[str, Any]], context: Optional["MessageContext"],
+    ) -> bool:
+        turn_id = str(turn["id"])
+        backend = str(turn.get("backend") or "").strip()
+        attempt_id = str(turn["start_attempt_id"])
+        delivery = deliveries[0]
         try:
             resolved = (
                 self._delivery_context(str(turn["session_id"]))
@@ -11059,6 +11108,9 @@ class SessionTurnManager:
             )
             return True
         if delivery["state"] in {"steering", "reconciling_steer"}:
+            attempt_id = str(delivery.get("current_attempt_id") or "")
+            if not attempt_id or attempt_id in self._dispatching_steers:
+                return False
             if (
                 delivery["state"] == "reconciling_steer"
                 and delivery.get("current_receipt_outcome") == "accepted"
@@ -11066,14 +11118,13 @@ class SessionTurnManager:
                 result = await self._finish_steer(
                     str(delivery["id"]),
                     _accepted_steer_receipt(delivery),
-                    context=None,
+                    context=None, expected_attempt_id=attempt_id,
                 )
                 return result.state != "reconciling_steer"
-            attempt_id = str(delivery.get("current_attempt_id") or "")
             expected_native = str(
                 delivery.get("current_expected_native_turn_id") or ""
             )
-            if not target_turn_id or not attempt_id or not expected_native:
+            if not target_turn_id or not expected_native:
                 return False
             with self._sqlite_engine().connect() as conn:
                 target_turn = delivery_store.get_turn(conn, target_turn_id)
@@ -11567,9 +11618,12 @@ class SessionTurnManager:
                 expected_native_id = str(
                     attempt.get("current_expected_native_turn_id") or ""
                 )
+                admission = self._inflight_admissions.get(str(attempt["session_id"]))
                 if (
                     not attempt_id
                     or attempt_id in seen_attempt_ids
+                    or attempt_id in self._dispatching_steers
+                    or (admission is not None and admission.steer_attempt_id == attempt_id)
                     or not attempt_target
                     or (target_turn_id is not None and attempt_target != target_turn_id)
                 ):
@@ -11592,7 +11646,7 @@ class SessionTurnManager:
             result = await self._finish_steer(
                 str(attempt["id"]),
                 _accepted_steer_receipt(attempt),
-                context=None,
+                context=None, expected_attempt_id=str(attempt["current_attempt_id"]),
             )
             if result.state != "reconciling_steer":
                 recovered.append(str(attempt["session_id"]))
@@ -11762,6 +11816,12 @@ class SessionTurnManager:
                 is not None
             )
 
+    def _start_is_live(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
+        projected = self.in_flight.get(session_id)
+        return attempt_id in self._dispatching_starts or (
+            projected is not None and projected.logical_turn_id == turn_id and not projected.task.done()
+        )
+
     async def recover_durable_delivery_state(
         self,
         session_id: str | None = None,
@@ -11796,6 +11856,10 @@ class SessionTurnManager:
             # A read: ``_terminalize_durable_turn`` rechecks it under the writer.
             with self._sqlite_engine().connect() as conn:
                 latest = delivery_store.get_turn(conn, turn_id)
+                if latest is not None and latest["state"] == "starting" and self._start_is_live(
+                    target_session, turn_id, str(latest["start_attempt_id"]),
+                ):
+                    continue
                 terminal_stop_receipt = bool(
                     latest is not None
                     and latest["state"] in delivery_store.TURN_OWNER_STATES
@@ -11994,6 +12058,8 @@ class SessionTurnManager:
                 await self._start_persisted_turn(successor_turn_id)
 
         for target_session, turn_id, attempt_id in unresolved_starts:
+            if self._start_is_live(target_session, turn_id, attempt_id):
+                continue
             terminal = await self._terminalize_durable_turn_async(
                 turn_id,
                 "failed",

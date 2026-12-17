@@ -98,7 +98,7 @@ from core.services.agent_steering import (
 )
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
-from storage.agent_session_rows import is_bot_session, visible_bot_session_agent_id
+from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
 from core.im_reply import recorded_send
 from modules.agents.vibey.reply import ReplyTool, receipt_result
 from core.citations import CitationBundle, register_citations, register_text_citations
@@ -1064,14 +1064,46 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.exception("Vibey could not prepare a steer for Session %s", request.target_session_id)
             return steer_result(SteerOutcome.REFUSED, reason="preparation_failed")
+
+        async def admit() -> bool:
+            from core.runtime_work import land_step, rearm_caught_cancellation
+
+            step, cancelled = await land_step(asyncio.to_thread(self._commit_steer_admission, request, message_id))
+            if cancelled:
+                rearm_caught_cancellation()
+            return step.result()
+
         async with run.steer_admission:
             if message_id in run.accepted_input_ids or (
-                run.agent is not None and await run.agent.steer(AgentInput(message_id, message))
+                run.agent is not None and await run.agent.steer(AgentInput(message_id, message), admit=admit)
             ):
                 run.accepted_input_ids.add(message_id)
                 run.accepted_steers.add(request.attempt_id)
                 return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
         return steer_result(SteerOutcome.REFUSED, reason="run_closed")
+
+    def _commit_steer_admission(self, request: SteerRequest, message_id: str) -> bool:
+        """Win against any outstanding negative receipt before exposing the input.
+
+        The loop has reserved the queue slot. Persist the existing recovery
+        fence under the same writer as demotion; a second read alone would
+        still let a late negative strand the loop waiting for a missing row.
+        """
+        with self._engine.begin() as conn:
+            reserve_write_lock(conn)
+            leader = delivery_store.get_delivery(conn, message_id)
+            if (
+                not leader or leader["state"] != "steering"
+                or leader["current_attempt_id"] != request.attempt_id
+                or leader["session_id"] != request.target_session_id
+                or leader["current_target_turn_id"] != request.expected_logical_turn_id
+                or leader["current_expected_native_turn_id"] != request.expected_native_turn_id
+            ):
+                return False
+            return bool(delivery_store.mark_attempt_receipt_batch(
+                conn, leader_delivery_id=message_id, outcome="accepted",
+                receipt={"details": {"turn_id": request.expected_logical_turn_id}},
+            ))
 
     def reconciliation_steer_target(self, request: SteerReconcileRequest) -> ActiveSteerTarget:
         return ActiveSteerTarget(
@@ -1087,9 +1119,8 @@ class VibeyAgent(BaseAgent):
 
         ACCEPTED when its row was consumed or the live run accepted it; UNKNOWN only
         while this instance has the attempt's live call in flight (that call owns the
-        receipt); otherwise NOT_ACTIVE. A live call that starts after a NOT_ACTIVE finds
-        its attempt settled and refuses (``_steer``), and the Turn owner fences any late
-        receipt for an attempt it no longer has, so a second negative changes nothing.
+        receipt); otherwise NOT_ACTIVE. An outstanding negative and a later live
+        admission serialize on the same durable attempt: only one can win.
         """
         message_id = await asyncio.to_thread(self._attempt_leader_id, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
