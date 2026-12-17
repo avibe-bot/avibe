@@ -447,11 +447,24 @@ export function VaultPasskeyChangeVerifyView({
 
 /**
  * Uncertain-commit reconciliation state while checking whether `/commit` landed
- * (ui/design: vault/passkey/change-confirming).
+ * (ui/design: vault/passkey/change-confirming). When reconciliation itself cannot confirm the
+ * outcome, stays neutral (keep both passkeys) with Close and Check again actions instead of
+ * advising removal of either passkey.
  */
-export function VaultPasskeyChangeConfirmingView() {
+export function VaultPasskeyChangeConfirmingView({
+  uncertain = false,
+  checking = false,
+  onClose,
+  onRetry,
+}: {
+  uncertain?: boolean;
+  checking?: boolean;
+  onClose?: () => void;
+  onRetry?: () => void;
+} = {}) {
   const { t } = useTranslation();
   const title = t('vaults.settings.passkey.changeDialog.title');
+  const showChecking = !uncertain || checking;
   return (
     <>
       <DialogTitle className="sr-only">{title}</DialogTitle>
@@ -461,12 +474,29 @@ export function VaultPasskeyChangeConfirmingView() {
         step={t('vaults.settings.passkey.changeDialog.step2')}
       />
       <VaultPasskeySection>
-        <div role="status" className="flex items-center gap-2.5 text-passkey-body text-foreground">
-          <Loader2 className="size-4 animate-spin text-mint-ink" />
-          {t('vaults.settings.passkey.changeDialog.confirming')}
-        </div>
+        {showChecking ? (
+          <div role="status" className="flex items-center gap-2.5 text-passkey-body text-foreground">
+            <Loader2 className="size-4 animate-spin text-mint-ink" />
+            {t('vaults.settings.passkey.changeDialog.confirming')}
+          </div>
+        ) : (
+          <div role="status" className="text-passkey-body leading-relaxed text-foreground">
+            {t('vaults.settings.passkey.changeDialog.confirmingUncertain')}
+          </div>
+        )}
       </VaultPasskeySection>
-      <div className="h-2" />
+      {uncertain && !checking ? (
+        <VaultPasskeyDialogFoot>
+          <Button type="button" variant="ghost" onClick={onClose}>
+            {t('vaults.settings.passkey.changeDialog.close')}
+          </Button>
+          <Button type="button" variant="default" onClick={onRetry}>
+            {t('vaults.settings.passkey.changeDialog.checkAgain')}
+          </Button>
+        </VaultPasskeyDialogFoot>
+      ) : (
+        <div className="h-2" />
+      )}
     </>
   );
 }

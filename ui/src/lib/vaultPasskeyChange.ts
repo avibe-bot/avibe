@@ -69,7 +69,25 @@ export type PasskeyChangeFailureReason =
   | 'passkey_change_in_flight'
   | 'invalid_request'
   | 'commit_uncertain_unchanged'
+  | 'commit_uncertain'
   | 'failed';
+
+export type PasskeyChangeReconcileOutcome =
+  | {
+      ok: true;
+      outcome: 'changed';
+      wrapMeta: string;
+      passkey?: VaultPasskeyStatus;
+    }
+  | {
+      ok: false;
+      outcome: 'unchanged';
+      passkey?: VaultPasskeyStatus;
+    }
+  | {
+      ok: false;
+      outcome: 'uncertain';
+    };
 
 export type PasskeyChangeStep1Outcome =
   | { ok: true; staged: StagedPasskeyChange }
@@ -374,11 +392,69 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
 }
 
 /**
+ * Fenced three-outcome reconciliation after an uncertain or `state_changed` `/commit`:
+ *
+ * 1. Call `POST /api/vault/passkey/change/cancel` with `{ rotation_id }` FIRST so the server
+ *    acquires `_reserve_vault_setup(conn)` and strictly serializes against any in-flight `/commit`.
+ * 2. Only if `/cancel` succeeds, read uncached `GET /api/vault/vmk` (`{ cache: false }`) and
+ *    best-effort `GET /api/vault/settings`:
+ *    - active root matches `stagedNewWrapMeta` -> `'changed'`
+ *    - active root matches `oldWrapMeta`       -> `'unchanged'` (conclusively fenced)
+ *    - anything else (or any read/cancel failure) -> `'uncertain'` (never advise deleting either key)
+ */
+export async function reconcilePasskeyChangeCommit(params: {
+  api: Pick<PasskeyChangeApi, 'cancelVaultPasskeyChange' | 'getVaultVmk' | 'getVaultSettings'>;
+  rotationId: string;
+  oldWrapMeta: string;
+  stagedNewWrapMeta: string;
+}): Promise<PasskeyChangeReconcileOutcome> {
+  let cancelledRes: Awaited<ReturnType<PasskeyChangeApi['cancelVaultPasskeyChange']>>;
+  try {
+    cancelledRes = await params.api.cancelVaultPasskeyChange({ rotation_id: params.rotationId });
+  } catch {
+    return { ok: false, outcome: 'uncertain' };
+  }
+  if (!cancelledRes?.ok) {
+    return { ok: false, outcome: 'uncertain' };
+  }
+
+  const [vmk, settings] = await Promise.all([
+    Promise.resolve()
+      .then(() => params.api.getVaultVmk({ cache: false }))
+      .catch(() => null),
+    Promise.resolve()
+      .then(() => params.api.getVaultSettings())
+      .catch(() => null),
+  ]);
+  const livePasskey = settings?.ok ? settings.passkey : cancelledRes.passkey;
+
+  if (!vmk?.ok || !vmk.exists || typeof vmk.wrap_meta !== 'string' || !vmk.wrap_meta) {
+    return { ok: false, outcome: 'uncertain' };
+  }
+  if (samePasskeyRootWrapMeta(vmk.wrap_meta, params.stagedNewWrapMeta)) {
+    return {
+      ok: true,
+      outcome: 'changed',
+      wrapMeta: vmk.wrap_meta,
+      passkey: livePasskey,
+    };
+  }
+  if (samePasskeyRootWrapMeta(vmk.wrap_meta, params.oldWrapMeta)) {
+    return {
+      ok: false,
+      outcome: 'unchanged',
+      passkey: livePasskey,
+    };
+  }
+  return { ok: false, outcome: 'uncertain' };
+}
+
+/**
  * Step 2 of 1-for-1 Passkey Change:
  * preopens a fresh top-level sandbox window synchronously before any await, mounts a brand-new
  * Sandbox #2 to verify the replacement passkey against the server-persisted staged root and
- * sample record (Tap 3), submits /commit, and reconciles uncertain/lost commit responses via
- * uncached GET /api/vault/vmk + GET /api/vault/settings.
+ * sample record (Tap 3), submits /commit, and reconciles uncertain/lost or `state_changed` commit
+ * responses via fenced `/cancel` + uncached `GET /api/vault/vmk`.
  */
 export async function runPasskeyChangeStep2(
   deps: PasskeyChangeDeps,
@@ -431,37 +507,47 @@ export async function runPasskeyChangeStep2(
         passkey: committed.passkey,
       };
     }
-    if (committed?.code) {
+    if (committed?.code && committed.code !== 'state_changed') {
       return { ok: false, ...classifyServerFailure(committed.code, committed.message) };
     }
-    // Ambiguous non-JSON / proxy timeout response with no server error code: reconcile below.
+    // `state_changed` (e.g. duplicate commit after cutover) or ambiguous non-JSON response:
+    // fall through to fenced reconciliation below.
   } catch (error) {
     const code = errorCode(error);
-    if (code && SERVER_REASONS[code]) {
+    if (code && code !== 'state_changed' && SERVER_REASONS[code]) {
       return { ok: false, ...classifyServerFailure(code, errorText(error)) };
     }
-    // Network / transport / timeout error after /commit was sent: reconcile below.
+    // Network / transport / timeout error or `state_changed` thrown after /commit was sent:
+    // fall through to fenced reconciliation below.
   }
 
   callbacks.onConfirming?.();
-  const [vmk, settings] = await Promise.all([
-    deps.api.getVaultVmk({ cache: false }).catch(() => null),
-    deps.api.getVaultSettings().catch(() => null),
-  ]);
-  const livePasskey = settings?.ok ? settings.passkey : undefined;
-  if (vmk?.ok && vmk.exists && samePasskeyRootWrapMeta(vmk.wrap_meta, staged.stagedNewWrapMeta)) {
+  const reconciled = await reconcilePasskeyChangeCommit({
+    api: deps.api,
+    rotationId: staged.rotationId,
+    oldWrapMeta: staged.oldWrapMeta,
+    stagedNewWrapMeta: staged.stagedNewWrapMeta,
+  });
+  if (reconciled.ok) {
     return {
       ok: true,
       changed: true,
-      wrapMeta: vmk.wrap_meta || staged.stagedNewWrapMeta,
-      passkey: livePasskey,
+      wrapMeta: reconciled.wrapMeta,
+      passkey: reconciled.passkey,
+    };
+  }
+  if (reconciled.outcome === 'unchanged') {
+    return {
+      ok: false,
+      reason: 'commit_uncertain_unchanged',
+      code: 'commit_uncertain_unchanged',
+      passkey: reconciled.passkey,
     };
   }
   return {
     ok: false,
-    reason: 'commit_uncertain_unchanged',
-    code: 'commit_uncertain_unchanged',
-    passkey: livePasskey,
+    reason: 'commit_uncertain',
+    code: 'commit_uncertain',
   };
 }
 
@@ -520,6 +606,8 @@ export function passkeyChangeFailureMessage(
     case 'cancelled':
     case 'commit_uncertain_unchanged':
       return t('vaults.settings.passkey.noteInterrupted');
+    case 'commit_uncertain':
+      return t('vaults.settings.passkey.changeDialog.confirmingUncertain');
     default: {
       const fallback = t('vaults.settings.passkey.changeDialog.errors.failed');
       if (outcome.code) {

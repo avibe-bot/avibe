@@ -27,6 +27,7 @@ const vault = vi.hoisted(() => ({
 }));
 
 const applyPasskeyChangedState = vi.hoisted(() => vi.fn());
+const reconcilePasskeyChangeCommit = vi.hoisted(() => vi.fn());
 const runPasskeyChangeStep1 = vi.hoisted(() => vi.fn());
 const runPasskeyChangeStep2 = vi.hoisted(() => vi.fn());
 const openVaultsInBrowser = vi.hoisted(() => vi.fn());
@@ -42,6 +43,7 @@ vi.mock('@/lib/useProtectedVault', () => ({
 
 vi.mock('@/lib/vaultPasskeyChange', async (original) => ({
   ...await original<typeof import('@/lib/vaultPasskeyChange')>(),
+  reconcilePasskeyChangeCommit,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
 }));
@@ -194,6 +196,7 @@ beforeEach(() => {
   vault.lockAndResetForPolicyChange.mockReset();
   vault.clearAfterPasskeyReset.mockReset();
   applyPasskeyChangedState.mockReset();
+  reconcilePasskeyChangeCommit.mockReset();
   runPasskeyChangeStep1.mockReset();
   runPasskeyChangeStep2.mockReset();
   openVaultsInBrowser.mockReset();
@@ -446,6 +449,88 @@ describe('VaultSettingsDialog passkey change flow', () => {
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
     expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
     expect(applyPasskeyChangedState).not.toHaveBeenCalled();
+  });
+
+  it('stays in neutral uncertain view (never advises deleting new passkey) and resolves on Check again', async () => {
+    api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
+    runPasskeyChangeStep1.mockResolvedValue({ ok: true, staged: STAGED_PAYLOAD });
+    runPasskeyChangeStep2.mockResolvedValue({
+      ok: false,
+      reason: 'commit_uncertain',
+      code: 'commit_uncertain',
+    });
+    reconcilePasskeyChangeCommit.mockResolvedValue({
+      ok: true,
+      outcome: 'changed',
+      wrapMeta: STAGED_PAYLOAD.stagedNewWrapMeta,
+      passkey: PASSKEY_PROTECTED,
+    });
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: '更换' }));
+    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    await screen.findByText('新通行密钥已创建。');
+
+    fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
+
+    // Must stay in Confirming view with neutral "keep both" warning — NEVER delete advice!
+    expect(await screen.findByText('暂时无法确认更换结果。请先保留新旧两个通行密钥，稍后重新确认。')).toBeTruthy();
+    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('上次更换没有完成，旧通行密钥照常能用。')).toBeNull();
+    expect(applyPasskeyChangedState).not.toHaveBeenCalled();
+    expect(api.cancelVaultPasskeyChange).not.toHaveBeenCalled();
+
+    // Clicking 重新确认 re-runs reconciliation and finishes cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '重新确认' }));
+
+    expect(await screen.findByText('已更换')).toBeTruthy();
+    expect(screen.getByText('旧通行密钥已停用，可以从密码管理器里删掉。')).toBeTruthy();
+    expect(reconcilePasskeyChangeCommit).toHaveBeenCalledExactlyOnceWith({
+      api,
+      rotationId: STAGED_PAYLOAD.rotationId,
+      oldWrapMeta: STAGED_PAYLOAD.oldWrapMeta,
+      stagedNewWrapMeta: STAGED_PAYLOAD.stagedNewWrapMeta,
+    });
+    expect(applyPasskeyChangedState).toHaveBeenCalledExactlyOnceWith(STAGED_PAYLOAD.stagedNewWrapMeta);
+  });
+
+  it('sends scoped /cancel when closing the dialog while in change-verify', async () => {
+    api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
+    runPasskeyChangeStep1.mockResolvedValue({ ok: true, staged: STAGED_PAYLOAD });
+
+    const { onOpenChange } = await renderDialog('en');
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.change }));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.changeDialog.introAction }));
+    expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.verifySubtitle)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: en.common.close }));
+
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({
+      rotation_id: STAGED_PAYLOAD.rotationId,
+    });
+  });
+
+  it.each([
+    ['cancelled', 'authorization_cancelled'],
+    ['proof_mismatch', 'proof_mismatch'],
+  ] as const)('sends scoped /cancel on terminal non-uncertain Step 2 failure (%s)', async (reason, code) => {
+    api.getVaultSettings.mockResolvedValue(settingsResponse(PASSKEY_PROTECTED));
+    runPasskeyChangeStep1.mockResolvedValue({ ok: true, staged: STAGED_PAYLOAD });
+    runPasskeyChangeStep2.mockResolvedValue({ ok: false, reason, code });
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: '更换' }));
+    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    await screen.findByText('新通行密钥已创建。');
+
+    fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
+
+    expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
+    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({
+      rotation_id: STAGED_PAYLOAD.rotationId,
+    });
   });
 
   it('hands off Change directly to browser in the desktop app without running WebAuthn in-webview', async () => {

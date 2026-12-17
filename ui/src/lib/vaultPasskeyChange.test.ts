@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { VaultPasskeyStatus } from '@/context/ApiContext';
 import {
+  reconcilePasskeyChangeCommit,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
   type PasskeyChangeApi,
@@ -437,10 +438,11 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
     });
   });
 
-  it('reconciles lost /commit response via onConfirming + uncached vmk/settings -> reports changed when new wrap_meta is active', async () => {
+  it('reconciles lost /commit response by fencing with /cancel FIRST, then uncached vmk/settings -> changed when new wrap_meta is active', async () => {
+    const events: string[] = [];
     const api = makeApi();
     const sandbox2 = makeSandbox();
-    const onConfirming = vi.fn();
+    const onConfirming = vi.fn(() => events.push('onConfirming'));
 
     vi.mocked(sandbox2.verifyReplacementPasskey).mockResolvedValue({
       rotationId: VERIFY_CONTEXT.rotationId,
@@ -449,6 +451,10 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
       tag2: TAG2,
     });
     vi.mocked(api.commitVaultPasskeyChange).mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.mocked(api.cancelVaultPasskeyChange).mockImplementation(async (payload) => {
+      events.push(`cancel:${payload?.rotation_id}`);
+      return { ok: true, cancelled: false, passkey: PASSKEY_AFTER };
+    });
     // Return reordered keys + record scheme to verify canonical root equality.
     const reorderedNew = JSON.stringify({
       copies: JSON.parse(NEW_WRAP_META).copies,
@@ -457,7 +463,10 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
       v: 2,
       scheme: 'avibe-protected-v2',
     });
-    vi.mocked(api.getVaultVmk).mockResolvedValue({ ok: true, exists: true, wrap_meta: reorderedNew });
+    vi.mocked(api.getVaultVmk).mockImplementation(async () => {
+      events.push('getVaultVmk');
+      return { ok: true, exists: true, wrap_meta: reorderedNew };
+    });
     vi.mocked(api.getVaultSettings).mockResolvedValue({
       ok: true,
       settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
@@ -475,7 +484,7 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
       { onConfirming },
     );
 
-    expect(onConfirming).toHaveBeenCalledOnce();
+    expect(events).toEqual(['onConfirming', `cancel:${STAGED.rotationId}`, 'getVaultVmk']);
     expect(api.getVaultVmk).toHaveBeenCalledWith({ cache: false });
     expect(api.getVaultSettings).toHaveBeenCalledOnce();
     expect(outcome).toEqual({
@@ -486,7 +495,7 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
     });
   });
 
-  it('reconciles lost /commit response -> returns commit_uncertain_unchanged when server still holds old root', async () => {
+  it('reconciles lost /commit response -> returns commit_uncertain_unchanged only after /cancel succeeds and vmk matches oldWrapMeta', async () => {
     const api = makeApi();
     const sandbox2 = makeSandbox();
     const onConfirming = vi.fn();
@@ -498,12 +507,17 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
       tag2: TAG2,
     });
     vi.mocked(api.commitVaultPasskeyChange).mockRejectedValue(new Error('timeout'));
+    vi.mocked(api.cancelVaultPasskeyChange).mockResolvedValue({
+      ok: true,
+      cancelled: true,
+      passkey: PASSKEY_AFTER,
+    });
     vi.mocked(api.getVaultVmk).mockResolvedValue({ ok: true, exists: true, wrap_meta: OLD_WRAP_META });
     vi.mocked(api.getVaultSettings).mockResolvedValue({
       ok: true,
       settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
       policy: { windowSeconds: 600, strictApprovals: false, parentValueSealAllowed: true },
-      passkey: { ...PASSKEY_AFTER, staged_change_state: 'staged' },
+      passkey: PASSKEY_AFTER,
     });
 
     const outcome = await runPasskeyChangeStep2(
@@ -517,11 +531,114 @@ describe('vaultPasskeyChange Step 2 orchestrator', () => {
     );
 
     expect(onConfirming).toHaveBeenCalledOnce();
+    expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: STAGED.rotationId });
     expect(outcome).toEqual({
       ok: false,
       reason: 'commit_uncertain_unchanged',
       code: 'commit_uncertain_unchanged',
-      passkey: { ...PASSKEY_AFTER, staged_change_state: 'staged' },
+      passkey: PASSKEY_AFTER,
+    });
+  });
+
+  it('returns commit_uncertain (never unchanged) when /cancel fails during lost-response reconciliation', async () => {
+    const api = makeApi();
+    const sandbox2 = makeSandbox();
+    const onConfirming = vi.fn();
+
+    vi.mocked(sandbox2.verifyReplacementPasskey).mockResolvedValue({
+      rotationId: VERIFY_CONTEXT.rotationId,
+      challengeId: VERIFY_CONTEXT.challengeId,
+      assertion: ASSERTION,
+      tag2: TAG2,
+    });
+    vi.mocked(api.commitVaultPasskeyChange).mockRejectedValue(new TypeError('network down'));
+    vi.mocked(api.cancelVaultPasskeyChange).mockRejectedValue(new TypeError('still offline'));
+
+    const outcome = await runPasskeyChangeStep2(
+      {
+        api,
+        getSandbox: async () => sandbox2,
+        openAuthWindow: () => ({ id: 'win-2', close: vi.fn() }),
+      },
+      STAGED,
+      { onConfirming },
+    );
+
+    expect(onConfirming).toHaveBeenCalledOnce();
+    expect(api.getVaultVmk).not.toHaveBeenCalled();
+    expect(outcome).toEqual({
+      ok: false,
+      reason: 'commit_uncertain',
+      code: 'commit_uncertain',
+    });
+  });
+
+  it('returns commit_uncertain (never unchanged) when /cancel succeeds but GET /api/vault/vmk fails or returns unknown root', async () => {
+    const api = makeApi();
+    vi.mocked(api.cancelVaultPasskeyChange).mockResolvedValue({ ok: true, cancelled: false });
+    vi.mocked(api.getVaultSettings).mockRejectedValue(new Error('502'));
+    vi.mocked(api.getVaultVmk).mockRejectedValueOnce(new Error('502'));
+
+    const failedRead = await reconcilePasskeyChangeCommit({
+      api,
+      rotationId: STAGED.rotationId,
+      oldWrapMeta: OLD_WRAP_META,
+      stagedNewWrapMeta: NEW_WRAP_META,
+    });
+    expect(failedRead).toEqual({ ok: false, outcome: 'uncertain' });
+
+    const unrelatedRoot = JSON.stringify({ v: 2, copies: [{ kind: 'passkey', credential_id: 'other' }] });
+    vi.mocked(api.getVaultVmk).mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: unrelatedRoot });
+    const unknownRoot = await reconcilePasskeyChangeCommit({
+      api,
+      rotationId: STAGED.rotationId,
+      oldWrapMeta: OLD_WRAP_META,
+      stagedNewWrapMeta: NEW_WRAP_META,
+    });
+    expect(unknownRoot).toEqual({ ok: false, outcome: 'uncertain' });
+  });
+
+  it('routes /commit state_changed through fenced reconciliation and resolves changed when new root is active', async () => {
+    const api = makeApi();
+    const sandbox2 = makeSandbox();
+    const onConfirming = vi.fn();
+
+    vi.mocked(sandbox2.verifyReplacementPasskey).mockResolvedValue({
+      rotationId: VERIFY_CONTEXT.rotationId,
+      challengeId: VERIFY_CONTEXT.challengeId,
+      assertion: ASSERTION,
+      tag2: TAG2,
+    });
+    vi.mocked(api.commitVaultPasskeyChange).mockResolvedValue({
+      ok: false,
+      code: 'state_changed',
+    });
+    vi.mocked(api.cancelVaultPasskeyChange).mockResolvedValue({ ok: true, cancelled: false, passkey: PASSKEY_AFTER });
+    vi.mocked(api.getVaultVmk).mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    vi.mocked(api.getVaultSettings).mockResolvedValue({
+      ok: true,
+      settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 300 },
+      policy: { windowSeconds: 600, strictApprovals: false, parentValueSealAllowed: true },
+      passkey: PASSKEY_AFTER,
+    });
+
+    const outcome = await runPasskeyChangeStep2(
+      {
+        api,
+        getSandbox: async () => sandbox2,
+        openAuthWindow: () => ({ id: 'win-2', close: vi.fn() }),
+      },
+      STAGED,
+      { onConfirming },
+    );
+
+    expect(onConfirming).toHaveBeenCalledOnce();
+    expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({ rotation_id: STAGED.rotationId });
+    expect(outcome).toEqual({
+      ok: true,
+      changed: true,
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
     });
   });
 

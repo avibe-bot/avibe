@@ -13,6 +13,7 @@ import {
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import {
   passkeyChangeFailureMessage,
+  reconcilePasskeyChangeCommit,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
   shouldRefreshPasskeyAfterChangeError,
@@ -88,6 +89,8 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [changing, setChanging] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
+  const [confirmUncertain, setConfirmUncertain] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
   const [changeError, setChangeError] = useState<string | null>(null);
@@ -102,6 +105,9 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   // disable renders), so responses never interleave — a stale failure can't leave an optimistic
   // value displayed, and a slow response can't overwrite a newer one.
   const saveInFlightRef = useRef(false);
+  // Tracks a staged rotation sitting idle in `change-verify` so dismissing/closing the dialog
+  // fires a single scoped `/cancel` without waiting 5 minutes for TTL expiry.
+  const verifyStagedIdRef = useRef<string | null>(null);
   const openRef = useLatestRef(open);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -110,6 +116,19 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       mountedRef.current = false;
     };
   }, []);
+
+  const cancelStagedRotation = useCallback(
+    (rotationId: string | null | undefined) => {
+      if (!rotationId) return;
+      void api
+        .cancelVaultPasskeyChange({ rotation_id: rotationId })
+        .then((res) => {
+          if (openRef.current && res?.ok && res.passkey) setPasskey(res.passkey);
+        })
+        .catch(() => {});
+    },
+    [api, openRef],
+  );
 
   const applyLoadedSettings = useCallback(
     (res: Awaited<ReturnType<typeof api.getVaultSettings>>, { silent }: { silent: boolean }) => {
@@ -139,10 +158,14 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
 
   useEffect(() => {
     if (!open) {
+      const pendingVerifyId = verifyStagedIdRef.current;
+      verifyStagedIdRef.current = null;
+      if (pendingVerifyId) cancelStagedRotation(pendingVerifyId);
       setView('settings');
       setRowNote(null);
       setResetError(null);
       setChangeError(null);
+      setConfirmUncertain(false);
       setStagedChange(null);
       return;
     }
@@ -151,6 +174,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     setError(null);
     setResetError(null);
     setChangeError(null);
+    setConfirmUncertain(false);
     setView('settings');
     setRowNote(null);
     setStagedChange(null);
@@ -169,7 +193,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     return () => {
       alive = false;
     };
-  }, [open, api, applyLoadedSettings]);
+  }, [open, api, applyLoadedSettings, cancelStagedRotation]);
 
   // Auto-save on change — a settings dialog with immediate controls reads best without a Save button.
   // The control is updated optimistically for instant feedback, so `revert` restores the prior value
@@ -287,9 +311,14 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       // Do NOT await anything before runPasskeyChangeStep1: it synchronously opens the
       // top-level sandbox authorization window inside this click's user activation.
       const outcome = await runPasskeyChangeStep1({ api });
-      if (!openRef.current) return;
+      if (!openRef.current) {
+        if (outcome.ok) cancelStagedRotation(outcome.staged.rotationId);
+        return;
+      }
       if (outcome.ok) {
+        verifyStagedIdRef.current = outcome.staged.rotationId;
         setStagedChange(outcome.staged);
+        setConfirmUncertain(false);
         setChangeError(null);
         setView('change-verify');
         return;
@@ -321,18 +350,13 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   const onCancelPasskeyChangeVerify = () => {
     if (changing) return;
     const current = stagedChange;
+    verifyStagedIdRef.current = null;
     setStagedChange(null);
+    setConfirmUncertain(false);
     setChangeError(null);
     setRowNote('interrupted-created');
     setView('settings');
-    if (current) {
-      void api
-        .cancelVaultPasskeyChange({ rotation_id: current.rotationId })
-        .then((res) => {
-          if (openRef.current && res?.ok && res.passkey) setPasskey(res.passkey);
-        })
-        .catch(() => {});
-    }
+    if (current) cancelStagedRotation(current.rotationId);
   };
 
   const onVerifyPasskeyChangeStep2 = async () => {
@@ -342,6 +366,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       return;
     }
     const active = stagedChange;
+    verifyStagedIdRef.current = null;
     setChanging(true);
     setChangeError(null);
     setError(null);
@@ -353,17 +378,19 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         active,
         {
           onConfirming: () => {
-            if (openRef.current) setView('change-confirming');
+            if (openRef.current) {
+              setConfirmUncertain(false);
+              setView('change-confirming');
+            }
           },
         },
       );
       if (outcome.ok) {
         // Always sync local + sibling tabs even if the dialog closed while /commit was in flight.
         applyPasskeyChangedState(outcome.wrapMeta);
-      }
-      if (!openRef.current) return;
-      if (outcome.ok) {
+        if (!openRef.current) return;
         setStagedChange(null);
+        setConfirmUncertain(false);
         setChangeError(null);
         if (outcome.passkey) setPasskey(outcome.passkey);
         else void refreshSettingsSilently();
@@ -371,8 +398,19 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         setView('settings');
         return;
       }
+      if (outcome.reason === 'commit_uncertain') {
+        // Indeterminate: keep `stagedChange` in state and stay in Confirming with neutral warning
+        // (keep both passkeys) + Check again. NEVER navigate to Settings with delete advice.
+        if (!openRef.current) return;
+        setConfirmUncertain(true);
+        setView('change-confirming');
+        return;
+      }
       if (outcome.reason === 'commit_uncertain_unchanged') {
+        // Fenced reconciliation already called /cancel and confirmed oldWrapMeta is still active.
+        if (!openRef.current) return;
         setStagedChange(null);
+        setConfirmUncertain(false);
         setChangeError(null);
         if (outcome.passkey) setPasskey(outcome.passkey);
         else void refreshSettingsSilently();
@@ -380,30 +418,85 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         setView('settings');
         return;
       }
-      if (outcome.reason === 'cancelled' || outcome.reason === 'popup_blocked') {
-        setView('change-verify');
-        setChangeError(
-          outcome.reason === 'popup_blocked' ? passkeyChangeFailureMessage(t, outcome) : null,
-        );
-        return;
-      }
-      if (outcome.reason === 'authz_invalid') {
+      if (outcome.reason === 'popup_blocked') {
+        if (!openRef.current) {
+          cancelStagedRotation(active.rotationId);
+          return;
+        }
+        verifyStagedIdRef.current = active.rotationId;
         setView('change-verify');
         setChangeError(passkeyChangeFailureMessage(t, outcome));
         return;
       }
-      // Expired, state_changed, proof_mismatch, root_mismatch, or other terminal Step 2 error:
-      // return calmly to Settings with the interrupted-created note so the user knows the old
-      // passkey still works and the unused replacement passkey can be removed.
+      // Terminal non-uncertain Step 2 failure (Tap 3 cancelled, proof mismatch, authz_invalid,
+      // expired, etc.): clear the server staged slot immediately with scoped rotation_id so
+      // Standard->Protected conversion and Passkey Reset are not blocked for 5 minutes.
+      cancelStagedRotation(active.rotationId);
+      if (!openRef.current) return;
       setStagedChange(null);
+      setConfirmUncertain(false);
       setChangeError(null);
-      setError(passkeyChangeFailureMessage(t, outcome));
+      if (outcome.reason !== 'cancelled') {
+        setError(passkeyChangeFailureMessage(t, outcome));
+      }
       setRowNote('interrupted-created');
       setView('settings');
       void refreshSettingsSilently();
     } finally {
       if (mountedRef.current) setChanging(false);
     }
+  };
+
+  const onRetryConfirmPasskeyChange = async () => {
+    if (reconciling || !stagedChange) return;
+    const active = stagedChange;
+    setReconciling(true);
+    try {
+      const reconciled = await reconcilePasskeyChangeCommit({
+        api,
+        rotationId: active.rotationId,
+        oldWrapMeta: active.oldWrapMeta,
+        stagedNewWrapMeta: active.stagedNewWrapMeta,
+      });
+      if (reconciled.ok) {
+        applyPasskeyChangedState(reconciled.wrapMeta);
+        if (!openRef.current) return;
+        setStagedChange(null);
+        setConfirmUncertain(false);
+        setChangeError(null);
+        if (reconciled.passkey) setPasskey(reconciled.passkey);
+        else void refreshSettingsSilently();
+        setRowNote('changed');
+        setView('settings');
+        return;
+      }
+      if (reconciled.outcome === 'unchanged') {
+        if (!openRef.current) return;
+        setStagedChange(null);
+        setConfirmUncertain(false);
+        setChangeError(null);
+        if (reconciled.passkey) setPasskey(reconciled.passkey);
+        else void refreshSettingsSilently();
+        setRowNote('interrupted-created');
+        setView('settings');
+        return;
+      }
+      if (openRef.current) {
+        setConfirmUncertain(true);
+        setView('change-confirming');
+      }
+    } finally {
+      if (mountedRef.current) setReconciling(false);
+    }
+  };
+
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && verifyStagedIdRef.current) {
+      const id = verifyStagedIdRef.current;
+      verifyStagedIdRef.current = null;
+      cancelStagedRotation(id);
+    }
+    onOpenChange(nextOpen);
   };
 
   const effectiveRowNote: VaultPasskeyRowNote =
@@ -415,7 +508,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         : null);
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogContent className="max-w-md gap-0 p-0" closeLabel={t('common.close')}>
         {view === 'reset-confirm' ? (
           <VaultPasskeyResetConfirmView
@@ -458,7 +551,12 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
             onVerify={() => void onVerifyPasskeyChangeStep2()}
           />
         ) : view === 'change-confirming' ? (
-          <VaultPasskeyChangeConfirmingView />
+          <VaultPasskeyChangeConfirmingView
+            uncertain={confirmUncertain}
+            checking={reconciling}
+            onClose={() => handleDialogOpenChange(false)}
+            onRetry={() => void onRetryConfirmPasskeyChange()}
+          />
         ) : (
           <VaultPasskeySettingsView
             loading={loading}
