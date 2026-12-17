@@ -265,13 +265,13 @@ def make_request(messages=(), *, system="system", tools=(), endpoint=ENDPOINT, m
 @pytest.mark.parametrize(
     "window,input_limit,hop_output,configured,output,margin,threshold,keep,checkpoint",
     [
-        (200_000, None, 32_000, 64_000, 32_000, 8_000, 160_000, 20_000, 32_000),  # a checkpoint asks for all of O
-        (1_000_000, None, 32_000, 32_000, 32_000, 30_000, 900_000, 20_000, 32_000),
-        (1_000_000, None, 128_000, 128_000, 128_000, 30_000, 842_000, 20_000, 64_000),  # and at most 64,000
-        (None, None, None, 8_192, 8_192, 8_000, 111_808, 20_000, 8_192),  # unknown: W = 128,000, O = 8,192
+        (200_000, None, 32_000, 64_000, 32_000, 8_000, 143_000, 20_000, 32_000),  # a checkpoint asks for all of O
+        (1_000_000, None, 32_000, 32_000, 32_000, 30_000, 843_000, 20_000, 32_000),
+        (1_000_000, None, 128_000, 128_000, 128_000, 30_000, 811_000, 20_000, 64_000),  # and at most 64,000
+        (None, None, None, 8_192, 8_192, 8_000, 103_808, 20_000, 8_192),  # unknown: W = 128,000, O = 8,192
         (400_000, 272_000, 128_000, 128_000, 128_000, 12_000, 132_000, 20_000, 64_000),
-        (200_000, None, 16_000, 64_000, 16_000, 8_000, 176_000, 20_000, 16_000),
-        (256_000, None, 64_000, 64_000, 64_000, 8_000, 184_000, 20_000, 64_000),
+        (200_000, None, 16_000, 64_000, 16_000, 8_000, 159_000, 20_000, 16_000),
+        (256_000, None, 64_000, 64_000, 64_000, 8_000, 160_000, 20_000, 64_000),
         (32_000, None, 64_000, 4_096, 4_096, 4_000, 23_904, 5_976, 4_096),  # O is the request's, capped by the Agent
         (8_000, None, 2_000, 2_000, 2_000, 1_000, 5_000, 1_250, 2_000),  # M is at most W / 8
     ],
@@ -292,14 +292,14 @@ def test_limits_follow_the_frozen_formula_from_the_route_capabilities(
 @pytest.mark.parametrize(
     "window,output,steps,threshold",
     [
-        (1_050_000, 128_000, (), 890_500),  # a flat price: the window's threshold
+        (1_050_000, 128_000, (), 854_750),  # a flat price: the window's threshold
         (1_050_000, 128_000, (272_000,), 244_800),  # GPT-5.4 and later: a tenth below the step
         (1_050_000, 128_000, (272_000, 600_000), 244_800),  # the smallest step
         (1_000_000, 128_000, (100_000,), 90_000),  # a step of 100,000 is kept below
-        (1_000_000, 128_000, (32_000,), 842_000),  # a smaller one is not
+        (1_000_000, 128_000, (32_000,), 811_000),  # a smaller one is not
         (1_000_000, 128_000, (32_000, 128_000), 115_200),  # but a dearer step above it is
-        (128_000, 32_000, (200_000,), 88_000),  # a step past the window changes nothing
-        (1_050_000, 128_000, (10**400,), 890_500),  # nor does one past any float a hand-edited price may name
+        (128_000, 32_000, (200_000,), 80_000),  # a step past the window changes nothing
+        (1_050_000, 128_000, (10**400,), 854_750),  # nor does one past any float a hand-edited price may name
     ],
 )
 def test_the_threshold_stays_below_the_context_price_step(window, output, steps, threshold):

@@ -583,7 +583,7 @@ async def test_a_checkpoint_turn_reserves_room_for_every_result_of_its_batch():
     assert request_tokens(second.system, second.tools, second.messages) + 4_096 <= 32_000
 
 
-#: A 128,000-token route answering up to 32,000 tokens: M = 8,000 and T = 88,000 (section 1).
+#: A 128,000-token route answering up to 32,000 tokens: M = 8,000 and T = 80,000 (section 1).
 WIDE = ModelSelection(
     ENDPOINT, replace(SELECTION.capabilities, context_window=128_000, input_limit=None, max_output_tokens=32_000)
 )
@@ -596,11 +596,11 @@ WIDE = ModelSelection(
 )
 async def test_a_checkpoint_turn_at_T_reads_only_while_the_window_leaves_the_floor_after_its_output(room, ran, last):
     # At est = T on WIDE a checkpoint asks for all of O, 32,000, so the room its tools have,
-    # L_in - est - min(64,000, O) - reserved, is about M less the checkpoint request and the response (section 6).
+    # L_in - est - min(64,000, O) - reserved, is the checkpoint allowance less the prompt and response.
     # The response is sized to leave exactly ``room``: a read runs from 4,000 tokens on, its result cut to
     # room - 1,000, and one token less denies it.
     store = InMemoryTranscriptStore()
-    size = await at_threshold(store, WIDE, 88_000, [20_000] * 4, max_tokens=32_000)
+    size = await at_threshold(store, WIDE, 80_000, [19_000] * 4, max_tokens=32_000)
 
     def peek(request):
         read = ToolCallBlock("peek", "read", {"path": "f"})  # 4 tokens
@@ -612,7 +612,7 @@ async def test_a_checkpoint_turn_at_T_reads_only_while_the_window_leaves_the_flo
     agent = make_agent(model, store=store, tools=[tool], selection=WIDE, max_tokens=32_000)
     events = await run(agent, tokens(size), row="crossing")
     first, second = model.checkpoint_requests
-    assert request_tokens(first.system, first.tools, first.messages[:-1]) == 88_000  # est = T
+    assert request_tokens(first.system, first.tools, first.messages[:-1]) == 80_000  # est = T
     assert (first.max_tokens, second.max_tokens) == (32_000, 32_000)
     assert [ctx.tool_call_id for _, ctx in tool.calls] == ran
     result = second.messages[-1]
@@ -716,7 +716,7 @@ async def test_a_threshold_checkpoint_the_provider_refuses_for_its_window_rolls(
     failed = [event for event in events if isinstance(event, CompactionFailed)]
     assert [event.reason for event in failed] == ["threshold"] and failed[0].error.startswith("overflow: ")
     normal, rolling = model.checkpoint_requests
-    assert len(rolling.messages) < len(normal.messages)  # the rolling fork carries a prefix of the context
+    assert len(rolling.messages) < len(normal.messages)
     assert events[-1].reason == "completed"
 
 
@@ -1036,22 +1036,19 @@ async def test_the_ladder_rolls_when_no_fork_can_take_the_whole_context():
     store = InMemoryTranscriptStore()
     await _history_on_a_large_window(store, [5_000] * 9)
     before = await store.load("session")
-    model = Model([[Done(assistant("done"))]], [[Done(assistant(block(f"{CHECKPOINT_BODY} ROLL ONE")))], [Done(assistant(block(f"{CHECKPOINT_BODY} ROLL TWO")))]])
+    model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]])
     agent = make_agent(model, store=store)
     events = await run(agent)
-    first, second = model.checkpoint_requests
+    (fork,) = model.checkpoint_requests
     request = model.conversation_requests[-1]
     rows = await store.load("session")
-    compactions = [row for row in rows if row.kind == "compaction"]
-    assert [(row.payload["mode"], row.payload["reason"]) for row in compactions] == [("rolling", "overflow")] * 2
-    # (b): the first fork carries only the earliest part, a prefix of the request that did not fit.
-    whole = project(rows[: compactions[0].context_seq - 1]).messages
-    assert first.messages[:-1] == whole[: len(first.messages) - 1] and len(first.messages) - 1 < len(whole)
-    assert abs(request_tokens("", (), first.messages[:-1]) - request_tokens("", (), whole) / 2) < 5_100
-    assert compactions[0].payload["first_kept_seq"] > before[0].context_seq
-    # Rolling again: the second fork's prefix leads with the first checkpoint.
-    assert "ROLL ONE" in checkpoint_message(second)
-    assert "ROLL TWO" in checkpoint_message(request)
+    (compaction,) = [row for row in rows if row.kind == "compaction"]
+    assert (compaction.payload["mode"], compaction.payload["reason"]) == ("rolling", "overflow")
+    assert compaction.payload["first_kept_seq"] > before[0].context_seq
+    assert _calls(fork) == ["read-6", "read-7", "read-8"]
+    assert "Older messages were omitted" in fork.messages[-1].content[0].text
+    assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 8_000 <= 32_000
+    assert CHECKPOINT_BODY in checkpoint_message(request)
     assert rows[-1].kind == "response" and request.messages == project(rows[:-1]).messages
     assert request_tokens(request.system, request.tools, request.messages) + 4_096 + 8_000 <= 32_000
     assert events[-1].reason == "completed"
@@ -1064,23 +1061,23 @@ async def test_a_run_whose_route_moves_to_a_smaller_window_between_requests_roll
     store = InMemoryTranscriptStore()
     model = Model(
         reads(9),
-        [[Done(assistant(block(f"{CHECKPOINT_BODY} ROLL ONE")))], [Done(assistant(block(f"{CHECKPOINT_BODY} ROLL TWO")))]],
+        [[Done(assistant(CHECKPOINT))]],
     )
     agent = make_agent(model, store=store, tools=[sized_reader(*[5_000] * 9)], selection=(LARGE,) * 9 + (SELECTION,))
     events = await run(agent)
     rows = await store.load("session")
     compactions = [row for row in rows if row.kind == "compaction"]
-    assert [(row.payload["mode"], row.payload["reason"]) for row in compactions] == [("rolling", "overflow")] * 2
-    # Nothing moved out while the large window had room: both rolls follow the ninth result.
+    assert [(row.payload["mode"], row.payload["reason"]) for row in compactions] == [("rolling", "overflow")]
+    # Nothing moved out while the large window had room: the roll follows the ninth result.
     assert compactions[0].context_seq > max(row.context_seq for row in rows if row.kind == "tool_result")
     moved = model.conversation_requests[-1]
-    assert "ROLL TWO" in checkpoint_message(moved)
+    assert CHECKPOINT_BODY in checkpoint_message(moved)
     assert request_tokens(moved.system, moved.tools, moved.messages) + 4_096 + 8_000 <= 32_000
     assert all(request_tokens(fork.system, fork.tools, fork.messages) <= 32_000 for fork in model.checkpoint_requests)
     assert events[-1].reason == "completed"
 
 
-#: A 1,000,000-token route answering up to 128,000 tokens: M = 30,000 and T = 842,000 (section 1).
+#: A 1,000,000-token route: the checkpoint reserves 64,000 output and 125,000 for prompt and safety.
 MILLION = ModelSelection(
     ENDPOINT, replace(SELECTION.capabilities, context_window=1_000_000, input_limit=None, max_output_tokens=128_000)
 )
@@ -1092,14 +1089,13 @@ def _calls(request) -> list[str]:
 
 async def test_a_threshold_checkpoint_on_a_1m_route_asks_for_64k_and_can_fit_at_T():
     store = InMemoryTranscriptStore()
-    size = await at_threshold(store, MILLION, 842_000, [100_000] * 8, max_tokens=128_000)
+    size = await at_threshold(store, MILLION, 811_000, [100_000] * 8, max_tokens=128_000)
     model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]])
     agent = make_agent(model, store=store, tools=[reader("")], selection=MILLION, max_tokens=128_000)
     events = await run(agent, tokens(size), row="crossing")
     (fork,) = model.checkpoint_requests
-    # The request is at T exactly. Its fork, the whole context and the checkpoint request, asks for 64,000 and can
-    # fit: T reserves O (section 1).
-    assert request_tokens(fork.system, fork.tools, fork.messages[:-1]) == 842_000
+    # At T exactly, the fork leaves room for the prompt and estimation error as well as its output.
+    assert request_tokens(fork.system, fork.tools, fork.messages[:-1]) == 811_000
     assert fork.max_tokens == 64_000
     assert request_tokens(fork.system, fork.tools, fork.messages) + 64_000 <= 1_000_000
     finished = [(event.reason, event.mode) for event in events if isinstance(event, CompactionFinished)]
@@ -1108,10 +1104,8 @@ async def test_a_threshold_checkpoint_on_a_1m_route_asks_for_64k_and_can_fit_at_
     assert events[-1].reason == "completed"
 
 
-async def test_the_overflow_ladder_on_a_1m_route_asks_for_64k_and_still_rolls_at_half_the_tokens():
-    # The provider refuses a request under T (it counts more than the estimate), then the normal checkpoint over the
-    # whole context too, so the ladder rolls (section 8 a, b). Each fork asks for 64,000 and can fit, and the rolling
-    # one cuts nearest half the tokens, as with 16,000: the first four of the eight reads move out.
+async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batches():
+    # Even below T, the provider can count more than the estimate on both the conversation and its fork.
     model = Model(
         [*_long_context(8), [OVERFLOW], [Done(assistant("done"))]], [[OVERFLOW], [Done(assistant(CHECKPOINT))]]
     )
@@ -1120,13 +1114,49 @@ async def test_the_overflow_ladder_on_a_1m_route_asks_for_64k_and_still_rolls_at
     assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
     normal, rolling = model.checkpoint_requests
     refused, sent = model.conversation_requests[-2:]
-    assert normal.messages[:-1] == refused.messages and _calls(rolling) == ["r0", "r1", "r2", "r3"]
+    assert normal.messages[:-1] == refused.messages and _calls(rolling) == ["r4", "r5", "r6", "r7"]
+    assert "Older messages were omitted" in rolling.messages[-1].content[0].text
     for fork in (normal, rolling):
         assert fork.max_tokens == 64_000
         assert request_tokens(fork.system, fork.tools, fork.messages) + 64_000 <= 1_000_000
-    assert _calls(sent) == ["r4", "r5", "r6", "r7"]
+    assert _calls(sent) == ["r7"] and CHECKPOINT_BODY in checkpoint_message(sent)
     assert {request.max_tokens for request in model.conversation_requests} == {128_000}
     assert events[-1].reason == "completed"
+
+
+async def test_a_batch_that_jumps_into_the_checkpoint_margin_trims_before_sending():
+    # 910k plus the prompt and 64k output would fit, but not with 30k safety. No full attempt goes out.
+    model = Model(reads(4), [[Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, selection=MILLION, max_tokens=128_000, tools=[sized_reader(*([240_000] * 3), 190_000)])
+    events = await run(agent)
+    assert events[-1].reason == "completed"
+    (fork,) = model.checkpoint_requests
+    assert _calls(fork) == ["read-2", "read-3"]
+    assert "Older messages were omitted" in fork.messages[-1].content[0].text
+    assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 30_000 <= 1_000_000
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+async def test_threshold_overflow_recovers_once_and_accepts_the_next_turn(retry_fails):
+    refusal = classify_error(
+        status=400, protocol="anthropic",
+        body=json.dumps(model_hub_error("prompt is too long: 1113720 tokens > 1000000 maximum")),
+    )
+    model = Model(
+        [*reads(4), [Done(assistant("next answer"))]],
+        [[refusal], [refusal if retry_fails else Done(assistant(CHECKPOINT))]],
+    )
+    agent = make_agent(model, selection=MILLION, max_tokens=128_000, tools=[reader(tokens(210_000))])
+    events = await run(agent)
+    assert events[-1].reason == "completed"
+    first, retry = model.checkpoint_requests
+    assert _calls(first) == ["read-0", "read-1", "read-2", "read-3"]
+    assert _calls(retry) == ["read-2", "read-3"]
+    assert [e.mode for e in events if isinstance(e, CompactionFinished)] == ["dropped" if retry_fails else "rolling"]
+    assert _calls(model.conversation_requests[-1]) == (["read-2", "read-3"] if retry_fails else ["read-3"])
+    again = await run(agent, "next question", row="next")
+    assert again[-1].reason == "completed" and len(model.checkpoint_requests) == 2
+    assert model.conversation_requests[-1].messages[-1].content[0].text == "next question"
 
 
 #: The reply of the E2E checkpoint turn that replaced a Session's history: a write the turn denied, then a meta note.
