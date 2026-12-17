@@ -555,14 +555,71 @@ def _notices_to(engine, session_id):
         ).all()
 
 
-def test_a_second_failure_tells_the_owner_and_the_sender_which_inputs(managers):
+def test_a_second_failure_routes_harness_input_to_sender_callback_with_no_chat_notice(managers):
     from tests.test_session_delivery_fsm import _seed_session
 
     manager, _, engine, _, _ = managers
     _seed_session(engine, "ses_sender")
     turn_id, _ = asyncio.run(_activate(manager, text="human request"))
-    report = _merge(manager, "report")
-    _run(engine, "run-report", report, callback_session_id="ses_sender")
+    report = _merge(manager, "FYI: rc3 froze at deb40297")
+    _run(engine, "run-report", report, callback_session_id="ses_sender", callback_status="pending")
+    _fail_through_manager(manager, turn_id, "auth")
+    with engine.begin() as conn:
+        successor = _start_next(conn)
+    _fail_through_manager(manager, successor, "auth")
+    with engine.connect() as conn:
+        rows = conn.execute(select(messages.c.content_text, messages.c.metadata_json).where(messages.c.type == "notify")).all()
+        parent = conn.execute(
+            select(agent_runs.c.callback_status, agent_runs.c.callback_run_id)
+            .where(agent_runs.c.id == "run-report")
+        ).one()
+    owner = [row for row in rows if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"]
+    # Harness input with a sender Session gets no line in the person's chat.
+    assert owner == []
+    # The sender gets its own failure callback once, naming the first words and never the raw id.
+    notices = _notices_to(engine, "ses_sender")
+    assert notices == [
+        (
+            store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs='"FYI: rc3 froze at deb40297"'),
+            "run-report:turn-carry-exhausted",
+        ),
+    ]
+    assert report not in notices[0][0]
+    assert parent.callback_status == "sent" and parent.callback_run_id
+
+
+def test_exhausted_carry_chat_notice_names_sender_and_first_words_never_raw_id(managers):
+    """When an exhausted input cannot route back to a sender Session (e.g. an IM user or
+    deleted/unresolved sender), the chat notice names who sent it and its opening words,
+    never a raw id, and does not ask the person to resend someone else's message."""
+    manager, _, engine, _, _ = managers
+    turn_id, _ = asyncio.run(_activate(manager, text="human request"))
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    im_delivery = str(asyncio.run(manager.deliver(DeliveryRequest(
+        session_id="ses_fsm",
+        priority="p1",
+        content="Please check the latest release notes and let me know if anything is missing from the changelog",
+        source="harness",
+        author="harness",
+        message_type="harness",
+        metadata={
+            "scheduled_provenance": {
+                "platform_specific": {
+                    "im_origin": {
+                        "platform": "lark",
+                        "room": "lark::channel::oc_123",
+                        "channel_id": "oc_123",
+                        "message_id": "om_999",
+                        "sender_id": "ou_abc123",
+                        "sender_name": "Alice",
+                        "role": "member",
+                        "is_reply": False,
+                        "body_chars": 95,
+                    }
+                }
+            }
+        },
+    ), context=_context())).delivery_id)
     _fail_through_manager(manager, turn_id, "auth")
     with engine.begin() as conn:
         successor = _start_next(conn)
@@ -570,12 +627,247 @@ def test_a_second_failure_tells_the_owner_and_the_sender_which_inputs(managers):
     with engine.connect() as conn:
         rows = conn.execute(select(messages.c.content_text, messages.c.metadata_json).where(messages.c.type == "notify")).all()
     owner = [row for row in rows if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"]
-    assert len(owner) == 1 and report in owner[0].content_text
-    assert json.loads(owner[0].metadata_json)["input_ids"] == [report]
-    # The sender gets its own notice, once, naming its input; not a share of a coalesced callback.
-    assert _notices_to(engine, "ses_sender") == [
-        (store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs=report), "run-report:turn-carry-exhausted"),
-    ]
+    assert len(owner) == 1
+    text = owner[0].content_text
+    assert "Alice" in text
+    assert "Please check the latest release notes" in text
+    assert "…" in text
+    assert im_delivery not in text
+    assert "ou_abc123" not in text
+    assert "resend" not in text.lower()
+    assert "send them again" not in text.lower()
+    assert json.loads(owner[0].metadata_json)["input_ids"] == [im_delivery]
+
+
+def test_exhausted_carry_chat_notice_asks_resend_only_for_owners_own_messages(managers):
+    """Owner's own carried input asks to resend; mixed asks to resend only their own;
+    Harness/other input without a sender Session never asks the owner to resend it."""
+    from core.session_turns import SessionTurnManager
+
+    manager, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        # Owner-only input (e.g. a show_intent or user-authored snapshot)
+        owner_snap = json.dumps({
+            "source": "user",
+            "author": "user",
+            "type": "user",
+            "content_text": "Ship the hotfix before dinner",
+            "metadata_json": "{}",
+            "content_json": "{}",
+        })
+        other_snap = json.dumps({
+            "source": "harness",
+            "author": "harness",
+            "type": "harness",
+            "content_text": "Scheduled build finished with warnings",
+            "metadata_json": json.dumps({
+                "scheduled_provenance": {
+                    "platform_specific": {
+                        "task_trigger_kind": "scheduled",
+                        "task_definition_name": "Nightly check",
+                    }
+                }
+            }),
+            "content_json": "{}",
+        })
+        manager._record_turn_carry_notices(
+            conn, "ses_fsm", "trn_owner_only",
+            {
+                "exhausted_input_ids": ["msg_00662owner0001"],
+                "exhausted_inputs": {
+                    "msg_00662owner0001": {
+                        "input": "msg_00662owner0001",
+                        "snapshot_json": owner_snap,
+                        "dispatch_text": "Ship the hotfix before dinner",
+                        "run_ids": [],
+                    }
+                },
+                "exhausted_runs": {},
+                "parked_runs": {},
+                "outage_runs": {},
+            },
+        )
+        manager._record_turn_carry_notices(
+            conn, "ses_fsm", "trn_mixed",
+            {
+                "exhausted_input_ids": ["msg_00662owner0002", "msg_00662other0002"],
+                "exhausted_inputs": {
+                    "msg_00662owner0002": {
+                        "input": "msg_00662owner0002",
+                        "snapshot_json": owner_snap,
+                        "dispatch_text": "Ship the hotfix before dinner",
+                        "run_ids": [],
+                    },
+                    "msg_00662other0002": {
+                        "input": "msg_00662other0002",
+                        "snapshot_json": other_snap,
+                        "dispatch_text": "Scheduled build finished with warnings",
+                        "run_ids": [],
+                    },
+                },
+                "exhausted_runs": {},
+                "parked_runs": {},
+                "outage_runs": {},
+            },
+        )
+        rows = conn.execute(
+            select(messages.c.content_text, messages.c.metadata_json)
+            .where(messages.c.type == "notify")
+            .order_by(messages.c.created_at, messages.c.id)
+        ).all()
+    by_turn = {
+        json.loads(row.metadata_json).get("turn_id"): row.content_text
+        for row in rows
+        if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"
+    }
+    owner_only_text = by_turn["trn_owner_only"]
+    assert "You" in owner_only_text and "Ship the hotfix before dinner" in owner_only_text
+    assert "resend your message" in owner_only_text
+    assert "msg_00662owner0001" not in owner_only_text
+
+    mixed_text = by_turn["trn_mixed"]
+    assert "You" in mixed_text and "Nightly check" in mixed_text
+    assert "resend your own message" in mixed_text
+    assert "msg_00662owner0002" not in mixed_text and "msg_00662other0002" not in mixed_text
+    assert isinstance(SessionTurnManager._carry_notice_snippet("a\nb\tc"), str)
+
+
+def test_exhausted_carry_with_archived_sender_leaves_no_chat_notice_and_no_callback(managers):
+    """A Harness input from another Session never leaves a line in the person's chat
+    even if its sender Session was archived before the carry exhausted."""
+    from storage.models import agent_sessions
+    from tests.test_session_delivery_fsm import _seed_session
+
+    manager, _, engine, _, _ = managers
+    _seed_session(engine, "ses_archived_sender")
+    with engine.begin() as conn:
+        conn.execute(
+            agent_sessions.update()
+            .where(agent_sessions.c.id == "ses_archived_sender")
+            .values(status="archived", title="IM Release Lead")
+        )
+    turn_id, _ = asyncio.run(_activate(manager, text="human request"))
+    report = _merge(manager, "FYI: rc3 froze at deb40297")
+    _run(engine, "run-archived", report, callback_session_id="ses_archived_sender")
+    _fail_through_manager(manager, turn_id, "auth")
+    with engine.begin() as conn:
+        successor = _start_next(conn)
+    _fail_through_manager(manager, successor, "auth")
+    with engine.connect() as conn:
+        rows = conn.execute(select(messages.c.content_text, messages.c.metadata_json).where(messages.c.type == "notify")).all()
+    owner = [row for row in rows if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"]
+    assert owner == []
+    assert _notices_to(engine, "ses_archived_sender") == []
+
+
+def test_exhausted_carry_for_self_owned_task_stays_in_chat_with_label_and_no_id(managers):
+    """A Task created in and targeting the same Session has no separate sender Session to
+    receive a callback; when its carry is spent, the chat notice names the Task and its
+    opening words, never a raw id, and does not ask the person to resend it."""
+    manager, _, engine, _, _ = managers
+    turn_id, _ = asyncio.run(_activate(manager, text="human request"))
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    report = str(asyncio.run(manager.deliver(DeliveryRequest(
+        session_id="ses_fsm",
+        priority="p1",
+        content="Check nightly backup status and alert on errors",
+        source="harness",
+        author="harness",
+        message_type="harness",
+        metadata={
+            "scheduled_provenance": {
+                "platform_specific": {
+                    "task_trigger_kind": "scheduled",
+                    "task_definition_name": "Nightly backup",
+                }
+            }
+        },
+    ), context=_context())).delivery_id)
+    _run(
+        engine,
+        "run-self-task",
+        report,
+        run_type="scheduled",
+        source_kind="scheduler",
+        source_actor="task_self",
+        metadata_json=json.dumps({"created_by": {"kind": "caller_context", "caller": {"session_id": "ses_fsm"}}}),
+    )
+    _fail_through_manager(manager, turn_id, "auth")
+    with engine.begin() as conn:
+        successor = _start_next(conn)
+    _fail_through_manager(manager, successor, "auth")
+    with engine.connect() as conn:
+        rows = conn.execute(select(messages.c.content_text, messages.c.metadata_json).where(messages.c.type == "notify")).all()
+    owner = [row for row in rows if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"]
+    assert len(owner) == 1
+    text = owner[0].content_text
+    assert "Scheduled task (Nightly backup)" in text
+    assert "Check nightly backup status" in text
+    assert report not in text
+    assert "ses_fsm" not in text
+    assert "resend" not in text.lower()
+    assert _notices_to(engine, "ses_fsm") == []
+
+
+def test_exhausted_carry_chat_notice_zh_names_sender_and_first_words_without_ids(managers):
+    """Chinese localization matches the same rules: names sender and first words, never raw ids,
+    and asks to resend only the person's own message."""
+    manager, _, engine, _, _ = managers
+    manager._controller_language = lambda: "zh"
+    with engine.begin() as conn:
+        im_snap = json.dumps({
+            "source": "harness",
+            "author": "harness",
+            "type": "harness",
+            "content_text": "请帮忙确认一下最新的发布说明是否已经补齐",
+            "metadata_json": json.dumps({
+                "scheduled_provenance": {
+                    "platform_specific": {
+                        "im_origin": {
+                            "platform": "lark",
+                            "room": "lark::channel::oc_123",
+                            "channel_id": "oc_123",
+                            "message_id": "om_999",
+                            "sender_id": "ou_abc123",
+                            "sender_name": "张三",
+                            "role": "member",
+                            "is_reply": False,
+                            "body_chars": 20,
+                        }
+                    }
+                }
+            }),
+            "content_json": "{}",
+        })
+        manager._record_turn_carry_notices(
+            conn, "ses_fsm", "trn_zh_im",
+            {
+                "exhausted_input_ids": ["msg_00662zh00001"],
+                "exhausted_inputs": {
+                    "msg_00662zh00001": {
+                        "input": "msg_00662zh00001",
+                        "snapshot_json": im_snap,
+                        "dispatch_text": "> 请帮忙确认一下最新的发布说明是否已经补齐",
+                        "run_ids": [],
+                    }
+                },
+                "exhausted_runs": {},
+                "parked_runs": {},
+                "outage_runs": {},
+            },
+        )
+        rows = conn.execute(
+            select(messages.c.content_text, messages.c.metadata_json)
+            .where(messages.c.type == "notify")
+        ).all()
+    owner = [row for row in rows if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"]
+    assert len(owner) == 1
+    text = owner[0].content_text
+    assert "张三" in text
+    assert "请帮忙确认一下最新的发布说明是否已经补齐" in text
+    assert "msg_00662zh00001" not in text
+    assert "ou_abc123" not in text
+    assert "请重新发送" not in text
 
 
 def test_a_retry_press_is_not_blocked_or_made_stale_by_parked_inputs(managers):
@@ -754,7 +1046,8 @@ def test_one_sender_gets_one_notice_naming_all_its_inputs(managers):
         successor = _start_next(conn)
     _fail_through_manager(manager, successor, "auth")
     [(prompt, _actor)] = _notices_to(engine, "ses_sender")
-    assert prompt == store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs=f"{first}, {second}")
+    assert prompt == store.TURN_CARRY_EXHAUSTED_NOTICE_PLURAL.format(inputs='"first report", "second report"')
+    assert first not in prompt and second not in prompt
 
 
 def test_the_carry_line_never_touches_the_input_text(managers):
@@ -915,9 +1208,10 @@ def test_notices_split_by_authority_and_skip_internal_notices(managers):
     by_input = {
         prompt.rsplit(": ", 1)[-1]: json.loads(metadata).get("resource_user_context") for prompt, metadata in notices
     }
-    assert by_input == {local: None, remote: {"user_key": "remote:u1"}}
+    assert by_input == {'"local report"': None, '"remote report"': {"user_key": "remote:u1"}}
+    # Routed Harness inputs and internal notices leave no turn_carry_exhausted line in the person's chat.
     exhausted = [json.loads(m) for m in owner if json.loads(m).get("event") == "turn_carry_exhausted"]
-    assert exhausted and internal not in exhausted[0]["input_ids"]
+    assert exhausted == []
 
 
 def test_a_task_from_another_session_tells_its_creator(managers):
@@ -940,8 +1234,11 @@ def test_a_task_from_another_session_tells_its_creator(managers):
         successor = _start_next(conn)
     _fail_through_manager(manager, successor, "auth")
     assert _notices_to(engine, "ses_creator") == [
-        (store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs=report), "run-task:turn-carry-exhausted"),
+        (store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs='"task output"'), "run-task:turn-carry-exhausted"),
     ]
+    with engine.connect() as conn:
+        owner = conn.execute(select(messages.c.metadata_json).where(messages.c.type == "notify")).scalars().all()
+    assert [json.loads(m) for m in owner if json.loads(m).get("event") == "turn_carry_exhausted"] == []
     with engine.connect() as conn:
         metadata = conn.execute(
             select(agent_runs.c.metadata_json).where(agent_runs.c.source_actor == "run-task:turn-carry-exhausted")
