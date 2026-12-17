@@ -2347,6 +2347,8 @@ def terminalize_turn(
     evidence_kind: str,
     evidence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from core import device_channel_release
+
     turn = get_turn(conn, turn_id)
     if turn is None or turn["state"] == "terminal":
         return {"changed": False, "turn": turn}
@@ -2381,9 +2383,23 @@ def terminalize_turn(
         values=values,
     )
     carried: dict[str, Any] = {}
+    browser_parked: list[str] = []
     if settled is not None:
-        carried = carry_accepted_inputs(conn, settled, deliveries_for_turn(conn, turn_id))
-    return {"changed": settled is not None, "turn": settled or turn, **carried}
+        accepted_inputs = deliveries_for_turn(conn, turn_id)
+        if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+            from core.restart_resume import stop_requested
+            from storage.browser_handover_grants import settle_turn
+
+            cancelled = outcome == "canceled" or stop_requested(conn, turn)
+            restart_cut = (evidence_kind == "restart_runtime_missing" and outcome == "failed"
+                           and turn["state"] == "active" and turn["start_receipt_outcome"] == "accepted"
+                           and not cancelled)
+            browser_parked = settle_turn(
+                conn, turn, terminal_at=settled["terminal_at"], now=int(time.time()),
+                restart_cut=restart_cut, cancelled=cancelled,
+            )
+        carried = carry_accepted_inputs(conn, settled, accepted_inputs)
+    return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
 
 
 #: A provider failure that can pass by itself (``ProviderError.kind``). A rate limit, an

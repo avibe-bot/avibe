@@ -341,7 +341,12 @@ def test_complete_registered_api_management_inventory():
     # + 4 Owner-only Standard->Protected Vault conversion routes (challenge, rebox, commit, cleanup).
     # + 1 Member diagnostic report of a chat that opened away from its latest message (POST /api/ui/chat-open; numbers and names only).
     # + 1 Owner-only Vault Passkey reset.
-    assert len(endpoints) == 470
+    # + 2 session handover methods with linked-account and chat access checks.
+    assert len(endpoints) == 472
+    assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
+    assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
+    assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
+    assert http_authorization_policy("POST", "/api/sessions/ses_test/browser-handovers/hold/take-back").minimum_role == "member"
     assert ("GET", "/api/vault/agent/status") in endpoints
     assert http_authorization_policy("GET", "/api/vault/agent/status").minimum_role == "owner"
     assert ("GET", "/api/media/{token}/thumb") in endpoints

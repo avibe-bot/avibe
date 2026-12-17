@@ -16,6 +16,7 @@ import { useBots } from '../../context/BotsContext';
 import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
 import type { VoiceTarget } from '../voice/VoiceCard';
 import { useRegisterComposerTarget, type ComposeTarget, type ComposerInsertTarget } from '../../context/ComposerBridgeContext';
+import { BrowserHandovers } from './BrowserHandovers';
 import { composeReady } from './composeReady';
 import type { SessionRuntimeState, VaultRequest, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { nativeDirectPageHidden } from '../../lib/native';
@@ -4714,6 +4715,7 @@ export const ChatPage: React.FC = () => {
           enabled={bannerEnabled === true && details.backgroundTasks}
           inBotConversation={botConversation}
         />
+        {writable && <BrowserHandovers key={sessionId} sessionId={sessionId} active={pageActive && routeSurfaceActive} />}
         {/* Archive reclaims all unsent input (queued rows, pending rows, draft),
             so an archived chat loads with an empty queue. A stale tab can still be
             holding pre-archive rows, and every button here writes: Send now POSTs

@@ -28,6 +28,10 @@ class BrowserAccountAdmission:
     account_session_id: str
 
 
+class BrowserRegistrationChanged(Exception):
+    """The authenticated link can reconnect under the new registration."""
+
+
 def refresh_browser_account(
     admission: Admission, binding_id: str, key_version: int, receipt_id: str, account_session_id: str,
 ) -> AuthorizationContext | None:
@@ -37,10 +41,13 @@ def refresh_browser_account(
     registration = load_registered_browser_identity()
     if registration.binding_id != binding_id:
         raise MobileError("invalid_link", 403)
-    if registration.key_version != key_version or registration.receipt_id != receipt_id:
-        raise MobileError("authorization_unavailable", 503)
+    account = admission.account
+    if account is not None and account.key_fingerprint and registration.key_fingerprint != account.key_fingerprint:
+        raise MobileError("key_changed", 403)
+    if registration.key_version < key_version:
+        raise MobileError("key_changed", 403)
     try:
-        return check_browser_account(
+        authority = check_browser_account(
             registration.config, subject=admission.link.account_id,
             account_session_id=account_session_id, binding_id=binding_id,
         )
@@ -50,6 +57,9 @@ def refresh_browser_account(
             # Only the supervisor can apply the result.
             return None
         raise
+    if registration.key_version != key_version or registration.receipt_id != receipt_id:
+        raise BrowserRegistrationChanged
+    return authority
 
 
 def install_browser_link(

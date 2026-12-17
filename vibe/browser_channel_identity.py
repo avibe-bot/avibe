@@ -64,6 +64,10 @@ class RegisteredBrowserIdentity:
     def public_key(self) -> str:
         return self.static_key.public_key
 
+    @property
+    def key_fingerprint(self) -> str:
+        return hashlib.sha256(custody.decode_field(self.public_key, 32)).hexdigest()
+
     async def respond(self, flight1: bytes) -> custody.BrowserHandshake:
         return await asyncio.to_thread(self._respond, flight1)
 

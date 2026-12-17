@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, X509Certificate } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { chromium, expect } from '@playwright/test';
 
@@ -13,13 +13,17 @@ const { AVIBE_LINK_FIXTURE_ACCOUNT_ORIGIN: account, AVIBE_LINK_FIXTURE_INSTANCE_
 assert.ok(account && instance && site && pem && controlKey && scratch);
 if (process.platform === 'darwin') assert.ok(dialogCheck, 'Set a macOS system dialog check before starting Chromium');
 const checkDialogs = () => {
-  if (dialogCheck) assert.equal(execFileSync(dialogCheck, [], { encoding: 'utf8' }).trim(), '0', 'System authorization dialog detected');
+  if (dialogCheck) assert.deepEqual(
+    JSON.parse(execFileSync(dialogCheck, ['--details'], { encoding: 'utf8' })), [],
+    'System authorization dialog detected',
+  );
 };
 checkDialogs();
 const cert = readFileSync(pem);
 const publicKey = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
 const trust = createHash('sha256').update(publicKey).digest('base64');
-const extension = join(import.meta.dirname, '../.output/encrypted-fixture/chrome-mv3');
+const extension = join(scratch, 'unpacked-extension');
+cpSync(join(import.meta.dirname, '../.output/encrypted-fixture/chrome-mv3'), extension, { recursive: true });
 const profile = join(scratch, 'chromium-profile');
 const flags = ['--use-mock-keychain', '--password-store=basic'];
 const browser = await chromium.launchPersistentContext(profile, {
@@ -113,7 +117,9 @@ try {
     await handover.click();
     await expect.poll(async () => (await control()).active.length).toBe(1);
     await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
-    return (await control()).active[0];
+    const hold = (await control()).active[0];
+    await expect.poll(async () => (await control()).attached).toEqual([hold]);
+    return hold;
   }
   async function takeBack() {
     const before = (await control()).ended.length;
@@ -170,11 +176,20 @@ try {
     await page.goto(site + '/fixture/page');
   }
   const localHold = await accept();
+  const endsBeforeFallback = (await control()).ended;
+  const readsBeforeFallback = (await control()).dispatched_reads.length;
   const localDisconnect = Date.now();
-  await control({ stop_loopback: true });
+  const acrossCut = await control({ stop_loopback: true, ...(snapshotMode === '1' ? { snapshot: localHold } : {}) });
+  if (snapshotMode === '1') {
+    assert.equal(acrossCut.code, 'ok');
+    assert.match(acrossCut.snapshot, /Example invoice café/);
+    const reads = (await control()).dispatched_reads.slice(readsBeforeFallback);
+    assert.equal(reads.length, 1, 'The undispatched read must go out exactly once after recovery');
+    assert.equal(reads[0][0], localHold);
+  }
   await expect.poll(async () => {
     const state = await control();
-    return state.gets === 1 && state.connections === 1;
+    return state.gets === 1 && state.connections === 1 && state.attached[0] === localHold;
   }, { timeout: 29_500 }).toBe(true);
   const localFallbackMs = Date.now() - localDisconnect;
   const fallback = await control();
@@ -184,16 +199,15 @@ try {
     preflight_method === 'POST' && loopback && status === 204);
   assert.ok(localPosts.length > 1);
   assert.equal(localPostPreflights.length, 1, `Expected ${localPosts.length} loopback POSTs to reuse one preflight`);
-  assert.equal(fallback.active.length, 0);
-  assert.equal(fallback.ended.at(-1), 'device_disconnected');
-  if (snapshotMode === '1') assert.deepEqual(await snapshot(localHold), { code: 'hold_inactive' });
-  const fallbackPopup = popup.waitForEvent('close');
-  await popup.getByRole('button', { name: 'Done', exact: true }).click();
-  await fallbackPopup;
-  popup = await openPopup();
-  assert.notEqual(await accept(), localHold);
+  assert.deepEqual(fallback.active, [localHold]);
+  assert.deepEqual(fallback.ended, endsBeforeFallback);
+  if (snapshotMode === '1') {
+    const result = await snapshot(localHold);
+    assert.equal(result.code, 'ok');
+    assert.match(result.snapshot, /Example invoice café/);
+  }
   await takeBack();
-  console.log(JSON.stringify({ localFallbackMs, previousLocalHoldEnded: true, freshHandoverOnHTTPS: true }));
+  console.log(JSON.stringify({ localFallbackMs, originalHoldResumedOnHTTPS: true }));
   const before = await control();
   const disconnectedAt = Date.now();
   await control({ disconnect: true });
@@ -210,13 +224,47 @@ try {
   const reconnectMs = Date.now() - disconnectedAt;
   await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
   console.log(JSON.stringify({ reconnectMs, oldHoldActive: false }));
-  await accept();
+  const sleepingHold = await accept();
+  const beforeSleep = (await control()).ended;
   await control({ silence: true });
-  await expect.poll(async () => (await control()).ended.at(-1), { timeout: 32_000 }).toBe('device_disconnected');
   await expect.poll(async () => {
     const current = await control();
-    return current.gets > after.gets && current.connections === 1;
-  }, { timeout: 10_000 }).toBe(true);
+    return current.silence_ms !== null && current.gets > after.gets && current.connections === 1 &&
+      current.attached[0] === sleepingHold;
+  }, { timeout: 40_000 }).toBe(true);
+  assert.deepEqual((await control()).active, [sleepingHold]);
+  assert.deepEqual((await control()).ended, beforeSleep);
+  await takeBack();
+  const beforeLost = await control();
+  await control({ drop_acceptance_receipts: true });
+  const recovered = await accept();
+  const afterLost = await control();
+  assert.deepEqual(afterLost.dropped_replies, [
+    { type: 'handover.result', hold_id: recovered }, { type: 'hold.recovery', hold_id: recovered },
+  ]);
+  assert.deepEqual(afterLost.active, [recovered]);
+  assert.deepEqual(afterLost.ended, beforeLost.ended);
+  await takeBack();
+  const beforeArchive = await control();
+  const oldOffer = await control({ create_archive_offer: true });
+  const archivedHold = await accept(false);
+  const replacementOffer = await control({ archive_and_offer: true });
+  await expect(popup.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
+  const closedAfterArchive = popup.waitForEvent('close');
+  await popup.getByRole('button', { name: 'Done', exact: true }).click();
+  await closedAfterArchive;
+  popup = await openPopup();
+  const replacementHold = await accept(false);
+  assert.notEqual(replacementHold, archivedHold);
+  const afterArchive = await control();
+  assert.equal(afterArchive.gets, beforeArchive.gets);
+  const frames = afterArchive.handover_frames.filter((frame) =>
+    (frame.type === 'hold.ended' && frame.hold_id === archivedHold) || frame.request_id === replacementOffer.request_id);
+  assert.deepEqual(frames.map(({ type }) => type), ['hold.ended', 'handover.offer', 'handover.result']);
+  assert.equal(frames[0].request_id, oldOffer.request_id);
+  assert.equal(frames[2].code, 'accepted');
+  assert.ok(frames.every(({ stream }) => stream === frames[0].stream));
+  await takeBack();
   const final = await control();
   assert.equal(final.active.length, 0);
   assert.ok(final.silence_ms >= 27_000 && final.silence_ms <= 32_000, `Silence ended at ${final.silence_ms} ms`);
@@ -229,12 +277,88 @@ try {
   assert.ok(admitted.filter(({ method }) => method === 'GET').every(({ preamble }) => preamble));
   const result = { reconnectMs, localFallbackMs, localStreamGets: final.local_gets, streamGets: final.gets,
     admittedPosts: final.posts, silenceMs: final.silence_ms,
-    previousHoldEnded: true, activeHolds: final.active.length, deniedOriginAndCredentials: true,
+    resumedAfterSilence: true, lostAcceptanceAndRecoveryReceipts: final.dropped_replies.length, activeHolds: final.active.length, deniedOriginAndCredentials: true,
     offerAndEndedSurvivedBackgroundRestore: true,
+    archiveEndedBeforeAcceptedOfferOnSameStream: true,
     localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
+  if (snapshotMode === '1') {
+    const priorVersion = (await control()).key_version;
+    const oldHold = await accept();
+    await control({ route_offline: true, replace_connection: true });
+    await expect(popup.getByText('Handed over', { exact: true })).toBeVisible();
+    await control({ version_increase: true, route_offline: false });
+    await expect.poll(async () => (await control()).attached, { timeout: 16_000 }).toEqual([oldHold]);
+    assert.equal((await control()).key_version, priorVersion + 1);
+    assert.equal((await snapshot(oldHold)).code, 'ok');
+
+    await control({ route_offline: true, drop_revoke_receipt: true });
+    await popup.getByRole('button', { name: 'Disconnect', exact: true }).click();
+    const confirm = popup.getByRole('button', { name: /Disconnect.*take back|Take back.*disconnect/i });
+    await expect(confirm).toBeVisible();
+    await confirm.click();
+    async function savedRevokes() {
+      const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
+      return background.evaluate(async () => {
+        const { avibeBrowserAccount } = await chrome.storage.local.get('avibeBrowserAccount');
+        return Object.values(avibeBrowserAccount.pendingRevokes ?? {}).length;
+      });
+    }
+    await expect.poll(savedRevokes).toBe(1);
+    await expect(popup.getByText('Handed over', { exact: true })).toHaveCount(0);
+    assert.deepEqual((await control()).active, [oldHold]);
+    await popup.goto('about:blank');
+    await stopBackground();
+    await control({ version_increase: true, route_offline: false });
+    await popup.goto(popupUrl);
+    await expect.poll(async () => (await control()).retirement_frames, { timeout: 12_000 }).toEqual(['receipt_dropped']);
+    assert.deepEqual((await control()).active, []);
+    assert.equal(await savedRevokes(), 1);
+    assert.equal((await snapshot(oldHold)).code, 'hold_inactive');
+    await popup.goto('about:blank');
+    await stopBackground();
+    await control({ route_offline: false });
+    await popup.goto(popupUrl);
+    await expect.poll(savedRevokes, { timeout: 12_000 }).toBe(0);
+    const retired = await control();
+    assert.deepEqual(retired.retirement_frames, ['receipt_dropped', 'credential_retired']);
+    assert.deepEqual(retired.disconnect_frames, ['authenticate', 'link.revoke', 'authenticate']);
+    assert.equal(retired.key_version, priorVersion + 2);
+    result.offlineDisconnect = { spontaneousRecovery: true, retainedAfterReceiptLoss: true,
+      oldHoldDenied: true, cleanupFrames: retired.disconnect_frames, retirementFrames: retired.retirement_frames };
+
+    // Set up a fresh credential for the existing real-controller restart case.
+    await popup.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
+    const initial = await control({ start_controller: true });
+    assert.equal(initial.started.length, 1);
+    await expect.poll(async () => (await control({ controller: {} })).connections, { timeout: 12_000 }).toBe(1);
+    await control({ controller: { create: true } });
+    const handover = popup.getByRole('button', { name: 'Hand over this tab' }).first();
+    await expect(handover).toBeEnabled();
+    await handover.click();
+    const recoveredState = () => control({ controller: {} });
+    await expect.poll(async () => (await recoveredState()).attached.length).toBe(1);
+    const [hold] = (await recoveredState()).attached;
+    const restarted = await control({ restart_controller: true });
+    assert.notEqual(restarted.pid, initial.pid);
+    assert.deepEqual(restarted.started, []);
+    assert.deepEqual(restarted.grants, [{ id: hold, owner: initial.started[0].turn_id, waiting: false }]);
+    await expect.poll(async () => (await recoveredState()).verified, { timeout: 12_000 }).toEqual([hold]);
+    assert.deepEqual((await recoveredState()).attached, []);
+    result.browserConnectedBeforeRerun = true;
+    await control({ controller: { release_rerun: true } });
+    await expect.poll(async () => (await recoveredState()).started).toEqual([{ ...initial.started[0], resumed: true }]);
+    const pageAfterRestart = await snapshot(hold);
+    assert.equal(pageAfterRestart.code, 'ok');
+    assert.match(pageAfterRestart.snapshot, /Example invoice café/);
+    assert.deepEqual((await recoveredState()).attached, [hold]);
+    result.controllerProcessRestartResumed = true;
+    await popup.getByRole('button', { name: 'Take back', exact: true }).click();
+    await expect.poll(async () => (await recoveredState()).grants).toEqual([]);
+  }
   console.log(JSON.stringify(result));
-  if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests }, null, 2) + '\n');
+  if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests, archiveFrames: frames }, null, 2) + '\n');
   await api.dispose();
 } catch (error) {
   throw dialogFailure ?? error;

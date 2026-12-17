@@ -53,7 +53,8 @@ async def _receive_clicks(websocket, connection_id, outgoing):
         except MobileError as error:
             result = {"type": "error", "code": error.code}
         else:
-            result = await internal_client.browser_channel_request("click", {"connection_id": connection_id, **asdict(click)})
+            values = {key: value for key, value in asdict(click).items() if value is not None}
+            result = await internal_client.browser_channel_request("click", {"connection_id": connection_id, **values})
         await outgoing.put(result)
 
 

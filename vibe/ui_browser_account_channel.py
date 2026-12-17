@@ -53,7 +53,7 @@ _FRAME_TIMEOUT = 5
 _CHALLENGE_TTL = 60
 _SILENCE_TIMEOUT = 30
 _BOOTSTRAP_TIMEOUT = 90
-_LINK_ERRORS = {"invalid_assertion", "credential_reused", "authorization_unavailable"}
+_LINK_ERRORS = {"invalid_assertion", "credential_reused", "credential_retired", "authorization_unavailable"}
 _INVALID_ATTACH_LINK = {"account_changed", "target_changed", "invalid_link"}
 
 
@@ -159,12 +159,13 @@ async def _from_browser(stream, connection_id):
                 await stream.send({"type": "pong", "seq": seq})
             elif kind == "handover.click":
                 click = Click.from_frame(json.dumps(frame, ensure_ascii=False))
-                await stream.send(await internal_client.browser_channel_request("click", {**data, **asdict(click)}))
-            elif kind == "hold.take_back":
-                object_fields(frame, {"type", "hold_id", "reason"})
-                await internal_client.browser_channel_request("take-back", {
-                    **data, "hold_id": frame["hold_id"], "reason": frame["reason"],
-                })
+                values = {key: value for key, value in asdict(click).items() if value is not None}
+                await stream.send(await internal_client.browser_channel_request("click", {**data, **values}))
+            elif kind in {"hold.take_back", "hold.recover"}:
+                operation = "take-back" if kind == "hold.take_back" else "hold-recover"
+                result = await internal_client.browser_channel_request(operation, {**data, "frame": frame})
+                if result.get("type"):
+                    await stream.send(result)
             elif kind == "browser.result":
                 try:
                     await internal_client.browser_channel_request("snapshot-result", {**data, "frame": frame})

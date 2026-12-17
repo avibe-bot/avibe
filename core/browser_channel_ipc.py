@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.responses import JSONResponse, StreamingResponse
 
 from core import device_channel_release
-from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, SnapshotResult
+from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES, Click, HoldProof, SnapshotResult
 from core.browser_credential_ipc import CredentialEnvelopes
 from core.caller_context import CallerContext, caller_context_from_env, caller_context_from_platform_payload
 from core.handlers.browser_channel import AccountGrant, BrowserChannel
@@ -51,7 +51,7 @@ async def _events(service, ticket):
             if frame["type"] == "handover.offer":
                 frame = await service.offer_frame(connection, frame["request_id"])
             elif frame["type"] == "browser.read":
-                frame = service.snapshot_frame(connection, frame)
+                frame = await service.snapshot_frame(connection, frame)
             if frame is not None:
                 yield _frame(frame)
     finally:
@@ -101,7 +101,7 @@ def register_browser_channel_ipc(app, manager, read_body):
                 return {"ticket": await service.issue_ticket(data["credential"])}
             if operation in {
                 "account-install", "account-recipient", "account-ticket", "account-revoke", "take-back",
-                "snapshot-result",
+                "snapshot-result", "hold-recover",
             }:
                 if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
                     raise MobileError("not_found", 404)
@@ -109,12 +109,23 @@ def register_browser_channel_ipc(app, manager, read_body):
                     object_fields(data, {"connection_id"})
                     await service.revoke_account(data["connection_id"])
                     return {"ok": True}
-                if operation == "take-back":
-                    object_fields(data, {"connection_id", "hold_id", "reason"})
-                    if data["reason"] not in ("taken_back", "browser_cancelled"):
+                if operation in {"hold-recover", "take-back"}:
+                    object_fields(data, {"connection_id", "frame"})
+                    if not isinstance(data["connection_id"], str) or not isinstance(data["frame"], dict):
                         raise MobileError("invalid_frame")
-                    await service.take_back(data["connection_id"], data["hold_id"], data["reason"])
-                    return {"ok": True}
+                    frame = data["frame"]
+                    if operation == "hold-recover" and frame.get("type") == "hold.recover":
+                        if frame.get("state") == "none":
+                            object_fields(frame, {"type", "state"})
+                            return await service.recover_hold(data["connection_id"], None)
+                        if frame.get("state") == "present":
+                            proof = HoldProof.from_fields(frame, {"type", "state"})
+                            return await service.recover_hold(data["connection_id"], proof)
+                    if (operation == "take-back" and frame.get("type") == "hold.take_back"
+                            and frame.get("reason") in ("taken_back", "browser_cancelled")):
+                        proof = HoldProof.from_fields(frame, {"type", "reason"}, allow_hold_without_nonce=True)
+                        return await service.take_back_account_hold(data["connection_id"], proof, frame["reason"])
+                    raise MobileError("invalid_frame")
                 if operation == "snapshot-result":
                     object_fields(data, {"connection_id", "frame"})
                     if not isinstance(data["connection_id"], str) or not isinstance(data["frame"], dict):
@@ -126,12 +137,31 @@ def register_browser_channel_ipc(app, manager, read_body):
                     return {"recipient": envelopes.issue()}
                 return await _account_admission(service, envelopes, operation, data)
             if operation == "click":
-                object_fields(data, {"connection_id", "request_id", "target", "decision"})
+                object_fields(data, {"connection_id", "request_id", "target", "decision"}, {"consent_nonce"})
                 connection_id = data.pop("connection_id")
                 click = Click.from_frame(_frame({"type": "handover.click", **data}))
                 return await service.click(connection_id, click)
+            if operation == "chat" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                local = data.get("local_owner") is True
+                fields = {"local_owner"} if local else {"subject", "instance_id"}
+                object_fields(data, {"session_id"} | fields, {"hold_id"})
+                session_id = data["session_id"]
+                identifiers = (session_id,) if local else (session_id, data["subject"], data["instance_id"])
+                if not all(isinstance(value, str) and 0 < len(value) <= 256 for value in identifiers):
+                    raise MobileError("invalid_payload")
+                caller = CallerContext(session_id) if local else CallerContext(
+                    session_id, is_remote=True,
+                    resource_user_context={"sub": data["subject"], "vibe_instance_id": data["instance_id"]},
+                )
+                if "hold_id" not in data:
+                    return {"handovers": await service.chat_handovers(caller)}
+                hold_id = data["hold_id"]
+                if not isinstance(hold_id, str) or not hold_id or len(hold_id) > 256:
+                    raise MobileError("invalid_payload")
+                await service.take_back_from_chat(caller, hold_id)
+                return {"ok": True}
             if operation == "agent":
-                object_fields(data, {"verb", "target", "caller_env"})
+                object_fields(data, {"verb", "target", "caller_env"}, {"occurrence_id"})
                 verb, target = data["verb"], data["target"]
                 if not isinstance(target, str) or not target or len(target) > 256:
                     raise MobileError("invalid_payload")
@@ -144,6 +174,12 @@ def register_browser_channel_ipc(app, manager, read_body):
                 if verb == "wait-for-user":
                     await service.wait_for_user(caller, target)
                     return {"hold_id": target, "code": "waiting_for_user"}
+                if verb == "continue-with" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                    occurrence = data.get("occurrence_id")
+                    if not isinstance(occurrence, str) or not 0 < len(occurrence) <= 256:
+                        raise MobileError("invalid_payload")
+                    await service.register_continuation(caller, target, occurrence)
+                    return {"hold_id": target, "code": "continuation_registered"}
                 if verb == "status":
                     return await service.status(caller, target)
                 if verb == "snapshot" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
@@ -188,6 +224,7 @@ async def _account_admission(service, envelopes, operation, data):
         account=AccountGrant(
             registration.binding_id, registration.key_version, registration.receipt_id,
             result.account_session_id, result.authority, checked_at,
+            registration.key_fingerprint,
         ),
     )
     await asyncio.to_thread(require_current_registration, registration)

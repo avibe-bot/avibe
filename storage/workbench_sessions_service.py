@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -2443,6 +2444,13 @@ def archive_session(
             updated_at=now,
         )
     )
+
+    from core import device_channel_release
+
+    if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+        from storage.browser_handover_grants import end_session
+
+        end_session(conn, session_id, int(time.time()))
 
     # Tally before teardown so the response reports what was reclaimed.
     reclaimed = count_bound_resources(conn, session_id)

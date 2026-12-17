@@ -1557,6 +1557,40 @@ browser_account_links = Table(
     Column("account_session_id", String, nullable=False),
 )
 
+browser_handover_grants = Table(
+    "browser_handover_grants", metadata,
+    Column("id", String, primary_key=True),
+    Column("request_id", String, nullable=False, unique=True),
+    Column("device_id", String, nullable=False),
+    Column("link_epoch", String, nullable=False),
+    Column("account_id", String, nullable=False),
+    Column("account_session_id", String, nullable=False),
+    Column("binding_id", String, nullable=False),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("key_fingerprint", String, nullable=False),
+    Column("nonce_digest", String, nullable=False),
+    Column("session_id", String, nullable=False),
+    Column("root_turn_id", String, nullable=False),
+    Column("owner_turn_id", String, nullable=False),
+    Column("wait_started_at", String),
+    Column("revision", Integer, nullable=False, server_default="0"),
+    Column("ended_reason", String),
+    Column("ended_at", Integer),
+    Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
+    Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
+    Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),
+    Index("ix_browser_handover_grants_owner", "owner_turn_id", "ended_reason"),
+)
+
+browser_handover_successors = Table(
+    "browser_handover_successors", metadata,
+    Column("hold_id", String, primary_key=True),
+    Column("definition_id", String, primary_key=True),
+    Column("reference", Text, primary_key=True),
+    Index("ix_browser_handover_successors_definition", "definition_id", "hold_id"),
+)
+
 device_channel_digests = Table(
     "device_channel_digests", metadata,
     Column("digest", String, primary_key=True), Column("adoption_id", String, unique=True),

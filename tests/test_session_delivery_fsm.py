@@ -4923,6 +4923,68 @@ def _capture_lost_turn_report(manager: SessionTurnManager) -> tuple[list, list]:
     return emitted, stamped
 
 
+def test_restart_commits_the_browser_wait_and_prompt_before_projection(managers, monkeypatch):
+    import subprocess
+    import sys
+
+    from core import device_channel_release
+    from storage import browser_handover_grants
+    from vibe.i18n import t
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+    manager, _, engine, _, _ = managers
+    turn_id, _ = asyncio.run(_activate(manager))
+    with engine.begin() as conn:
+        browser_handover_grants.create(conn, {
+            "id": "restart-hold", "request_id": "restart-offer", "device_id": "synthetic-browser",
+            "link_epoch": "test-epoch", "account_id": "test-account", "account_session_id": "test-login",
+            "binding_id": "test-binding", "instance_id": "test-instance", "pairing_epoch": "test-pairing",
+            "key_fingerprint": "synthetic-fingerprint", "nonce_digest": "synthetic-digest",
+            "session_id": "ses_fsm", "root_turn_id": turn_id, "owner_turn_id": turn_id,
+        })
+    # Lose the process after the transaction commits but before the browser
+    # notice can be projected live. The next startup must not append it again.
+    script = """
+import asyncio, os, sys
+from pathlib import Path
+from core import device_channel_release
+from core.inbox_events import bus
+from core.session_turns import SessionTurnManager
+from storage.db import create_sqlite_engine
+from tests.test_session_delivery_fsm import _Controller, _context
+from vibe.i18n import t
+
+device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
+manager = SessionTurnManager(_Controller(), build_context=_context)
+manager._engine = create_sqlite_engine(Path(sys.argv[1]))
+manager._active_identity = lambda *_: None
+if sys.argv[2] == "crash":
+    original = bus.publish
+    def publish(kind, data):
+        if kind == "message.new" and data.get("text") == t("turn.interrupted.browserWait", "en"):
+            os._exit(73)
+        original(kind, data)
+    bus.publish = publish
+asyncio.run(manager.recover_durable_delivery_state("ses_fsm", service_restart=True))
+"""
+    for mode, expected in (("crash", 73), ("restart", 0)):
+        process = subprocess.run(
+            [sys.executable, "-c", script, str(engine.url.database), mode],
+            capture_output=True, text=True, timeout=15,
+        )
+        assert process.returncode == expected, process.stderr
+        with engine.connect() as conn:
+            grant = browser_handover_grants.find(conn, hold_id="restart-hold")
+            turn = delivery_store.get_turn(conn, turn_id)
+            assert turn["terminal_evidence_kind"] == "restart_runtime_missing"
+            assert grant["wait_started_at"] == turn["terminal_at"]
+            assert grant["owner_turn_id"] == turn_id and grant["ended_reason"] is None
+            notices = conn.execute(select(messages.c.session_id).where(
+                messages.c.content_text == t("turn.interrupted.browserWait", "en"),
+            )).scalars().all()
+            assert notices == ["ses_fsm"]
+
+
 def test_lost_im_turn_without_run_reports_interruption(managers) -> None:
     # An IM turn owns no agent_runs row, so the Harness interruption lane cannot
     # reach it: without this report the thread just stops, which is
@@ -9495,6 +9557,19 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             if case == "account-channel-only":
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_CONNECTION", False)
                 monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", True)
+                monkeypatch.setattr(browser_channel.registry, "get_cached_sqlite_engine", lambda **_: engine)
+                monkeypatch.setattr(browser_channel, "_grant_authority", lambda *_: ("owner", "personal"))
+                link = connection.admission.link
+                hold = connection.hold
+                with engine.begin() as conn:
+                    browser_channel.grants.create(conn, {
+                        "id": hold.id, "request_id": "fixture-request", "device_id": link.device_id,
+                        "link_epoch": link.link_epoch, "account_id": link.account_id, "account_session_id": "identity",
+                        "binding_id": "binding", "instance_id": "instance", "pairing_epoch": "pairing-epoch",
+                        "key_fingerprint": "fixture-fingerprint", "nonce_digest": "fixture-digest",
+                        "session_id": hold.session_id, "root_turn_id": old_turn, "owner_turn_id": old_turn,
+                    })
+                connection.retained_hold_id = connection.verified_hold_id = connection.recovered_hold_id = hold.id
             started = datetime.now(timezone.utc).replace(microsecond=100000)
 
             class TestClock(datetime):
@@ -9512,6 +9587,8 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             hold_id = connection.hold.id
             await channel.wait_for_user(caller, hold_id)
             assert connection.frames.get_nowait()["type"] == "hold.waiting_for_user"
+            if case == "account-channel-only":
+                connection.hold = None
             await channel.finish_turn(caller)
 
         first_ready = asyncio.Event()
@@ -9564,7 +9641,7 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             else:
                 assert submitted_at.endswith("Z") and "." in submitted_at
                 submitted = datetime.fromisoformat(submitted_at[:-1] + "+00:00")
-                assert submitted == connection.wait.started_at + elapsed
+                assert submitted == started + elapsed
                 if case == "account-channel-only":
                     assert submitted.replace(microsecond=0) == started.replace(microsecond=0)
             if case == "start-hook-error":
@@ -9593,9 +9670,14 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             assert _row(engine, reply)["state"] == "accepted"
             if case not in {"feature-off", "start-hook-error"}:
                 assert connection.frames.get_nowait() == {"type": "hold.resumed", "hold_id": hold_id}
-                assert channel.holds.authorize(
-                    hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,
-                ).id == hold_id
+                if case == "account-channel-only":
+                    with engine.connect() as conn:
+                        row = browser_channel.grants.find(conn, hold_id=hold_id)
+                        assert row["owner_turn_id"] == receiving_turn and row["wait_started_at"] is None
+                else:
+                    assert channel.holds.authorize(
+                        hold_id, connection.admission.link, session_id="ses_fsm", run_chain_id=receiving_turn,
+                    ).id == hold_id
             if case == "finish-hook-error":
                 monkeypatch.setattr(channel.holds, "finish_run_chain_member", Mock(side_effect=RuntimeError("finish cleanup test")))
             backlog = await queue("next request")
@@ -9607,9 +9689,11 @@ def test_browser_wait_at_real_runner_boundary(managers, browser_wait, monkeypatc
             if case == "start-hook-error":
                 assert connection.wait is not None and connection.frames.empty()
             elif case != "feature-off":
-                assert await asyncio.wait_for(connection.frames.get(), 3) == {
-                    "type": "hold.ended", "hold_id": hold_id, "reason": "round_finished",
-                }
+                ended = {"type": "hold.ended", "hold_id": hold_id, "reason": "round_finished"}
+                if case == "account-channel-only":
+                    with engine.connect() as conn:
+                        ended["request_id"] = browser_channel.grants.find(conn, hold_id=hold_id)["request_id"]
+                assert await asyncio.wait_for(connection.frames.get(), 3) == ended
                 assert connection.hold is None and connection.frames.empty()
         finally:
             allow_prewrite_exit.set()

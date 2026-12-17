@@ -4015,6 +4015,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 row_to_publish = dict(
                     conn.execute(select(agent_runs).where(agent_runs.c.id == run_id).limit(1)).mappings().one()
                 )
+                if row["definition_id"]:
+                    from storage.background_definitions import _reconcile_browser_successors
+
+                    _reconcile_browser_successors(conn, row["definition_id"])
                 if retired_delivery:
                     queue_session_id = str(row["session_id"] or "").strip()
         _publish_run_rows_updated(rows_to_publish or [row_to_publish])
@@ -4421,6 +4425,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 row_to_publish = dict(
                     conn.execute(select(agent_runs).where(agent_runs.c.id == run_id).limit(1)).mappings().one()
                 )
+                if row_to_publish["definition_id"] and normalize_run_status(status) in TERMINAL_RUN_STATUSES:
+                    from storage.background_definitions import _reconcile_browser_successors
+
+                    _reconcile_browser_successors(conn, row_to_publish["definition_id"])
         _publish_run_rows_updated([row_to_publish])
 
     def definition_lifecycle_state(
