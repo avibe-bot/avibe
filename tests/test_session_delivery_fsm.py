@@ -10441,10 +10441,10 @@ def test_outage_summary_probe_seeks_pending_keys(managers):
 
 
 def test_outage_episode_reads_only_live_turns(managers):
-    """The summary tick and writer recheck must not scan terminal Turn history."""
+    """Terminal closure must seek the episode outbox and inspect only live work, without sorting it."""
     from sqlalchemy import event
 
-    _, _, engine, *_ = managers
+    manager, _, engine, *_ = managers
     plans = []
 
     def explain(_conn, cursor, statement, parameters, *_):
@@ -10452,10 +10452,14 @@ def test_outage_episode_reads_only_live_turns(managers):
 
     with engine.connect() as conn:
         event.listen(conn, "before_cursor_execute", explain)
-        assert not delivery_store.outage_episode_has_live_trial(conn, "closed-episode")
+        manager._close_recovered_outage(conn, {"episode": "closed-episode", "route": ["codex", "model"]})
+
+    assert any("SEARCH state_meta" in detail and "key>? AND key<?" in detail for detail in plans), plans
+    assert any("SEARCH message_deliveries" in detail and "state=?" in detail for detail in plans), plans
+    assert not any("TEMP B-TREE" in detail for detail in plans), plans
 
     assert any("session_turns" in detail and "uq_session_turns_live_session" in detail for detail in plans), plans
-    assert any("SEARCH message_deliveries" in detail for detail in plans), plans
+    assert any("SEARCH message_deliveries" in detail and "id=?" in detail for detail in plans), plans
     assert not any(detail in {"SCAN session_turns", "SCAN message_deliveries"} for detail in plans), plans
 
 

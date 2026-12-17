@@ -163,7 +163,7 @@ def audio(rate=24000, seconds=0.12, *, silent=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["status", "chat_stream"])
+@pytest.mark.parametrize("action", ["status", "chat_stream", "voice_turn", "playback"])
 async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
     from vibe.authorization import AuthorizationContext
     monkeypatch.setattr("vibe.cli._cli_invocation_authority", lambda _: AuthorizationContext(is_remote=True))
@@ -369,7 +369,9 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
         assert len(prompts) == 2
         history = controller.device_chat.history(conversation_ids[0])
         assert history["bot"] == target
-        assert [row["output"] for row in history["turns"]] == full_answers
+        assert [row["output"] for row in history["turns"] if row["status"] == "completed"] == full_answers
+        assert history["turns"][-1]["status"] == "farewell"
+        assert history["turns"][-1]["input"] == "先不聊了"
         assert len(store.list_runs()) == 1  # Only the ordinary Web Run, never device input.
         assert provider_calls == ["asr", "苹果是红色的。", "asr", "可以，刚才说的苹果可以吃。", "asr"]
         assert "synthetic-cloud-secret" not in caplog.text
@@ -419,6 +421,10 @@ async def test_device_faults_do_not_replay_or_transcribe_playback(plugin, tmp_pa
                 closed.set()
                 return {}
             return {"text": "你好"} if action == "transcribe" else {"audio": base64.b64encode(audio()).decode()}
+
+        async def voice_turn(self, conversation_id, request_id, audio, *, emit):
+            self.calls.append("voice_turn")
+            raise ValueError("device_realtime_unavailable")
 
         async def answer(self, conversation_id, request_id, text, *, emit=None):
             self.calls.append("answer")
@@ -482,7 +488,7 @@ async def test_device_faults_do_not_replay_or_transcribe_playback(plugin, tmp_pa
                     assert event.type == aiohttp.WSMsgType.TEXT
                     assert json.loads(event.data)["type"] == "listen"
                 await asyncio.wait_for(closed.wait(), ASYNC_WAIT_TIMEOUT_SECONDS)
-                assert host.calls == ["open", "transcribe", "answer", "speech", "close"]
+                assert host.calls == ["open", "voice_turn", "transcribe", "answer", "speech", "close"]
     finally:
         await runner.cleanup()
 
@@ -825,7 +831,8 @@ def test_ota_window_rejects_invalid_provisioning_material(plugin, tmp_path, inva
 
 
 @pytest.mark.asyncio
-async def test_abort_cancels_pending_voice_capability(plugin, tmp_path):
+@pytest.mark.parametrize("pending", ["transcribe", "realtime"])
+async def test_abort_cancels_pending_voice_capability(plugin, tmp_path, pending):
     from avibe_device.codec import Codec
     from avibe_device.pairing import Pairing
     from avibe_device.server import create_app
@@ -833,12 +840,21 @@ async def test_abort_cancels_pending_voice_capability(plugin, tmp_path):
     started, cancelled = asyncio.Event(), asyncio.Event()
 
     class PendingHost:
+        async def voice_turn(self, *args, **kwargs):
+            if pending == "transcribe":
+                raise ValueError("device_realtime_unavailable")
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
         async def call(self, action, **kwargs):
             if action == "open":
                 return {"conversation_id": str(uuid4())}
             if action == "close":
                 return {}
-            assert action == "transcribe"
+            assert action == "transcribe" and pending == "transcribe"
             started.set()
             try:
                 await asyncio.Event().wait()

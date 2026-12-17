@@ -13,6 +13,7 @@ from config.v2_config import ModelHubSourceConfig
 from .capability_evidence import identity_digest
 from .events import contains_credential_material
 from .identifiers import canonical_model_id
+from .relay_families import relay_families
 from .reasoning_tiers import ordered_efforts
 from .state_file import write_state_document
 
@@ -166,6 +167,10 @@ def _backend_fields(fields, backend):
 
 def route_metadata(route, declarations=None):
     def fields(source, member):
+        if route.route_origin == "automatic":
+            family = relay_families(source, route.backend).get(route.requested_model)
+            if family is not None:
+                return family.fields()
         members = member_metadata(source) if declarations is None else declarations.get(source.id, {})
         return _backend_fields(members.get(member, {}), route.backend)
 
@@ -182,7 +187,8 @@ def display_candidates(result, config, backend):
     """Filter only new offers. Saved and custom identities keep their own exact supplier echo."""
     sources = {s.id: s for s in config.sources}
     facts = {sid: member_metadata(sources[sid]) for sid in config.agents[backend].sources.order if sid in sources}
-    if not any(facts.values()):
+    relays = {sid: relay_families(sources[sid], backend) for sid in facts}
+    if not any(facts.values()) and not any(relays.values()):
         return
     groups = {}
     kept = set()
@@ -192,7 +198,8 @@ def display_candidates(result, config, backend):
                 sid, mid = supplier["source_id"], supplier["model_id"]
                 fields = facts.get(sid, {}).get(mid, {})
                 if idx == 0:
-                    row.update(_backend_fields(fields, backend))
+                    family = relays.get(sid, {}).get(row["id"])
+                    row.update(family.fields() if family else _backend_fields(fields, backend))
                 if fields.get("selectable") == "no":
                     continue
                 if "family_id" in fields:

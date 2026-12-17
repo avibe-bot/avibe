@@ -1,16 +1,19 @@
 """Device-scoped text generation. Never constructs an Agent, tool, Run or Delivery.
 
-The sole executable path is a provider stream with an empty tool surface. Durable
-records are transcripts only; no record is a resumable job or authorization.
+The realtime frontend has one fixed internal consultation. The Vibey provider
+stream retains an empty tool surface. Durable records are transcripts only; no
+record is a resumable job or authorization.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import json
 import re
+import time
 from uuid import UUID, uuid4
 
 from core.agent_core.ai.provider import Done, ProviderError, TextDelta, ToolCallStart, ToolCallDelta
@@ -19,7 +22,8 @@ from core.agent_core.ai.provider import ModelRequest
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, TextBlock, ThinkingBlock, UserMessage
 
-POLICY = "device_chat_only_v1"
+LEGACY_POLICY = "device_chat_only_v1"
+POLICY = "device_voice_chat_v2"
 
 
 class TargetBotError(ValueError):
@@ -32,6 +36,10 @@ class TargetBotError(ValueError):
 
 class ToolsForbidden(ValueError):
     """A model tried to cross the text-only boundary; nothing was executed."""
+
+
+class ConsultationFailed(ValueError):
+    """A failed Vibey answer keeps the existing terminal sentence-path semantics."""
 
 
 def identifier(value: object) -> str:
@@ -53,6 +61,8 @@ class Conversation:
     seen: set[str] = field(default_factory=set)
     task: asyncio.Task | None = None
     closed: bool = False
+    realtime: object | None = None
+    save_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class DeviceChat:
@@ -69,22 +79,23 @@ class DeviceChat:
     async def _save(self, conversation: Conversation) -> None:
         from config.atomic_io import write_atomic
 
-        document = json.dumps({
-            "version": 1, "policy": POLICY, "source": "device_voice", "conversation_id": conversation.id,
-            "device_id": conversation.device_id, "bot": conversation.bot_handle, "bot_id": conversation.bot_id,
-            "model": conversation.model, "closed": conversation.closed, "turns": conversation.records,
-        }, ensure_ascii=False)
+        async with conversation.save_lock:
+            document = json.dumps({
+                "version": 2, "policy": POLICY, "source": "device_voice", "conversation_id": conversation.id,
+                "device_id": conversation.device_id, "bot": conversation.bot_handle, "bot_id": conversation.bot_id,
+                "model": conversation.model, "closed": conversation.closed, "turns": conversation.records,
+            }, ensure_ascii=False)
 
-        def save():
-            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-            write_atomic(self.root / f"{conversation.id}.json", document)
+            def save():
+                self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                write_atomic(self.root / f"{conversation.id}.json", document)
 
-        from core.runtime_work import land_step
+            from core.runtime_work import land_step
 
-        step, cancelled = await land_step(asyncio.to_thread(save))
-        step.result()
-        if cancelled:
-            raise asyncio.CancelledError
+            step, cancelled = await land_step(asyncio.to_thread(save))
+            step.result()
+            if cancelled:
+                raise asyncio.CancelledError
 
     async def open(self, device_id: str, bot_handle: str = "main") -> str:
         async with self.lifecycle:
@@ -162,6 +173,13 @@ class DeviceChat:
         if conversation.task is not None and conversation.task is not asyncio.current_task():
             conversation.task.cancel()
             await asyncio.gather(conversation.task, return_exceptions=True)
+        if conversation.realtime is not None:
+            await conversation.realtime.close()
+        for record in conversation.records:
+            if record.get("playback_status") == "pending":
+                record["playback_status"] = "interrupted"
+            if record["status"] == "fallback_pending":
+                record["status"] = "incomplete"
         await self._save(conversation)
         if self.active is conversation:
             self.active = None
@@ -170,29 +188,215 @@ class DeviceChat:
         if conversation_id is None:
             return {"conversations": [path.stem for path in sorted(self.root.glob("*.json"))]}
         value = json.loads((self.root / f"{identifier(conversation_id)}.json").read_text())
-        if value.get("version") != 1 or value.get("policy") != POLICY:
+        if (value.get("version"), value.get("policy")) not in {(1, LEGACY_POLICY), (2, POLICY)}:
             raise ValueError("device_chat_record_unsupported")
         return value
 
-    async def answer(self, conversation_id: str, request_id: str, text: str, *, on_text=None) -> str:
+    def _begin(self, conversation_id, request_id, *, fallback=False):
         conversation = self.active
         identifier(conversation_id)
         identifier(request_id)
         if (conversation is None or conversation.id != conversation_id or conversation.closed
-                or conversation.task is not None or request_id in conversation.seen or len(conversation.seen) >= 128):
+                or conversation.task is not None):
             raise ValueError("device_chat_not_active")
+        previous = conversation.records[-1] if conversation.records else None
+        if (fallback and previous and previous["request_id"] == request_id
+                and previous["status"] == "fallback_pending"):
+            record = previous
+            record.update(status="pending", route="fallback", fallback=True)
+        else:
+            if request_id in conversation.seen or len(conversation.seen) >= 128:
+                raise ValueError("device_chat_not_active")
+            conversation.seen.add(request_id)
+            record = {"request_id": request_id, "input": None, "status": "pending",
+                      "route": "legacy" if fallback else "realtime", "handoff": False,
+                      "post_response_handoff": False, "fallback": False, "vibey_output": None,
+                      "segments": [], "spoken_transcript": None, "spoken_transcript_complete": False,
+                      "confirmed_spoken_text": "", "playback_status": "pending"}
+            conversation.records.append(record)
+        conversation.task = asyncio.current_task()
+        return conversation, record
+
+    def fallback_record(self, conversation_id, request_id):
+        conversation = self.active
+        if (conversation is None or conversation.id != identifier(conversation_id) or conversation.closed
+                or not conversation.records or conversation.records[-1]["request_id"] != identifier(request_id)
+                or conversation.records[-1]["status"] != "fallback_pending"):
+            raise ValueError("device_chat_not_active")
+        return conversation, conversation.records[-1]
+
+    async def transcribed(self, conversation_id, request_id, text):
+        conversation, record = self.fallback_record(conversation_id, request_id)
+        record.update(input=text, route="fallback", fallback=True)
+        words = re.sub(r"[\s。！？,.!?，、…]", "", text)
+        if not words or words == "先不聊了":
+            record.update(status="farewell" if words else "not_heard", output="",
+                          playback_status="pending" if record["segments"] else "not_played")
+        await self._save(conversation)
+
+    async def start_fallback(self, conversation_id, request_id):
+        conversation, record = self.fallback_record(conversation_id, request_id)
+        record.update(route="fallback", fallback=True)
+        await self._save(conversation)
+
+    async def segment(self, request_id, event, emit, *, source="vibey"):
+        conversation = self.active
+        if conversation is None or not conversation.records or conversation.records[-1]["request_id"] != request_id:
+            raise ValueError("device_chat_not_active")
+        record = conversation.records[-1]
+        segment_id = "s" + str(len(record["segments"]) + 1)
+        record["segments"].append({"id": segment_id, "text": event["text"], "source": source})
+        await self._save(conversation)
+        await emit({**event, "segment_id": segment_id})
+
+    async def playback(self, conversation_id, request_id, segment_ids):
+        conversation = self.active
+        if (conversation is None or conversation.id != identifier(conversation_id) or conversation.closed
+                or not conversation.records or conversation.records[-1]["request_id"] != identifier(request_id)):
+            raise ValueError("device_chat_not_active")
+        record = conversation.records[-1]
+        known = [segment["id"] for segment in record["segments"]]
+        if (not isinstance(segment_ids, list) or not segment_ids or len(segment_ids) > 64
+                or any(not isinstance(value, str) or value not in known for value in segment_ids)
+                or len(set(segment_ids)) != len(segment_ids)
+                or segment_ids != [value for value in known if value in segment_ids]
+                or record["playback_status"] != "pending"
+                or record["status"] not in {"completed", "refused", "farewell", "not_heard", "fallback_pending"}):
+            raise ValueError("invalid_device_request")
+        record["played_segments"] = segment_ids
+        realtime_ids = [segment["id"] for segment in record["segments"] if segment["source"] == "realtime"]
+        realtime_played = any(identity in segment_ids for identity in realtime_ids)
+        realtime_complete = (realtime_played and "realtime_transcript" in record
+                             and all(identity in segment_ids for identity in realtime_ids))
+        confirmed = ([record["realtime_transcript"]] if realtime_complete else []) + [
+            segment["text"] for segment in record["segments"]
+            if segment["id"] in segment_ids and segment["source"] != "realtime"
+        ]
+        record["confirmed_spoken_text"] = "".join(confirmed)
+        record["spoken_transcript_complete"] = not realtime_played or realtime_complete
+        record["spoken_transcript"] = record["confirmed_spoken_text"] if record["spoken_transcript_complete"] else None
+        record["playback_status"] = "drained"
+        if record["status"] == "fallback_pending":
+            record["status"] = "incomplete"
+        await self._save(conversation)
+
+    async def voice_turn(self, conversation_id, request_id, audio, emit):
+        from core.handlers.device_realtime import RealtimeSession
+        from core.handlers.device_voice import MAX_AUDIO_BYTES, stream_answer
+        from vibe.i18n import t
+
+        if not isinstance(audio, str) or len(audio) > MAX_AUDIO_BYTES * 4 // 3 + 4:
+            raise ValueError("invalid_audio")
+        wav = base64.b64decode(audio, validate=True)
+        conversation, record = self._begin(conversation_id, request_id)
+        consultation = None
+        transition = ""
+
+        async def bridge():
+            nonlocal transition
+            transition = t("device.consultVibey", getattr(self.controller.config, "language", "en"))
+            await self.segment(request_id, {"event": "sentence", "text": transition,
+                                           "at_ns": time.monotonic_ns()}, emit, source="transition")
+
+        async def projected(event):
+            if event["event"] == "sentence":
+                await self.segment(request_id, event, emit)
+            else:
+                await emit(event)
+
+        async def consult(question):
+            async def generate(on_text):
+                return await self._generate(conversation, str(uuid4()), question, on_text=on_text)
+            try:
+                record["vibey_output"] = await stream_answer(
+                    self, {"conversation_id": conversation_id, "request_id": request_id, "text": question},
+                    projected, generate=generate,
+                )
+            except Exception:
+                raise ConsultationFailed("device_chat_unavailable") from None
+
+        async def response(value):
+            nonlocal consultation
+            record["realtime_transcript"] = value.transcript
+            await emit({"event": "realtime_response", "at_ns": value.response_at_ns})
+            if value.transcript:
+                await emit({"event": "first_text", "at_ns": value.response_at_ns})
+            if value.question is not None:
+                record["handoff"] = True
+                if not value.has_audio:
+                    await bridge()
+                consultation = asyncio.create_task(consult(value.question))
+
+        async def audio_segment(wav, first_audio_at_ns):
+            # A PCM boundary has no word alignment. Final transcript attribution
+            # happens only when all corresponding segments are confirmed drained.
+            await self.segment(request_id, {
+                "event": "audio", "text": "", "audio": base64.b64encode(wav).decode("ascii"),
+                "at_ns": first_audio_at_ns,
+            }, emit, source="realtime")
+
+        try:
+            await self._save(conversation)
+            if conversation.realtime is None:
+                conversation.realtime = RealtimeSession(
+                    self.controller.config,
+                    f"You are {conversation.display_name[:80]}. Speak concise, natural Chinese. "
+                    "This isolated voice conversation can only chat and suggest. "
+                    "It cannot execute actions, access files, grant approval or use shared memory.",
+                )
+            text, value = await conversation.realtime.turn(request_id, wav, response, audio_segment)
+            record["input"] = text
+            if value.question is None and re.search(r"(?i)(?<![a-z])vibey(?![a-z])", text):
+                record.update(handoff=True, post_response_handoff=True)
+                await bridge()
+                consultation = asyncio.create_task(consult(text))
+            if consultation is not None:
+                await consultation
+            if conversation.closed:
+                raise ValueError("device_chat_closed")
+            if record["vibey_output"]:
+                conversation.realtime.save_context(request_id, record["vibey_output"], transition=transition)
+            record.update(status="completed", output=record["vibey_output"] or value.transcript)
+            conversation.messages.extend([("user", text), ("assistant", record["output"])])
+            conversation.messages = conversation.messages[-16:]
+            words = re.sub(r"[\s。！？,.!?，、…]", "", text)
+            outcome = "farewell" if words == "先不聊了" else "played" if words else "not_heard"
+            return {"request_id": request_id, "outcome": outcome}
+        except ConsultationFailed:
+            record["status"] = "refused"
+            if conversation.realtime is not None:
+                await conversation.realtime.close()
+            raise
+        except asyncio.CancelledError:
+            record["status"] = "fallback_pending"
+            if conversation.realtime is not None:
+                await conversation.realtime.close()
+            raise
+        except Exception:
+            record["status"] = "fallback_pending"
+            if conversation.realtime is not None:
+                await conversation.realtime.close()
+            raise ValueError("device_realtime_unavailable") from None
+        finally:
+            if consultation is not None:
+                consultation.cancel()
+                await asyncio.gather(consultation, return_exceptions=True)
+            try:
+                await self._save(conversation)
+            finally:
+                conversation.task = None
+
+    async def answer(self, conversation_id: str, request_id: str, text: str, *, on_text=None) -> str:
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise ValueError("invalid_device_text")
-        conversation.seen.add(request_id)
-        conversation.task = asyncio.current_task()
-        record = {"request_id": request_id, "input": text, "status": "pending"}
-        conversation.records.append(record)
+        conversation, record = self._begin(conversation_id, request_id, fallback=True)
+        record["input"] = text
         try:
             await self._save(conversation)
             answer = await asyncio.wait_for(self._generate(conversation, request_id, text, on_text=on_text), 45)
             if conversation.closed:
                 raise ValueError("device_chat_closed")
-            record.update(status="completed", output=answer)
+            record.update(status="completed", output=answer, vibey_output=answer)
             # Only plain text from this conversation is reused. No opaque/tool
             # history, filesystem instructions or shared Bot messages enter here.
             conversation.messages.extend([("user", text), ("assistant", answer)])

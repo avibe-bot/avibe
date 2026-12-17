@@ -1483,6 +1483,7 @@ class SessionHandler(BaseHandler):
             "claude",
             launch_model or "",
             process_scope=cached_key or composite_key,
+            reasoning_effort=explicit_effort,
             context=context,
             config=launch_inputs.hub_config,
         )

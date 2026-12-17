@@ -138,6 +138,7 @@
     }
   },
   "device": {
+    "consultVibey": "I'll ask Vibey.",
     "chatOnly": "I can chat and offer suggestions here. To have work performed, send the specific task in signed-in Avibe Web.",
     "pluginMissing": "The optional avibe-device package is not installed in this Avibe environment.",
     "restartToLink": "Restart Avibe once, then you can link a phone.",
@@ -279,7 +280,18 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "These inputs were carried forward once and the next Turn failed too. They will not be retried automatically; send them again if they still matter: {inputs}",
+      "exhausted": "Carried forward once, then the next Turn failed too. Not retried again; resend your message if it still matters — {inputs}",
+      "exhaustedOther": "Carried forward once, then the next Turn failed too. Not retried again — {inputs}",
+      "exhaustedMixed": "Carried forward once, then the next Turn failed too. Not retried again; resend your own message if it still matters — {inputs}",
+      "exhaustedItem": "{sender}: \"{snippet}\"",
+      "exhaustedItemNoSnippet": "{sender}",
+      "senderYou": "You",
+      "senderAnotherSession": "Another Session",
+      "senderScheduledTask": "Scheduled task",
+      "senderWatch": "Watch",
+      "senderWebhook": "Webhook",
+      "senderHook": "Background hook",
+      "senderBackground": "Background input",
       "outageAction": "These runs couldn't finish; retry them if you still need the results: {runs}",
       "outageRetainedWithAction": "Your messages are back in the queue. These runs couldn't finish; retry them if you still need the results: {runs}"
     },
