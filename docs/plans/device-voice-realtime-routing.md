@@ -20,7 +20,9 @@ sent realtime segments are never replayed. The fallback can follow an audible
 realtime prefix; it cannot erase audio already played. A failing fallback uses the
 existing terminal connection-close behavior. Abort/disconnect never triggers fallback.
 
-Direct audio and confirmed handoff transitions are released at response completion.
+Realtime PCM is released in 600-ms audio segments before response completion,
+using the same ordered player as complete synthesized Vibey sentences. A shorter
+final PCM tail is flushed at `response`. This implements the 14:38 scope clarification.
 If the later input transcript explicitly requests Vibey and no consultation occurred,
 append a transition and consultation after the direct audio and record a post-response
 handoff. This preserves first-sound latency when input transcription arrives late,
@@ -35,8 +37,8 @@ terminal close behavior, including late tools; they do not re-run the failed ans
 ## Boundaries
 
 - Cloud locks model, voice, search disabled, manual turns and the single function.
-  The host supplies instructions and complete recorded input audio, never provider
-  credentials or model/tool configuration. The backend lane owns the final WS spec.
+  The host supplies instructions, complete recorded input audio and consultation
+  context, never provider credentials or model/tool configuration. The backend lane owns the final WS spec.
 - One playback consumer accepts ordered complete WAV segments. Realtime PCM is
   framed into validated WAV segments; consultation sentences retain complete-WAV
   synthesis before playback. Total audio and time remain bounded.
@@ -85,19 +87,24 @@ Codex review. Keep #5735's independent review/CI loop alive until it is delivere
 
 ## Local validation evidence
 
-Hermetic voice suites passed 271 tests on 2026-12-17, followed by 33 focused
-transport/routing/provenance checks after the final fallback admission changes.
+Hermetic voice suites passed 280 tests on 2026-12-17, followed by 39 focused
+transport/routing/provenance checks after the final fallback record changes.
 Fixtures run real local WebSockets, private Unix IPC, provider protocol parsing,
 WAV conversion and Opus playback with synthetic data. No provider or device was
-contacted. The final 29 realtime cases passed after aligning the backend output chunk
-contract. The projected-handoff case checks that original Vibey text is retained
+contacted. The projected-handoff case checks that original Vibey text is retained
 as context while only its existing speech projection is played.
 
 With synthetic model-tail delay 600 ms and whole-reply synthesis delay 400 ms,
-serial answer plus TTS reached encoded audio in 1.152 s; the realtime replay
-reached the first device frame in 0.071 s (1.081 s sooner). The replay's final
+serial answer plus TTS reached encoded audio in 1.086 s; the realtime replay
+reached the first device frame in 0.054 s (1.032 s sooner). The replay's final
 input transcript was deliberately blocked until that first frame. This comparison
 excludes endpointing and serial ASR, and is neither a cloud benchmark nor physical
 first-sound evidence. Production first sound still includes the 480 ms endpoint,
-connection/upload cost and completion of the realtime response audio; playback
-starts at `response`, not at the first provider PCM chunk.
+connection/upload cost and enough returned PCM for a 600-ms first segment.
+`realtime_response_ms` reports the full response separately from `first_frame_ms`.
+In the separate streaming fixture, first-segment playback began at 0.092 s while
+the complete response arrived at 0.623 s, a 0.531 s head start. The fixture holds
+the response until a first segment has actually been received by the device
+simulator. Failures drop queued unsent segments, retain the already started
+segment, and run fallback once. A partial prefix followed by farewell, empty ASR
+or short-audio refusal still records playback truthfully.

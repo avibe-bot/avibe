@@ -33,7 +33,8 @@ its parent to still be running; an abrupt shutdown can leave an incomplete timel
 Each turn records content-free latency milestones in milliseconds from the acknowledged
 capture stop: `first_text_ms`, `first_sentence_ms`, `first_audio_ms` (first Cloud audio bytes; synthesis includes the WAV header), `first_audio_ready_ms` (complete WAV available),
 `first_audio_validated_ms` (plugin conversion complete), `playback_started_ms`,
-`first_frame_ms` (first Opus send), and `answer_complete_ms`. Missing milestones were not reported before the turn ended. These measure transport and processing, not physical audible sound. Phase
+`first_frame_ms` (first Opus send), `realtime_response_ms` (complete realtime response),
+and `answer_complete_ms`. Missing milestones were not reported before the turn ended. These measure transport and processing, not physical audible sound.
 For realtime, `first_text_ms` means the response transcript arrived, not provider
 first-token latency; `realtime_fallback=1` marks a fallback attempt. Phase intervals
 overlap work: `answer_ms` ends when the first sentence is available,
@@ -43,12 +44,14 @@ overlap work: `answer_ms` ends when the first sentence is available,
 
 A completed recording first goes to a host-owned Cloud WebSocket. The Cloud fixes
 its realtime model, voice, routing instructions and sole internal function,
-`ask_vibey`. Ordinary replies are ready to play at `response`; the host does not
-wait for a late input transcript to begin speech. Ordinary audio relies on the
+`ask_vibey`. Returned PCM is sent to the shared player in 600-ms segments as it
+arrives; a shorter final segment is sent at response completion. Playback starts
+before the complete response and does not wait for the input transcript. Ordinary audio relies on the
 model's instructions and does not pass through the text synthesis filter.
 
 A consultation plays the realtime transition first, then speaks the projected
-original Vibey answer through the existing synthesis endpoint. If a late input
+original Vibey answer through the existing synthesis endpoint. A function-only
+handoff receives a synthesized localized transition first. If a late input
 transcript explicitly names Vibey and the model omitted consultation, the host
 appends a transition and consultation after the direct reply. This is recorded
 as a post-response handoff. The realtime session retains conversation context;
@@ -264,8 +267,11 @@ realtime session retains up to four recent exchanges until its socket closes; th
 provider prompt retains at most eight exchanges. Shared Web/IM history is not read or
 updated. Version 2 owner-private voice records retain input transcripts, original
 Vibey text, generated segment transcripts, route/handoff/fallback metadata and
-confirmed playback. A final drain confirms the listed complete segments; interrupted
-playback has unknown acoustic coverage. Version 1 records remain readable. Inspect
+confirmed playback. A final drain confirms the listed complete segments. Partial
+realtime playback has no word-aligned transcript: its `spoken_transcript` remains
+null and `spoken_transcript_complete` is false, while `confirmed_spoken_text`
+retains any known complete synthesized sentences. Interrupted playback has
+unknown acoustic coverage. Version 1 records remain readable. Inspect
 those locally with `vibe device voicebox history`, then
 `vibe device voicebox history --conversation-id <id>`.
 

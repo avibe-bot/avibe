@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import io
+import wave
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -18,11 +20,18 @@ from tests.test_device_voice import audio, controller, plugin, site  # noqa: F40
 from tests.test_device_sentence_pipeline import FIRST, SECOND, Upstream, serving, start_turn
 
 
+async def ignore_audio(*_):
+    """Protocol-only cases observe terminal metadata separately from PCM."""
+
+
 class Replay(Upstream):
     def __init__(self, mode="normal"):
         super().__init__()
         self.mode = mode
         self.release_input = asyncio.Event()
+        self.release_response = asyncio.Event()
+        self.response_sent = asyncio.Event()
+        self.response_at = None
         self.input_sent = asyncio.Event()
         self.context_saved = asyncio.Event()
         self.context = []
@@ -64,7 +73,19 @@ class Replay(Upstream):
                     await ws.send_json({"type": "error", "turn_id": turn, "code": "upstream_unavailable"})
                     break
                 await asyncio.sleep(0.04)
-                if self.mode != "function_only":
+                if self.mode.startswith("stream"):
+                    for _ in range(12 if self.mode == "stream_queued_error" else 4):
+                        await ws.send_json({"type": "audio", "turn_id": turn,
+                                            "audio": base64.b64encode(b"\0\0" * 3600).decode()})
+                        await asyncio.sleep(0.01)
+                    await self.release_response.wait()
+                    if self.mode in {"stream_error", "stream_queued_error"}:
+                        await ws.send_json({"type": "error", "turn_id": turn, "code": "upstream_unavailable"})
+                        break
+                    await asyncio.sleep(0.5)
+                    await ws.send_json({"type": "audio", "turn_id": turn,
+                                        "audio": base64.b64encode(b"\0\0" * 14400).decode()})
+                elif self.mode != "function_only":
                     await ws.send_json({"type": "audio", "turn_id": turn,
                                         "audio": base64.b64encode(b"\0\0" * 2880).decode()})
                 response = {"type": "response", "turn_id": turn,
@@ -75,6 +96,8 @@ class Replay(Upstream):
                         "question": "A synthetic consultation",
                     }
                 await ws.send_json(response)
+                self.response_at = time.monotonic()
+                self.response_sent.set()
                 if self.mode == "unknown_function":
                     break
                 await self.release_input.wait()
@@ -180,6 +203,120 @@ async def test_replay_routing_and_drained_transcripts(plugin, controller, monkey
                 await ws.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["stream", "stream_error", "stream_queued_error", "stream_abort"])
+async def test_pcm_segments_play_before_response_and_failure_retains_only_sent_segments(
+        plugin, controller, monkeypatch, tmp_path, mode):  # noqa: F811
+    from avibe_device.codec import Codec
+
+    replay = Replay(mode)
+    async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, stopped = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                frame = await ws.receive(timeout=5)
+                assert frame.type == aiohttp.WSMsgType.BINARY
+                first_segment = time.monotonic() - stopped
+                assert not replay.response_sent.is_set() and not replay.input_sent.is_set()
+                conversation_id = controller.device_chat.active.id
+                if mode == "stream_abort":
+                    await ws.send_json({"type": "abort", "session_id": start["session_id"]})
+                    while (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY:
+                        pass
+                    assert replay.synthesis == []
+                    return
+                replay.release_response.set()
+                replay.release_input.set()
+                decoder = Codec()
+                assert len(decoder.decode(frame.data)) == 1920
+                frames = 1
+                while True:
+                    frame = await ws.receive(timeout=5)
+                    if frame.type == aiohttp.WSMsgType.TEXT:
+                        assert json.loads(frame.data) == {**start, "state": "stop"}
+                        break
+                    assert frame.type == aiohttp.WSMsgType.BINARY
+                    assert len(decoder.decode(frame.data)) == 1920
+                    frames += 1
+                assert frames == (20 if mode == "stream" else 14)
+                await ws.send_json({**start, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                assert (await ws.receive_json(timeout=5))["type"] == "listen"
+                record = controller.device_chat.history(conversation_id)["turns"][0]
+                assert record["playback_status"] == "drained"
+                if mode == "stream":
+                    complete_response = replay.response_at - stopped
+                    assert complete_response - first_segment >= 0.45
+                    assert record["spoken_transcript"] == "A complete reply."
+                    assert record["spoken_transcript_complete"]
+                    timing = next(fields for action, fields in runtime.records if action == "turn")
+                    assert timing["first_frame_ms"] < timing["realtime_response_ms"]
+                    print(f"synthetic first_segment={first_segment:.3f}s complete_response={complete_response:.3f}s "
+                          f"saved={complete_response-first_segment:.3f}s; 600-ms PCM segments")
+                else:
+                    assert record["fallback"] and record["spoken_transcript"] is None
+                    assert not record["spoken_transcript_complete"]
+                    assert record["confirmed_spoken_text"] == FIRST + SECOND
+                    assert record["played_segments"] == (["s1", "s4", "s5"] if mode == "stream_queued_error"
+                                                          else ["s1", "s2", "s3"])
+                    assert replay.commits == 1 and replay.synthesis == [FIRST, SECOND]
+            finally:
+                replay.release_response.set()
+                replay.release_input.set()
+                await ws.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recognition", ["farewell", "empty", "refusal"])
+async def test_partial_realtime_receipt_survives_a_fallback_without_an_answer(
+        plugin, controller, monkeypatch, tmp_path, recognition):  # noqa: F811
+    replay = Replay("stream_error")
+
+    async def transcribe(_):
+        if recognition == "refusal":
+            return web.Response(status=503)
+        return web.json_response({"text": "先不聊了" if recognition == "farewell" else ""})
+
+    replay.transcribe = transcribe
+    async with serving(controller, monkeypatch, tmp_path, replay) as runtime:
+        async with aiohttp.ClientSession() as client:
+            ws, _ = await start_turn(client, runtime)
+            try:
+                start = await ws.receive_json(timeout=5)
+                await ws.send_json({**start, "type": "playback", "state": "started"})
+                assert (await ws.receive(timeout=5)).type == aiohttp.WSMsgType.BINARY
+                conversation_id = controller.device_chat.active.id
+                replay.release_response.set()
+                packets = 1
+                while True:
+                    message = await ws.receive(timeout=5)
+                    if message.type == aiohttp.WSMsgType.TEXT:
+                        assert json.loads(message.data) == {**start, "state": "stop"}
+                        break
+                    assert message.type == aiohttp.WSMsgType.BINARY
+                    packets += 1
+                assert packets == 10 and replay.synthesis == []
+                await ws.send_json({**start, "type": "playback", "state": "drained",
+                                    "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+                next_event = await ws.receive(timeout=5)
+                if recognition == "farewell":
+                    assert next_event.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                else:
+                    assert next_event.type == aiohttp.WSMsgType.TEXT
+                    assert json.loads(next_event.data)["type"] == "listen"
+                record = controller.device_chat.history(conversation_id)["turns"][0]
+                assert record["playback_status"] == "drained"
+                assert record["route"] == "fallback" and record["fallback"]
+                assert record["status"] == {"farewell": "farewell", "empty": "not_heard", "refusal": "incomplete"}[recognition]
+                assert record["spoken_transcript"] is None and not record["spoken_transcript_complete"]
+            finally:
+                replay.release_response.set()
+                replay.release_input.set()
+                await ws.close()
+
+
 @asynccontextmanager
 async def transport(monkeypatch, handler):
     from core.handlers.device_realtime import RealtimeSession
@@ -247,7 +384,7 @@ async def test_transport_rejects_invalid_replay_and_discards_socket(monkeypatch,
 
     async with transport(monkeypatch, handler) as session:
         with pytest.raises(ValueError):
-            await session.turn(str(uuid4()), audio(rate=16000), emit)
+            await session.turn(str(uuid4()), audio(rate=16000), emit, ignore_audio)
         assert session.socket is None and session.client is None
     assert len(released) == (1 if fault in {"missing_done", "duplicate_response"} else 0)
 
@@ -273,7 +410,7 @@ async def test_credentials_do_not_follow_redirects(monkeypatch):
     try:
         async with transport(monkeypatch, handler) as session:
             with pytest.raises(ValueError, match="voice_unavailable"):
-                await session.turn(str(uuid4()), audio(rate=16000), emit)
+                await session.turn(str(uuid4()), audio(rate=16000), emit, ignore_audio)
         assert reached == []
     finally:
         await runner.cleanup()
@@ -293,12 +430,17 @@ async def test_output_chunk_size_is_not_the_upload_frame_limit(monkeypatch):
 
     emitted = []
 
-    async def emit(value):
-        emitted.append(value.wav)
+    async def emit(_):
+        pass
+
+    async def collect_audio(wav, _):
+        with wave.open(io.BytesIO(wav), "rb") as audio_file:
+            assert audio_file.getframerate() == 24000
+            emitted.append(audio_file.readframes(audio_file.getnframes()))
 
     async with transport(monkeypatch, handler) as session:
-        await session.turn(str(uuid4()), audio(rate=16000), emit)
-    assert len(emitted) == 1 and emitted[0].endswith(pcm)
+        await session.turn(str(uuid4()), audio(rate=16000), emit, collect_audio)
+    assert len(emitted) == 4 and b"".join(emitted) == pcm
 
 
 @pytest.mark.asyncio
@@ -320,7 +462,7 @@ async def test_incomplete_turn_closes_and_joins_transport(monkeypatch, end):
     if end == "timeout":
         monkeypatch.setattr("core.handlers.device_realtime.REALTIME_SECONDS", 0.2)
     async with transport(monkeypatch, handler) as session:
-        task = asyncio.create_task(session.turn(str(uuid4()), audio(rate=16000), emit))
+        task = asyncio.create_task(session.turn(str(uuid4()), audio(rate=16000), emit, ignore_audio))
         await asyncio.wait_for(entered.wait(), 3)
         if end == "cancel":
             task.cancel()
@@ -341,11 +483,11 @@ async def test_next_turn_reuses_session_after_context_ack(monkeypatch, save_cont
 
     async with transport(monkeypatch, replay.voice) as session:
         first_id = str(uuid4())
-        await session.turn(first_id, audio(rate=16000), emit)
+        await session.turn(first_id, audio(rate=16000), emit, ignore_audio)
         original = session.socket
         if save_context:
             session.save_context(first_id, "Original Vibey answer.")
-        await session.turn(str(uuid4()), audio(rate=16000), emit)
+        await session.turn(str(uuid4()), audio(rate=16000), emit, ignore_audio)
         assert session.socket is original and replay.commits == 2
         assert replay.context == (["Original Vibey answer."] if save_context else [])
 
@@ -386,9 +528,9 @@ async def test_context_update_failure_preserves_answer_and_next_turn_reconnects(
 
     async with transport(monkeypatch, handler) as session:
         turn = str(uuid4())
-        await session.turn(turn, audio(rate=16000), emit)
+        await session.turn(turn, audio(rate=16000), emit, ignore_audio)
         session.save_context(turn, "Original answer.")
-        await session.turn(str(uuid4()), audio(rate=16000), emit)
+        await session.turn(str(uuid4()), audio(rate=16000), emit, ignore_audio)
         assert emitted == ["Hello.", "Hello."] and connections == 2
 
 

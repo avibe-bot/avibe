@@ -14,14 +14,16 @@ import aiohttp
 
 REALTIME_SECONDS = 10
 MAX_OUTPUT_PCM = 24000 * 2 * 30
+SEGMENT_PCM_BYTES = 24000 * 2 * 600 // 1000
 
 
 @dataclass(frozen=True)
 class VoiceResponse:
-    wav: bytes
     transcript: str
     question: str | None
     first_audio_at_ns: int | None
+    response_at_ns: int
+    has_audio: bool
 
 
 def pcm_wav(pcm: bytes) -> bytes:
@@ -111,14 +113,14 @@ class RealtimeSession:
         if await self.socket.receive_json() != {"type": "ready", "protocol": "avibe-device-voice-v1"}:
             raise ValueError("voice_upstream_unavailable")
 
-    async def turn(self, request_id: str, wav: bytes, on_response):
+    async def turn(self, request_id: str, wav: bytes, on_response, on_audio):
         try:
-            return await asyncio.wait_for(self._turn(request_id, wav, on_response), REALTIME_SECONDS)
+            return await asyncio.wait_for(self._turn(request_id, wav, on_response, on_audio), REALTIME_SECONDS)
         except BaseException:
             await self.close()
             raise
 
-    async def _turn(self, request_id: str, wav: bytes, on_response):
+    async def _turn(self, request_id: str, wav: bytes, on_response, on_audio):
         from core.handlers.device_voice import _wav
 
         _wav(wav, input_audio=True)
@@ -135,6 +137,7 @@ class RealtimeSession:
             })
         await self.socket.send_json({"type": "commit", "turn_id": request_id})
         output = bytearray()
+        output_bytes = 0
         response = None
         first_audio = None
         while True:
@@ -153,10 +156,15 @@ class RealtimeSession:
                     raise ValueError("invalid_audio")
                 if first_audio is None:
                     first_audio = time.monotonic_ns()
-                output.extend(chunk)
-                if len(output) > MAX_OUTPUT_PCM:
+                output_bytes += len(chunk)
+                if output_bytes > MAX_OUTPUT_PCM:
                     raise ValueError("audio_too_large")
+                output.extend(chunk)
+                while len(output) >= SEGMENT_PCM_BYTES:
+                    await on_audio(pcm_wav(bytes(output[:SEGMENT_PCM_BYTES])), first_audio)
+                    del output[:SEGMENT_PCM_BYTES]
             elif kind == "response" and response is None:
+                response_at_ns = time.monotonic_ns()
                 if set(event) not in ({"type", "turn_id", "transcript"}, {"type", "turn_id", "transcript", "handoff"}):
                     raise ValueError("voice_upstream_unavailable")
                 transcript = event["transcript"]
@@ -170,10 +178,12 @@ class RealtimeSession:
                             or not call["question"].strip() or len(call["question"]) > 4000):
                         raise ValueError("device_chat_tools_forbidden")
                     question = call["question"]
-                if (bool(output) != bool(transcript.strip())) or (not output and question is None):
+                if (bool(output_bytes) != bool(transcript.strip())) or (not output_bytes and question is None):
                     raise ValueError("invalid_audio")
-                response = VoiceResponse(pcm_wav(bytes(output)) if output else b"", transcript,
-                                         question, first_audio)
+                if output:
+                    await on_audio(pcm_wav(bytes(output)), first_audio)
+                    output.clear()
+                response = VoiceResponse(transcript, question, first_audio, response_at_ns, bool(output_bytes))
                 await on_response(response)
             elif kind == "turn_done" and response is not None:
                 if set(event) != {"type", "turn_id", "input_transcript"}:

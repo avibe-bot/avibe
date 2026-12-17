@@ -129,7 +129,8 @@ async def serving(controller, monkeypatch, tmp_path, upstream):
         cloud.router.add_get("/v1/voice/conversations", upstream.voice)
     cloud.router.add_post("/v1/chat/completions", upstream.model)
     cloud.router.add_post("/v1/audio/speech", upstream.speech)
-    cloud.router.add_post("/v1/audio/transcriptions", lambda _: web.json_response({"text": "Synthetic question"}))
+    cloud.router.add_post("/v1/audio/transcriptions",
+                          getattr(upstream, "transcribe", lambda _: web.json_response({"text": "Synthetic question"})))
     cloud_runner, cloud_port = await site(cloud)
     controller.model_hub_runtime = SyntheticHub(f"http://127.0.0.1:{cloud_port}/v1")
     monkeypatch.setattr("core.audio_asr.AudioAsrService._runtime_config", lambda _: SimpleNamespace(

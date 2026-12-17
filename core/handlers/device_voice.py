@@ -331,7 +331,7 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
                 chat = getattr(controller, "device_chat", None)
                 if chat is None:
                     raise ValueError("device_chat_not_active")
-                chat.fallback_record(args["conversation_id"], args["request_id"])
+                await chat.start_fallback(args["conversation_id"], args["request_id"])
             payload = await cloud_audio(controller.config, action, value)
             if chat is not None:
                 await chat.transcribed(args["conversation_id"], args["request_id"], payload["text"])

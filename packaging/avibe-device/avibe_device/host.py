@@ -81,6 +81,7 @@ class Host:
                             raise ValueError("host_voice_unavailable")
                         terminal = None
                         sentences = 0
+                        audio_segments = 0
                         total = 0
                         async for line in response.content:
                             total += len(line)
@@ -93,7 +94,10 @@ class Host:
                             if kind == "result":
                                 terminal = validate_result(event.get("result"))
                                 break
-                            if kind not in {"first_text", "sentence", "audio"} or type(event.get("at_ns")) is not int:
+                            if (kind not in {"first_text", "sentence", "audio", "realtime_response"}
+                                    or type(event.get("at_ns")) is not int):
+                                raise ValueError("host_voice_unavailable")
+                            if kind == "realtime_response" and action != "voice_turn":
                                 raise ValueError("host_voice_unavailable")
                             if kind == "sentence":
                                 sentences += 1
@@ -102,11 +106,12 @@ class Host:
                                         or len(text) > 120 or text.rstrip()[-1] not in "。！？.!?"):
                                     raise ValueError("host_voice_unavailable")
                             if kind == "audio":
-                                if (action != "voice_turn" or not isinstance(event.get("audio"), str)
+                                audio_segments += 1
+                                if (audio_segments > 50 or action != "voice_turn" or not isinstance(event.get("audio"), str)
                                         or len(event["audio"]) > 2_666_672 or not isinstance(event.get("text"), str)
                                         or len(event["text"]) > 4000):
                                     raise ValueError("host_voice_unavailable")
-                            if "segment_id" in event and event["segment_id"] not in {f"s{i}" for i in range(1, 9)}:
+                            if "segment_id" in event and event["segment_id"] not in {f"s{i}" for i in range(1, 65)}:
                                 raise ValueError("host_voice_unavailable")
                             await _emit(event)
                         if terminal is None:

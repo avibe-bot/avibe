@@ -442,7 +442,10 @@ class Conversation:
 
     async def _answer_and_play(self, utterance, deadline, enter, log):
         enter("realtime")
-        sentences = asyncio.Queue(maxsize=4)
+        # At most fifty 600-ms PCM segments, a host transition and two Vibey
+        # sentences, plus two fallback sentences and the terminal marker. Keep
+        # network completion independent of paced device playback.
+        sentences = asyncio.Queue(maxsize=64)
         tasks, realtime_segments, played = [], [], []
         failed = asyncio.get_running_loop().create_future()
         outcome = "played"
@@ -475,6 +478,9 @@ class Conversation:
             return audio
 
         async def emit(event, *, realtime=False):
+            if event["event"] == "realtime_response":
+                self._timing("realtime_response", event["at_ns"])
+                return
             if event["event"] == "first_text":
                 self._timing("first_text", event["at_ns"])
                 return

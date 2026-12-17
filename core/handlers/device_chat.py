@@ -178,6 +178,8 @@ class DeviceChat:
         for record in conversation.records:
             if record.get("playback_status") == "pending":
                 record["playback_status"] = "interrupted"
+            if record["status"] == "fallback_pending":
+                record["status"] = "incomplete"
         await self._save(conversation)
         if self.active is conversation:
             self.active = None
@@ -209,7 +211,8 @@ class DeviceChat:
             record = {"request_id": request_id, "input": None, "status": "pending",
                       "route": "legacy" if fallback else "realtime", "handoff": False,
                       "post_response_handoff": False, "fallback": False, "vibey_output": None,
-                      "segments": [], "spoken_transcript": None, "playback_status": "pending"}
+                      "segments": [], "spoken_transcript": None, "spoken_transcript_complete": False,
+                      "confirmed_spoken_text": "", "playback_status": "pending"}
             conversation.records.append(record)
         conversation.task = asyncio.current_task()
         return conversation, record
@@ -227,7 +230,13 @@ class DeviceChat:
         record.update(input=text, route="fallback", fallback=True)
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words or words == "先不聊了":
-            record.update(status="farewell" if words else "not_heard", output="", playback_status="not_played")
+            record.update(status="farewell" if words else "not_heard", output="",
+                          playback_status="pending" if record["segments"] else "not_played")
+        await self._save(conversation)
+
+    async def start_fallback(self, conversation_id, request_id):
+        conversation, record = self.fallback_record(conversation_id, request_id)
+        record.update(route="fallback", fallback=True)
         await self._save(conversation)
 
     async def segment(self, request_id, event, emit, *, source="vibey"):
@@ -247,16 +256,28 @@ class DeviceChat:
             raise ValueError("device_chat_not_active")
         record = conversation.records[-1]
         known = [segment["id"] for segment in record["segments"]]
-        if (not isinstance(segment_ids, list) or not segment_ids or len(segment_ids) > 8
+        if (not isinstance(segment_ids, list) or not segment_ids or len(segment_ids) > 64
                 or any(not isinstance(value, str) or value not in known for value in segment_ids)
                 or len(set(segment_ids)) != len(segment_ids)
                 or segment_ids != [value for value in known if value in segment_ids]
-                or record["playback_status"] != "pending" or record["status"] not in {"completed", "refused"}):
+                or record["playback_status"] != "pending"
+                or record["status"] not in {"completed", "refused", "farewell", "not_heard", "fallback_pending"}):
             raise ValueError("invalid_device_request")
         record["played_segments"] = segment_ids
-        record["spoken_transcript"] = "".join(segment["text"] for segment in record["segments"]
-                                              if segment["id"] in segment_ids)
+        realtime_ids = [segment["id"] for segment in record["segments"] if segment["source"] == "realtime"]
+        realtime_played = any(identity in segment_ids for identity in realtime_ids)
+        realtime_complete = (realtime_played and "realtime_transcript" in record
+                             and all(identity in segment_ids for identity in realtime_ids))
+        confirmed = ([record["realtime_transcript"]] if realtime_complete else []) + [
+            segment["text"] for segment in record["segments"]
+            if segment["id"] in segment_ids and segment["source"] != "realtime"
+        ]
+        record["confirmed_spoken_text"] = "".join(confirmed)
+        record["spoken_transcript_complete"] = not realtime_played or realtime_complete
+        record["spoken_transcript"] = record["confirmed_spoken_text"] if record["spoken_transcript_complete"] else None
         record["playback_status"] = "drained"
+        if record["status"] == "fallback_pending":
+            record["status"] = "incomplete"
         await self._save(conversation)
 
     async def voice_turn(self, conversation_id, request_id, audio, emit):
@@ -297,18 +318,22 @@ class DeviceChat:
         async def response(value):
             nonlocal consultation
             record["realtime_transcript"] = value.transcript
-            await emit({"event": "first_text", "at_ns": time.monotonic_ns()})
-            if value.wav:
-                await self.segment(request_id, {
-                    "event": "audio", "text": value.transcript,
-                    "audio": base64.b64encode(value.wav).decode("ascii"),
-                    "at_ns": value.first_audio_at_ns or time.monotonic_ns(),
-                }, emit, source="realtime")
+            await emit({"event": "realtime_response", "at_ns": value.response_at_ns})
+            if value.transcript:
+                await emit({"event": "first_text", "at_ns": value.response_at_ns})
             if value.question is not None:
                 record["handoff"] = True
-                if not value.wav:
+                if not value.has_audio:
                     await bridge()
                 consultation = asyncio.create_task(consult(value.question))
+
+        async def audio_segment(wav, first_audio_at_ns):
+            # A PCM boundary has no word alignment. Final transcript attribution
+            # happens only when all corresponding segments are confirmed drained.
+            await self.segment(request_id, {
+                "event": "audio", "text": "", "audio": base64.b64encode(wav).decode("ascii"),
+                "at_ns": first_audio_at_ns,
+            }, emit, source="realtime")
 
         try:
             await self._save(conversation)
@@ -319,7 +344,7 @@ class DeviceChat:
                     "This isolated voice conversation can only chat and suggest. "
                     "It cannot execute actions, access files, grant approval or use shared memory.",
                 )
-            text, value = await conversation.realtime.turn(request_id, wav, response)
+            text, value = await conversation.realtime.turn(request_id, wav, response, audio_segment)
             record["input"] = text
             if value.question is None and re.search(r"(?i)(?<![a-z])vibey(?![a-z])", text):
                 record.update(handoff=True, post_response_handoff=True)

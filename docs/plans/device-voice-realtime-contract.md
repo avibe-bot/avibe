@@ -1,7 +1,7 @@
 # Host device voice contract
 
 Backend source: `avibe-backend` commit
-`3538c5aadff4b1dc32b78b69f8d4961cae116346`,
+`1a391f04848aa51725a0268c2b9ab4add37c334e`,
 `docs/device-voice-realtime.md`. The backend document owns the wire format.
 
 ## Cloud boundary
@@ -12,9 +12,11 @@ headers. Send `start` with instructions and require protocol
 recording in sample-aligned Base64 `audio` frames (at most 49,152 bytes each),
 then `commit`, all with one fresh request UUID as `turn_id`.
 
-Collect ordered 24 kHz PCM16 audio until `response`, whose transcript describes
-that response. Only `ask_vibey` with one nonempty `question` is an accepted handoff.
-Both direct speech and a confirmed handoff transition are released at `response`.
+Accumulate ordered 24 kHz PCM16 into 600-ms audio segments (28,800 bytes) and
+release each segment immediately through the existing WAV playback channel.
+`response` flushes any shorter final segment and supplies the complete spoken
+transcript and routing decision. First playback does not wait for this frame.
+Only `ask_vibey` with one nonempty `question` is an accepted handoff.
 If the later `turn_done` input transcript explicitly requests Vibey and the model
 did not consult it, append one transition and consultation after the direct audio.
 Record this as a post-response handoff; already spoken direct audio is retained.
@@ -46,13 +48,19 @@ control-result terminal envelope, local admission and cancellation ownership.
 
 - `first_text` and `sentence` preserve the sentence pipeline contract.
 - `audio` carries one complete validated Base64 24 kHz mono PCM16 WAV plus a
-  monotonic timestamp and a segment ID. A direct reply or handoff transition is
-  one segment because the routing decision already requires response completion.
+  monotonic timestamp and a segment ID. Each realtime segment is 600 ms, except
+  a shorter tail flushed at `response`. PCM boundaries have no word alignment;
+  these events carry no segment-level transcript. `realtime_response` reports the
+  full response arrival time independently of first-segment playback.
 - Spoken segments have stable IDs within the turn. The listener consumes audio
   segments and synthesized sentence futures through the same ordered WAV player.
 - A playback receipt reports which complete segments drained. Generated text is
   stored separately from confirmed playback. Interrupted audio has unknown
-  acoustic coverage and must not be labeled a fully spoken transcript.
+  acoustic coverage and must not be labeled a fully spoken transcript. Attribute
+  the full realtime transcript only when every corresponding segment drained.
+  A partial realtime prefix followed by fallback has `spoken_transcript=null` and
+  `spoken_transcript_complete=false`; `confirmed_spoken_text` retains any known
+  complete synthesized sentences without pretending to transcribe the prefix.
 - An error before turn completion drops pending realtime segments and starts the
   existing recorded-audio transcription/answer/synthesis fallback once. Complete
   segments already sent are not replayed; audible prefixes cannot be recalled.
