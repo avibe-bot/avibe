@@ -1036,6 +1036,12 @@ class ModelHubRuntimeRouter:
         speed: str | None = None,
     ) -> tuple[str, str]:
         if self.turn_gateway is not None:
+            if request_scoped is None:
+                request_scoped = backend in {"codex", "opencode"}
+            # Request-scoped handles use each request's wire effort, not
+            # a selection frozen when the shared process was launched.
+            if request_scoped:
+                routing_effort = None
             return await self.turn_gateway.endpoint(
                 backend,
                 process_scope=process_scope,
@@ -1045,11 +1051,7 @@ class ModelHubRuntimeRouter:
                 source_id=source_id,
                 via_mapping=via_mapping,
                 gateway_request_model_id=gateway_request_model_id,
-                request_scoped=(
-                    request_scoped
-                    if request_scoped is not None
-                    else backend in {"codex", "opencode"}
-                ),
+                request_scoped=request_scoped,
                 **({"primary_origin": primary_origin} if primary_origin is not None else {}),
                 **({"routing_effort": routing_effort} if routing_effort else {}),
                 **({"primary_identity": primary_identity} if primary_identity is not None else {}),
@@ -1545,9 +1547,7 @@ class ModelHubRuntimeRouter:
                 # The executor endpoint runs only what the turn froze.
                 hosted_tools=frozen,
                 speed=normalized_speed(speed),
-                # Codex and OpenCode use request-scoped handles and the
-                # effort on each request, not a process-wide selection.
-                routing_effort=reasoning_effort if backend in {"vibey", "claude"} else None,
+                routing_effort=reasoning_effort,
             )
             if self.turn_gateway is None:
                 prefix = await self._source_prefix(source.id)
