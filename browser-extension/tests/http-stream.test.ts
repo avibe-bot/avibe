@@ -25,7 +25,10 @@ describe('instance HTTP stream', () => {
       expect(headers.has('Cookie')).toBe(false);
       expect(headers.has('Authorization')).toBe(false);
     }
-    expect(fetcher.mock.calls[1]?.[1]).toMatchObject({ method: 'POST', body: Uint8Array.of(8, 9), headers: { [streamHeader]: token } });
+    expect(fetcher.mock.calls[0]?.[1]?.cache).toBe('no-store');
+    const upload = fetcher.mock.calls[1]?.[1];
+    expect(upload).toMatchObject({ method: 'POST', body: Uint8Array.of(8, 9), headers: { [streamHeader]: token } });
+    expect(upload?.cache ?? 'default').toBe('default');
   });
 
   it.each([[0, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 2, 7]])('aborts on invalid or truncated downstream frames %j', async (...prefix) => {

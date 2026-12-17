@@ -31,7 +31,7 @@ USER_REPLY_TTL = 30 * 60
 REPLY_RECHECK_SECONDS = 60
 ACCOUNT_RECHECK_LEAD = 6
 ACCOUNT_REFRESH_TIMEOUT = 5.0
-SNAPSHOT_TIMEOUT = 10.0
+SNAPSHOT_TIMEOUT = 18.0
 # Ambiguous steers can survive recovery indefinitely and cannot be withdrawn.
 _FORWARD_DELIVERY_STATES = ("queued", "reserved", "pending_steer", "steering", "claimed", "interrupt_waiting")
 logger = logging.getLogger(__name__)

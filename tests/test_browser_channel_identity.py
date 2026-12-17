@@ -458,14 +458,16 @@ class _NoiseClient:
         assert len(plaintext) <= _CHUNK_BYTES
         return self.noise.encrypt(b"\x01" + plaintext)
 
-    def send(self, frame):
+    def send(self, frame, *, round_trip_delay=0):
         plaintext = json.dumps(frame, ensure_ascii=False, separators=(",", ":")).encode()
-        self.send_bytes(plaintext)
+        self.send_bytes(plaintext, round_trip_delay=round_trip_delay)
 
-    def send_bytes(self, plaintext):
+    def send_bytes(self, plaintext, *, round_trip_delay=0):
         for offset in range(0, len(plaintext), _CHUNK_BYTES):
             end = offset + _CHUNK_BYTES
             marker = b"\x01" if end >= len(plaintext) else b"\x00"
+            if round_trip_delay:
+                time.sleep(round_trip_delay)
             assert self.stream.post(self.noise.encrypt(marker + plaintext[offset:end])).status_code == 204
 
     def receive(self, timeout=5):
@@ -1089,7 +1091,10 @@ def test_snapshot_command_round_trips_through_the_protected_channel(account_sock
                 envelope = _snapshot_reply(read, code, snapshot="")
                 overhead = len(json.dumps(envelope, separators=(",", ":")).encode())
                 snapshot = "x" * (MAX_PROTECTED_FRAME_BYTES - overhead)
-            client.send(_snapshot_reply(read, code, **({"snapshot": snapshot} if code == "ok" else {})))
+            reply = _snapshot_reply(read, code, **({"snapshot": snapshot} if code == "ok" else {}))
+            # A full 4 MiB frame uses 65 sequential POSTs. At 200 ms each,
+            # the upload crosses the old ten-second snapshot deadline.
+            client.send(reply, round_trip_delay=0.2 if payload == "limit" else 0)
             assert call.result(timeout=4) == (0 if code == "ok" else 1)
         output = capsys.readouterr()
         if code == "ok":

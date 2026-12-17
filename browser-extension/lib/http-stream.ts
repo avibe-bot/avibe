@@ -6,7 +6,7 @@ export const maxMessageBytes = 65_535;
 const binary = 'application/octet-stream';
 const streamHeader = 'X-Avibe-Stream';
 const preamble = Uint8Array.of(0x41, 0x56, 0x42, 0x32); // AVB2
-const options = { credentials: 'omit', redirect: 'error', cache: 'no-store', mode: 'cors' } as const;
+const options = { credentials: 'omit', redirect: 'error', mode: 'cors' } as const;
 
 export class TransportUnavailable extends Error {}
 export class InvalidTransportResponse extends Error {}
@@ -33,7 +33,7 @@ export class HttpStream {
     const deadline = setTimeout(() => abort.abort(), 5_000);
     try {
       const streamSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-      const response = await fetcher(url, { ...options, signal: streamSignal }).catch(() => {
+      const response = await fetcher(url, { ...options, cache: 'no-store', signal: streamSignal }).catch(() => {
         throw new TransportUnavailable('Stream unavailable');
       });
       if (response.status === 404 || response.status === 503) throw new TransportUnavailable('Endpoint unavailable');
@@ -76,6 +76,8 @@ export class HttpStream {
     }
     this.posting = true;
     try {
+      // Chromium bypasses its CORS preflight cache for fetch's no-store mode.
+      // The server sends Cache-Control: no-store on the upload response.
       const response = await fetcher(this.url, { ...options, method: 'POST', body: new Uint8Array(packet),
         signal: AbortSignal.any([this.abort.signal, AbortSignal.timeout(5_000), ...(signal ? [signal] : [])]),
         headers: { [streamHeader]: this.token, 'Content-Type': binary } }).catch(() => {

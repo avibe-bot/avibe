@@ -182,7 +182,8 @@ try {
   const localPosts = fallback.requests.filter(({ method, loopback, status }) => method === 'POST' && loopback && status === 204);
   const localPostPreflights = fallback.requests.filter(({ preflight_method, loopback, status }) =>
     preflight_method === 'POST' && loopback && status === 204);
-  assert.ok(localPosts.length > 1 && localPostPreflights.length === 1, 'Expected loopback POSTs to reuse one preflight');
+  assert.ok(localPosts.length > 1);
+  assert.equal(localPostPreflights.length, 1, `Expected ${localPosts.length} loopback POSTs to reuse one preflight`);
   assert.equal(fallback.active.length, 0);
   assert.equal(fallback.ended.at(-1), 'device_disconnected');
   if (snapshotMode === '1') assert.deepEqual(await snapshot(localHold), { code: 'hold_inactive' });
