@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 import weakref
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from itertools import chain
 from pathlib import Path
@@ -711,10 +711,10 @@ OVERLAY_SEARCH_TOOLS: tuple[str, ...] = ("web_search", "x_search")
 IMAGE_MODEL_KINDS: tuple[str, ...] = ("api_key", "subscription")
 # What a call names itself; an image model's fixed request fields may not set them.
 IMAGE_CALL_FIELDS: frozenset[str] = frozenset({"model", "prompt", "size", "aspect_ratio", "n", "images", "stream"})
-# The protocols whose engine entries serve the images endpoints (vibey-hosted-tools.md §7.4): an image model is
-# offered, registered and called on a Source of one of them only. A Google Source registers its image models on an
-# internal OpenAI-compatible entry of the same key (vibey-gemini-native.md §3).
+# API keys use an image-only OpenAI-compatible registration. OAuth instead relies on
+# the engine's native, credential-specific inventory (CPA d2eeed23, openai_images_handlers.go).
 IMAGE_PROTOCOLS: frozenset[str] = frozenset({"openai_responses", "openai_chat", "google"})
+_SUBSCRIPTION_IMAGES = {"openai": "openai_responses", "gemini": "openai_chat", "xai": "openai_chat"}
 IMAGE_MODEL_PARAMS: tuple[str, ...] = ("images", "n", "size")
 IMAGE_SIZE_FORMS: tuple[str, ...] = ("pixels", "ratio")
 # One line in every request's tool block: bounded so a catalog line cannot grow every prompt prefix.
@@ -981,22 +981,78 @@ def executor_wire_protocol(vendor: str, protocol: str, kind: str, model_id: str)
     return "google" if hosted_tool_spec("gemini", "google", model_id, "web_search") is not None else protocol
 
 
-def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tuple[ImageModelSpec, ...]:
-    """The image models a Source of ``vendor`` and ``protocol`` may offer, in catalog order (§7.2).
+def image_key_route(vendor: str, protocol: str) -> bool:
+    return (vendor in {*_SUBSCRIPTION_IMAGES, CUSTOM_VENDOR} and protocol in IMAGE_PROTOCOLS
+            and (protocol != "google" or vendor in {"gemini", CUSTOM_VENDOR}))
 
-    A catalog vendor's every image model. A ``custom`` Source's are only those it lists (``listed``), each of the
-    vendor that claims it: nothing but the endpoint's own inventory says that it serves one.
-    """
 
-    if vendor.strip().lower() != CUSTOM_VENDOR:
-        return provider_image_models(vendor)
-    names = frozenset(listed)
-    return tuple(
-        spec
-        for name in prior_vendors(vendor, protocol)
-        for spec in provider_image_models(name)
-        if spec.id in names and prior_vendor(vendor, protocol, spec.id) == name
+def image_model_family(model_id: str) -> str | None:
+    name = model_id.rsplit("/", 1)[-1].lower()
+    if name.startswith("gpt-image-"):
+        return "openai"
+    if name.startswith("gemini-") and "-image" in name:
+        return "gemini"
+    if name.startswith("imagen-"):
+        return "imagen"
+    if name.startswith("grok-imagine-image"):
+        return "xai"
+    return None
+
+
+@functools.lru_cache(maxsize=32)
+def _image_outputs(stamp: tuple[str, int, int], ids: tuple[str, ...]) -> frozenset[str]:
+    # The optional cache is read on the resolution worker, never fetched. Exact
+    # matches only: a neighbouring chat model's input support is not evidence.
+    from vibe.models_dev_catalog import cached_models_dev_catalog, exact_models_dev_matches
+
+    try:
+        matches = exact_models_dev_matches(ids, cached_models_dev_catalog())
+        return frozenset(key for key, row in matches.items() if "image" in (row.get("output_modalities") or ()))
+    except (OSError, ValueError, TypeError, KeyError):
+        return frozenset()
+
+
+def listed_image_spec(model_id: str, family: str | None = None) -> ImageModelSpec:
+    """Request defaults for a listed id. Never copy a sibling's price or token estimate."""
+
+    if family in {"openai", "gemini"}:
+        template = next((m for m in provider_image_models(family) if image_model_family(m.id) == family), None)
+        if template is not None:
+            return replace(template, id=model_id, description=model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS],
+                           prices=(), tokens_per_image=None)
+    params = IMAGE_MODEL_PARAMS if family == "xai" else ("n", "size") if family == "imagen" else ()
+    return ImageModelSpec(
+        model_id, model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS], params, ("ratio",) if params else (),
+        kinds=IMAGE_MODEL_KINDS if family == "xai" else ("api_key",), request_json='{"response_format":"b64_json"}',
     )
+
+
+def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tuple[ImageModelSpec, ...]:
+    """Advertise only the Source's active inventory, with catalog entries first."""
+
+    from vibe.models_dev_catalog import cached_models_dev_stamp
+
+    if not image_key_route(vendor, protocol):
+        return ()
+    ids = tuple(dict.fromkeys(listed))
+    known = {m.id: m for name in _SUBSCRIPTION_IMAGES for m in provider_image_models(name) if m.id in ids}
+    stamp = cached_models_dev_stamp()
+    outputs = _image_outputs(stamp, ids) if stamp and ids else ()
+    choices = []
+    for model_id in dict.fromkeys((*known, *ids)):
+        family = image_model_family(model_id)
+        if model_id not in known and not family and model_id not in outputs:
+            continue
+        spec = known.get(model_id) or listed_image_spec(model_id, family)
+        # Antigravity's native generateContent bridge accepts image-output
+        # Gemini models (including edits), never Imagen. No generic OAuth alias.
+        if family == vendor and _SUBSCRIPTION_IMAGES.get(vendor) == protocol and "/" not in model_id:
+            if vendor == "gemini":
+                spec = replace(spec, kinds=IMAGE_MODEL_KINDS)
+        else:
+            spec = replace(spec, kinds=("api_key",))
+        choices.append(spec)
+    return tuple(choices)
 
 
 def _overlay_vendor_id(vendor: str) -> str:

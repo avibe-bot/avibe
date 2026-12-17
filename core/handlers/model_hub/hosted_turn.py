@@ -1,7 +1,7 @@
 """What a Vibey turn freezes about its hosted tools (``vibey-hosted-tools.md`` §3.4, §6).
 
 A turn's first resolution fixes which tools the turn declares, each search
-tool's executor order, and the ``image_generate`` enum. Later hops of the turn
+tool's executor order, and the ``image_generate`` inventory. Later hops of the turn
 recompute only their own facts, and the executor endpoint authorizes every
 call against the frozen set, so a settings or Source change applies from the
 next turn. ``hosted_tools`` computes it; the turn trace holds it.
@@ -39,10 +39,12 @@ class TurnHostedTools:
     tools: frozenset[str]
     # Per search tool, its effective executor order.
     executors: Mapping[str, tuple[ExecutorSlot, ...]]
-    # The image_generate enum, default first; empty when the turn has no image tool.
+    # The advertised image models, default first; empty when the turn has no image tool.
     images: tuple[ImageChoice, ...] = ()
     # None denotes the released, activation-off turn shape.
     prefer_native: bool | None = None
     # Active and no rewrite runner means the released script policy.
     source_filter: bool = False
     rewrite: RewriteRunner | None = None
+    # Explicit-only aliases stay local to the gateway, never in the tool schema.
+    image_aliases: tuple[tuple[str, str, frozenset[str]], ...] = ()

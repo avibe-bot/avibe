@@ -16,7 +16,7 @@ from dataclasses import replace
 import aiohttp
 import pytest
 
-from config.v2_config import ModelHubHostedToolConfig, ModelHubModelConfig
+from config.v2_config import ModelHubHostedToolConfig, ModelHubImageModelChoice, ModelHubModelConfig
 from core.handlers.model_hub import hosted_images as images_module
 from core.handlers.model_hub import hosted_tools as hosted_tools_module
 from core.handlers.model_hub.adapter import RawOutcomeKind
@@ -38,10 +38,15 @@ FEATURE = EvidenceFeature.hosted(IMAGE, "call")
 
 
 def _sources():
-    return [
+    sources = [
         _source(OPENAI, "OpenAI key", vendor="openai", protocol="openai_responses", model_id="gpt-6-astra"),
         _source(GEMINI, "Gemini key", vendor="gemini", protocol="openai_chat", model_id="gemini-3-flash"),
     ]
+    sources[0].models.append(ModelHubModelConfig(id="gpt-image-2", provenance="discovered"))
+    sources[1].models.extend(ModelHubModelConfig(id=name, provenance="discovered") for name in (
+        "gemini-2.5-flash-image", "gemini-3-pro-image-preview",
+    ))
+    return sources
 
 
 def _served(*images, size="1024x1024", quality="medium", usage=None, source_id=OPENAI):
@@ -76,6 +81,28 @@ async def _call(service, arguments, *, after_launch=None, raw=None, turns=1):
         return answer, offered
     finally:
         await gateway.close()
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [
+    ({}, "gpt-image-2.7"), ({"model": None}, "gpt-image-2.7"), ({"model": ""}, "gpt-image-2.7"),
+    ({"model": "gpt-image-2.6"}, "gpt-image-2.6"), ({"model": "relay/art"}, "relay/art"),
+])
+async def test_discovered_and_explicit_only_images_use_exact_inventory(tmp_path, arguments, expected):
+    """MH-HOSTED-GATEWAY-007: Settings and the turn agree; an explicit-only alias isn't advertised."""
+    source = _sources()[0]
+    source.models.extend(ModelHubModelConfig(id=name, provenance="discovered") for name in (
+        "gpt-image-2.6", "gpt-image-2.7", "relay/art",
+    ))
+    source.models.append(ModelHubModelConfig(id="gpt-image-old", provenance="discovered", retired=True))
+    service = _vibey_service(tmp_path, [source], handles=[_served(PNG)])
+    service.store.config.hosted_tools[IMAGE] = ModelHubHostedToolConfig(
+        enabled=True, default_image=ModelHubImageModelChoice(OPENAI, "gpt-image-2.7"),
+    )
+    card = next(tool for tool in service.hosted_tools_status()["hosted_tools"]["tools"] if tool["name"] == IMAGE)
+    (status, answer), [offered] = await _call(service, {**arguments, "prompt": "a lighthouse"})
+    assert offered == [row["model_id"] for row in card["models"]] == ["gpt-image-2.7", "gpt-image-2", "gpt-image-2.6"]
+    assert status == 200 and answer["execution"]["executor_origin"]["model"] == expected
+    assert service.adapter.invocations == [(OPENAI, expected, "vibey")]
 
 
 async def test_an_image_call_runs_directly_on_the_named_models_source(tmp_path):
@@ -135,7 +162,11 @@ async def test_an_image_call_its_turn_cannot_make_is_refused_unrun(tmp_path, cas
 
     model = "dall-e-3" if case == "model_outside_the_enum" else "gpt-image-2"
     (status, answer), _ = await _call(service, {"model": model, "prompt": "a cat"}, after_launch=turned_on)
-    assert (status, answer["error"]["code"]) == (409, "tool_not_enabled")
+    if case == "model_outside_the_enum":
+        assert status == 200 and answer["record"]["error_code"] == "image_model_unavailable"
+        assert "Available: gpt-image-2, gemini-2.5-flash-image, gemini-3-pro-image-preview." in answer["record"]["error"]
+    else:
+        assert (status, answer["error"]["code"]) == (409, "tool_not_enabled")
     assert service.adapter.invocations == []
 
 
@@ -240,6 +271,20 @@ async def test_only_an_upstream_refusal_of_the_model_or_endpoint_is_learned(tmp_
     }
     assert learned == refused
     assert offered[1] == [model for model in offered[0] if model not in refused]
+
+
+async def test_explicit_alias_refusal_does_not_disable_siblings_or_retry_the_alias(tmp_path):
+    """A listed chat ID can return an ambiguous 404. It is not an endpoint probe."""
+    source = _sources()[0]
+    outcome = _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=OPENAI)
+    service = _vibey_service(tmp_path, [source], handles=[InvokeHandle(outcome)])
+    args = {"model": "gpt-6-astra", "prompt": "a cat"}
+    (_, answer), offered = await _call(service, args, turns=2)
+    assert answer["record"]["status"] == "failed" and offered == [["gpt-image-2"], ["gpt-image-2"]]
+    turn = service.freeze_turn_hosted_tools(service.store.config)
+    retry = await service.run_image_tool({"arguments": args}, turn=turn)
+    assert retry["record"]["error_code"] == "image_model_unavailable"
+    assert service.adapter.invocations == [(OPENAI, "gpt-6-astra", "vibey")]
 
 
 async def test_a_custom_relay_offers_the_image_models_it_lists_until_its_endpoint_refuses_them(tmp_path):

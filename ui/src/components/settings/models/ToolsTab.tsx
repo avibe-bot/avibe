@@ -597,7 +597,15 @@ const ImageModelRow = React.memo(function ImageModelRow({
   sourceName: string;
   isDefault: boolean;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const descriptionKey = `settings.models.tools.image.description.${imageModelCopyKey(model.model_id)}`;
+  const rawDescription = i18n.exists(descriptionKey, { nsSeparator: false })
+    ? t(descriptionKey, { defaultValue: model.description, nsSeparator: false })
+    : model.description;
+  const trimmed = rawDescription.trim();
+  const redundant = trimmed.toLowerCase() === model.model_id.toLowerCase()
+    || trimmed.toLowerCase() === model.model_id.slice(0, 80).toLowerCase();
+  const description = trimmed && !redundant ? trimmed : '';
   return (
     <li className="model-hub-tool-image-row grid items-center rounded-lg border border-edge bg-surface shadow-elevation-0" data-image-model={`${model.source_id}:${model.model_id}`}>
       <span className="flex min-w-0 flex-col gap-0.5">
@@ -605,8 +613,8 @@ const ImageModelRow = React.memo(function ImageModelRow({
           <span className="truncate font-mono font-semibold text-foreground" title={model.model_id}>{model.model_id}</span>
           {isDefault && <span className="model-hub-pill model-hub-status-mint border">{t('settings.models.tools.image.defaultBadge')}</span>}
         </span>
-        {/* A shipped model has its own copy in each locale; one without (a user's own) shows the overlay's line. */}
-        <span className="model-hub-tool-note">{t(`settings.models.tools.image.description.${imageModelCopyKey(model.model_id)}`, { defaultValue: model.description })}</span>
+        {/* A shipped model has its own copy in each locale; discovered/custom models show literal fallback unless empty or equal to ID / ID[:80]. */}
+        {description && <span className="model-hub-tool-note">{description}</span>}
       </span>
       <span className="flex min-w-0 items-center gap-2">
         <SourceGlyph source={source} />

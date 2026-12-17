@@ -48,6 +48,8 @@ from vibe.backend_model_catalog import (
     bundled_provider_vendors,
     executor_wire_protocol,
     hosted_tool_spec,
+    image_key_route,
+    listed_image_spec,
     provider_image_models,
     provider_overlay_entry,
     source_executor_models,
@@ -450,32 +452,54 @@ class ImageChoices:
 
 
 def image_models_of(source: ModelHubSourceConfig) -> tuple[ImageModelSpec, ...]:
-    """The image models this Source may offer by its vendor, or on a ``custom`` Source by its listing (§7.2)."""
+    """Discover image capabilities once per inventory on the resolution worker."""
 
-    return source_image_models(source.vendor, source.protocol, (model.id for model in source.models if not model.retired))
+    if source.supply_channel != "hub" or source.protocol not in IMAGE_PROTOCOLS or not credential_eligible(source):
+        return ()
+    # OAuth inventory comes directly from CPA; a manual name cannot add a native route.
+    listed = (model.id for model in source.models if not model.retired
+              and (source.kind == "api_key" or model.provenance == "discovered"))
+    specs = source_image_models(source.vendor, source.protocol, listed)
+    if source.kind == "subscription" and source.vendor == "gemini":
+        # Unlike Google's API-key compatibility root, Antigravity accepts reference images.
+        specs = tuple(replace(spec, params=("images", "n", "size")) for spec in specs)
+    return tuple(spec for spec in specs if source.kind in spec.kinds)
 
 
-def _serves_image(source: ModelHubSourceConfig, spec: ImageModelSpec) -> bool:
-    """The image model's route was verified on this kind of credential, and the Source serves the model.
+def _image_aliases(config: ModelHubConfig, evidence: HostedEvidence) -> tuple[tuple[str, str, frozenset[str]], ...]:
+    """Freeze API-key inventory without adding chat or unclassified IDs to any prompt."""
 
-    Only a Source whose protocol's engine entry serves the images endpoints is offered one: the engine refuses the
-    rest on its own, and that refusal is never learned, so it would be offered on every turn. For the same reason a
-    model must be one of ``image_models_of`` the Source: the engine registers its image models by that same rule
-    (``source_image_models``), and a model it did not register is refused locally.
-    """
+    feature = EvidenceFeature.hosted(IMAGE_TOOL, "call")
+    aliases = []
+    for source in _vibey_order(config):
+        if source.kind != "api_key" or source.supply_channel != "hub" or not image_key_route(source.vendor, source.protocol):
+            continue
+        # Check the cheap key first: computing a wire stamp for every chat ID
+        # would scan large Source inventories once per model.
+        ids = frozenset(
+            m.id for m in source.models if not m.retired and not (
+                evidence.store.get(source.id, m.id, feature, "unsupported") and evidence.unsupported(source, m.id, feature)
+            )
+        )
+        aliases.append((source.id, identity_digest(source), ids))
+    return tuple(aliases)
 
-    return (
-        source.supply_channel == "hub"
-        and source.protocol in IMAGE_PROTOCOLS
-        and source.kind in spec.kinds
-        and credential_eligible(source)
-        and _serves(source, spec.id)
-        and any(offered.id == spec.id for offered in image_models_of(source))
-    )
+
+def image_for_call(turn: TurnHostedTools, model_id: str) -> ImageChoice | None:
+    if not model_id:
+        return turn.images[0] if turn.images else None
+    for choice in turn.images:
+        if choice.model_id == model_id:
+            return choice
+    for source_id, identity, ids in turn.image_aliases:
+        if model_id in ids:
+            spec = listed_image_spec(model_id)
+            return ImageChoice(source_id, model_id, spec.description, spec.params, spec.size_forms, spec, identity)
+    return None
 
 
 def image_choices(config: ModelHubConfig, *, evidence: HostedEvidence) -> ImageChoices:
-    """The ``image_generate`` enum (§7.2): each available image model once, the default first.
+    """The ``image_generate`` choices (§7.2): each available image model once, the default first.
 
     A pair with a current refusal is not available. An id two Sources offer is
     served by the first in Vibey's order, unless the saved default names the
@@ -487,7 +511,7 @@ def image_choices(config: ModelHubConfig, *, evidence: HostedEvidence) -> ImageC
     available: list[ImageChoice] = []
     for source in _vibey_order(config):
         for spec in image_models_of(source):
-            if not _serves_image(source, spec) or evidence.unsupported(
+            if evidence.unsupported(
                 source, spec.id, EvidenceFeature.hosted("image_generate", "call")
             ):
                 continue
@@ -514,7 +538,7 @@ def image_choices(config: ModelHubConfig, *, evidence: HostedEvidence) -> ImageC
 
 
 def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: HostedEvidence) -> ModelHubSourceConfig | None:
-    """The Source a frozen enum entry runs on, if this snapshot still admits it (§7.4): None otherwise.
+    """The Source a frozen choice runs on, if this snapshot still admits it (§7.4): None otherwise.
 
     The same Source under the same identity, still serving the model on a verified credential kind, with no
     current refusal of the pair.
@@ -524,7 +548,11 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
     if (
         source is None
         or identity_digest(source) != choice.identity
-        or not _serves_image(source, choice.spec)
+        or source.supply_channel != "hub" or not credential_eligible(source)
+        or source.kind not in choice.spec.kinds
+        or not any(m.id == choice.model_id and not m.retired and (
+            source.kind == "api_key" or m.provenance == "discovered"
+        ) for m in source.models)
         or evidence.unsupported(source, choice.model_id, EvidenceFeature.hosted("image_generate", "call"))
     ):
         return None
@@ -605,6 +633,7 @@ def freeze_turn_tools(
         # Never disable native web search just because a different tool was selected.
         prefer_native=prefer_native,
         source_filter=source_filter or rewrite is not None, rewrite=rewrite,
+        image_aliases=_image_aliases(config, evidence) if images else (),
     )
 
 
@@ -895,7 +924,7 @@ def hosted_tools_status(
             ]
             # A catalog fact, not the user's Sources: the vendors a key could add an image model from.
             entry["image_offered_by"] = sorted(
-                vendor for vendor in bundled_provider_vendors() if provider_image_models(vendor)
+                vendor for vendor in bundled_provider_vendors() if provider_image_models(vendor) or vendor == "xai"
             )
         tools.append(entry)
     return {"tools": tools}

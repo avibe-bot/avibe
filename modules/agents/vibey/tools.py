@@ -43,7 +43,7 @@ from core.agent_core.messages import (
     message_from_dict,
 )
 from core.agent_core.tools.base import CallInstance, JobHost, JobStatus, Tool, ToolContext, ToolResult, ToolSpec
-from core.agent_core.tools.hosted import MAX_IMAGES, hosted_tool_spec, image_generate_spec, size_form
+from core.agent_core.tools.hosted import MAX_IMAGES, hosted_tool_spec, image_generate_spec, image_model_names, size_form
 from core.agent_core.tools.jobs import PrunePass
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES, ImageUnreadable, read_image
 from core.agent_core.tools.truncate import format_size
@@ -192,8 +192,8 @@ class ImageGenerateTool:
     """``image_generate`` (``vibey-hosted-tools.md`` §7): one of the Turn's image models, called directly on the
     gateway's image endpoint, never through a chat model.
 
-    The Turn's first resolution freezes ``models``, the enum the spec offers (§3.4). A call that names a model outside
-    them, or an argument its model does not take, fails before anything runs; reference images are read as ``read``
+    The Turn freezes the advertised models and default (§3.4). The gateway also holds the unadvertised aliases.
+    Reference images are read as ``read``
     reads them. The images the endpoint returns are saved through the media sink, and the model reads where they are.
     """
 
@@ -209,7 +209,9 @@ class ImageGenerateTool:
 
     async def execute(self, arguments: Mapping[str, Any], ctx: ToolContext) -> ToolResult:
         model, prompt = arguments.get("model"), arguments.get("prompt")
-        hosted = await self._run(dict(arguments), ctx.cwd)
+        if model is None or model == "":
+            model = self.models.models[0].model_id
+        hosted = await self._run({**arguments, "model": model}, ctx.cwd)
         if isinstance(model, str) and model:
             # The model the call ran on, or was refused for: the call never moves to another (§7.4).
             ran = hosted.action or HostedAction("generate")
@@ -271,8 +273,7 @@ Say = Callable[..., str]
 def _image_refusal(models: ImageModels, arguments: dict[str, Any], say: Say) -> Optional[tuple[str, str]]:
     """Why the Turn's frozen image models refuse ``arguments`` before anything runs (§7.2), worded by ``say``, with the
     error code every reason Avibe writes carries, which a surface shows in its reader's language (#2589); None when
-    the call may go out. It refuses what the gateway, the execution boundary,
-    would, so a bad call costs nothing, and words the reasons the gateway also writes as the gateway does; a refusal
+    the call may go out. The gateway alone checks explicit-only aliases. A refusal
     names the models that do take the call. An empty ``images`` is no reference image, and is left out of the call."""
 
     if arguments.get("images") == []:
@@ -281,10 +282,12 @@ def _image_refusal(models: ImageModels, arguments: dict[str, Any], say: Say) -> 
     if unknown:
         return say("hostedTools.image.unknownArguments", names=", ".join(unknown)), "image_argument_invalid"
     chosen = next((model for model in models.models if model.model_id == arguments.get("model")), None)
-    if chosen is None:
-        available = ", ".join(model.model_id for model in models.models)
+    if not v2_config.is_model_hub_model_id(arguments.get("model")):
+        available = image_model_names(model.model_id for model in models.models)
         reason = say("hostedTools.image.notOffered", model=str(arguments.get("model")))
-        return f"{reason} {say('modelHub.hostedTools.imageAlternatives', models=available)}", "image_model_unavailable"
+        if available:
+            reason += " " + say("modelHub.hostedTools.imageAlternatives", models=available)
+        return reason, "image_model_unavailable"
     prompt = arguments.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return say("hostedTools.image.noPrompt"), "image_argument_invalid"
@@ -299,6 +302,9 @@ def _image_refusal(models: ImageModels, arguments: dict[str, Any], say: Say) -> 
     n = arguments.get("n", 1)
     if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_IMAGES:
         return say("hostedTools.image.badCount", max=str(MAX_IMAGES)), "image_argument_invalid"
+    # The gateway checks explicit-only IDs against the turn's Source inventory.
+    if chosen is None:
+        return None
     unsupported = _unsupported(chosen, arguments)
     if unsupported is None:
         return None
@@ -313,9 +319,9 @@ def _image_refusal(models: ImageModels, arguments: dict[str, Any], say: Say) -> 
         )
     else:
         reason = say("modelHub.hostedTools.imageParamUnsupported", model=chosen.model_id, param=unsupported)
-    takers = [model.model_id for model in models.models if _unsupported(model, arguments) is None]
+    takers = image_model_names(model.model_id for model in models.models if _unsupported(model, arguments) is None)
     if takers:
-        reason += " " + say("modelHub.hostedTools.imageParamTakers", models=", ".join(takers))
+        reason += " " + say("modelHub.hostedTools.imageParamTakers", models=takers)
     return reason, "image_param_unsupported"
 
 

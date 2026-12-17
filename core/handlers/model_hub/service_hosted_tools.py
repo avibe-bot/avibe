@@ -17,6 +17,7 @@ from config.v2_config import (
     model_hub_search_service,
 )
 from core.agent_core.messages import HostedCost
+from core.agent_core.tools.hosted import image_model_names
 from vibe.backend_model_catalog import ImageModelSpec, executor_wire_protocol
 from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
@@ -58,6 +59,7 @@ from .hosted_tools import (
     admitted_image,
     executor_vendors,
     freeze_turn_tools,
+    image_for_call,
     image_models_of,
 )
 from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
@@ -734,8 +736,8 @@ class _ModelHubHostedToolsMixin:
     async def run_image_tool(self, payload: object, *, turn: TurnHostedTools | None, language: str = "en") -> dict:
         """Run one ``image_generate`` call directly on the images endpoint of the model it names (§7.4).
 
-        ``turn`` is what the caller's live turn froze: a model outside its enum
-        is refused, unrun. There is no chain and no fallback: a failed call says
+        ``turn`` freezes both advertised choices and the inventory for explicit aliases.
+        There is no chain and no fallback: a failed call says
         which other models the turn offers, and the model may call again with
         one. The call is metered on its Source and never changes Source health.
         """
@@ -748,23 +750,27 @@ class _ModelHubHostedToolsMixin:
             call = await asyncio.to_thread(parse_image_call, payload)
         except ExecutorCallRefused as refused:
             raise ModelHubError(refused.code, status=refused.status) from None
-        choice = next((item for item in (turn.images if turn is not None else ()) if item.model_id == call.model), None)
-        if turn is None or IMAGE_TOOL not in turn.tools or choice is None:
+        if turn is None or IMAGE_TOOL not in turn.tools or not turn.images:
             raise ModelHubError("tool_not_enabled", status=409)
-        others = [item.model_id for item in turn.images if item.model_id != call.model]
+        choice = image_for_call(turn, call.model)
+        if choice is not None:
+            call = replace(call, model=choice.model_id)
+        others = image_model_names(item.model_id for item in turn.images if item.model_id != call.model)
 
         def failed(reason: Failure) -> dict:
             # The other models follow the reason in its text; its code stays its own.
             if others:
-                reason = reason.also(say("modelHub.hostedTools.imageAlternatives", models=", ".join(others)))
+                reason = reason.also(say("modelHub.hostedTools.imageAlternatives", models=others))
             return {"record": failed_record(reason)}
 
+        if choice is None:
+            return failed(Failure(say("hostedTools.image.notOffered", model=call.model), "image_model_unavailable"))
         unsupported = unsupported_argument(call, choice.spec)
         if unsupported is not None:
-            takers = [item.model_id for item in turn.images if unsupported_argument(call, item.spec) is None]
+            takers = image_model_names(item.model_id for item in turn.images if unsupported_argument(call, item.spec) is None)
             text = say("modelHub.hostedTools.imageParamUnsupported", model=call.model, param=unsupported)
             if takers:
-                text = f"{text} {say('modelHub.hostedTools.imageParamTakers', models=', '.join(takers))}"
+                text = f"{text} {say('modelHub.hostedTools.imageParamTakers', models=takers)}"
             return {"record": failed_record(Failure(text, "image_param_unsupported"))}
 
         async def admitted() -> ModelHubSourceConfig | None:
@@ -777,7 +783,9 @@ class _ModelHubHostedToolsMixin:
         if source is None:
             return failed(unavailable)
         # Its reference images become data URLs: megabytes, built off the controller loop.
-        request = ModelHubRequest(await asyncio.to_thread(image_request, call, choice.spec), protocol="openai_images")
+        request = ModelHubRequest(await asyncio.to_thread(
+            image_request, call, choice.spec, api_key=source.kind == "api_key",
+        ), protocol="openai_images")
         body = bytearray()
 
         async def feed(chunk: bytes) -> None:
@@ -812,7 +820,7 @@ class _ModelHubHostedToolsMixin:
             execution["cost"] = _cost_payload(cost)
         if result is None or result.record["status"] != "completed":
             if outcome is not None and outcome.kind is not RawOutcomeKind.SUCCESS:
-                await self._learn_image_refusal(source, call.model, outcome)
+                await self._learn_image_refusal(source, call.model, outcome, advertised=choice in turn.images)
             if failed_reason is None and result is not None:
                 failed_reason = Failure(result.record["error"], result.record.get("error_code"))
             answer = failed(failed_reason or failure(say, "modelHub.hostedTools.unreadable"))
@@ -827,7 +835,9 @@ class _ModelHubHostedToolsMixin:
             answer["generation"] = dict(result.generation)
         return answer
 
-    async def _learn_image_refusal(self, source: ModelHubSourceConfig, model_id: str, outcome: RawCallOutcome) -> None:
+    async def _learn_image_refusal(
+        self, source: ModelHubSourceConfig, model_id: str, outcome: RawCallOutcome, *, advertised: bool,
+    ) -> None:
         """The image narrow rule (§3.2): an upstream refusal of the model or of the endpoint, before any output.
 
         The engine's own refusals reach here as local failures, never as an
@@ -842,8 +852,12 @@ class _ModelHubHostedToolsMixin:
         feature = EvidenceFeature.hosted(IMAGE_TOOL, "call")
         if outcome.http_status in {400, 404} and machine_codes_name_model(outcome):
             refused = [model_id]
+        elif outcome.http_status == 404 and not advertised:
+            # A listed alias might just be a chat model. Its 404 says nothing about other IDs.
+            refused = [model_id]
         elif outcome.http_status == 404:
-            refused = [spec.id for spec in image_models_of(source) if source.kind in spec.kinds] or [model_id]
+            specs = await asyncio.to_thread(image_models_of, source)
+            refused = list(dict.fromkeys([model_id, *(spec.id for spec in specs)]))
         else:
             return
         await self.record_hosted_refusals(

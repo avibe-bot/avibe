@@ -94,6 +94,7 @@ from vibe.model_hub_runtime.installer import (
     INSTALL_RECOVERY_TIMEOUT_REASON,
     InstallClaimTransition,
 )
+from vibe.model_hub_runtime.config import image_prefix
 from vibe.model_hub_runtime.state import (
     EngineCredentialHelperUnavailableError,
     EngineStateError,
@@ -4206,6 +4207,10 @@ class CLIProxyEngineAdapter:
                         os_errno=local_os_errno(exc),
                     )
                 )
+            if getattr(request, "protocol", None) == "openai_images":
+                metadata = await run_owned_in_thread(self.state_store.credential_metadata, source.credential_ref)
+                if metadata["kind"] == "api_key":
+                    source = replace(source, prefix=image_prefix(source))
             admitted_engine_release = await run_owned_in_thread(self.engine_release)
             transport_lease = self._engine_admission.retain()
             release = self._acquire_transport(transport_lease)

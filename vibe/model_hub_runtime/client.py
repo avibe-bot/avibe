@@ -695,7 +695,7 @@ class EngineClient:
         elif request_protocol == "openai_images":
             # Reference images make an edit (vibey-hosted-tools.md §7.4). An images call is
             # always buffered, and names no stream: not every images endpoint reads one.
-            endpoint = "/v1/images/edits" if "images" in body else "/v1/images/generations"
+            endpoint = "/v1/images/edits" if "images" in body or "image" in body else "/v1/images/generations"
             body["model"] = routed_model
         else:
             endpoint = _endpoint_for_protocol(request_protocol)

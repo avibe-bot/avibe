@@ -5687,7 +5687,7 @@ async def test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and
     media = MediaSnapshots(None, tmp_path / "media") if stored else None  # type: ignore[arg-type]
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         result = await _image_tool(client, media=media).execute(
-            {"model": "gpt-image-2", "prompt": "a lighthouse"}, _tool_context(tmp_path)
+            {"prompt": "a lighthouse"}, _tool_context(tmp_path)
         )
 
     (request,) = sent
@@ -5719,8 +5719,8 @@ async def test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and
 @pytest.mark.parametrize(
     ("arguments", "error", "code", "language"),
     [
-        ({"model": "dall-e-3", "prompt": "a cat"}, "dall-e-3 is not an image model of this turn. Available: "
-         "gpt-image-2, gemini-3.1-flash-image.", "image_model_unavailable", "en"),
+        # A non-advertised ID might be a listed alias; only the gateway can decide.
+        ({"model": "relay/art", "prompt": "a cat"}, None, None, "en"),
         ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "images": ["cat.jpg"]},
          "gemini-3.1-flash-image does not take images. Models that take it: gpt-image-2.", "image_param_unsupported",
          "en"),
@@ -5958,7 +5958,10 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
     assert all(tool == image_tools[0] for tool in image_tools)
     assert len(image_tools) == (3 if (status == "failed" and stop == "stop") or stop == "refusal" else 2)
     first = image_tools[0]
-    assert first.input_schema["properties"]["model"]["enum"] == ["gpt-image-2", "gemini-3.1-flash-image"]
+    assert first.input_schema["required"] == ["prompt"]
+    model = first.input_schema["properties"]["model"]
+    assert "enum" not in model and model["type"] == "string"
+    assert "gpt-image-2" in model["description"] and "gemini-3.1-flash-image" in model["description"]
     assert harness.controller.terminals[-1]["is_error"] is not replied
     result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
     images = result.hosted.record.images

@@ -118,11 +118,8 @@ The user has an Anthropic API key, an xAI API key and an OpenAI API key, and has
     vendor's models, as far as its one protocol allows (a Responses relay runs OpenAI's and xAI's search; Claude's
     is declared on `anthropic` only, so Claude models there use the proxy function).
   - A model that no vendor claims, or that several do, takes no priors: its vendor is not guessed.
-  - Executor and image models come only from the Source's own listing. A catalog vendor's API key may be offered
-    its image models unlisted, but nothing except a relay's inventory says that it serves one.
-  - `prior_vendor` in `vibe/backend_model_catalog.py` is the one owner. `hosted_tool_spec`, the executor models, the image models, the
-    engine's image registration and the narrow rules all read through it, so what is declared, offered,
-    registered and learned stays one set.
+  - Search priors still follow `prior_vendor`. Image routes instead use the credential's own active listing, for
+    catalog and custom Sources alike, and a separate images endpoint (§7.2–7.4).
 - **Translated paths are never native.** The engine coerces web search across protocols and it worked in the spike,
   but its result shapes are hybrids (Anthropic `web_search_result_location` citations inside a Responses message),
   so they are not a contract.
@@ -730,23 +727,22 @@ E2E stay.
 
   ```json
   {"name": "image_generate",
-   "parameters": {"type": "object", "required": ["model", "prompt"], "properties": {
-     "model": {"enum": ["gpt-image-2", "gemini-2.5-flash-image", "gemini-3-pro-image-preview"],
-               "description": "gpt-image-2: … (default) · gemini-2.5-flash-image: … · gemini-3-pro-image-preview: …"},
+   "parameters": {"type": "object", "required": ["prompt"], "properties": {
+     "model": {"type": "string", "description": "Optional. Default: gpt-image-2. Other IDs: …"},
      "prompt": {"type": "string"},
      "size": {"type": "string", "description": "e.g. 1024x1024, 1536x1024; or an aspect ratio such as 16:9"},
      "images": {"type": "array", "items": {"type": "string"}, "maxItems": 4, "description": "paths of reference images to edit"},
      "n": {"type": "integer", "minimum": 1, "maximum": 4}}}}
   ```
 
-  - **The enum is the image models actually available**: the overlay's `image_models` (§3.1; on a custom Source only
-    those it lists) for each Source where `runs_on` holds for that model and no current negative `image_generate` evidence exists for the pair (§3.2: a
-    relay without the vendor's image endpoint refuses once and is then left out), deduplicated by model id (the first Source in Vibey's order serves an id that
-    two Sources offer, unless `default_model` names the other). Each entry's one-line description goes into the
-    `model` description; every line stays short, because the tool block is in every request's prefix. The default is listed first and marked "(default)"; the rest follow sorted by id. So the
-    enum is a pure function of configuration and current negative evidence, and the turn freezes it (§3.4). A
-    change (a config event, an image refusal or a clear) costs one cold prompt prefix on the next turn, as §3.5 says
-    for search.
+  - **The default and the full list** (2026-12-17). Settings → Models → Tools and the gateway use the same
+    choices. A Source must actually list the non-retired ID. Refresh its inventory if an expected model is absent.
+    Match GPT Image, Gemini Image, Imagen and Grok Imagine Image families, or an exact cached models.dev match
+    declaring image **output**. Known models keep their metadata. Siblings inherit wire parameters but not pricing.
+    Current refusals remove a pair. The saved Source/model wins, otherwise the same model on another Source,
+    then the first available model in Vibey's Source order (catalog entries first). The rest follow by ID.
+    A turn freezes these choices; only a bounded sample goes into the prompt. Omission, null or an empty model
+    uses the default. An explicit ID never falls back to a different model.
   - **Common parameters only.** `prompt`, `size` (a size or an aspect ratio, mapped per endpoint), `images`
     (reference images for an edit) and `n`. The overlay's `params` say which of `size`, `images` and `n` each model
     takes, and `size_forms` which forms of `size` it accepts (`pixels`, `ratio`, or both); the gateway maps the given
@@ -784,7 +780,7 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
 - **Never through a chat model.** Vibey never declares a hosted image tool on a chat request; v1's native
   `image_generation` declaration, its partial images and its 32 MiB line cap are removed (§11).
 - **Endpoint:** the same executor endpoint, `POST {base_url}/hosted-tools/image_generate`, with `{"arguments":
-  {model, prompt, size?, images?, n?}}`. Vibey reads each reference image itself, exactly as `read` resolves a path
+  {model?, prompt, size?, images?, n?}}`. Vibey reads each reference image itself, exactly as `read` resolves a path
   (relative to the session's cwd, under the same file permissions) and with its checks (a supported image type,
   within `read`'s inline limit), and sends the bytes base64 in `images`. A path the agent could not `read` is
   refused before any call, with a `failed` record whose error names the path.
@@ -796,20 +792,15 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
   ratio, and each reference image as a `data:` URL. An API-key Source's engine entry registers its vendor's image
   models, and an OpenAI-compatible entry flags each with the engine's per-model `image: true`, without which the
   engine's images handler refuses a non-GPT-Image name.
-- **What was verified** (gateway lane, 2026-10-15, the pinned engine v8.0.23-3 against a stub upstream,
-  `tests/e2e/test_model_hub_images.py`):
-  - **An OpenAI API key** (`gpt-image-2`): generations and edits reach `{base}/images/generations|edits` with the
-    body unchanged but for the bare model id, and the answer comes back byte for byte. The engine serves it through
-    its Codex executor's direct Image API path.
-  - **A Gemini API key** (`gemini-2.5-flash-image`, `gemini-3-pro-image-preview`): the flagged entry reaches
-    Google's OpenAI-compatible `images/generations`, the only image path Google documents on that layer (its chat
-    route does not return images for these models). No reference images: Google documents generation only.
-    Since contract v22 the key speaks Gemini natively, and its image models stay on this path through an internal
-    OpenAI-compatible entry of the same key and prefix (`vibey-gemini-native.md` §3).
-  - **xAI grok-imagine is not reachable**: the engine's images handler accepts an xAI image model only under an
-    empty, `xai` or `grok` prefix and then routes the bare id, which `force-model-prefix` never registers (unchanged
-    in v8.0.28). That 400 is the engine's own refusal, recognized as local, never learned. xAI ships with no image
-    models until the engine or the xAI rendering changes.
+- **Routing contract** (CPA `d2eeed23`, `tests/e2e/test_model_hub_images.py`):
+  - API keys on OpenAI Chat/Responses use a private, per-key OpenAI-compatible images prefix. Native Google
+    keys use the same mechanism at `/v1beta/openai`. These entries flag every listed ID, not route-only targets;
+    chat entries and credential ownership do not change. The reload barrier checks both sets of names.
+  - Codex, Antigravity and xAI subscriptions use their native credential registries. The pinned handler recognizes
+    the registered GPT Image and Grok Imagine Image IDs and image-output Gemini generateContent models, not
+    Imagen on Antigravity. On subscriptions an upstream release also needs engine support. Local admission
+    does not guarantee entitlement, quota, or upstream acceptance.
+  - Historical end-to-end check:
   - **A Codex (ChatGPT) subscription** (`gpt-image-2`): the engine runs it through the same direct Image API
     function against `https://chatgpt.com/backend-api/codex`, a host no stub can stand in for (an OAuth auth file
     takes no base URL), so no hermetic E2E verifies it. One real call with the owner's approval verified it on
@@ -817,17 +808,12 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
     one the gateway sends. It returned one `b64_json` image with HTTP 200, plus `usage` with 515 output image
     tokens, and no refusal. Its cost reads as `included`, as for every monthly Source. The subscription path
     ignored `output_format`, `output_compression` and `size`: it answered with a PNG at 1254×1254 and `quality: low`.
-    The result reader takes any supported image type, and the size an answer reports is the size recorded. So
-    `gpt-image-2` lists both credential kinds. The overlay's other image models stay `api_key` only until a call
-    verifies them.
-- **Route verification is the implementation's job, not the user's.** A model whose route is not verified ships
-  without an overlay entry, or without the credential kind it was not verified on, so it is never offered and the
-  UI never needs an "unverified" tag.
-- **Authorized by the turn's enum.** The gateway resolves the Source from the turn's frozen `image_generate` enum
-  (§3.4): a model outside it is 409 `tool_not_enabled`, and the chosen (Source, model) is admitted on the final
-  snapshot (`runs_on`, identity, and no current refusal: a pair refused earlier in the turn fails locally with
-  `image_model_unavailable` while the declared enum stays frozen). So a caller cannot bill an image model or Source
-  the turn was not offered.
+    The result reader takes any supported image type, and the size an answer reports is the size recorded.
+- **Authorization.** A disabled or absent tool returns 409. For an enabled tool the gateway accepts an advertised
+  choice or an exact API-key inventory ID, including a relay alias (prompt only for unknown capabilities).
+  It checks the frozen inventory, then the current Source identity, listing, and refusal evidence again at dispatch.
+  An unlisted or unavailable ID returns `image_model_unavailable` with alternatives. A 404 for an unknown alias
+  is not evidence against other models.
 - **Bounds.** The endpoint's 1 MiB request bound becomes per tool: `image_generate` allows its reference images,
   at most 4, each within `read`'s inline limit, plus 1 MiB; the size check stays before parsing and the JSON parse
   stays off the loop. `n` is at most 4, and decoded bytes are capped per image and per call as the executor caps

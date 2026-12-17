@@ -163,7 +163,11 @@ def test_google_source_roundtrips_and_uses_native_engine_registration(tmp_path, 
         "base-url": "https://upstream.invalid/proxy",
         "models": [{"name": "gemini-fixture", "alias": "gemini-fixture", "display-name": "gemini-fixture #0"}],
     }]
-    assert "openai-compatibility" not in rendered
+    [images] = rendered["openai-compatibility"]
+    assert images["prefix"] == "google-fixture-images"
+    assert images["base-url"] == "https://upstream.invalid/proxy/v1beta/openai"
+    assert images["models"] == [{"name": "gemini-fixture", "alias": "gemini-fixture",
+                                  "display-name": "gemini-fixture #0", "image": True}]
 
 
 @pytest.mark.parametrize("vendor", ["relay-x", "openai"])
