@@ -7,10 +7,12 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import logging
 import secrets
+from sqlite3 import Error as SQLiteError
 import time
 
 from anyio import CancelScope
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from config.v2_config import V2Config
 from core.browser_channel_contract import TICKET_TTL, Click, SnapshotResult
@@ -44,13 +46,19 @@ class ReplyWait:
     deadline: datetime
 
 
+ACCOUNT_IDLE_MAX_AGE = 60.0
+ACCOUNT_IDLE_RECHECK_LEAD = 10.0
+ACCOUNT_ACTIVE_MAX_AGE = 20.0
+ACCOUNT_OPERATION_MAX_AGE = 10.0
+
+
 @dataclass(frozen=True)
 class AccountGrant:
     binding_id: str
     key_version: int
     session_id: str
     authority: AuthorizationContext
-    expires_at: float
+    checked_at: float  # Monotonic start of the last successful service check.
 
 
 @dataclass(frozen=True)
@@ -89,6 +97,9 @@ class Connection:
     dropped: int = 0
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     terminal_code: str | None = None
+    pending_offers: dict[str, int] = field(default_factory=dict, repr=False)
+    account_changed: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    account_refresh: asyncio.Task[None] | None = field(default=None, repr=False)
 
 
 class BrowserChannel:
@@ -120,37 +131,88 @@ class BrowserChannel:
             return ticket
 
     async def supervise_account(self, connection: Connection) -> None:
+        while self._account_connection_live(connection) and (grant := connection.admission.account) is not None:
+            connection.account_changed.clear()
+            due = grant.checked_at + _account_recheck_interval(connection)
+            delay = due - time.monotonic()
+            if delay > 0:
+                try:
+                    await asyncio.wait_for(connection.account_changed.wait(), delay)
+                    continue
+                except asyncio.TimeoutError:
+                    continue
+            try:
+                await self._refresh_account(connection, grant)
+            except MobileError:
+                return
+
+    def _account_connection_live(self, connection: Connection) -> bool:
+        return (self._connections.get(connection.id) is connection
+                and not connection.closed.is_set() and connection.terminal_code is None)
+
+    async def _fresh_account_for_operation(self, connection: Connection) -> bool:
+        if (grant := connection.admission.account) is None:
+            return False
+        if not self._account_connection_live(connection):
+            raise MobileError(connection.terminal_code or "browser_offline", 409)
+        if not _account_expired(connection.admission):
+            return False
+        await self._refresh_account(connection, grant)
+        return True
+
+    async def _refresh_account(self, connection: Connection, grant: AccountGrant) -> None:
+        if not self._account_connection_live(connection):
+            raise MobileError(connection.terminal_code or "browser_offline", 409)
+        if connection.admission.account is not grant:
+            return
+        task = connection.account_refresh
+        if task is None or task.done():
+            task = connection.account_refresh = asyncio.create_task(self._run_account_refresh(connection, grant))
+        # A cancelled CLI or stream consumer cannot cancel a shared check.
+        await asyncio.shield(task)
+        if not self._account_connection_live(connection):
+            code = connection.terminal_code or "browser_offline"
+            raise MobileError(code, {"invalid_link": 403, "authorization_unavailable": 503}.get(code, 409))
+
+    async def _run_account_refresh(self, connection: Connection, grant: AccountGrant) -> None:
         from core.handlers.browser_account_channel import refresh_browser_account, revoke_browser_link
 
-        while (grant := connection.admission.account) is not None:
-            await asyncio.sleep(max(0, grant.expires_at - time.monotonic() - ACCOUNT_RECHECK_LEAD))
-            if connection.closed.is_set():
+        admission = connection.admission
+        checked_at = time.monotonic()
+        try:
+            authority = await asyncio.wait_for(
+                asyncio.to_thread(
+                    refresh_browser_account, admission, grant.binding_id, grant.key_version, grant.session_id,
+                ),
+                timeout=ACCOUNT_REFRESH_TIMEOUT,
+            )
+            if authority is not None:
+                await asyncio.to_thread(_require_connection, admission, allow_expired_account=True)
+        except Exception:
+            # No late network result can publish after the total timeout.
+            authority, code = None, "authorization_unavailable"
+        else:
+            code = "invalid_link" if authority is None else None
+
+        async with self._lock:
+            if not self._account_connection_live(connection) or connection.admission is not admission:
                 return
-            checked_at = time.monotonic()
-            try:
-                authority = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        refresh_browser_account, connection.admission, grant.binding_id, grant.key_version,
-                        grant.session_id,
-                    ),
-                    timeout=ACCOUNT_REFRESH_TIMEOUT,
-                )
-                if authority is None:
-                    await _write(revoke_browser_link, connection.admission)
-                    raise MobileError("invalid_link", 403)
-                await asyncio.to_thread(_require_connection, connection.admission, allow_expired_account=True)
-            except Exception as error:
-                # Do not expose an authority response or bearer in a log.
-                connection.terminal_code = ("invalid_link" if isinstance(error, MobileError)
-                                            and error.code == "invalid_link" else "authorization_unavailable")
-                await self.detach(connection)
+            if code == "invalid_link":
+                try:
+                    await _write(revoke_browser_link, admission)
+                except (OSError, SQLAlchemyError, SQLiteError):
+                    code = "authorization_unavailable"
+            if code is not None:
+                connection.terminal_code = code
+                if code == "invalid_link":
+                    self._end_revoked_hold(connection)
+                try:
+                    await self._detach_locked(connection)
+                except (OSError, SQLAlchemyError, SQLiteError):
+                    logger.warning("Browser request cleanup failed after authorization check")
                 return
-            async with self._lock:
-                if self._connections.get(connection.id) is not connection:
-                    return
-                connection.admission = replace(
-                    connection.admission, account=replace(grant, authority=authority, expires_at=checked_at + 10),
-                )
+            connection.admission = replace(admission, account=replace(grant, authority=authority, checked_at=checked_at))
+            connection.account_changed.set()
 
     async def revoke_account(self, connection_id: str) -> None:
         from core.handlers.browser_account_channel import revoke_browser_link
@@ -160,13 +222,18 @@ class BrowserChannel:
             if connection is None or connection.admission.account is None:
                 raise MobileError("invalid_link", 403)
             await _write(revoke_browser_link, connection.admission)
+            connection.terminal_code = "invalid_link"
+            connection.account_changed.set()
             # The stream sends its encrypted acknowledgement and then detaches.
             # The revoked registry row already stops new handovers and clicks.
-            if connection.hold is not None:
-                link = connection.admission.link
-                self.holds.end_device(
-                    connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch, reason="device_removed",
-                )
+            self._end_revoked_hold(connection)
+
+    def _end_revoked_hold(self, connection: Connection) -> None:
+        if connection.hold is not None:
+            link = connection.admission.link
+            self.holds.end_device(
+                connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch, reason="device_removed",
+            )
 
     async def take_back(self, connection_id: str, hold_id: str, reason: str) -> None:
         async with self._lock:
@@ -209,6 +276,8 @@ class BrowserChannel:
         link = connection.admission.link
         self._by_device.pop(link.device_id, None)
         connection.closed.set()
+        connection.account_changed.set()
+        connection.pending_offers.clear()
         _cancel_snapshot(connection, "hold_inactive")
         if connection.hold is not None:
             self.holds.end_device(connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch,
@@ -228,6 +297,7 @@ class BrowserChannel:
         except asyncio.QueueFull:
             connection.dropped += 1
             connection.closed.set()
+            connection.account_changed.set()
             _cancel_snapshot(connection, "hold_inactive")
 
     def _hold_ended(self, event: BrowserHoldEnd) -> None:
@@ -250,13 +320,19 @@ class BrowserChannel:
         connection.hold = connection.member = connection.request_id = None
         _clear_wait(connection)
         self._send(connection, {"type": "hold.ended", "hold_id": event.hold_id, "reason": event.reason})
+        connection.account_changed.set()
 
     async def create(self, caller: CallerContext, device_id: str) -> dict:
         chain = _chain(caller)
+        connection = self._by_device.get(device_id)
+        if connection is None or connection.closed.is_set():
+            raise MobileError("browser_offline", 409)
+        refreshed = await self._fresh_account_for_operation(connection)
         async with self._lock:
-            connection = self._by_device.get(device_id)
-            if connection is None or connection.closed.is_set():
+            if self._by_device.get(device_id) is not connection or connection.closed.is_set():
                 raise MobileError("browser_offline", 409)
+            if refreshed and not self._receiving_turn_live(caller.session_id, chain):
+                raise MobileError("active_turn_required", 409)
             request_id = "bhreq_" + secrets.token_hex(16)
             values = dict(id=request_id, connection_id=connection.id, device_id=device_id,
                           account_id=connection.admission.link.account_id, session_id=caller.session_id,
@@ -264,6 +340,9 @@ class BrowserChannel:
             await _write(_store_offer, connection.admission, caller, values)
             self.holds.register_handover(request_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
             self._pending.setdefault((caller.session_id, chain), set()).add(request_id)
+            if connection.admission.account is not None:
+                connection.pending_offers[request_id] = values["expires_at"]
+                connection.account_changed.set()
             # Keep the queue free of titles. Check access again at frame delivery.
             self._send(connection, {"type": "handover.offer", "request_id": request_id})
             return {"request_id": request_id, "expires_at": values["expires_at"]}
@@ -277,9 +356,10 @@ class BrowserChannel:
             connection = next((c for c in self._by_device.values() if c.hold and c.hold.id == hold_id), None)
             if connection is None:
                 raise MobileError("hold_inactive", 409)
-            self._authorize_snapshot(connection, hold_id, caller.session_id, chain)
+            self._authorize_snapshot(connection, hold_id, caller.session_id, chain, require_fresh=False)
             admission = connection.admission
             _require_offer_account(admission, caller, admission.account.authority.instance_kind)
+        await self._fresh_account_for_operation(connection)
         await asyncio.to_thread(_require_connection, admission, allow_expired_account=True)
         loop = asyncio.get_running_loop()
         async with self._lock:
@@ -322,7 +402,9 @@ class BrowserChannel:
                 connection.snapshot = None
             pending.result.cancel()
 
-    def _authorize_snapshot(self, connection: Connection, hold_id: str, session_id: str, chain: str) -> None:
+    def _authorize_snapshot(
+        self, connection: Connection, hold_id: str, session_id: str, chain: str, *, require_fresh: bool = True,
+    ) -> None:
         if (connection.closed.is_set() or connection.hold is None or connection.hold.id != hold_id
                 or connection.member != chain):
             raise MobileError("hold_inactive", 409)
@@ -336,7 +418,9 @@ class BrowserChannel:
             raise MobileError("active_turn_required", 409)
         if connection.wait is not None:
             raise MobileError("user_turn", 409)
-        if _account_expired(connection.admission):
+        if connection.terminal_code is not None:
+            raise MobileError(connection.terminal_code, 409)
+        if require_fresh and _account_expired(connection.admission):
             raise MobileError("authorization_unavailable", 503)
 
     def snapshot_frame(self, connection: Connection, frame: dict) -> dict | None:
@@ -378,6 +462,7 @@ class BrowserChannel:
         self.holds.cancel_handover(request_id)
         connection = self._connections.get(connection_id)
         if connection is not None:
+            self._forget_offer(connection, request_id)
             self._send(connection, {"type": "handover.cancelled", "request_id": request_id})
 
     async def status(self, caller: CallerContext, request_id: str) -> dict:
@@ -395,10 +480,16 @@ class BrowserChannel:
             return result
 
     async def click(self, connection_id: str, click: Click) -> dict:
+        connection = self._connections.get(connection_id)
+        result = {"type": "handover.result", "request_id": click.request_id}
+        if connection is None or connection.closed.is_set():
+            return {**result, "code": "browser_offline"}
+        try:
+            await self._fresh_account_for_operation(connection)
+        except MobileError as error:
+            return {**result, "code": error.code}
         async with self._lock:
-            connection = self._connections.get(connection_id)
-            result = {"type": "handover.result", "request_id": click.request_id}
-            if connection is None or connection.closed.is_set():
+            if self._connections.get(connection_id) is not connection or connection.closed.is_set():
                 return {**result, "code": "browser_offline"}
             try:
                 code, hold, request_chain = await _write(self._settle, connection, click)
@@ -406,12 +497,19 @@ class BrowserChannel:
                 code, hold, request_chain = error.code, None, None
             if request_chain:
                 self._forget_pending(*request_chain, click.request_id)
+                self._forget_offer(connection, click.request_id)
             if hold is None:
                 return {**result, "code": code}
             connection.hold = hold
             connection.request_id = click.request_id
             connection.member = hold.root_run_chain_id
+            connection.account_changed.set()
             return {**result, "code": code, "hold_id": hold.id}
+
+    @staticmethod
+    def _forget_offer(connection: Connection, request_id: str) -> None:
+        if connection.pending_offers.pop(request_id, None) is not None:
+            connection.account_changed.set()
 
     def _settle(self, connection: Connection, click: Click):
         hold = None
@@ -669,8 +767,18 @@ def _touch_link(db, admission, now):
     ).values(last_seen=now))
 
 
-def _account_expired(admission: Admission) -> bool:
-    return admission.account is not None and time.monotonic() >= admission.account.expires_at
+def _account_recheck_interval(connection: Connection) -> float:
+    now = time.time()
+    for request_id, expires_at in list(connection.pending_offers.items()):
+        if expires_at <= now:
+            del connection.pending_offers[request_id]
+    if connection.hold is not None or connection.pending_offers:
+        return ACCOUNT_ACTIVE_MAX_AGE - ACCOUNT_RECHECK_LEAD
+    return ACCOUNT_IDLE_MAX_AGE - ACCOUNT_IDLE_RECHECK_LEAD
+
+
+def _account_expired(admission: Admission, max_age: float = ACCOUNT_OPERATION_MAX_AGE) -> bool:
+    return admission.account is not None and time.monotonic() - admission.account.checked_at >= max_age
 
 
 def _link_change(db, admission, config, now, *, allow_expired_account=False):
@@ -758,7 +866,8 @@ def _offer_frame(connection, request_id):
                 or request["expires_at"] <= now):
             return None
         config = V2Config.load()
-        if _link_change(db, connection.admission, config, now):
+        if (_account_expired(connection.admission, ACCOUNT_ACTIVE_MAX_AGE)
+                or _link_change(db, connection.admission, config, now, allow_expired_account=True)):
             return None
         frame = {"type": "handover.offer", "request_id": request_id, "target": request["target"],
                  "expires_at": request["expires_at"], "instance_name": request["instance_name"]}

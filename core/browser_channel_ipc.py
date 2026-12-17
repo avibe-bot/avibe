@@ -184,7 +184,7 @@ async def _account_admission(service, envelopes, operation, data):
     admission = replace(
         result.admission,
         account=AccountGrant(
-            registration.binding_id, registration.key_version, result.account_session_id, result.authority, checked_at + 10,
+            registration.binding_id, registration.key_version, result.account_session_id, result.authority, checked_at,
         ),
     )
     return {"ticket": await service.issue_admission_ticket(admission)}
