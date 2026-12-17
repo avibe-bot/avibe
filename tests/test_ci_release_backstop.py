@@ -799,15 +799,42 @@ def test_stage1_line_round_trips_through_stage2() -> None:
 
 
 @pytest.mark.parametrize("args", [
-    ["--tag", "v3.2.14"], ["--tag", RC_TAG], ["--tag", RC_TAG, "--unverified-from-notes"],
+    ["--tag", "direct-transport-v1.2.3-1"], ["--tag", RC_TAG, "--rc-pull-request-gate"],
     ["--source-sha", SOURCE_SHA, "--unpublished-tag", "v3.2.14"],
 ])
-def test_ancestor_opt_in_refuses_real_tags_and_stable_dry_runs(args, monkeypatch, capsys) -> None:
+def test_ancestor_opt_in_refuses_unrelated_tags_legacy_pr_gate_and_stable_dry_runs(args, monkeypatch, capsys) -> None:
     api = FakeApi(runs=[], jobs={})
     monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
     assert gate.main([*args, "--allow-ancestor"]) == 1
     assert "--allow-ancestor" in capsys.readouterr().err
     assert not api.calls
+
+
+@pytest.mark.parametrize(("expected", "live_sha"), [("", SOURCE_SHA), (HEAD_SHA, SOURCE_SHA), (SOURCE_SHA, HEAD_SHA)])
+def test_publish_recheck_refuses_missing_or_changed_source_even_with_green_proof(expected, live_sha, monkeypatch, tmp_path) -> None:
+    api = FakeApi(runs=[_run()], jobs={1: _green_jobs()})
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    args = ["--tag", TAG, "--allow-ancestor", "--expected-source-sha"]
+    with monkeypatch.context() as moved:
+        moved.setattr(gate, "resolve_tag_sha", Mock(side_effect=[SOURCE_SHA, live_sha]))
+        assert gate.main([*args, expected]) == 1
+    assert not output.exists()
+    assert gate.main([*args, SOURCE_SHA]) == 0
+
+
+def test_stage2_passes_ancestor_policy_through_notes_override(monkeypatch, tmp_path) -> None:
+    api = NotesApi(body=f"{LINE}\n{_marker()}", **_red())
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    verify = Mock(wraps=gate._prove_ios_for_commit)
+    monkeypatch.setattr(gate, "_prove_ios_for_commit", verify)
+    args = ["--tag", RC_TAG, "--unverified-from-notes"]
+    assert gate.main(args) == 0
+    assert verify.call_args.kwargs["allow_ancestor"] is False
+    assert gate.main([*args, "--allow-ancestor"]) == 0
+    assert verify.call_args.kwargs["allow_ancestor"] is True
 
 
 @pytest.mark.parametrize("proof_mode", ["exact", "ancestor"])

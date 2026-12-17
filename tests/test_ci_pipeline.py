@@ -590,6 +590,71 @@ def test_browser_lanes_check_out_exactly_the_paths_the_classifier_treats_as_thei
     assert sources and all(in_browser_checkout(source) for source in sources), sources
 
 
+def test_ios_ancestor_opt_in_is_confined_to_trusted_publishers() -> None:
+    workflows = ROOT / ".github/workflows"
+    trusted = {"release_ai.yml", "publish.yml", "desktop-release.yml"}
+    for path in workflows.glob("*.y*ml"):
+        text = path.read_text()
+        assert ("--allow-ancestor" in text) == (path.name in trusted), path
+        if path.name not in trusted:
+            continue
+        workflow = yaml.safe_load(text)
+        assert set(workflow[True]) <= {"push", "workflow_dispatch"}
+        assert "branches" not in workflow[True].get("push", {})
+        assert not re.search(r"allow[-_]ancestor", text.replace("--allow-ancestor", ""), re.I)
+        job = workflow["jobs"]["release-backstop"]
+        for key in ("ios_gate_proof_mode", "ios_gate_proof_sha"):
+            assert job["outputs"][key] == "${{ steps.verify.outputs." + key + " }}"
+        checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+        verify = next(s for s in job["steps"] if s.get("id") == "verify")
+        commands = [line for line in verify["run"].splitlines() if "ci_release_backstop.py" in line]
+        assert len(commands) == (2 if path.name == "release_ai.yml" else 1)
+        assert all(shlex.split(line)[-1] == "--allow-ancestor" for line in commands)
+
+
+@pytest.mark.parametrize(("workflow", "job_name", "publish"), [
+    ("release_ai.yml", "release", "gh release upload"),
+    ("release_ai.yml", "release", "github_release.py finalize"),
+    ("release_ai.yml", "release", "Update official release notes"),
+    ("publish.yml", "build", "gh release upload"),
+    ("publish.yml", "finalize-github-release", "github_release.py finalize"),
+    ("publish.yml", "publish-avibe-os", "pypa/gh-action-pypi-publish@"),
+    ("publish.yml", "publish-vibe-remote", "pypa/gh-action-pypi-publish@"),
+    ("desktop-release.yml", "stage-desktop", "desktop_release.py stage"),
+    ("desktop-release.yml", "announce-stable", "github_release.py announce"),
+])
+def test_ios_proof_rechecked_at_each_publication(workflow, job_name, publish) -> None:
+    # Exercise the resolved YAML (including aliases), not just a flag somewhere in the file.
+    jobs = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"]
+    job = jobs[job_name]
+    assert job["permissions"]["actions"] in {"read", "write"}
+    assert job["permissions"]["contents"] in {"read", "write"}
+    steps = job["steps"]
+    index, = [i for i, s in enumerate(steps) if any(publish in s.get(k, "") for k in ("uses", "run", "name"))]
+    # Stable notes skip the RC-only upload and finalization steps.
+    preceding = [s for s in steps[:index] if not (publish == "Update official release notes" and
+                                                 s.get("if") == "startsWith(steps.tag.outputs.tag, 'gh-v')")]
+    gate = preceding[-1]
+    assert not gate.get("continue-on-error") and gate.get("if") in (None, steps[index].get("if"))
+    checkout = next(s for s in reversed(preceding) if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
+    assert checkout["with"]["persist-credentials"] is False
+    assert checkout["with"]["path"] == gate["working-directory"]
+    assert {"scripts", "ios/scripts"} <= set(checkout["with"]["sparse-checkout"].split())
+    env = gate["env"]
+    desktop = workflow == "desktop-release.yml"
+    assert env["GH_TOKEN"] == "${{ github.token }}"
+    assert env["RELEASE_TAG"] == ("${{ inputs.tag }}" if desktop else "${{ needs.release-backstop.outputs.tag }}")
+    source = "resolve-desktop-release" if desktop else "release-backstop"
+    assert source in job["needs"] and env["SOURCE_SHA"] == "${{ needs." + source + ".outputs.source_sha }}"
+    args = shlex.split(gate["run"])
+    assert args[args.index("scripts/ci_release_backstop.py") + 1:] == [
+        "--repository", "$GITHUB_REPOSITORY", "--tag", "$RELEASE_TAG",
+        *(["--unverified-from-notes"] if desktop else []), "--allow-ancestor", "--expected-source-sha", "$SOURCE_SHA",
+    ]
+
+
 def test_ios_mobile_captures_are_on_demand_and_bound_to_the_real_merged_bundle() -> None:
     # The dispatch/asset-path contract is the owning boundary: a static fixture
     # or an automatic PR trigger would silently mislabel expensive final captures.

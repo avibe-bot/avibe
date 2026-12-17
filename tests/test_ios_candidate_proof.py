@@ -2157,7 +2157,7 @@ def test_exact_sha_proof_always_takes_priority_over_ancestor_and_allow_ancestor_
         ios_proof.prove_ios_candidate(anc_only_api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=False, now_utc=NOW_UTC)
 
 
-def test_ancestor_requires_explicit_opt_in_at_both_boundaries(monkeypatch, tmp_path) -> None:
+def test_ancestor_requires_explicit_opt_in_at_both_boundaries(monkeypatch, tmp_path, capsys) -> None:
     # Previously both consumers silently accepted the only available (ancestor) proof.
     class Clock(datetime):
         @classmethod
@@ -2179,8 +2179,14 @@ def test_ancestor_requires_explicit_opt_in_at_both_boundaries(monkeypatch, tmp_p
     monkeypatch.setenv("ALLOW_ANCESTOR", "true")
     args = ["--source-sha", SOURCE_SHA]
     assert backstop.main(args) == 1
-    for tag in ("v3.2.14", "gh-v3.2.14rc2"):
+    for tag in ("v3.2.14", "v3.2.14rc1", "gh-v3.2.14rc2"):
+        with pytest.raises(backstop.ReleaseBackstopError, match="exact source SHA"):
+            backstop.prove_release(api, tag=tag)
         assert backstop.main(["--tag", tag]) == 1
+        assert backstop.main(["--tag", tag, "--allow-ancestor"]) == 0
+    publish = ["--tag", "gh-v3.2.14rc2", "--allow-ancestor", "--expected-source-sha", SOURCE_SHA]
+    assert backstop.main([*publish, "--unverified-from-notes"]) == 0
+    assert backstop.main([*publish, "--unverified-job", "windows", "--unverified-reason", "queued", "--unverified-go", "go"]) == 0
     assert backstop.main([*args, "--allow-ancestor"]) == 0
     optional = api.get_optional
 
@@ -2194,6 +2200,12 @@ def test_ancestor_requires_explicit_opt_in_at_both_boundaries(monkeypatch, tmp_p
     assert backstop.main(dry_run) == 1
     assert backstop.main([*dry_run, "--allow-ancestor"]) == 0
     assert "ios_gate_proof_mode=ancestor" in (tmp_path / "outputs").read_text()
+
+    # A second CLI invocation must see failures that appeared while assets were building.
+    red = _rc_run(850, head_sha=SOURCE_SHA, display_title=ios_proof.expected_rc_run_name(SOURCE_SHA), conclusion="failure")
+    api = _make_ancestor_api(extra_runs=[red])
+    assert backstop.main(publish) == 1
+    assert "run 850 attempt 1 (failure)" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("sha", [SOURCE_SHA, MID_SHA, ANCESTOR_SHA])

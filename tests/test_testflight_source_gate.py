@@ -482,6 +482,10 @@ def test_main_writes_the_proven_sha_for_the_build_job_and_fails_closed(tmp_path,
 
 
 def test_testflight_source_gate_enforces_exact_sha_only_never_ancestor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ALLOW_ANCESTOR", "true")
+    with pytest.raises(SystemExit) as rejected:
+        gate.main(["--source-sha", SHA, "--allow-ancestor"])
+    assert rejected.value.code == 2
     seen_kwargs: list[dict[str, Any]] = []
     real_prove = ios_proof.prove_ios_candidate
 
