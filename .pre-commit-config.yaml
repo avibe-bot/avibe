@@ -4,3 +4,11 @@ repos:
     hooks:
       - id: ruff
         args: ["--config=pyproject.toml"]
+  - repo: local
+    hooks:
+      - id: sqlite-result-lifetime
+        name: Check SQLite result lifetime
+        language: python
+        entry: python scripts/check_sqlite_results.py
+        files: ^(core|storage)/.*\.py$
+        require_serial: true

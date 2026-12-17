@@ -1122,25 +1122,21 @@ class VibeyAgent(BaseAgent):
     async def reconcile_steer_attempt(self, request: SteerReconcileRequest, target: Any) -> SteerResult:
         """Evidence about a prior steer attempt, as the Codex and OpenCode reconcilers give it.
 
-        ACCEPTED when its row was consumed or the live run accepted it; UNKNOWN only
-        while this instance has the attempt's live call in flight (that call owns the
-        receipt); otherwise NOT_ACTIVE. An outstanding negative and a later live
-        admission serialize on the same durable attempt: only one can win.
+        A native id is published inside _held, after it installs the run and
+        before it clears it on exit. Only that exit (or a previous instance),
+        not absence from the adapter's set of calls, proves the run ended.
         """
         message_id, _ = await asyncio.to_thread(self._attempt_leader, request.attempt_id)
         if message_id is not None and await asyncio.to_thread(self._consumed, message_id):
             return steer_result(SteerOutcome.ACCEPTED, turn_id=request.expected_logical_turn_id)
         run = self._run_for(request.target_session_id, request.expected_logical_turn_id)
-        if (
-            run is not None
-            and run.native_turn_id == request.expected_native_turn_id
-            and request.attempt_id in run.accepted_steers
-        ):
-            # The accepted steer is still queued in the live run that owns it.
-            return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
+        if run is not None and run.native_turn_id == request.expected_native_turn_id:
+            if request.attempt_id in run.accepted_steers:
+                return steer_result(SteerOutcome.ACCEPTED, turn_id=run.turn_id)
+            return steer_result(SteerOutcome.UNKNOWN, reason="turn_running")
         if request.attempt_id in self._steering:
             return steer_result(SteerOutcome.UNKNOWN, reason="in_progress")
-        return steer_result(SteerOutcome.NOT_ACTIVE, reason="no_live_call")
+        return steer_result(SteerOutcome.NOT_ACTIVE, reason="turn_ended")
 
     # --- one run ---------------------------------------------------------------
 

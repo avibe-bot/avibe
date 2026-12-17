@@ -1160,7 +1160,7 @@ async def test_steer_admission_and_a_stale_negative_cannot_both_win(
     engine, session, tmp_path, published, negative_first,
 ) -> None:
     """MESSAGE-DELIVERY-011: a stale reconciliation overlaps Vibey's final admission."""
-    from core.services.agent_steering import SteerReconcileRequest
+    from core.services.agent_steering import SteerReconcileRequest, result
 
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -1178,8 +1178,7 @@ async def test_steer_admission_and_a_stale_negative_cannot_both_win(
     delivery_id, attempt_id = harness.open_steer("also check tests", turn_id, native)
     owner = SessionTurnManager(harness.controller)
     owner._engine = engine
-    negative = await harness.agent.reconcile_steer_attempt(SteerReconcileRequest(SESSION, turn_id, native, attempt_id), None)
-    assert negative.outcome is SteerOutcome.NOT_ACTIVE
+    negative = result(SteerOutcome.NOT_ACTIVE, reason="stale_negative")
 
     async def demote():
         return await owner._finish_steer(delivery_id, negative, context=None, expected_attempt_id=attempt_id)
@@ -1194,6 +1193,10 @@ async def test_steer_admission_and_a_stale_negative_cannot_both_win(
 
     harness.agent._render_input = racing_render
     try:
+        observed = await harness.agent.reconcile_steer_attempt(
+            SteerReconcileRequest(SESSION, turn_id, native, attempt_id), None,
+        )
+        assert observed.outcome is SteerOutcome.UNKNOWN
         receipt = await harness.agent.steer_active_turn(
             SteerRequest(SESSION, turn_id, native, "also check tests", attempt_id=attempt_id),
             ActiveSteerTarget("runtime", turn_id, request.context, request, harness.agent),
@@ -1261,9 +1264,8 @@ async def test_reconcile_reports_a_steer_attempt_only_from_evidence(engine, sess
         assert await outcome() is SteerOutcome.UNKNOWN
         fail.set()
         assert (await steering).outcome is SteerOutcome.REFUSED
-        # The live call returned (its receipt may have been lost) while the run goes on in a long tool:
-        # nothing here can settle the attempt any more, so it is not held until the run ends.
-        assert await outcome() is SteerOutcome.NOT_ACTIVE
+        # A missing receipt on the still-live owner isn't proof the Turn ended.
+        assert await outcome() is SteerOutcome.UNKNOWN
     finally:
         fail.set()
         release.set()

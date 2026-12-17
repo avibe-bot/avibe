@@ -1194,7 +1194,8 @@ def _accepted_reply_rows(db, session_id, turn_id, role, delivery_ids):
              .where(row.id.in_(delivery_ids), row.session_id == session_id,
                     row.turn_id == turn_id, row.turn_role == role, row.state == "accepted",
                     turn.session_id == session_id, turn.state == "active"))
-    return [dict(candidate) for candidate in db.execute(query).mappings()]
+    with db.execute(query) as result:
+        return [dict(candidate) for candidate in result.mappings()]
 
 
 def _check_accepted_reply(db, admission, session_id, wait, turn_id, role, delivery_ids):

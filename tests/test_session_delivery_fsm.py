@@ -1338,7 +1338,8 @@ async def test_steering_preparation_failure_preserves_a_definitively_unwritten_b
 
 
 @pytest.mark.anyio
-async def test_recovery_leaves_a_live_steer_in_preparation_alone(managers):
+@pytest.mark.parametrize("restore_failure", [False, True])
+async def test_recovery_leaves_a_live_steer_in_preparation_alone(managers, restore_failure):
     """MESSAGE-DELIVERY-202: the adapter cannot see a steer still preparing its input."""
     manager, _, engine, _, _ = managers
     turn_id, _ = await _activate(manager)
@@ -1362,6 +1363,8 @@ async def test_recovery_leaves_a_live_steer_in_preparation_alone(managers):
         assert not await manager.recover_runtime_delivery_observation(observation)
         assert not await manager._recover_steer_attempts("ses_fsm")
         manager._reconcile_steer_attempt.assert_not_awaited()
+        if restore_failure:
+            await manager.fail_restored_backend_turn_async(turn_id, backend="codex", reason="registration_failed")
         assert _row(engine, observation.delivery_id)["state"] == "steering"
     finally:
         resume.set()
@@ -3944,10 +3947,82 @@ def test_empty_p0_uses_the_control_slot_without_creating_a_message_delivery(mana
     asyncio.run(run())
 
 
-def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch) -> None:
-    """MESSAGE-DELIVERY-022: Stop retires a definitively unwritten input."""
+@pytest.mark.anyio
+async def test_stop_without_runtime_starts_the_same_unwritten_person_input_next(managers):
+    """MESSAGE-DELIVERY-022: a claimed input with no write must not disappear on Stop."""
+    manager, _, engine, _, starts = managers
+    first = await manager.deliver(DeliveryRequest(session_id="ses_fsm", priority="p3", content="please check"), context=_context())
+    manager._active_identity = lambda *_: None
+    assert (await manager.cancel("ses_fsm"))["reason"] == "runtime_gone"
+    row = _row(engine, first.delivery_id)
+    assert (row["state"], row["priority"]) == ("claimed", "p1")
+    assert row["turn_id"] != first.turn_id
+    assert starts == [(first.turn_id, "please check"), (row["turn_id"], "please check")]
 
-    manager, _other, engine, _engine_b, _starts = managers
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("order", ["receipt_first", "terminal_first", "recovery", "intervening_fence"])
+async def test_refused_bot_input_starts_before_older_harness_work(managers, order):
+    """MESSAGE-DELIVERY-339: a Turn ending during the steer can't give the next slot away."""
+    manager, _, engine, _, starts = managers
+    _seed_session(engine, "ses_main")
+    context = _context("ses_main")
+    first = await manager.deliver(DeliveryRequest(session_id="ses_main", priority="p1", content="first"), context=context)
+    context.platform_specific["turn_token"] = first.turn_id
+    context.platform_specific["agent_runtime_turn_token"] = "runtime"
+    manager._active_identity = lambda backend, session, logical: (logical, f"native-{logical}")
+    manager.on_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+    older = await manager.deliver(DeliveryRequest(
+        session_id="ses_main", priority="p3", source="harness", author="harness", content="scheduled",
+    ), context=_context("ses_main"))
+
+    if order == "intervening_fence":
+        manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.UNKNOWN))
+        fence = await manager.deliver(DeliveryRequest(
+            session_id="ses_main", priority="p1", source="harness", content="uncertain",
+        ), context=_context("ses_main"))
+        assert fence.state == "reconciling_steer"
+
+    async def refuse(backend, request):
+        if order == "terminal_first":
+            assert await manager.terminalize_turn(first.turn_id)
+        return steer_result(SteerOutcome.REFUSED, reason="run_closed")
+
+    manager._steer = refuse
+    person = await manager.deliver(DeliveryRequest(
+        session_id="ses_main", priority="p1", content="please check",
+    ), context=_context("ses_main"))
+    if order == "intervening_fence":
+        assert await manager.terminalize_turn(first.turn_id)
+        assert starts == [(first.turn_id, "first")]
+        await manager._finish_steer(fence.delivery_id, steer_result(SteerOutcome.REFUSED), context=None)
+    elif order != "terminal_first":
+        with engine.connect() as conn:
+            assert delivery_store.ordering_head(conn, "ses_main")["id"] == person.delivery_id
+            assert delivery_store.list_queued(conn, "ses_main")[0]["id"] == person.delivery_id
+        if order == "recovery":
+            await manager._terminalize_durable_turn_async(
+                first.turn_id, "completed", settled_by="terminal_result", evidence_kind="terminal_result",
+                resume_successors=False,
+            )
+            [observation], _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+            assert observation.delivery_id == person.delivery_id
+            assert await manager.recover_runtime_delivery_observation(observation)
+            assert not await manager.recover_runtime_delivery_observation(observation)
+        else:
+            assert await manager.terminalize_turn(first.turn_id)
+    row = _row(engine, person.delivery_id)
+    assert (row["state"], row["priority"]) == ("claimed", "p1")
+    assert starts == [(first.turn_id, "first"), (row["turn_id"], "please check")]
+    assert _row(engine, older.delivery_id)["state"] == "queued"
+
+
+@pytest.mark.parametrize("source", ["user", "harness"])
+def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch, source) -> None:
+    """MESSAGE-DELIVERY-022: Stop ends this dispatch; only the person's input starts again."""
+
+    manager, _other, engine, _engine_b, starts = managers
+    capture_successor = manager._run
     manager._run = SessionTurnManager._run.__get__(manager, SessionTurnManager)
     manager.controller.emit_agent_message = AsyncMock()
     settle_calls: list[tuple[list[str], str]] = []
@@ -3993,14 +4068,15 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch)
                 session_id="ses_fsm",
                 priority="p3",
                 content="stop before native write",
+                source=source,
             ),
             context=context,
         )
         assert admitted.turn_id and admitted.delivery_id
         await asyncio.wait_for(dispatch_entered.wait(), timeout=1.0)
-        manager.in_flight["ses_fsm"].context.platform_specific[
-            "task_execution_id"
-        ] = "run-stop-prewrite"
+        manager._run = capture_successor
+        if source == "harness":
+            manager.in_flight["ses_fsm"].context.platform_specific["task_execution_id"] = "run-stop-prewrite"
         stopped = await manager.cancel("ses_fsm")
         return stopped, str(admitted.turn_id), str(admitted.delivery_id)
 
@@ -4016,13 +4092,18 @@ def test_stop_cancels_a_starting_turn_before_native_write(managers, monkeypatch)
     manager.controller.command_handler.handle_stop.assert_not_awaited()
     manager.controller.emit_agent_message.assert_not_awaited()
     assert stop_intent_seen == [True]
-    assert settle_calls == [(["run-stop-prewrite"], SETTLED_BY_STOPPED)]
+    assert settle_calls == ([(["run-stop-prewrite"], SETTLED_BY_STOPPED)] if source == "harness" else [])
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
     assert turn is not None
     assert turn["state"] == "terminal"
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == SETTLED_BY_STOPPED
+    if source == "user":
+        successor = _row(engine, delivery_id)
+        assert (successor["state"], successor["priority"]) == ("claimed", "p1")
+        assert starts == [(successor["turn_id"], "stop before native write")]
+        return
     retired = _row(engine, delivery_id)
     assert retired["state"] == "retired"
     history = json.loads(retired["delivery_history_json"])["events"]
@@ -5911,14 +5992,15 @@ def test_a_prewrite_failure_notice_settles_its_turn_as_unwritten(
     assert (turn["state"], turn["terminal_outcome"]) == ("terminal", "not_written")
 
 
-@pytest.mark.parametrize("with_terminal_commit", [True, False])
+@pytest.mark.parametrize("with_terminal_commit, stopped", [(True, False), (False, False), (False, True)])
 def test_an_input_the_user_was_told_to_resend_is_retired_when_its_runner_is_cancelled(
     managers,
     monkeypatch,
     with_terminal_commit,
+    stopped,
 ) -> None:
     """A chat app's notice told the user to send the message again, then the runner was
-    cancelled (a shutdown) before the Turn settled. The input is retired all the same:
+    cancelled (Stop or shutdown) before the Turn settled. The input is retired all the same:
     left for restart to replay, it could run twice."""
     manager, _other, engine, _engine_b, _starts = managers
     manager._run = SessionTurnManager._run.__get__(manager, SessionTurnManager)
@@ -5951,7 +6033,12 @@ def test_an_input_the_user_was_told_to_resend_is_retired_when_its_runner_is_canc
             dispatch_text="hello",
         )
 
+    capture_successor = _other._run
+
     async def told_then_cancelled(_controller, context, *_args, **_kwargs):
+        if stopped:
+            manager.in_flight["ses_fsm"].cancel_settled_by = SETTLED_BY_STOPPED
+            manager._run = capture_successor
         set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
         mark_prewrite_input_retired(context, "agent_unavailable")
         if with_terminal_commit:
@@ -10435,6 +10522,43 @@ def test_outage_summary_probe_seeks_pending_keys(managers):
     finally:
         event.remove(engine, "before_cursor_execute", explain)
     assert any("SEARCH state_meta" in plan and "key>? AND key<?" in plan for plan in plans), plans
+
+
+def test_outage_trial_scan_releases_pooled_wal_snapshot(managers):
+    """HFR-501: overlapping trials must not poison the next unrelated writer."""
+    from storage.agent_session_rows import reserve_write_lock
+
+    _, _, pool, other, _ = managers
+    _seed_session(pool, "ses_peer")
+    with pool.begin() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+        for session in ("ses_fsm", "ses_peer"):
+            turn = f"trial-{session}"
+            row = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="trial")
+            row = delivery_store.cas_delivery(
+                conn, row["id"], expected_version=row["version"], expected_states=("queued",), values={},
+                history_event={"kind": "outage_trial", "turn_id": turn, "episode": "episode"},
+            )
+            delivery_store.claim_start_batch(
+                conn, turn_id=turn, session_id=session, backend="codex", deliveries=[row], dispatch_text="trial",
+            )
+
+    # Hold the window before cyclic GC can rescue an unfinished MappingResult.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pool.connect() as reader:
+            raw = reader.connection.driver_connection
+            assert delivery_store.outage_episode_has_live_trial(reader, "episode")
+        with other.begin() as writer:
+            assert writer.connection.driver_connection is not raw
+            writer.execute(agent_sessions.update().values(title="changed"))
+        with pool.begin() as borrower:
+            assert borrower.connection.driver_connection is raw
+            reserve_write_lock(borrower)  # Would fail immediately with SQLITE_BUSY_SNAPSHOT (517).
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 def test_outage_episode_reads_only_live_turns(managers):

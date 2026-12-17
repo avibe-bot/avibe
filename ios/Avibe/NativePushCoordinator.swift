@@ -34,6 +34,7 @@ struct PushNotificationCenterEntry {
 
 @MainActor
 protocol PushNotificationCentering: AnyObject {
+    func authorizationStatus() async -> UNAuthorizationStatus
     func deliveredNotifications() async -> [PushNotificationCenterEntry]
     func pendingNotificationRequests() async -> [PushNotificationCenterEntry]
     func removeDeliveredNotifications(withIdentifiers identifiers: [String])
@@ -48,6 +49,14 @@ final class SystemPushNotificationCenter: PushNotificationCentering {
 
     init(queue: NotificationCenterQueue = .system) {
         self.queue = queue
+    }
+
+    func authorizationStatus() async -> UNAuthorizationStatus {
+        await queue.value { answer in
+            UNUserNotificationCenter.current().getNotificationSettings {
+                answer($0.authorizationStatus)
+            }
+        }
     }
 
     func deliveredNotifications() async -> [PushNotificationCenterEntry] {
@@ -213,13 +222,7 @@ final class NativePushCoordinator {
                 options: [.alert, .badge, .sound]
             )
         },
-        notificationAuthorizationStatus: @escaping NotificationAuthorizationStatus = {
-            await NotificationCenterQueue.system.value { answer in
-                UNUserNotificationCenter.current().getNotificationSettings {
-                    answer($0.authorizationStatus)
-                }
-            }
-        },
+        notificationAuthorizationStatus: NotificationAuthorizationStatus? = nil,
         installationMarker: PushInstallationMarkerStoring =
             UserDefaultsPushInstallationMarkerStore(),
         notificationCenter: PushNotificationCentering? = nil,
@@ -230,16 +233,20 @@ final class NativePushCoordinator {
         onDeviceRequestTap: DeviceRequestTapHandler? = nil,
         deviceRequestsEnabled: Bool = DeviceChannelRelease.shipsV1
     ) {
+        let resolvedNotificationCenter =
+            notificationCenter ?? SystemPushNotificationCenter()
         self.keychain = keychain
         self.generationStore = generationStore
         self.managementRequest = managementRequest
         self.accountProvider = accountProvider
         self.registerForRemoteNotifications = registerForRemoteNotifications
         self.requestNotificationAuthorization = requestNotificationAuthorization
-        self.notificationAuthorizationStatus = notificationAuthorizationStatus
+        self.notificationAuthorizationStatus =
+            notificationAuthorizationStatus ?? { @MainActor in
+                await resolvedNotificationCenter.authorizationStatus()
+            }
         self.installationMarker = installationMarker
-        self.notificationCenter =
-            notificationCenter ?? SystemPushNotificationCenter()
+        self.notificationCenter = resolvedNotificationCenter
         self.tokenWaitSeconds = tokenWaitSeconds
         self.now = now
         self.onTap = onTap

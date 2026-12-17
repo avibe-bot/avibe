@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Text,
     and_,
+    bindparam,
     func,
     literal,
     literal_column,
@@ -60,6 +61,7 @@ TURN_OWNER_STATES = ("starting", "active")
 POSSIBLY_WRITTEN_DELIVERY_STATES = frozenset({"accepted", "steering", "reconciling_steer"})
 UNWRITTEN_STEER_STATES = frozenset({"queued", "pending_steer"})
 STEER_UNCONFIRMED = "steer_unconfirmed"
+START_UNCONFIRMED = "start_unconfirmed"
 FAILURE_RETRY_HISTORY_KIND = "backend_failure_retry"
 WEB_PUSH_USER_KEY_METADATA = "_web_push_user_key"
 # This entry sits inside the private resource_user_context envelope. Only the
@@ -566,7 +568,7 @@ def _ordering_sql(*, include_claimable: bool, pinned: bool) -> TextualSelect:
     wanted = f"state IN ({states})"
     if include_claimable:
         claimable = ", ".join(f"'{state}'" for state in CLAIMABLE_QUEUE_STATES)
-        wanted += f" OR (priority = 'p3' AND state IN ({claimable}))"
+        wanted += f" OR (priority IN ('p1', 'p3') AND state IN ({claimable}))"
     columns = ", ".join(column.name for column in message_deliveries.c)
     hint = f" INDEXED BY {_FIFO_INDEX}" if pinned else ""
     return text(
@@ -617,16 +619,48 @@ def _ordering_rows(conn: Connection, session_id: str, *, include_claimable: bool
     return conn.execute(_ordering_sql(include_claimable=include_claimable, pinned=False), params)
 
 
+def person_input(conn: Connection, row: dict[str, Any]) -> bool:
+    # Some older run-owned submissions have user-shaped snapshots. Canceling
+    # that run must not turn its input into work for the person.
+    snapshot = _json_object(row.get("snapshot_json"))
+    return (
+        snapshot.get("source") == "user" and snapshot.get("author") == "user"
+        and not agent_run_ids_for_delivery(conn, row)
+    )
+
+
+def _person_to_bot(conn: Connection, row: dict[str, Any]) -> bool:
+    from storage.agent_session_rows import is_bot_session
+
+    return person_input(conn, row) and (
+        admitted_by_policy_reason(row, "bot_conversation") or is_bot_session(conn, row["session_id"])
+    )
+
+
 def _fifo_candidates(
     conn: Connection, rows: CursorResult[Any], *, automatic: bool,
 ) -> Iterator[dict[str, Any]]:
-    """Stream the same eligible rows for the head probe and the batch claim."""
+    """One priority per batch, FIFO within it. Never cross an unresolved write."""
     behind_outage = False
+    ordinary = []
+    urgent = False
+    fence = None
     for candidate in rows.mappings():
         row = dict(candidate)
-        if row["state"] != "queued":
-            yield row  # An unresolved ordering fence stops even a fresh user message.
-            return
+        if row["state"] != "queued" and fence is None:
+            if urgent:
+                return
+            if not ordinary:
+                yield row
+                return
+            fence = row
+        if fence is not None:
+            # Look past this fence only to reserve the next slot, never to
+            # claim it. A person's Bot steer may settle after the target ends.
+            if row["priority"] == "p1" and (row["state"] == "queued" or _person_to_bot(conn, row)):
+                yield fence
+                return
+            continue
         if waiting_for_external_input(row):
             # Ordinary parked carries still need fresh work to release them.
             # A route hold instead has its own recovery owner and keeps its place.
@@ -637,7 +671,13 @@ def _fifo_candidates(
             snapshot = _json_object(row.get("snapshot_json"))
             if snapshot.get("author") != "user" or snapshot.get("source") == "harness":
                 continue
-        yield row
+        if row["priority"] == "p1":
+            urgent = True
+            yield row
+        elif not urgent:
+            ordinary.append(row)
+    if not urgent:
+        yield from ordinary
 
 
 def ordering_head(
@@ -647,7 +687,7 @@ def ordering_head(
     include_claimable: bool = True,
     automatic: bool = False,
 ) -> dict[str, Any] | None:
-    """Oldest runnable queued row or unresolved ordering fence.
+    """Next runnable queued row or unresolved ordering fence.
 
     Explicit promotion and the outage owner's fence check use the underlying
     order. Automatic work must use the same filter as its batch claim.
@@ -672,13 +712,15 @@ def claimable_fifo_prefix(conn: Connection, session_id: str, *, automatic: bool 
     return prefix
 
 
-def _unconfirmed_steer_payload(row: dict[str, Any]) -> dict[str, Any] | None:
-    """Only the final steer receipt exposes a retired input. Dismissal supersedes it."""
+def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Only a final unconfirmed receipt exposes a retired input. Dismissal supersedes it."""
     if row["state"] != "retired":
         return None
     events = _history(row["delivery_history_json"])["events"]
     last = events[-1] if events else None
-    if not isinstance(last, dict) or last.get("kind") != "steer" or last.get("outcome") != STEER_UNCONFIRMED:
+    if not isinstance(last, dict) or (last.get("kind"), last.get("outcome")) not in (
+        ("steer", STEER_UNCONFIRMED), ("start", START_UNCONFIRMED),
+    ):
         return None
     payload = delivery_payload(row)
     return {**payload, "unconfirmed": True} if payload["source"] == "user" else None
@@ -686,7 +728,7 @@ def _unconfirmed_steer_payload(row: dict[str, Any]) -> dict[str, Any] | None:
 
 def dismiss_unconfirmed_steer(conn: Connection, row: dict[str, Any]) -> bool:
     """Hide the authorized queue item without deleting its snapshot or reopening it."""
-    if _unconfirmed_steer_payload(row) is None:
+    if _unconfirmed_input_payload(row) is None:
         return False
     return cas_delivery(
         conn, row["id"], expected_version=row["version"], expected_states=("retired",),
@@ -705,15 +747,18 @@ def list_queued(
         query = query.where(
             c.state.in_(("queued", "pending_steer", "steering", "reconciling_steer", "retired")),
             or_(c.state != "retired", and_(
-                c.delivery_history_json.contains(STEER_UNCONFIRMED),
+                or_(c.delivery_history_json.contains(STEER_UNCONFIRMED), c.delivery_history_json.contains(START_UNCONFIRMED)),
                 func.instr(c.delivery_history_json, '"kind":"unconfirmed_dismissed"') == 0,
             )),
         ).order_by(c.state == "retired")
     else:
         query = query.where(c.state == "queued")
     result = []
-    for row in conn.execute(query.order_by(c.submitted_at, c.id)).mappings():
-        payload = _unconfirmed_steer_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
+    # A live steer is not yet queued for the next Turn. Only give the
+    # priority slot to a queued P1, keeping other projections chronological.
+    first = and_(c.state == "queued", c.priority == "p1").desc()
+    for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
+        payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if payload is not None:
             result.append(payload)
     return result
@@ -951,7 +996,7 @@ def list_queued_page(conn: Connection, session_id: str, *, page_request: Any) ->
         select(message_deliveries)
         .where(message_deliveries.c.session_id == session_id)
         .where(message_deliveries.c.state == "queued")
-        .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
+        .order_by(message_deliveries.c.priority != "p1", message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(page_request.limit + 1)
         .offset(page_request.offset)
     )
@@ -1208,6 +1253,11 @@ def cas_delivery(
     if current is None or int(current["version"]) != expected_version:
         return None
     next_values = dict(values)
+    # All fallback paths (including a replaced target or retired generation)
+    # converge here. A failed steer changes readiness, not a person's Bot priority.
+    if (values.get("state") == "queued" and values.get("priority") == "p3"
+            and current["priority"] == "p1" and _person_to_bot(conn, current)):
+        next_values["priority"] = "p1"
     if history_event is not None:
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
@@ -2547,13 +2597,14 @@ def outage_trial_slots(conn: Connection, route: tuple[str, str], *, verified: bo
 
 def outage_episode_has_live_trial(conn: Connection, episode: str) -> bool:
     """Verified release can have more than one active owner; the route slot isn't an inventory."""
-    rows = conn.execute(select(session_turns.c.id, message_deliveries.c.delivery_history_json).join(
+    # A short-circuited result can pin a WAL snapshot even after pool check-in.
+    with conn.execute(select(session_turns.c.id, message_deliveries.c.delivery_history_json).join(
         message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id,
     ).where(
         text(f"session_turns.{_LIVE_TURN_INDEX_PREDICATE}"),
         message_deliveries.c.delivery_history_json.contains(episode),
-    )).mappings()
-    return any((outage_trial_claim(dict(row), row["id"]) or {}).get("episode") == episode for row in rows)
+    )) as result:
+        return any((outage_trial_claim(dict(row), row["id"]) or {}).get("episode") == episode for row in result.mappings())
 
 
 def outage_route_state(conn: Connection, route: tuple[str, str]) -> dict[str, Any]:
@@ -2614,6 +2665,19 @@ def outage_holds(conn: Connection, route: tuple[str, str]) -> list[dict[str, Any
     return [dict(row) for row in rows if outage_route(conn, dict(row)) == route]
 
 
+def queued_head_id(session_id: str | ColumnElement[str]) -> ColumnElement[str]:
+    """Observe the same head in the idle scan and the cross-Session outage gate.
+
+    Both probes use Session/state FIFO order, without sorting live work.
+    """
+    c = message_deliveries.c
+    head = (
+        select(c.id).where(c.session_id == session_id, c.state == "queued")
+        .order_by(c.submitted_at, c.id).limit(1).correlate_except(message_deliveries)
+    )
+    return func.coalesce(head.where(c.priority == "p1").scalar_subquery(), head.scalar_subquery())
+
+
 def outage_episode_busy(
     conn: Connection, episode: str, route: tuple[str, str] | None, *, for_summary: bool = False,
 ) -> bool:
@@ -2625,27 +2689,26 @@ def outage_episode_busy(
     # may disregard a retained sibling that cannot advance without new input.
     c = message_deliveries.c
     query = _outage_hold_query(route).with_only_columns(c.id, c.session_id, c.delivery_history_json)
-    for mapping in conn.execute(query).mappings():
-        row = dict(mapping)
-        carry = current_parked_carry(row) or {}
-        # Keep the summary's original episode match. For success, also
-        # count a legacy carry whose route was inferred without an episode.
-        owner = carry.get("outage_episode", episode)
-        if not for_summary and owner is None:
-            owner = episode
-        if owner != episode or outage_route(conn, row) != route:
-            continue
-        if not for_summary or not outage_hold_needs_external_input(conn, row):
-            return True
+    with conn.execute(query) as result:
+        for mapping in result.mappings():
+            row = dict(mapping)
+            carry = current_parked_carry(row) or {}
+            # Keep the summary's original episode match. For success, also
+            # count a legacy carry whose route was inferred without an episode.
+            owner = carry.get("outage_episode", episode)
+            if not for_summary and owner is None:
+                owner = episode
+            if owner != episode or outage_route(conn, row) != route:
+                continue
+            if not for_summary or not outage_hold_needs_external_input(conn, row):
+                return True
     return False
 
 
 def _session_outage_queue_head(conn: Connection, session_id: str) -> dict[str, Any] | None:
     row = conn.execute(select(
         message_deliveries.c.id, message_deliveries.c.session_id, message_deliveries.c.delivery_history_json,
-    ).where(
-        message_deliveries.c.session_id == session_id, message_deliveries.c.state == "queued",
-    ).order_by(message_deliveries.c.submitted_at, message_deliveries.c.id).limit(1)).mappings().first()
+    ).where(message_deliveries.c.id == queued_head_id(session_id))).mappings().first()
     return dict(row) if row is not None else None
 
 
@@ -3178,7 +3241,7 @@ def historical_initial_deliveries(conn: Connection, turn: Mapping[str, Any]) -> 
         c.session_id == turn["session_id"],
         # A cheap prefilter, not proof. The exact structural match follows.
         func.instr(c.delivery_history_json, attempt_id) > 0,
-    )).mappings()
+    )).mappings().all()
     by_position: dict[int, dict[str, Any]] = {}
     for row in candidates:
         for event in _history(row["delivery_history_json"])["events"]:
@@ -3444,46 +3507,42 @@ def recoverable_terminal_turn_agent_run_owners(
     """
 
     from storage.background import NOTICE_PENDING, OWED_NOTICE_STATE_SQL, RUN_STATUS_ALIASES
+    from storage.messages_service import _supports_materialized_cte
+
+    materialized = "MATERIALIZED" if _supports_materialized_cte(conn) else ""
 
     live_statuses = sorted(
         {"queued", "running"}
         | {raw for raw, public in RUN_STATUS_ALIASES.items() if public in {"queued", "running"}}
     )
-    candidate_deliveries = union(
-        select(agent_runs.c.delivery_id).where(agent_runs.c.status.in_(live_statuses)),
-        # Verbatim, so the planner matches ``ix_agent_runs_owed_notice``'s expression.
-        select(agent_runs.c.delivery_id).where(literal_column(OWED_NOTICE_STATE_SQL) == NOTICE_PENDING),
-    )
-    recoverable_turns = (
-        select(message_deliveries.c.turn_id)
-        .where(message_deliveries.c.id.in_(candidate_deliveries))
-        .where(message_deliveries.c.state == "accepted")
-    )
-    query = (
-        select(
-            session_turns.c.id.label("turn_id"),
-            session_turns.c.terminal_outcome,
-            session_turns.c.settled_by,
-            session_turns.c.terminal_evidence_kind,
-            session_turns.c.terminal_evidence_json,
-            session_turns.c.terminal_at,
-            agent_runs.c.id.label("run_id"),
+    # Neither accepted Delivery lookup should drive this join. Deduplicate
+    # Turns before expanding back to all participants (even settled siblings).
+    # Unary + keeps the state-only index out of both lookup decisions.
+    # Equal range bounds are an equality, but avoid ANALYZE pricing the
+    # pending seek like the dominant NULL key when no notices are owed.
+    query = text(f"""
+        WITH candidate_deliveries AS {materialized} (
+            SELECT delivery_id FROM agent_runs WHERE unlikely(status IN :live)
+            UNION ALL
+            SELECT delivery_id FROM agent_runs WHERE ({OWED_NOTICE_STATE_SQL}) BETWEEN :pending AND :pending
+        ), recoverable_turns AS {materialized} (
+            SELECT DISTINCT d.turn_id
+            FROM candidate_deliveries
+            CROSS JOIN message_deliveries d ON d.id = candidate_deliveries.delivery_id
+            WHERE +d.state = 'accepted'
         )
-        .join(
-            message_deliveries,
-            message_deliveries.c.turn_id == session_turns.c.id,
-        )
-        .join(agent_runs, agent_runs.c.delivery_id == message_deliveries.c.id)
-        .where(session_turns.c.state == "terminal")
-        .where(message_deliveries.c.state == "accepted")
-        .where(session_turns.c.id.in_(recoverable_turns))
-    )
-    if session_id:
-        query = query.where(session_turns.c.session_id == session_id)
+        SELECT t.id AS turn_id, t.terminal_outcome, t.settled_by, t.terminal_evidence_kind,
+               t.terminal_evidence_json, t.terminal_at, agent_runs.id AS run_id
+        FROM recoverable_turns
+        CROSS JOIN session_turns t ON t.id = recoverable_turns.turn_id
+        CROSS JOIN message_deliveries d ON d.turn_id = t.id
+        CROSS JOIN agent_runs ON agent_runs.delivery_id = d.id
+        WHERE t.state = 'terminal' AND +d.state = 'accepted'
+          AND (:session_id IS NULL OR t.session_id = :session_id)
+        ORDER BY t.terminal_at, t.id
+    """).bindparams(bindparam("live", live_statuses, expanding=True))
     owners: dict[str, tuple[dict[str, Any], list[str]]] = {}
-    rows = conn.execute(
-        query.order_by(session_turns.c.terminal_at, session_turns.c.id)
-    ).mappings()
+    rows = conn.execute(query, {"pending": NOTICE_PENDING, "session_id": session_id or None}).mappings()
     for row in rows:
         turn_id = str(row["turn_id"])
         run_id = str(row["run_id"])

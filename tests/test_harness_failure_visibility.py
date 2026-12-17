@@ -1296,13 +1296,10 @@ def test_the_predecessor_read_is_bounded_and_seeks_rather_than_scans(tmp_path: P
     assert "SCAN" not in rendered, (
         f"the predecessor read must never scan a definition's backlog; plans were:\n{rendered}"
     )
-    assert "TEMPB-TREE" not in compact, (
-        f"the (created_at, id) order must come from an index, not a sort; plans were:\n{rendered}"
+    assert "ix_agent_runs_definition_status(definition_id=?ANDstatus=?)" in compact, (
+        f"seek unsettled rows only, not the full chronology up to the anchor; plans were:\n{rendered}"
     )
-    assert "(created_at,id)<(?,?)" in compact, (
-        "the anchor position must bound the seek in SQL, not in a Python ``continue``; "
-        f"plans were:\n{rendered}"
-    )
+    assert "ix_agent_runs_definition_streak" not in rendered
 
     # ...and a predecessor inside the cap is still found, so the bound above is not a
     # read that answers ``None`` to everything.
