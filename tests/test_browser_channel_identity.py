@@ -2189,6 +2189,110 @@ def test_linked_chat_can_take_back_offline_without_an_active_turn(account_socket
         }
 
 
+@pytest.mark.parametrize("paired_config", ["personal", "organization"], indirect=True)
+def test_local_workbench_owner_can_take_back_only_their_personal_handover(account_socket, paired_config, monkeypatch):
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+
+    state = account_socket
+    personal = paired_config.remote_access.vibe_cloud.instance_kind == "personal"
+    owner = instance_owner_context()
+    monkeypatch.setattr(devices, "live_owner", lambda _: {
+        "id": state.claims["instance_id"], "owner_subject": state.claims["sub"],
+    })
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+    base = f"/api/sessions/{caller.session_id}/browser-handovers"
+    take_back = f"{base}/{hold_id}/take-back"
+    csrf = state.client.get("/api/csrf-token").json()["csrf_token"]
+    headers = {"X-Vibe-CSRF-Token": csrf, "Origin": "https://127.0.0.1"}
+    with monkeypatch.context() as patch:
+        for actor in (None, AuthorizationContext(instance_role="member"),
+                      replace(owner, is_remote=True), replace(owner, subject=state.claims["sub"])):
+            patch.setattr(ui_server, "_request_authorization_context", lambda: actor)
+            assert state.client.get(base).status_code == 403
+            assert state.client.post(take_back, headers=headers).status_code == 403
+        patch.setattr(ui_server, "_request_authorization_context", lambda: owner)
+        before = len(state.calls)
+        assert state.client.post(take_back, headers={**headers, "X-Forwarded-For": "192.0.2.1"}).status_code in (403, 503)
+        assert len(state.calls) == before
+    if not personal:
+        assert state.client.get(base).json() == {"handovers": []}
+        assert state.client.post(take_back, headers=headers).status_code == 403
+        return
+    with monkeypatch.context() as patch:
+        patch.setattr(ui_server, "_session_can_chat", lambda *_: False)
+        assert state.client.post(take_back, headers=headers).status_code == 404
+    assert state.client.get(base).json() == {"handovers": [
+        {"hold_id": hold_id, "online": False, "waiting_for_user": False},
+    ]}
+    state.live_turns.clear()
+    assert state.client.post(take_back, headers=headers).json() == {"ok": True}
+    assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == "taken_back"
+
+
+@pytest.mark.parametrize("blocker", ["stop", "paused", "revoked"])
+def test_first_snapshot_does_not_promote_unauthorized_pending_recovery(account_socket, monkeypatch, blocker):
+    state = account_socket
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+        _accept_reply(caller, caller.turn_id)
+    state.client.portal.call(state.live_turns.discard, (caller.session_id, caller.turn_id))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+        connection, = state.service._by_device.values()
+        if blocker == "stop":
+            with settings_writer() as db:
+                turn = message_deliveries.get_turn(db, caller.turn_id)
+                message_deliveries.cas_turn(
+                    db, caller.turn_id, expected_version=turn["version"], expected_states=("active",),
+                    values={"control_state": "pending"},
+                )
+        elif blocker == "paused":
+            monkeypatch.setattr(browser_channel, "SNAPSHOT_RECONNECT_WAIT", 0)
+            state.client.portal.call(setattr, connection, "authority_paused", True)
+        else:
+            state.outcome = (403, "access_denied")
+            state.client.portal.call(state.service._run_account_refresh, connection, connection.admission.account)
+        state.client.portal.call(state.live_turns.add, (caller.session_id, caller.turn_id))
+        code = {"stop": "active_turn_required", "paused": "browser_offline", "revoked": "hold_inactive"}[blocker]
+        with pytest.raises(MobileError, match=code):
+            state.client.portal.call(_snapshot_call, state, caller, hold_id)
+        assert connection.recovered_hold_id is None
+        assert connection.snapshot is None
+
+
+@pytest.mark.parametrize("changed", ["version", "receipt", "receipt-and-revocation"])
+def test_registration_change_preserves_handover_only_with_authority(account_socket, monkeypatch, changed):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        caller, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+        connection, = state.service._by_device.values()
+        if changed == "version":
+            monkeypatch.setattr(identity, "_KEY_VERSION", connection.admission.account.key_version + 1)
+        else:
+            identity._write_key({**identity._read_key()["active"], "receipt_id": _encoded(bytes(16))})
+        if changed == "receipt-and-revocation":
+            state.outcome = (403, "access_denied")
+        state.client.portal.call(state.service._run_account_refresh, connection, connection.admission.account)
+        assert connection.closed.is_set()
+        ended = browser_channel._read_grant(hold_id=hold_id)["ended_reason"]
+        if changed == "receipt-and-revocation":
+            assert ended == "device_removed"
+            return
+        assert ended is None
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        assert _recover(peer, hold_id=hold_id) == {
+            "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
+        }
+
+
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
 @pytest.mark.parametrize("action", ["accepted", "wrong-occurrence", "repointed", "cancelled", "user-wait"])
 def test_handover_transfers_only_to_the_registered_harness_occurrence(account_socket, kind, action):
@@ -2514,11 +2618,12 @@ def test_local_successor_requires_the_original_registry_link(account_socket, mon
     [
         ("failed", None, "restart_runtime_missing", None, True),
         ("failed", None, "restart_runtime_missing", "stop_only", False),
+        ("failed", None, "restart_runtime_missing", "pending-state-only", False),
         ("failed", None, "restart_runtime_missing", "replace", False),
         ("canceled", "stopped", "native_terminal", None, False),
         ("completed", None, "native_terminal", None, False),
     ],
-    ids=["restart", "stop-before-restart", "replace-before-restart", "stop", "finish"],
+    ids=["restart", "stop-before-restart", "pending-state-without-mode", "replace-before-restart", "stop", "finish"],
 )
 def test_restart_only_parks_the_exact_accepted_owner(
     account_socket, outcome, settled_by, evidence_kind, control_mode, will_park,
@@ -2538,7 +2643,8 @@ def test_restart_only_parks_the_exact_accepted_owner(
         grants.create(db, other)
         turn = message_deliveries.get_turn(db, caller.turn_id)
         if control_mode is not None:
-            control = {"control_mode": control_mode, "control_state": "pending"}
+            control = {"control_mode": None if control_mode == "pending-state-only" else control_mode,
+                       "control_state": "pending"}
             if control_mode == "replace":
                 successor = message_deliveries.enqueue_queued(
                     db, scope_id=None, session_id=caller.session_id, text="Replace this turn",
@@ -2700,6 +2806,22 @@ def test_recovery_requires_positive_proof_of_original_consent(account_socket, pr
         }
         assert peer.receive() == expected
         assert _recover(peer, hold_id=accepted["hold_id"])["code"] == "attached"
+
+
+@pytest.mark.parametrize("nonce_matches", [False, True])
+def test_offline_take_back_checks_a_promoted_handover_nonce(account_socket, nonce_matches):
+    state = account_socket
+    with _connect_http(state) as stream:
+        _, hold_id = _activate_snapshot_hold(state, _NoiseClient(stream, state.key))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": _encoded(bytes(range(32)))})
+        assert peer.receive() == {"type": "ready"}
+        peer.send({"type": "hold.take_back", "hold_id": hold_id, "reason": "taken_back",
+                   "consent_nonce": _RECOVERY_NONCE if nonce_matches else _encoded(bytes(32))})
+        assert peer.receive() == ({"type": "hold.ended", "hold_id": hold_id, "reason": "taken_back"}
+                                  if nonce_matches else {"type": "hold.ended"})
+        assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] == ("taken_back" if nonce_matches else None)
 
 
 @pytest.mark.parametrize("dispatch", ["before", "after", "timeout"])

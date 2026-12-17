@@ -156,7 +156,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 if action.get("restart_controller"):
                     assert child is not None
                     await asyncio.to_thread(child.stop)
-                    await asyncio.to_thread(child.start)
+                    await asyncio.to_thread(child.start, defer_rerun=True)
                     return JSONResponse(await child.control())
                 if "controller" in action:
                     assert child is not None

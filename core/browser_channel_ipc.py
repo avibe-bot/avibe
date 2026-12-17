@@ -142,14 +142,17 @@ def register_browser_channel_ipc(app, manager, read_body):
                 click = Click.from_frame(_frame({"type": "handover.click", **data}))
                 return await service.click(connection_id, click)
             if operation == "chat" and device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
-                object_fields(data, {"session_id", "subject", "instance_id"}, {"hold_id"})
-                session_id, subject, instance_id = (data[field] for field in ("session_id", "subject", "instance_id"))
-                if not all(isinstance(value, str) and 0 < len(value) <= 256
-                           for value in (session_id, subject, instance_id)):
+                local = data.get("local_owner") is True
+                fields = {"local_owner"} if local else {"subject", "instance_id"}
+                object_fields(data, {"session_id"} | fields, {"hold_id"})
+                session_id = data["session_id"]
+                identifiers = (session_id,) if local else (session_id, data["subject"], data["instance_id"])
+                if not all(isinstance(value, str) and 0 < len(value) <= 256 for value in identifiers):
                     raise MobileError("invalid_payload")
-                caller = CallerContext(session_id, is_remote=True, resource_user_context={
-                    "sub": subject, "vibe_instance_id": instance_id,
-                })
+                caller = CallerContext(session_id) if local else CallerContext(
+                    session_id, is_remote=True,
+                    resource_user_context={"sub": data["subject"], "vibe_instance_id": data["instance_id"]},
+                )
                 if "hold_id" not in data:
                     return {"handovers": await service.chat_handovers(caller)}
                 hold_id = data["hold_id"]

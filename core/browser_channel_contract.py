@@ -68,10 +68,11 @@ class HoldProof:
     def from_fields(cls, data: dict, base: set[str], *, allow_hold_without_nonce: bool = False) -> "HoldProof":
         identifier = "hold_id" if "hold_id" in data else "request_id"
         fields = base | {identifier}
-        if not allow_hold_without_nonce or identifier == "request_id":
+        nonce_optional = allow_hold_without_nonce and identifier == "hold_id"
+        if not nonce_optional:
             fields.add("consent_nonce")
         try:
-            object_fields(data, fields)
+            object_fields(data, fields, {"consent_nonce"} if nonce_optional else set())
             value = data[identifier]
             rule = _HOLD_ID if identifier == "hold_id" else _REQUEST_ID
             if not isinstance(value, str) or not rule.fullmatch(value):

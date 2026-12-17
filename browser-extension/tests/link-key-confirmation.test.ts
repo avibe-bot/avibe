@@ -26,7 +26,8 @@ const session = { account: { id: 'account', email: 'owner@example.test' }, token
 const offer = { instanceId: id, instanceName: 'Fixture', origin, requestId: 'request', target: 'target', expiresAt: Date.now() / 1_000 + 60 };
 
 function mockChannel(name: string) {
-  return { id: name, close: vi.fn(), listen: vi.fn(), send: vi.fn(), exchange: vi.fn(async (_message, expected) =>
+  const listen = vi.fn();
+  return { id: name, close: vi.fn(() => listen.mock.lastCall?.[1]?.()), listen, send: vi.fn(), exchange: vi.fn(async (_message, expected) =>
     expected === 'link_challenge' ? { challenge: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' } : {}) };
 }
 
@@ -116,6 +117,30 @@ describe('instance identity confirmation through the background worker', () => {
     expect(channel.open).not.toHaveBeenCalled();
   });
 
+  it('reconnects with the saved credential and consent after a verified same-key version increase', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    const nextPin = { ...original, keyVersion: 2 };
+    f.serve(nextPin, 101);
+    await worker.refresh();
+    expect(f.old.close).toHaveBeenCalledOnce();
+    expect(channel.open).toHaveBeenCalledExactlyOnceWith(nextPin);
+    expect(f.next.exchange).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: 'authenticate', credential: Buffer.alloc(32, 81).toString('base64url'),
+    }), 'ready');
+    expect(f.next.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'hold.recover', state: 'present', hold_id: 'old-hold',
+    }));
+    const receive = f.next.listen.mock.calls[0]![0];
+    receive({ type: 'hold.recovery', code: 'attached', hold_id: 'old-hold', waiting_for_user: false });
+    expect(await worker.snapshot()).toMatchObject({ active: { holdId: 'old-hold' }, paused: false });
+    f.serve(original, 102);
+    await worker.refresh();
+    expect(await worker.snapshot()).toMatchObject({ instances: [{ status: 'identity-failed' }], paused: true });
+    expect(channel.open).toHaveBeenCalledTimes(1);
+  });
+
   it('recovers a new handover on the same channel after taking back a pending recovery', async () => {
     const f = fixture();
     const worker = f.boot();
@@ -125,7 +150,8 @@ describe('instance identity confirmation through the background worker', () => {
     expect(await worker.snapshot()).toMatchObject({ paused: true });
     await worker.send({ type: 'take-back', holdId: 'old-hold' });
     expect(f.old.exchange).toHaveBeenCalledWith(
-      { type: 'hold.take_back', hold_id: 'old-hold', reason: 'taken_back' }, 'hold.ended', 1_500,
+      { type: 'hold.take_back', hold_id: 'old-hold', reason: 'taken_back',
+        consent_nonce: Buffer.alloc(32, 14).toString('base64url') }, 'hold.ended', 1_500,
     );
 
     receive({ type: 'handover.offer', request_id: 'new-request', target: 'target', instance_name: 'Fixture',

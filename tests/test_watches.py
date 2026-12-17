@@ -1938,11 +1938,16 @@ def test_forever_watch_waits_for_previous_follow_up_before_rearming(
     assert calls == 2
 
 
+@pytest.mark.parametrize("browser_enabled", [False, True])
 def test_atomic_watch_outbox_rejects_a_second_unsettled_follow_up(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch, browser_enabled,
 ) -> None:
     """HFR-466: atomic admission rejects a second unfinished Watch follow-up."""
 
+    from core import device_channel_release
+    from storage.browser_handover_grants import WATCH_CYCLE_KEY, WATCH_SETTLED_CYCLE_KEY
+
+    monkeypatch.setattr(device_channel_release, "SHIPS_BROWSER_ACCOUNT_CHANNEL", browser_enabled)
     store = ManagedWatchStore()
     request_store = TaskExecutionStore()
     assert store.sqlite_backend is not None
@@ -1973,6 +1978,9 @@ def test_atomic_watch_outbox_rejects_a_second_unsettled_follow_up(
         runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
     )
 
+    assert store.mark_cycle_start(watch.id)
+    watch = store.get_watch(watch.id)
+    assert watch is not None
     assert service._commit_cycle_result(
         watch,
         exit_code=0,
@@ -1982,6 +1990,7 @@ def test_atomic_watch_outbox_rejects_a_second_unsettled_follow_up(
     )
     reloaded = store.get_watch(watch.id)
     assert reloaded is not None
+    assert (WATCH_SETTLED_CYCLE_KEY in reloaded.metadata) == browser_enabled
     assert not service._commit_cycle_result(
         reloaded,
         exit_code=0,
@@ -1993,6 +2002,7 @@ def test_atomic_watch_outbox_rejects_a_second_unsettled_follow_up(
     assert len(request_store.list_pending()) == 1
     unsettled = request_store.get_unsettled_watch_run(watch.id)
     assert unsettled is not None
+    assert (WATCH_CYCLE_KEY in unsettled["metadata"]) == browser_enabled
     assert unsettled["prompt"] == "first event"
     saved = store.get_watch(watch.id)
     assert saved is not None

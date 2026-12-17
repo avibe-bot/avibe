@@ -46,13 +46,16 @@ class RestartableBrowserController:
         self.path = Path(self.directory.name) / "c.sock"
         self.process = None
 
-    def start(self):
+    def start(self, *, defer_rerun=False):
         assert self.process is None
         self.process = subprocess.Popen([
             sys.executable, "-m", __name__, str(self.path), self.session_id,
         ], stdin=subprocess.PIPE, text=True)
         with self.process.stdin:
-            json.dump({name: self.claims[name] for name in ("sub", "instance_id", "binding_id")}, self.process.stdin)
+            json.dump({
+                **{name: self.claims[name] for name in ("sub", "instance_id", "binding_id")},
+                "defer_rerun": defer_rerun,
+            }, self.process.stdin)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             assert self.process.poll() is None, "Controller exited during startup"
@@ -145,9 +148,12 @@ def child(path, session_id, claims):
     manager = SessionTurnManager(controller, build_context=context)
     manager._engine = engine
     started = []
+    rerun_gate = asyncio.Event()
 
     async def run(sid, ctx, text, **kwargs):
         # Keep a synthetic backend execution alive for the real browser IPC.
+        if claims["defer_rerun"] and ctx.platform_specific.get("vibey_resume"):
+            await rerun_gate.wait()
         turn_id = kwargs["logical_turn_id"]
         ctx.platform_specific["turn_token"] = turn_id
         ctx.platform_specific["message_metadata"] = {"resource_user_context": actor}
@@ -166,6 +172,14 @@ def child(path, session_id, claims):
 
     @asynccontextmanager
     async def lifespan(_app):
+        if claims["defer_rerun"]:
+            recovery = asyncio.create_task(manager.recover_durable_delivery_state(session_id, service_restart=True))
+            try:
+                yield
+            finally:
+                recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
+            return
         await manager.recover_durable_delivery_state(session_id, service_restart=True)
         yield
 
@@ -175,6 +189,8 @@ def child(path, session_id, claims):
     @app.post("/fixture")
     async def inspect(data: dict):
         service = manager.browser_channel
+        if data.get("release_rerun"):
+            rerun_gate.set()
         if "reply" in data:
             await manager.deliver(DeliveryRequest(
                 session_id=session_id, priority="p3", content="Continue the synthetic browser task.",
@@ -197,6 +213,8 @@ def child(path, session_id, claims):
                            for row in grants],
                 "attached": [connection.recovered_hold_id for connection in service._by_device.values()
                              if connection.recovered_hold_id is not None],
+                "verified": [connection.verified_hold_id for connection in service._by_device.values()
+                             if connection.verified_hold_id is not None],
                 "notices": [row["text"] for row in messages if row["type"] == "notify"]}
 
     uvicorn.run(app, uds=path, access_log=False, log_level="error")

@@ -188,7 +188,9 @@ class BrowserChannel:
             raise MobileError("authorization_unavailable", 503)
 
     async def _run_account_refresh(self, connection: Connection, grant: AccountGrant) -> None:
-        from core.handlers.browser_account_channel import refresh_browser_account, revoke_browser_link
+        from core.handlers.browser_account_channel import (
+            BrowserRegistrationChanged, refresh_browser_account, revoke_browser_link,
+        )
 
         admission = connection.admission
         checked_at = time.monotonic()
@@ -202,6 +204,8 @@ class BrowserChannel:
             )
             if authority is not None:
                 await asyncio.to_thread(_require_connection, admission, allow_expired_account=True)
+        except BrowserRegistrationChanged:
+            code = "registration_changed"
         except Exception as error:
             # No late network result can publish after the total timeout.
             code = error.code if isinstance(error, MobileError) else None
@@ -226,6 +230,9 @@ class BrowserChannel:
                     await self._detach_locked(connection)
                 except (OSError, SQLAlchemyError, SQLiteError):
                     logger.warning("Browser request cleanup failed after authorization check")
+                return
+            if code == "registration_changed":
+                await self._detach_locked(connection)
                 return
             if code == "authorization_unavailable":
                 if not connection.authority_paused:
@@ -493,10 +500,23 @@ class BrowserChannel:
                 if row["wait_started_at"] is not None:
                     raise MobileError("user_turn", 409)
                 connection = self._by_device.get(row["device_id"])
-                attached = (connection is not None and connection.recovered_hold_id == hold_id
-                            and self._account_connection_live(connection)
-                            and not connection.authority_paused and _match_grant(row, connection.admission))
-                if attached and not _account_expired(connection.admission):
+                eligible = (connection is not None and self._account_connection_live(connection)
+                            and not connection.authority_paused and _match_grant(row, connection.admission)
+                            and hold_id in (connection.recovered_hold_id, connection.verified_hold_id))
+                if eligible and not _account_expired(connection.admission):
+                    if connection.recovered_hold_id != hold_id:
+                        # The browser proved consent before the owner Turn was live.
+                        # Publish the attachment before queuing its first operation.
+                        await asyncio.to_thread(_require_connection, connection.admission)
+                        row = await asyncio.to_thread(_authorized_grant, caller, hold_id)
+                        if not self._receiving_turn_live(caller.session_id, chain):
+                            raise MobileError("active_turn_required", 409)
+                        if row["wait_started_at"] is not None:
+                            raise MobileError("user_turn", 409)
+                        if not self._account_connection_live(connection):
+                            raise MobileError("browser_offline", 409)
+                        self._send_recovery(connection, "attached", hold_id, row)
+                        connection.recovered_hold_id = hold_id
                     if connection.snapshot is not None:
                         raise MobileError("busy", 409)
                     pending = PendingSnapshot(
@@ -512,7 +532,7 @@ class BrowserChannel:
             if remaining <= 0:
                 raise MobileError("browser_offline", 409)
             try:
-                if attached:
+                if eligible:
                     await asyncio.wait_for(self._fresh_account_for_operation(connection), remaining)
                 else:
                     await asyncio.wait_for(changed.wait(), remaining)
@@ -890,7 +910,7 @@ def _require_grant_subject(db, caller, row):
     subject = context.get("sub") if caller.is_remote else owner
     if (subject != row["account_id"]
             or (caller.is_remote and context.get("vibe_instance_id") != row["instance_id"])
-            or (kind == "organization" and not caller.is_remote)):
+            or (not caller.is_remote and kind != "personal")):
         raise MobileError("account_changed", 403)
 
 
@@ -917,8 +937,14 @@ def _end_chat_grant(caller, hold_id):
 
 
 def _authorized_grant(caller, hold_id):
+    from core.restart_resume import stop_requested
+
     with devices._preflight_read() as db:
-        return _authorize_grant_row(db, caller, grants.find(db, hold_id=hold_id))
+        row = _authorize_grant_row(db, caller, grants.find(db, hold_id=hold_id))
+        turn = deliveries.get_turn(db, row["owner_turn_id"])
+        if turn is not None and (turn["state"] != "active" or stop_requested(db, turn)):
+            raise MobileError("active_turn_required", 409)
+        return row
 
 
 def _park_grant(caller, hold_id):

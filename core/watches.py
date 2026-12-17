@@ -25,7 +25,7 @@ from core.watch_protocol import (
     NO_EVENT_MARKER,
     WATCH_ID_ENV,
 )
-from core import watch_worker
+from core import device_channel_release, watch_worker
 from core.caller_context import background_command_env
 from core.command_runner import SupervisedCommandStartupError, run_supervised_command
 from core.process_isolation import (
@@ -1242,7 +1242,7 @@ class ManagedWatchStore:
                     candidate.metadata[DELIVERY_ACK_METADATA_KEY] = (
                         _delivered_reports(candidate) + 1
                     )
-            if candidate.last_started_at:
+            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL and candidate.last_started_at:
                 from storage.browser_handover_grants import WATCH_SETTLED_CYCLE_KEY
 
                 candidate.metadata = {**candidate.metadata, WATCH_SETTLED_CYCLE_KEY: candidate.last_started_at}
@@ -3183,17 +3183,18 @@ class ManagedWatchService:
     ) -> bool:
         updates = dict(metadata_updates or {})
         if request is not None and follow_up_fence:
-            from storage.browser_handover_grants import WATCH_CYCLE_KEY
-
             updates[FOLLOW_UP_RUN_ID_METADATA_KEY] = request.id
             request.metadata = {
                 **watch.metadata,
                 **updates,
-                WATCH_CYCLE_KEY: watch.last_started_at,
                 WATCH_HOOK_OUTCOME_METADATA_KEY: request.metadata.get(
                     WATCH_HOOK_OUTCOME_METADATA_KEY
                 ),
             }
+            if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
+                from storage.browser_handover_grants import WATCH_CYCLE_KEY
+
+                request.metadata[WATCH_CYCLE_KEY] = watch.last_started_at
             if is_watch_failure_report(request.request_type, request.metadata) and error:
                 # Preserve the waiter's actual diagnostic, not the success instructions
                 # prepended to its Agent prompt, if no owner can receive the report.

@@ -24,6 +24,10 @@ interface Handover extends Consent { active: Active; waiting: boolean }
 interface Pending extends Consent { offer: Offer; clickedAt: number }
 interface Attachment { handover: Handover; channel: BrowserChannel }
 interface StoredConsent { handover?: Handover; pending?: Pending; takeBacks?: Record<string, Handover | Pending> }
+// This comparison is only for consent after manifest verification. Live
+// transports and key confirmations still require the exact versioned pin.
+const keepsConsent = (previous: InstancePin, current: InstancePin) =>
+  current.keyVersion >= previous.keyVersion && matchesPin({ ...previous, keyVersion: current.keyVersion }, current);
 const consentKey = 'encryptedBrowserConsent';
 const blank = (): SavedAccount => ({ links: {}, pins: {}, confirmed: false });
 const empty: Snapshot = { instances: [], confirmedSetup: false, offers: [], tabs: [] };
@@ -166,7 +170,7 @@ export class LinkController {
   private async reconcile(pin: InstancePin, channel: BrowserChannel) {
     if (this.recovery.has(channel.id)) return;
     const scope = await this.consentScope(pin);
-    const sameScope = (consent: Consent) => scope && matchesPin(consent.scope.pin, pin) &&
+    const sameScope = (consent: Consent) => scope && keepsConsent(consent.scope.pin, pin) &&
       scope.accountId === consent.scope.accountId && scope.credentialDigest === consent.scope.credentialDigest;
     if (Object.hasOwn(this.takeBacks, pin.id)) {
       const takenBack = this.takeBacks[pin.id]!;
@@ -294,7 +298,15 @@ export class LinkController {
             await this.retireIdentity(row.id);
             continue;
           }
-          if (previous && !matchesPin(previous.pin, pin)) await this.retireIdentity(row.id);
+          if (previous && !matchesPin(previous.pin, pin)) {
+            if (keepsConsent(previous.pin, pin)) {
+              const channel = this.live.get(row.id);
+              if (channel) {
+                channel.close();
+                await this.closed(row.id, channel);
+              }
+            } else await this.retireIdentity(row.id);
+          }
           next.set(row.id, pin);
         } catch { this.failed.add(row.id); }
       }
@@ -529,9 +541,8 @@ export class LinkController {
   }
 
   private takeBackFrame(consent: Handover | Pending): Frame {
-    return { type: 'hold.take_back', reason: 'taken_back',
-      ...('active' in consent ? { hold_id: consent.active.holdId }
-        : { request_id: consent.offer.requestId, consent_nonce: consent.nonce }),
+    return { type: 'hold.take_back', reason: 'taken_back', consent_nonce: consent.nonce,
+      ...('active' in consent ? { hold_id: consent.active.holdId } : { request_id: consent.offer.requestId }),
     };
   }
 
