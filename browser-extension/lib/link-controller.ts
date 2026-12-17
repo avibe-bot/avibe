@@ -2,7 +2,7 @@ import { AccountClient, ExpiredAccountError, type AccountConfig, type AccountSes
 import { BrowserGroup } from './browser-group';
 import { BrowserChannel } from './channel';
 import { base64url, decodeBase64url, utf8 } from './encoding';
-import { asInteger, asString, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
+import { asInteger, asString, currentLocalCandidate, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
 import { isPending, sameOffer, type Active, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from './popup-state';
 import { ChannelError, type Frame } from './secure-frame';
 import { snapshotPage } from './snapshot';
@@ -22,6 +22,7 @@ const empty: Snapshot = { instances: [], confirmedSetup: false, offers: [], tabs
 const now = () => Date.now() / 1000;
 const refreshAlarm = 'avibe-browser-directory';
 const offerKey = (id: string, request: string) => JSON.stringify([id, request]);
+const canDial = (row: DirectoryEntry, pin?: InstancePin) => Boolean(pin && (row.available || currentLocalCandidate(pin)));
 
 export class LinkController {
   private readonly account: AccountClient;
@@ -136,7 +137,7 @@ export class LinkController {
       instances: this.directory.map((row): InstanceRow => ({ id: row.id, origin: row.origin, name: row.name,
         kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
         status: this.live.has(row.id) ? 'connected' : this.failed.has(row.id) ? 'identity-failed' :
-          row.available && this.pins.has(row.id) ? 'available' : 'unavailable' })),
+          canDial(row, this.pins.get(row.id)) ? 'available' : 'unavailable' })),
     };
   }
 
@@ -214,7 +215,7 @@ export class LinkController {
       await this.persist();
       if (reconnect) for (const row of directory) {
         const pin = next.get(row.id);
-        if (row.available && pin && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
+        if (pin && canDial(row, pin) && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
       }
     } catch (error) {
       if (error instanceof ExpiredAccountError) { await this.signOut(); return; }
@@ -231,7 +232,7 @@ export class LinkController {
     await this.persist();
     for (const entry of confirmed) {
       const pin = this.pins.get(entry.id);
-      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && row.available)) {
+      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && canDial(row, pin))) {
         await this.dial(pin, session, true);
       } else this.failed.add(entry.id);
     }

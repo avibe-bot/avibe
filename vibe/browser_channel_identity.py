@@ -140,7 +140,7 @@ def load_registered_browser_identity() -> RegisteredBrowserIdentity:
         raise _state_unavailable() from None
 
 
-def register_browser_identity() -> RegisteredBrowserIdentity:
+def register_browser_identity(*, loopback_port: int | None = None) -> RegisteredBrowserIdentity:
     """Register or refresh the public key for the current runtime binding."""
     from vibe.remote_access import BackendRequestError, _device_json_request
 
@@ -160,11 +160,10 @@ def register_browser_identity() -> RegisteredBrowserIdentity:
                 write_atomic(_key_path(), json.dumps(saved))
             private_key = X25519PrivateKey.from_private_bytes(_decode_32_bytes(saved["private_key"]))
             version = saved["key_version"]
-        receipt = _device_json_request(
-            config, "PUT", "browser-channel-key",
-            {"public_key": _b64url(private_key.public_key().public_bytes_raw()), "key_version": version},
-            timeout=5.0,
-        )
+        fields = {"public_key": _b64url(private_key.public_key().public_bytes_raw()), "key_version": version}
+        if loopback_port is not None:
+            fields["loopback_port"] = loopback_port
+        receipt = _device_json_request(config, "PUT", "browser-channel-key", fields, timeout=5.0)
         binding_id = receipt.get("binding_id")
         if (
             not isinstance(binding_id, str)

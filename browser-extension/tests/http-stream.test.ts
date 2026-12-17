@@ -39,7 +39,7 @@ describe('instance HTTP stream', () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(framed([0, 0, 0, 1, 7]))
       .mockRejectedValueOnce(new Error('Connection lost'));
     const stream = await HttpStream.open(origin, fetcher);
-    await expect(stream.post(Uint8Array.of(3), fetcher)).rejects.toThrow('Connection lost');
+    await expect(stream.post(Uint8Array.of(3), fetcher)).rejects.toThrow('Stream upload unavailable');
     await expect(stream.post(Uint8Array.of(3), fetcher)).rejects.toThrow('Invalid stream upload');
     expect(fetcher).toHaveBeenCalledTimes(2);
   });

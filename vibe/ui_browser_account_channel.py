@@ -21,7 +21,7 @@ from anyio import (
     create_task_group,
     fail_after,
 )
-from fastapi import Request, Response
+from fastapi import FastAPI, Request, Response
 from starlette.requests import ClientDisconnect
 from starlette.responses import StreamingResponse
 
@@ -351,18 +351,24 @@ async def _post(request: Request, stream: _HttpTransport) -> int:
         stream.posting = False
 
 
-def register_browser_account_channel(app):
+def register_browser_account_channel(app, *, loopback_port: int | None = None):
     streams: dict[str, _HttpTransport] = {}
 
     async def connect(request: Request):
         if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
             return Response(status_code=404)
-        if (
+        if loopback_port is not None and (
+            request.client is None or request.client.host != "127.0.0.1"
+            or request.headers.getlist("host") != [f"127.0.0.1:{loopback_port}"]
+        ):
+            return Response(status_code=403)
+        rejected = (
             "cookie" in request.headers or "authorization" in request.headers
-            or request.url.scheme != "https"
+            or request.url.scheme != ("https" if loopback_port is None else "http")
             or request.scope.get("raw_path") != CONNECTION_PATH.encode("ascii")
             or request.scope.get("query_string")
-        ):
+        )
+        if loopback_port is None and rejected:
             return Response(status_code=403)
         origin = _allowed_origin(request)
         if origin is None:
@@ -375,6 +381,8 @@ def register_browser_account_channel(app):
         }
 
         async def handler():
+            if rejected:
+                return Response(status_code=403)
             if request.method == "OPTIONS":
                 method = request.headers.getlist("access-control-request-method")
                 requested = request.headers.getlist("access-control-request-headers")
@@ -399,8 +407,17 @@ def register_browser_account_channel(app):
                 return Response(status_code=503)
             return _DownlinkResponse(_HttpTransport(registration, origin), streams, secrets.token_urlsafe(16), cors)
 
-        response = await app.dispatch_native_request(request, handler, parse_json=False)
+        response = (
+            await app.dispatch_native_request(request, handler, parse_json=False)
+            if loopback_port is None else await handler()
+        )
         response.headers.update(cors)
         return response
 
     app.add_api_route(CONNECTION_PATH, connect, methods=CONNECTION_METHODS, include_in_schema=False)
+
+
+def create_loopback_browser_app(port: int) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    register_browser_account_channel(app, loopback_port=port)
+    return app

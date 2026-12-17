@@ -50,12 +50,16 @@ try {
     return response.json();
   }
   await control({ origin: extensionOrigin });
+  const loopback = `http://127.0.0.1:${(await control()).loopback_port}`;
   const channelUrl = account + '/api/device/v1/browser/connection';
-  for (const headers of [
-    { Origin: `chrome-extension://${'a'.repeat(32)}` },
-    { Origin: extensionOrigin, Cookie: '__Host-vibe_remote_session=synthetic-lax' },
-    { Origin: extensionOrigin, Authorization: 'Bearer synthetic-denied' },
-  ]) assert.equal((await api.get(channelUrl, { headers })).status(), 403);
+  for (const endpoint of [channelUrl, loopback + '/api/device/v1/browser/connection']) {
+    for (const headers of [
+      { Origin: `chrome-extension://${'a'.repeat(32)}` },
+      { Origin: extensionOrigin, Cookie: '__Host-vibe_remote_session=synthetic-lax' },
+      { Origin: extensionOrigin, Authorization: 'Bearer synthetic-denied' },
+    ]) assert.equal((await api.get(endpoint, { headers })).status(), 403);
+  }
+  assert.equal((await api.get(loopback + '/api/session')).status(), 404);
   const page = browser.pages()[0] ?? await browser.newPage();
   await page.goto(instance + '/fixture/seed');
   assert.deepEqual((await browser.cookies(instance)).map(({ name }) => name).sort(), ['__Host-vibe_remote_session', 'fixture_cross_site']);
@@ -77,7 +81,9 @@ try {
   await popup.getByRole('button', { name: 'Connect selected (1)' }).click();
   await expect.poll(async () => (await control()).connections, { timeout: 20_000 }).toBe(1);
   await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
-  console.log('Signed manifest, Noise handshake, and authenticated link passed');
+  assert.equal((await control()).local_gets, 1);
+  assert.equal((await control()).gets, 0);
+  console.log('Signed manifest, loopback Noise handshake, and authenticated link passed');
   async function stopBackground() {
     const session = await browser.newCDPSession(page);
     try {
@@ -123,14 +129,14 @@ try {
   async function snapshot(hold) {
     return control({ snapshot: hold });
   }
-  const startupStream = (await control()).gets;
+  const startupStream = (await control()).local_gets;
   await duringRestore({ create: true });
   await popup.reload();
   await accept(false);
   await duringRestore({ end_active: true });
   await popup.reload();
   await expect(popup.getByRole('heading', { name: 'Taken back' })).toBeVisible();
-  assert.equal((await control()).gets, startupStream, 'Service worker suspension must keep the existing instance stream');
+  assert.equal((await control()).local_gets, startupStream, 'Service worker suspension must keep the existing instance stream');
   const endedPopup = popup.waitForEvent('close');
   await popup.getByRole('button', { name: 'Done', exact: true }).click();
   await endedPopup;
@@ -160,6 +166,26 @@ try {
     await takeBack();
     await page.goto(site + '/fixture/page');
   }
+  const localHold = await accept();
+  const localDisconnect = Date.now();
+  await control({ stop_loopback: true });
+  await expect.poll(async () => {
+    const state = await control();
+    return state.gets === 1 && state.connections === 1;
+  }, { timeout: 29_500 }).toBe(true);
+  const localFallbackMs = Date.now() - localDisconnect;
+  const fallback = await control();
+  assert.equal(fallback.local_gets, startupStream);
+  assert.equal(fallback.active.length, 0);
+  assert.equal(fallback.ended.at(-1), 'device_disconnected');
+  if (snapshotMode === '1') assert.deepEqual(await snapshot(localHold), { code: 'hold_inactive' });
+  const fallbackPopup = popup.waitForEvent('close');
+  await popup.getByRole('button', { name: 'Done', exact: true }).click();
+  await fallbackPopup;
+  popup = await openPopup();
+  assert.notEqual(await accept(), localHold);
+  await takeBack();
+  console.log(JSON.stringify({ localFallbackMs, previousLocalHoldEnded: true, freshHandoverOnHTTPS: true }));
   const before = await control();
   const disconnectedAt = Date.now();
   await control({ disconnect: true });
@@ -189,8 +215,11 @@ try {
   assert.ok(final.requests.filter((request) => request.dropped).length >= 2);
   const admitted = final.requests.filter((request) => [200, 204].includes(request.status) || request.dropped);
   assert.ok(admitted.some(({ method }) => method === 'OPTIONS'));
+  assert.ok(admitted.some(({ loopback }) => loopback));
+  assert.ok(admitted.some(({ loopback }) => !loopback));
   assert.ok(admitted.every((request) => request.origin === extensionOrigin && !request.cookie && !request.authorization && !request.query));
-  const result = { reconnectMs, streamGets: final.gets, admittedPosts: final.posts, silenceMs: final.silence_ms,
+  const result = { reconnectMs, localFallbackMs, localStreamGets: final.local_gets, streamGets: final.gets,
+    admittedPosts: final.posts, silenceMs: final.silence_ms,
     previousHoldEnded: true, activeHolds: final.active.length, deniedOriginAndCredentials: true,
     offerAndEndedSurvivedBackgroundRestore: true,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
