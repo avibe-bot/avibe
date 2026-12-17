@@ -305,3 +305,8 @@ Codec tests install this machine's `libopus` through the production installer
 (`tests/fixtures/voice_codec.py`) and skip without one; host chat/authority
 tests run in the ordinary suite. No live keys, shared endpoint, real Bot conversation,
 service restart, device provisioning, flashing or deployment is part of these tests.
+
+Speech endpointing now requires eight quiet 60 ms frames (480 ms). This saves
+240 ms against the previous 720 ms threshold. A pause of 420 ms can resume within
+the same utterance; a pause reaching 480 ms ends it. Natural hesitation and noisy
+room behavior still need microphone acceptance on the device.

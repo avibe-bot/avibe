@@ -101,7 +101,7 @@ class Codec:
 
 FRAME_MS = 60
 ONSET_FRAMES = 2  # Consecutive frames above the start level begin an utterance.
-END_SILENCE_FRAMES = 12  # 0.72 s below the end level ends it.
+END_SILENCE_FRAMES = 8  # 0.48 s below the end level ends it.
 NO_SPEECH_FRAMES = 84  # 5.04 s without a confirmed start ends the round; nothing is transcribed.
 MAX_FRAMES = 167  # 10.02 s of audio at most (preroll included); then it is transcribed as is.
 PREROLL_FRAMES = 5  # 300 ms kept before the onset, so the first syllable is not cut.

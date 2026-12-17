@@ -75,5 +75,5 @@ WAVs are consumed in order by `_play_sentences`, independently of text generatio
 
 - [x] Add content-free first-response timing and bounded sentence IPC.
 - [x] Pipeline complete sentence synthesis and playback with cancellation tests.
-- [ ] Change quiet threshold in its own commit and verify pause boundary.
+- [x] Change quiet threshold in its own commit and verify pause boundary.
 - [ ] Focused tests, lint, exact-head CI and Codex review; hand back without merging.
