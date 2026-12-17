@@ -27,6 +27,7 @@ from storage.models import (
 )
 from storage import message_deliveries
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret, protected_envelope, wrapped
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 
 
@@ -44,7 +45,7 @@ def _sealed(suffix: str = "1") -> Sealed:
 
 def _create(engine, **kw):
     with engine.begin() as conn:
-        return vs.create_secret(conn, sealed=_sealed(kw.get("name", "x").lower()), **kw)
+        return create_fixture_secret(conn, sealed=_sealed(kw.get("name", "x").lower()), **kw)
 
 
 def _establish_protected_secret(conn, name: str, credential: WebAuthnTestCredential | None = None) -> tuple[WebAuthnTestCredential, dict]:
@@ -567,8 +568,9 @@ def test_corrupt_fields_disable_mutations_without_losing_bytes(vault, caplog, ma
         assert meta["fields_state"] == "corrupt"
         assert vs.list_secrets(conn)[0]["fields_state"] == "corrupt"
         get_envelope = vs.get_protected_record_envelope if protection == "protected" else vs.get_envelope
-        assert get_envelope(conn, "LOGIN") == _sealed("login")
-        assert get_envelope(conn, "LOGIN.value") == _sealed("login")
+        expected = protected_envelope(_sealed("login")) if protection == "protected" else _sealed("login")
+        assert get_envelope(conn, "LOGIN") == expected
+        assert get_envelope(conn, "LOGIN.value") == expected
         assert sum("corrupt fields" in entry.message.lower() for entry in caplog.records) == 1
         assert "must-not-disappear" not in caplog.text
         before = dict(conn.execute(select(vault_secrets).where(vault_secrets.c.name == "LOGIN")).mappings().one())
@@ -646,8 +648,8 @@ def test_field_write_cas_without_explicit_version_has_no_conflict_side_effects(v
                 record = "LOGIN" if field == "value" else f"LOGIN.{field}"
                 vs.update_secret_field(conn, "LOGIN", field, _sealed("loser"), record=record, release_scopes=release_scopes)
         assert vs.get_secret_meta(conn, "LOGIN")["fields"] == ["value", "username", "other"]
-        assert vs.get_protected_envelope(conn, "LOGIN") == _sealed("login")
-        assert vs.get_protected_envelope(conn, "LOGIN.username") == _sealed("username")
+        assert vs.get_protected_envelope(conn, "LOGIN") == protected_envelope(_sealed("login"))
+        assert vs.get_protected_envelope(conn, "LOGIN.username") == protected_envelope(_sealed("username"))
         assert vs.get_protected_envelope(conn, "LOGIN.other") == _sealed("winner")
         # Only the winning write changed authorization and produced a field audit.
         assert vs.get_grant_created_by_request(conn, grant["request_id"])["status"] == "expired"
@@ -682,7 +684,7 @@ def test_protected_field_write_rejects_rename_after_record_resolution(vault, mon
     with vault.begin() as conn:
         with pytest.raises(vs.RecordMismatchError):
             vs.update_secret_field(conn, "LOGIN", field, _sealed("loser"), record=record, release_scopes=release_scopes)
-        assert vs.get_protected_envelope(conn, "LOGIN") == _sealed("login")
+        assert vs.get_protected_envelope(conn, "LOGIN") == protected_envelope(_sealed("login"))
         after = vs.get_secret_meta(conn, "LOGIN")
         assert after["updated_at"] == before["updated_at"]
         assert after["fields"] == ["password"]
@@ -896,7 +898,7 @@ def test_access_request_deduplicates_secret_members_and_exposes_field_metadata(v
             "envelope": {
                 "ciphertext": "ct-protected_login",
                 "nonce": "n-protected_login",
-                "wrap_meta": "wm-protected_login",
+                "wrap_meta": wrapped("wm-protected_login"),
             },
         }
         agent_payload = vs.get_request(conn, request["id"], audience=vs.REQUEST_AUDIENCE_AGENT)
@@ -922,7 +924,7 @@ def test_access_request_deduplicates_secret_members_and_exposes_field_metadata(v
         grant = _grant_from_request(conn, request)
         resolved = vs.resolve_secret_access(conn, "PROTECTED_LOGIN.username")
         assert resolved["grant"]["member_snapshot"] == ["PROTECTED_LOGIN"]
-        assert resolved["envelope"] == _sealed("username")
+        assert resolved["envelope"] == protected_envelope(_sealed("username"))
         scopes = []
         vs.update_secret_field(conn, "PROTECTED_LOGIN", "username", _sealed("new"), record="PROTECTED_LOGIN.username", release_scopes=scopes)
         assert vs.get_grant_created_by_request(conn, grant["request_id"])["status"] == "expired"
@@ -1071,7 +1073,7 @@ def test_tag_edits_do_not_mutate_existing_grant_snapshot(vault):
     with vault.begin() as conn:
         req = vs.create_access_request(conn, "A_KEY", requester={"session_id": "ses_1"}, delivery={"session_id": "ses_1"})
         grant = _grant_from_request(conn, req)
-        vs.create_secret(conn, name="B_KEY", protection="protected", sealed=_sealed("b"), tags=["deploy"])
+        create_fixture_secret(conn, name="B_KEY", protection="protected", sealed=_sealed("b"), tags=["deploy"])
         vs.update_secret_tags(conn, "B_KEY", ["deploy", "new-tag"])
         row = conn.execute(select(vault_grants).where(vault_grants.c.id == grant["id"])).mappings().one()
 

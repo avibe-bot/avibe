@@ -1,7 +1,7 @@
 // The Avibe extension's popup in Chrome (#4862, second round), one frame per state, at a Chrome popup's
 // width. Kit drafts: nothing here ships yet. Contract: docs/plans/device-browser-extension.md.
 import { frames, type FrameSpec } from '../../frame';
-import { ExtensionPopup, ToolbarIcon, type PopupState } from '../../kit/browser-extension';
+import { BrowserKeyChangePopup, ExtensionPopup, ToolbarIcon, type PopupState } from '../../kit/browser-extension';
 import { REQUEST_MAX, REQUEST_ORG, type TabRequest } from '../../kit/browser-extension-data';
 import { workbenchFixtures } from '../workbench/fixtures';
 
@@ -24,6 +24,10 @@ const designFrames = frames([
   popup('connect', '2 · 登录后：列出账号所在实例（完整地址和账号），前面勾选、默认全选；「连接所选（N）」或「暂不」', 420),
   popup('connect-result', '2b · 部分连上：逐个实例显示结果；身份校验没通过的不降级，可重试；「完成」关掉弹窗', 520),
   popup('idle', '2c · 之后再点开：显示当前状态，Max 已连接、CoinSummer 没连上（可重试）', 560, { name: 'idle-partial', partial: true }),
+  { name: 'key-change-review', title: 'Review a changed instance key', width: WIDTH, height: 470,
+    status: 'proposed', fixtures: workbenchFixtures(), render: () => <BrowserKeyChangePopup expanded={false} /> },
+  { name: 'key-change-confirm', title: 'Confirm before reconnecting to the instance', width: WIDTH, height: 470,
+    status: 'proposed', fixtures: workbenchFixtures(), render: () => <BrowserKeyChangePopup expanded /> },
   popup('not-connected', '3 · 选了「暂不」之后：再连接的入口', 360),
   popup('idle', '4 · 已连接、没有请求：点开插件的样子；「免确认使用这个浏览器」开关（默认关）；离线实例', 560),
   popup('direct-confirm', '4b · 打开免确认：一屏读完的 3 条（登录身份与网页误导；付款 / 改密码 / 两步验证停下等你，发送删除先问；随时可关）', 480),

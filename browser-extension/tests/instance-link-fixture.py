@@ -152,11 +152,13 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             if path == "/fixture/page":
                 return HTMLResponse('<!doctype html><html lang="en"><title>Example invoice</title><body>Example invoice café</body></html>')
             if path == "/fixture/sensitive":
+                receipt = "Example invoice café for fixture product.\n" * 2500
                 return HTMLResponse('''<!doctype html><title>Sensitive fixture</title><h1>Visible fixture receipt</h1>
                     <input type="password" value="synthetic-password-marker">
                     <input autocomplete="cc-number" value="synthetic-card-marker">
                     <input name="cvv" value="synthetic-cvv-marker">
-                    <p>synthetic-password-marker synthetic-card-marker synthetic-cvv-marker</p>''')
+                    <p>synthetic-password-marker synthetic-card-marker synthetic-cvv-marker</p>'''
+                    f"<pre>{receipt}</pre><p>End of fixture receipt</p>")
             if path == "/fixture/uncertain":
                 return HTMLResponse('''<!doctype html><title>Uncertain fixture</title>
                     <div contenteditable aria-label="Payment details">synthetic-unknown-field</div>''')
@@ -220,6 +222,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             trace = {"method": method, "cookie": b"cookie" in headers, "authorization": b"authorization" in headers,
                      "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"]),
                      "loopback": loopback}
+            if method == "OPTIONS":
+                trace["preflight_method"] = headers.get(b"access-control-request-method", b"").decode()
             requests.append(trace)
             if method == "POST" and stalled_stream is not None and headers.get(b"x-avibe-stream") == stalled_stream:
                 # Simulate a lost uplink after TLS. The browser still receives HTTP acknowledgments.
@@ -241,6 +245,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                             stream_gets += 1
                         live_stream = stream_id = dict(message["headers"])[b"x-avibe-stream"]
                     posts += method == "POST" and status == 204
+                if method == "GET" and message["type"] == "http.response.body" and "preamble" not in trace:
+                    trace["preamble"] = message.get("body") == b"AVB2"
                 await send(message)
 
             try:

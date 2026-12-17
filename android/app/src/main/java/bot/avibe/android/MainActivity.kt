@@ -494,27 +494,21 @@ open class MainActivity : Activity() {
         if (webViewSupportPreferences.getBoolean(key, false)) return
 
         val notice = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(initialPageColor)
-            setPadding(dp(16), dp(12), dp(16), dp(4))
+            setPadding(dp(16), dp(4), dp(16), dp(4))
         }
-        notice.addView(TextView(this).apply {
-            setText(R.string.webview_support_notice_title)
-            textSize = 16f
-            setTypeface(typeface, Typeface.BOLD)
-            accessibilityHeadingCompat()
-        })
         notice.addView(TextView(this).apply {
             setText(R.string.webview_support_notice_message)
             textSize = 14f
-            setPadding(0, dp(4), 0, 0)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+            marginEnd = dp(8)
         })
         notice.addView(button(R.string.webview_support_notice_acknowledge) {
             webViewSupportPreferences.edit().putBoolean(key, true).apply()
             column.removeView(notice)
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.END
-        })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         column.addView(notice)
     }
 

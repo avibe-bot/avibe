@@ -17,6 +17,7 @@ from storage.models import (
     vault_secrets,
 )
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import api, remote_access
 
 
@@ -66,7 +67,7 @@ def _sealed(name: str) -> Sealed:
 
 
 def _create_secret(conn, name: str, **kwargs) -> None:
-    vault_service.create_secret(conn, name=name, sealed=_sealed(name), **kwargs)
+    create_fixture_secret(conn, name=name, sealed=_sealed(name), **kwargs)
 
 
 def _secret_id(conn, name: str) -> str:

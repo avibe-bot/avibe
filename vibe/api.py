@@ -4026,13 +4026,14 @@ def generate_vault_totp_code(
     }
 
 
-def get_vault_settings() -> dict:
+def get_vault_settings(*, user_context: Any = None, owner_session_ok: bool | None = None) -> dict:
     from storage import vault_service
 
     engine = _vault_engine()
     with engine.begin() as conn:
         settings = vault_service.get_vault_settings(conn)
-    return {"ok": True, "settings": settings, "policy": vault_service.vault_session_policy(settings)}
+        passkey = vault_service.get_vault_passkey_status(conn, user_context=user_context, owner_session_ok=owner_session_ok)
+    return {"ok": True, "settings": settings, "policy": vault_service.vault_session_policy(settings), "passkey": passkey}
 
 
 def save_vault_settings(payload: dict, *, user_context: Any = None) -> dict:
@@ -4955,6 +4956,25 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
         raise VaultApiError(str(exc), code="protected_authz_setup_required", status=409, message_key="vault.policy.setup_required") from exc
     except vault_service.InvalidProtectedAuthzError as exc:
         raise VaultApiError(str(exc), code="invalid_protected_authz", status=403, message_key="vault.policy.authz_invalid") from exc
+    except vault_service.InvalidRequestError as exc:
+        raise VaultApiError(str(exc), code="invalid_request", status=400, message_key="vault.policy.invalid_request") from exc
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    _publish_vaults_updated(scope="setup")
+    return result
+
+
+def reset_vault_passkey(payload: Any = None, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        if payload is not None and (not isinstance(payload, dict) or payload):
+            raise vault_service.InvalidRequestError("Passkey reset takes an empty object only")
+        with _vault_engine().begin() as conn:
+            result = vault_service.reset_vault_passkey(conn, user_context=user_context)
+    except vault_service.VaultPasskeyResetError as exc:
+        code = "vault_passkey_not_configured" if exc.reason == "not_configured" else f"vault_passkey_reset_{exc.reason}"
+        raise VaultApiError(str(exc), code=code, status=409, message_key=f"vault.passkey_reset.{exc.reason}") from exc
     except vault_service.InvalidRequestError as exc:
         raise VaultApiError(str(exc), code="invalid_request", status=400, message_key="vault.policy.invalid_request") from exc
     except vault_service.VaultSecretAccessError as exc:

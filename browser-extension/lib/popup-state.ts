@@ -15,7 +15,8 @@ export interface Instance {
 
 export interface InstanceRow extends Instance {
   pin?: InstancePin;
-  status: 'available' | 'unavailable' | 'connected' | 'identity-failed';
+  confirmation?: string;
+  status: 'available' | 'unavailable' | 'connected' | 'identity-failed' | 'key-changed';
 }
 
 export interface Offer {
@@ -50,11 +51,18 @@ export type PopupCommand =
   | { type: 'snapshot'; windowId: number }
   | { type: 'sign-in' | 'sign-out' | 'not-now' | 'done' }
   | { type: 'connect'; confirmed: Pick<InstanceRow, 'id' | 'origin' | 'pin'>[] }
+  | { type: 'confirm-key' | 'decline-key'; instanceId: string; confirmation: string }
   | { type: 'disconnect'; instanceId: string }
   | { type: 'decide'; offer: Offer; windowId: number; tab?: Tab }
   | { type: 'take-back'; holdId: string };
 
 export const isPending = (offer: Offer, now: number) => offer.expiresAt > now;
+
+export function needsReconnectHeading(state?: Snapshot): boolean {
+  if (!state?.account || !state.confirmedSetup || state.active || state.offers.length || state.ended) return false;
+  return state.instances.some((row) => row.status === 'key-changed') &&
+    !state.instances.some((row) => row.status === 'connected');
+}
 
 export function sameOffer(a: Offer, b: Offer) {
   return a.requestId === b.requestId && a.target === b.target && a.instanceId === b.instanceId && a.instanceName === b.instanceName &&
