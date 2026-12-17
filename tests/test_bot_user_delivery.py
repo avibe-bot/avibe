@@ -203,7 +203,7 @@ def test_a_working_bot_takes_the_users_message_into_its_turn(isolated_state, bot
         # Refused: it waits for the Turn to end, and nothing claims it arrived, the Bot's place included (D13).
         assert bot_events == []
         assert (response.status_code, body["queued"]) == (202, True)
-        assert delivery["priority"] == "p3"
+        assert delivery["priority"] == "p1"
         assert "先停一下，换成看 avault" not in _transcript(engine, session_id)
         with engine.connect() as conn:
             assert [row["id"] for row in message_deliveries.list_queued(conn, session_id)] == [body["id"]]

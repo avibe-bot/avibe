@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
+import logging
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -239,6 +241,68 @@ def test_native_failure_never_enters_http_recovery_streak(tmp_path, backend, dia
         assert service.adapter.invocations == []
         assert not any(event["kind"] == "recover" for event in service.events.list())
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason,stream", [
+    (None, False), (None, True), ("no_protocol_evidence", False), ("stale_generation", False),
+    ("stale_generation", True), ("source_changed", False), ("source_blocked", False), ("source_missing", False),
+])
+async def test_route_verification_diagnostic_preserves_held_recovery(tmp_path, sqlite_db_factory, monkeypatch, caplog, reason, stream):
+    """MH-RETRY-RECOVERY-001: forwarding a 200 is not proof for the held route."""
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as deliveries
+    from storage.db import sqlite_engine_scope
+
+    monkeypatch.setattr("vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled", lambda: False)
+    source = _source("src_recovery01", "Private label", protocol="anthropic", vendor="anthropic")
+    service, clock, models = configured_service(tmp_path, sources=[source])
+    route = ("claude", models["claude"])
+    monkeypatch.setattr(deliveries, "turn_now_iso", lambda: clock.now().isoformat())
+    metadata, output, terminal, buffered = WIRE["anthropic"]
+    body = metadata + output + terminal if stream else buffered
+    if reason == "no_protocol_evidence":
+        body = b'{"unknown":"private response"}'
+
+    async def respond(_request):
+        # Change the settlement owner after the gateway admitted this request.
+        config = service.store.load()
+        current = config.sources[0]
+        # A newer sibling must neither stale this proof nor mask a changed identity.
+        if reason in {None, "source_changed"}:
+            service._reserve_settlement_generation(current.id, source=current, model_id="sibling")
+        if reason == "stale_generation":
+            service._reserve_settlement_generation(current.id, source=current, model_id="shared-model")
+        elif reason == "source_missing":
+            config.sources = []
+            service.store.save(config)
+        elif reason == "source_changed":
+            current.base_url = "https://replacement.invalid"
+            service.store.save(config)
+        elif reason == "source_blocked":
+            current.model_states["shared-model"] = ModelHubSourceStateConfig(
+                status="needs_action", detail_key="models.source.needs_action.credential_revoked",
+            )
+            service.store.save(config)
+        return web.Response(body=body, content_type="text/event-stream" if stream else "application/json")
+
+    with sqlite_engine_scope(sqlite_db_factory(tmp_path / "held.db")) as engine:
+        manager = SessionTurnManager()
+        manager._engine = engine
+        service.on_verified_route_inference = manager.record_verified_outage_recovery
+        with engine.begin() as conn:
+            deliveries.mark_outage_route_waiting(conn, route)
+        caplog.set_level(logging.INFO, logger="core.handlers.model_hub.service")
+        async with loopback_engine(tmp_path, service, respond):
+            async with gateway_client(service, *route) as (_, client, url, headers):
+                async with client.post(url, headers=headers, json={"model": "shared-model", "stream": stream}) as response:
+                    assert response.status == 200 and await response.read() == body
+        with engine.connect() as conn:
+            assert bool(deliveries.outage_route_state(conn, route).get("verified")) is (reason is None)
+    digest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()[:16]
+    lines = [record.getMessage() for record in caplog.records if "Hub route verification skipped" in record.getMessage()]
+    assert lines == ([] if reason is None else [
+        f"Model Hub route verification skipped: reason={reason} route={digest} generation=1",
+    ])
 
 
 @pytest.mark.parametrize("backend", BACKENDS)

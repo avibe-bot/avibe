@@ -1141,7 +1141,9 @@ async def test_cancel_settles_unaccepted_starting_owner_when_runtime_is_gone(
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == "stopped"
     assert turn["terminal_evidence_kind"] == "runtime_gone"
-    assert delivery["state"] == "retired"
+    # A controller without a runtime cannot hydrate the successor. The
+    # person's original input must still be visible after that failed start.
+    assert delivery["state"] == "queued"
     assert session["agent_status"] != "running"
 
 
@@ -1188,8 +1190,9 @@ async def test_cancel_abandons_unknown_start_without_replaying(
         return True
 
     manager._start_persisted_turn = _start
-    with patch("core.inbox_events.bus.publish"):
+    with patch("core.inbox_events.bus.publish") as publish:
         result = await manager.cancel("ses-unknown")
+    publish.assert_any_call("queue.updated", {"session_id": "ses-unknown"})
 
     assert result["ok"] is True
     assert result["status"] == "stale_released"
@@ -1212,6 +1215,11 @@ async def test_cancel_abandons_unknown_start_without_replaying(
     assert turn["terminal_evidence_kind"] == "runtime_gone"
     assert delivery["state"] == "retired"
     assert successors == []
+    with engine.begin() as conn:
+        [notice] = delivery_store.list_queued(conn, "ses-unknown", include_steering=True)
+        assert notice["id"] == "delivery-unknown" and notice["unconfirmed"]
+        assert delivery_store.dismiss_unconfirmed_steer(conn, delivery)
+        assert not delivery_store.list_queued(conn, "ses-unknown", include_steering=True)
 
 
 def _held_for_explicit_retry(conn, delivery_id: str) -> None:
@@ -1238,6 +1246,22 @@ def _held_for_explicit_retry(conn, delivery_id: str) -> None:
         .where(delivery_store.message_deliveries.c.id == delivery_id)
         .values(delivery_history_json=json.dumps(history))
     )
+
+
+def test_held_person_does_not_pin_an_unobservable_older_outage_head(tmp_path):
+    """A route must not wait on work hidden by the Session's P1 retry hold."""
+    engine = _engine(tmp_path)
+    with engine.begin() as conn:
+        _session(conn, "ses_main")
+        _delivery(conn, "a-older", "ses_main", now="2026-01-01T00:00:00Z")
+        _delivery(conn, "b-person", "ses_main", now="2026-01-01T00:00:01Z")
+        table = delivery_store.message_deliveries
+        conn.execute(update(table).where(table.c.id == "b-person").values(priority="p1"))
+        _held_for_explicit_retry(conn, "b-person")
+        older = delivery_store.get_delivery(conn, "a-older")
+        assert not delivery_store.is_session_outage_head(conn, older)
+        assert delivery_store.outage_hold_needs_external_input(conn, older)
+    engine.dispose()
 
 
 @pytest.mark.anyio

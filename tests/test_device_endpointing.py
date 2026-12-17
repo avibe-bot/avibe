@@ -472,6 +472,10 @@ class ScriptedScope:
         assert action == "speech"
         return {"audio": tts_wav()}
 
+    async def voice_turn(self, conversation_id, request_id, audio, *, emit):
+        self.calls.append(("voice_turn", None))
+        raise ValueError("device_realtime_unavailable")
+
     async def answer(self, conversation_id, request_id, text, *, emit=None):
         self.calls.append(("answer", text))
         await asyncio.sleep(self.delays.get("answer", 0))
@@ -551,7 +555,7 @@ def only_numbers_and_enums(events):
 async def test_a_wake_turn_reaches_stt_answer_and_speech_then_ends_without_speech(voice_codec):  # noqa: F811
     conversation, scope, events, wake = conversation_with([SAID, NOTHING])
     await drive(conversation, wake)
-    assert [call[0] for call in scope.calls] == ["open", "transcribe", "answer", "speech"]
+    assert [call[0] for call in scope.calls] == ["open", "voice_turn", "transcribe", "answer", "speech"]
     assert scope.calls[0] == ("open", "tilt")
     first, second = turns(events)
     assert (first["turn"], first["reason"], first["outcome"], first["phase"]) == (1, "silence", "ok", "settle")

@@ -701,7 +701,9 @@ def test_run_aborts_launch_if_turn_terminalized_during_status_write(
     async def _exercise() -> None:
         deliver_task = asyncio.create_task(
             manager.deliver(
-                DeliveryRequest(session_id="ses_run_abort", priority="p1", content="stop before launch"),
+                # Use Harness work here: an unwritten person input is supposed
+                # to launch again under a new Turn (MESSAGE-DELIVERY-022).
+                DeliveryRequest(session_id="ses_run_abort", priority="p1", content="stop before launch", source="harness"),
                 context=_context("ses_run_abort", backend="vibey"),
             )
         )

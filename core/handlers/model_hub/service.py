@@ -1094,6 +1094,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._jina_fetch_sent_at: deque[datetime] = deque()
         self._local_fetch_engine = None
         self._next_settlement_generation = PRE_ATTEMPT_SETTLEMENT_GENERATION
+        self._recent_verification_skips: deque[tuple[int, str]] = deque(maxlen=128)
         self._latest_source_attempt_generation: dict[str, int] = {}
         self._model_attempts: dict[tuple[str, str], tuple[int, tuple]] = {}
         self._source_fences: dict[str, int] = {}
@@ -1544,16 +1545,26 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._source_fences[source.id] = generation
 
     def _settlement_current(self, source: ModelHubSourceConfig, generation: int | None, model_id: str | None = None) -> bool:
-        if generation is None or generation < self._source_fences.get(source.id, generation):
-            return False
+        return self._settlement_rejection(source, generation, model_id) is None
+
+    def _settlement_rejection(
+        self, source: ModelHubSourceConfig, generation: int | None, model_id: str | None,
+    ) -> str | None:
+        if generation is None:
+            return "generation_missing"
+        if generation < self._source_fences.get(source.id, generation):
+            return "stale_generation"
         # A newer sibling request cannot supersede this model. Keep the Source ledger
         # for tool-only services, manual Tests and pre-restart native observations.
         if model_id is not None and (attempt := self._model_attempts.get((source.id, model_id))) is not None:
-            return attempt == (generation, source_identity(source))
-        return (
-            generation >= self._latest_source_attempt_generation.get(source.id, generation)
-            and self._source_attempt_identities.get(source.id, source_identity(source)) == source_identity(source)
-        )
+            if generation != attempt[0]:
+                return "stale_generation"
+            identity = attempt[1]
+        else:
+            if generation < self._latest_source_attempt_generation.get(source.id, generation):
+                return "stale_generation"
+            identity = self._source_attempt_identities.get(source.id, source_identity(source))
+        return None if identity == source_identity(source) else "source_changed"
 
     def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str], SourceRecoveryAnnotation]:
         """Read live health once; preview/guard drafts cannot mutate its owner."""
@@ -7977,6 +7988,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             except Exception:
                 logger.exception("Could not record qualifying Model Hub recovery for held Harness inputs")
 
+    def _log_skipped_route_verification(self, reason: str, backend: str, model_id: str, generation: int | None) -> None:
+        # First output and terminal observations can repeat the same rejection.
+        # Coalesce only logs, never the verification checks or their effects.
+        if generation:
+            key = (generation, reason)
+            if key in self._recent_verification_skips:
+                return
+            self._recent_verification_skips.append(key)
+        # Custom routes can contain private names. Never log the source, request or wire outcome.
+        route = hashlib.sha256(json.dumps((backend, model_id), separators=(",", ":")).encode()).hexdigest()[:16]
+        logger.info(
+            "Model Hub route verification skipped: reason=%s route=%s generation=%s", reason, route, generation,
+        )
+
     async def _record_recovery_success(
         self, source_id: str, generation: int | None, *, backend: EventAgent, model_id: str,
         tested_source: ModelHubSourceConfig | None = None, target_model_id: str | None = None,
@@ -7986,6 +8011,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             config = self.store.load()
             source = next((item for item in config.sources if item.id == source_id), None)
             if source is None or generation is None or source.supply_channel != "hub":
+                if tested_source is None:
+                    reason = "source_missing" if source is None else "generation_missing" if generation is None else "not_hub"
+                    self._log_skipped_route_verification(reason, backend, model_id, generation)
                 return
             if tested_source is not None:
                 if (
@@ -8013,7 +8041,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._fence_source_attempts(source, generation)
                 recovered = self.recovery.clear_source(source_id) or blocked or bool(source.model_states)
             else:
-                if not self._settlement_current(source, generation, target) or source.state_for(target).status in {"needs_action", "error"}:
+                reason = self._settlement_rejection(source, generation, target)
+                if reason is not None:
+                    self._log_skipped_route_verification(reason, backend, model_id, generation)
+                    return
+                if source.state_for(target).status in {"needs_action", "error"}:
+                    self._log_skipped_route_verification("source_blocked", backend, model_id, generation)
                     return
                 await self._publish_verified_route_inference(backend, model_id)
                 recovered = self.recovery.succeeded(source, target)
@@ -8481,8 +8514,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
         allow_buffered_replay: bool,
     ) -> HandleSettlement:
+        observed_output = False
         if resolved is not None and resolved.handle is not None and not allow_buffered_replay:
-            await self._observe_handle_recovery(
+            observed_output = await self._observe_handle_recovery(
                 resolved.source_id, resolved.settlement_generation, resolved.handle,
                 backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
             )
@@ -8531,7 +8565,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Preserve ordinary first-output recovery evidence, but not for the
             # discarded overload: it must extend the existing failure streak,
             # not briefly announce recovery and reset its own backoff.
-            await self._observe_handle_recovery(
+            observed_output = await self._observe_handle_recovery(
                 resolved.source_id, resolved.settlement_generation, resolved.handle,
                 backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
             )
@@ -8541,6 +8575,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 await self._record_recovery_success(
                     resolved.source_id, resolved.settlement_generation,
                     backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
+                )
+            elif not observed_output and outcome.kind is RawOutcomeKind.SUCCESS:
+                self._log_skipped_route_verification(
+                    "no_protocol_evidence", resolved.backend, resolved.requested_model_id, resolved.settlement_generation,
                 )
             await self._verify_successful_source(
                 resolved.source_id, resolved.credential_ref, resolved.verification_pending, outcome,
@@ -9534,6 +9572,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     await self._record_recovery_success(
                         source.id, settlement_generation, backend=cast(BackendName, backend), model_id=model_id, target_model_id=target_model,
                     )
+                elif outcome.kind is RawOutcomeKind.SUCCESS:
+                    self._log_skipped_route_verification("no_protocol_evidence", backend, model_id, settlement_generation)
                 await self._verify_successful_source(
                     source.id, source.credential_ref, verification_pending, outcome,
                 )
@@ -9757,13 +9797,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     async def _observe_handle_recovery(
         self, source_id: str, generation: int | None, handle: InvokeHandle,
         *, backend: BackendName, model_id: str, target_model_id: str,
-    ) -> None:
+    ) -> bool:
         observed = handle.observed
         proved = observed is not None and observed.model_output_started
         if proved:
             await self._record_recovery_success(
                 source_id, generation, backend=backend, model_id=model_id, target_model_id=target_model_id,
             )
+        return proved
 
     async def resolve_with_recovery(
         self, *, recovery_observer: Callable[[dict | None], None] | None = None,
