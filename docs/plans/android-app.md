@@ -64,9 +64,15 @@ Android applications, is outside this plan. It is a third platform with its own
 toolchain, application model, distribution, and acceptance results. A Huawei or
 Honor phone that still runs Android APKs remains in this plan.
 
-The minimum Android API level and minimum supported WebView package are open
-decisions. The device lab selects them from observed bridge, authentication,
-media, and file behavior rather than from market-share estimates alone.
+The minimum Android API level for release remains a device-matrix decision.
+On December 17, 2026, the owner set the minimum supported WebView engine to
+Chromium 111. Android reads the Chromium major from the provider's default
+WebView user agent. Workbench stays usable on older engines and shows a
+dismissible notice once per Chromium major. The acknowledgement survives
+app upgrades and resets if app data is cleared or the app is reinstalled.
+Chromium 111 and later do not show the notice. Existing compatibility for
+missing `MULTI_PROFILE` or `DOCUMENT_START_SCRIPT` remains available, with
+no new styling workarounds for engines below the floor.
 
 ## 3. Shared product and separate shells
 

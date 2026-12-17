@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.FrameLayout
@@ -54,6 +55,10 @@ open class MainActivity : Activity() {
     private val documents = DocumentActions(this)
     private val unreadNotifications = UnreadNotifications(this)
     private val preferences by lazy { getSharedPreferences("instances", MODE_PRIVATE) }
+    private val webViewSupportPreferences by lazy { getSharedPreferences("webview_support", MODE_PRIVATE) }
+    private val webViewSupportNoticeKey by lazy {
+        webViewNoticeKey(runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull())
+    }
     private val initialPageColor get() = getColor(R.color.page_background)
 
     @Suppress("DEPRECATION") // Android 14 and earlier need explicit status bar transparency.
@@ -453,6 +458,7 @@ open class MainActivity : Activity() {
         }
         runtime = browser
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        addWebViewSupportNotice(column)
         if (!browser.bridgeInstalled && !compatibilityChrome) {
             column.addView(Button(this).apply {
                 text = getString(R.string.browser_mode, provider.versionName ?: getString(R.string.unknown_version))
@@ -481,6 +487,35 @@ open class MainActivity : Activity() {
         runtimeContainer = column
         root.addView(column)
         browser.load(route)
+    }
+
+    private fun addWebViewSupportNotice(column: LinearLayout) {
+        val key = webViewSupportNoticeKey ?: return
+        if (webViewSupportPreferences.getBoolean(key, false)) return
+
+        val notice = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(initialPageColor)
+            setPadding(dp(16), dp(12), dp(16), dp(4))
+        }
+        notice.addView(TextView(this).apply {
+            setText(R.string.webview_support_notice_title)
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            accessibilityHeadingCompat()
+        })
+        notice.addView(TextView(this).apply {
+            setText(R.string.webview_support_notice_message)
+            textSize = 14f
+            setPadding(0, dp(4), 0, 0)
+        })
+        notice.addView(button(R.string.webview_support_notice_acknowledge) {
+            webViewSupportPreferences.edit().putBoolean(key, true).apply()
+            column.removeView(notice)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.END
+        })
+        column.addView(notice)
     }
 
     private fun compatibilityAvatar(initial: String?): View {

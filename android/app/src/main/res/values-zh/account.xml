@@ -2,5 +2,8 @@
     <string name="account">账号</string>
     <string name="switch_instance">切换实例</string>
     <string name="account_webview_required">请更新 Android 系统 WebView 后再登录 Avibe。</string>
+    <string name="webview_support_notice_title">系统浏览器组件版本较旧</string>
+    <string name="webview_support_notice_message">部分界面可能显示不正常，登录和聊天不受影响。</string>
+    <string name="webview_support_notice_acknowledge">知道了</string>
     <string name="loading_workbench">正在加载工作台</string>
 </resources>

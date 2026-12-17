@@ -19,9 +19,17 @@ pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin
 [Gradle Java compatibility table](https://docs.gradle.org/8.13/userguide/compatibility.html#java_runtime),
 and [Kotlin Gradle Plugin compatibility table](https://kotlinlang.org/docs/gradle-configure-project.html).
 API 26 is the development floor for the WebView renderer recovery callback.
-The device matrix will establish the supported Android and WebView versions.
 The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
 suffixes for local builds. System WebView is the only Web runtime.
+
+The minimum supported WebView engine is Chromium 111 (decision of December 17,
+2026). Older engines can still open Workbench and see a dismissible notice
+once per Chromium major. Selecting **Got it** remembers the acknowledgement
+across app restarts and in-place app upgrades. Clearing app data or
+reinstalling starts fresh. Chromium 111 and later never show the notice.
+Keep the existing compatibility path for missing `MULTI_PROFILE` or
+`DOCUMENT_START_SCRIPT`. Engines below the floor receive no new styling
+workarounds.
 
 The Gradle build packages the shared mobile Web UI and uses Python 3 to
 generate its grouped open-source notices. Install the locked npm dependencies
