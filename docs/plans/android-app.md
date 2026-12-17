@@ -168,12 +168,11 @@ shows a native skeleton and top progress line during the initial instance
 load. An avatar sits at the trailing edge of the Workbench header and opens
 the native account page, which includes Switch instance. The instance uses a
 software layer to avoid stale tiles observed with hardware composition in the
-API 35 fixture. A voice-only bridge is installed on the committed instance
-main frame through the origin-scoped message listener. It uses the same native
-PCM recorder as the full-capability path. The Workbench bundle discovers it
-when it becomes ready, so compatibility voice requires both the APK and an
-updated instance. Haptics and local unread notifications still require the
-full-capability path.
+API 35 fixture. A restricted bridge is installed on the committed instance
+main frame through the origin-scoped message listener. It exposes native
+PCM capture, haptics, and local unread updates. Workbench checks at startup
+and when the bridge becomes ready, so compatibility features require both
+the APK and an updated instance.
 
 This Android onboarding slice
 shows email and password sign-in. It omits provider and primary passkey
@@ -382,10 +381,14 @@ The supported notification model is:
    foregrounded and fetches missed messages when opened. While the app is in
    the background and its WebView still receives unread updates, Android can
    post one local system notification with the number of new replies. Opening
-   it returns to the selected instance. Returning to the foreground or clearing
-   the unread count removes the notification. Android 13 and later ask once
-   after the Workbench supplies its first unread count. Delivery depends on the
-   existing stream and stops when the OS suspends or stops the app.
+   it returns to the conversation in the live selected instance. The app
+   clears the notification on return to the foreground or when that
+   conversation's unread count reaches zero. Android 13 and later ask once
+   after an unread count increases. If the increase is observed in the
+   background, the request waits until the app returns to the foreground.
+   This uses the Android notification permission on MagicOS as well.
+   Delivery depends on the existing stream and stops when the OS suspends
+   or stops the app.
 2. After the separate shared-core capability is delivered, an eligible
    Workbench event may notify the user's bound WeChat or Feishu/Lark private
    destination without duplicating an active foreground surface.

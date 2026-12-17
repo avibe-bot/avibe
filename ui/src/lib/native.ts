@@ -195,7 +195,7 @@ function bridge(): AvibeNative | null {
 }
 
 export function isAndroidNativeShell(): boolean {
-  return bridge()?.platform === 'android' || androidCompatibilityVoice() !== null;
+  return bridge()?.platform === 'android' || androidCompatibilityBridge() !== null;
 }
 
 export function isAndroidCompatibility(): boolean {
@@ -204,16 +204,27 @@ export function isAndroidCompatibility(): boolean {
 
 export const ANDROID_COMPAT_BRIDGE_READY = 'avibe:android-compat-bridge-ready';
 
-function androidCompatibilityVoice(): AvibeNative | null {
+function androidCompatibilityBridge(): AvibeNative | null {
   if (!isAndroidCompatibility() || typeof window === 'undefined') return null;
   const native = window.avibeAndroidVoice;
   return native?.contract === 1 && native.platform === 'android' &&
     typeof native.call === 'function' && typeof native.on === 'function' &&
-    native.capabilities?.voiceCapture === 1 ? native : null;
+    native.capabilities && typeof native.capabilities === 'object' ? native : null;
+}
+
+/** Probe now and again when the compatibility document receives its bridge. */
+export function watchNativeCompatibilityReady(probe: () => void): (() => void) | undefined {
+  if (!isAndroidCompatibility() || typeof window === 'undefined') {
+    probe();
+    return;
+  }
+  window.addEventListener(ANDROID_COMPAT_BRIDGE_READY, probe);
+  probe();
+  return () => window.removeEventListener(ANDROID_COMPAT_BRIDGE_READY, probe);
 }
 
 function voiceBridge(): AvibeNative | null {
-  return bridge() ?? androidCompatibilityVoice();
+  return bridge() ?? androidCompatibilityBridge();
 }
 
 async function callNativeVoice<T>(
@@ -637,6 +648,26 @@ export function setNativeBadge(count: number): boolean {
   return true;
 }
 
+function androidLocalNotifications(): AvibeNative | null {
+  const native = bridge() ?? androidCompatibilityBridge();
+  return native?.platform === 'android' && native.capabilities.localNotifications === 1 ? native : null;
+}
+
+export function hasAndroidLocalNotifications(): boolean {
+  return androidLocalNotifications() !== null;
+}
+
+/** The authoritative unread counts for conversations with notifications enabled. */
+export function syncAndroidLocalNotifications(counts: Record<string, number>): void {
+  const native = androidLocalNotifications();
+  if (!native) return;
+  // Keep the full snapshot within the Android bridge limit. Truncating it
+  // would tell Android that the omitted conversations were read.
+  const payload = { counts };
+  if (JSON.stringify(payload).length > 15_000) return;
+  void native.call('notifications.unread', payload).catch(() => {});
+}
+
 /** The most unread Sessions one `notifications.reconcile` may name (docs/plans/ios-app.md section 4). */
 export const NATIVE_RECONCILE_MAX_SESSIONS = 1000;
 const NATIVE_RECONCILE_MAX_ID_LENGTH = 200;
@@ -680,29 +711,22 @@ export function reconcileNativeNotifications(
 }
 
 export async function nativeHapticImpact(style: NativeImpactStyle): Promise<boolean> {
-  try {
-    if (!hasNativeCapability('haptics')) return false;
-    await callNative<null>('haptics', 'haptics.impact', { style });
-    return true;
-  } catch {
-    return false;
-  }
+  return callHaptics('haptics.impact', { style });
 }
 
 export async function nativeHapticNotify(type: NativeNotificationType): Promise<boolean> {
-  try {
-    if (!hasNativeCapability('haptics')) return false;
-    await callNative<null>('haptics', 'haptics.notify', { type });
-    return true;
-  } catch {
-    return false;
-  }
+  return callHaptics('haptics.notify', { type });
 }
 
 export async function nativeHapticSelection(): Promise<boolean> {
+  return callHaptics('haptics.selection', {});
+}
+
+async function callHaptics(method: string, params: Record<string, unknown>): Promise<boolean> {
   try {
-    if (!hasNativeCapability('haptics')) return false;
-    await callNative<null>('haptics', 'haptics.selection');
+    const native = bridge() ?? androidCompatibilityBridge();
+    if (!native || (native.capabilities.haptics ?? 0) < 1) return false;
+    await native.call<null>(method, params);
     return true;
   } catch {
     return false;

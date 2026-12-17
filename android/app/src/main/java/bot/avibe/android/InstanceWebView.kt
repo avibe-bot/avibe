@@ -29,6 +29,7 @@ internal class InstanceWebView(
     requestRecordingPermission: ((Boolean) -> Unit) -> Unit,
     private val documents: DocumentActions,
     private val setUnreadCount: (Int) -> Unit,
+    private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val resetUnreadCount: () -> Unit,
     profileName: String? = null,
     showAccount: ((String) -> Boolean)? = null,
@@ -52,7 +53,8 @@ internal class InstanceWebView(
     val statusBarColor get() = statusBar.color
     private val voice = VoiceCapture(activity, ::isForegroundInstance, requestRecordingPermission, ::emitVoice)
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
-        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, showAccount, setAccountActionAvailable, instanceName, compatibility)
+        openExternal, ::isForegroundInstance, voice, ::receiveUnreadCount, ::receiveUnreadSessions,
+        showAccount, setAccountActionAvailable, instanceName, compatibility)
     val bridgeInstalled: Boolean
 
     init {
@@ -65,6 +67,10 @@ internal class InstanceWebView(
 
     private fun receiveUnreadCount(count: Int) {
         if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadCount(count)
+    }
+
+    private fun receiveUnreadSessions(counts: Map<String, Int>) {
+        if (!destroyed && !rendererGone && committedOrigin == origin) setUnreadSessions(counts)
     }
 
     private fun emitVoice(event: String, payload: JSONObject) {
@@ -229,6 +235,10 @@ internal class InstanceWebView(
         val destination = if (policy.restorableRoute(url) == route) url else "${origin.url}/"
         updateBrandHeader(destination)
         view.loadUrl(destination)
+    }
+
+    fun openNotificationRoute(route: String) {
+        if (!destroyed && !rendererGone && committedOrigin == origin) load(route)
     }
 
     private fun restoreLoginForm() {
