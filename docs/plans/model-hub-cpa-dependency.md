@@ -72,16 +72,21 @@ promotion (`model-hub-engine-qualification.yml` remains mandatory for
 release and preserves a manifest-keyed backup that can restore missing assets
 without overwriting a mismatched asset.
 
-The packaged target is `model-hub-engine-v8.1.28-3`: `avibe-bot/CLIProxyAPI`
-`v8.1.28` (`avibe/v8.1.28-fixes`) at `e1f7a89e9e7a28df4001ef2a2cd56dc1f73c1ae2`
-(12 commits on top of `-2` `f980f54fa`: upstream `v8.1.21..v8.1.28` plus the
-carried-forward fork commits, `perf(kvstore)` safe periodic defaults/corrupt-db
-recovery/zero-write no-ops, Antigravity native web-search routing and fallback
-fixes with caller thinking preservation, keeping search-only tools alone under
-the AGY content profile without AGY builtin function injection, and shared
-stream logging attempt/header fixes), built with Go 1.26.10 for macOS, Linux
-and Windows on x64 and arm64. The packaged manifest is an exact copy of the
-[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-3/model-hub-engine-manifest.json).
+The packaged target is `model-hub-engine-v8.1.28-4`: `avibe-bot/CLIProxyAPI`
+`v8.1.28` (`avibe/v8.1.28-fixes`) at `d2eeed23994146dd01da6c0e1f0f2b1705a34a64`
+(5 commits on top of `-3` `e1f7a89e9`: deciding official `web_search` envelope
+conversion once in `prepareAntigravityRequest` strictly for the exact Avibe
+hosted-executor search shape—`systemInstruction`/`contents`/`tools`/`generationConfig`
+only, single plain user query, empty `googleSearch`, positive `maxOutputTokens`,
+model in `SupportsWebSearch`—with output-cap exemption applied solely to that
+converted request so every other request remains byte-identical to `-3`, plus
+the redacted `antigravity_web_search_request_1_5_32.json` fixture, on top of
+`-3`'s upstream `v8.1.21..v8.1.28` + carried-forward fork commits,
+`perf(kvstore)` hardening, Antigravity native web-search routing/fallback and
+AGY search-only tool boundary fixes, and shared stream logging fixes), built
+with Go 1.26.10 for macOS, Linux and Windows on x64 and arm64. The packaged
+manifest is an exact copy of the
+[candidate manifest](../../patches/model-hub-engine-candidates/model-hub-engine-v8.1.28-4/model-hub-engine-manifest.json).
 The seven-patch build series reuses five unchanged overlays from earlier pins
 (four from `patches/model-hub-cpa-v8.1.2/` and the Claude retry-header patch
 from `patches/model-hub-cpa-v8.1.20/`) together with two minimally ported
