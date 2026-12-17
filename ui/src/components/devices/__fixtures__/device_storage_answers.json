@@ -28,14 +28,14 @@
         "device_storage": {
           "state": "ready"
         },
-        "health_history": false,
-        "unlinked_health": [],
-        "recent_sign_outs": [],
-        "bulk_action": null,
         "device_clear_action": {
           "method": "POST",
           "path": "/api/devices/health/clear"
-        }
+        },
+        "health_history": false,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
       },
       "zh": {
         "mine": [
@@ -64,14 +64,14 @@
         "device_storage": {
           "state": "ready"
         },
-        "health_history": false,
-        "unlinked_health": [],
-        "recent_sign_outs": [],
-        "bulk_action": null,
         "device_clear_action": {
           "method": "POST",
           "path": "/api/devices/health/clear"
-        }
+        },
+        "health_history": false,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
       }
     },
     "device_list": {
@@ -125,13 +125,13 @@
         "unattributed": [],
         "device_storage": {
           "state": "waiting",
-          "next": "Restart Avibe once and the phone features come back."
+          "next": "Restart Avibe once to use phone features."
         },
+        "device_clear_action": null,
         "health_history": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null,
-        "device_clear_action": null
+        "bulk_action": null
       },
       "zh": {
         "mine": [
@@ -159,13 +159,13 @@
         "unattributed": [],
         "device_storage": {
           "state": "waiting",
-          "next": "重启一次 Avibe，手机相关的功能就会恢复。"
+          "next": "重启一次 Avibe，手机功能就能用了。"
         },
+        "device_clear_action": null,
         "health_history": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null,
-        "device_clear_action": null
+        "bulk_action": null
       }
     },
     "device_list": {
@@ -181,7 +181,7 @@
       ],
       "device_storage": {
         "state": "waiting",
-        "next": "Restart Avibe once and the phone features come back."
+        "next": "Restart Avibe once to use phone features."
       }
     },
     "status": {
@@ -189,7 +189,7 @@
       "running": true,
       "device_storage": {
         "state": "waiting",
-        "next": "Restart Avibe once and the phone features come back."
+        "next": "Restart Avibe once to use phone features."
       }
     }
   },
@@ -223,14 +223,14 @@
           "state": "unusable",
           "next": "The device data on this Avibe can't be used. Clear it, then link your phone again."
         },
-        "health_history": null,
-        "unlinked_health": [],
-        "recent_sign_outs": [],
-        "bulk_action": null,
         "device_clear_action": {
           "method": "POST",
           "path": "/api/devices/storage/clear"
-        }
+        },
+        "health_history": null,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
       },
       "zh": {
         "mine": [
@@ -260,14 +260,14 @@
           "state": "unusable",
           "next": "这个 Avibe 上的设备数据用不了了。清空后重新连接手机即可。"
         },
-        "health_history": null,
-        "unlinked_health": [],
-        "recent_sign_outs": [],
-        "bulk_action": null,
         "device_clear_action": {
           "method": "POST",
           "path": "/api/devices/storage/clear"
-        }
+        },
+        "health_history": null,
+        "unlinked_health": [],
+        "recent_sign_outs": [],
+        "bulk_action": null
       }
     },
     "device_list": {
@@ -324,10 +324,10 @@
         "device_storage": {
           "state": "unusable"
         },
+        "device_clear_action": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null,
-        "device_clear_action": null
+        "bulk_action": null
       },
       "zh": {
         "mine": [
@@ -356,10 +356,10 @@
         "device_storage": {
           "state": "unusable"
         },
+        "device_clear_action": null,
         "unlinked_health": [],
         "recent_sign_outs": [],
-        "bulk_action": null,
-        "device_clear_action": null
+        "bulk_action": null
       }
     },
     "device_list": {

@@ -444,9 +444,13 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       expect(request).toHaveBeenCalledTimes(9);
     });
 
-    it('says to restart only when the answer carries the sentence, after all three back-offs, and stops when v1 arrives', async () => {
+    it('carries the instance hint verbatim after all three back-offs, keeps reference stable, and clears when v1 arrives', async () => {
       vi.useFakeTimers();
       let ready = false;
+      const hint = {
+        en: 'Restart Avibe once to use phone features.',
+        zh: '重启一次 Avibe，手机功能就能用了。',
+      };
       installIosBridge(async (method) => {
         if (method === 'device.describe') return described;
         if (method === 'device.linkChallenge') return { state: 'linked', device_id: 'dev_1' };
@@ -458,7 +462,7 @@ describe('deviceLink (signed page half of device channel v1)', () => {
           return jsonResponse({
             current: '3.2.11',
             device_channel: 0,
-            hint: { en: 'Restart Avibe once, then you can link a phone.', zh: '重启一次 Avibe，就能连接手机了。' },
+            hint: { ...hint },
           }, 200, { 'Retry-After': '2' });
         }
         if (url === '/api/devices/self') return jsonResponse({ ok: true });
@@ -474,23 +478,33 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       await vi.advanceTimersByTimeAsync(5_000);
       await flushMicrotasks();
       expect(request).toHaveBeenCalledTimes(3);
-      expect(getDeviceChannelRestartHint()).toBe(false);
-      // The attempt after the 15 s back-off fails too: now it is said.
+      expect(getDeviceChannelRestartHint()).toBeNull();
+      // The attempt after the 15 s back-off fails too: now the exact sentence pair is exposed.
       await vi.advanceTimersByTimeAsync(15_000);
       await flushMicrotasks();
       expect(request).toHaveBeenCalledTimes(4);
-      expect(getDeviceChannelRestartHint()).toBe(true);
+      const firstHint = getDeviceChannelRestartHint();
+      expect(firstHint).toEqual(hint);
+
+      // A subsequent tail attempt returning the same hint text preserves referential stability.
+      await vi.advanceTimersByTimeAsync(30_000);
+      await flushMicrotasks();
+      expect(getDeviceChannelRestartHint()).toBe(firstHint);
 
       // The instance becomes ready (one restart later): the link goes through and the notice goes away.
       ready = true;
       await vi.advanceTimersByTimeAsync(30_000);
       await flushMicrotasks();
-      expect(getDeviceChannelRestartHint()).toBe(false);
+      expect(getDeviceChannelRestartHint()).toBeNull();
     });
 
     it('ends the notice on an answered device_channel: 0 without the sentence, not on a dropped connection', async () => {
       vi.useFakeTimers();
       let mode: 'sentence' | 'dropped' | 'bare' = 'sentence';
+      const lowSpaceHint = {
+        en: 'Not enough disk space for phone features. Free up space, then restart Avibe once.',
+        zh: '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。',
+      };
       installIosBridge(async (method) => {
         if (method === 'device.describe') return described;
         throw new Error(`unexpected ${method}`);
@@ -501,7 +515,7 @@ describe('deviceLink (signed page half of device channel v1)', () => {
         return jsonResponse({
           current: '3.2.11',
           device_channel: 0,
-          ...(mode === 'sentence' ? { hint: { en: 'Restart Avibe once, then you can link a phone.', zh: '重启一次 Avibe，就能连接手机了。' } } : {}),
+          ...(mode === 'sentence' ? { hint: { ...lowSpaceHint } } : {}),
         });
       });
       const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
@@ -511,23 +525,23 @@ describe('deviceLink (signed page half of device channel v1)', () => {
         await vi.advanceTimersByTimeAsync(delay);
         await flushMicrotasks();
       }
-      expect(getDeviceChannelRestartHint()).toBe(true);
+      expect(getDeviceChannelRestartHint()).toEqual(lowSpaceHint);
 
       // The connection drops: nothing is known about the home, the notice stays.
       mode = 'dropped';
       await vi.advanceTimersByTimeAsync(30_000);
       await flushMicrotasks();
       expect(request.mock.calls.length).toBeGreaterThan(4);
-      expect(getDeviceChannelRestartHint()).toBe(true);
+      expect(getDeviceChannelRestartHint()).toEqual(lowSpaceHint);
 
       // After the restart the home answers 0 again, now without the sentence (it is starting): the notice ends.
       mode = 'bare';
       await vi.advanceTimersByTimeAsync(30_000);
       await flushMicrotasks();
-      expect(getDeviceChannelRestartHint()).toBe(false);
+      expect(getDeviceChannelRestartHint()).toBeNull();
     });
 
-    it('never says to restart on a bare device_channel: 0 (a home that is starting, or has device data waiting)', async () => {
+    it('never lights on a slow start or migration (bare device_channel: 0 longer than all back-offs and tail retries)', async () => {
       vi.useFakeTimers();
       installIosBridge(async (method) => {
         if (method === 'device.describe') return described;
@@ -540,12 +554,51 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       const stop = startDeviceLinkSession({ request, principal: 'remote:sub_1' });
       cleanups.push(stop);
       await flushMicrotasks();
-      for (const delay of [2_000, 5_000, 15_000]) {
+      for (const delay of [2_000, 5_000, 15_000, 30_000, 30_000]) {
         await vi.advanceTimersByTimeAsync(delay);
         await flushMicrotasks();
       }
-      expect(request).toHaveBeenCalledTimes(4);
-      expect(getDeviceChannelRestartHint()).toBe(false);
+      expect(request).toHaveBeenCalledTimes(6);
+      expect(getDeviceChannelRestartHint()).toBeNull();
+    });
+
+    it('rejects whitespace-only hint strings and trims padded valid hint strings', async () => {
+      const request = vi.fn<DeviceLinkRequestFn>();
+
+      for (const badHint of [
+        { en: '   ', zh: '重启一次 Avibe，手机功能就能用了。' },
+        { en: 'Restart Avibe once to use phone features.', zh: '\t\n ' },
+        { en: '  ', zh: '  ' },
+      ]) {
+        request.mockResolvedValueOnce(jsonResponse({
+          current: '3.2.11',
+          device_channel: 0,
+          hint: badHint,
+        }));
+        await expect(probeDeviceChannelVersion(request)).resolves.toEqual({
+          kind: 'indeterminate',
+          retryAfterMs: null,
+          switched: true,
+        });
+      }
+
+      request.mockResolvedValueOnce(jsonResponse({
+        current: '3.2.11',
+        device_channel: 0,
+        hint: {
+          en: '  Restart Avibe once to use phone features.  ',
+          zh: ' \n重启一次 Avibe，手机功能就能用了。\t ',
+        },
+      }));
+      await expect(probeDeviceChannelVersion(request)).resolves.toEqual({
+        kind: 'indeterminate',
+        retryAfterMs: null,
+        switched: true,
+        restartHint: {
+          en: 'Restart Avibe once to use phone features.',
+          zh: '重启一次 Avibe，手机功能就能用了。',
+        },
+      });
     });
 
     it('delegates to released legacy reportNativeDevice (with reactivation retry) on positive legacy evidence', async () => {
@@ -1816,20 +1869,24 @@ describe('deviceLink (signed page half of device channel v1)', () => {
         if (method === 'device.linkChallenge') return { state: 'linked', device_id: 'dev_1' };
         throw new Error(`unexpected ${method}`);
       });
+      const restartHint = {
+        en: 'Restart Avibe once to use phone features.',
+        zh: '重启一次 Avibe，手机功能就能用了。',
+      };
       const request = vi.fn<DeviceLinkRequestFn>(async (url) => {
         if (url === '/api/version') {
           if (ready) return jsonResponse({ current: '3.2.11', device_channel: 1 });
           return jsonResponse({
             current: '3.2.11',
             device_channel: 0,
-            hint: { en: 'Restart Avibe once, then you can link a phone.', zh: '重启一次 Avibe，就能连接手机了。' },
+            hint: { ...restartHint },
           });
         }
         if (url === '/api/devices/self') return jsonResponse({ ok: true });
         throw new Error(`unexpected ${url}`);
       });
 
-      const hintEvents: boolean[] = [];
+      const hintEvents: Array<ReturnType<typeof getDeviceChannelRestartHint>> = [];
       cleanups.push(subscribeDeviceChannelRestartHint(() => {
         hintEvents.push(getDeviceChannelRestartHint());
       }));
@@ -1848,19 +1905,19 @@ describe('deviceLink (signed page half of device channel v1)', () => {
       await vi.advanceTimersByTimeAsync(15_000);
       await flushMicrotasks();
       expect(request).toHaveBeenCalledTimes(4);
-      expect(hintEvents).toEqual([true]);
+      expect(hintEvents).toEqual([restartHint]);
 
-      // Subsequent 30s tail attempts do not emit the hint again.
+      // Subsequent 30s tail attempts do not emit the hint again (value-equality guard).
       await vi.advanceTimersByTimeAsync(90_000);
       await flushMicrotasks();
       expect(request).toHaveBeenCalledTimes(7);
-      expect(hintEvents).toEqual([true]);
+      expect(hintEvents).toEqual([restartHint]);
 
       // When the instance becomes ready, the next tail retry links and clears the hint once.
       ready = true;
       await vi.advanceTimersByTimeAsync(30_000);
       await flushMicrotasks();
-      expect(hintEvents).toEqual([true, false]);
+      expect(hintEvents).toEqual([restartHint, null]);
     });
 
     it.each([

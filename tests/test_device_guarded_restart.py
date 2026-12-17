@@ -174,11 +174,10 @@ def test_restart_with_visible_unknown_keeps_service_scope_and_reaches_ready(tmp_
                 assert cli.cmd_status() == 0
                 status = json.loads(capsys.readouterr().out)
                 assert 'device_upgrade' not in status
-                expected_msg = (
-                    'Restart Avibe once and the phone features come back.'
-                    if alarm else 'Restart Avibe once, then you can link a phone.'
-                )
-                assert status['device_storage'] == {'state': 'waiting', 'message': expected_msg}
+                assert status['device_storage'] == {
+                    'state': 'waiting',
+                    'message': 'Restart Avibe once to use phone features.',
+                }
         finally:
             reap_child(child)
             if runtime.current_process_owns_service_instance():

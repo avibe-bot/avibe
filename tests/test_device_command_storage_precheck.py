@@ -48,10 +48,14 @@ def test_storage_answer_is_read_only_and_controller_is_outside_locks(bound, monk
         monkeypatch.setattr(mod, attr, traced(getattr(mod, attr), attr))
     def read_only(conn, cursor, statement, *unused):
         assert statement.lstrip().split()[0].upper() in {'SELECT', 'BEGIN', 'PRAGMA'}
-    for sample, expected, details in [({'device_storage': 'waiting'}, 'device_storage_waiting', None),
-            ({'device_storage': 'waiting', 'device_quiet_home': True}, 'device_storage_waiting', {'reason':'quiet'}),
+    for sample, expected, details in [
+            ({'device_storage': 'waiting'}, 'device_storage_waiting', None),
+            ({'device_storage': 'waiting', 'device_quiet_home': True}, 'device_storage_waiting', None),
+            ({'device_storage': 'waiting', 'device_storage_reason': 'low_space'}, 'device_storage_waiting', {'reason': 'low_space'}),
+            ({'device_storage': 'waiting', 'device_quiet_home': True, 'device_storage_reason': 'low_space'}, 'device_storage_waiting', {'reason': 'low_space'}),
             ({'device_storage': 'unusable'}, 'device_storage_unusable', None),
             ({'device_storage': 'ready', 'device_staged_generation': 'g'}, None, None),
+            ({'device_storage': 'ready'}, 'private_storage_unavailable', None),
             (None, None, None), ({}, None, None)]:
         def probe():
             assert held == []
@@ -68,7 +72,7 @@ def test_storage_answer_is_read_only_and_controller_is_outside_locks(bound, monk
                 assert (denied.value.code, denied.value.status, denied.value.details) == (expected, 503, details)
         finally:
             event.remove(engine, 'before_cursor_execute', read_only)
-    assert len(probes) == 6
+    assert len(probes) == 9
     def stale():
         assert held == []
         with engine.begin() as reg:

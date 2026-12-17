@@ -204,7 +204,11 @@ async def test_unstaged_waiting_home_reports_channel_zero_and_no_health_ack(
             assert version_resp.headers.get('cache-control') == 'no-store'
             version = version_resp.json()
             assert version['device_channel'] == 0
-            assert 'hint' not in version and 'update_hold' not in version and 'device_upgrade' not in version
+            assert version['hint'] == {
+                'en': 'Restart Avibe once to use phone features.',
+                'zh': '重启一次 Avibe，手机功能就能用了。',
+            }
+            assert 'update_hold' not in version and 'device_upgrade' not in version
 
         service = ScheduledTaskService(
             SimpleNamespace(device_staged_generation=controller.device_staged_generation, platform_settings_managers={})
@@ -215,5 +219,5 @@ async def test_unstaged_waiting_home_reports_channel_zero_and_no_health_ack(
         assert 'device_upgrade' not in status
         assert status['device_storage'] == {
             'state': 'waiting',
-            'message': 'Restart Avibe once and the phone features come back.',
+            'message': 'Restart Avibe once to use phone features.',
         }

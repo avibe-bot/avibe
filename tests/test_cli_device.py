@@ -294,10 +294,11 @@ def test_health_status_before_first_link_says_how_to_link_a_phone(monkeypatch, c
 def test_device_storage_waiting_and_unusable_use_exact_cli_texts():
     for capability in (None, *cli_device.CAPABILITIES):
         assert cli_device.next_for_error(capability, "device_storage_waiting", {}) == (
-            "Restart Avibe once and the phone features come back. Tell the user this; do not restart Avibe yourself."
+            "Restart Avibe once to use phone features. Tell the user this; do not restart Avibe yourself."
         )
-        assert cli_device.next_for_error(capability, "device_storage_waiting", {"reason": "quiet"}) == (
-            "Restart Avibe once, then a phone can be linked. Tell the user this; do not restart Avibe yourself."
+        assert cli_device.next_for_error(capability, "device_storage_waiting", {"reason": "low_space"}) == (
+            "Not enough disk space for phone features. Free up space, then restart Avibe once. "
+            "Tell the user this; do not restart Avibe yourself."
         )
         assert cli_device.next_for_error(capability, "device_storage_unusable", {}) == (
             "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
@@ -455,16 +456,28 @@ def test_erase_help_agrees_with_the_skill_on_asking_first(capsys):
     assert "Only when the user asks" not in text
 
 
-def test_device_list_on_a_quiet_unmoved_home_says_restart_once_instead_of_the_no_phone_sentence(monkeypatch, capsys):
+def test_device_list_waiting_storage_says_restart_once_instead_of_the_no_phone_sentence(monkeypatch, capsys):
     host = {"id": "dev_host", "name": "MacBook", "kind": "mac", "host": True, "reach": "live", "capabilities": {}}
-    _code, body, _ = run(monkeypatch, capsys, "vibe device list",
-                         FakeService(list_devices={"devices": [host], "restart_to_link": True}))
+    _code, body, _ = run(
+        monkeypatch,
+        capsys,
+        "vibe device list",
+        FakeService(list_devices={
+            "devices": [host],
+            "device_storage": {"state": "waiting", "next": "Restart Avibe once to use phone features."},
+        }),
+    )
     assert body["next"] == (
-        "Restart Avibe once, then a phone can be linked. Tell the user this; do not restart Avibe yourself."
-    ) == cli_device.RESTART_TO_LINK_NEXT
-    assert "restart_to_link" not in body and body["devices"][0]["id"] == "dev_host"
+        "Restart Avibe once to use phone features. Tell the user this; do not restart Avibe yourself."
+    ) == cli_device.DEVICE_STORAGE_WAITING_NEXT
+    assert "device_storage" not in body and body["devices"][0]["id"] == "dev_host"
     _code, body, _ = run(monkeypatch, capsys, "vibe device list", FakeService(list_devices={"devices": [host]}))
     assert body["next"] == cli_device.NO_PHONE_NEXT
+    # Non-restart waiting / reset_pending (no next): say iPhones could not be checked, never NO_PHONE_NEXT.
+    for storage in ({"state": "waiting"}, {"state": "unusable"}):
+        _code, body, _ = run(monkeypatch, capsys, "vibe device list",
+                             FakeService(list_devices={"devices": [host], "device_storage": storage}))
+        assert body["next"] == cli_device.PHONES_UNAVAILABLE_NEXT and "device_storage" not in body
 
 
 def test_health_requests_refused_by_the_service_show_the_refusal_only(monkeypatch, capsys):

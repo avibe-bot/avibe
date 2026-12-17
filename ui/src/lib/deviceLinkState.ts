@@ -2,10 +2,12 @@ export type DeviceLinkRequestFn = (input: string, init?: RequestInit) => Promise
 
 export type DeviceChannelVersionStatus = 'pending' | 'v1' | 'legacy' | 'indeterminate';
 
+export type DeviceChannelRestartHint = { readonly en: string; readonly zh: string };
+
 export type VersionProbeResult =
   | { kind: 'v1' }
   | { kind: 'legacy' }
-  | { kind: 'indeterminate'; retryAfterMs: number | null; switched?: boolean; restartHint?: boolean };
+  | { kind: 'indeterminate'; retryAfterMs: number | null; switched?: boolean; restartHint?: DeviceChannelRestartHint };
 
 export type VersionProbeStore = {
   /** One-way per-document pin: once v1 is seen, never fall back to legacy. */
@@ -22,10 +24,10 @@ export type VersionProbeStore = {
   inFlight: Promise<VersionProbeResult> | null;
   /** Abort controller for the active in-flight probe (aborted on auth/pagehide reset). */
   inFlightController: AbortController | null;
-  /** Whether the last answered probe was `device_channel: 0` carrying the instance's restart sentence. */
-  hintSeen: boolean;
+  /** The instance's restart sentence from the last answered `device_channel: 0` probe, if any. */
+  hintSeen: DeviceChannelRestartHint | null;
   /** Shown to the person: the link failed through all three back-offs on an answer that carried the sentence. */
-  restartHint: boolean;
+  restartHint: DeviceChannelRestartHint | null;
   /** Subscribers of `restartHint` alone (they never arm the probe's retry timer). */
   hintListeners: Set<() => void>;
   /** Subscribers notified when `status` changes. */
@@ -80,8 +82,8 @@ export function probeStoreFor(key: object): VersionProbeStore {
       retryTimer: null,
       inFlight: null,
       inFlightController: null,
-      hintSeen: false,
-      restartHint: false,
+      hintSeen: null,
+      restartHint: null,
       hintListeners: new Set(),
       listeners: new Set(),
       v1Listeners: new Set(),
@@ -105,18 +107,26 @@ export function currentProbeStore(): VersionProbeStore {
   return probeStoreFor(key);
 }
 
-export function setRestartHint(store: VersionProbeStore, on: boolean): void {
-  if (store.restartHint === on) return;
-  store.restartHint = on;
+function sameRestartHint(
+  a: DeviceChannelRestartHint | null,
+  b: DeviceChannelRestartHint | null,
+): boolean {
+  if (a === b) return true;
+  return a !== null && b !== null && a.en === b.en && a.zh === b.zh;
+}
+
+export function setRestartHint(store: VersionProbeStore, next: DeviceChannelRestartHint | null): void {
+  if (sameRestartHint(store.restartHint, next)) return;
+  store.restartHint = next;
   for (const listener of [...store.hintListeners]) listener();
 }
 
 /** The one writer outside the link session: a design frame primes the notice with it. */
-export function setDeviceChannelRestartHint(on: boolean): void {
-  setRestartHint(currentProbeStore(), on);
+export function setDeviceChannelRestartHint(next: DeviceChannelRestartHint | null): void {
+  setRestartHint(currentProbeStore(), next);
 }
 
-export function getDeviceChannelRestartHint(): boolean {
+export function getDeviceChannelRestartHint(): DeviceChannelRestartHint | null {
   return currentProbeStore().restartHint;
 }
 
@@ -141,8 +151,8 @@ export function resetProbeStore(store: VersionProbeStore): void {
   store.inFlight = null;
   store.retryNotBefore = 0;
   store.autoRetryCount = 0;
-  store.hintSeen = false;
-  setRestartHint(store, false);
+  store.hintSeen = null;
+  setRestartHint(store, null);
   if (!store.v1Pinned && store.status !== 'pending') {
     store.status = 'pending';
     notifyProbeStore(store);

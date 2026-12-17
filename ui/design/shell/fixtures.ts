@@ -66,9 +66,9 @@ export interface WorkbenchFixtures {
   botStatus?: Record<string, BotRuntimeStatus>;
   /** Optional `main_bot_unavailable` code on the owner's `GET /api/bots` and matching 409 on `GET /api/sessions/main`. */
   mainBotUnavailable?: MainBotUnavailableCode;
-  /** The phone link has failed through every back-off on a quiet home left unmoved at its start: the shell's
-   *  notice bar says to restart Avibe once (`useDeviceChannelRestartHint`). */
-  deviceChannelRestartHint?: boolean;
+  /** The phone link has failed through every back-off on an answer carrying the instance's restart
+   *  sentence: the shell's notice bar renders it verbatim (`useDeviceChannelRestartHint`). */
+  deviceChannelRestartHint?: import('@/lib/deviceLink').DeviceChannelRestartHint;
   /** The page is the Avibe desktop app's own window (`isDesktopShell()`), not a browser tab. */
   desktopShell?: boolean;
   /** Keyboard convention for Desktop frames, independent of the capture machine. */

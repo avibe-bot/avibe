@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from textwrap import dedent, fill
 from typing import Callable
 
+from vibe.i18n import t as _t
+
 STATES = ("waiting_for_device", "waiting_for_user", "done", "declined", "failed", "expired", "canceled")
 FINAL_STATES = frozenset(STATES[2:])
 
@@ -672,6 +674,8 @@ REASON_NEXT = {
     "capability_unavailable": "Health is not available on {device}. Tell the user.",
 }
 
+_AGENT_RESTART_TAIL = " Tell the user this; do not restart Avibe yourself."
+
 _UNAVAILABLE = (
     "Avibe could not do this just now, so this command did nothing: nothing new was sent and nothing changed. "
     "Try once more; if it fails again, tell the user."
@@ -778,12 +782,8 @@ ERROR_NEXT = {
         "No iPhone is linked to this Avibe yet, so there is no Health status to check. Tell the user to install "
         "the Avibe App, sign in, and open this instance in it; run this command again only after they say they have."
     ),
-    "device_storage_waiting": (
-        "Restart Avibe once and the phone features come back. Tell the user this; do not restart Avibe yourself."
-    ),
-    "device_storage_waiting:quiet": (
-        "Restart Avibe once, then a phone can be linked. Tell the user this; do not restart Avibe yourself."
-    ),
+    "device_storage_waiting": _t("device.storageWaiting", "en") + _AGENT_RESTART_TAIL,
+    "device_storage_waiting:low_space": _t("device.storageLowSpace", "en") + _AGENT_RESTART_TAIL,
     "device_storage_unusable": (
         "The device data on this Avibe can't be used. The user clears it in Settings > Devices, then links the "
         "phone again."
@@ -847,10 +847,13 @@ CAPABILITY_STATE_NEXT = {
 #: A device that `vibe device list` marks update_required: the same plain words as every "App too old" text.
 UPDATE_REQUIRED_NEXT = "{device} needs the newer Avibe App; tell the user to update it."
 
-#: Agent-facing device-storage texts shared across every `vibe device` command (the Devices page keeps its own copy).
+#: Agent-facing device-storage texts shared across every `vibe device` command (same source as Settings > Devices).
 DEVICE_STORAGE_WAITING_NEXT = ERROR_NEXT["device_storage_waiting"]
-RESTART_TO_LINK_NEXT = ERROR_NEXT["device_storage_waiting:quiet"]
 DEVICE_STORAGE_UNUSABLE_NEXT = ERROR_NEXT["device_storage_unusable"]
+
+PHONES_UNAVAILABLE_NEXT = (
+    "Avibe could not check iPhones just now. Try again in a minute; this does not mean no iPhone is linked."
+)
 
 NO_PHONE_NEXT = (
     "No iPhone is linked. To add one, the user installs the Avibe App, signs in, and opens this instance in it."
@@ -1328,21 +1331,23 @@ def present_devices(body: dict) -> dict:
             if text:
                 texts.append(text)
         devices.append({**device, "next": " ".join(texts)} if texts else device)
-    shown = {key: value for key, value in body.items() if key not in {"restart_to_link", "device_storage"}}
+    shown = {key: value for key, value in body.items() if key != "device_storage"}
     shown["devices"] = devices
     storage = body.get("device_storage")
     storage_state = storage.get("state") if isinstance(storage, dict) else None
-    storage_has_next = (
-        isinstance(storage, dict) and isinstance(storage.get("next"), str) and bool(storage.get("next").strip())
+    storage_next = (
+        storage.get("next").strip()
+        if isinstance(storage, dict) and isinstance(storage.get("next"), str)
+        else ""
     )
-    if storage_state == "unusable" and storage_has_next:
+    if storage_state == "unusable" and storage_next:
         shown["next"] = DEVICE_STORAGE_UNUSABLE_NEXT
-    elif storage_state == "waiting" and storage_has_next:
-        shown["next"] = RESTART_TO_LINK_NEXT if storage.get("quiet") else DEVICE_STORAGE_WAITING_NEXT
-    elif body.get("restart_to_link"):
-        shown["next"] = RESTART_TO_LINK_NEXT
+    elif storage_state == "waiting" and storage_next:
+        shown["next"] = storage_next + _AGENT_RESTART_TAIL
+    elif storage_state in {"waiting", "unusable"}:
+        shown["next"] = PHONES_UNAVAILABLE_NEXT
     elif (body.get("phones") or {}).get("state") == "unavailable":
-        shown["next"] = "Avibe could not check iPhones just now. Try again in a minute; this does not mean no iPhone is linked."
+        shown["next"] = PHONES_UNAVAILABLE_NEXT
     elif not any(device.get("kind") == "iphone" for device in devices):
         shown["next"] = NO_PHONE_NEXT
     return shown

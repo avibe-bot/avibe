@@ -164,7 +164,10 @@ def require_ready_storage(ctx, command):
     if state.state == 'unusable':
         raise MobileError('device_storage_unusable', 503)
     if state.state == 'waiting':
-        raise MobileError('device_storage_waiting', 503, details={'reason': 'quiet'} if state.quiet else None)
+        if state.restart_helps:
+            details = {'reason': 'low_space'} if state.wait_reason == 'low_space' else None
+            raise MobileError('device_storage_waiting', 503, details=details)
+        raise MobileError('private_storage_unavailable', 503)
 
 
 def create_request(ctx, operation, args, *, device=None, wait=0):

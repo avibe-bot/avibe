@@ -161,7 +161,7 @@ def test_storage_refusal_survives_real_worker_pipe(tmp_path, monkeypatch, releas
                     return result
                 monkeypatch.setattr(main, 'prepare_sqlite_state', lock_after_repair)
             prepare(cfg)
-        assert prepare.device_storage == handoff.WAITING
+        assert prepare.device_storage == (handoff.LOW_SPACE if why == 'low_space' else handoff.WAITING)
         if why == 'lock_held':
             holder = 'unknown holder_role=unknown' if os.name == 'nt' else f'{os.getpid()} holder_role=service'
             why += ' source=file holder_pid=' + holder

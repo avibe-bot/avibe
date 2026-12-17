@@ -87,8 +87,9 @@ def test_device_list_ready_with_linked_phone_adds_no_next_line(monkeypatch, caps
     ("state", "expected_message"),
     [
         ("ready", None),
-        ("waiting", "Restart Avibe once and the phone features come back."),
+        ("waiting", "Restart Avibe once to use phone features."),
         ("unusable", "The device data on this Avibe can't be used. Clear it, then link your phone again."),
+        ("reset_pending", None),
     ],
 )
 def test_cmd_status_renders_each_storage_state_from_fixture(

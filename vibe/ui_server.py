@@ -8134,7 +8134,7 @@ async def version():
     if not proved:
         from vibe.device_quiet_home import restart_hint
         if hint := await asyncio.to_thread(restart_hint):
-            answer['hint'] = hint  # Additive: only a quiet unmoved home carries it (vibe/device_quiet_home.py).
+            answer['hint'] = hint  # Additive: carried only when restart brings phone features back (vibe/device_quiet_home.py).
     response = jsonify(answer)
     response.headers['Cache-Control'] = 'no-store'
     if not proved:

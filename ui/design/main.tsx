@@ -111,8 +111,8 @@ async function boot() {
     if (isolation) isolation.setNativeMock(mock);
     else Object.defineProperty(window, 'avibeNative', { configurable: true, value: mock });
   }
-  // The shell's notice bar after the phone link failed through every back-off on a quiet unmoved home.
-  if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(true);
+  // The shell's notice bar after the phone link failed through every back-off on a restart-needed home.
+  if (shown?.fixtures?.deviceChannelRestartHint) setDeviceChannelRestartHint(shown.fixtures.deviceChannelRestartHint);
   window.__DESIGN__ = {
     frames: frames.map((f) => ({ id: f.id, file: f.file, title: f.title, status: f.status, width: f.width, height: f.height, themes: f.themes ?? ['light', 'dark'], hover: f.hover, click: f.click, wait: f.wait, press: f.press, keyHold: f.keyHold, reducedMotion: f.reducedMotion, browserColorScheme: f.browserColorScheme, safeArea: f.safeArea })),
     unfixtured: () => designNetwork.unfixtured(),

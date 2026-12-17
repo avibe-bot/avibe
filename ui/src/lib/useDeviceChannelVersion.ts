@@ -6,6 +6,7 @@ import {
   getDeviceChannelVersionStatus,
   subscribeDeviceChannelRestartHint,
   subscribeDeviceChannelVersion,
+  type DeviceChannelRestartHint,
   type DeviceChannelVersionStatus,
 } from './deviceLinkState';
 import { onPageReactivated } from './pageActivity';
@@ -96,10 +97,11 @@ export function useDeviceChannelVersion(enabled = true): DeviceChannelVersionSta
 }
 
 /**
- * True while the phone link has failed through every back-off on an answer that carried the instance's
- * restart sentence (a quiet unmoved home). It never starts a probe or arms a timer; it ends when the link succeeds.
+ * The instance's restart sentence while the phone link has failed through every back-off on an answer
+ * that carried one; null otherwise. It never starts a probe or arms a timer; it ends when the link succeeds
+ * or an answered probe arrives without a hint.
  */
-export function useDeviceChannelRestartHint(): boolean {
+export function useDeviceChannelRestartHint(): DeviceChannelRestartHint | null {
   return useSyncExternalStore(
     subscribeDeviceChannelRestartHint,
     getDeviceChannelRestartHint,

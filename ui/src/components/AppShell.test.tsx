@@ -30,6 +30,7 @@ import { saveWorkbenchWindows } from '../lib/workbenchPersistence';
 import type { WindowInstance } from '../context/WindowManagerContext';
 import { ToastProvider } from '../context/ToastProvider';
 import { LazyMobileDockDrawer } from '../routePages';
+import { setDeviceChannelRestartHint } from '../lib/deviceLinkState';
 import { AppShell, AppShellFooter } from './AppShell';
 
 const viewport = vi.hoisted(() => {
@@ -424,6 +425,51 @@ describe('AppShell macOS login session notice', () => {
       await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
     } finally {
       intervalSpy.mockRestore();
+    }
+  });
+  it('renders the instance restart and low-space hint verbatim by app language and clears when reset', async () => {
+    const cases = [
+      {
+        lang: 'en-US',
+        hint: { en: 'Restart Avibe once to use phone features.', zh: '重启一次 Avibe，手机功能就能用了。' },
+        expected: 'Restart Avibe once to use phone features.',
+      },
+      {
+        lang: 'zh-CN',
+        hint: { en: 'Restart Avibe once to use phone features.', zh: '重启一次 Avibe，手机功能就能用了。' },
+        expected: '重启一次 Avibe，手机功能就能用了。',
+      },
+      {
+        lang: 'zh-TW',
+        hint: {
+          en: 'Not enough disk space for phone features. Free up space, then restart Avibe once.',
+          zh: '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。',
+        },
+        expected: '磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。',
+      },
+    ] as const;
+
+    try {
+      for (const { lang, hint, expected } of cases) {
+        await i18n.changeLanguage(lang);
+        setDeviceChannelRestartHint(hint);
+        const { unmount } = render(
+          <MemoryRouter initialEntries={['/']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/" element={<div>workbench</div>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        );
+        await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(expected));
+        act(() => setDeviceChannelRestartHint(null));
+        await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+        unmount();
+      }
+    } finally {
+      setDeviceChannelRestartHint(null);
+      await i18n.changeLanguage('en');
     }
   });
 });

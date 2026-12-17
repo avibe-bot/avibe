@@ -952,6 +952,8 @@ def create_app(
             payload['device_storage'] = observed.state
             if observed.quiet:
                 payload['device_quiet_home'] = True
+            if observed.wait_reason == 'low_space':
+                payload['device_storage_reason'] = 'low_space'
         generation = getattr(controller, 'device_staged_generation', None)
         if isinstance(generation, str) and len(generation) == 32:
             payload['device_staged_generation'] = generation

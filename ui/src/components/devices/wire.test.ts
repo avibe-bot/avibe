@@ -96,13 +96,13 @@ describe('devicesFromWire · what the instance says about its own network', () =
     const waitingEn = devicesFromWire(deviceStorageAnswers.waiting.devices_page.en);
     expect(waitingEn.deviceStorage).toEqual({
       state: 'waiting',
-      next: 'Restart Avibe once and the phone features come back.',
+      next: 'Restart Avibe once to use phone features.',
     });
     expect(waitingEn.deviceClearAction).toBeNull();
     const waitingZh = devicesFromWire(deviceStorageAnswers.waiting.devices_page.zh);
     expect(waitingZh.deviceStorage).toEqual({
       state: 'waiting',
-      next: '重启一次 Avibe，手机相关的功能就会恢复。',
+      next: '重启一次 Avibe，手机功能就能用了。',
     });
     expect(waitingZh.deviceClearAction).toBeNull();
 

@@ -219,11 +219,22 @@ def test_cmd_status_adds_message_only_when_switch_on(monkeypatch, capsys):
     for observed, expected in (
         (
             device_storage_state.WAITING,
-            {"state": "waiting", "message": "Restart Avibe once and the phone features come back."},
+            {"state": "waiting", "message": "Restart Avibe once to use phone features."},
         ),
         (
             device_storage_state.QUIET,
-            {"state": "waiting", "message": "Restart Avibe once, then you can link a phone."},
+            {"state": "waiting", "message": "Restart Avibe once to use phone features."},
+        ),
+        (
+            device_storage_state.LOW_SPACE,
+            {
+                "state": "waiting",
+                "message": "Not enough disk space for phone features. Free up space, then restart Avibe once.",
+            },
+        ),
+        (
+            device_storage_state.UNCLASSIFIED_WAITING,
+            None,
         ),
         (
             device_storage_state.UNUSABLE,

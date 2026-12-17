@@ -419,12 +419,22 @@ def test_the_command_fires_refusal_sentences_resolve_in_every_language() -> None
         (
             "device.storageWaiting",
             "en",
-            "Restart Avibe once and the phone features come back.",
+            "Restart Avibe once to use phone features.",
         ),
         (
             "device.storageWaiting",
             "zh",
-            "重启一次 Avibe，手机相关的功能就会恢复。",
+            "重启一次 Avibe，手机功能就能用了。",
+        ),
+        (
+            "device.storageLowSpace",
+            "en",
+            "Not enough disk space for phone features. Free up space, then restart Avibe once.",
+        ),
+        (
+            "device.storageLowSpace",
+            "zh",
+            "磁盘空间不足，手机功能暂时不可用。腾出空间后重启一次 Avibe。",
         ),
         (
             "device.storageUnusable",

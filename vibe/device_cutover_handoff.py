@@ -25,7 +25,8 @@ from storage import device_cutover_admission as admission
 from storage.lock import MigrationFileLock, MigrationLockTimeout, migration_lock_path_for
 from vibe import device_cutover_processes as processes, runtime
 from vibe.device_storage_state import (
-    BASELINE_KEY, DeviceStorageState, QUIET, READY, RESTAGE_KEY, UNUSABLE, UNUSABLE_KEY, WAITING,
+    BASELINE_KEY, DeviceStorageState, LOW_SPACE, QUIET, QUIET_LOW_SPACE, READY, RESTAGE_KEY, UNUSABLE, UNUSABLE_KEY,
+    WAITING,
 )
 
 _BUDGET = 10.0
@@ -296,10 +297,15 @@ def _bounded_prepare(previous, missing_main, deadline):
                 word = ''  # Junk after a valid prefix is not a valid state reply.
             code = process.wait(timeout=max(0, deadline - time.monotonic()))
             if not code and not cancelled.is_set():
-                state = {'ready': READY, 'quiet': QUIET, 'unusable': UNUSABLE}.get(word, WAITING)
                 reason = parsed or _WaitReason()
                 if reason.code == 'census' and census_notes:
                     reason = census_notes[-1]
+                if word == 'quiet':
+                    state = QUIET_LOW_SPACE if reason.code == 'low_space' else QUIET
+                elif word == 'waiting':
+                    state = LOW_SPACE if reason.code == 'low_space' else WAITING
+                else:
+                    state = {'ready': READY, 'unusable': UNUSABLE}.get(word, WAITING)
                 result[0] = state, reason
             elif time.monotonic() >= deadline:
                 result[0] = WAITING, _WaitReason('budget_exhausted')
@@ -481,7 +487,7 @@ def _attempt(main, deadline, missing_main, script_location=None, *, binding=None
         if phase != 'paired':
             if not move_has_space(main, main.parent / 'mobile'):
                 note('low_space')
-                return WAITING if empty.has_device_data(main) else QUIET
+                return LOW_SPACE if empty.has_device_data(main) else QUIET_LOW_SPACE
             print('census', flush=True)
             if census is None or not census():
                 note('census')
