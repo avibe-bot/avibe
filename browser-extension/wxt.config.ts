@@ -1,6 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/postcss';
 import { defineConfig } from 'wxt';
+import { manifestRootsAsset } from './lib/manifest-trust';
+import { manifestRootsForBuild } from './scripts/manifest-roots';
 
 const fixtureOrigin = process.env.AVIBE_POPUP_FIXTURE_ORIGIN ?? null;
 if (fixtureOrigin && !/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(fixtureOrigin)) {
@@ -15,7 +17,7 @@ if ((accountOrigin || manifestRoot || pageOrigin) && (fixtureOrigin || !accountO
   throw new Error('The encrypted fixture requires a loopback HTTPS account origin and fixture signing root');
 }
 const encryptedFixture = accountOrigin && manifestRoot && pageOrigin ? {
-  origin: accountOrigin, root: manifestRoot, pageOrigin, clientId: 'avibe-browser-fixture', keyId: 'avibe-browser-fixture',
+  origin: accountOrigin, roots: { 'avibe-browser-fixture': manifestRoot }, pageOrigin, clientId: 'avibe-browser-fixture',
 } : null;
 
 export default defineConfig({
@@ -23,6 +25,10 @@ export default defineConfig({
   browser: 'chrome',
   hooks: {
     'config:resolved': (wxt) => { wxt.config.alias['@'] = fileURLToPath(new URL('../ui/src/', import.meta.url)); },
+    'build:publicAssets': (wxt, files) => {
+      if (fixtureOrigin || encryptedFixture || wxt.config.command === 'serve') return;
+      files.push({ relativeDest: manifestRootsAsset, contents: JSON.stringify(manifestRootsForBuild(process.env, wxt.config.mode)) });
+    },
   },
   manifestVersion: 3,
   outDir: encryptedFixture ? '.output/encrypted-fixture' : fixtureOrigin ? '.output/fixture' : '.output',
@@ -33,7 +39,7 @@ export default defineConfig({
     incognito: 'not_allowed',
     content_security_policy: { extension_pages: encryptedFixture
       ? "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' http://127.0.0.1:* https://127.0.0.1:* https://instance.fixture.test:*"
-      : "script-src 'self'; object-src 'self'; connect-src 'none'" },
+      : `script-src 'self'; object-src 'self'; connect-src ${fixtureOrigin ? "'none'" : "'self'"}` },
     ...(encryptedFixture && {
       permissions: ['identity', 'storage', 'tabs', 'tabGroups', 'offscreen', 'scripting', 'alarms'],
       host_permissions: ['https://127.0.0.1/*', 'https://page.fixture.test/*'],
