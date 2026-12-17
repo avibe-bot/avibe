@@ -47,6 +47,7 @@ from storage.resource_access_service import (
 )
 from storage.settings_service import upsert_scope
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from vibe import cli
 from vibe.authorization import AuthorizationContext, invocation_authority
 
@@ -265,7 +266,7 @@ def test_permissions_024_a_vault_request_records_the_authority_that_made_it(vaul
     """PERMISSIONS-024: the request row is the carrier; a local caller's row is unchanged."""
     context = _remote() if caller == "remote" else None
     with vault.begin() as conn:
-        vs.create_secret(conn, name="P_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="P_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
             conn,
             "P_KEY",
@@ -296,7 +297,7 @@ def test_permissions_024_a_caller_cannot_forge_the_recorded_authority(vault):
     context = _remote()
     forged = {"vibe_instance_role": "owner", "sub": "attacker"}
     with vault.begin() as conn:
-        vs.create_secret(conn, name="F_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="F_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
             conn,
             "F_KEY",
@@ -311,7 +312,7 @@ def test_permissions_024_outward_request_views_hide_the_recorded_authority(vault
     """PERMISSIONS-024: the snapshot is for the deferred consumer, not for any reader."""
     context = _remote()
     with vault.begin() as conn:
-        vs.create_secret(conn, name="V_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="V_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
             conn,
             "V_KEY",
@@ -343,7 +344,7 @@ def test_permissions_024_auto_resume_runs_under_the_requesting_caller(monkeypatc
     context = _remote()
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        vs.create_secret(conn, name="R_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="R_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
             conn,
             "R_KEY",
@@ -395,7 +396,7 @@ def test_permissions_024_a_local_requests_auto_resume_stays_local(monkeypatch, t
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     with engine.begin() as conn:
-        vs.create_secret(conn, name="L_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="L_KEY", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
             conn,
             "L_KEY",
@@ -455,7 +456,7 @@ def test_permissions_024_a_request_cannot_name_a_session_its_caller_cannot_resum
     monkeypatch.setattr(vs, "_secure_input_card", composed)
     context = _org_viewer()
     with turn_targets.engine.begin() as conn:
-        vs.create_secret(conn, name="TARGET_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="TARGET_KEY", sealed=_sealed(), protection="protected")
     with turn_targets.engine.connect() as conn:
         audit_before = conn.execute(select(func.count()).select_from(vault_audit)).scalar_one()
 
@@ -489,7 +490,7 @@ def test_permissions_024_a_reachable_target_still_records_the_request(turn_targe
     context = None if caller == "local" else _remote(caller, instance_kind="organization")
     session_id = turn_targets.standalone
     with turn_targets.engine.begin() as conn:
-        vs.create_secret(conn, name=f"OK_KEY_{caller}", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name=f"OK_KEY_{caller}", sealed=_sealed(), protection="protected")
         request = vs.create_access_request(
             conn,
             f"OK_KEY_{caller}",
@@ -510,7 +511,7 @@ def test_permissions_024_a_request_that_names_no_session_is_unchanged(turn_targe
     """PERMISSIONS-024: a request resuming nothing keeps working; this is not a shape rule."""
     context = _org_member()
     with turn_targets.engine.begin() as conn:
-        vs.create_secret(conn, name="FREE_KEY", sealed=_sealed(), protection="protected")
+        create_fixture_secret(conn, name="FREE_KEY", sealed=_sealed(), protection="protected")
         anonymous = vs.create_access_request(
             conn, "FREE_KEY", requester={"source": "agent-cli"}, user_context=context
         )

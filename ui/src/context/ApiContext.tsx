@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo } from 'react';
+import React, { useContext, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { BotsAgentsApi } from '../lib/apiClient/domains/botsAgentsApi';
 import type { HarnessApi } from '../lib/apiClient/domains/harnessApi';
@@ -30,6 +30,7 @@ import { createWorkbenchEventsController } from '../lib/apiClient/workbenchEvent
 import { isChunkLoadError } from '../lib/chunkLoadError';
 import { reportNativePageReloadReason } from '../lib/native';
 import { useLatestRef } from '../lib/useLatestRef';
+import { ApiContext } from './apiContextInstance';
 import { useToast } from './ToastContext';
 
 const API_CHUNK_LOAD_TOAST_KEY = 'api-chunk-load';
@@ -253,6 +254,7 @@ const VAULT_DEFERRED_METHODS: Record<keyof Omit<VaultApi, keyof InitialVaultApi>
   createVaultAgentBindingsBatch: true,
   getVaultSettings: true,
   saveVaultSettings: true,
+  resetVaultPasskey: true,
   createVaultRevealContext: true,
   generateVaultTotpCode: true,
   deriveSigningAddresses: true,
@@ -307,8 +309,6 @@ const HARNESS_DEFERRED_METHODS: Record<keyof HarnessApi, true> = {
   listHarnessRuns: true,
   getHarnessRun: true,
 };
-
-const ApiContext = createContext<ApiContextType | undefined>(undefined);
 
 export const useApi = () => {
   const context = useContext(ApiContext);

@@ -22,6 +22,7 @@ from sqlalchemy import select
 from storage import vault_service, vault_signatures
 from storage.models import agent_sessions, scopes, vault_audit, vault_auth_factors, vault_requests, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import ROOT, create_fixture_secret, create_fixture_via_api, insert_legacy_record, protected_envelope, seed_root, wrapped
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api
 
@@ -375,7 +376,7 @@ def test_create_single_value_totp(monkeypatch, mode):
             provision = vault_service.create_provision_request(conn, "LOGIN", temporary_minutes=15)
         payload["provision_request_id"] = provision["id"]
 
-    created = api.create_vault_secret(payload)
+    created = create_fixture_via_api(payload) if mode == "protected" else api.create_vault_secret(payload)
     assert created["secret"]["field_types"] == {"value": "totp"}
     with api._vault_engine().connect() as conn:
         assert vault_service.get_secret_meta(conn, "LOGIN")["field_types"] == {"value": "totp"}
@@ -510,7 +511,7 @@ def test_update_secret_metadata_preserves_grants_and_internal_policy(monkeypatch
     monkeypatch.setattr("vibe.internal_client.publish_event_sync", lambda *args, **kwargs: None)
 
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="FETCH_TOKEN",
             protection="protected",
@@ -571,7 +572,7 @@ def test_update_secret_metadata_expires_grants_when_fetch_policy_changes(monkeyp
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
 
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="FETCH_POLICY_CHANGE",
             protection="protected",
@@ -648,7 +649,7 @@ def test_update_secret_metadata_does_not_stale_pending_protected_grant(monkeypat
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     monkeypatch.setattr(api, "validate_avault_agent_pubkey", Mock())
 
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PENDING_PROTECTED",
             "protection": "protected",
@@ -1218,7 +1219,7 @@ def test_delete_missing_is_404():
 
 def test_delete_protected_secret_without_assertion_deletes(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {"name": "PROTECTED_DELETE", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
     )
 
@@ -1320,7 +1321,7 @@ def test_first_webauthn_factor_registration_only_happens_during_establishment(mo
         api.register_vault_authz_webauthn_factor(payload, origin=credential.origin)
     assert empty_exc.value.code == "protected_authz_setup_required"
 
-    api.create_vault_secret(
+    create_fixture_via_api(
         {"name": "FACTORLESS", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
     )
     late = WebAuthnTestCredential(credential_id=b"late-first-factor")
@@ -1338,7 +1339,7 @@ def test_first_webauthn_factor_registration_only_happens_during_establishment(mo
 
 def test_factorless_protected_secret_deletes_normally(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {"name": "FACTORLESS", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
     )
 
@@ -1367,18 +1368,10 @@ def test_create_protected_stores_browser_envelope_without_avault(monkeypatch):
 
     seal = Mock(return_value=_sealed("should-not-use"))
     monkeypatch.setattr(api, "avault_seal_blind_box", seal)
+    with api._vault_engine().begin() as conn:
+        seed_root(conn)
     passkey_wrap_meta = {
-        "v": 1,
-        "copies": [
-            {
-                "kind": "passkey",
-                "credential_id": "cred-1",
-                "kdf": "webauthn-prf-hkdf-sha256",
-                "prf_salt": "salt",
-                "nonce": "copy-nonce",
-                "wrapped": "wrapped-vmk",
-            }
-        ],
+        **ROOT,
         "wrapped_dek": "dek",
         "dek_nonce": "dek-nonce",
     }
@@ -1434,7 +1427,7 @@ def test_create_vault_agent_bindings_batch_signs_value_free_contexts(monkeypatch
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
     with api._vault_engine().begin() as conn:
         _insert_workbench_session(conn, session_id="ses_binding", title="fix-ci-flake")
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_BINDING",
             "protection": "protected",
@@ -1484,7 +1477,7 @@ def test_create_vault_agent_bindings_batch_signs_value_free_contexts(monkeypatch
 def test_agent_bindings_batch_accepts_each_offered_duration(monkeypatch, seconds):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_DURATION",
             "protection": "protected",
@@ -1507,7 +1500,7 @@ def test_agent_bindings_batch_accepts_each_offered_duration(monkeypatch, seconds
 def test_agent_bindings_batch_refuses_the_retired_fifteen_minutes(monkeypatch, payload_key):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_RETIRED",
             "protection": "protected",
@@ -1532,7 +1525,7 @@ def test_agent_bindings_batch_covers_all_protected_selector_members_one_time(mon
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("standard")))
     for name in ("PROTECTED_A", "PROTECTED_B"):
-        api.create_vault_secret(
+        create_fixture_via_api(
             {
                 "name": name,
                 "protection": "protected",
@@ -1596,7 +1589,7 @@ def test_agent_bindings_batch_covers_all_protected_selector_members_one_time(mon
 def test_agent_bindings_batch_rejects_mixed_duration_fields(monkeypatch):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_MIXED_TTL",
             "protection": "protected",
@@ -1621,7 +1614,7 @@ def test_agent_bindings_batch_rejects_mixed_duration_fields(monkeypatch):
 def test_one_shot_request_gets_one_time_contexts_whatever_duration_is_asked(monkeypatch):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_ASK",
             "protection": "protected",
@@ -1645,7 +1638,7 @@ def test_one_shot_request_gets_one_time_contexts_whatever_duration_is_asked(monk
 def test_one_shot_single_binding_is_one_time_whatever_duration_is_asked(monkeypatch):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_ASK_ONE",
             "protection": "protected",
@@ -1672,7 +1665,7 @@ def test_binding_issued_for_a_retired_duration_is_refused_cleanly_not_as_a_serve
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: dict(TEST_AGENT_PUBKEY))
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 1, "ttl_secs": 300}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "A_KEY",
             "protection": "protected",
@@ -1703,7 +1696,7 @@ def test_agent_bindings_batch_retries_replace_stale_approval_records(monkeypatch
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value={"public_key": "agent-pk", "fingerprint": "agent-fp"}))
     for name in ("PROTECTED_BATCH_RETRY_A", "PROTECTED_BATCH_RETRY_B"):
-        api.create_vault_secret(
+        create_fixture_via_api(
             {
                 "name": name,
                 "protection": "protected",
@@ -1732,7 +1725,7 @@ def test_legacy_agent_binding_records_all_protected_members(monkeypatch, avault_
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     names = [f"PROTECTED_BULK_{index:02d}" for index in range(25)]
     for name in names:
-        api.create_vault_secret(
+        create_fixture_via_api(
             {
                 "name": name,
                 "protection": "protected",
@@ -1776,7 +1769,7 @@ def test_legacy_agent_binding_records_all_protected_members(monkeypatch, avault_
 def test_legacy_agent_binding_retries_replace_stale_approval_records(monkeypatch, avault_p2):
     names = [f"PROTECTED_RETRY_{index}" for index in range(3)]
     for name in names:
-        api.create_vault_secret(
+        create_fixture_via_api(
             {
                 "name": name,
                 "protection": "protected",
@@ -1842,7 +1835,7 @@ def test_vault_settings_roundtrip_and_policy():
 
 def test_create_vault_reveal_context_signs_named_protected_secret(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REVEAL",
             "protection": "protected",
@@ -1859,7 +1852,7 @@ def test_create_vault_reveal_context_signs_named_protected_secret(monkeypatch):
     assert context["requestId"].startswith("vrl_")
     assert context["display"]["secrets"] == [{"name": "PROTECTED_REVEAL", "kind": "static"}]
     assert context["display"]["sessionLabel"] == "Workbench - vaults"
-    assert result["envelope"] == {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}
+    assert result["envelope"] == {"ciphertext": "ct", "nonce": "n", "wrap_meta": wrapped("wm")}
     assert context["release"] == {
         "name": "PROTECTED_REVEAL",
         "envelopeHash": api._envelope_hash(result["envelope"]),
@@ -1881,7 +1874,7 @@ def test_create_vault_reveal_context_signs_named_protected_secret(monkeypatch):
 def test_create_vault_reveal_context_rejects_protected_keypair(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     public_meta, _signature = _browser_ecdsa_signature_for_digest("00" * 32)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_REVEAL_KEY",
             "protection": "protected",
@@ -1924,7 +1917,7 @@ def test_protected_create_establishing_vmk_rejects_second_init(monkeypatch, seco
         {
             "name": "THIRD_PROTECTED",
             "protection": "protected",
-            "sealed": {"ciphertext": "ct3", "nonce": "n3", "wrap_meta": {"v": 1, "copies": [], "wrapped_dek": "d3"}},
+            "sealed": {"ciphertext": "ct3", "nonce": "n3", "wrap_meta": {**first.wrap_meta(), "wrapped_dek": "d3"}},
         }
     )
     assert more["ok"] is True
@@ -1944,21 +1937,9 @@ def test_get_vault_vmk_returns_latest_protected_wrap_meta(monkeypatch):
     )
     assert api.get_vault_vmk() == {"ok": True, "exists": False, "wrap_meta": None}
 
-    api.create_vault_secret(
-        {
-            "name": "PROTECTED_OLD",
-            "protection": "protected",
-            "sealed": {"ciphertext": "ct-old", "nonce": "n-old", "wrap_meta": '{"vmk":"old"}'},
-        }
-    )
-    api.create_vault_secret(
-        {
-            "name": "PROTECTED_NEW",
-            "protection": "protected",
-            "sealed": {"ciphertext": "ct-new", "nonce": "n-new", "wrap_meta": '{"vmk":"new"}'},
-        }
-    )
     with api._vault_engine().begin() as conn:
+        insert_legacy_record(conn, name="PROTECTED_OLD", sealed=Sealed("ct-old", "n-old", '{"vmk":"old"}'))
+        insert_legacy_record(conn, name="PROTECTED_NEW", sealed=Sealed("ct-new", "n-new", '{"vmk":"new"}'))
         conn.execute(
             vault_secrets.update()
             .where(vault_secrets.c.name == "PROTECTED_OLD")
@@ -2327,7 +2308,7 @@ def test_agent_access_request_does_not_return_protected_tag_unlock_material(monk
             "blind_box": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "enc", "ct": "ct"},
         }
     )
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -2351,7 +2332,7 @@ def test_agent_access_request_ignores_client_source_for_hydration(monkeypatch):
             "blind_box": {"scheme": "hpke-x25519-hkdfsha256-aes256gcm-v1", "enc": "enc", "ct": "ct"},
         }
     )
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -2382,9 +2363,9 @@ def test_request_vault_access_malformed_selector_returns_vault_api_error():
 ])
 def test_access_request_preserves_record_error_codes(selector, status, code):
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="LOGIN", protection="protected", sealed=_sealed("default"))
-        vault_service.create_secret(conn, name="KEY", kind="keypair", protection="protected", sealed=_sealed("key"))
-        vault_service.create_secret(conn, name="BROKEN", protection="protected", tags=["broken"], sealed=_sealed("broken"))
+        create_fixture_secret(conn, name="LOGIN", protection="protected", sealed=_sealed("default"))
+        create_fixture_secret(conn, name="KEY", kind="keypair", protection="protected", sealed=_sealed("key"))
+        create_fixture_secret(conn, name="BROKEN", protection="protected", tags=["broken"], sealed=_sealed("broken"))
         conn.execute(vault_secrets.update().where(vault_secrets.c.name == "BROKEN").values(fields="corrupt"))
     with pytest.raises(api.VaultApiError) as exc:
         api.request_vault_access({"source_selector": selector})
@@ -2395,7 +2376,7 @@ def test_access_request_preserves_record_error_codes(selector, status, code):
 
 def test_direct_access_request_resolves_fields_and_keeps_secret_authorization():
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn, name="LOGIN", protection="protected", default_field="password", sealed=_sealed("password"),
             fields=[{"name": "username", "sealed": _sealed("username")}],
         )
@@ -2421,7 +2402,7 @@ def test_agent_access_sibling_request_result_returns_covering_grant(monkeypatch)
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: dict(TEST_AGENT_PUBKEY))
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 1, "ttl_secs": 300}))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "A_KEY",
             "protection": "protected",
@@ -2452,7 +2433,7 @@ def test_agent_access_selector_sibling_request_result_returns_covering_grant(mon
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: dict(TEST_AGENT_PUBKEY))
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 2, "ttl_secs": 300}))
     for name in ("A_KEY", "B_KEY"):
-        api.create_vault_secret(
+        create_fixture_via_api(
             {
                 "name": name,
                 "protection": "protected",
@@ -2491,7 +2472,7 @@ def test_agent_access_selector_sibling_request_result_returns_covering_grant(mon
 
 def test_get_vault_request_expires_timed_out_pending_request(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("api")))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -2519,7 +2500,7 @@ def test_get_vault_request_expires_timed_out_pending_request(monkeypatch):
 
 def test_get_vault_requests_expires_and_commits_timed_out_pending_request(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("api")))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -2546,7 +2527,7 @@ def test_get_vault_requests_expires_and_commits_timed_out_pending_request(monkey
 
 def test_get_vault_request_does_not_hydrate_protected_pending_unlock_material(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("standard")))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -2569,7 +2550,7 @@ def test_get_vault_request_does_not_hydrate_protected_pending_unlock_material(mo
 
 def test_agent_access_request_accepts_protected_static(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("protected")))
-    api.create_vault_secret({"name": "PROTECTED_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "PROTECTED_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
 
     requested = api.request_vault_access({"name": "PROTECTED_KEY", "session_id": "ses_1"})
 
@@ -2581,7 +2562,7 @@ def test_agent_access_request_accepts_protected_static(monkeypatch):
 
 def test_deny_vault_request_api(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("api")))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -2752,7 +2733,7 @@ def test_agent_sign_request_accepts_protected_browser_signature(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed("key")))
     digest = "00" * 32
     public_meta, signature = _browser_ecdsa_signature_for_digest(digest)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_ETH_KEY",
             "protection": "protected",
@@ -2787,7 +2768,7 @@ def test_agent_sign_request_accepts_protected_browser_signature(monkeypatch):
     assert requested["request"]["card"]["secret_unlock_material"] == {
         "name": "PROTECTED_ETH_KEY",
         "kind": "keypair",
-        "envelope": {"ciphertext": "ct-key", "nonce": "n-key", "wrap_meta": "wm-key"},
+        "envelope": {"ciphertext": "ct-key", "nonce": "n-key", "wrap_meta": wrapped("wm-key")},
     }
     assert requested["request"]["delivery"]["signing_context"] == _signing_context(digest)
     assert requested["request"]["delivery"]["operation_context"] == requested["request"]["card"]["operation_context"]
@@ -2913,7 +2894,7 @@ def test_create_and_revoke_grant_api(monkeypatch, avault_p2):
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -2953,7 +2934,7 @@ def test_fulfill_access_request_relays_only_browser_dek_blindbox(monkeypatch, av
     validate_pubkey = Mock()
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     monkeypatch.setattr(api, "validate_avault_agent_pubkey", validate_pubkey)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -3001,7 +2982,7 @@ def test_fulfill_protected_always_ask_access_uses_one_shot_resident_agent_grant(
     validate_pubkey = Mock()
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     monkeypatch.setattr(api, "validate_avault_agent_pubkey", validate_pubkey)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_ASK",
             "protection": "protected",
@@ -3097,7 +3078,7 @@ def test_fulfill_access_request_rejects_dek_or_plaintext_material(monkeypatch, a
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -3139,7 +3120,7 @@ def test_fulfill_access_request_rejects_raw_material_in_deks_by_secret(monkeypat
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -3180,7 +3161,7 @@ def test_fulfill_access_request_rejects_raw_material_nested_in_dek_blindbox(monk
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_KEY",
             "protection": "protected",
@@ -3225,7 +3206,7 @@ def test_fulfill_access_request_rejects_protected_keypair_value_delivery(monkeyp
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_ETH_KEY",
             "protection": "protected",
@@ -3246,7 +3227,7 @@ def test_revoke_grant_releases_only_that_grant_id(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req_1 = vault_service.create_access_request(
             conn,
@@ -3281,7 +3262,7 @@ def test_consume_one_shot_releases_only_that_grant_id(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ASK_KEY",
             "protection": "protected",
@@ -3338,7 +3319,7 @@ def test_forced_agent_grant_cleanup_treats_reserved_grant_as_live(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ASK_KEY",
             "protection": "protected",
@@ -3397,7 +3378,7 @@ def test_revoke_tag_grant_releases_its_grant_id(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "A_KEY",
             "protection": "protected",
@@ -3413,7 +3394,7 @@ def test_revoke_tag_grant_releases_its_grant_id(monkeypatch):
             delivery={"session_id": "ses_narrow"},
         )
         _grant_from_request(conn, req_narrow, session_id="ses_narrow")
-        vault_service.create_secret(conn, name="B_KEY", protection="protected", tags=["crypto"], sealed=_sealed("b"))
+        create_fixture_secret(conn, name="B_KEY", protection="protected", tags=["crypto"], sealed=_sealed("b"))
         req_tag = vault_service.create_access_request(
             conn,
             source_selector={"tags": ["crypto"]},
@@ -3454,7 +3435,7 @@ def test_release_agent_scope_fail_closed_resets_and_quarantines_socket(monkeypat
     listener.bind(str(socket_path))
     listener.listen(1)
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
     )
     with api._vault_engine().begin() as conn:
@@ -3521,7 +3502,7 @@ def test_release_agent_scope_quarantines_draining_agent_without_killing_supervis
 
         monkeypatch.setattr(api, "avault_status", lambda: {"installed": True, "version": "0.1.18"})
         monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-        api.create_vault_secret(
+        create_fixture_via_api(
             {"name": "BUSY_GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}}
         )
         with api._vault_engine().begin() as conn:
@@ -3822,7 +3803,7 @@ def test_resident_agent_reset_preserves_standard_tier_approvals_and_expires_prot
             sealed=_sealed("std"),
             policy={"always_ask": True, "allowed_hosts": ["api.example.com"]},
         )
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROT_KEY",
             protection="protected",
@@ -3915,7 +3896,7 @@ def test_install_reset_leaves_already_rotated_current_agent_intact(tmp_path, mon
 
     # Seed an active protected grant belonging to that fresh generation.
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="FRESH_GEN_KEY",
             protection="protected",
@@ -3964,7 +3945,7 @@ def test_reset_holds_lifecycle_lock_until_old_grants_expire_so_new_generation_su
     mgr2 = AvaultAgentManager(socket_path=socket_path, binary_resolver=lambda: str(binary), store_args=lambda: [])
 
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="BARRIER_KEY",
             protection="protected",
@@ -4098,7 +4079,7 @@ def test_install_reset_with_no_local_manager_does_not_deadlock_and_preserves_cur
         identity_path.write_text(json.dumps(ident), encoding="utf-8")
 
         with api._vault_engine().begin() as conn:
-            vault_service.create_secret(
+            create_fixture_secret(
                 conn,
                 name="INSTALL_NONE_KEY",
                 protection="protected",
@@ -4203,7 +4184,7 @@ def test_install_reset_defers_when_current_sidecar_listener_is_busy(tmp_path, mo
         mgr.binary_identity_path.write_text(json.dumps(ident), encoding="utf-8")
 
         with api._vault_engine().begin() as conn:
-            vault_service.create_secret(
+            create_fixture_secret(
                 conn,
                 name="BUSY_CURRENT_KEY",
                 protection="protected",
@@ -4415,7 +4396,7 @@ def test_create_grant_api_requires_resident_agent_deks(monkeypatch, avault_p2):
     from unittest.mock import Mock
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4442,7 +4423,7 @@ def test_create_grant_api_rejects_mismatched_deks_before_claiming_request(monkey
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4479,7 +4460,7 @@ def test_create_grant_api_rejects_unissued_agent_dek_approval(monkeypatch, avaul
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     requested = api.request_vault_access({"name": "GRANT_KEY", "session_id": "ses_1"})
     issued = _issued_agent_dek_payload(requested["request"]["id"])
     tampered_deks = [dict(issued["deks"][0])]
@@ -4506,7 +4487,7 @@ def test_create_grant_api_rejects_binding_duration_mismatch(monkeypatch, avault_
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     requested = api.request_vault_access({"name": "GRANT_KEY", "session_id": "ses_1"})
     issued = _issued_agent_dek_payload(requested["request"]["id"], grant_duration="one-time")
 
@@ -4528,7 +4509,7 @@ def test_create_grant_api_accepts_fingerprint_only_agent_pubkey(monkeypatch, ava
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     requested = api.request_vault_access({"name": "GRANT_KEY", "session_id": "ses_1"})
     issued = _issued_agent_dek_payload(requested["request"]["id"])
 
@@ -4550,7 +4531,7 @@ def test_create_grant_api_keeps_operation_ttl_near_binding_expiry(monkeypatch, a
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     requested = api.request_vault_access({"name": "GRANT_KEY", "session_id": "ses_1"})
 
     issued_at = datetime.now(timezone.utc)
@@ -4603,7 +4584,7 @@ def test_create_grant_api_rejects_expired_binding_before_claiming_request(monkey
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     requested = api.request_vault_access({"name": "GRANT_KEY", "session_id": "ses_1"})
     issued = _issued_agent_dek_payload(requested["request"]["id"])
     binding_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
@@ -4637,7 +4618,7 @@ def test_create_grant_api_rejects_expired_binding_before_claiming_request(monkey
 
 def test_create_grant_api_relay_runs_after_grant_commit(monkeypatch, avault_p2):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4675,7 +4656,7 @@ def test_create_grant_api_rejects_stale_agent_pubkey_before_claiming_request(mon
     agent_grant = Mock(return_value={"granted": 1, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     monkeypatch.setattr(api, "avault_agent_pubkey", lambda: {"public_key": "current-pk", "fingerprint": "current-fp"})
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4716,7 +4697,7 @@ def test_create_grant_api_expires_grant_when_agent_grant_fails(monkeypatch, avau
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4751,7 +4732,7 @@ def test_create_grant_api_rejects_partial_agent_cache(monkeypatch, avault_p2):
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 0, "ttl_secs": 300}))
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4800,7 +4781,7 @@ def test_create_grant_api_releases_scope_when_mark_ready_fails(monkeypatch, avau
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
     monkeypatch.setattr(vault_service, "mark_grant_agent_ready", Mock(side_effect=vault_service.GrantNotActiveError("vgr_raced")))
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4835,7 +4816,7 @@ def test_create_grant_retry_reuses_expired_failed_grant_id(monkeypatch, avault_p
     agent_grant = Mock(side_effect=[api.AvaultError("DEK blind-box open failed"), {"granted": 1, "ttl_secs": 300}])
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
     monkeypatch.setattr(api, "avault_agent_release", Mock(return_value={"released": True}))
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4872,7 +4853,7 @@ def test_create_grant_api_releases_failed_grant_id_without_touching_existing_gra
     monkeypatch.setattr(api, "avault_agent_grant", Mock(side_effect=api.AvaultError("grant is missing")))
     agent_release = Mock(return_value={"released": True})
     monkeypatch.setattr(api, "avault_agent_release", agent_release)
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         existing_req = vault_service.create_access_request(
             conn,
@@ -4913,7 +4894,7 @@ def test_create_grant_api_preserves_unbound_session_choice(monkeypatch, avault_p
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     monkeypatch.setattr(api, "avault_agent_grant", Mock(return_value={"granted": 1, "ttl_secs": 300}))
-    api.create_vault_secret({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
+    create_fixture_via_api({"name": "GRANT_KEY", "protection": "protected", "sealed": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"}})
     with api._vault_engine().begin() as conn:
         req = vault_service.create_access_request(
             conn,
@@ -4964,7 +4945,7 @@ def test_protected_sign_requires_browser_signature(monkeypatch):
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     public_meta, _signature = _browser_ecdsa_signature_for_digest("00" * 32)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -4994,7 +4975,7 @@ def test_protected_sign_requires_browser_signature(monkeypatch):
     assert result["request"]["card"]["secret_unlock_material"] == {
         "name": "ETH_KEY",
         "kind": "keypair",
-        "envelope": {"ciphertext": "ct", "nonce": "n", "wrap_meta": "wm"},
+        "envelope": {"ciphertext": "ct", "nonce": "n", "wrap_meta": wrapped("wm")},
     }
     assert result["request"]["delivery"]["signing_context"] == _signing_context(digest)
     signed_context = result["request"]["delivery"]["operation_context"]
@@ -5011,7 +4992,7 @@ def test_protected_sign_agent_audience_keeps_unlock_material_omitted(monkeypatch
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     public_meta, _signature = _browser_ecdsa_signature_for_digest("00" * 32)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_AGENT_KEY",
             "protection": "protected",
@@ -5049,7 +5030,7 @@ def test_protected_sign_request_requires_pinned_signing_public_key(monkeypatch):
     from unittest.mock import Mock
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5079,7 +5060,7 @@ def test_protected_sign_rejects_unsupported_scheme_before_request(monkeypatch):
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     public_meta, _signature = _browser_ecdsa_signature_for_digest("00" * 32)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5103,7 +5084,7 @@ def test_protected_sign_completion_requires_matching_request(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     digest = "00" * 32
     public_meta, signature = _browser_ecdsa_signature_for_digest(digest)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5161,7 +5142,7 @@ def test_protected_sign_completion_rejects_malformed_browser_signature(monkeypat
 
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     public_meta, _signature = _browser_ecdsa_signature_for_digest("00" * 32)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5201,7 +5182,7 @@ def test_protected_sign_completion_rejects_signature_extra_fields(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     digest = "00" * 32
     public_meta, signature = _browser_ecdsa_signature_for_digest(digest)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5248,7 +5229,7 @@ def test_protected_sign_completion_rejects_signature_that_does_not_verify(monkey
     digest = "00" * 32
     public_meta, _valid_signature = _browser_ecdsa_signature_for_digest(digest, key_value=1)
     _other_public_meta, invalid_signature = _browser_ecdsa_signature_for_digest(digest, key_value=2)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5295,7 +5276,7 @@ def test_protected_sign_completion_rejects_wrong_recovery_id(monkeypatch):
     public_meta, signature = _browser_ecdsa_signature_for_digest(digest, key_value=1)
     bad_signature = dict(signature)
     bad_signature["recovery_id"] = (int(signature["recovery_id"]) + 1) % 4
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5342,7 +5323,7 @@ def test_protected_sign_completion_verifies_schnorr_browser_signature(monkeypatc
     signature = {
         "signature": "931a3386e9ec69fe1471ba85933640948c0296a79ce2d3801ad5a4d9353550aeb0a5e80358b68088bda70b46e6b77a640c1216826f96292e5799ba2bb7bf1342",
     }
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5386,7 +5367,7 @@ def test_signing_key_meta_exposes_addresses_not_public_key(monkeypatch):
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
     # privkey = 1 → generator point G, compressed. Reference addresses are pinned in
     # tests/test_vault_addresses.py.
-    created = api.create_vault_secret(
+    created = create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5421,7 +5402,7 @@ def test_vault_sign_rejects_malformed_digest_before_request_or_avault(monkeypatc
     sign = Mock()
     monkeypatch.setattr(api, "avault_sign", sign)
     monkeypatch.setattr(api, "avault_seal_blind_box", Mock(return_value=_sealed()))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "ETH_KEY",
             "protection": "protected",
@@ -5454,7 +5435,7 @@ def test_keypair_create_rejects_explicit_default_field(monkeypatch, default_fiel
 
 
 def test_keypair_patch_rejects_default_field_and_keeps_implicit_value():
-    created = api.create_vault_secret({
+    created = create_fixture_via_api({
         "name": "KEY", "kind": "keypair", "protection": "protected",
         "sealed": {"ciphertext": "ct-key", "nonce": "n-key", "wrap_meta": "wm-key"},
     })["secret"]
@@ -5609,7 +5590,7 @@ def test_create_extra_field_requires_matching_record(monkeypatch, field, code):
 
 
 def test_protected_field_put_rejects_stale_default_record_after_rename():
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "LOGIN",
             "protection": "protected",
@@ -5637,7 +5618,7 @@ def test_protected_field_put_rejects_stale_default_record_after_rename():
 
 
 def test_protected_field_put_record_guard_survives_concurrent_default_rename(monkeypatch):
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "LOGIN",
             "protection": "protected",
@@ -5670,11 +5651,11 @@ def test_protected_field_put_record_guard_survives_concurrent_default_rename(mon
 
     assert exc.value.code == "record_mismatch"
     with api._vault_engine().connect() as conn:
-        assert vault_service.get_protected_envelope(conn, "LOGIN") == _sealed("old")
+        assert vault_service.get_protected_envelope(conn, "LOGIN") == protected_envelope(_sealed("old"))
 
 
 def test_protected_reveal_context_uses_field_record_name(monkeypatch):
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_LOGIN",
             "protection": "protected",
@@ -5696,7 +5677,7 @@ def test_protected_reveal_context_uses_field_record_name(monkeypatch):
     assert result["envelope"] == {
         "ciphertext": "ct-username",
         "nonce": "n-username",
-        "wrap_meta": "wm-username",
+        "wrap_meta": wrapped("wm-username"),
     }
     assert context["release"]["name"] == "PROTECTED_LOGIN.username"
     assert context["display"]["secrets"] == [{"name": "PROTECTED_LOGIN.username", "kind": "static"}]
@@ -5727,7 +5708,7 @@ def test_every_web_field_error_code_has_english_and_chinese_translations():
 def test_single_agent_binding_maps_corrupt_extra_fields_to_fields_corrupt(monkeypatch):
     agent_key = Mock(return_value=TEST_AGENT_PUBKEY)
     monkeypatch.setattr(api, "avault_agent_pubkey", agent_key)
-    api.create_vault_secret({
+    create_fixture_via_api({
         "name": "CORRUPT_BIND", "protection": "protected",
         "sealed": {"ciphertext": "ct", "nonce": "nonce", "wrap_meta": "wrap"},
         "fields": [{"name": "username", "record": "CORRUPT_BIND.username", "sealed": {"ciphertext": "ct-u", "nonce": "nonce-u", "wrap_meta": "wrap-u"}}],
@@ -5743,7 +5724,7 @@ def test_single_agent_binding_maps_corrupt_extra_fields_to_fields_corrupt(monkey
 
 
 def test_corrupt_fields_return_stable_error_without_disabling_default_reveal():
-    api.create_vault_secret({
+    create_fixture_via_api({
         "name": "CORRUPT_LOGIN", "protection": "protected",
         "sealed": {"ciphertext": "ct-default", "nonce": "n-default", "wrap_meta": "wm-default"},
     })
@@ -5764,7 +5745,7 @@ def test_corrupt_fields_return_stable_error_without_disabling_default_reveal():
             operation()
         assert (exc.value.status, exc.value.code) == (409, "fields_corrupt")
     assert api.create_vault_reveal_context("CORRUPT_LOGIN")["envelope"] == {
-        "ciphertext": "ct-default", "nonce": "n-default", "wrap_meta": "wm-default",
+        "ciphertext": "ct-default", "nonce": "n-default", "wrap_meta": wrapped("wm-default"),
     }
     with engine.connect() as conn:
         assert conn.execute(select(vault_secrets.c.fields).where(vault_secrets.c.name == "CORRUPT_LOGIN")).scalar_one() == damaged
@@ -5788,7 +5769,7 @@ def test_store_vault_pubkey_pin_maps_storage_cas_conflict_to_409(monkeypatch):
 def test_protected_agent_binding_batch_expands_record_names(monkeypatch):
     monkeypatch.setattr(api, "_require_avault_grant_delivery_surface", lambda _feature: None)
     monkeypatch.setattr(api, "avault_agent_pubkey", Mock(return_value=TEST_AGENT_PUBKEY))
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_LOGIN",
             "protection": "protected",
@@ -5820,7 +5801,7 @@ def test_create_grant_relays_every_protected_record_and_rejects_missing_dek(monk
 
     agent_grant = Mock(return_value={"granted": 3, "ttl_secs": 300})
     monkeypatch.setattr(api, "avault_agent_grant", agent_grant)
-    api.create_vault_secret(
+    create_fixture_via_api(
         {
             "name": "PROTECTED_LOGIN",
             "protection": "protected",
@@ -5983,7 +5964,7 @@ def test_reap_superseded_avault_agents_at_startup_does_not_deadlock_when_manager
 
     # Seed one protected resident grant and one standard grant.
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROT_STARTUP", protection="protected", sealed=_sealed("prot"))
+        create_fixture_secret(conn, name="PROT_STARTUP", protection="protected", sealed=_sealed("prot"))
         vault_service.create_secret(conn, name="STD_STARTUP", protection="standard", sealed=_sealed("std"), policy={"always_ask": True})
         req_p = vault_service.create_access_request(conn, "PROT_STARTUP", purpose="fetch", requester={"source": "test"}, delivery={"mode": "fetch"})
         req_s = vault_service.create_access_request(conn, "STD_STARTUP", purpose="fetch", requester={"source": "test"}, delivery={"mode": "fetch"})
@@ -6083,7 +6064,7 @@ def test_reap_superseded_avault_agents_defers_on_ambiguous_owner_probe_and_avoid
     )
 
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(conn, name="PROT_AMBIG", protection="protected", sealed=_sealed("prot"))
+        create_fixture_secret(conn, name="PROT_AMBIG", protection="protected", sealed=_sealed("prot"))
         req_p = vault_service.create_access_request(conn, "PROT_AMBIG", purpose="fetch", requester={"source": "test"}, delivery={"mode": "fetch"})
         grant_p = _grant_from_request(conn, req_p, session_id="ses_ambig")
 

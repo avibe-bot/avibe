@@ -26,6 +26,7 @@ from sqlalchemy import select
 from storage import resource_access_service, vault_hd, vault_service, vault_standard_reveal
 from storage.models import vault_audit, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api
 
@@ -244,7 +245,7 @@ def test_refuses_protected_tier_and_non_manager_and_reports_setup_required(monke
     assert exc_info.value.code == "vault_standard_reveal_setup_required"
 
     with api._vault_engine().begin() as conn:
-        vault_service.create_secret(
+        create_fixture_secret(
             conn,
             name="PROTECTED_ENTRY",
             kind="static",

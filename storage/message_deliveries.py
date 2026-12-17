@@ -26,7 +26,8 @@ from sqlalchemy import (
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.sql.selectable import TextualSelect
+from sqlalchemy.sql import ColumnElement
+from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
 from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
 from core.input_source import source_label
@@ -532,13 +533,27 @@ def consecutive_prewrite_start_failures(delivery: dict[str, Any]) -> int:
     return count
 
 
+def live_turn_predicate() -> ColumnElement[bool]:
+    # SQLite cannot match the live-session partial index against IN (?, ?).
+    return session_turns.c.state.in_([literal(state, literal_execute=True) for state in TURN_OWNER_STATES])
+
+
+def open_turn_keys(*criteria: ColumnElement[bool]) -> CompoundSelect:
+    """Seek the disjoint live and waiting partial indexes separately."""
+    turns = select(session_turns.c.id, session_turns.c.session_id).where(*criteria)
+    return union_all(
+        turns.where(live_turn_predicate()),
+        turns.where(session_turns.c.state == literal("waiting", literal_execute=True)),
+    )
+
+
 def active_turn(conn: Connection, session_id: str) -> dict[str, Any] | None:
     return _one(
         conn,
         select(session_turns)
         .where(session_turns.c.session_id == session_id)
         # Match the unique partial index: there cannot be two owners to sort.
-        .where(session_turns.c.state.in_([literal(state, literal_execute=True) for state in TURN_OWNER_STATES]))
+        .where(live_turn_predicate())
         .limit(1),
     )
 
@@ -3108,7 +3123,7 @@ def queued_session_ids_without_live_turns(
 ) -> list[str]:
     live = select(session_turns.c.id).where(
         session_turns.c.session_id == message_deliveries.c.session_id,
-        session_turns.c.state.in_(TURN_OWNER_STATES),
+        live_turn_predicate(),
     ).exists()
     query = (
         select(message_deliveries.c.session_id)

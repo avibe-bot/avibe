@@ -29,6 +29,7 @@ from storage.models import resource_access_policies, state_meta, vault_audit, va
 from storage.vault_crypto import Sealed
 from tests._fast_sqlite_fixture import memoize_migration_policy
 from tests.ui_server_test_helpers import csrf_headers
+from tests.vault_record_helpers import create_fixture_via_api, insert_legacy_record
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api, cli
 
@@ -948,11 +949,12 @@ def test_nonestablishing_create_requires_a_current_root_without_side_effects():
 
 def test_matching_durable_factorless_root_is_reused_without_registration_or_rewrite():
     value = payload()
-    before = rows(state_meta)
+    before = [r for r in rows(state_meta) if r["key"] != vault_service.PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY]
     wrap = json.loads(value["sealed"]["wrap_meta"])
     value["sealed"]["wrap_meta"] = json.dumps(dict(reversed(list(wrap.items()))), indent=1)
     assert api.create_vault_secret(value)["ok"]
-    assert rows(state_meta) == before and rows(vault_auth_factors) == []
+    assert [r for r in rows(state_meta) if r["key"] != vault_service.PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY] == before
+    assert rows(vault_auth_factors) == []
     assert stored()["wrap_meta"] == value["sealed"]["wrap_meta"]
 
 
@@ -994,13 +996,13 @@ def test_legacy_factorless_root_allows_matching_hd_before_and_after_last_record_
             if key not in {"scheme", "record_meta", "wrapped_dek", "dek_nonce"}}
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
-    api.create_vault_secret({"name": "LEGACY_ROOT", "protection": "protected", "sealed": {
-        "ciphertext": "legacy-public-ciphertext", "nonce": "legacy-public-nonce", "wrap_meta": json.dumps(root)}})
+    with api._vault_engine().begin() as conn:
+        insert_legacy_record(conn, name="LEGACY_ROOT", sealed=Sealed("legacy-public-ciphertext", "legacy-public-nonce", json.dumps(root)))
     if preserved:
         api.delete_vault_secret("LEGACY_ROOT")
-    before = rows(state_meta)
+    before = [r for r in rows(state_meta) if r["key"] == vault_setup.META_KEY]
     assert api.create_vault_secret(value)["ok"]
-    assert rows(vault_auth_factors) == [] and rows(state_meta) == before
+    assert rows(vault_auth_factors) == [] and [r for r in rows(state_meta) if r["key"] == vault_setup.META_KEY] == before
     if preserved:
         setup = json.loads(next(item["value_json"] for item in before if item["key"] == vault_setup.META_KEY))
         assert setup["source"] == "legacy-record" and setup["factor_id"] is None
@@ -1010,8 +1012,8 @@ def test_corrupt_durable_root_does_not_fall_back_to_a_matching_legacy_record():
     value = payload()
     root = {key: child for key, child in json.loads(value["sealed"]["wrap_meta"]).items()
             if key not in {"scheme", "record_meta", "wrapped_dek", "dek_nonce"}}
-    api.create_vault_secret({"name": "LEGACY_ROOT", "protection": "protected", "sealed": {
-        "ciphertext": "legacy-public-ciphertext", "nonce": "legacy-public-nonce", "wrap_meta": json.dumps(root)}})
+    with api._vault_engine().begin() as conn:
+        insert_legacy_record(conn, name="LEGACY_ROOT", sealed=Sealed("legacy-public-ciphertext", "legacy-public-nonce", json.dumps(root)))
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.update().where(state_meta.c.key == vault_setup.META_KEY).values(
             value_json=json.dumps({"v": 1, "wrap_meta": "corrupt"})))
@@ -1039,7 +1041,7 @@ def test_generic_value_ingest_refuses_typed_signer_or_unknown_envelopes_before_e
     if kind == "hd-seed":
         assert vault_protected_hd.envelope_table(FIXTURE["cases"][0]["name"], sealed) == FIXTURE["cases"][0]["record_meta"]["accounts"]
     if operation != "create-extra":
-        api.create_vault_secret({"name": "STATIC", "protection": "protected", "sealed": {
+        create_fixture_via_api({"name": "STATIC", "protection": "protected", "sealed": {
             "ciphertext": "legacy-default", "nonce": "legacy-nonce", "wrap_meta": "legacy-wrap"},
             "fields": [{"name": "extra", "record": "STATIC.extra", "sealed": {"ciphertext": "legacy-extra", "nonce": "n", "wrap_meta": "w"}}]
                       if operation in {"replace-extra", "batch-replace-extra"} else []})
@@ -1067,7 +1069,7 @@ def test_generic_value_ingest_refuses_typed_signer_or_unknown_envelopes_before_e
 
 @pytest.mark.parametrize("kind", ["hd-seed", "future-kind"])
 def test_selected_typed_extra_refuses_reveal_capture_selector_and_dek_contexts(kind, monkeypatch):
-    api.create_vault_secret({"name": "STATIC", "protection": "protected", "sealed": {
+    create_fixture_via_api({"name": "STATIC", "protection": "protected", "sealed": {
         "ciphertext": "legacy-default", "nonce": "legacy-nonce", "wrap_meta": "legacy-wrap"}})
     request = api.request_vault_access({"name": "STATIC"})["request"]
     grant_id = request["card"]["grant_options"][0]["grant_id"]
@@ -1141,9 +1143,9 @@ def test_no_durable_root_does_not_search_older_matching_legacy_records():
             if key not in {"scheme", "record_meta", "wrapped_dek", "dek_nonce"}}
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
-    for name, candidate in (("OLDER_MATCH", root), ("CURRENT_OTHER", WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin=ORIGIN).wrap_meta(marker=2))):
-        api.create_vault_secret({"name": name, "protection": "protected", "sealed": {
-            "ciphertext": "legacy-public-ciphertext", "nonce": "legacy-public-nonce", "wrap_meta": json.dumps(candidate)}})
+        other = WebAuthnTestCredential(rp_id="sandbox.avibe.bot", origin=ORIGIN).wrap_meta(marker=2)
+        for name, candidate in (("OLDER_MATCH", root), ("CURRENT_OTHER", other)):
+            insert_legacy_record(conn, name=name, sealed=Sealed("legacy-public-ciphertext", "legacy-public-nonce", json.dumps(candidate)))
     with pytest.raises(api.VaultApiError) as error:
         api.create_vault_secret(value)
     assert error.value.code == "vault_already_initialized"

@@ -15,13 +15,14 @@ from sqlalchemy import select
 from storage import resource_access_service, vault_policy, vault_service
 from storage.models import vault_audit, vault_secrets
 from storage.vault_crypto import Sealed
+from tests.vault_record_helpers import create_fixture_secret
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import api
 
 
 def create_key(*, protection="standard", signer_kind="local", kind="keypair"):
     with api._vault_engine().begin() as conn:
-        return vault_service.create_secret(
+        return create_fixture_secret(
             conn, name="POLICY_KEY", kind=kind, protection=protection,
             signer_kind=signer_kind if kind == "keypair" else None,
             sealed=Sealed(ciphertext="test-ciphertext", nonce="test-nonce", wrap_meta="test-wrap"),
