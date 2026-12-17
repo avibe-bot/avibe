@@ -371,7 +371,6 @@ def test_optional_pr_workflow_run_with_forged_rc_artifact_is_rejected() -> None:
         "ios-gate",
         f"ios-gate rc {SOURCE_SHA} extra",
         f" ios-gate rc {SOURCE_SHA}",
-        "",
     ):
         api_bad_title = _valid_api()
         api_bad_title.ios_runs[0]["display_title"] = bad_title
@@ -390,7 +389,7 @@ def test_optional_pr_workflow_run_with_forged_rc_artifact_is_rejected() -> None:
         api_missing_title = _valid_api()
         api_missing_title.ios_runs[0]["name"] = name_val
         del api_missing_title.ios_runs[0]["display_title"]
-        with pytest.raises(ios_proof.IosCandidateProofError, match="No passing trusted iOS RC candidate proof"):
+        with pytest.raises(ios_proof.IosCandidateProofError, match="invalid display_title"):
             ios_proof.prove_ios_candidate(api_missing_title, repository=REPO, source_sha=SOURCE_SHA)
 
     # Artifact naming / payload mode mismatch on ios-gate.yml is also rejected.
@@ -507,13 +506,10 @@ def test_earlier_non_green_rc_runs_are_surfaced_on_release_and_testflight_lines(
             _rc_run(501, attempt=1, status="completed", conclusion="success"),
             _rc_run(499, attempt=1, status="completed", conclusion="failure"),
             _rc_run(498, attempt=2, status="completed", conclusion="cancelled"),
-            # Different SHA or missing display_title (even with expanded name) must not pollute this candidate's history.
-            _rc_run(497, attempt=1, status="completed", conclusion="failure", display_title=ios_proof.expected_rc_run_name(OTHER_SHA)),
-            {
-                k: v
-                for k, v in _rc_run(496, attempt=1, status="completed", conclusion="failure", name=ios_proof.expected_rc_run_name(SOURCE_SHA)).items()
-                if k != "display_title"
-            },
+            # Only positively classified unrelated titles are skipped, regardless of name.
+            _rc_run(497, conclusion="failure", display_title=ios_proof.expected_rc_run_name(OTHER_SHA)),
+            _rc_run(496, conclusion="failure", name=ios_proof.expected_rc_run_name(SOURCE_SHA),
+                    display_title=ios_proof.expected_drill_run_name(SOURCE_SHA)),
         ],
         ios_artifacts={501: [{"id": 701, "name": "ios-gate-rc-proof-1", "expired": False}]},
         ios_jobs={(501, 1): _rc_jobs()},
@@ -2122,7 +2118,7 @@ def test_ancestor_range_is_bounded_and_every_commit_checked_without_age_or_statu
     assert {q["head_sha"] for q in queries if "head_sha" in q} == {ANCESTOR_SHA, *shas}
     assert all("status" not in q and "created" not in q for q in queries if "head_sha" in q)
     assert all("status" not in q for q in queries)
-    assert [q["created"] for q in queries if "created" in q] == [">=2026-11-15"]
+    assert [q["created"] for q in queries if "created" in q] == [">=2026-11-15"] * 2
 
     api = _make_ancestor_api(commits=[{"sha": sha} for sha in [MID_SHA, *shas]])
     with pytest.raises(ios_proof.IosCandidateProofError, match="ahead_by=51"):
@@ -2219,6 +2215,65 @@ def test_reruns_block_reuse_across_inclusive_range(sha: str, status: str) -> Non
         ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
 
 
+@pytest.mark.parametrize("field", ["path", "event", "head_branch", "display_title"])
+@pytest.mark.parametrize("value", [None, 7, ""])
+def test_unclassifiable_source_rerun_cannot_disappear_from_history(field, value) -> None:
+    rerun = _rc_run(850, head_sha=SOURCE_SHA, attempt=2, status="in_progress", conclusion=None)
+    if value is None:
+        del rerun[field]
+    else:
+        rerun[field] = value
+    api = _make_ancestor_api(extra_runs=[rerun])
+    with pytest.raises(ios_proof.IosCandidateProofError, match=f"invalid {field}"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize("fault", ["missing-count", "bool-count", "string-count", "negative-count", "non-object"])
+def test_malformed_run_page_cannot_conceal_source_rerun(fault, monkeypatch) -> None:
+    rerun = _rc_run(850, head_sha=SOURCE_SHA, attempt=2, status="in_progress", conclusion=None)
+    api = _make_ancestor_api(extra_runs=[rerun])
+    get = api.get
+
+    def malformed(path, *, query=None):
+        page = get(path, query=query)
+        if path == ios_proof.IOS_GATE_RUNS_PATH and rerun in page["workflow_runs"]:
+            # Simulate a partial response, leaving the green ancestor visible to
+            # a verifier that silently discards malformed rows or missing counts.
+            rows = page["workflow_runs"]
+            if fault == "non-object":
+                return [None if row == rerun else row for row in rows]
+            if fault == "missing-count":
+                return {"workflow_runs": [row for row in rows if row != rerun]}
+            page["total_count"] = {"bool-count": True, "string-count": "1", "negative-count": -1}[fault]
+        return page
+
+    monkeypatch.setattr(api, "get", malformed)
+    with pytest.raises(ios_proof.IosCandidateProofError, match="invalid list response"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
+@pytest.mark.parametrize("head", [SOURCE_SHA, MID_SHA, ANCESTOR_SHA, OTHER_SHA])
+def test_rerun_appearing_during_final_shard_download_blocks_ancestor_reuse(head, monkeypatch) -> None:
+    # Evict the rerun from the recent sample: a distinct head requires the created
+    # window, while old same-head reruns require each inclusive head query.
+    recent = [_rc_run(2000 + i, display_title=ios_proof.expected_drill_run_name(OTHER_SHA)) for i in range(205)]
+    api = _make_ancestor_api(extra_runs=recent)
+    get_bytes = api.get_bytes
+
+    def download(path):
+        data = get_bytes(path)
+        if path == "actions/artifacts/80013/zip":
+            api.ios_runs.append({
+                **_rc_run(850, head_sha=head, attempt=2, status="in_progress", conclusion=None),
+                "created_at": "2026-12-01T10:00:00Z" if head == OTHER_SHA else "2026-11-01T10:00:00Z",
+            })
+        return data
+
+    monkeypatch.setattr(api, "get_bytes", download)
+    with pytest.raises(ios_proof.IosCandidateProofError, match="non-green.*run 850 attempt 2"):
+        ios_proof.prove_ios_candidate(api, repository=REPO, source_sha=SOURCE_SHA, allow_ancestor=True, now_utc=NOW_UTC)
+
+
 def test_proof_sha_prior_failures_are_retained_but_an_older_run_rerun_today_blocks() -> None:
     title = ios_proof.expected_rc_run_name(ANCESTOR_SHA)
     prior = {**_rc_run(799, conclusion="failure", display_title=title), "updated_at": "2026-12-14T12:00:00Z"}
@@ -2236,7 +2291,7 @@ def test_proof_sha_prior_failures_are_retained_but_an_older_run_rerun_today_bloc
 
 @pytest.mark.parametrize("change", [
     {"run_attempt": 2}, {"run_attempt": True}, {"status": "queued"},
-    {"conclusion": "failure"}, {"head_sha": OTHER_SHA},
+    {"conclusion": "failure"}, {"head_sha": OTHER_SHA}, {"display_title": ios_proof.expected_rc_run_name(OTHER_SHA)},
 ])
 def test_ancestor_run_must_still_match_after_verifying_evidence(change, monkeypatch) -> None:
     api = _make_ancestor_api()

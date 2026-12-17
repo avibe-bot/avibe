@@ -439,20 +439,17 @@ def _paged(
         payload = api.get(path, query={**query, "page": page, "per_page": page_size})
         page_items = payload
         if isinstance(payload, dict):
-            if "total_count" in payload:
-                count = payload["total_count"]
-                if type(count) is not int or count < 0 or (total is not None and count != total):
-                    raise IosCandidateProofError("GitHub returned an invalid list response")
-                total = count
+            count = payload.get("total_count")
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                raise IosCandidateProofError("GitHub returned an invalid list response")
+            total = count
             page_items = next(
                 (payload[key] for key in ("jobs", "workflow_runs", "artifacts") if key in payload),
                 None,
             )
-        if not isinstance(page_items, list):
+        if not isinstance(page_items, list) or any(not isinstance(item, dict) for item in page_items):
             raise IosCandidateProofError("GitHub returned an invalid list response")
-        for item in page_items:
-            if isinstance(item, dict):
-                items.append(item)
+        items.extend(page_items)
         if len(page_items) < page_size or (total is not None and len(items) >= total):
             if total is not None:
                 ids = [item["id"] for item in items if isinstance(item.get("id"), int)]
@@ -2362,6 +2359,13 @@ def _verify_v2_run_end_to_end(
 
 
 _RunHistory = dict[str, dict[int, dict[str, Any]]]
+# Compare decision inputs, not incidental GitHub metadata (e.g. actor profiles).
+_RUN_CLASSIFICATION = ("path", "event", "head_branch", "display_title")
+_RUN_FIELDS = (*_RUN_CLASSIFICATION, "id", "run_attempt", "status", "conclusion", "head_sha", "created_at", "updated_at")
+
+
+def _run_snapshot(run: dict[str, Any]) -> dict[str, Any]:
+    return {key: run.get(key) for key in _RUN_FIELDS}
 
 
 def _collect_rc_runs(
@@ -2372,12 +2376,14 @@ def _collect_rc_runs(
     if len(rows) >= WORKFLOW_RUN_SEARCH_LIMIT:
         raise IosCandidateProofError("Filtered ios-gate search reached the 1,000-result limit; refusing partial evidence")
     for run in rows:
-        title = run.get("display_title")
+        for key in _RUN_CLASSIFICATION:
+            if not isinstance(run.get(key), str) or not run[key].strip():
+                raise IosCandidateProofError(f"Cannot classify ios-gate run: missing or invalid {key}")
+        title = run["display_title"]
         if (
-            run.get("event") not in AUTHORIZED_RC_EVENTS
-            or run.get("path") != IOS_GATE_WORKFLOW_PATH
-            or run.get("head_branch") != MASTER_BRANCH
-            or not isinstance(title, str)
+            run["event"] not in AUTHORIZED_RC_EVENTS
+            or run["path"] != IOS_GATE_WORKFLOW_PATH
+            or run["head_branch"] != MASTER_BRANCH
             or not (match := RC_RUN_TITLE_RE.fullmatch(title))
         ):
             continue
@@ -2386,9 +2392,17 @@ def _collect_rc_runs(
             raise IosCandidateProofError(f"Invalid ios-gate run identity for {title}")
         by_id = history.setdefault(match.group(1), {})
         previous = by_id.get(run_id)
-        if previous and any(previous.get(k) != run.get(k) for k in ("run_attempt", "status", "conclusion", "head_sha")):
+        snapshot = _run_snapshot(run)
+        if previous and previous != snapshot:
             raise IosCandidateProofError(f"ios-gate run {run_id} changed while checking evidence; retry verification")
-        by_id[run_id] = run
+        by_id[run_id] = snapshot
+
+
+def _collect_range_heads(api: Any, history: _RunHistory, *, heads: set[str], source_sha: str) -> None:
+    # All ages and statuses, source last: a queued rerun retains the original creation date.
+    for sha in sorted(heads - {source_sha}):
+        _collect_rc_runs(api, history, head_sha=sha)
+    _collect_rc_runs(api, history, head_sha=source_sha)
 
 
 def _green(run: dict[str, Any]) -> bool:
@@ -2706,6 +2720,7 @@ def _prove_ios_ancestor(
     repository: str,
     source_sha: str,
     history: _RunHistory,
+    created_filter: str,
     expected_rc_methods: frozenset[str],
     expected_rc_set_sha256: str,
     max_ancestor_age_days: int,
@@ -2719,11 +2734,8 @@ def _prove_ios_ancestor(
     commits, compared_files_count, compared_commits_count = _validate_ancestor_range(
         comparison, proof_sha=proof_sha, source_sha=source_sha,
     )
-    # No status or creation filter: a queued rerun still has the old creation date.
-    # Recheck source last. A newly discovered exact RC must go through the exact verifier.
-    for sha in sorted((commits | {proof_sha}) - {source_sha}):
-        _collect_rc_runs(api, history, head_sha=sha)
-    _collect_rc_runs(api, history, head_sha=source_sha)
+    heads = commits | {proof_sha}
+    _collect_range_heads(api, history, heads=heads, source_sha=source_sha)
     if source_sha in history:
         return _verify_exact_rc_runs(
             api, runs=history[source_sha], repository=repository, source_sha=source_sha,
@@ -2802,12 +2814,22 @@ def _prove_ios_ancestor(
         expected_toolchain=expected_toolchain,
         verdict_max_age=(now_utc, max_ancestor_age_days),
     )
+    # Downloads can outlast a rerun request. Repeat the original searches from
+    # scratch so both newly visible and disappearing range evidence stop reuse.
+    refreshed: _RunHistory = {}
+    _collect_rc_runs(api, refreshed, branch=MASTER_BRANCH, max_items=MAX_RC_RUNS_SCANNED)
+    _collect_rc_runs(api, refreshed, branch=MASTER_BRANCH, created=created_filter)
+    _collect_range_heads(api, refreshed, heads=heads, source_sha=source_sha)
+    _check_ancestor_history(refreshed, proof_sha=proof_sha, run=run, commits=commits)
+    if any(history.get(sha) != refreshed.get(sha) for sha in heads):
+        raise IosCandidateProofError("Ancestor proof refused: RC history changed during evidence verification")
+
     # The selected workflow head may be outside the range, and its run can
     # restart while we verify the jobs and download the shard evidence.
     current = api.get(f"actions/runs/{run_id}")
     if (
         not isinstance(current, dict)
-        or current.get("id") != run_id
+        or _run_snapshot(current) != run
         or type(current.get("run_attempt")) is not int
         or current["run_attempt"] != attempt
         or not _green(current)
@@ -2867,10 +2889,11 @@ def prove_ios_candidate(
         # not the independent seven-day limit for accepting a green proof.
         window_days = max(max_ancestor_age_days, RERUNNABLE_WINDOW_DAYS) + 1
         since = (effective_now - timedelta(days=window_days)).date()
-        _collect_rc_runs(api, history, branch=MASTER_BRANCH, created=f">={since.isoformat()}")
+        created_filter = f">={since.isoformat()}"
+        _collect_rc_runs(api, history, branch=MASTER_BRANCH, created=created_filter)
         if source_sha not in history:
             return _prove_ios_ancestor(
-                api, repository=repository, source_sha=source_sha, history=history,
+                api, repository=repository, source_sha=source_sha, history=history, created_filter=created_filter,
                 expected_rc_methods=expected_rc_methods, expected_rc_set_sha256=expected_rc_set_sha256,
                 max_ancestor_age_days=max_ancestor_age_days, now_utc=effective_now,
             )

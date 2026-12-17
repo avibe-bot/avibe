@@ -50,8 +50,14 @@ Require **both**:
    run. Record the proof actually used at publication.
 
    With that opt-in, any exact RC run found for `source_sha` requires exact
-   verification; a missing or invalid proof cannot fall back. Otherwise the
-   checker selects the nearest strict ancestor on `master` with a green run
+   verification; a missing or invalid proof cannot fall back. **Exact-mode
+   limit:** the verifier can still accept an existing green exact proof alongside
+   a new in-flight run on the same SHA. It does not re-read the selected exact
+   run after downloading evidence, so a rerun starting during that check may
+   also go unnoticed. Neither case authorizes ancestor fallback.
+
+   When there is no exact run, the checker selects the nearest strict ancestor
+   on `master` with a green run
    created and completed within 7 days (smallest `ahead_by`, then highest run
    ID). It never skips past a failed check on that ancestor. Reuse requires
    schema v2, at most 50 commits and fewer than 300 files, zero audited Scheme
@@ -73,8 +79,11 @@ Require **both**:
    covering the 30-day GitHub Actions rerun window plus a one-day buffer. A
    truncated window or head search fails closed. Older, no longer rerunnable
    dispatches on other heads can fall outside these searches; require an exact
-   proof if such a run is in question. The checker re-reads the selected run
-   after verifying its evidence to confirm the same attempt is still green.
+   proof if such a run is in question. After downloading the evidence for
+   ancestor reuse, the checker repeats the recent sample, cross-head window
+   and inclusive per-head searches. A malformed page, unclassifiable row or
+   changed RC history in the range blocks reuse. It then re-reads the selected
+   ancestor run to confirm the same attempt is still green.
    The proof verifies server-side workflow path `.github/workflows/ios-gate.yml`,
    `workflow_dispatch` event, exact server-side
    `run.display_title == "ios-gate rc <proof_sha>"` (no fallback to `run.name`,
@@ -118,10 +127,12 @@ Require **both**:
    proofs) `GITHUB_STEP_SUMMARY`; `release_ai.yml` does not automate shadow
    dispatches or release-notes edits. The **release operator** records
    `proof_mode` (`exact` or `ancestor`) and `proof_sha` in both the release
-   receipt and internal release notes. The operator must dispatch a non-blocking
-   exact-SHA `ios-gate` beside each of the **first two real candidates tagged
-   on an ancestor proof** (any disagreement
-   escalates to Product and turns ancestor mode off until explained).
+   receipt and internal release notes. Manually count the **first two real
+   candidates tagged on an ancestor proof**. For each, dispatch a non-blocking
+   exact-SHA `ios-gate` shadow **only after** Stage 1, PyPI (`publish.yml`)
+   and Stage 2 (`desktop-release.yml`, including `announce-stable`) have all
+   finished for the tag. There is no automatic counter or dispatch. Escalate
+   any disagreement to Product and turn ancestor mode off until explained.
    Manual optional PR runs live in a physically separate workflow
    (`.github/workflows/ios-optional-pr.yml`) and are never queried or accepted
    as RC proof; a green non-iOS `master-full-backstop` without an `ios-gate.yml`
@@ -555,6 +566,13 @@ jobs only": Show Runtime artifacts are named per run attempt, so a partial
 rerun leaves the build job unable to find them (`Expected exactly one Show Runtime ref`).
 An unauthenticated GitHub API 403 rate-limit error in the build job is
 transient: one full re-run is sufficient.
+
+**Stage 2 signing window:** Desktop signing and notarization can run 20–70
+minutes after `release-backstop` without an intermediate proof check. A signed
+or notarized artifact is not publication authorization. `stage-desktop` rechecks
+before attachment; if verification fails the new artifacts remain unpublished.
+`announce-stable` checks again before lifting the silent marker. A failure there
+leaves already attached assets in place but does not announce the release.
 
 Stage 2 environment approvals (`desktop-updater`, and `windows-signing` twice)
 are for the release lead's own run only. Poll the run's pending deployments

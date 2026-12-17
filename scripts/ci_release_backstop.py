@@ -854,8 +854,10 @@ def main(argv: list[str] | None = None) -> int:
                         f"- `compared_commits_count`: `{ios_gate.compared_commits_count}`\n"
                         f"- `trigger_list_sha256`: `{ios_gate.trigger_list_sha256}`\n"
                         "- **Rollout shadow validation**: For the first two candidates tagged on an ancestor proof, "
-                        "dispatch a non-blocking exact-SHA `ios-gate` beside the candidate; any disagreement escalates "
-                        "to Product and turns ancestor mode off until explained.\n"
+                        "manually dispatch the non-blocking exact-SHA `ios-gate` **only after** Stage 1, PyPI "
+                        "(`publish.yml`) and Stage 2 (`desktop-release.yml`, including `announce-stable`) have all "
+                        "finished for this tag. Track the count manually. Any disagreement escalates to Product "
+                        "and turns ancestor mode off until explained.\n"
                     )
         retry_notice = ios_gate.retry_notice()
         if is_rc_tag and retry_notice is not None:

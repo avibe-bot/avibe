@@ -648,8 +648,12 @@ def test_ios_proof_rechecked_at_each_publication(workflow, job_name, publish) ->
     assert env["RELEASE_TAG"] == ("${{ inputs.tag }}" if desktop else "${{ needs.release-backstop.outputs.tag }}")
     source = "resolve-desktop-release" if desktop else "release-backstop"
     assert source in job["needs"] and env["SOURCE_SHA"] == "${{ needs." + source + ".outputs.source_sha }}"
+    if workflow == "release_ai.yml":
+        for field in ("job", "reason", "go"):
+            assert env[f"RELEASE_UNVERIFIED_{field.upper()}"] == "${{ github.event.inputs.unverified_" + field + " }}"
     args = shlex.split(gate["run"])
-    assert args[args.index("scripts/ci_release_backstop.py") + 1:] == [
+    assert args == [
+        "python3", "-ES", "scripts/ci_release_backstop.py",
         "--repository", "$GITHUB_REPOSITORY", "--tag", "$RELEASE_TAG",
         *(["--unverified-from-notes"] if desktop else []), "--allow-ancestor", "--expected-source-sha", "$SOURCE_SHA",
     ]

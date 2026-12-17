@@ -824,6 +824,18 @@ def test_publish_recheck_refuses_missing_or_changed_source_even_with_green_proof
     assert gate.main([*args, SOURCE_SHA]) == 0
 
 
+def test_publish_recheck_rejects_tag_flip_back_to_preflight_source(monkeypatch, tmp_path, capsys) -> None:
+    # A was built. B itself passes verification, but a final tag read of A must not
+    # turn B's proof into authorization to publish A.
+    api = FakeApi(runs=[_run(sha=HEAD_SHA)], jobs={1: _green_jobs(head_sha=HEAD_SHA)})
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    monkeypatch.setattr(gate, "resolve_tag_sha", Mock(side_effect=[HEAD_SHA, SOURCE_SHA]))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    args = ["--tag", TAG, "--allow-ancestor", "--expected-source-sha", SOURCE_SHA]
+    assert gate.main(args) == 1
+    assert "changed since preflight" in capsys.readouterr().err
+
+
 def test_stage2_passes_ancestor_policy_through_notes_override(monkeypatch, tmp_path) -> None:
     api = NotesApi(body=f"{LINE}\n{_marker()}", **_red())
     monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
@@ -911,5 +923,7 @@ def test_ios_gate_provenance_outputs_stdout_and_ancestor_step_summary(
         assert "`compared_commits_count`: `3`" in summary_text
         assert f"`{trigger_sha}`" in summary_text
         assert "first two candidates tagged on an ancestor proof" in summary_text
+        assert "manually dispatch" in summary_text and "**only after** Stage 1" in summary_text
+        assert "publish.yml" in summary_text and "announce-stable" in summary_text
     else:
         assert not summary.exists()
