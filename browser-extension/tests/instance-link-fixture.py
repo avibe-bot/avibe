@@ -1,6 +1,7 @@
 """Run the avibe instance channel against the Chromium extension on loopback TLS."""
 
 import asyncio
+from contextlib import aclosing
 import base64
 import hashlib
 import json
@@ -23,6 +24,10 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from config.v2_config import V2Config
 from core.mobile_health_contract import MobileError
 from storage.device_channel_registry import settings_writer
+from storage import projects_service
+from storage.models import agent_sessions
+from tests.browser_recovery_process import RestartableBrowserController
+from tests.device_channel_fixture import accept_instance_account
 from tests.test_browser_channel_identity import (
     _account_caller,
     _create_session,
@@ -30,7 +35,7 @@ from tests.test_browser_channel_identity import (
     link_assertion,
     paired_config,
 )
-from vibe import browser_channel_identity, ui_browser_account_channel, ui_server
+from vibe import browser_channel_identity, internal_client, ui_browser_account_channel, ui_server
 from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_loopback_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -95,6 +100,23 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     with settings_writer() as db:
         _create_session(db, caller.session_id, title="Read the sample page")
 
+    child = None
+    original_request = internal_client.browser_channel_request
+    original_events = internal_client.browser_channel_events
+
+    async def controller_request(operation, data):
+        call = child.request if child is not None else original_request
+        return await call(operation, data)
+
+    async def controller_events(ticket):
+        call = child.events if child is not None else original_events
+        async with aclosing(call(ticket)) as stream:
+            async for frame in stream:
+                yield frame
+
+    monkeypatch.setattr(internal_client, "browser_channel_request", controller_request)
+    monkeypatch.setattr(internal_client, "browser_channel_events", controller_events)
+
     with socket.socket() as listener, socket.socket() as loopback_listener:
         listener.bind(("127.0.0.1", 0))
         loopback_listener.bind(("127.0.0.1", 0))
@@ -110,13 +132,34 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         claims = state.claims
 
         async def fixture(request):
-            nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting
+            nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting, child
             params = request.query_params
             path = request.url.path
             if path == "/fixture/control":
                 if request.headers.get("X-Fixture-Control") != control:
                     return Response(status_code=403)
                 action = (await request.json())
+                if action.get("start_controller"):
+                    accept_instance_account(claims["instance_id"], claims["sub"], "member", kind="personal")
+                    with settings_writer() as db:
+                        project = projects_service.create_project(db, str(tmp_path))
+                        db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(
+                            scope_id=project["scope_id"], agent_backend="vibey",
+                        ))
+                    child = RestartableBrowserController(caller.session_id, claims)
+                    await asyncio.to_thread(child.start)
+                    started = await child.control(reply=True)
+                    for connection in list(state.service._by_device.values()):
+                        await state.service.detach(connection)
+                    return JSONResponse(started)
+                if action.get("restart_controller"):
+                    assert child is not None
+                    await asyncio.to_thread(child.stop)
+                    await asyncio.to_thread(child.start)
+                    return JSONResponse(await child.control())
+                if "controller" in action:
+                    assert child is not None
+                    return JSONResponse(await child.control(**action["controller"]))
                 if "origin" in action:
                     origin = action["origin"]
                     assert re.fullmatch(r"chrome-extension://[a-p]{32}", origin)
@@ -154,7 +197,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     drop_replies.extend((("handover.result", "accepted"), ("hold.recovery", "attached")))
                 if action.get("snapshot"):
                     try:
-                        return JSONResponse(await state.request("agent", {
+                        return JSONResponse(await controller_request("agent", {
                             "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
                         }))
                     except MobileError as error:
@@ -324,5 +367,9 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         finally:
             server.should_exit = True
             local_server.should_exit = True
-            task.result(timeout=10)
-            local_task.result(timeout=10)
+            try:
+                task.result(timeout=10)
+                local_task.result(timeout=10)
+            finally:
+                if child is not None:
+                    child.close()

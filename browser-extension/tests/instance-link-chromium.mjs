@@ -261,6 +261,29 @@ try {
     offerAndEndedSurvivedBackgroundRestore: true,
     localPosts: localPosts.length, localPostPreflights: localPostPreflights.length,
     credentialFreeReceiverRequests: admitted.length, snapshot: snapshotMode === '1' ? 'plain, masked, refused, stale hold denied' : 'awaiting instance operation support' };
+  if (snapshotMode === '1') {
+    const initial = await control({ start_controller: true });
+    assert.equal(initial.started.length, 1);
+    await expect.poll(async () => (await control({ controller: {} })).connections, { timeout: 12_000 }).toBe(1);
+    await control({ controller: { create: true } });
+    const handover = popup.getByRole('button', { name: 'Hand over this tab' }).first();
+    await expect(handover).toBeEnabled();
+    await handover.click();
+    const recoveredState = () => control({ controller: {} });
+    await expect.poll(async () => (await recoveredState()).attached.length).toBe(1);
+    const [hold] = (await recoveredState()).attached;
+    const restarted = await control({ restart_controller: true });
+    assert.notEqual(restarted.pid, initial.pid);
+    assert.deepEqual(restarted.started, [{ ...initial.started[0], resumed: true }]);
+    assert.deepEqual(restarted.grants, [{ id: hold, owner: initial.started[0].turn_id, waiting: false }]);
+    await expect.poll(async () => (await recoveredState()).attached, { timeout: 12_000 }).toEqual([hold]);
+    const pageAfterRestart = await snapshot(hold);
+    assert.equal(pageAfterRestart.code, 'ok');
+    assert.match(pageAfterRestart.snapshot, /Example invoice café/);
+    result.controllerProcessRestartResumed = true;
+    await popup.getByRole('button', { name: 'Take back', exact: true }).click();
+    await expect.poll(async () => (await recoveredState()).grants).toEqual([]);
+  }
   console.log(JSON.stringify(result));
   if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests }, null, 2) + '\n');
   await api.dispose();

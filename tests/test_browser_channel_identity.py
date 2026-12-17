@@ -1763,6 +1763,80 @@ def _recover(peer, **identifier):
     return peer.receive()
 
 
+@pytest.mark.parametrize("mode", ["lost", "rerun", "waiting"])
+def test_handover_survives_replacement_of_the_controller_process(account_socket, monkeypatch, mode):
+    from functools import partial
+
+    from tests.browser_recovery_process import RestartableBrowserController
+
+    state = account_socket
+    caller = _account_caller(state)
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        link = _NoiseClient(stream, state.key)
+        _link(link, state, credential)
+    accept_instance_account(state.claims["instance_id"], state.claims["sub"], "member", kind="organization")
+    with settings_writer() as db:
+        project = projects_service.create_project(db, os.environ["AVIBE_HOME"])
+        _create_session(db, caller.session_id, scope_id=project["scope_id"])
+        backend = "vibey" if mode == "rerun" else "codex"
+        db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(agent_backend=backend))
+    child = RestartableBrowserController(caller.session_id, state.claims)
+    invoke = state.client.portal.call
+
+    def action(**data):
+        return invoke(partial(child.control, **data))
+
+    monkeypatch.setattr(internal_client, "browser_channel_request", child.request)
+    monkeypatch.setattr(internal_client, "browser_channel_events", child.events)
+    try:
+        child.start()
+        original = action(reply=True)
+        initial_turn, = original["started"]
+        with _connect_http(state) as stream:
+            peer = _NoiseClient(stream, state.key)
+            peer.send({"type": "authenticate", "credential": credential})
+            assert peer.receive() == {"type": "ready"}
+            offer = action(create=True)
+            frame = peer.receive()
+            assert frame["request_id"] == offer["request_id"]
+            _accept_for_recovery(peer, frame)
+            hold_id = peer.receive()["hold_id"]
+            assert _recover(peer, hold_id=hold_id)["code"] == "attached"
+            if mode == "waiting":
+                action(wait=hold_id)
+                assert peer.receive()["type"] == "hold.waiting_for_user"
+        child.stop()
+        child.start()
+        recovered = action()
+        assert recovered["pid"] != original["pid"]
+        assert recovered["grants"] == [{"id": hold_id, "owner": initial_turn["turn_id"], "waiting": mode != "rerun"}]
+        if mode == "rerun":
+            assert recovered["started"] == [{**initial_turn, "resumed": True}]
+        else:
+            assert recovered["started"] == []
+        assert len(recovered["notices"]) == (1 if mode == "lost" else 0)
+        with _connect_http(state) as stream:
+            peer = _NoiseClient(stream, state.key)
+            peer.send({"type": "authenticate", "credential": credential})
+            assert peer.receive() == {"type": "ready"}
+            assert _recover(peer, hold_id=hold_id) == {
+                "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": mode != "rerun",
+            }
+            if mode != "rerun":
+                continued = action(reply=True)
+                assert peer.receive() == {"type": "hold.resumed", "hold_id": hold_id}
+                assert continued["grants"][0]["owner"] == continued["started"][0]["turn_id"] != initial_turn["turn_id"]
+            pending = state.client.portal.start_task_soon(child.request, "agent", {
+                "verb": "snapshot", "target": hold_id, "caller_env": caller.to_env(),
+            })
+            read = peer.receive()
+            peer.send(_snapshot_reply(read, "ok", snapshot="Synthetic page after restart"))
+            assert pending.result(timeout=4)["snapshot"] == "Synthetic page after restart"
+    finally:
+        child.close()
+
+
 def test_revoke_ends_the_detached_grant_in_the_registry_transaction(account_socket):
     state = account_socket
     with _connect_http(state) as stream:
