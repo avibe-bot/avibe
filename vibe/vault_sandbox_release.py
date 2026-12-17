@@ -74,10 +74,10 @@ CAPABILITIES_BY_PIN_ID = MappingProxyType({
     }),
 })
 
-# Source-owned registry of reviewed complete pins whose sandbox build supports
-# live Protected TOTP 2FA reveal (`fieldType: "totp"`). Updated separately from
-# the Desktop setup fix when the parent enables that feature for a reviewed pin.
-TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset()
+# Only the reviewed 7f90ab8f sandbox supports Protected TOTP reveal; match the full canonical pin ID.
+TOTP_REVEAL_PIN_IDS: frozenset[str] = frozenset({
+    "d0f87242c7d3e08c59dca829ddd6d3c666579bfdb36d90f85327ced2cde45f90",
+})
 
 
 @dataclass(frozen=True)
