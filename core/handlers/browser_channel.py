@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import logging
 import secrets
 import time
@@ -27,13 +27,9 @@ from vibe.authorization import AuthorizationContext
 from vibe.remote_access import accepted_link_account_context
 
 REQUEST_TTL = 5 * 60
-USER_REPLY_TTL = 30 * 60
-REPLY_RECHECK_SECONDS = 60
 ACCOUNT_RECHECK_LEAD = 6
 ACCOUNT_REFRESH_TIMEOUT = 5.0
 SNAPSHOT_TIMEOUT = 10.0
-# Ambiguous steers can survive recovery indefinitely and cannot be withdrawn.
-_FORWARD_DELIVERY_STATES = ("queued", "reserved", "pending_steer", "steering", "claimed", "interrupt_waiting")
 logger = logging.getLogger(__name__)
 
 
@@ -41,7 +37,6 @@ logger = logging.getLogger(__name__)
 class ReplyWait:
     hold_id: str
     started_at: datetime
-    deadline: datetime
 
 
 @dataclass(frozen=True)
@@ -84,7 +79,6 @@ class Connection:
     request_id: str | None = None
     member: str | None = None
     wait: ReplyWait | None = None
-    wait_task: asyncio.Task[None] | None = None
     snapshot: PendingSnapshot | None = field(default=None, repr=False)
     dropped: int = 0
     closed: asyncio.Event = field(default_factory=asyncio.Event)
@@ -213,7 +207,7 @@ class BrowserChannel:
         if connection.hold is not None:
             self.holds.end_device(connection.hold.id, device_id=link.device_id, link_epoch=link.link_epoch,
                                   reason="device_disconnected")
-        _clear_wait(connection)
+        connection.wait = None
         await _write(_remove_connection_requests, connection.id)
 
     @staticmethod
@@ -248,7 +242,7 @@ class BrowserChannel:
             return
         _cancel_snapshot(connection, "hold_inactive")
         connection.hold = connection.member = connection.request_id = None
-        _clear_wait(connection)
+        connection.wait = None
         self._send(connection, {"type": "hold.ended", "hold_id": event.hold_id, "reason": event.reason})
 
     async def create(self, caller: CallerContext, device_id: str) -> dict:
@@ -455,40 +449,14 @@ class BrowserChannel:
             self.holds.authorize(hold_id, connection.admission.link, session_id=caller.session_id, run_chain_id=chain)
             if connection.wait is None:
                 _cancel_snapshot(connection, "user_turn")
-                loop = asyncio.get_running_loop()
-                started_at = datetime.now(timezone.utc)
-                due = loop.time() + USER_REPLY_TTL
-                wait = ReplyWait(hold_id, started_at, started_at + timedelta(seconds=USER_REPLY_TTL))
-                connection.wait = wait
-                connection.wait_task = loop.create_task(
-                    self._watch_reply_deadline(connection, wait, caller.session_id, due),
-                    name="browser-user-reply-deadline",
-                )
+                connection.wait = ReplyWait(hold_id, datetime.now(timezone.utc))
                 self._send(connection, {"type": "hold.waiting_for_user", "hold_id": hold_id})
 
-    async def _watch_reply_deadline(
-        self, connection: Connection, wait: ReplyWait, session_id: str, due: float,
-    ) -> None:
-        loop = asyncio.get_running_loop()
-        while True:
-            await asyncio.sleep(max(0, due - loop.time()))
-            due = loop.time() + REPLY_RECHECK_SECONDS
-            try:
-                targets = await asyncio.to_thread(_reply_targets, connection.admission, session_id, wait)
-            except Exception:
-                logger.warning("Browser reply deadline read failed; retrying")
-                due = loop.time() + REPLY_RECHECK_SECONDS
-                targets = {None}
-            async with self._lock:
-                if not _owns_wait(connection, wait):
-                    return
-                if not any(target is None or self._receiving_turn_live(session_id, target) for target in targets):
-                    self.holds.release(wait.hold_id, session_id=session_id, reason="user_reply_timeout")
-                    return
-
     async def resume_reply(
-        self, session_id: str, turn_id: str, *, role: str, delivery_ids: tuple[str, ...] | None = None,
+        self, session_id: str, turn_id: str, *, role: str, delivery_ids: tuple[str, ...],
     ) -> None:
+        if not delivery_ids:
+            return
         async with self._lock:
             waiting = [
                 (connection, wait) for connection in self._by_device.values()
@@ -497,7 +465,7 @@ class BrowserChannel:
             ]
         for connection, wait in waiting:
             if not await asyncio.to_thread(
-                _reply_targets, connection.admission, session_id, wait,
+                _has_accepted_reply, connection.admission, session_id, wait,
                 turn_id=turn_id, role=role, delivery_ids=delivery_ids,
             ):
                 continue
@@ -517,7 +485,7 @@ class BrowserChannel:
                         logger.warning("Browser continuation failed; hold released")
                         continue
                 connection.member = turn_id
-                _clear_wait(connection)
+                connection.wait = None
                 self._send(connection, {"type": "hold.resumed", "hold_id": wait.hold_id})
 
     async def finish_turn(self, caller: CallerContext) -> None:
@@ -564,59 +532,28 @@ def _owns_wait(connection: Connection, wait: ReplyWait) -> bool:
     return connection.wait is wait and connection.hold is not None and connection.hold.id == wait.hold_id
 
 
-def _clear_wait(connection: Connection) -> None:
-    task = connection.wait_task
-    connection.wait = connection.wait_task = None
-    if task is not None and task is not asyncio.current_task():
-        task.cancel()
-
-
 def _cancel_snapshot(connection: Connection, code: str) -> None:
     pending, connection.snapshot = connection.snapshot, None
     if pending is not None and not pending.result.done():
         pending.result.set_result(code)
 
 
-def _reply_window(wait: ReplyWait) -> tuple[str, str]:
-    return (wait.started_at.strftime("%Y-%m-%dT%H:%M:%S"),
-            (wait.deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S"))
-
-
-def _reply_targets(
+def _has_accepted_reply(
     admission: Admission, session_id: str, wait: ReplyWait, *,
-    turn_id: str | None = None, role: str | None = None, delivery_ids: tuple[str, ...] | None = None,
-) -> set[str | None]:
-    """Return matching Turn ids, with None for a reply still in the delivery pipeline."""
+    turn_id: str, role: str, delivery_ids: tuple[str, ...],
+) -> bool:
     row = message_deliveries.c
     turn = session_turns.c
-    # Use the existing session/state/submission index to bound the clock read.
-    # Include the boundary seconds, then compare exact UTC datetimes below.
-    first_second, after_last_second = _reply_window(wait)
-    live_turn = (turn.session_id == session_id) & (turn.state == "active")
+    # Start from this receipt's exact IDs and verify that the receiving Turn
+    # and its acceptance still exist. Submission time decides which wait owns it.
     query = (select(message_deliveries)
-             .outerjoin(session_turns, turn.id == row.turn_id)
-             .where(row.session_id == session_id, row.submitted_at >= first_second,
-                    row.submitted_at < after_last_second))
-    if turn_id is None:
-        # Live acceptance is confirmation, not an outstanding delivery. Keep
-        # it in view across the gap between the commit and the resume hook.
-        query = query.where(row.state.in_((*_FORWARD_DELIVERY_STATES, "accepted")),
-                            (row.state != "accepted") | live_turn)
-    else:
-        query = query.where(row.turn_id == turn_id, row.turn_role == role, row.state == "accepted", live_turn)
-    if delivery_ids is not None:
-        query = query.where(row.id.in_(delivery_ids))
-    targets: set[str | None] = set()
+             .join(session_turns, turn.id == row.turn_id)
+             .where(row.id.in_(delivery_ids), row.session_id == session_id,
+                    row.turn_id == turn_id, row.turn_role == role, row.state == "accepted",
+                    turn.session_id == session_id, turn.state == "active"))
     with devices._preflight_read() as db:
-        for candidate in db.execute(query).mappings():
-            if not _qualifying_reply(db, dict(candidate), admission, wait):
-                continue
-            if turn_id is not None:
-                return {turn_id}
-            if candidate["state"] != "accepted":
-                return {None}
-            targets.add(candidate["turn_id"])
-    return targets
+        return any(_qualifying_reply(db, dict(candidate), admission, wait)
+                   for candidate in db.execute(query).mappings())
 
 
 def _qualifying_reply(db, row, admission, wait):
@@ -629,7 +566,7 @@ def _qualifying_reply(db, row, admission, wait):
         submitted = datetime.fromisoformat(timestamp)
     except ValueError:
         return False
-    if submitted.tzinfo is None or not wait.started_at <= submitted < wait.deadline:
+    if submitted.tzinfo is None or submitted < wait.started_at:
         return False
     # A materialized batch shares one Message. Its merge identity includes
     # platform, author, source and resource authority. Submission stays per row.
