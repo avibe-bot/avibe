@@ -8236,19 +8236,18 @@ class SessionTurnManager:
                 if initial_batch and all(row["state"] == "claimed" for row in initial_batch):
                     if abandoned_start:
                         for initial in initial_batch:
+                            # A possibly written start is unsafe to replay. Publish
+                            # the same queue refresh as for a runnable input so an
+                            # open conversation sees the unconfirmed item, too.
+                            unconfirmed = settled_by == SETTLED_BY_STOPPED and delivery_store.person_input(conn, initial)
+                            requeued_input = requeued_input or unconfirmed
                             retired = self._record_definitive_delivery_attempt(
                                 conn,
                                 str(initial["id"]),
                                 user_canceled=settled_by in (SETTLED_BY_STOPPED, SETTLED_BY_BACKEND_DISABLED),
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
-                                # A possibly written start is unsafe to replay, but
-                                # Stop must leave the person's input visible.
-                                outcome=(
-                                    delivery_store.START_UNCONFIRMED
-                                    if settled_by == SETTLED_BY_STOPPED and delivery_store.person_input(conn, initial)
-                                    else "backend_refresh_failed"
-                                ),
+                                outcome=delivery_store.START_UNCONFIRMED if unconfirmed else "backend_refresh_failed",
                                 next_state="retired",
                                 receipt={"kind": evidence_kind, **(evidence or {})},
                             )

@@ -1190,8 +1190,9 @@ async def test_cancel_abandons_unknown_start_without_replaying(
         return True
 
     manager._start_persisted_turn = _start
-    with patch("core.inbox_events.bus.publish"):
+    with patch("core.inbox_events.bus.publish") as publish:
         result = await manager.cancel("ses-unknown")
+    publish.assert_any_call("queue.updated", {"session_id": "ses-unknown"})
 
     assert result["ok"] is True
     assert result["status"] == "stale_released"
