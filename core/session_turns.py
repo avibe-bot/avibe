@@ -8084,7 +8084,7 @@ class SessionTurnManager:
                 platform_key = str(im_origin.get("platform") or "").strip()
                 platform_label = (
                     i18n_t(f"harness.notice.platform.{platform_key}", language)
-                    if platform_key in {"slack", "discord", "telegram", "lark", "wechat", "avibe"}
+                    if platform_key in {"slack", "discord", "telegram", "lark", "wechat"}
                     else ""
                 )
                 sender_label = platform_label or i18n_t("harness.turnCarry.senderBackground", language)
@@ -8273,9 +8273,12 @@ class SessionTurnManager:
                         if excerpt:
                             callback_items.append(f'"{excerpt}"')
                     if callback_items:
-                        prompt = delivery_store.TURN_CARRY_EXHAUSTED_NOTICE.format(
-                            inputs=", ".join(callback_items)
+                        template = (
+                            delivery_store.TURN_CARRY_EXHAUSTED_NOTICE_PLURAL
+                            if len(callback_items) > 1
+                            else delivery_store.TURN_CARRY_EXHAUSTED_NOTICE
                         )
+                        prompt = template.format(inputs=", ".join(callback_items))
                     else:
                         prompt = delivery_store.TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET
                 metadata: dict[str, Any] = {"source_session_id": session_id, "turn_carry_run_ids": entry["run_ids"]}
@@ -8319,11 +8322,11 @@ class SessionTurnManager:
                         )
                     )
 
-        # An exhausted Harness input that belongs to a sender Session (even if that
-        # Session is archived/unresolvable or matches the current Session) is never
-        # dumped into the person's chat as something for them to resend. Only inputs
-        # with no sender Session (e.g. the person's own message or an IM room input)
-        # remain eligible for a chat notice.
+        # An exhausted Harness input that belongs to another sender Session (even if
+        # that Session is archived/unresolvable) is never dumped into this person's
+        # chat as something for them to resend. Inputs owned by this same Session
+        # (e.g. a Task/Watch created in and targeting this Session) or with no sender
+        # Session remain eligible for the labelled chat notice.
         harness_session_inputs: set[str] = set()
         for run_id, carried in runs_by_kind["exhausted"].items():
             run = rows.get(run_id)
@@ -8342,7 +8345,7 @@ class SessionTurnManager:
                 or definition_owner_session_id(run_meta)
                 or ""
             ).strip()
-            if sender:
+            if sender and sender != session_id:
                 harness_session_inputs.add(carried["input"])
 
         exhausted = [

@@ -760,6 +760,55 @@ def test_exhausted_carry_with_archived_sender_leaves_no_chat_notice_and_no_callb
     assert _notices_to(engine, "ses_archived_sender") == []
 
 
+def test_exhausted_carry_for_self_owned_task_stays_in_chat_with_label_and_no_id(managers):
+    """A Task created in and targeting the same Session has no separate sender Session to
+    receive a callback; when its carry is spent, the chat notice names the Task and its
+    opening words, never a raw id, and does not ask the person to resend it."""
+    manager, _, engine, _, _ = managers
+    turn_id, _ = asyncio.run(_activate(manager, text="human request"))
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    report = str(asyncio.run(manager.deliver(DeliveryRequest(
+        session_id="ses_fsm",
+        priority="p1",
+        content="Check nightly backup status and alert on errors",
+        source="harness",
+        author="harness",
+        message_type="harness",
+        metadata={
+            "scheduled_provenance": {
+                "platform_specific": {
+                    "task_trigger_kind": "scheduled",
+                    "task_definition_name": "Nightly backup",
+                }
+            }
+        },
+    ), context=_context())).delivery_id)
+    _run(
+        engine,
+        "run-self-task",
+        report,
+        run_type="scheduled",
+        source_kind="scheduler",
+        source_actor="task_self",
+        metadata_json=json.dumps({"created_by": {"kind": "caller_context", "caller": {"session_id": "ses_fsm"}}}),
+    )
+    _fail_through_manager(manager, turn_id, "auth")
+    with engine.begin() as conn:
+        successor = _start_next(conn)
+    _fail_through_manager(manager, successor, "auth")
+    with engine.connect() as conn:
+        rows = conn.execute(select(messages.c.content_text, messages.c.metadata_json).where(messages.c.type == "notify")).all()
+    owner = [row for row in rows if json.loads(row.metadata_json).get("event") == "turn_carry_exhausted"]
+    assert len(owner) == 1
+    text = owner[0].content_text
+    assert "Scheduled task (Nightly backup)" in text
+    assert "Check nightly backup status" in text
+    assert report not in text
+    assert "ses_fsm" not in text
+    assert "resend" not in text.lower()
+    assert _notices_to(engine, "ses_fsm") == []
+
+
 def test_exhausted_carry_chat_notice_zh_names_sender_and_first_words_without_ids(managers):
     """Chinese localization matches the same rules: names sender and first words, never raw ids,
     and asks to resend only the person's own message."""
@@ -997,7 +1046,7 @@ def test_one_sender_gets_one_notice_naming_all_its_inputs(managers):
         successor = _start_next(conn)
     _fail_through_manager(manager, successor, "auth")
     [(prompt, _actor)] = _notices_to(engine, "ses_sender")
-    assert prompt == store.TURN_CARRY_EXHAUSTED_NOTICE.format(inputs='"first report", "second report"')
+    assert prompt == store.TURN_CARRY_EXHAUSTED_NOTICE_PLURAL.format(inputs='"first report", "second report"')
     assert first not in prompt and second not in prompt
 
 

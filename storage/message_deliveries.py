@@ -2348,6 +2348,10 @@ TURN_CARRY_EXHAUSTED_NOTICE = (
     "Your message was carried forward once and the next Turn failed too. It will not be "
     "retried automatically; send it again if it still matters: {inputs}"
 )
+TURN_CARRY_EXHAUSTED_NOTICE_PLURAL = (
+    "Your messages were carried forward once and the next Turn failed too. They will not be "
+    "retried automatically; send them again if they still matter: {inputs}"
+)
 TURN_CARRY_EXHAUSTED_NOTICE_NO_SNIPPET = (
     "Your message was carried forward once and the next Turn failed too. It will not be "
     "retried automatically; send it again if it still matters."

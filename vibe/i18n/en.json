@@ -279,13 +279,13 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "Carried forward once, then the next Turn failed too. Not retried again; resend your message if it still matters: {inputs}",
-      "exhaustedOther": "Carried forward once, then the next Turn failed too. Not retried again: {inputs}",
-      "exhaustedMixed": "Carried forward once, then the next Turn failed too. Not retried again; resend your own message if it still matters: {inputs}",
+      "exhausted": "Carried forward once, then the next Turn failed too. Not retried again; resend your message if it still matters — {inputs}",
+      "exhaustedOther": "Carried forward once, then the next Turn failed too. Not retried again — {inputs}",
+      "exhaustedMixed": "Carried forward once, then the next Turn failed too. Not retried again; resend your own message if it still matters — {inputs}",
       "exhaustedItem": "{sender}: \"{snippet}\"",
       "exhaustedItemNoSnippet": "{sender}",
       "senderYou": "You",
-      "senderAnotherSession": "Another session",
+      "senderAnotherSession": "Another Session",
       "senderScheduledTask": "Scheduled task",
       "senderWatch": "Watch",
       "senderWebhook": "Webhook",

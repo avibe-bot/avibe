@@ -279,9 +279,9 @@
   },
   "harness": {
     "turnCarry": {
-      "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送：{inputs}",
-      "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试：{inputs}",
-      "exhaustedMixed": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果你自己发的消息仍然需要，请重新发送：{inputs}",
+      "exhausted": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果仍然需要，请重新发送——{inputs}",
+      "exhaustedOther": "已转交过一次，接下来那一轮也失败了，不会再自动重试——{inputs}",
+      "exhaustedMixed": "已转交过一次，接下来那一轮也失败了，不会再自动重试；如果你自己发的消息仍然需要，请重新发送——{inputs}",
       "exhaustedItem": "{sender}：「{snippet}」",
       "exhaustedItemNoSnippet": "{sender}",
       "senderYou": "你",
