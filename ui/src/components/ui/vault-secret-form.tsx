@@ -644,7 +644,8 @@ export const VaultSecretForm: React.FC<{
   // 2FA by hand (or the request) always holds; otherwise a name like GITHUB_TOTP or a pasted
   // otpauth://totp/ URI marks it, and editing that away unmarks it again. One tap on the mark
   // sets it by hand. Nothing detects while the tier cannot hold 2FA.
-  const rowFieldType = (row: FieldDraft) => fieldTypeOf(row.fieldType, row.fieldTypeManual, totpAllowed, row.name, row.value);
+  const rowFieldType = (row: FieldDraft) =>
+    fieldTypeOf(row.fieldType, row.fieldTypeManual, totpAllowed, row.name === 'value' ? secretName : row.name, row.value);
   const singleFieldType = !isKeypair && !fieldRows && staticSource !== 'file'
     ? fieldTypeOf(chosenSingleType, singleFieldTypeManual, totpAllowed, secretName, value)
     : 'secret';
@@ -1493,9 +1494,9 @@ export const VaultSecretForm: React.FC<{
   // for Add field, `password` for a template), and a selected file is dropped because file
   // uploads hold one value only.
   // The single value moves into the default row, keeping its generated mark and settings.
-  // A 2FA mark it wears (by hand or by its name) moves with it and stays.
+  // A manual 2FA choice moves with it; an automatic mark stays automatic so renames re-evaluate.
   const carriedValue = (field: string): FieldDraft => ({
-    ...fieldDraft(field, value, singleFieldType, singleFieldTypeManual || isSingleTotp),
+    ...fieldDraft(field, value, singleFieldTypeManual ? chosenSingleType : undefined, singleFieldTypeManual),
     ...(valueGenerated && !isSingleTotp ? { generated: true, recipe } : {}),
   });
   const leaveSingleValue = () => {
