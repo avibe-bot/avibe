@@ -122,7 +122,13 @@ describe('voice hardware settings', () => {
     routeApi({ [`GET ${BASE}`]: () => answer(installed({ enabled: false, paired: true, binding })) });
     await renderPage('owner', 'en', '/settings/experimental');
     const row = await screen.findByRole('link', { name: /Voice hardware/ });
-    expect(within(row).getByText('On')).toBeTruthy();
+    const badge = within(row).getByText('On');
+    const titleColumn = within(row).getByText('Voice hardware').parentElement;
+    expect(titleColumn?.contains(badge)).toBe(false);
+    expect(badge.parentElement?.parentElement).toBe(row);
+    expect(badge.parentElement?.querySelector('svg')).toBeTruthy();
+    const copy = en.settings.experimental.voicebox;
+    expect(screen.getByRole('link', { name: `${copy.title} On ${copy.summary}`, exact: true })).toBe(row);
     expect(within(row).queryByRole('switch')).toBeNull();
     expect(calls().filter((call) => call.includes('voicebox'))).toEqual([`GET ${BASE}`]);
   });

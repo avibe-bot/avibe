@@ -31,6 +31,7 @@ type Installed = Extract<VoiceboxStatus, { installed: true }>;
  *  the row only navigates to the page and never changes the connection point or feature state. */
 export function VoiceboxExperimentRow() {
   const { t } = useTranslation();
+  const rowId = React.useId();
   const [status, setStatus] = useState<VoiceboxStatus | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
@@ -44,6 +45,7 @@ export function VoiceboxExperimentRow() {
     <Link
       to={VOICEBOX_PATH}
       data-experiment="voicebox"
+      aria-labelledby={`${rowId}-title ${rowId}-status ${rowId}-summary ${rowId}-feedback`}
       aria-busy={status === null && !failed}
       className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 hover:bg-surface-wash md:px-5"
     >
@@ -51,19 +53,19 @@ export function VoiceboxExperimentRow() {
         <Cpu aria-hidden className="size-4 text-mint-ink" />
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.voicebox.title')}</span>
-          {paired && <Badge variant="success" className="font-mono">{t('settings.experimental.voicebox.paired.on')}</Badge>}
-        </span>
-        <span className="text-[12px] leading-relaxed text-muted">
+        <span id={`${rowId}-title`} className="text-[14px] font-semibold text-foreground">{t('settings.experimental.voicebox.title')}</span>
+        <span id={`${rowId}-summary`} className="text-[12px] leading-relaxed text-muted">
           {unsupported ? t('settings.experimental.voicebox.row.unsupported') : t('settings.experimental.voicebox.summary')}
         </span>
         {status === null && !failed && (
-          <span role="status" className="text-[12px] text-muted">{t('settings.experimental.voicebox.row.loading')}</span>
+          <span id={`${rowId}-feedback`} role="status" className="text-[12px] text-muted">{t('settings.experimental.voicebox.row.loading')}</span>
         )}
-        {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.row.loadFailed')}</span>}
+        {failed && <span id={`${rowId}-feedback`} role="alert" className="text-[12px] text-destructive">{t('settings.experimental.voicebox.row.loadFailed')}</span>}
       </span>
-      <ChevronRight aria-hidden className="size-4 shrink-0 text-muted" />
+      <span id={`${rowId}-status`} className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+        {paired && <Badge variant="success" className="shrink-0 font-mono">{t('settings.experimental.voicebox.paired.on')}</Badge>}
+        <ChevronRight aria-hidden className="size-4 shrink-0 text-muted" />
+      </span>
     </Link>
   );
 }

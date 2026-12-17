@@ -284,6 +284,7 @@ function useContextRewriteSetting(owner: boolean) {
 
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
+  const sourceFilterRowId = React.useId();
   const { status } = useSourceFilter();
   // Voice hardware, Restore points, and Context rewrite are the instance Owner's alone; gate on capability, never role name.
   const { capabilities, provisional } = useInstanceAuthorization();
@@ -300,26 +301,27 @@ export const SettingsExperimentalPage: React.FC = () => {
         <Link
           to={SOURCE_FILTER_PATH}
           data-experiment="source-filter"
+          aria-labelledby={`${sourceFilterRowId}-title ${sourceFilterRowId}-status ${sourceFilterRowId}-summary`}
           className="flex min-h-16 items-center gap-3 px-4 py-3.5 hover:bg-surface-wash md:px-5"
         >
           <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
             <Filter className="size-4 text-mint-ink" />
           </span>
           <span className="flex min-w-0 flex-1 flex-col gap-1">
-            <span className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.sourceFilter.title')}</span>
-              {status && (
-                <ExperimentalScopeBadge
-                  enabled={status.enabled}
-                  scope={status.scope}
-                  selectedCount={status.selected_count}
-                  eligibleCount={status.eligible_count}
-                />
-              )}
-            </span>
-            <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.sourceFilter.summary')}</span>
+            <span id={`${sourceFilterRowId}-title`} className="text-[14px] font-semibold text-foreground">{t('settings.experimental.sourceFilter.title')}</span>
+            <span id={`${sourceFilterRowId}-summary`} className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.sourceFilter.summary')}</span>
           </span>
-          <ChevronRight className="size-4 shrink-0 text-muted" />
+          <span id={`${sourceFilterRowId}-status`} className="flex shrink-0 items-center gap-3 whitespace-nowrap">
+            {status && (
+              <ExperimentalScopeBadge
+                enabled={status.enabled}
+                scope={status.scope}
+                selectedCount={status.selected_count}
+                eligibleCount={status.eligible_count}
+              />
+            )}
+            <ChevronRight className="size-4 shrink-0 text-muted" />
+          </span>
         </Link>
         {owner && (
           <div
