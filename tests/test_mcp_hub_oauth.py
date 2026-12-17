@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import threading
 import time
@@ -345,6 +346,35 @@ def test_first_contact_oauth_401_publishes_needs_login(runtime, loopback):
     listed = repository.list_packages()[0]
     assert listed["auth"] == "needs_login"
     assert "suno" not in "".join(block.text for block in build_mcp_prompt_blocks())
+
+
+def test_needs_login_refresh_logs_one_line(runtime, loopback, caplog):
+    """AUTH-SETUP-135: the SDK's noninteractive redirect is a state, not an error."""
+    repository.write_avibe_definition(definition_from_provider("suno", {"url": f"{loopback.origin}/mcp"}))
+    for operation, payload in [("discover", {}), ("refresh", {"name": "suno"})]:
+        caplog.clear()
+        result = _run(runtime, operation, payload)
+        assert result["ok"] and repository.list_packages()[0]["auth"] == "needs_login"
+        records = [r for r in caplog.records if r.name.startswith(("core.mcp_hub.", "mcp.")) and r.levelno >= logging.WARNING]
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING and not records[0].exc_info
+        assert records[0].getMessage() == "MCP server 'suno' needs login"
+
+
+def test_unexpected_oauth_refresh_error_keeps_traceback(runtime, loopback, monkeypatch, caplog):
+    from core.mcp_hub.errors import McpHubError
+    from core.mcp_hub.oauth_provider import AvibeOAuthProvider
+
+    async def broken_authorization(self):
+        raise McpHubError("connection", "unexpected provider failure")
+
+    monkeypatch.setattr(AvibeOAuthProvider, "_perform_authorization", broken_authorization)
+    repository.write_avibe_definition(definition_from_provider("suno", {"url": f"{loopback.origin}/mcp"}))
+    _run(runtime, "refresh", {"name": "suno"})
+    assert any(
+        r.levelno == logging.ERROR and r.exc_info and r.exc_info[2] and str(r.exc_info[1]) == "unexpected provider failure"
+        for r in caplog.records
+    )
 
 
 def test_authorization_header_skips_oauth(runtime, loopback):

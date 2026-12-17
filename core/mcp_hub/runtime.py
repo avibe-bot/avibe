@@ -17,6 +17,7 @@ import json
 import logging
 import threading
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -33,6 +34,18 @@ from core.mcp_hub.definition import provider_entry
 from vibe.i18n import t
 
 logger = logging.getLogger(__name__)
+
+# The SDK logs before re-raising our noninteractive redirect. Only discovery
+# reports that signal itself, once the needs_login snapshot has been published.
+_discovering = ContextVar("mcp_discovering", default=False)
+
+
+def _keep_oauth_log(record: logging.LogRecord) -> bool:
+    exc = record.exc_info[1] if record.exc_info else None
+    return not (_discovering.get() and isinstance(exc, McpHubError) and exc.type == "auth_required")
+
+
+logging.getLogger("mcp.client.auth.oauth2").addFilter(_keep_oauth_log)
 
 STDIO_PROCESS_CAP = 8
 IDLE_CLOSE_SECONDS = 600
@@ -765,6 +778,11 @@ class McpRuntime:
         snapshot = json.loads(json.dumps(definition))
         owned = await asyncio.to_thread(repository.is_owned, name)
 
+        async def needs_login() -> bytes:
+            revision = await asyncio.to_thread(self._publish_needs_login, name, definition)
+            logger.warning("MCP server %r needs login", str(name))
+            return _dumps({"ok": True, "name": name, "revision": revision, "toolCount": 0, "auth": "needs_login"})
+
         def discovery_error(error: McpHubError) -> McpHubError:
             # Transport errors can echo the resolved URL or headers. Owned
             # configuration stays private; native diagnostic behavior is unchanged.
@@ -801,8 +819,7 @@ class McpRuntime:
             raise McpHubError("timeout", "Refresh timed out.") from None
         except McpHubError as cop:
             if _oauth_eligible(definition) and cop.type in {"auth_required", "oauth"} and name not in self._oauth_logins:
-                revision = await asyncio.to_thread(self._publish_needs_login, name, definition)
-                return _dumps({"ok": True, "name": name, "revision": revision, "toolCount": 0, "auth": "needs_login"})
+                return await needs_login()
             if unlist_on_failure:
                 await asyncio.to_thread(repository.unlist, name)
             raise discovery_error(cop) from None
@@ -811,8 +828,7 @@ class McpRuntime:
             if _oauth_eligible(definition) and name not in self._oauth_logins and (
                 (hub is not None and hub.type in {"auth_required", "oauth"}) or _oauth_challenge(cop)
             ):
-                revision = await asyncio.to_thread(self._publish_needs_login, name, definition)
-                return _dumps({"ok": True, "name": name, "revision": revision, "toolCount": 0, "auth": "needs_login"})
+                return await needs_login()
             if unlist_on_failure:
                 await asyncio.to_thread(repository.unlist, name)
             if hub is not None:
@@ -908,6 +924,7 @@ class McpRuntime:
 
     async def _discover(self, snapshot: dict[str, Any], key=None) -> tuple[list, Any, Optional[str]]:
         async with contextlib.AsyncExitStack() as stack:
+            stack.callback(_discovering.reset, _discovering.set(True))
             client = await _enter_client(snapshot, stack, auth=await self._oauth_provider(snapshot, key))
             return await _list_all_tools(client), client.server_info, client.instructions
 

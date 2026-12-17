@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from contextvars import ContextVar
 import sys
 from pathlib import Path
@@ -178,10 +179,19 @@ def _list_row(item: dict[str, Any]) -> str:
     from core.mcp_hub.prompt import server_row
     from core.mcp_hub.scope import BLOCKED_STATES, state_note
 
+    if item.get("state") == "needs_login":
+        return f"- {item['name']}: {_login_note(item['name'])}"
     if item.get("state") not in BLOCKED_STATES:
         return server_row(item)
     note, hint = state_note(item["name"], item["state"], item.get("missingVariables") or [])
     return f"- {item['name']}: {note} — {hint}"
+
+
+def _login_note(name: str) -> str:
+    """Plain reason plus the Owner login command; the scope flag goes before the server."""
+
+    flag = "--global " if _GLOBAL.get() else ""
+    return f"needs login — run vibe mcp {flag}{shlex.quote(str(name))} --login"
 
 
 def _with_global(run, argv: list[str], prefix: int) -> int:
@@ -430,6 +440,9 @@ def _server_list(name: str, args: list[str]) -> int:
                 for tool, command in zip(published["tools"], published["commands"])
             ],
         }, ensure_ascii=False, indent=2))
+        return 0
+    if (published.get("server") or {}).get("state") == "needs_login":
+        print(escape(f"{name}: {_login_note(name)}"))
         return 0
     for command in published["commands"]:
         print(f"{escape(command['name'])}  {escape(command['description'])[:200]}".rstrip())
