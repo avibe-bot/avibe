@@ -798,6 +798,18 @@ def test_stage1_line_round_trips_through_stage2() -> None:
     assert gate.unverified_from_notes(api, RC_TAG, SOURCE_SHA) == unverified
 
 
+@pytest.mark.parametrize("args", [
+    ["--tag", "v3.2.14"], ["--tag", RC_TAG], ["--tag", RC_TAG, "--unverified-from-notes"],
+    ["--source-sha", SOURCE_SHA, "--unpublished-tag", "v3.2.14"],
+])
+def test_ancestor_opt_in_refuses_real_tags_and_stable_dry_runs(args, monkeypatch, capsys) -> None:
+    api = FakeApi(runs=[], jobs={})
+    monkeypatch.setattr(gate, "GitHubApi", lambda *_: api)
+    assert gate.main([*args, "--allow-ancestor"]) == 1
+    assert "--allow-ancestor" in capsys.readouterr().err
+    assert not api.calls
+
+
 @pytest.mark.parametrize("proof_mode", ["exact", "ancestor"])
 def test_ios_gate_provenance_outputs_stdout_and_ancestor_step_summary(
     proof_mode: str,
@@ -838,13 +850,16 @@ def test_ios_gate_provenance_outputs_stdout_and_ancestor_step_summary(
         ios_gate=ios_gate,
     )
     monkeypatch.setattr(gate, "GitHubApi", lambda repository, token: FakeApi(runs=[], jobs={}))
-    monkeypatch.setattr(gate, "prove_release", lambda *args, **kwargs: backstop_proof)
+    monkeypatch.setattr(gate, "prove_backstop_sha", lambda *args, **kwargs: backstop_proof)
     gh_output = tmp_path / "github-output"
     summary = tmp_path / "step-summary.md"
     monkeypatch.setenv("GITHUB_OUTPUT", str(gh_output))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
 
-    assert gate.main(["--repository", "avibe-bot/avibe", "--token", "t", "--tag", RC_TAG]) == 0
+    args = ["--repository", "avibe-bot/avibe", "--token", "t", "--source-sha", SOURCE_SHA]
+    if proof_mode == "ancestor":
+        args.append("--allow-ancestor")
+    assert gate.main(args) == 0
 
     out_lines = gh_output.read_text(encoding="utf-8").splitlines()
     expected_proof_sha = SOURCE_SHA if proof_mode == "exact" else ancestor_sha

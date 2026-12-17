@@ -220,9 +220,14 @@ class FakeApi:
             assert query is not None and query["head_sha"] == SHA and query["branch"] == "master"
             return {"workflow_runs": self.runs.get(query["event"], []) if query["page"] == 1 else []}
         if path == "actions/workflows/ios-gate.yml/runs":
-            event = (query or {}).get("event")
-            rows = [r for r in self.ios_runs if event is None or r.get("event") == event]
-            return {"workflow_runs": rows if (query or {}).get("page", 1) == 1 else []}
+            q = query or {}
+            assert "created" not in q and "status" not in q  # TestFlight never enters ancestor discovery.
+            rows = [
+                r for r in self.ios_runs
+                if ("head_sha" not in q or r["head_sha"] == q["head_sha"])
+                and ("branch" not in q or r["head_branch"] == q["branch"])
+            ]
+            return {"workflow_runs": rows if q.get("page", 1) == 1 else []}
         if path.startswith("actions/runs/") and path.endswith("/artifacts"):
             run_id = int(path.split("/")[2])
             return {"artifacts": self.ios_artifacts.get(run_id, []) if (query or {}).get("page", 1) == 1 else []}
