@@ -163,10 +163,18 @@ def audio(rate=24000, seconds=0.12, *, silent=False):
 
 
 @pytest.mark.asyncio
-async def test_remote_caller_cannot_use_device_proxy(monkeypatch):
+@pytest.mark.parametrize("action", ["status", "chat_stream"])
+async def test_remote_caller_cannot_use_device_proxy(monkeypatch, action):
     from vibe.authorization import AuthorizationContext
     monkeypatch.setattr("vibe.cli._cli_invocation_authority", lambda _: AuthorizationContext(is_remote=True))
-    response = await handle_control_request(SimpleNamespace(), new_request("device.voice", {"action": "status"}).to_payload())
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    response = await handle_control_request(SimpleNamespace(), new_request("device.voice", {"action": action}).to_payload(),
+                                            device_emit=emit)
+    assert events == []
     assert response["payload"]["code"] == "local_device_only"
 
 
@@ -412,8 +420,11 @@ async def test_device_faults_do_not_replay_or_transcribe_playback(plugin, tmp_pa
                 return {}
             return {"text": "你好"} if action == "transcribe" else {"audio": base64.b64encode(audio()).decode()}
 
-        async def answer(self, conversation_id, request_id, text):
+        async def answer(self, conversation_id, request_id, text, *, emit=None):
             self.calls.append("answer")
+            if emit is not None:
+                await emit({"event": "first_text", "at_ns": time.monotonic_ns()})
+                await emit({"event": "sentence", "text": "你好。", "at_ns": time.monotonic_ns()})
             return "你好。"
 
     host = FakeHost()
