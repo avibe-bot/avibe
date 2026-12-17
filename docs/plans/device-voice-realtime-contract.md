@@ -1,7 +1,7 @@
 # Host device voice contract
 
 Backend source: `avibe-backend` commit
-`1a391f04848aa51725a0268c2b9ab4add37c334e`,
+`b4550634aee774e1dfca300b33ef4ed04f33a22a`,
 `docs/device-voice-realtime.md`. The backend document owns the wire format.
 
 ## Cloud boundary

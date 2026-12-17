@@ -74,21 +74,21 @@ No live provider request or physical first-sound claim is permitted.
 
 ## Delivery
 
-This branch temporarily includes the sentence pipeline dependency from PR #5735.
-After that PR merges, rebase only realtime commits onto current master. Open one
-separate English PR with the five approved behavior changes, exact-head CI and
-Codex review. Keep #5735's independent review/CI loop alive until it is delivered.
+The sentence pipeline dependency from PR #5735 merged as `a6e66dcfa`.
+Only the five realtime commits were replayed onto that master. Open one separate
+English PR with the five approved behavior changes, exact-head CI and Codex review.
 
 - [x] Align the backend WS contract and reusable segment event shapes.
 - [x] Implement host session lifecycle, routing, v2 records and cancellation.
 - [x] Extend the existing listener pipeline with realtime-first fallback.
 - [x] Add replay/contract/timing fixtures and update user documentation.
-- [ ] Rebase onto merged dependencies, open PR, complete exact-head gates.
+- [x] Rebase onto the merged sentence pipeline dependency.
+- [ ] Open the independent PR and complete exact-head gates.
 
 ## Local validation evidence
 
-Hermetic voice suites passed 280 tests on 2026-12-17, followed by 39 focused
-transport/routing/provenance checks after the final fallback record changes.
+After rebasing onto merged PR #5735, all 283 hermetic voice tests passed on
+2026-12-17, including the final fallback record and playback provenance checks.
 Fixtures run real local WebSockets, private Unix IPC, provider protocol parsing,
 WAV conversion and Opus playback with synthetic data. No provider or device was
 contacted. The projected-handoff case checks that original Vibey text is retained
