@@ -4798,7 +4798,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         "model_id": hop.model_id,
                         "position": position,
                     }
-                    for position, hop in enumerate(route.hops, start=1)
+                    for position, hop in enumerate(route.manual_override.hops if route.manual_override else route.hops, start=1)
                 )
         return refs
 
@@ -4824,6 +4824,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig,
         source_id: str,
     ) -> list[dict]:
+        source = next((s for s in config.sources if s.id == source_id), None)
         return [
             {
                 "backend": backend,
@@ -4836,6 +4837,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             for menu_model, route in config.agents[backend].routes.items()
             for position, hop in enumerate(route.hops, start=1)
             if hop.source_id == source_id
+            and not (source and hop.model_id in relay_families(source, backend))
             and inspect_exact_hop(
                 config,
                 cast(BackendName, backend),
@@ -5319,6 +5321,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
             if not persisted_target and canonical_model_id(hop.model_id) != hop.model_id:
                 raise ModelHubError("mapping_target_unavailable", status=409)
+            if hop.model_id in relay_families(source, backend):
+                continue
             if source_supports_passthrough(source):
                 valid = not source_model_retired(source, hop.model_id)
             else:
@@ -6471,7 +6475,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         hops = list(
             {
-                (hop.source.id, hop.model_id): hop
+                (hop.source.id, hop.relay_selector.base if hop.relay_selector else hop.model_id): hop
                 for hop in (*resolution.candidate_hops, *resolution.self_healing_hops(None))
                 if hop.source is not None and hop.model_id is not None
             }.values()
@@ -6487,15 +6491,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             effort: _sent_effort(backend, primary.source, primary.model_id, effort)
             for effort in model.reasoning_efforts
         }
-        families = {
-            hop.source.id: family for hop in hops
-            if resolution.route_origin == "automatic"
-            and (family := relay_families(hop.source, backend).get(model.id)) is not None
-        }
         for effort, token in tokens.items():
             refusing = []
             for hop in hops:
-                family = families.get(hop.source.id)
+                family = hop.relay_selector
                 target = family.target(effort) if family else hop.model_id
                 if target is None or self._refuses_effort(hop.source, target, token, now):
                     refusing.append(hop.source.id)
@@ -6509,7 +6508,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             and primary.source.kind == "api_key"
             and primary.source.vendor == "gemini"
             and primary.source.protocol == "google"
-            and primary.source.id not in families
+            and primary.relay_selector is None
         ):
             # Prefer the declared spelling matching the level/budget; otherwise keep the first.
             # No token means no known control, not evidence that two custom values are equivalent.
@@ -7468,6 +7467,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     for item in source.models
                     if item.id != model_id
                 ]
+            retired_hops = [
+                item for item in retired_hops if model_id not in relay_families(source, item["backend"])
+            ]
             invalidated = (
                 self._invalidated_route_hops(config, source.id)
                 if not source_supports_passthrough(source)

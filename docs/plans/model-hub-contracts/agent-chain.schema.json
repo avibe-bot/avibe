@@ -10,6 +10,11 @@
     "contract_version": { "const": 23 },
     "backend": { "enum": ["claude", "codex", "opencode", "vibey"] },
     "model_id": { "type": "string" },
+    "relay_family_members": {
+      "description": "Eligible Source IDs mapped to the concrete members of this menu model. The chain and current hop retain a bare selector; explicit members remain pinned.",
+      "type": "object",
+      "additionalProperties": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "type": "string" } }
+    },
     "manual_override": {
       "description": "Normalized nonempty manual override, or null for inherited routing. Valid empty saved values and preview inputs normalize to null without a read-time write. Preview reports normalized draft intent. Nonempty equality with generated hops never determines intent; there is no empty-disable state.",
       "anyOf": [

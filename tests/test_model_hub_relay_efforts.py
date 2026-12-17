@@ -78,6 +78,95 @@ async def test_future_family_add_save_and_literal_upgrade(hub):
             agent.routes[BASE] = ModelHubRouteConfig(hops=(ModelHubRouteHopConfig(src.id, old),))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved_suffix", ["-medium", ""])
+async def test_manual_neon_family_dispatch(hub, saved_suffix):
+    base = "gemini-4-neon"
+    fixed = base + "-medium"
+    direct = relay(base, sid="src_direct01")
+    src = relay(*(f"{base}-{level}" for level in LEVELS), "other")
+    svc, _ = hub(direct, src, saved=[base, fixed])
+    hops = [{"source_id": src.id, "model_id": base + saved_suffix}]
+    automatic = svc.agent_chain("vibey", base)
+    assert automatic["relay_family_members"] == {src.id: [f"{base}-{level}" for level in LEVELS]}
+    assert [hop["model_id"] for hop in automatic["chain"]] == [base, base]
+    assert "relay_family_members" not in svc.agent_chain("vibey", fixed)
+    preview = svc.preview_agent_chain("vibey", base, {"manual_override": {"hops": hops}})
+    assert preview["current"] == hops[0]
+    await svc.set_agent_chain("vibey", base, {"hops": hops})
+    row = svc.backend_catalog_models("vibey")[0]
+    if saved_suffix:
+        assert "family_efforts" not in row
+    else:
+        assert row["family_efforts"] == LEVELS
+        assert _hub_route_menu(svc.get_agent_sources("vibey"))[0]["reasoning_efforts"] == LEVELS
+    for effort in ("xhigh", "low", "high", None):
+        svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
+        await svc.resolve(backend="vibey", model_id=base, stream=True, request=ModelHubRequest(
+            {}, protocol="google", routing_effort=effort,
+        ))
+        expected = fixed if saved_suffix else base + "-" + (effort or "medium")
+        assert svc.adapter.invocations[-1][:2] == (src.id, expected)
+    assert svc.agent_chain("vibey", base)["manual_override"]["hops"] == hops
+    svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
+    probe = await svc.probe_agent("vibey", base)
+    assert probe["model_id"] == fixed
+    assert svc.adapter.invocations[-1][:2] == (src.id, fixed)
+    for key, literal in ((fixed, fixed), (base, "other")):
+        await svc.set_agent_chain("vibey", key, {"hops": [{"source_id": src.id, "model_id": literal}]})
+        svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
+        await svc.resolve(backend="vibey", model_id=key, stream=True, request=ModelHubRequest(
+            {}, protocol="google", routing_effort="xhigh",
+        ))
+        assert svc.adapter.invocations[-1][:2] == (src.id, literal)
+        row = next(r for r in svc.backend_catalog_models("vibey") if r["id"] == key)
+        assert "family_efforts" not in row
+
+
+@pytest.mark.asyncio
+async def test_bare_and_fixed_hops_can_share_a_default_without_losing_intent(hub):
+    src = relay("moon-medium", "moon-high", protocol="openai_chat")
+    svc, _ = hub(src, saved=["moon"])
+    hops = [{"source_id": src.id, "model_id": key} for key in ("moon", "moon-medium")]
+    result = await svc.set_agent_chain("vibey", "moon", {"hops": hops})
+    assert [item["model_id"] for item in result["chain"]["chain"]] == ["moon", "moon-medium"]
+    assert result["chain"]["current"] == hops[0]
+    assert svc.backend_catalog_models("vibey")[0]["family_efforts"] == ["medium", "high"]
+    # A missing family effort skips only the dynamic hop, not the explicit fallback.
+    svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
+    await svc.resolve(backend="vibey", model_id="moon", request=ModelHubRequest(
+        {"reasoning_effort": "low"}, protocol="openai_chat",
+    ))
+    assert svc.adapter.invocations[-1][:2] == (src.id, "moon-medium")
+
+
+@pytest.mark.asyncio
+async def test_selector_survives_inventory_changes_and_cooldown(hub):
+    src = relay("moon-low", "moon-high", "moon", protocol="openai_chat")
+    src.models[-1].retired = True
+    svc, _ = hub(src, saved=["alias"])
+    await svc.set_agent_chain("vibey", "alias", {"hops": [{"source_id": src.id, "model_id": "moon"}]})
+    before = svc.store.load()
+    assert not svc._invalidated_route_hops(before, src.id)
+    after = svc._clone_config(before)
+    after.sources[0].models.append(replace(src.models[0], id="moon-medium"))
+    assert not svc._inventory_removed_hops(before, after)
+    assert not svc._moves_supply(before, after)
+    gateway = ModelHubTurnGateway(svc)
+    try:
+        router = ModelHubRuntimeRouter(service=svc, turn_gateway=gateway)
+        source = before.sources[0]
+        source.models[-1].retired = False
+        launch = await router.describe_vibey_request("alias", reasoning_effort="minimal")
+        assert launch.target_model == "moon" and "minimal" in launch.reasoning_efforts
+        source.state = replace(source.state, status="cooldown", retry_at="2026-07-29T12:00:30+00:00",
+                               detail_key="models.source.cooldown.rate_limited")
+        launch = await router.describe_vibey_request("alias", reasoning_effort="high")
+        assert launch.target_model == "moon-high" and "high" in launch.reasoning_efforts
+    finally:
+        await gateway.close()
+
+
 def test_only_live_distinct_exact_siblings_on_one_source(hub):
     ids = ["solo-low", "solo-HIGH", "solo-lite", "solo-mini", "solo-pro", "solo-preview", "solo-thinking",
            "solo-tiered", "solo-image", "solo-high-preview", "solo_high", "solo-maxx", "bare"]
@@ -106,13 +195,18 @@ def test_default_echo_and_registered_subset(hub, ids, default):
 
 
 @pytest.mark.asyncio
-async def test_each_source_keeps_its_own_levels_and_only_matching_hops_run(hub):
+@pytest.mark.parametrize("manual", [False, True])
+async def test_each_source_keeps_its_own_levels_and_only_matching_hops_run(hub, manual):
     first = relay("moon-medium", "moon-low", protocol="openai_chat")
     second = relay("moon-high", "moon-xhigh", sid="src_other001", protocol="openai_chat")
     svc, _ = hub(first, second, saved=["moon"])
     (row,) = svc.agent_model_candidates("vibey")["in_list"]
     assert row["family_efforts"] == ["low", "medium"]
     assert [s["model_id"] for s in row["suppliers"]] == ["moon-medium", "moon-high"]
+    if manual:
+        await svc.set_agent_chain("vibey", "moon", {"hops": [
+            {"source_id": src.id, "model_id": "moon"} for src in (first, second)
+        ]})
     svc.adapter.outcomes.append(_outcome(RawOutcomeKind.SUCCESS, status=200))
     resolved = await svc.resolve(backend="vibey", model_id="moon", request=ModelHubRequest(
         {"reasoning_effort": "high"}, protocol="openai_chat",
@@ -196,7 +290,9 @@ async def test_vibey_launch_and_gateway_keep_selection_before_wire_normalization
     src = relay(*(f"{BASE}-{level}" for level in LEVELS), protocol=protocol)
     if effort == "minimal":
         src.models.append(replace(src.models[0], id=BASE))
-    svc, _ = hub(src, saved=[BASE])
+    svc, agent = hub(src, saved=[BASE])
+    if protocol == "google":
+        agent.routes[BASE] = ModelHubRouteConfig(hops=(ModelHubRouteHopConfig(src.id, BASE),))
     captured = []
 
     async def respond(request):

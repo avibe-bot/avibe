@@ -19,7 +19,7 @@ from config.v2_config import (
 
 
 from modules.agents.catalog import AgentBackend
-from .relay_families import relay_families
+from .relay_families import RelayFamily, relay_families
 
 BackendName = AgentBackend
 ResolutionChannel = Literal["direct", "native_cli", "hub", "unavailable"]
@@ -39,6 +39,8 @@ class EffectiveModelRoute:
     route_origin: RouteOrigin | None
     hops: tuple[ModelHubRouteHopConfig, ...]
     cache_ttl: CacheTtl | None = None
+    # Position matters: a selector and a fixed hop may resolve to the same wire ID.
+    relay_selectors: tuple[RelayFamily | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class ExactHopInspection:
     recovery: Literal["eligible", "in_flight"] | None = None
     cooldown: bool = False
     cooldown_reason: str | None = None
+    relay_selector: RelayFamily | None = None
 
     def excluded_by(self, sources: Collection[str], hops: Collection[tuple[str, str]]) -> bool:
         """A Source refusal covers the Source; a local incompatibility covers only its exact model."""
@@ -434,11 +437,24 @@ def effective_model_route(
 
     agent = config.agents[backend]
     override = normalized_model_hub_override(agent.routes.get(requested_model))
+    by_id = {source.id: source for source in config.sources}
     if override is not None:
-        return EffectiveModelRoute(override, "manual", override.hops, override.cache_ttl)
+        # Keep persisted intent for editing; only the execution plan names wire IDs.
+        hops = []
+        selectors = []
+        for hop in override.hops:
+            source = by_id.get(hop.source_id)
+            family = relay_families(source, backend).get(hop.model_id) if source else None
+            if family is None:
+                hops.append(hop)
+            elif (target := family.target(reasoning_effort)) is not None:
+                hops.append(ModelHubRouteHopConfig(hop.source_id, target))
+            else:
+                continue
+            selectors.append(family)
+        return EffectiveModelRoute(override, "manual", tuple(hops), override.cache_ttl, tuple(selectors))
     if not requested_model or not any(model.id == requested_model for model in agent.models):
         return EffectiveModelRoute(None, None, ())
-    by_id = {source.id: source for source in config.sources}
     sources = [
         by_id[source_id]
         for source_id in agent.sources.order
@@ -457,7 +473,10 @@ def effective_model_route(
     )
     # Inventory absence is not evidence of supply. Unlisted API-key targets
     # remain available only through an explicit manual override above.
-    return EffectiveModelRoute(None, "automatic" if matches else None, matches)
+    return EffectiveModelRoute(
+        None, "automatic" if matches else None, matches,
+        relay_selectors=tuple(relay_families(by_id[h.source_id], backend).get(requested_model) for h in matches),
+    )
 
 
 def inspect_exact_hop(
@@ -654,6 +673,10 @@ def resolve_model_hub_turn(
             live_recovery=live_recovery,
         )
         for hop in route.hops
+    )
+    inspected_hops = tuple(
+        replace(inspection, relay_selector=family) if family else inspection
+        for inspection, family in zip(inspected_hops, route.relay_selectors, strict=True)
     )
     # Exclude only otherwise runnable hops ruled out for this request. A real
     # blocker is still material, even on a hop previously refused or skipped.

@@ -1367,8 +1367,9 @@ class ModelHubRuntimeRouter:
         if backend == "vibey" and hub and is_openrouter_source(source) and max_output_tokens is not None:
             max_output_tokens = min(max_output_tokens, OPENROUTER_MAX_OUTPUT_TOKENS)
         # Capability read only: the resolver already chose this exact Source and transport member.
-        levels = route_metadata(resolution).get("family_efforts") if hub else None
-        if (levels and source.kind == "api_key" and requested_model == resolution.target_model
+        metadata = route_metadata(resolution) if hub else {}
+        levels = metadata.get("family_efforts")
+        if (levels and source.kind == "api_key" and metadata.get("family_id") == resolution.target_model
                 and reasoning_effort and reasoning_effort not in levels):
             # A real bare endpoint can carry an unmatched native effort. Do
             # not drop a saved choice just because no sibling encodes it.

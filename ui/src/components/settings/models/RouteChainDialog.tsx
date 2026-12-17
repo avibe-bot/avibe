@@ -234,13 +234,16 @@ export const RouteChainDialog: React.FC<{
     },
     [cacheTtlDraft, manualDraft, preview],
   );
-  const addCandidates = agent ? routeCandidates(agent, sources, draft) : [];
+  const relayFamilyMembers = (preview ?? chain)?.relay_family_members;
+  const addCandidates = agent
+    ? routeCandidates(agent, sources, draft, modelId, relayFamilyMembers)
+    : [];
   const targetSources = agent ? eligibleSources(sources, agent) : [];
   const canEditRoute = draft.length > 0 || addCandidates.length > 0
     || targetSources.some((source) => source.kind === 'api_key' && source.protocol !== 'search');
   const backend = agent ? getBackendUiMeta(agent.backend).label : "";
   const valid = agent
-    ? validateRouteDraft(agent, sources, origin, draft)
+    ? validateRouteDraft(agent, sources, origin, draft, modelId, relayFamilyMembers)
     : { invalidIndexes: [], valid: false };
   const restoring = restoreUndo.current !== null;
   const unresolvedPreview = restoring && preview === null;
@@ -869,6 +872,8 @@ export const RouteChainDialog: React.FC<{
           agent,
           sources,
           draft.filter((_, draftIndex) => draftIndex !== index),
+          modelId,
+          relayFamilyMembers,
         )
       : [];
     const roving = grabbed === null && rovingIndex === index ? 0 : -1;
@@ -1008,11 +1013,18 @@ export const RouteChainDialog: React.FC<{
               sourceName(sources, hop.source_id)
             )}
           </span>
-          <span
-            className="model-hub-route-hop-model model-hub-ink-muted-b3 font-mono"
-            title={hop.model_id}
-          >
-            {hop.model_id}
+          <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span
+              className="model-hub-route-hop-model model-hub-ink-muted-b3 font-mono"
+              title={hop.model_id}
+            >
+              {hop.model_id}
+            </span>
+            {hop.model_id === modelId && Boolean(relayFamilyMembers?.[hop.source_id]?.length) && (
+              <span className="model-hub-route-effort-tag model-hub-accent-pill--neutral shrink-0 border font-sans">
+                {t("settings.models.routeDialog.followsEffort")}
+              </span>
+            )}
           </span>
           {valid.invalidIndexes.includes(index) && (
             <span
@@ -1033,6 +1045,8 @@ export const RouteChainDialog: React.FC<{
             sources={targetSources}
             confirmLabel={t("settings.models.routeDialog.edit.confirm") as string}
             initialHop={hop}
+            menuModel={modelId}
+            relayFamilyMembers={relayFamilyMembers}
             label={editLabel}
             width="route"
             onReturnFocus={() => editRefs.current[index]?.focus()}
@@ -1192,6 +1206,8 @@ export const RouteChainDialog: React.FC<{
             candidates={addCandidates}
             sources={targetSources}
             confirmLabel={t("settings.models.routeDialog.add.confirm") as string}
+            menuModel={modelId}
+            relayFamilyMembers={relayFamilyMembers}
             label={t("settings.models.routeDialog.addHop") as string}
             width="route"
             align="start"

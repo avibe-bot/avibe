@@ -847,11 +847,13 @@ Direct Claude Code and Codex offer no fast mode.
 In Hub mode, when one API-key Source (not a cross-Source union) discovers two
 or more non-retired IDs with distinct effort suffixes (`minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`), its bare ID is offered (not auto-saved) with
-those `reasoning_efforts`. On routes not pinned by hand, any bare menu ID
-picks the matching sibling, or a listed bare ID for unset or unmatched efforts;
-without one, unset effort uses `medium`, `high`, or effort order, and unsupported
-efforts skip that Source. Saved suffixed IDs stay literal; pinned routes,
-OpenCode, and subscriptions are unchanged.
+those `reasoning_efforts`. On automatic routes, and on manual routes whose
+saved hop targets that bare ID, any bare menu ID picks the matching sibling, or
+a listed bare ID for unset or unmatched efforts; without one, unset effort uses
+`medium`, `high`, or effort order, and unsupported efforts skip that Source.
+Explicit suffixed menu IDs, explicit suffixed manual hops (always pinned),
+unrelated manual mappings, OpenCode, and subscriptions stay literal and
+unchanged.
 
 `vibe session update --model`, `--reasoning-effort`, and `--speed` make the same
 change as the Web picker. The reply adds `applies_from`, `turn_running`, and
