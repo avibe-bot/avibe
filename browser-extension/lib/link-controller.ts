@@ -30,6 +30,7 @@ export class LinkController {
   private saved = blank();
   private directory: DirectoryEntry[] = [];
   private pins = new Map<string, InstancePin>();
+  private confirmations = new Map<string, { pin: InstancePin; token: string }>();
   private readonly live = new Map<string, BrowserChannel>();
   private readonly failed = new Set<string>();
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
@@ -134,10 +135,14 @@ export class LinkController {
     const [tabs, tab] = await Promise.all([this.group.list(this.handover?.groupId), this.group.activeTab(windowId)]);
     return { account: this.saved.session.account, confirmedSetup: this.saved.confirmed, tabs, tab, issue: this.issue,
       ended: this.ended, active: this.handover?.active, offers: [...this.offers.values()].filter((offer) => isPending(offer, now())),
-      instances: this.directory.map((row): InstanceRow => ({ id: row.id, origin: row.origin, name: row.name,
-        kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
-        status: this.live.has(row.id) ? 'connected' : this.failed.has(row.id) ? 'identity-failed' :
-          canDial(row, this.pins.get(row.id)) ? 'available' : 'unavailable' })),
+      instances: this.directory.map((row): InstanceRow => {
+        const confirmation = this.confirmations.get(row.id);
+        return { id: row.id, origin: row.origin, name: row.name,
+          kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
+          confirmation: confirmation && canDial(row, confirmation.pin) ? confirmation.token : undefined,
+          status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
+            this.failed.has(row.id) ? 'identity-failed' : canDial(row, this.pins.get(row.id)) ? 'available' : 'unavailable' };
+      }),
     };
   }
 
@@ -155,6 +160,14 @@ export class LinkController {
           case 'sign-out': await this.signOut(); break;
           case 'not-now': this.saved.confirmed = true; await this.persist(); break;
           case 'connect': await this.connect(command.confirmed); break;
+          case 'confirm-key': await this.confirmKey(command.instanceId, command.confirmation); break;
+          case 'decline-key': {
+            const pending = this.confirmations.get(command.instanceId);
+            if (pending?.token === command.confirmation) {
+              this.confirmations.set(command.instanceId, { pin: pending.pin, token: crypto.randomUUID() });
+            }
+            break;
+          }
           case 'disconnect': await this.unlink(command.instanceId); break;
           case 'decide': await this.decide(command.offer, command.windowId, command.tab); break;
           case 'take-back': if (this.handover?.active.holdId === command.holdId) this.takeBack('taken-back'); break;
@@ -182,6 +195,7 @@ export class LinkController {
     this.saved = { ...blank(), pendingSignOut: session };
     this.directory = [];
     this.pins.clear();
+    this.confirmations.clear();
     this.offers.clear();
     this.failed.clear();
     this.ended = undefined;
@@ -198,6 +212,7 @@ export class LinkController {
       const [directory, manifest] = await Promise.all([this.account.directory(session), this.account.manifest(session)]);
       this.directory = directory;
       const next = new Map<string, InstancePin>();
+      const confirmations = new Map<string, { pin: InstancePin; token: string }>();
       for (const row of directory) {
         const pin = manifest.instances.get(row.id);
         if (!row.linkable || !pin || pin.origin !== row.origin || new URL(pin.origin).hostname !== 'instance.fixture.test') continue;
@@ -205,12 +220,19 @@ export class LinkController {
           const previous = Object.hasOwn(this.saved.pins, row.id) ? this.saved.pins[row.id] : undefined;
           const known = updateKnownPin(previous, pin, manifest.issued);
           this.saved.pins = { ...this.saved.pins, [row.id]: known };
+          if (known.pending) {
+            const pending = this.confirmations.get(row.id);
+            const existing = pending && matchesPin(pending.pin, pin) ? pending : undefined;
+            confirmations.set(row.id, { pin, token: existing?.token ?? crypto.randomUUID() });
+            this.retireIdentity(row.id);
+            continue;
+          }
           if (previous && !matchesPin(previous.pin, pin)) this.live.get(row.id)?.close();
-          if (previous && previous.pin.bindingId !== pin.bindingId) delete this.saved.links[row.id];
           next.set(row.id, pin);
         } catch { this.failed.add(row.id); }
       }
       this.pins = next;
+      this.confirmations = confirmations;
       for (const [id, channel] of this.live) if (!next.has(id)) channel.close();
       await this.persist();
       if (reconnect) for (const row of directory) {
@@ -220,6 +242,7 @@ export class LinkController {
     } catch (error) {
       if (error instanceof ExpiredAccountError) { await this.signOut(); return; }
       this.pins.clear();
+      this.confirmations.clear();
       for (const channel of this.live.values()) channel.close();
     } finally { this.changed(); }
   }
@@ -236,6 +259,42 @@ export class LinkController {
         await this.dial(pin, session, true);
       } else this.failed.add(entry.id);
     }
+  }
+
+  private retireIdentity(id: string) {
+    delete this.saved.links[id];
+    clearTimeout(this.retry.get(id));
+    this.retry.delete(id);
+    const channel = this.live.get(id);
+    if (this.handover?.active.instanceId === id) {
+      try { this.takeBack('connection-lost'); }
+      catch { /* The old channel may already have closed. */ }
+    }
+    if (channel && this.pending?.channel === channel) this.clearPending();
+    for (const [key, offer] of this.offers) if (offer.instanceId === id) this.offers.delete(key);
+    this.live.delete(id);
+    channel?.close();
+  }
+
+  private async confirmKey(id: string, token: string) {
+    await this.refresh(false);
+    const confirmation = this.confirmations.get(id);
+    const session = this.saved.session;
+    const known = Object.hasOwn(this.saved.pins, id) ? this.saved.pins[id] : undefined;
+    if (!confirmation || confirmation.token !== token || !session || !known?.pending ||
+        !matchesPin(known.pending, confirmation.pin) ||
+        !this.directory.some((row) => row.id === id && canDial(row, confirmation.pin))) return;
+
+    const { pending, ...previous } = known;
+    this.saved.pins = { ...this.saved.pins, [id]: { ...previous, pin: pending } };
+    try { await this.persist(); }
+    catch (error) {
+      this.saved.pins = { ...this.saved.pins, [id]: known };
+      throw error;
+    }
+    this.confirmations.delete(id);
+    this.pins.set(id, pending);
+    await this.dial(pending, session, true);
   }
 
   private async dial(pin: InstancePin, session: AccountSession, confirmed: boolean) {
@@ -280,6 +339,7 @@ export class LinkController {
   }
 
   private async unlink(id: string) {
+    this.confirmations.delete(id);
     delete this.saved.links[id];
     await this.persist();
     const channel = this.live.get(id);
@@ -306,7 +366,8 @@ export class LinkController {
     const key = offerKey(expected.instanceId, expected.requestId);
     const offer = this.offers.get(key);
     const channel = this.live.get(expected.instanceId);
-    if (!offer || !channel || !isPending(offer, now()) || !sameOffer(offer, expected) || !offer.target) {
+    if (!offer || !channel || !this.pins.has(expected.instanceId) || !Object.hasOwn(this.saved.links, expected.instanceId) ||
+        !isPending(offer, now()) || !sameOffer(offer, expected) || !offer.target) {
       this.issue = 'request-ended';
       return;
     }
@@ -343,7 +404,9 @@ export class LinkController {
   }
 
   private async receive(pin: InstancePin, channel: BrowserChannel, frame: Frame) {
-    if (this.live.get(pin.id) !== channel) return;
+    const current = this.pins.get(pin.id);
+    if (this.live.get(pin.id) !== channel || !current || !matchesPin(pin, current) ||
+        !Object.hasOwn(this.saved.links, pin.id)) return;
     const active = this.handover;
     const ownsHold = active && active.active.instanceId === pin.id && active.active.holdId === frame.hold_id;
     switch (frame.type) {

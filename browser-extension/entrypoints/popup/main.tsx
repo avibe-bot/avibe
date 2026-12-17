@@ -2,12 +2,14 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Building2, Check, Globe, Hand, Lock, Undo2, UserRound, TriangleAlert, ChevronDown } from 'lucide-react';
 import logo from '@/assets/logo.png';
+import { BrowserInstanceRow } from '@/components/BrowserInstanceRow';
+import { BrowserKeyConfirmationActions } from '@/components/BrowserKeyConfirmationActions';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { encryptedFixture, fixtureOrigin } from '../../config';
-import type { InstanceRow, Offer, PopupCommand, Snapshot, Tab } from '../../lib/popup-state';
+import { needsReconnectHeading, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from '../../lib/popup-state';
 import { popupLanguage, t } from './copy';
 import './style.css';
 
@@ -57,21 +59,21 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
   const Icon = personal ? UserRound : Building2;
   const status = {
     available: '', connected: t('connected'), unavailable: t('unavailable'), 'identity-failed': t('identityFailed'),
+    'key-changed': t('instanceKeyChanged'),
   }[row.status];
-  return <div className="group flex items-center gap-3 px-3 py-2.5">
-    {toggle && <Checkbox checked={toggle.value} disabled={row.status === 'unavailable'} label={row.name} onCheckedChange={toggle.change} />}
-    <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-field text-muted"><Icon className="size-4" /></div>
-    <div className="min-w-0 flex-1">
-      <div className="flex items-center gap-1.5"><span className="truncate text-sm font-medium">{row.name}</span>
-        <Badge variant="secondary">{personal ? t('personal') : t('organization')}</Badge>
-      </div>
-      <div className="mt-0.5 break-all font-mono text-2xs text-muted">{row.origin}</div>
-      {status && <div className="mt-1 flex items-center gap-1.5 text-2xs text-muted">
+  return (
+    <BrowserInstanceRow
+      name={row.name}
+      kindLabel={personal ? t('personal') : t('organization')}
+      origin={row.origin}
+      icon={<Icon className="size-4" />}
+      selection={toggle && <Checkbox checked={toggle.value} disabled={row.status === 'unavailable' || row.status === 'key-changed'} label={row.name} onCheckedChange={toggle.change} />}
+      status={status && <>
         {row.status === 'connected' && <span className="size-1.5 rounded-full bg-mint" />}{status}
-      </div>}
-    </div>
-    {action}
-  </div>;
+      </>}
+      action={action}
+    />
+  );
 }
 
 function Popup() {
@@ -80,6 +82,7 @@ function Popup() {
   const [windowId, setWindowId] = useState<number>();
   const [busy, setBusy] = useState(false);
   const [disconnecting, setDisconnecting] = useState<string>();
+  const [keyReview, setKeyReview] = useState<string>();
   const [switching, setSwitching] = useState(false);
   const [connectionResult, setConnectionResult] = useState(false);
   const [failure, setFailure] = useState(false);
@@ -123,17 +126,22 @@ function Popup() {
   }
 
   const rows = state?.instances ?? [];
-  const selected = rows.filter((row) => row.status !== 'unavailable' && !excluded.has(row.id))
+  const selectable = (row: InstanceRow) => row.status !== 'unavailable' && row.status !== 'key-changed' && !excluded.has(row.id);
+  const selected = rows.filter(selectable)
     .map(({ id, origin, pin }) => ({ id, origin, pin }));
   const live = state?.active;
   const offers = state?.offers ?? [];
   const canOffer = state?.tab !== undefined && windowId !== undefined;
   const setup = state?.account && !state.confirmedSetup && rows.length > 0;
   const idle = !setup && !live && offers.length === 0 && !state?.ended;
-  const showResult = idle && connectionResult;
+  const reconnectHeading = needsReconnectHeading(state);
+  const showResult = idle && connectionResult && !reconnectHeading;
   const connected = rows.filter((row) => row.status === 'connected').length;
   const failed = rows.filter((row) => row.status === 'identity-failed').length;
   const action = (row: InstanceRow) => {
+    if (row.status === 'key-changed' && row.confirmation && keyReview !== row.confirmation) {
+      return <Button size="compact" variant="outline" disabled={busy} onClick={() => setKeyReview(row.confirmation)}>{t('reviewInstanceKey')}</Button>;
+    }
     if (row.status === 'connected') {
       if (live?.instanceId === row.id && disconnecting === row.id) return null;
       return <Button size="compact" variant="ghost" disabled={busy} onClick={() => {
@@ -186,7 +194,8 @@ function Popup() {
       {state?.account && !switching && <>
         {setup && <Title sub={t('consent')}>{t('setup')}</Title>}
         {showResult && <Title>{t(failed ? 'connectionResultPartial' : 'connectionResult', { connected, failed })}</Title>}
-        {idle && !connectionResult && <Title sub={connected ? t('requestWait') : t('noInstanceHelp')}>
+        {reconnectHeading && <Title>{t('reconnectConfirmationTitle')}</Title>}
+        {idle && !connectionResult && !reconnectHeading && <Title sub={connected ? t('requestWait') : t('noInstanceHelp')}>
           {connected ? t('noRequest') : t('noInstance')}
         </Title>}
         {state.ended && !live && <div className="flex flex-col items-center gap-2 text-center">
@@ -227,14 +236,23 @@ function Popup() {
         {rows.length > 0 ? <div className="flex flex-col gap-2">
           {!setup && <Label>{t('instances')}</Label>}
           <div className="divide-y divide-border overflow-hidden rounded-xl border border-edge bg-surface">
-            {rows.map((row) => <Row key={row.id} row={row} toggle={setup ? {
-              value: row.status !== 'unavailable' && !excluded.has(row.id),
+            {rows.map((row) => <div key={row.id}><Row row={row} toggle={setup ? {
+              value: selectable(row),
               change: () => setExcluded((previous) => {
                 const next = new Set(previous);
                 if (next.has(row.id)) next.delete(row.id); else next.add(row.id);
                 return next;
               }),
-            } : undefined} action={setup ? undefined : action(row)} />)}
+            } : undefined} action={!setup || row.status === 'key-changed' ? action(row) : undefined} />
+              {row.status === 'key-changed' && row.confirmation && keyReview === row.confirmation &&
+                <BrowserKeyConfirmationActions
+                  explanation={t('instanceKeyChangeHelp')} confirmLabel={t('confirmInstanceKey')} declineLabel={t('notNow')} busy={busy}
+                  onConfirm={() => void act({ type: 'confirm-key', instanceId: row.id, confirmation: keyReview })}
+                  onDecline={() => {
+                    setKeyReview(undefined);
+                    void act({ type: 'decline-key', instanceId: row.id, confirmation: keyReview });
+                  }} />}
+            </div>)}
           </div>
         </div> : <p className="text-xs text-muted">{t('noDirectory')}</p>}
         {showResult && <Button onClick={() => window.close()}>{t('done')}</Button>}
