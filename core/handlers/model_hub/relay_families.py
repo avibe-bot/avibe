@@ -6,10 +6,7 @@ from typing import Iterator, Mapping
 
 from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig
 from .identifiers import canonical_model_id
-from .reasoning_tiers import ordered_efforts
-
-# Not every menu token is a model suffix (e.g. client presets, or disabling reasoning).
-_SUFFIXES = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+from .reasoning_tiers import EFFORT_SUFFIXES, ordered_efforts
 
 
 @dataclass(frozen=True)
@@ -36,13 +33,13 @@ def _families(ids: tuple[str, ...]) -> Mapping[str, RelayFamily]:
     literal = set(ids)
     for mid in ids:
         base, dash, level = mid.rpartition("-")
-        if dash and level in _SUFFIXES and canonical_model_id(base) == base:
+        if dash and level in EFFORT_SUFFIXES and canonical_model_id(base) == base:
             groups.setdefault(base, {})[level] = mid
     # A nested group must not turn an existing fixed tier into a selector.
     return {
         base: RelayFamily(base, {level: members[level] for level in ordered_efforts(list(members))}, base in literal)
         for base, members in groups.items()
-        if len(members) >= 2 and base.rpartition("-")[2] not in _SUFFIXES
+        if len(members) >= 2 and base.rpartition("-")[2] not in EFFORT_SUFFIXES
     }
 
 

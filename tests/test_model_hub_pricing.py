@@ -52,6 +52,17 @@ CATALOG = {
         }
     },
     "xai": {"models": {"grok-4.6": {"cost": {"input": 2, "output": 6, "cache_read": 0.5}}}},
+    "google": {"models": {
+        "gemini-4-neon": {"cost": {"input": 3, "output": 15, "cache_read": 0.15}},
+        "gemini-4-neon-high": {"cost": {"input": 6, "output": 30}},
+        "gemini-4-neon-preview": {"cost": {"input": 9, "output": 45}},
+        "gemini-3-flash-preview": {"cost": {"input": 0.5, "output": 3}},
+        "gemini-3.1-pro-preview": {"cost": {
+            "input": 2, "output": 12, "context_over_200k": {"input": 4, "output": 18},
+        }},
+        "gemini-unpriced": {},
+        "gemini-unpriced-preview": {"cost": {"input": 8, "output": 40}},
+    }},
     # An aggregator relisting a first-party model at its own price is never read.
     "openrouter": {"models": {"claude-opus-5": {"cost": {"input": 99, "output": 99}}}},
 }
@@ -60,6 +71,7 @@ VENDOR_MAP = {
         {"prefix": "claude-", "vendor_id": "anthropic"},
         {"prefix": "gpt-", "vendor_id": "openai"},
         {"prefix": "grok-", "vendor_id": "xai"},
+        {"prefix": "gemini-", "vendor_id": "google"},
     ]
 }
 FETCHED_AT = datetime(2026, 9, 23, 12, 0).timestamp()
@@ -176,6 +188,17 @@ def test_model_ids_normalize_to_the_price_table_spelling(reported, normalized):
         ("claude-sonnet-5-5", 2),  # likewise
         ("gpt-5.5", 5),
         ("gpt-5.6-luna", 0.2),
+        ("gemini-4-neon-high", 6),  # an exact effort price wins over the base
+        ("gemini-4-neon-medium", 3),  # base wins over preview
+        ("gemini-4-neon-tiered-xhigh", 3),
+        ("gemini-3-flash", 0.5),
+        ("gemini-3.1-pro-high", 2),
+        ("gemini-unpriced", None),  # listed, so not a spelling of the preview
+        ("gemini-unknown-high", None),
+        ("gemini-4-neon-sonar", None),
+        ("gpt-5-minimal", 1.25),
+        ("grok-4.6-low", 2),
+        ("claude-sonnet-5-5-max", 2),
         ("relay-model", None),  # a relay's own name has no list price
         # Names Claude Code and Codex send.
         ("claude-opus-5[1m]", 5),
@@ -193,6 +216,16 @@ def test_real_ledger_model_ids_resolve_through_the_alias_map(ledger_model_id, in
     assert (price.input if price else None) == input_price
 
 
+def test_effort_resolution_keeps_the_price_key_and_context_tiers():
+    """MH-PRICE-003: diagnostics and context steps identify the same underlying price as usage."""
+    table = _table()
+    model = "google/gemini-3.1-pro-high"
+    assert table.price_key(model) == "gemini-3.1-pro-preview"
+    assert table.price(model).context_tiers[0][1].input == 4
+    assert table.price_key("gemini-4-neon-high") == "gemini-4-neon-high"
+    assert table.price_key("gemini-4-neon-medium") == "gemini-4-neon"
+
+
 def test_override_file_wins_over_models_dev_and_can_alias():
     """MH-PRICE-004: An override price or alias wins; an unusable override falls through to models.dev."""
 
@@ -203,6 +236,9 @@ def test_override_file_wins_over_models_dev_and_can_alias():
             "grok-4.6": {"input": "free"},
             "loop-a": {"alias": "loop-b"},
             "loop-b": {"alias": "loop-a"},
+            "gemini-4-neon-low": {"input": 7, "output": 35},
+            "gemini-4-neon-max": {"alias": "gpt-5"},
+            "loop": {"alias": "loop-high"},
         }
     })
     assert table.price("claude-opus-5[1m]").input == 1
@@ -211,6 +247,9 @@ def test_override_file_wins_over_models_dev_and_can_alias():
     assert table.price("relay-model").input == 10
     assert table.price("grok-4.6").input == 2
     assert table.price("loop-a") is None
+    assert table.price("gemini-4-neon-low").input == 7
+    assert table.price_key("gemini-4-neon-max") == "gpt-5"
+    assert table.price("loop-high") is table.price_key("loop-high") is None
 
 
 def test_price_table_reads_the_override_file_and_survives_a_bad_one(tmp_path):

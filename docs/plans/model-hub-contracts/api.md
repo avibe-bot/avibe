@@ -1979,11 +1979,18 @@ Prices come from two places, highest precedence first:
 Before lookup a ledger model ID is normalized: a `[1m]` or other bracketed
 suffix, a trailing `-YYYYMMDD` or `@…` date, and a `provider/` prefix are removed,
 and a built-in alias map covers IDs models.dev does not list under the name Claude
-Code or Codex sends. Prices are USD per million tokens with members `input`,
+Code or Codex sends. Only after an exact override, catalog price, or alias has
+been tried, a fixed effort suffix (`-minimal`, `-low`, `-medium`, `-high`,
+`-xhigh`, `-max`) or Gemini's `-tiered` falls back to its base ID. If that ID
+is absent from the first-party catalog, its exact `-preview` entry there can
+supply the price. These lookups never change the metered model ID.
+
+Prices are USD per million tokens with members `input`,
 `output`, `cache_read`, `cache_write` (five-minute lifetime) and optional
 `cache_write_1h`. A missing `cache_read` prices cache reads as input; a missing
 `cache_write` prices cache writes as input; a missing `cache_write_1h` prices
-one-hour writes at twice `input`. Only the base tier is used.
+one-hour writes at twice `input`. A row uses its recorded context tier; a
+historical row recorded without one stays at the base rates.
 
 Cost of one row = fresh input × `input` + `cached_input_tokens` × `cache_read` +
 five-minute writes × `cache_write` + one-hour writes × `cache_write_1h` +

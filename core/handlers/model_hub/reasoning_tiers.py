@@ -15,6 +15,9 @@ from vibe.backend_model_catalog import (
 
 ReasoningEffortsSource = Literal["upstream", "catalog", "user"] | None
 
+# Not every menu token is a model suffix (e.g. client presets, or disabling reasoning).
+EFFORT_SUFFIXES = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+
 _UPSTREAM_REASONING_PARAMETERS = frozenset({"reasoning", "reasoning_effort"})
 
 

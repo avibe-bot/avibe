@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -72,6 +72,8 @@ def _assert_valid(name: str, payload: dict) -> None:
 
 class QuotaAdapter(ModelHubScenarioAdapter):
     async def subscription_quota(self, source_id, vendor, credential_ref):
+        if vendor == "gemini":
+            return {"plan": None, "windows": []}
         return {"plan": "max_20x", "windows": [{
             "id": "five_hour", "kind": "session", "label": "five_hour", "used_pct": 12.0,
             "window_seconds": 18000, "resets_at": "2026-09-25T08:00:00Z",
@@ -124,6 +126,39 @@ def test_mh_price_scenario_001_a_metered_stream_is_valued_through_usage_and_quot
     assert value["period"]["api_cost_lower_bound"] is True
     assert quota["value"]["period"]["api_cost_lower_bound"] is True
     assert "cred_" not in json.dumps(quota)
+
+
+def test_mh_price_scenario_002_gemini_history_without_a_plan_fee(tmp_path):
+    """MH-PRICE-SCENARIO-002: previous Gemini calls are valued on both reads even without a reported plan."""
+    model = "gemini-4-neon-high"
+    subscription = source("src_gemini", [model], vendor="gemini", protocol="google", kind="subscription")
+    store = MemoryModelHubStore(config_with_sources([subscription]))
+    service = service_for(tmp_path, store, QuotaAdapter(), now=lambda: NOW)
+    report = extract_protocol_usage("google", {"usageMetadata": {
+        "promptTokenCount": 100_000, "cachedContentTokenCount": 80_000, "candidatesTokenCount": 1_000,
+    }})
+    for age in (2, 14):
+        service.usage.record(source_id=subscription.id, model_id=model, usage=report, at=NOW - timedelta(days=age))
+
+    # No prices were present when the ledger was written. Read at today's first-party rates.
+    service.price_table = lambda: PriceTable(
+        catalog={"google": {"models": {
+            "gemini-4-neon": {"cost": {"input": 3, "output": 15, "cache_read": 0.15}},
+        }}},
+        vendor_map={"families": [{"prefix": "gemini-", "vendor_id": "google"}]},
+        overrides={}, price_table_date="2026-09-25",
+    )
+    # Per call: 20k fresh + 80k cached + 1k output = 0.060 + 0.012 + 0.015 USD.
+    for window, usd in (("7d", 0.087), ("30d", 0.174)):
+        usage = service.usage_summary(window=window)
+        assert usage["totals"]["api_cost_usd"] == pytest.approx(usd)
+        assert usage["totals"]["excluded_tokens"] == 0
+        assert usage["sources"][0]["models"][0]["priced"] is True
+    quota = asyncio.run(service.quota_summary())
+    value = quota["sources"][0]["value"]
+    assert value["fee_usd"] is value["multiple"] is None
+    assert value["week"]["api_cost_usd"] == quota["value"]["week"]["api_cost_usd"] == 0.087
+    assert value["period"]["api_cost_usd"] == 0.174
 
 
 def test_mh_price_014_a_first_read_before_any_price_table_says_prices_are_on_their_way(tmp_path):
