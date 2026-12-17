@@ -7716,6 +7716,17 @@ class SessionTurnManager:
             self._record_turn_carry_notices(conn, session_id, turn_id, notices)
         return carried
 
+    # A key range, not LIKE: seek directly to pending work and exclude done tombstones.
+    _OUTAGE_ACTION_PREFIX = "harness_outage_action:"
+    _BAD_OUTAGE_ACTION_PREFIX = "harness_outage_action_bad:"
+    _PENDING_OUTAGE_ACTIONS = and_(
+        state_meta.c.key >= _OUTAGE_ACTION_PREFIX, state_meta.c.key < "harness_outage_action;",
+    )
+
+    def has_pending_outage_action_summaries(self) -> bool:
+        with self._sqlite_engine().connect() as reader:
+            return reader.scalar(select(state_meta.c.key).where(self._PENDING_OUTAGE_ACTIONS).limit(1)) is not None
+
     def _record_outage_action_summary(
         self, conn: Connection, session_id: str, turn_id: str, *, run_ids: Iterable[str], retained: Iterable[str] = (),
         admitted: Mapping[str, Any] | None = None,
@@ -7789,9 +7800,10 @@ class SessionTurnManager:
                     conn.execute(update(agent_runs).where(agent_runs.c.id == row["id"]).values(
                         metadata_json=json.dumps(metadata), callback_status="skipped",
                     ))
-            entry_key = f"harness_outage_action:{episode}:{caller}"
+            entry_key = f"{self._OUTAGE_ACTION_PREFIX}{episode}:{caller}"
             finalized_key = f"harness_outage_action_done:{episode}:{caller}"
-            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == finalized_key)):
+            bad_key = f"{self._BAD_OUTAGE_ACTION_PREFIX}{episode}:{caller}"
+            if conn.scalar(select(state_meta.c.key).where(state_meta.c.key.in_((finalized_key, bad_key)))):
                 continue  # Neither reopen nor create a second waking prompt.
             stored = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == entry_key))
             entry = json.loads(stored) if stored else {
@@ -7812,8 +7824,33 @@ class SessionTurnManager:
         from storage.background import enqueue_run_in_connection
         from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
-        prefix = "harness_outage_action:"
-        predicate = and_(state_meta.c.key >= prefix, state_meta.c.key < "harness_outage_action;")
+        def decode(key: str, raw: str) -> tuple[dict[str, Any], list[Any]] | str:
+            # Return only fixed reasons for malformed payloads. Storage and
+            # target failures must still retry, not quarantine valid work.
+            def strings(values: Any) -> bool:
+                # SQLite text bindings must be encodable even after JSON unescaping.
+                return isinstance(values, list) and bool(values) and all(
+                    isinstance(value, str) and value.strip().encode("utf-8") for value in values
+                )
+
+            try:
+                entry = json.loads(raw)
+                if not isinstance(entry, dict) or not strings([entry.get("episode"), entry.get("caller")]):
+                    return "invalid episode or caller"
+                if key != f"{self._OUTAGE_ACTION_PREFIX}{entry['episode']}:{entry['caller']}":
+                    return "episode or caller does not match key"
+                route = entry.get("route")
+                if "route" not in entry or (route is not None and not (strings(route) and len(route) == 2)):
+                    return "invalid route"
+                if not all(strings(entry.get(field)) for field in ("turn_ids", "run_ids", "authorities")):
+                    return "invalid refs or authorities"
+                snapshots = [json.loads(value) for value in entry["authorities"]]
+                if not all(isinstance(snapshot, list) for snapshot in snapshots):
+                    return "invalid authority snapshot"
+                return entry, snapshots[0] if len(snapshots) == 1 else []
+            except (ValueError, RecursionError):
+                return "invalid JSON or text encoding"
+
         def ready(conn: Connection, entry: dict[str, Any], busy: dict[str, bool]) -> bool:
             episode = entry["episode"]
             if episode not in busy:
@@ -7831,17 +7868,31 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as reader:
             busy: dict[str, bool] = {}
-            keys = [row.key for row in reader.execute(select(state_meta.c.key, state_meta.c.value_json).where(predicate))
-                    if ready(reader, json.loads(row.value_json), busy)]
+            pending = select(state_meta.c.key, state_meta.c.value_json).where(self._PENDING_OUTAGE_ACTIONS)
+            keys = []
+            for row in reader.execute(pending):
+                decoded = decode(row.key, row.value_json)
+                if isinstance(decoded, str) or ready(reader, decoded[0], busy):
+                    keys.append(row.key)
         if not keys:
             return False
         enqueued = False
+        quarantined = []
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             entries = conn.execute(select(state_meta).where(state_meta.c.key.in_(keys))).mappings().all()
             busy = {}
             for row in entries:
-                entry = json.loads(row["value_json"])
+                decoded = decode(row["key"], row["value_json"])
+                if isinstance(decoded, str):
+                    # Rechecked under the writer lock. Preserve the original value for diagnosis.
+                    bad_key = row["key"].replace(self._OUTAGE_ACTION_PREFIX, self._BAD_OUTAGE_ACTION_PREFIX, 1)
+                    if conn.scalar(select(state_meta.c.key).where(state_meta.c.key == bad_key)):
+                        bad_key = f"{bad_key}:{uuid.uuid4().hex}"
+                    conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(key=bad_key))
+                    quarantined.append((row["key"], decoded))
+                    continue
+                entry, snapshot = decoded
                 if not ready(conn, entry, busy):
                     continue
                 route = tuple(entry["route"]) if entry["route"] else None
@@ -7854,8 +7905,6 @@ class SessionTurnManager:
                 run_ids = entry["run_ids"]
                 # A single wake runs as one principal. Do not promote mixed,
                 # missing, or malformed authority to trusted local work.
-                authorities = entry.get("authorities", ())
-                snapshot = json.loads(authorities[0]) if len(authorities) == 1 else []
                 authority = snapshot[1] if len(snapshot) == 2 and snapshot[0] == "remote" else None
                 if target is not None and run_ids and (snapshot == ["local"] or isinstance(authority, dict) and authority):
                     retained = set((current.get("retained") or {}).get(caller, ())) - set(run_ids)
@@ -7882,8 +7931,10 @@ class SessionTurnManager:
                     delivery_store.close_outage_episode(conn, route, entry["episode"])
                 # Tombstone is outside the pending scan: restart cannot send this episode twice.
                 conn.execute(update(state_meta).where(state_meta.c.key == row["key"]).values(
-                    key=row["key"].replace(prefix, "harness_outage_action_done:", 1), value_json="{}",
+                    key=row["key"].replace(self._OUTAGE_ACTION_PREFIX, "harness_outage_action_done:", 1), value_json="{}",
                 ))
+        for key, reason in quarantined:
+            logger.warning("Quarantined outage summary %r: %s", key, reason)
         return enqueued
 
     def _settle_outage_action_runs(self, conn: Connection, turn_id: str, run_ids: Iterable[str]) -> None:
