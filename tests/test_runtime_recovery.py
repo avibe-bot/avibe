@@ -320,7 +320,9 @@ def test_hfr_149_recovery_seeks_only_queued_and_open_owners(tmp_path, populated,
     assert "uq_session_turns_waiting_successor (session_id>?)" in turns, turns
     assert "sqlite_autoindex_session_turns_1 (id=?)" in turns, turns
     assert "ix_session_turns_control_successor" in turns, turns
-    assert "ix_message_deliveries_recovery_owner" in plans["delivery_fence"]
+    fences = plans["delivery_fence"]
+    assert "ix_message_deliveries_session_order (session_id>?)" in fences, fences
+    assert "TEMP B-TREE" not in fences, fences
     for plan in plans.values():
         for forbidden in (
             "SCAN session_turns",
@@ -380,6 +382,13 @@ def _legacy_candidates(kind, *, limit, occupied, cursor):
             WHERE s.status = 'active' AND NOT EXISTS (
                 SELECT id FROM session_turns WHERE session_id = s.id AND state IN (?, ?))"""
         params = ["starting", "active"]
+    elif kind == "delivery_fence":
+        sid, order = "d.session_id", "d.submitted_at, d.id"
+        sql = f"""SELECT d.session_id, 'delivery_fence' AS kind, {delivery}, t.id AS turn_id, t.state AS turn_state,
+            t.version AS turn_version, t.start_attempt_id, t.native_turn_id, d.submitted_at AS sort_at, 1 AS sort_kind
+            FROM message_deliveries d LEFT JOIN session_turns t ON t.id = d.current_target_turn_id
+            WHERE d.state IN (?, ?, ?, ?)"""
+        params = ["reserved", "pending_steer", "steering", "reconciling_steer"]
     else:
         sid, order = "t.session_id", "t.created_at, t.id"
         sql = f"""SELECT t.session_id, 'turn_owner' AS kind, {delivery}, t.id AS turn_id, t.state AS turn_state,
@@ -409,7 +418,7 @@ def _legacy_candidates(kind, *, limit, occupied, cursor):
 
 
 def test_hfr_149_151_recovery_matches_legacy_candidate_rows(tmp_path):
-    """Compare both raw pages, including duplicates and the lookahead row hidden by the final merge."""
+    """Compare raw pages, including duplicates and the lookahead row hidden by the final merge."""
     rng = random.Random(149151)
     engine = _engine(tmp_path)
     sessions = [""] + [f"ses-{i:02}" for i in range(35)]
@@ -429,19 +438,31 @@ def test_hfr_149_151_recovery_matches_legacy_candidate_rows(tmp_path):
                 _delivery(conn, f"queued-{sid}-{j}", sid, now=rng.choice([NOW, "2026-08-02T00:00:00+00:00"]))
             if i % 4 == 1:
                 _linked_waiting_successor(conn, sid)
-            elif i % 4 in (0, 2):
+            elif i % 4 == 3:
+                _delivery(conn, f"reserved-{sid}", sid, state="reserved")
+            else:
                 state = "starting" if i % 4 == 0 else "active"
                 tid = f"live-{sid}"
                 _claimed_turn(conn, sid, tid, f"initial-{tid}", state)
                 conn.execute(
                     update(session_turns).where(session_turns.c.id == tid).values(control_state=controls[i % len(controls)])
                 )
+                if state == "active":
+                    fence = ("pending_steer", "steering", "reconciling_steer")[i % 3]
+                    _delivery(conn, f"fence-{sid}", sid)
+                    deliveries = delivery_store.message_deliveries
+                    conn.execute(update(deliveries).where(deliveries.c.id == f"fence-{sid}").values(
+                        state=fence, current_target_turn_id=tid, current_attempt_id=f"attempt-{sid}",
+                        current_attempt_kind="steer",
+                        current_expected_native_turn_id=None if fence == "pending_steer" else f"native-{sid}",
+                        current_receipt_outcome="unknown" if fence == "reconciling_steer" else None,
+                    ))
 
     def compare(limit, cursor=None, occupied=frozenset()):
         page = dict(limit=limit, cursor=cursor, occupied=occupied)
         statements = _recovery_statements(engine, **page)
         with engine.connect() as conn:
-            for kind in ("open_head", "turn_owner"):
+            for kind in ("open_head", "turn_owner", "delivery_fence"):
                 old = conn.exec_driver_sql(*_legacy_candidates(kind, **page))
                 new = conn.exec_driver_sql(*statements[kind])
                 assert list(new.keys()) == list(old.keys()), (kind, page)
@@ -467,14 +488,17 @@ def test_hfr_149_recovery_without_optional_indexes(tmp_path):
     engine = _engine(tmp_path)
     with engine.begin() as conn:
         _seed_recovery_page(conn)
+        _session(conn, "fenced")
+        _delivery(conn, "reserved", "fenced", state="reserved")
     manager = SessionTurnManager(SimpleNamespace())
     manager._engine = engine
     expected = manager.scan_runtime_delivery_recovery(limit=5, occupied=frozenset())
-    assert [row.kind for row in expected[0]] == ["turn_owner", "open_head"]
+    assert [row.kind for row in expected[0]] == ["delivery_fence", "turn_owner", "open_head"]
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP INDEX uq_session_turns_live_session")
         conn.exec_driver_sql("DROP INDEX uq_session_turns_waiting_successor")
         conn.exec_driver_sql("DROP INDEX ix_message_deliveries_recovery_owner")
+        conn.exec_driver_sql("DROP INDEX ix_message_deliveries_session_order")
     assert manager.scan_runtime_delivery_recovery(limit=5, occupied=frozenset()) == expected
     engine.dispose()
 

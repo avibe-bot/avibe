@@ -30,7 +30,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iterable, Iterator, Literal, Mapping, Optional, TypeVar
 
-from sqlalchemy import and_, exists, literal, or_, select, update
+from sqlalchemy import and_, exists, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso as _utc_now_iso
@@ -87,6 +87,7 @@ from storage.background import (
 from storage.session_reclaim import reconcile_explicit_overrides
 from storage.session_delegations import has_dispatch_pair
 from storage.models import (
+    DELIVERY_SESSION_ORDER_PREDICATE,
     agent_runs,
     agent_sessions,
     message_deliveries as delivery_rows,
@@ -10609,7 +10610,11 @@ class SessionTurnManager:
                         == delivery_rows.c.current_target_turn_id,
                     )
                 )
-                .where(delivery_rows.c.state.in_(delivery_store.FENCE_STATES))
+                # Match the ordered partial index, but keep the narrower FSM filter.
+                # Both hints discourage a state-first search and sort before ANALYZE.
+                .where(delivery_rows.c.session_id > cursor if cursor else delivery_rows.c.session_id >= "")
+                .where(func.likely(text(f"message_deliveries.{DELIVERY_SESSION_ORDER_PREDICATE}")))
+                .where(func.likely(delivery_rows.c.state.in_(delivery_store.FENCE_STATES)))
                 .order_by(
                     delivery_rows.c.session_id,
                     delivery_rows.c.submitted_at,
@@ -10617,10 +10622,6 @@ class SessionTurnManager:
                 )
                 .limit(page_limit + 1)
             )
-            if cursor:
-                fence_candidates = fence_candidates.where(
-                    delivery_rows.c.session_id > cursor
-                )
             if occupied:
                 fence_candidates = fence_candidates.where(
                     ~delivery_rows.c.session_id.in_(occupied)
