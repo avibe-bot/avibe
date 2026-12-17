@@ -1,12 +1,12 @@
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useBotOrderHold, useBots } from '@/context/BotsContext';
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Bot as BotIcon, Check, ChevronDown, FolderOpen, HelpCircle, Info, Loader2, Lock } from 'lucide-react';
+import { Check, ChevronDown, FolderOpen, Info, Loader2, Lock } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Input } from '@/components/ui/input';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { AgentRoutePicker } from '../workbench/AgentRoutePicker';
 import type { VibeAgentBrief } from '../../context/ApiContext';
@@ -14,9 +14,11 @@ import { agentDisplayLabel } from '../../lib/agentBackends';
 import { botRole } from '../../lib/bots';
 import type { ScopeRoutingSettings } from '../../lib/scopeSettingsPatch';
 
-// ui/design: settings/im-bot-binding/groups-bot-m, settings/im-bot-binding/dm-bot.
+// ui/design: settings/im-bot-binding/groups-bot-m, settings/im-bot-binding/groups-bot-info,
+// settings/im-bot-binding/groups-bot-picker, settings/im-bot-binding/groups-agent,
+// settings/im-bot-binding/dm-bot.
 // Shared between groups (channels), Telegram topics, and bound DM users:
-// `绑定到 伙伴 | Agent` comes first because it decides which other fields apply.
+// two titled columns on desktop (`谁来回应` | `谁能和它说话`), stacked on phone.
 
 export interface RoutingConfigValue {
   custom_cwd: string;
@@ -48,7 +50,7 @@ export interface RoutingConfigPanelProps {
   availableMessageTypes?: string[];
   /** Custom footer slot — e.g., admin/remove actions on the users page. */
   footerActions?: React.ReactNode;
-  /** Wrapper class — controls outer padding/border. Default: 'border-t border-border/60 px-5 py-4'. */
+  /** Wrapper class — controls outer padding/border. Default: 'border-t border-border/60 px-5 py-2'. */
   containerClass?: string;
   /** A save of this scope is in flight — shown on the route picker. */
   saving?: boolean;
@@ -85,6 +87,103 @@ function BlurInput({
   );
 }
 
+/** Label + hint block anchored to an accessible click/tap info popover below the hint line. */
+function InfoAnchoredHeader({
+  label,
+  hint,
+  infoText,
+  infoLabel,
+}: {
+  label: string;
+  hint?: React.ReactNode;
+  infoText: string;
+  infoLabel: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const contentId = useId();
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverAnchor asChild>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-scope-row font-medium text-foreground">
+            <span>{label}</span>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                aria-label={infoLabel}
+                aria-expanded={open}
+                aria-controls={open ? contentId : undefined}
+                aria-describedby={open ? contentId : undefined}
+                className={clsx(
+                  'relative grid size-5 shrink-0 place-items-center rounded-full transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring before:absolute before:-inset-1 before:content-[""]',
+                  open ? 'bg-mint-soft text-mint-ink' : 'text-muted hover:bg-wash hover:text-foreground',
+                )}
+              >
+                <Info size={14} />
+              </button>
+            </PopoverTrigger>
+          </div>
+          {hint && <div className="mt-0.5 text-scope-body leading-snug text-muted">{hint}</div>}
+        </div>
+      </PopoverAnchor>
+      <PopoverContent
+        id={contentId}
+        aria-label={infoLabel}
+        align="start"
+        sideOffset={12}
+        collisionPadding={16}
+        className="w-80 max-w-(--radix-popover-content-available-width) rounded-xl border border-edge bg-popover p-3.5 text-scope-body leading-relaxed text-foreground shadow-elevation-2"
+      >
+        {infoText}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+/** One setting row: label + quiet sub-line on the left, control at the row's end (or stacked below). */
+function PanelRow({
+  label,
+  hint,
+  infoPopover,
+  stack = false,
+  children,
+}: {
+  label: string;
+  hint?: React.ReactNode;
+  infoPopover?: { text: string; label: string };
+  stack?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className={clsx(
+        'flex py-3.5',
+        stack ? 'flex-col gap-2.5' : 'items-center justify-between gap-4 sm:gap-6',
+      )}
+    >
+      {infoPopover ? (
+        <InfoAnchoredHeader
+          label={label}
+          hint={hint}
+          infoText={infoPopover.text}
+          infoLabel={infoPopover.label}
+        />
+      ) : (
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-scope-row font-medium text-foreground">
+            <span>{label}</span>
+          </div>
+          {hint && <div className="mt-0.5 text-scope-body leading-snug text-muted">{hint}</div>}
+        </div>
+      )}
+      <div className={clsx(stack ? 'w-full' : 'flex shrink-0 items-center gap-2')}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   value,
   onChange,
@@ -99,7 +198,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   defaultAgentName,
   availableMessageTypes = ['assistant', 'toolcall'],
   footerActions,
-  containerClass = 'border-t border-border/60 px-5 py-4',
+  containerClass = 'border-t border-border/60 px-5 py-2',
   saving = false,
   routeNotice,
 }) => {
@@ -200,170 +299,215 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
     return t(sentenceKey, { place, bot: chosenBotName });
   })();
 
+  const botInfoPopover = botSentence
+    ? { text: botSentence, label: t('channelList.botBindingInfoLabel') }
+    : undefined;
+
   const showBindTurnedOnNote =
     bindTurnedOn && hasStoredBot && !isBotUnavailable && !readOnly && canManageAccessMembers && effectiveRequireBind;
 
-  const fieldLabelClass = 'text-xs font-medium uppercase text-muted';
-  const responsiveRowLabelClass = hasStoredBot
-    ? 'text-[13px] text-foreground md:text-xs md:font-medium md:uppercase md:text-muted'
-    : fieldLabelClass;
+  const showMessageTypesSubline =
+    effectiveScopeKind === 'topic'
+      ? t('channelList.showMessageTypesSublineTopic')
+      : effectiveScopeKind === 'user'
+        ? t('channelList.showMessageTypesSublineUser')
+        : t('channelList.showMessageTypesSublineGroup');
 
   return (
-    <div className={clsx('space-y-5', containerClass)}>
-      {/* 1. Bind target first: Bot | Agent */}
-      <div className="space-y-1.5">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <label className={clsx(fieldLabelClass, 'flex items-center gap-1.5')}>
-            <BotIcon size={12} className="text-muted" />
-            {t('channelList.bindTo')}
-          </label>
-          <div
-            role="radiogroup"
-            aria-label={t('channelList.bindTo')}
-            aria-describedby={readOnly || botLocked ? lockReasonId : undefined}
-            className={clsx(
-              'inline-flex rounded-lg border border-edge bg-field p-0.5',
-              readOnly && 'opacity-60',
-            )}
-          >
-            {(['bot', 'agent'] as const).map((each) => {
-              const selected = (showBotPicker ? 'bot' : 'agent') === each;
-              const disabled = readOnly || (each === 'bot' && botLocked);
-              return (
-                <button
-                  key={each}
-                  ref={each === 'bot' ? botRadioRef : agentRadioRef}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  tabIndex={disabled ? -1 : selected ? 0 : -1}
-                  disabled={disabled}
-                  onClick={() => handleSelectTarget(each)}
-                  onKeyDown={(event) => handleTargetRadioKeyDown(event, each)}
-                  className={clsx(
-                    'inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-[12px] font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring md:py-1',
-                    selected ? 'bg-surface text-foreground shadow-elevation-1' : 'text-muted hover:text-foreground',
-                    disabled && 'cursor-default hover:text-muted',
-                    each === 'bot' && botLocked && 'opacity-60',
-                  )}
-                >
-                  {each === 'bot' && botLocked && <Lock size={11} />}
-                  {each === 'bot' ? t('channelList.bindTargetBot') : t('channelList.bindTargetAgent')}
-                </button>
-              );
-            })}
-          </div>
-          {(readOnly || botLocked) && (
-            <span id={lockReasonId} className="inline-flex items-center gap-1 text-[12px] text-muted">
-              {!botLocked && <Lock size={12} />}
-              {botLocked ? t('channelList.botTargetOwnerOnly') : t('channelList.botLockedOwnerOnly')}
-            </span>
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 items-start gap-x-6 gap-y-2 md:grid-cols-[minmax(0,40%)_1fr]">
-          <div>
-            {showBotPicker ? (
-              <Popover
-                open={effectiveBotMenuOpen}
-                onOpenChange={(next) => {
-                  if (readOnly) return;
-                  setBotMenuOpen(next);
-                  if (!next && !hasStoredBot) {
-                    setChoosingBot(false);
-                  }
-                }}
+    <div className={containerClass}>
+      <div
+        className={clsx(
+          'grid grid-cols-1 gap-y-4 md:grid-cols-2',
+          showRequireMention && 'md:divide-x md:divide-border/60',
+        )}
+      >
+        {/* Left column: Who responds */}
+        <section className="md:pr-10">
+          <h4 className="pb-1 text-scope-meta font-semibold tracking-wide text-muted">
+            {t('channelList.whoAnswers')}
+          </h4>
+          <div className="divide-y divide-border/60">
+            {/* 1. Bind target: Bot | Agent */}
+            <PanelRow
+              label={t('channelList.bindTo')}
+              hint={
+                readOnly || botLocked ? (
+                  <span id={lockReasonId} className="inline-flex items-center gap-1">
+                    {!botLocked && <Lock size={12} className="shrink-0" />}
+                    {botLocked ? t('channelList.botTargetOwnerOnly') : t('channelList.botLockedOwnerOnly')}
+                  </span>
+                ) : (
+                  t('channelList.bindToHint')
+                )
+              }
+            >
+              <div
+                role="radiogroup"
+                aria-label={t('channelList.bindTo')}
+                aria-describedby={readOnly || botLocked ? lockReasonId : undefined}
+                className={clsx(
+                  'inline-flex rounded-lg border border-edge bg-field p-0.5',
+                  readOnly && 'opacity-60',
+                )}
               >
-                <PopoverTrigger asChild>
-                  <button
-                    type="button"
-                    disabled={readOnly}
-                    aria-expanded={effectiveBotMenuOpen}
-                    className={clsx(
-                      'flex h-11 w-full items-center gap-2.5 rounded-lg border px-3 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                      readOnly
-                        ? 'cursor-default border-edge bg-field'
-                        : isBotUnavailable
-                          ? 'border-gold/50 bg-gold-soft/30 hover:border-gold/70'
-                          : effectiveBotMenuOpen
-                            ? 'border-mint/60 bg-surface'
-                            : 'border-mint/30 bg-surface hover:border-mint/50',
-                    )}
-                  >
-                    {storedBotHandle ? (
-                      <>
-                        <span className={clsx('shrink-0', isBotUnavailable && 'opacity-50')}>
-                          <BotAvatar avatar={resolvedBot?.avatar ?? null} name={chosenBotName} size={26} />
-                        </span>
-                        <span
-                          className={clsx(
-                            'truncate text-[13px] font-medium',
-                            isBotUnavailable ? 'text-muted line-through' : 'text-foreground',
-                          )}
-                        >
-                          {chosenBotName}
-                        </span>
-                        {isBotUnavailable ? (
-                          <span className="shrink-0 rounded-full border border-gold/40 bg-gold-soft px-2 py-0.5 text-[11px] font-medium text-gold-ink">
-                            {t('channelList.botArchivedBadge')}
-                          </span>
-                        ) : chosenBotRole ? (
-                          <span className="truncate text-[12px] text-muted">{chosenBotRole}</span>
-                        ) : null}
-                      </>
-                    ) : (
-                      <span className="text-[13px] text-muted">{t('channelList.botChoosePlaceholder')}</span>
-                    )}
-                    <span className="flex-1" />
-                    {saving ? (
-                      <Loader2 size={14} className="shrink-0 animate-spin text-muted" aria-label={t('common.saving')} />
-                    ) : !readOnly ? (
-                      <ChevronDown size={14} className="shrink-0 text-muted" />
-                    ) : null}
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent
-                  align="start"
-                  sideOffset={6}
-                  className="w-[var(--radix-popover-trigger-width)] rounded-xl border border-edge bg-popover p-1.5 shadow-elevation-2"
+                {(['bot', 'agent'] as const).map((each) => {
+                  const selected = (showBotPicker ? 'bot' : 'agent') === each;
+                  const disabled = readOnly || (each === 'bot' && botLocked);
+                  return (
+                    <button
+                      key={each}
+                      ref={each === 'bot' ? botRadioRef : agentRadioRef}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      tabIndex={disabled ? -1 : selected ? 0 : -1}
+                      disabled={disabled}
+                      onClick={() => handleSelectTarget(each)}
+                      onKeyDown={(event) => handleTargetRadioKeyDown(event, each)}
+                      className={clsx(
+                        'inline-flex items-center gap-1.5 rounded-md px-3.5 py-1 text-scope-body font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                        selected ? 'bg-surface text-foreground shadow-elevation-1' : 'text-muted hover:text-foreground',
+                        disabled && 'cursor-default hover:text-muted',
+                        each === 'bot' && botLocked && 'opacity-60',
+                      )}
+                    >
+                      {each === 'bot' && botLocked && <Lock size={11} />}
+                      {each === 'bot' ? t('channelList.bindTargetBot') : t('channelList.bindTargetAgent')}
+                    </button>
+                  );
+                })}
+              </div>
+            </PanelRow>
+
+            {/* 2. Bot picker OR Agent route picker */}
+            {showBotPicker ? (
+              <PanelRow
+                stack
+                label={t('channelList.bindTargetBot')}
+                hint={t('channelList.botFollowsHint')}
+                infoPopover={!showRequireMention ? botInfoPopover : undefined}
+              >
+                <Popover
+                  open={effectiveBotMenuOpen}
+                  onOpenChange={(next) => {
+                    if (readOnly) return;
+                    setBotMenuOpen(next);
+                    if (!next && !hasStoredBot) {
+                      setChoosingBot(false);
+                    }
+                  }}
                 >
-                  <div role="listbox" aria-label={t('channelList.bindTargetBot')} className="max-h-72 space-y-0.5 overflow-y-auto">
-                    {bots.length === 0 ? (
-                      <div className="px-2.5 py-2 text-[12px] text-muted">
-                        {botsListed ? t('channelList.botEmptyList') : t('common.loading')}
-                      </div>
-                    ) : (
-                      bots.map((each) => {
-                        const name = botDisplayName(each);
-                        const role = botRole(each, t('bots.mainRole'));
-                        const selected = storedBotHandle === each.handle;
-                        return (
-                          <button
-                            key={each.handle}
-                            type="button"
-                            role="option"
-                            aria-selected={selected}
-                            onClick={() => handleSelectBot(each.handle)}
-                            className={clsx(
-                              'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors',
-                              selected ? 'bg-mint-soft' : 'hover:bg-wash',
-                            )}
-                          >
-                            <BotAvatar avatar={each.avatar} name={name} size={28} inList />
-                            <span className="min-w-0 flex-1">
-                              <span className="block truncate text-[13px] font-medium text-foreground">{name}</span>
-                              {role && <span className="block truncate text-[11px] text-muted">{role}</span>}
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      aria-expanded={effectiveBotMenuOpen}
+                      className={clsx(
+                        'flex min-h-[52px] w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                        readOnly
+                          ? 'cursor-default border-edge bg-field'
+                          : isBotUnavailable
+                            ? 'border-gold/50 bg-gold-soft/30 hover:border-gold/70'
+                            : effectiveBotMenuOpen
+                              ? 'border-mint/60 bg-surface'
+                              : 'border-mint/30 bg-surface hover:border-mint/50',
+                      )}
+                    >
+                      {storedBotHandle ? (
+                        <>
+                          <span className={clsx('shrink-0', isBotUnavailable && 'opacity-50')}>
+                            <BotAvatar avatar={resolvedBot?.avatar ?? null} name={chosenBotName} size={32} />
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={clsx(
+                                  'text-scope-row font-medium',
+                                  isBotUnavailable ? 'text-muted line-through' : 'text-foreground',
+                                )}
+                              >
+                                {chosenBotName}
+                              </span>
+                              {isBotUnavailable && (
+                                <span className="shrink-0 rounded-full border border-gold/40 bg-gold-soft px-2 py-0.5 text-scope-meta font-medium text-gold-ink">
+                                  {t('channelList.botArchivedBadge')}
+                                </span>
+                              )}
                             </span>
-                            {selected && <Check size={14} className="shrink-0 text-mint-ink" />}
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </PopoverContent>
-              </Popover>
+                            {!isBotUnavailable && chosenBotRole && (
+                              <span className="block truncate text-scope-meta text-muted">{chosenBotRole}</span>
+                            )}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="min-w-0 flex-1 text-scope-row text-muted">
+                          {t('channelList.botChoosePlaceholder')}
+                        </span>
+                      )}
+                      {saving ? (
+                        <Loader2 size={14} className="shrink-0 animate-spin text-muted" aria-label={t('common.saving')} />
+                      ) : !readOnly ? (
+                        <ChevronDown size={14} className="shrink-0 text-muted" />
+                      ) : null}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent
+                    align="start"
+                    sideOffset={6}
+                    collisionPadding={16}
+                    className="w-[var(--radix-popover-trigger-width)] rounded-xl border border-edge bg-popover p-1.5 shadow-elevation-2"
+                  >
+                    <div role="listbox" aria-label={t('channelList.bindTargetBot')} className="max-h-72 space-y-0.5 overflow-y-auto">
+                      {bots.length === 0 ? (
+                        <div className="px-2.5 py-2 text-scope-body text-muted">
+                          {botsListed ? t('channelList.botEmptyList') : t('common.loading')}
+                        </div>
+                      ) : (
+                        bots.map((each) => {
+                          const name = botDisplayName(each);
+                          const role = botRole(each, t('bots.mainRole'));
+                          const selected = storedBotHandle === each.handle;
+                          return (
+                            <button
+                              key={each.handle}
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              onClick={() => handleSelectBot(each.handle)}
+                              className={clsx(
+                                'flex w-full items-start gap-3 rounded-lg px-2.5 py-2 text-left transition-colors',
+                                selected ? 'bg-mint-soft' : 'hover:bg-wash',
+                              )}
+                            >
+                              <BotAvatar avatar={each.avatar} name={name} size={28} inList />
+                              <span className="min-w-0 flex-1">
+                                <span className="block text-scope-row font-medium text-foreground">{name}</span>
+                                {role && (
+                                  <span className="line-clamp-2 text-scope-meta leading-snug text-muted">{role}</span>
+                                )}
+                              </span>
+                              {selected && <Check size={14} className="mt-1 shrink-0 text-mint-ink" />}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </PopoverContent>
+                </Popover>
+
+                {hasStoredBot && isBotUnavailable && (
+                  <p className="mt-2 flex gap-2 text-scope-body leading-relaxed text-gold-ink">
+                    <Info size={14} className="mt-0.5 shrink-0" />
+                    <span>{t(readOnly ? 'channelList.botArchivedNotice' : 'channelList.botArchivedNoticeOwner')}</span>
+                  </p>
+                )}
+              </PanelRow>
             ) : (
-              <>
+              <PanelRow
+                stack
+                label={t('channelList.agent')}
+                hint={t('channelList.agentRouteHint')}
+              >
                 <AgentRoutePicker
                   value={{
                     // Resolve the DISPLAYED route. An explicit agent with an empty
@@ -421,108 +565,115 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                   triggerClassName="w-full"
                 />
                 {routeNotice && (
-                  <p role="status" className="pt-1 text-[11px] leading-snug text-gold-ink">{routeNotice}</p>
+                  <p role="status" className="pt-1 text-scope-meta leading-snug text-gold-ink">{routeNotice}</p>
                 )}
+              </PanelRow>
+            )}
+
+            {/* 3. Working directory + Show message types: Agent-only (stored values untouched on Bot routes). */}
+            {!hasStoredBot && (
+              <>
+                <PanelRow
+                  stack
+                  label={t('channelList.workingDirectory')}
+                  hint={t('channelList.workingDirectoryHint')}
+                >
+                  <div className="flex w-full gap-1.5">
+                    <BlurInput
+                      type="text"
+                      placeholder={globalConfig?.runtime?.default_cwd || t('channelList.useGlobalDefault')}
+                      value={value.custom_cwd ?? ''}
+                      onCommit={(v) => onChange({ custom_cwd: v })}
+                      className="flex-1 font-mono text-scope-body"
+                    />
+                    <button
+                      type="button"
+                      onClick={onBrowseDirectory}
+                      title={t('directoryBrowser.title')}
+                      className="grid shrink-0 place-items-center rounded-lg border border-edge bg-field px-2.5 text-muted transition-colors hover:border-cyan/40 hover:bg-field-hover hover:text-foreground active:bg-field-hover"
+                    >
+                      <FolderOpen size={14} />
+                    </button>
+                  </div>
+                </PanelRow>
+
+                <PanelRow
+                  stack
+                  label={t('channelList.showMessageTypes')}
+                  hint={showMessageTypesSubline}
+                >
+                  <div className="flex flex-wrap gap-2">
+                    {availableMessageTypes.map((msgType) => {
+                      const checked = (value.show_message_types || []).includes(msgType);
+                      const label = t(`channelList.messageType.${msgType}`, { defaultValue: `channelList.messageType.${msgType}` });
+                      return (
+                        <button
+                          key={msgType}
+                          type="button"
+                          aria-pressed={checked}
+                          onClick={() => {
+                            const next = checked
+                              ? (value.show_message_types || []).filter((v) => v !== msgType)
+                              : [...(value.show_message_types || []), msgType];
+                            onChange({ show_message_types: next });
+                          }}
+                          className={clsx(
+                            'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-scope-body font-medium transition-colors',
+                            checked
+                              ? 'border-mint/40 bg-mint/15 text-mint-ink'
+                              : 'border-edge bg-field text-muted hover:text-foreground',
+                          )}
+                        >
+                          <span
+                            className={clsx(
+                              'size-1.5 rounded-full',
+                              checked ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted/50',
+                            )}
+                          />
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </PanelRow>
               </>
             )}
           </div>
+        </section>
 
-          {hasStoredBot && isBotUnavailable ? (
-            <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-gold-ink">
-              <Info size={14} className="mt-0.5 shrink-0" />
-              <span>{t(readOnly ? 'channelList.botArchivedNotice' : 'channelList.botArchivedNoticeOwner')}</span>
-            </p>
-          ) : hasStoredBot && botSentence ? (
-            <p className="flex gap-2 pt-1.5 text-[12.5px] leading-relaxed text-foreground/80">
-              <Info size={14} className="mt-0.5 shrink-0 text-gold-ink" />
-              <span>{botSentence}</span>
-            </p>
-          ) : null}
-        </div>
-      </div>
-
-      {/* 2. Working directory, then who may talk (groups and topics). On narrow
-             screens when bound to a Bot, each item renders as a compact key/value
-             row matching the phone frame without duplicating controls. */}
-      <div
-        className={clsx(
-          hasStoredBot
-            ? clsx(
-                'divide-y divide-border/60 border-t border-border/60 md:grid md:gap-3 md:divide-y-0 md:border-t-0',
-                showRequireMention ? 'md:grid-cols-3' : 'md:grid-cols-1',
-              )
-            : clsx('grid grid-cols-1 gap-3', showRequireMention ? 'md:grid-cols-3' : 'md:grid-cols-1'),
-        )}
-      >
-        <div
-          className={clsx(
-            hasStoredBot ? 'flex items-center justify-between gap-3 py-3 md:block md:space-y-1 md:py-0' : 'space-y-1',
-            !showRequireMention && 'md:max-w-[40%]',
-          )}
-        >
-          <label className={responsiveRowLabelClass}>{t('channelList.workingDirectory')}</label>
-          {hasStoredBot ? (
-            <div className="text-[13px] text-muted md:flex md:h-9 md:items-center">
-              {t('channelList.followsBot')}
-            </div>
-          ) : (
-            <div className="flex gap-1.5">
-              <BlurInput
-                type="text"
-                placeholder={globalConfig?.runtime?.default_cwd || t('channelList.useGlobalDefault')}
-                value={value.custom_cwd ?? ''}
-                onCommit={(v) => onChange({ custom_cwd: v })}
-                className="flex-1 font-mono text-[12px]"
-              />
-              <button
-                type="button"
-                onClick={onBrowseDirectory}
-                title={t('directoryBrowser.title')}
-                className="shrink-0 rounded-lg border border-edge bg-field px-2 py-2 text-muted transition-colors hover:border-cyan/40 hover:bg-field-hover hover:text-foreground active:bg-field-hover"
-              >
-                <FolderOpen size={14} />
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Require @mention (channels and topics only). When unset (null), reflects
-            the platform group default; toggling writes an explicit boolean. */}
+        {/* Right column: Who can talk to it (channels and topics only) */}
         {showRequireMention && (
-          <div
-            className={clsx(
-              hasStoredBot ? 'flex items-center justify-between gap-3 py-3 md:block md:space-y-1 md:py-0' : 'space-y-1',
-            )}
-          >
-            <label className={responsiveRowLabelClass}>{t('channelList.requireMention')}</label>
-            <div className={clsx(hasStoredBot ? 'flex items-center md:h-9' : 'flex h-9 items-center')}>
-              <ToggleSwitch
-                enabled={effectiveRequireMention}
-                disabled={readOnly}
+          <section className="md:pl-10">
+            <h4 className="pb-1 text-scope-meta font-semibold tracking-wide text-muted">
+              {t('channelList.whoCanTalk')}
+            </h4>
+            <div className="divide-y divide-border/60">
+              {/* Require @mention: when unset (null), reflects the platform group default;
+                  toggling writes an explicit boolean. */}
+              <PanelRow
                 label={t('channelList.requireMention')}
-                onClick={() => onChange({ require_mention: !effectiveRequireMention })}
-              />
-            </div>
-          </div>
-        )}
+                hint={t('channelList.requireMentionSubline')}
+              >
+                <ToggleSwitch
+                  enabled={effectiveRequireMention}
+                  disabled={readOnly}
+                  label={t('channelList.requireMention')}
+                  onClick={() => onChange({ require_mention: !effectiveRequireMention })}
+                />
+              </PanelRow>
 
-        {/* Require bind (channels and topics only): when On, only bound users can
-            reach this scope. Does NOT inherit the platform default at runtime —
-            unset means off. */}
-        {showRequireMention && (
-          <div className={clsx(hasStoredBot ? 'py-3 md:space-y-1 md:py-0' : 'space-y-1')}>
-            <div
-              className={clsx(
-                hasStoredBot
-                  ? 'flex flex-wrap items-center justify-between gap-x-3 gap-y-1 md:flex-col md:items-start md:gap-1'
-                  : 'space-y-1',
-              )}
-            >
-              <label className={responsiveRowLabelClass}>{t('channelList.requireBind')}</label>
-              <div
-                className={clsx(
-                  hasStoredBot ? 'contents md:flex md:h-9 md:items-center md:gap-2.5' : 'flex h-9 items-center gap-2.5',
-                )}
+              {/* Require bind: when On, only bound users can reach this scope.
+                  Does NOT inherit the platform default at runtime — unset means off. */}
+              <PanelRow
+                label={t('channelList.requireBind')}
+                infoPopover={botInfoPopover}
+                hint={
+                  showBindTurnedOnNote ? (
+                    <span className="text-mint-ink">{t('channelList.requireBindEnabledByBot')}</span>
+                  ) : (
+                    t('channelList.requireBindSubline')
+                  )
+                }
               >
                 <ToggleSwitch
                   disabled={readOnly || !canManageAccessMembers}
@@ -530,68 +681,15 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                   label={t('channelList.requireBind')}
                   onClick={() => onChange({ require_bind: !effectiveRequireBind })}
                 />
-                {showBindTurnedOnNote && (
-                  <span className="w-full text-[12px] text-mint-ink md:w-auto">
-                    {t('channelList.requireBindEnabledByBot')}
-                  </span>
-                )}
-              </div>
+              </PanelRow>
             </div>
-          </div>
+          </section>
         )}
       </div>
 
-      {/* 3. Show message types chips: Agent-only (stored value untouched on Bot routes). */}
-      {!hasStoredBot && (
-        <div className="space-y-2">
-          <div className="flex items-center gap-1 text-xs font-medium uppercase text-muted">
-            {t('channelList.showMessageTypes')}
-            <span className="group relative">
-              <HelpCircle size={12} className="cursor-help text-muted/50" />
-              <span className="pointer-events-none absolute bottom-full left-0 z-10 mb-2 w-64 whitespace-normal rounded bg-text px-3 py-2 text-xs font-normal normal-case text-bg opacity-0 shadow-elevation-2 transition-opacity group-hover:opacity-100">
-                {t('channelList.showMessageTypesHint')}
-              </span>
-            </span>
-          </div>
-          <div className="flex flex-wrap gap-2 text-sm">
-            {availableMessageTypes.map((msgType) => {
-              const checked = (value.show_message_types || []).includes(msgType);
-              const label = t(`channelList.messageType.${msgType}`, { defaultValue: `channelList.messageType.${msgType}` });
-              return (
-                <button
-                  key={msgType}
-                  type="button"
-                  aria-pressed={checked}
-                  onClick={() => {
-                    const next = checked
-                      ? (value.show_message_types || []).filter((v) => v !== msgType)
-                      : [...(value.show_message_types || []), msgType];
-                    onChange({ show_message_types: next });
-                  }}
-                  className={clsx(
-                    'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[12px] font-medium transition-colors',
-                    checked
-                      ? 'border-mint/40 bg-mint/15 text-mint-ink'
-                      : 'border-edge bg-field text-muted hover:text-foreground',
-                  )}
-                >
-                  <span
-                    className={clsx(
-                      'size-1.5 rounded-full',
-                      checked ? 'bg-mint shadow-glow-dot-mint' : 'bg-muted/50',
-                    )}
-                  />
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* 4. Custom footer slot — e.g., admin/remove buttons on /users */}
+      {/* Custom footer slot — e.g., remove user action on /users */}
       {footerActions && (
-        <div className="flex items-center justify-end gap-2 border-t border-border/60 pt-3">
+        <div className="mt-2 flex items-center justify-end gap-2 border-t border-border/60 pb-1.5 pt-3">
           {footerActions}
         </div>
       )}

@@ -364,8 +364,8 @@ describe('RoutingConfigPanel Bot binding selector', () => {
         '这个话题里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
     },
   ])(
-    'matches the live-value sentence for $scopeKind with requireBind=$requireBind and requireMention=$requireMention',
-    ({ scopeKind, requireBind, requireMention, expected }) => {
+    'puts the live-value sentence behind the ⓘ popover beside 仅绑定用户 for $scopeKind with requireBind=$requireBind and requireMention=$requireMention',
+    async ({ scopeKind, requireBind, requireMention, expected }) => {
       render(
         wrap(
           <RoutingConfigPanel
@@ -386,18 +386,35 @@ describe('RoutingConfigPanel Bot binding selector', () => {
         ),
       );
 
-      expect(screen.getByText(expected)).toBeTruthy();
-      expect(screen.getByText('跟随伙伴')).toBeTruthy();
+      expect(screen.getByText('谁来回应')).toBeTruthy();
+      expect(screen.getByText('谁能和它说话')).toBeTruthy();
+      expect(screen.getByText('模型和工作目录跟随伙伴')).toBeTruthy();
       expect(screen.queryByText('显示的消息类型')).toBeNull();
+      expect(screen.queryByText(expected)).toBeNull();
       if (requireBind) {
         expect(screen.getByText('绑定伙伴时已打开，可以关')).toBeTruthy();
       } else {
         expect(screen.queryByText('绑定伙伴时已打开，可以关')).toBeNull();
+        expect(screen.getByText('只有绑定过的用户能和它说话')).toBeTruthy();
       }
+
+      // Click ⓘ opens the popover with aria-describedby and the live sentence; Escape closes it.
+      const infoBtn = screen.getByRole('button', { name: '说明' });
+      expect(infoBtn.getAttribute('aria-expanded')).toBe('false');
+      await userEvent.click(infoBtn);
+      expect(infoBtn.getAttribute('aria-expanded')).toBe('true');
+      const describedById = infoBtn.getAttribute('aria-describedby');
+      expect(describedById).toBeTruthy();
+      expect(document.getElementById(describedById!)?.textContent).toBe(expected);
+      expect(screen.getByText(expected)).toBeTruthy();
+
+      await userEvent.keyboard('{Escape}');
+      expect(infoBtn.getAttribute('aria-expanded')).toBe('false');
+      expect(screen.queryByText(expected)).toBeNull();
     },
   );
 
-  it('shows the DM sentences for admin and non-admin bound users with no 仅绑定用户 or 需要 @提及 switches', () => {
+  it('shows the DM sentences behind ⓘ on the 伙伴 row with no 仅绑定用户 or 需要 @提及 switches', async () => {
     const { rerender } = render(
       wrap(
         <RoutingConfigPanel
@@ -412,11 +429,17 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       ),
     );
 
-    expect(screen.getByText('Alex Liu 的私聊会进阿橙的同一个对话；这位管理员会被当作你本人。')).toBeTruthy();
+    expect(screen.getByText('谁来回应')).toBeTruthy();
+    expect(screen.queryByText('谁能和它说话')).toBeNull();
     expect(screen.queryByRole('switch')).toBeNull();
     expect(screen.queryByText('仅绑定用户')).toBeNull();
     expect(screen.queryByText('需要 @提及')).toBeNull();
     expect(screen.queryByText('显示的消息类型')).toBeNull();
+
+    const infoBtn = screen.getByRole('button', { name: '说明' });
+    await userEvent.click(infoBtn);
+    expect(screen.getByText('Alex Liu 的私聊会进阿橙的同一个对话；这位管理员会被当作你本人。')).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
 
     rerender(
       wrap(
@@ -432,6 +455,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       ),
     );
 
+    await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText('Marc Lin 的私聊会进阿橙的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。'),
     ).toBeTruthy();
@@ -456,11 +480,13 @@ describe('RoutingConfigPanel Bot binding selector', () => {
         />,
       ),
     );
+    await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
         '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
       ),
     ).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
 
     await testI18n.changeLanguage('en');
     rerender(
@@ -482,9 +508,12 @@ describe('RoutingConfigPanel Bot binding selector', () => {
         />,
       ),
     );
+    expect(screen.getByText('Who responds')).toBeTruthy();
+    expect(screen.getByText('Who can talk to it')).toBeTruthy();
     expect(screen.getByText('Bind to')).toBeTruthy();
-    expect(screen.getByText('Follows the Bot')).toBeTruthy();
+    expect(screen.getByText('Model and working directory follow the Bot')).toBeTruthy();
     expect(screen.getByText('Turned on when you bind a Bot; you can turn it off')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: 'Details' }));
     expect(
       screen.getByText(
         "Messages from bound users who @mention 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else it will help, but it won't use your credentials for them or repeat what you said elsewhere.",
@@ -492,7 +521,39 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     ).toBeTruthy();
   });
 
-  it('shows archived Bots as 已归档 (never as an Agent) for both owner and member', async () => {
+  it('keeps the Bot name untruncated on its own line and truncates only the description in the Bot picker', async () => {
+    render(
+      wrap(
+        <RoutingConfigPanel
+          value={baseValue({
+            require_bind: true,
+            routing: { bot_handle: 'research', agent_name: null },
+            bot_available: true,
+          })}
+          onChange={vi.fn()}
+          onBrowseDirectory={vi.fn()}
+          globalConfig={{}}
+          showRequireMention
+          inheritsFromKey="slack"
+        />,
+      ),
+    );
+
+    const triggerName = screen.getByText('市场研究员');
+    const triggerRole = screen.getByText('竞品与市场动态');
+    expect(triggerName.className).not.toContain('truncate');
+    expect(triggerRole.className).toContain('truncate');
+
+    await userEvent.click(triggerName.closest('button') as HTMLButtonElement);
+    const listbox = screen.getByRole('listbox');
+    const option = within(listbox).getByRole('option', { name: /市场研究员/ });
+    const optionName = within(option).getByText('市场研究员');
+    const optionRole = within(option).getByText('竞品与市场动态');
+    expect(optionName.className).not.toContain('truncate');
+    expect(optionRole.className).toContain('line-clamp-2');
+  });
+
+  it('shows archived Bots as 已归档 (never as an Agent) for both owner and member with no ⓘ popover', async () => {
     const onChange = vi.fn();
     const archivedValue = baseValue({
       require_bind: true,
@@ -518,6 +579,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     expect(screen.getByText('ledger')).toBeTruthy();
     expect(screen.getByText('已归档')).toBeTruthy();
     expect(screen.getByText('这个伙伴已归档，这里的消息不会送达。换一个伙伴，或改回 Agent。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '说明' })).toBeNull();
     expect(screen.queryByTestId('agent-route-picker')).toBeNull();
 
     // Owner can switch an archived Bot room back to Agent.
@@ -694,23 +756,27 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
       expected_bot_handle: null,
     });
 
-    // Server turned 仅绑定用户 on in the same write; note and bound-users sentence appear, collapsed row shows 阿橙.
+    // Server turned 仅绑定用户 on in the same write; note and bound-users sentence (behind ⓘ) appear.
     expect(await screen.findByText('绑定伙伴时已打开，可以关')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
         '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
       ),
     ).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
 
-    // User turns 仅绑定用户 off: note disappears and sentence switches to 任何人.
+    // User turns 仅绑定用户 off: note disappears and sentence behind ⓘ switches to 任何人.
     await userEvent.click(screen.getByRole('switch', { name: '仅绑定用户' }));
     await waitFor(() => expect(api.patchScopeSettings).toHaveBeenCalledTimes(2));
     expect(screen.queryByText('绑定伙伴时已打开，可以关')).toBeNull();
+    await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
         '这个群里任何人 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
       ),
     ).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
 
     // 409 conflict: shows the conflict toast and reloads server state (产品经理).
     stored = {
@@ -862,7 +928,9 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
       expected_bot_handle: null,
     });
 
-    expect(await screen.findByText('Alex Liu 的私聊会进阿橙的同一个对话；这位管理员会被当作你本人。')).toBeTruthy();
+    await userEvent.click(await screen.findByRole('button', { name: '说明' }));
+    expect(screen.getByText('Alex Liu 的私聊会进阿橙的同一个对话；这位管理员会被当作你本人。')).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
     expect(screen.queryByText('仅绑定用户')).toBeNull();
     expect(screen.queryByText('绑定伙伴时已打开，可以关')).toBeNull();
 
@@ -948,11 +1016,13 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
       expected_bot_handle: null,
     });
     expect(await screen.findByText('绑定伙伴时已打开，可以关')).toBeTruthy();
+    await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
         '绑定用户在这个话题里 @ 市场研究员的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
       ),
     ).toBeTruthy();
+    await userEvent.keyboard('{Escape}');
 
     // 409 conflict on topic shows topic conflict toast.
     api.patchScopeSettings.mockRejectedValueOnce(new ApiError('conflict', 409, 'settings_conflict'));
@@ -1002,7 +1072,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     // Room opens with main Bot + 仅绑定用户 ON + note.
     expect(await screen.findByText('绑定伙伴时已打开，可以关')).toBeTruthy();
     expect(screen.getByRole('radio', { name: '伙伴' }).getAttribute('aria-checked')).toBe('true');
-    expect(screen.getByText('跟随伙伴')).toBeTruthy();
+    expect(screen.getByText('模型和工作目录跟随伙伴')).toBeTruthy();
 
     unmount();
 
