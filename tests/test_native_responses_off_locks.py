@@ -93,8 +93,8 @@ async def test_off_ordinary_post_has_master_lock_and_authority_read_counts(tmp_p
             ) as response:
                 assert response.status == 200, (response.status, await response.text())
                 await response.read()
-        # Frozen at the PR merge base with this same synthetic engine + HTTP exchange.
-        assert dict(counts) == dict(registry=12, mutation=4, routing=2, transport=1, config=8, revocations=2)
+        # Settlement now reuses the admitted snapshot, eliminating one config read.
+        assert dict(counts) == dict(registry=12, mutation=4, routing=2, transport=1, config=7, revocations=2)
     finally:
         await gateway.close()
         await asyncio.to_thread(supervisor.stop)

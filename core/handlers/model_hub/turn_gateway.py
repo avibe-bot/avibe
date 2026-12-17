@@ -1513,7 +1513,7 @@ class ModelHubTurnGateway:
             # write: cancellation here still settles and meters this handle.
             await self.service._observe_handle_recovery(
                 resolved.source_id, resolved.settlement_generation, resolved.handle,
-                backend=resolved.backend, model_id=resolved.requested_model_id,
+                backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
             )
         return await self._through_committed_stream(
             execution,

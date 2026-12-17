@@ -1478,12 +1478,15 @@ class ModelHubRuntimeRouter:
                 except ModelHubError:
                     # Native launch is independent; the durable journal retries later.
                     pass
+            retry_state = source.state_for(description.target_model)
             launch = replace(
                 description,
-                settlement_generation=self.service._reserve_settlement_generation(source.id, source=source),
+                settlement_generation=self.service._reserve_settlement_generation(
+                    source.id, source=source, model_id=description.target_model,
+                ),
                 # Selection already checked the deadline; hold the exact pause the
                 # native request can clear. This is not part of client reuse.
-                native_retry_state=source.state if source.state.status == "cooldown" else None,
+                native_retry_state=retry_state if retry_state.status == "cooldown" else None,
             )
             if self.turn_gateway is not None:
                 self.turn_gateway.correlation.begin_native_attempt(
@@ -1650,7 +1653,7 @@ class ModelHubRuntimeRouter:
             return
         await self.service.record_native_recovery(
             launch.source_id, launch.native_retry_state, launch.settlement_generation,
-            backend=cast(EventAgent, launch.backend), model_id=launch.requested_model,
+            backend=cast(EventAgent, launch.backend), model_id=launch.requested_model, target_model_id=launch.target_model,
         )
 
     async def record_native_failure(
@@ -1717,7 +1720,7 @@ class ModelHubRuntimeRouter:
             source,
             decision,
             backend=launch.backend,
-            model_id=launch.requested_model,
+            model_id=launch.requested_model, target_model_id=launch.target_model,
             settlement_generation=launch.settlement_generation,
         )
         setattr(context, _CONTEXT_FAILURE_RECORDED_ATTR, True)

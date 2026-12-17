@@ -230,8 +230,9 @@ class NativeGateway:
         if config.agents["vibey"].mode != "hub":
             return NativeRefusal.MODE
         recovery = service.recovery.annotations(config)
-        if service.recovery.owns_claim(route.source, generation) and route.source in recovery:
-            recovery[route.source] = replace(recovery[route.source], in_flight=False)
+        key = route.source, route.model
+        if service.recovery.owns_claim(*key, generation) and key in recovery:
+            recovery[key] = replace(recovery[key], in_flight=False)
         prepared = self.gateway.correlation.prepared_gateway_route(backend="vibey", token=token)
         plan = resolve_model_hub_turn(
             config, "vibey", requested, now=service.now(), supply_channel="hub", live_recovery=recovery,
@@ -473,10 +474,10 @@ class NativeGateway:
                     release_transport = adapter._acquire_transport(lease)  # idempotent on every exit
                     owned.callback(release_transport)
                     lease.abort = lambda: self.pool.invalidate(binding.session)
-                    gen = service._reserve_settlement_generation(source.id, source=source)
-                    if not service.recovery.claim(source, gen):
+                    gen = service._reserve_settlement_generation(source.id, source=source, model_id=binding.model)
+                    if not service.recovery.claim(source, binding.model, gen):
                         raise NotSent
-                    owned.callback(service.recovery.release, source.id, gen)
+                    owned.callback(service.recovery.release, source.id, binding.model, gen)
                 if work.ready is None:
                     work.bind_ready(await wire.negotiate(work, await wire.dial(route), route))
                 event_id = await wire.submit(work, body, work.ready, parent, before_write)
@@ -513,8 +514,10 @@ class NativeGateway:
             finally:
                 if work is not None and work.attempted:
                     committed = disposition["disposition"] == "committed"
-                    if committed and service.recovery.owns_claim(binding.source, gen):
-                        service.recovery.succeeded(source)
+                    if committed and service.recovery.owns_claim(binding.source, binding.model, gen):
+                        await service._record_recovery_success(
+                            binding.source, gen, backend="vibey", model_id=grant.requested, target_model_id=binding.model,
+                        )
                     if received or disposition["disposition"] == "unknown":
                         # A terminal post-write failure is never another native create capability.
                         self._revoke(grant)
@@ -542,7 +545,7 @@ class NativeGateway:
                         decision = await service._classify_source_outcome(source, outcome, inventory_member=listed)
                         if decision.reason is not None:
                             await service._settle_fallback_source(
-                                source, decision, backend="vibey", model_id=binding.model,
+                                source, decision, backend="vibey", model_id=grant.requested, target_model_id=binding.model,
                                 settlement_generation=gen, outcome=outcome,
                             )
                         terminal.finish_attempt(outcome=outcome, decision=replace(decision, action="surface"))

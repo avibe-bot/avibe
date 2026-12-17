@@ -81,7 +81,8 @@ class ExactHopInspection:
         return (
             self.source is not None and self.supply_eligible
             and not self.structural_blocker
-            and self.source.state.status not in {"needs_action", "error"}
+            and self.model_id is not None
+            and self.source.state_for(self.model_id).status not in {"needs_action", "error"}
             and (self.backoff or self.cooldown or self.recovery == "in_flight")
         )
 
@@ -468,7 +469,7 @@ def inspect_exact_hop(
     now: datetime | None = None,
     unavailable_source_ids: frozenset[str] = frozenset(),
     supply_channel: Literal["hub"] | None = None,
-    live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
+    live_recovery: Mapping[tuple[str, str], SourceRecoveryAnnotation] | None = None,
 ) -> ExactHopInspection:
     """Inspect one exact hop without matching, substituting, or reordering it."""
 
@@ -515,8 +516,9 @@ def inspect_exact_hop(
         source_supports_passthrough(source) and not source_model_retired(source, hop.model_id)
     )
     supply_eligible = configuration_eligible and model_supported and channel_eligible
+    state = source.state_for(hop.model_id)
     runnable = supply_eligible and source_runnable(
-        source,
+        source if state is source.state else replace(source, state=state),
         now=now,
         unavailable_source_ids=unavailable_source_ids,
         model_supported=model_supported,
@@ -529,19 +531,19 @@ def inspect_exact_hop(
     elif source.id in unavailable_source_ids:
         reason = "native_cli_unavailable"
         structural_blocker = True
-    elif source.state.status in {"needs_action", "error"}:
-        reason = source.state.detail_key
-    annotation = (live_recovery or {}).get(source.id) if source.supply_channel == "hub" else None
+    elif state.status in {"needs_action", "error"}:
+        reason = state.detail_key
+    annotation = (live_recovery or {}).get((source.id, hop.model_id)) if source.supply_channel == "hub" else None
     backoff = False
     recovery = None
-    cooldown = source.state.status == "cooldown"
+    cooldown = state.status == "cooldown"
     cooldown_reason = None
-    retry_at = source.state.retry_at if source.state.status == "cooldown" else None
-    if annotation is not None and supply_eligible and source.state.status not in {"needs_action", "error"}:
+    retry_at = state.retry_at if cooldown else None
+    if annotation is not None and supply_eligible and state.status not in {"needs_action", "error"}:
         if not structural_blocker:
             retired = (
                 cooldown and annotation.retired_cooldown is not None
-                and annotation.retired_cooldown == (source.state.retry_at, source.state.detail_key)
+                and annotation.retired_cooldown == (state.retry_at, state.detail_key)
             )
             if retired:
                 cooldown = False
@@ -612,7 +614,7 @@ def resolve_model_hub_turn(
     reasoning_effort: str | None = None,
     excluded_runnable_sources: frozenset[str] = frozenset(),
     excluded_runnable_hops: frozenset[tuple[str, str]] = frozenset(),
-    live_recovery: Mapping[str, SourceRecoveryAnnotation] | None = None,
+    live_recovery: Mapping[tuple[str, str], SourceRecoveryAnnotation] | None = None,
 ) -> ModelHubTurnResolution:
     """Annotate the effective route without changing its membership or tier."""
 
@@ -718,9 +720,10 @@ def resolve_model_hub_turn(
         )
     )
     recoverable = tuple(
-        source.id
-        for source in matching_sources
-        if source.state.status == "cooldown" and source_retry_ready(source, now)
+        hop.source.id
+        for hop in matching_inspections
+        if hop.source is not None and hop.model_id is not None
+        and source_retry_ready(replace(hop.source, state=hop.source.state_for(hop.model_id)), now)
     )
     first_inspection = runnable_inspections[0] if runnable_inspections else None
     target_model = (
@@ -769,7 +772,8 @@ def resolve_model_hub_turn(
                 hop for hop in inspected_hops
                 if supply_channel is None or hop.source is None
                 or hop.source.supply_channel == supply_channel
-                or hop.structural_blocker or hop.source.state.status in {"needs_action", "error"}
+                or hop.structural_blocker
+                or (hop.model_id is not None and hop.source.state_for(hop.model_id).status in {"needs_action", "error"})
             ),
             now=now,
             unavailable_source_ids=unavailable_source_ids,

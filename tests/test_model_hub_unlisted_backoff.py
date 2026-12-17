@@ -121,7 +121,7 @@ def test_listed_server_error_still_retries_and_changes_shared_health(tmp_path):
         assert raised.value.code == RECOVERY_EXHAUSTED_CODE
         assert clock.delays == [30, 60]
         assert len(service.adapter.invocations) == 3
-        assert service.store.config.sources[0].state.status == "cooldown"
+        assert service.store.config.sources[0].state_for("shared-model").status == "cooldown"
         assert service.recovery.annotations(service.store.load())
     asyncio.run(run())
 
@@ -148,7 +148,7 @@ def test_inventory_membership_is_frozen_at_admission(tmp_path, initially_listed)
         with pytest.raises(ModelHubError) as raised:
             await service.resolve(backend="codex", model_id=MODEL, request={})
         assert service.adapter.invocations == [(SOURCE, MODEL, "codex")]
-        assert service.store.config.sources[0].state.status == ("cooldown" if initially_listed else "standby")
+        assert service.store.config.sources[0].state_for(MODEL).status == ("cooldown" if initially_listed else "standby")
         assert (raised.value.code == "upstream_request_invalid") is not initially_listed
         assert clock.delays == []
     asyncio.run(run())
@@ -165,7 +165,7 @@ def test_unlisted_target_preserves_named_credential_and_limit_policies(tmp_path,
         with pytest.raises(ModelHubError):
             await service.resolve(backend="codex", model_id=MODEL, request={})
         assert service.adapter.invocations == [(SOURCE, MODEL, "codex")]
-        assert service.store.config.sources[0].state.status == expected
+        assert service.store.config.sources[0].state_for(MODEL).status == expected
     asyncio.run(run())
 
 
@@ -190,7 +190,7 @@ def test_consumed_stream_failure_keeps_admitted_inventory_scope(tmp_path, ending
         assert settlement.decision.action == "surface"
         assert settlement.decision.reason == ("server_error" if listed else None)
         assert len(service.adapter.invocations) == 1 and clock.delays == []
-        assert service.store.config.sources[0].state.status == ("cooldown" if listed else "standby")
+        assert service.store.config.sources[0].state_for(MODEL).status == ("cooldown" if listed else "standby")
         assert not service._mutation_lock.locked()
     asyncio.run(run())
 
@@ -201,7 +201,7 @@ def test_manual_unlisted_probe_cannot_cool_source(tmp_path):
     result = asyncio.run(service.probe_agent("codex", MODEL))
     assert result["reachable"] is False
     assert service.adapter.invocations == [(SOURCE, MODEL, "codex")]
-    assert service.store.config.sources[0].state.status == "standby"
+    assert service.store.config.sources[0].state_for(MODEL).status == "standby"
     assert clock.delays == [] and service.recovery.annotations(service.store.load()) == {}
     assert service.events.list(limit=10) == []
 
@@ -210,7 +210,7 @@ def test_unlisted_refusal_releases_half_open_owner_without_replacing_prior_failu
     """MH-RETRY-UNLISTED-001: the refusal frees a half-open slot and leaves the prior Source failure as it was."""
     async def run():
         service, clock = unlisted_service(tmp_path, outcomes=[refusal()])
-        await fail(service, service.store.load().sources[0], "server_error")
+        await fail(service, service.store.load().sources[0], "server_error", model_id=MODEL)
         clock.advance(30)
         before = copy.deepcopy(service.store.load().sources[0].to_payload())
         events_before = service.events.list(limit=10)
@@ -220,6 +220,6 @@ def test_unlisted_refusal_releases_half_open_owner_without_replacing_prior_failu
         assert service.adapter.invocations == [(SOURCE, MODEL, "codex")]
         assert service.store.load().sources[0].to_payload() == before
         assert service.events.list(limit=10) == events_before
-        assert not service.recovery.annotations(service.store.load())[SOURCE].in_flight
+        assert not service.recovery.annotations(service.store.load())[SOURCE, MODEL].in_flight
         assert clock.delays == []
     asyncio.run(run())

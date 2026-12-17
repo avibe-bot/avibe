@@ -195,6 +195,8 @@ def exact_hop_blockers(
                 reason = "network" if inspection.backoff else "cooldown"
             elif inspection.cooldown:
                 reason = "cooldown"
+            elif inspection.reason in SOURCE_DETAIL_EVENT_REASONS:
+                reason = SOURCE_DETAIL_EVENT_REASONS[inspection.reason]
             elif inspection.source.state.detail_key is not None:
                 reason = SOURCE_DETAIL_EVENT_REASONS.get(
                     inspection.source.state.detail_key,
@@ -687,7 +689,7 @@ def turn_supply_facts(
             reason = (
                 inspection.cooldown_reason
                 if inspection.cooldown_reason in EVENT_REASON_AUTHORITY
-                else SOURCE_DETAIL_EVENT_REASONS.get(source.state.detail_key or "", reason)
+                else SOURCE_DETAIL_EVENT_REASONS.get(inspection.reason or source.state.detail_key or "", reason)
             )
         if reason not in EVENT_REASON_AUTHORITY:
             continue

@@ -439,14 +439,14 @@ async def test_half_open_native_probe_continues_but_other_session_cannot_share_i
         recovery = hub.service.recovery
         source = hub.service.store.load().sources[0]
         now = recovery.monotonic()
-        _, recorded = recovery.failed(source, "network", generation=0)
+        _, recorded = recovery.failed(source, "network", model_id=source.models[0].id, generation=0)
         assert recorded
         monkeypatch.setattr(recovery, "monotonic", lambda: now + 3600)
         submit = wire.submit
         refused = []
 
         async def check_other(*args, **kwargs):
-            assert recovery.annotations(hub.service.store.load())[source.id].in_flight
+            assert recovery.annotations(hub.service.store.load())[source.id, source.models[0].id].in_flight
             refused.extend(await exchange(client, second))
             return await submit(*args, **kwargs)
 
@@ -456,7 +456,7 @@ async def test_half_open_native_probe_continues_but_other_session_cannot_share_i
         assert len(refused) == 1
         assert_http_handback(refused[0])
         assert len(hub.frames) == len(hub.sockets) == 1
-        assert source.id not in recovery.annotations(hub.service.store.load())
+        assert (source.id, source.models[0].id) not in recovery.annotations(hub.service.store.load())
 
 
 @pytest.mark.asyncio

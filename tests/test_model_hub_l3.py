@@ -3215,7 +3215,7 @@ def test_gateway_cooldown_uses_one_cancellable_recovery_window(
                                     detail_key="models.source.needs_action.credential_revoked",
                                 )
                             elif ending == "extend_recover":
-                                service.store.config.sources[0].state.retry_at = (
+                                service.store.config.sources[0].state_for("shared-model").retry_at = (
                                     NOW + timedelta(seconds=60)
                                 ).isoformat().replace("+00:00", "Z")
                             release.set()
@@ -4062,7 +4062,7 @@ def test_streamed_auth_settlement_uses_exact_credential_capability(
         else:
             assert settlement.decision.reason == "credential_revoked"
             assert settlement.turn_outcome is not None
-            assert persisted.state.status == "needs_action"
+            assert persisted.state_for("shared-model").status == "needs_action"
         assert service.adapter.capability_queries == [source.credential_ref]
         record_attempt.assert_called_once()
 
@@ -4328,7 +4328,7 @@ def test_gateway_close_barrier_preserves_terminal_error_seen_on_failed_write(
         call = service.settle_handle_outcome.await_args
         assert call.kwargs["termination_origin"] == "upstream_terminal"
         assert call.args[1] is outcome
-        assert service.store.load().sources[0].state.status == "cooldown"
+        assert service.store.load().sources[0].state_for("shared-model").status == "cooldown"
 
     asyncio.run(exercise())
 
@@ -4591,7 +4591,7 @@ def test_resolver_settles_a_bodyless_attempt_that_beats_cancellation(
         assert metered["token_reports"] == 1
         assert metered["input_tokens"] == 321
         assert metered["output_tokens"] == 7
-        assert service.store.load().sources[0].state.status == "cooldown"
+        assert service.store.load().sources[0].state_for("shared-model").status == "cooldown"
         assert [event["reason"] for event in service.events.list()] == ["rate_limited"]
 
     asyncio.run(exercise())
@@ -4754,7 +4754,7 @@ def test_gateway_repeated_cancellation_drains_settlement_before_reraise(
         assert record is not None
         if blocked_phase == "service_transition":
             assert record["outcome"] == "failed_terminal"
-            assert service.store.load().sources[0].state.status == "cooldown"
+            assert service.store.load().sources[0].state_for("shared-model").status == "cooldown"
             assert [event["reason"] for event in service.events.list()] == [
                 "rate_limited"
             ]
@@ -5017,7 +5017,7 @@ def test_shared_source_transition_event_is_emitted_once_for_concurrent_turns(
         )
 
         assert all(record_attempt.call_count == 1 for record_attempt in record_attempts)
-        assert service.store.load().sources[0].state.status == "cooldown"
+        assert service.store.load().sources[0].state_for("shared-model").status == "cooldown"
         assert [event["reason"] for event in service.events.list()] == [
             "rate_limited"
         ]
@@ -9627,7 +9627,7 @@ def test_probe_401_uses_exact_credential_refresh_capability(tmp_path: Path) -> N
     assert static_probe["error"] == ("models.source.needs_action.credential_revoked")
     assert static_adapter.invocations == [(static_source.id, "shared-model", "claude")]
     assert static_adapter.capability_queries == [static_source.credential_ref]
-    assert static_service.store.load().sources[0].state.detail_key == ("models.source.needs_action.credential_revoked")
+    assert static_service.store.load().sources[0].state_for("shared-model").detail_key == ("models.source.needs_action.credential_revoked")
 
     refreshable_source = _source("src_refreshprobe", "Refreshable")
     refreshable_service = _service(
@@ -9702,7 +9702,7 @@ def test_probe_2xx_native_auth_error_uses_classified_blocker_detail(
     result = asyncio.run(service.probe_agent("claude", model))
 
     assert result["error"] == expected_detail
-    persisted = service.store.load().sources[0].state
+    persisted = service.store.load().sources[0].state_for("shared-model")
     assert persisted.status == "needs_action"
     assert persisted.detail_key == expected_detail
 
@@ -9958,7 +9958,7 @@ def test_source_failure_event_is_single_grain_and_retained(tmp_path: Path) -> No
     assert agents["claude"]["supply_status"] == "interrupted"
     assert agents["codex"]["supply_status"] == "interrupted"
 
-    service.store.config.sources[0].state = ModelHubSourceStateConfig(status="standby")
+    service.store.config.sources[0].model_states.clear()
     recovered_agents = {item["backend"]: item for item in service.list_agents()}
     assert recovered_agents["claude"]["supply_status"] == "ok"
     assert recovered_agents["codex"]["supply_status"] == "ok"
@@ -10078,7 +10078,7 @@ def test_shared_source_cooldown_emits_only_on_state_transition(
             source,
             decision,
             backend="claude",
-            model_id=menu_models["claude"],
+            model_id=menu_models["claude"], target_model_id="shared-model",
             settlement_generation=first_generation,
         )
         repeated_generation = service._reserve_settlement_generation(source.id)
@@ -10086,7 +10086,7 @@ def test_shared_source_cooldown_emits_only_on_state_transition(
             source,
             decision,
             backend="codex",
-            model_id=menu_models["codex"],
+            model_id=menu_models["codex"], target_model_id="shared-model",
             settlement_generation=repeated_generation,
         )
         return first_persisted, repeated_persisted
@@ -10121,18 +10121,18 @@ def test_late_shorter_cooldown_keeps_the_longest_concurrent_deadline(
                     cooldown_seconds=seconds,
                 ),
                 backend=backend,
-                model_id=menu_models[backend],
+                model_id=menu_models[backend], target_model_id="shared-model",
                 settlement_generation=generation,
             )
 
     asyncio.run(cool_in_completion_order())
 
     persisted = service.store.load().sources[0]
-    assert persisted.state.status == "cooldown"
-    assert persisted.state.retry_at == (
+    assert persisted.state_for("shared-model").status == "cooldown"
+    assert persisted.state_for("shared-model").retry_at == (
         NOW + timedelta(seconds=fixture["expected_seconds"])
     ).isoformat()
-    assert persisted.state.detail_key == "models.source.cooldown.quota_exhausted"
+    assert persisted.state_for("shared-model").detail_key == "models.source.cooldown.quota_exhausted"
 
 
 def test_late_transient_settlement_preserves_needs_action_state(
@@ -10155,7 +10155,7 @@ def test_late_transient_settlement_preserves_needs_action_state(
             source,
             ResolutionDecision("fallback", reason="credential_revoked"),
             backend="claude",
-            model_id=menu_models["claude"],
+            model_id=menu_models["claude"], target_model_id="shared-model",
             detail_key="models.source.needs_action.credential_revoked",
             settlement_generation=blocker_generation,
         )
@@ -10164,15 +10164,15 @@ def test_late_transient_settlement_preserves_needs_action_state(
             source,
             transient,
             backend="codex",
-            model_id=menu_models["codex"],
+            model_id=menu_models["codex"], target_model_id="shared-model",
             settlement_generation=transient_generation,
         )
 
     asyncio.run(settle_in_order())
 
     persisted = service.store.load().sources[0]
-    assert persisted.state.status == "needs_action"
-    assert persisted.state.detail_key == "models.source.needs_action.credential_revoked"
+    assert persisted.state_for("shared-model").status == "needs_action"
+    assert persisted.state_for("shared-model").detail_key == "models.source.needs_action.credential_revoked"
 
 
 def test_late_equal_priority_blocker_preserves_the_newer_reason(
@@ -10189,7 +10189,7 @@ def test_late_equal_priority_blocker_preserves_the_newer_reason(
             source,
             ResolutionDecision("fallback", reason="account_banned"),
             backend="claude",
-            model_id=menu_models["claude"],
+            model_id=menu_models["claude"], target_model_id="shared-model",
             detail_key="models.source.needs_action.account_banned",
             settlement_generation=newer_generation,
         )
@@ -10197,7 +10197,7 @@ def test_late_equal_priority_blocker_preserves_the_newer_reason(
             source,
             ResolutionDecision("fallback", reason="credential_expired"),
             backend="codex",
-            model_id=menu_models["codex"],
+            model_id=menu_models["codex"], target_model_id="shared-model",
             detail_key="models.source.needs_action.oauth_expired",
             settlement_generation=older_generation,
         )
@@ -10206,8 +10206,8 @@ def test_late_equal_priority_blocker_preserves_the_newer_reason(
     assert asyncio.run(settle_in_completion_order()) == (True, False)
 
     persisted = service.store.load().sources[0]
-    assert persisted.state.status == "needs_action"
-    assert persisted.state.detail_key == "models.source.needs_action.account_banned"
+    assert persisted.state_for("shared-model").status == "needs_action"
+    assert persisted.state_for("shared-model").detail_key == "models.source.needs_action.account_banned"
 
 
 def test_event_emission_rejects_unknown_source_ids(tmp_path: Path) -> None:
@@ -11522,7 +11522,7 @@ def test_gateway_meters_a_failed_turn_that_upstream_already_billed(
         assert metered["token_reports"] == 1
         assert metered["input_tokens"] == 41
         # The failure keeps its own surface; metering does not replace it.
-        assert service.store.load().sources[0].state.status != "standby"
+        assert service.store.load().sources[0].state_for("shared-model").status != "standby"
 
     asyncio.run(exercise())
 

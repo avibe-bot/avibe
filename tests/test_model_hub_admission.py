@@ -134,7 +134,7 @@ def test_refresh_retry_never_uses_a_removed_exact_target(tmp_path, probe):
     asyncio.run(run())
 
 
-def test_fallback_replans_unattempted_hops_but_keeps_failed_source_excluded(tmp_path):
+def test_fallback_replans_unattempted_hops_but_keeps_failed_pair_excluded(tmp_path):
     async def run():
         first, second = _source("src_failed001", (MODEL,)), _source("src_second001", (MODEL,))
         service, store, adapter = _service(tmp_path, _sparse_config(first, second))
@@ -142,16 +142,16 @@ def test_fallback_replans_unattempted_hops_but_keeps_failed_source_excluded(tmp_
         entered, release = _gate_method(service, "_invoke_admitted", call_number=2)
         task = asyncio.create_task(service.resolve(backend="claude", model_id=MODEL, request={}))
         await asyncio.wait_for(entered.wait(), 2)
-        # A recovered first Source must still not be retried in this turn.
+        # Do not retry an attempted pair, even if it recovered during the replan.
         async with service._mutation_lock:
             previous = store.load()
             updated = service._clone_config(previous)
-            updated.sources[0].state = ModelHubSourceStateConfig(status="standby")
+            updated.sources[0] = updated.sources[0].with_model_state(MODEL, None)
             await service._commit_synced(previous, updated)
         await _save_route(
             service,
             [
-                {"source_id": first.id, "model_id": "retry-first"},
+                {"source_id": first.id, "model_id": MODEL},
                 {"source_id": second.id, "model_id": "new-target"},
             ],
         )

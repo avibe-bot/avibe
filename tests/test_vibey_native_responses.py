@@ -230,7 +230,7 @@ async def test_received_native_error_is_terminal_and_settles_only_future_request
         obs = ThreadObservation('ses_received')
         req = replace(_request('openai_responses'), endpoint=selection_from_hop(hop).endpoint,
                       thread_observation=obs, successful_wires=[])
-        prior_health = hub.service._source(hub.service.store.load(), req.endpoint.source_id).state.status
+        prior_health = hub.service._source(hub.service.store.load(), req.endpoint.source_id).state_for(req.endpoint.model_id).status
         adapter = OpenAIResponsesAdapter(gateway=True)
         try:
             events = await _events(adapter, req, CancelToken())
@@ -243,7 +243,7 @@ async def test_received_native_error_is_terminal_and_settles_only_future_request
         assert obs.attempts[0]['outcome'] == 'upstream_error' and obs.attempts[0]['engine_create_bytes'] is None
         assert 'turn_received' not in hub.gateway._native.launches
         assert not hub.gateway._native.pool._entries and hub.service.adapter._transports_idle.is_set()
-        assert hub.service._source(hub.service.store.load(), req.endpoint.source_id).state.status == (health or prior_health)
+        assert hub.service._source(hub.service.store.load(), req.endpoint.source_id).state_for(req.endpoint.model_id).status == (health or prior_health)
         if health:
             next_hop = await launch(hub, claim(engine, 'ses_after_received', 'turn_after_received'))
             # Another supported API-key Source may try its own fresh root on a later Turn;
@@ -278,7 +278,7 @@ async def test_stop_after_native_text_releases_the_actual_half_open_owner(engine
         source = service.store.load().sources[0]
         recovery = service.recovery
         now = recovery.monotonic()
-        assert recovery.failed(source, "network", generation=0)[1]
+        assert recovery.failed(source, "network", model_id=source.models[0].id, generation=0)[1]
         monkeypatch.setattr(recovery, "monotonic", lambda: now + 3600)
         req = replace(_request("openai_responses"), endpoint=selection_from_hop(hop).endpoint,
                       thread_observation=ThreadObservation(session), successful_wires=[])
@@ -292,7 +292,7 @@ async def test_stop_after_native_text_releases_the_actual_half_open_owner(engine
                     assert event.delta == "already visible" and not cancel.cancelled
                     entry = native.pool._entries[session]
                     owned_tasks.extend((entry.holder, entry.disconnect))
-                    assert service.adapter._engine_admission.leases and recovery.annotations(service.store.load())[source.id].in_flight
+                    assert service.adapter._engine_admission.leases and recovery.annotations(service.store.load())[source.id, source.models[0].id].in_flight
                     cancel.cancel("explicit Stop")
                 terminal = event
             assert isinstance(terminal, ProviderError) and terminal.kind == "aborted" and len(owned_tasks) == 2
@@ -302,7 +302,7 @@ async def test_stop_after_native_text_releases_the_actual_half_open_owner(engine
             assert len(done) == 2 and not pending
             assert session not in native.pending and session not in native.pool._entries
             assert turn not in hub.gateway._turn_requests and service.adapter._transports_idle.is_set()
-            assert not service.adapter._engine_admission.leases and not recovery.annotations(service.store.load())[source.id].in_flight
+            assert not service.adapter._engine_admission.leases and not recovery.annotations(service.store.load())[source.id, source.models[0].id].in_flight
             assert len(hub.frames) == len(req.thread_observation.attempts) == 1 and not req.successful_wires
         finally:
             await adapter.aclose()
@@ -332,7 +332,7 @@ async def test_blocked_create_upload_expires_ambiguous_and_releases_half_open_cl
         source = service.store.load().sources[0]
         recovery = service.recovery
         now = recovery.monotonic()
-        assert recovery.failed(source, "network", generation=0)[1]
+        assert recovery.failed(source, "network", model_id=source.models[0].id, generation=0)[1]
         monkeypatch.setattr(recovery, "monotonic", lambda: now + 3600)
         send = ClientConnection.send
 
@@ -349,14 +349,14 @@ async def test_blocked_create_upload_expires_ambiguous_and_releases_half_open_cl
         pending = asyncio.create_task(exchange(client, hop))
         try:
             await asyncio.wait_for(received.wait(), 2)
-            assert service.adapter._engine_admission.leases and recovery.annotations(service.store.load())[source.id].in_flight
+            assert service.adapter._engine_admission.leases and recovery.annotations(service.store.load())[source.id, source.models[0].id].in_flight
             elapsed += 601
             assert (await asyncio.wait({pending}, timeout=1))[0], "stalled upload still owns the Turn"
             assert await pending == [{"disposition": "unknown"}]
             assert len(hub.frames) == len(hub.sockets) == 1 and not native.pool._entries and not native.pending
             assert turn not in native.launches and turn not in hub.gateway._turn_requests
             assert not service.adapter._engine_admission.leases and service.adapter._transports_idle.is_set()
-            assert not recovery.annotations(service.store.load())[source.id].in_flight
+            assert not recovery.annotations(service.store.load())[source.id, source.models[0].id].in_flight
         finally:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)

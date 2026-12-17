@@ -66,7 +66,7 @@ async def _refused(service) -> None:
 
 
 def _state(service):
-    state = service.store.load().sources[0].state
+    state = service.store.load().sources[0].state_for("shared-model")
     return state.status, state.detail_key
 
 
@@ -144,7 +144,7 @@ def test_refresh_keeps_the_pause_only_while_the_vendor_reports_it(tmp_path, read
 
         service.adapter.subscription_quota = vendor_quota
         await _refused(service)
-        paused_until = service.store.load().sources[0].state.retry_at
+        paused_until = service.store.load().sources[0].state_for("shared-model").retry_at
 
         await service.quota_summary(force=True)
 
@@ -153,7 +153,7 @@ def test_refresh_keeps_the_pause_only_while_the_vendor_reports_it(tmp_path, read
             assert (await _request(service)).outcome.kind is RawOutcomeKind.SUCCESS
             assert len(service.adapter.invocations) == 2
         else:
-            state = service.store.load().sources[0].state
+            state = service.store.load().sources[0].state_for("shared-model")
             assert (state.status, state.detail_key, state.retry_at) == ("cooldown", PAUSED, paused_until)
             await _refused(service)
             assert len(service.adapter.invocations) == 1
@@ -201,7 +201,7 @@ def test_refresh_resumes_every_shape_of_a_quota_pause(tmp_path, shape):
             # What a model listing left behind before it kept the pause, and what
             # an upgraded install can still hold: standby on disk, the deadline live.
             config = service.store.load()
-            config.sources[0].state = ModelHubSourceStateConfig(status="standby")
+            config.sources[0].model_states.clear()
             service.store.save(config)
             await _refused(service)
         assert len(service.adapter.invocations) == 1
