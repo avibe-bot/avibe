@@ -880,6 +880,12 @@ export const VaultsPage: React.FC = () => {
     clearStep();
   }, [canUseVaultSecrets, step, clearStep]);
 
+  useEffect(() => {
+    if (!canManageVaultSecrets || step?.kind !== 'passkey-change') return;
+    setShowSettings(true);
+    clearStep();
+  }, [canManageVaultSecrets, step, clearStep]);
+
   const refresh = useCallback(async (): Promise<VaultSecret[] | null> => {
     let liveSecrets: VaultSecret[] | null = null;
     setLoading(true);

@@ -98,6 +98,22 @@ import {
   type StandardUpgradeSessionBegin,
 } from './vaultStandardUpgradeWire';
 import { parseProtectedHdSealResult, type ProtectedHdSealResult } from './vaultProtectedHd';
+import {
+  PASSKEY_ROTATE_AUTHORIZE_OP,
+  PASSKEY_ROTATE_CANCEL_OP,
+  PASSKEY_ROTATE_CREATE_OP,
+  PASSKEY_ROTATE_OPS,
+  PASSKEY_ROTATE_VERIFY_OP,
+  parsePasskeyRotateAuthorizeResult,
+  parsePasskeyRotateCreateResult,
+  parsePasskeyRotateVerifyResult,
+  type PasskeyRotateAuthorizeContext,
+  type PasskeyRotateAuthorizeResult,
+  type PasskeyRotateCreateResult,
+  type PasskeyRotateSampleRecord,
+  type PasskeyRotateVerifyContext,
+  type PasskeyRotateVerifyResult,
+} from './vaultPasskeyChangeWire';
 
 const CHANNEL = 'avibe.vault.crypto';
 const VERSION = 2;
@@ -122,7 +138,8 @@ type OptionalSandboxOp =
   | typeof STANDARD_REVEAL_OP
   | typeof PROTECTED_HD_OP
   | (typeof STANDARD_UPGRADE_OPS)[number]
-  | (typeof STANDARD_UPGRADE_KEY_OPS)[number];
+  | (typeof STANDARD_UPGRADE_KEY_OPS)[number]
+  | (typeof PASSKEY_ROTATE_OPS)[number];
 /** Protected seed-phrase wallets (contract rev0.7): offered only when the pinned build lists it. */
 export const PROTECTED_HD_OP = 'sealHdWallet' as const;
 // The pinned sandbox's own ceremony deadline (35 minutes, so a person can write the words down
@@ -144,6 +161,9 @@ const PASSKEY_OPS: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp>([
   STANDARD_UPGRADE_AUTHORIZE_OP,
   STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
   STANDARD_UPGRADE_KEY_VERIFY_OP,
+  PASSKEY_ROTATE_AUTHORIZE_OP,
+  PASSKEY_ROTATE_CREATE_OP,
+  PASSKEY_ROTATE_VERIFY_OP,
   PROTECTED_HD_OP,
 ]);
 // Cancels that an in-app failure produces too, so they count toward the same in-a-row rule as a
@@ -175,6 +195,8 @@ const ENDS_WITH_ITS_WINDOW: ReadonlySet<VaultSandboxOp> = new Set<VaultSandboxOp
   STANDARD_UPGRADE_AUTHORIZE_OP,
   STANDARD_UPGRADE_KEY_AUTHORIZE_OP,
   STANDARD_UPGRADE_KEY_VERIFY_OP,
+  PASSKEY_ROTATE_AUTHORIZE_OP,
+  PASSKEY_ROTATE_VERIFY_OP,
 ]);
 // The sandbox window closes itself after a confirmed step, just before its answer reaches this page.
 const WINDOW_CLOSED_GRACE_MS = 3_000;
@@ -1422,6 +1444,93 @@ export class VaultSandboxClient {
     const parsed = parseProtectedHdSealResult(result);
     if (!parsed) throw new VaultSandboxError('protected_hd_result_invalid', 'Sandbox returned an unexpected protected wallet result');
     return parsed;
+  }
+
+  async supportsPasskeyRotate(): Promise<boolean> {
+    for (const op of PASSKEY_ROTATE_OPS) {
+      if (!(await this.supports(op))) return false;
+    }
+    return true;
+  }
+
+  async authorizePasskeyRotate(
+    payload: { context: PasskeyRotateAuthorizeContext; wrapMeta: string },
+    authorizationWindow?: string,
+  ): Promise<PasskeyRotateAuthorizeResult> {
+    if (!(await this.supportsPasskeyRotate())) {
+      throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
+    }
+    const result = await this.request<unknown>(
+      PASSKEY_ROTATE_AUTHORIZE_OP,
+      { context: payload.context, wrapMeta: payload.wrapMeta },
+      { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
+    );
+    const parsed = parsePasskeyRotateAuthorizeResult(result, payload.context);
+    if (!parsed) {
+      throw new VaultSandboxError('passkey_rotate_result_invalid', 'Sandbox returned an unexpected passkey rotation authorization');
+    }
+    return parsed;
+  }
+
+  async createReplacementPasskey(
+    payload: {
+      rotationId: string;
+      serverNonce: string;
+      vaultUserHandle: string;
+      authzRegistrationOptions: Record<string, unknown>;
+    },
+    authorizationWindow?: string,
+  ): Promise<PasskeyRotateCreateResult> {
+    if (!(await this.supportsPasskeyRotate())) {
+      throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
+    }
+    const result = await this.request<unknown>(
+      PASSKEY_ROTATE_CREATE_OP,
+      {
+        rotationId: payload.rotationId,
+        serverNonce: payload.serverNonce,
+        vaultUserHandle: payload.vaultUserHandle,
+        authzRegistrationOptions: payload.authzRegistrationOptions,
+      },
+      { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
+    );
+    const parsed = parsePasskeyRotateCreateResult(result, payload.rotationId);
+    if (!parsed) {
+      throw new VaultSandboxError('passkey_rotate_result_invalid', 'Sandbox returned an unexpected replacement passkey');
+    }
+    return parsed;
+  }
+
+  async verifyReplacementPasskey(
+    payload: {
+      context: PasskeyRotateVerifyContext;
+      stagedNewWrapMeta: string;
+      sampleRecord: PasskeyRotateSampleRecord;
+    },
+    authorizationWindow?: string,
+  ): Promise<PasskeyRotateVerifyResult> {
+    if (!(await this.supportsPasskeyRotate())) {
+      throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
+    }
+    const result = await this.request<unknown>(
+      PASSKEY_ROTATE_VERIFY_OP,
+      {
+        context: payload.context,
+        stagedNewWrapMeta: payload.stagedNewWrapMeta,
+        sampleRecord: payload.sampleRecord,
+      },
+      { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
+    );
+    const parsed = parsePasskeyRotateVerifyResult(result, payload.context);
+    if (!parsed) {
+      throw new VaultSandboxError('passkey_rotate_result_invalid', 'Sandbox returned an unexpected passkey verification proof');
+    }
+    return parsed;
+  }
+
+  async cancelPasskeyRotate(): Promise<void> {
+    if (!(await this.supports(PASSKEY_ROTATE_CANCEL_OP))) return;
+    await this.request<unknown>(PASSKEY_ROTATE_CANCEL_OP, {});
   }
 
   /**

@@ -282,7 +282,7 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
-    expect(await screen.findByText('2 Protected items can only be opened with this passkey.')).toBeTruthy();
+    expect(await screen.findByText('2 Protected items can only be opened or changed with this passkey.')).toBeTruthy();
     expect(screen.getByText(en.vaults.settings.passkey.lostDialog.protectedFactSynced)).toBeTruthy();
     expect(screen.getByText(en.vaults.settings.passkey.lostDialog.protectedFactStandard)).toBeTruthy();
     expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
@@ -359,7 +359,7 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
-    expect(await screen.findByText('2 Protected items can only be opened with this passkey.')).toBeTruthy();
+    expect(await screen.findByText('2 Protected items can only be opened or changed with this passkey.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
@@ -367,6 +367,6 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
 
     expect((await screen.findByRole('alert')).textContent).toBe('settings unavailable');
-    expect(screen.queryByText('2 Protected items can only be opened with this passkey.')).toBeNull();
+    expect(screen.queryByText('2 Protected items can only be opened or changed with this passkey.')).toBeNull();
   });
 });

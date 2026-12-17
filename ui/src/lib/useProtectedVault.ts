@@ -128,6 +128,16 @@ function getVaultLockChannel(): BroadcastChannel | null {
     else if (event.data === 'reset') applyPolicyResetLock();
     // Passkey was reset in another tab: drop the old root, sandbox client, and switch to needs-setup.
     else if (event.data === 'passkey-reset') applyPasskeyResetState();
+    // Passkey was replaced in another tab: drop the old root & sandbox client, sync to the new root (locked).
+    else if (
+      typeof event.data === 'object'
+      && event.data !== null
+      && (event.data as { type?: unknown }).type === 'passkey-changed'
+      && typeof (event.data as { wrapMeta?: unknown }).wrapMeta === 'string'
+      && (event.data as { wrapMeta: string }).wrapMeta.length > 0
+    ) {
+      applyPasskeyChangedLocal((event.data as { wrapMeta: string }).wrapMeta);
+    }
   };
   return vaultLockChannel;
 }
@@ -270,6 +280,37 @@ function applyPasskeyResetState(): void {
 function clearPasskeyResetAllTabs(): void {
   getVaultLockChannel()?.postMessage('passkey-reset');
   applyPasskeyResetState();
+}
+
+// Adopt a newly committed passkey root in this tab: drop the old sandbox client so nothing keeps
+// the replaced credential/VMK cached, update the mirrored root, and stay locked until the user
+// unlocks with the new passkey.
+function applyPasskeyChangedLocal(newWrapMeta: string): void {
+  let normalized: string;
+  try {
+    normalized = baseVmkWrapMeta(newWrapMeta);
+  } catch {
+    normalized = newWrapMeta;
+  }
+  const prevRootEpoch = rootEpoch;
+  writeRoot(normalized);
+  if (rootEpoch === prevRootEpoch) rootEpoch += 1;
+  vaultLockExpiresAt = null;
+  lockEpoch += 1;
+  passkeyResetEpoch += 1;
+  sessionVault.status = 'locked';
+  void getActiveVaultSandboxClient()?.lock().catch(() => undefined);
+  dropSandboxClient();
+  notifyVaultLockChange();
+}
+
+/**
+ * Sync this tab and every sibling tab to the newly committed Vault passkey root: drops any cached
+ * old root & sandbox client, switches to `locked`, and broadcasts `{ type: 'passkey-changed', wrapMeta }`.
+ */
+export function applyPasskeyChangedState(newWrapMeta: string): void {
+  getVaultLockChannel()?.postMessage({ type: 'passkey-changed', wrapMeta: newWrapMeta });
+  applyPasskeyChangedLocal(newWrapMeta);
 }
 
 // Root identity as the server's durable root and the sandbox's `reusableRootIdentity` see it: a
