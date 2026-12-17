@@ -1329,8 +1329,8 @@ class _BackgroundFailureNoticeMixin:
                 > tuple_(str(after[0]), str(after[1]), str(after[2]))
             )
         stmt = stmt.limit(max(1, limit))
-        with self.engine.connect() as conn:
-            for row in conn.execute(stmt).mappings():
+        with self.engine.connect() as conn, conn.execute(stmt) as result:
+            for row in result.mappings():
                 notice = bg._json_loads(row["metadata_json"], {})
                 notice = notice.get(OWED_FAILURE_NOTICE_KEY) if isinstance(notice, dict) else None
                 # The same predicate the delivery pass re-checks before it claims, so

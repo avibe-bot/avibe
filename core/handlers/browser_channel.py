@@ -663,9 +663,9 @@ def _has_accepted_reply(
              .where(row.id.in_(delivery_ids), row.session_id == session_id,
                     row.turn_id == turn_id, row.turn_role == role, row.state == "accepted",
                     turn.session_id == session_id, turn.state == "active"))
-    with devices._preflight_read() as db:
+    with devices._preflight_read() as db, db.execute(query) as result:
         return any(_qualifying_reply(db, dict(candidate), admission, wait)
-                   for candidate in db.execute(query).mappings())
+                   for candidate in result.mappings())
 
 
 def _qualifying_reply(db, row, admission, wait):

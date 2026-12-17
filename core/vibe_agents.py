@@ -1485,18 +1485,18 @@ class VibeAgentStore:
 
     @staticmethod
     def _legacy_archive_for_original_name(conn: Any, normalized_name: str) -> Optional[VibeAgent]:
-        rows = conn.execute(
+        with conn.execute(
             select(agents)
             .where(agents.c.archived_at.is_not(None))
             .order_by(agents.c.updated_at.desc())
-        ).mappings()
-        for row in rows:
-            agent = VibeAgentStore._from_row(row)
-            if not agent.name.startswith(LEGACY_ARCHIVED_AGENT_NAME_PREFIX):
-                continue
-            original_name = archived_agent_original_name(agent)
-            if original_name and normalize_agent_name(original_name) == normalized_name:
-                return agent
+        ) as result:
+            for row in result.mappings():
+                agent = VibeAgentStore._from_row(row)
+                if not agent.name.startswith(LEGACY_ARCHIVED_AGENT_NAME_PREFIX):
+                    continue
+                original_name = archived_agent_original_name(agent)
+                if original_name and normalize_agent_name(original_name) == normalized_name:
+                    return agent
         return None
 
     def _compact_legacy_archive(

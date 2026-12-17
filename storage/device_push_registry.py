@@ -46,11 +46,12 @@ def exact_native_target(conn, binding, subject, logical_id):
     stmt = select(push.c.endpoint, push.c.user_key).select_from(push.join(links, _proven(binding))).where(
         links.c.subject == subject, links.c.device_id == logical_id, push.c.enabled == 1,
     ).order_by(push.c.updated_at.desc(), push.c.id)
-    for endpoint, user_key in conn.execute(stmt):
-        if is_native_relay_subscription({'endpoint': endpoint}):
-            sub = web_push_service.get_deliverable_by_endpoint(conn, endpoint=endpoint, user_key=user_key)
-            if sub is not None:
-                return sub
+    with conn.execute(stmt) as targets:
+        for endpoint, user_key in targets:
+            if is_native_relay_subscription({'endpoint': endpoint}):
+                sub = web_push_service.get_deliverable_by_endpoint(conn, endpoint=endpoint, user_key=user_key)
+                if sub is not None:
+                    return sub
     return None
 
 

@@ -48,7 +48,7 @@ def all_eligible_off(conn, operation, now):
             .where(state_meta.c.key == literal(REVOKED_BROWSER_SESSION_KEY_PREFIX) + sessions.c.session_id)
             .exists(),
         )
-    )
+    ).all()
     found = False
     for subject, raw, enabled in candidates:
         if not raw:

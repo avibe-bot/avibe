@@ -2531,13 +2531,14 @@ def outage_trial_slots(conn: Connection, route: tuple[str, str], *, verified: bo
 
 def outage_episode_has_live_trial(conn: Connection, episode: str) -> bool:
     """Verified release can have more than one active owner; the route slot isn't an inventory."""
-    rows = conn.execute(select(session_turns.c.id, message_deliveries.c.delivery_history_json).join(
+    # A short-circuited result can pin a WAL snapshot even after pool check-in.
+    with conn.execute(select(session_turns.c.id, message_deliveries.c.delivery_history_json).join(
         message_deliveries, message_deliveries.c.id == session_turns.c.initial_delivery_id,
     ).where(
         text(f"session_turns.{_LIVE_TURN_INDEX_PREDICATE}"),
         message_deliveries.c.delivery_history_json.contains(episode),
-    )).mappings()
-    return any((outage_trial_claim(dict(row), row["id"]) or {}).get("episode") == episode for row in rows)
+    )) as result:
+        return any((outage_trial_claim(dict(row), row["id"]) or {}).get("episode") == episode for row in result.mappings())
 
 
 def outage_route_state(conn: Connection, route: tuple[str, str]) -> dict[str, Any]:
@@ -2609,18 +2610,19 @@ def outage_episode_busy(
     # may disregard a retained sibling that cannot advance without new input.
     c = message_deliveries.c
     query = _outage_hold_query(route).with_only_columns(c.id, c.session_id, c.delivery_history_json)
-    for mapping in conn.execute(query).mappings():
-        row = dict(mapping)
-        carry = current_parked_carry(row) or {}
-        # Keep the summary's original episode match. For success, also
-        # count a legacy carry whose route was inferred without an episode.
-        owner = carry.get("outage_episode", episode)
-        if not for_summary and owner is None:
-            owner = episode
-        if owner != episode or outage_route(conn, row) != route:
-            continue
-        if not for_summary or not outage_hold_needs_external_input(conn, row):
-            return True
+    with conn.execute(query) as result:
+        for mapping in result.mappings():
+            row = dict(mapping)
+            carry = current_parked_carry(row) or {}
+            # Keep the summary's original episode match. For success, also
+            # count a legacy carry whose route was inferred without an episode.
+            owner = carry.get("outage_episode", episode)
+            if not for_summary and owner is None:
+                owner = episode
+            if owner != episode or outage_route(conn, row) != route:
+                continue
+            if not for_summary or not outage_hold_needs_external_input(conn, row):
+                return True
     return False
 
 
@@ -3162,7 +3164,7 @@ def historical_initial_deliveries(conn: Connection, turn: Mapping[str, Any]) -> 
         c.session_id == turn["session_id"],
         # A cheap prefilter, not proof. The exact structural match follows.
         func.instr(c.delivery_history_json, attempt_id) > 0,
-    )).mappings()
+    )).mappings().all()
     by_position: dict[int, dict[str, Any]] = {}
     for row in candidates:
         for event in _history(row["delivery_history_json"])["events"]:

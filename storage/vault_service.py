@@ -2328,8 +2328,8 @@ def _grant_owner_waiter_live(conn: Connection, grants: list[dict[str, Any]]) -> 
     ]
     if not request_ids:
         return False
-    rows = conn.execute(select(vault_requests).where(vault_requests.c.id.in_(request_ids))).mappings()
-    return any(_request_waiter_live(conn, dict(row)) for row in rows)
+    with conn.execute(select(vault_requests).where(vault_requests.c.id.in_(request_ids))) as result:
+        return any(_request_waiter_live(conn, dict(row)) for row in result.mappings())
 
 
 def _request_continuation_claimed(delivery: dict[str, Any]) -> bool:

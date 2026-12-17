@@ -10353,6 +10353,43 @@ def test_outage_summary_probe_seeks_pending_keys(managers):
     assert any("SEARCH state_meta" in plan and "key>? AND key<?" in plan for plan in plans), plans
 
 
+def test_outage_trial_scan_releases_pooled_wal_snapshot(managers):
+    """HFR-501: overlapping trials must not poison the next unrelated writer."""
+    from storage.agent_session_rows import reserve_write_lock
+
+    _, _, pool, other, _ = managers
+    _seed_session(pool, "ses_peer")
+    with pool.begin() as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+        for session in ("ses_fsm", "ses_peer"):
+            turn = f"trial-{session}"
+            row = delivery_store.enqueue_queued(conn, scope_id=None, session_id=session, text="trial")
+            row = delivery_store.cas_delivery(
+                conn, row["id"], expected_version=row["version"], expected_states=("queued",), values={},
+                history_event={"kind": "outage_trial", "turn_id": turn, "episode": "episode"},
+            )
+            delivery_store.claim_start_batch(
+                conn, turn_id=turn, session_id=session, backend="codex", deliveries=[row], dispatch_text="trial",
+            )
+
+    # Hold the window before cyclic GC can rescue an unfinished MappingResult.
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with pool.connect() as reader:
+            raw = reader.connection.driver_connection
+            assert delivery_store.outage_episode_has_live_trial(reader, "episode")
+        with other.begin() as writer:
+            assert writer.connection.driver_connection is not raw
+            writer.execute(agent_sessions.update().values(title="changed"))
+        with pool.begin() as borrower:
+            assert borrower.connection.driver_connection is raw
+            reserve_write_lock(borrower)  # Would fail immediately with SQLITE_BUSY_SNAPSHOT (517).
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def test_outage_episode_reads_only_live_turns(managers):
     """Terminal closure must seek the episode outbox and inspect only live work, without sorting it."""
     from sqlalchemy import event
