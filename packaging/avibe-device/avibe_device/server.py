@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+from dataclasses import dataclass
 import json
 import re
 import time
@@ -30,7 +31,7 @@ ACK_SECONDS = 5  # Each control echo.
 PLAYBACK_SECONDS = 40  # tts/start to playback/drained, both echoes included.
 MAX_PLAYBACK_FRAMES = int((PLAYBACK_SECONDS - 2 * ACK_SECONDS) * 1000 // FRAME_MS)  # 30 s of speech.
 # Fixed vocabularies for diagnostics: nothing else is ever written.
-PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "stt", "answer", "tts", "playback", "settle")
+PHASES = ("hello", "trigger", "open", "start", "capture", "stop", "realtime", "stt", "answer", "tts", "playback", "settle")
 OUTCOMES = ("ok", "no_trigger", "no_speech", "not_heard", "farewell", "timeout", "deadline", "failed", "rejected",
             "disconnected", "aborted", "ended", "cancelled")
 CODES = {"voice_capability_required", "invalid_wake", "control_mismatch", "invalid_drain_evidence",
@@ -46,6 +47,14 @@ REASONS = {"voice_unavailable", "voice_upstream_unavailable", "voice_response_to
 AUDIO_PHASES = {"start", "capture", "stop"}  # Audio may arrive around the listen echoes.
 CONTROL_PHASES = {"hello", "trigger", "start", "stop", "playback"}  # Where an echo or event is due.
 AUDIO = {"format": "opus", "sample_rate": 16000, "channels": 1, "frame_duration": 60}
+
+
+@dataclass
+class AudioSegment:
+    audio: asyncio.Future
+    id: str | None = None
+    started: bool = False
+    discarded: bool = False
 
 
 class ScopeEnded(ValueError):
@@ -89,7 +98,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"open", "transcribe", "speech"}:
+        if action not in {"open", "transcribe", "speech", "playback"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -104,6 +113,9 @@ class ConnectionScope:
 
     async def answer(self, conversation_id, request_id, text, *, emit=None):
         return await self._effect(lambda: self.host.answer(conversation_id, request_id, text, emit=emit))
+
+    async def voice_turn(self, conversation_id, request_id, audio, *, emit):
+        return await self._effect(lambda: self.host.voice_turn(conversation_id, request_id, audio, emit=emit))
 
     async def prepare(self, request):
         return await self._effect(lambda: self.ws.prepare(request))
@@ -367,7 +379,7 @@ class Conversation:
                 outcome, code = self._outcome(caught)
                 if str(caught) == "deadline" and isinstance(caught, ValueError):
                     outcome, code = "deadline", None
-                elif outcome == "timeout" and self.phase in {"stt", "answer", "tts"}:
+                elif outcome == "timeout" and self.phase in {"realtime", "stt", "answer", "tts"}:
                     outcome = "deadline"
                 log.update(outcome=outcome, code=code)
                 if getattr(caught, "reason", None) in REASONS:
@@ -399,28 +411,28 @@ class Conversation:
                 return reason
 
     async def _reply(self, utterance: Utterance, deadline: float, enter, log) -> str | None:
-        def left():
-            return max(0.0, deadline - time.monotonic())
-
         self.processing_started_ns = time.monotonic_ns()
         self.turn_log = log
-        enter("stt")
+        return await self._answer_and_play(utterance, deadline, enter, log)
+
+    async def _transcribe(self, utterance, deadline):
         short = utterance.voiced_frames < SHORT_CLIP_FRAMES
         try:
             transcript = await asyncio.wait_for(
-                self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii")), left())
+                self.host.call("transcribe", audio=base64.b64encode(utterance.wav()).decode("ascii"),
+                               conversation_id=self.conversation_id, request_id=self.request_id),
+                max(0.0, deadline - time.monotonic()))
         except ValueError as error:
             if short and getattr(error, "reason", None) == "voice_upstream_unavailable":
-                return "not_heard"  # STT refused a short clip that held no words.
+                return "", "not_heard"
             raise
         text = transcript["text"]
         words = re.sub(r"[\s。！？,.!?，、…]", "", text)
         if not words:
-            return "not_heard"
+            return "", "not_heard"
         if words == "先不聊了":
-            return None
-        await self._answer_and_play(text, deadline, enter, log)
-        return "played"
+            return "", None
+        return text, "played"
 
     def _timing(self, name, at_ns=None):
         elapsed = max(0, ((time.monotonic_ns() if at_ns is None else at_ns)
@@ -428,21 +440,32 @@ class Conversation:
         key = name + "_ms"
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
 
-    async def _answer_and_play(self, text, deadline, enter, log):
-        enter("answer")
-        sentences = asyncio.Queue(maxsize=3)  # Two sentences and the terminal marker.
-        tasks = []
+    async def _answer_and_play(self, utterance, deadline, enter, log):
+        enter("realtime")
+        # At most fifty 600-ms PCM segments, a host transition and two Vibey
+        # sentences, plus two fallback sentences and the terminal marker. Keep
+        # network completion independent of paced device playback.
+        sentences = asyncio.Queue(maxsize=64)
+        tasks, realtime_segments, played = [], [], []
         failed = asyncio.get_running_loop().create_future()
+        outcome = "played"
+        producer_phase = "realtime"
 
         def left():
             return max(0.0, deadline - time.monotonic())
+
+        def stage(phase):
+            # Concurrent fallback must not change which device controls are legal
+            # while the shared playback envelope is already open.
+            if self.phase != "playback":
+                enter(phase)
 
         async def guarded(phase, work):
             try:
                 return await asyncio.wait_for(work(), left())
             except Exception as error:
                 if not failed.done():
-                    failed.set_result((phase, error))
+                    failed.set_result((phase or producer_phase, error))
                 raise
 
         async def synthesize(sentence):
@@ -454,22 +477,59 @@ class Conversation:
             self._timing("first_audio_ready")
             return audio
 
-        async def emit(event):
+        async def emit(event, *, realtime=False):
+            if event["event"] == "realtime_response":
+                self._timing("realtime_response", event["at_ns"])
+                return
             if event["event"] == "first_text":
                 self._timing("first_text", event["at_ns"])
+                return
+            if event["event"] == "audio":
+                self._timing("first_audio", event["at_ns"])
+                task = asyncio.get_running_loop().create_future()
+                task.set_result(base64.b64decode(event["audio"], validate=True))
+                self._timing("first_audio_ready")
             else:
                 self._timing("first_sentence", event["at_ns"])
                 task = asyncio.create_task(guarded("tts", lambda: synthesize(event["text"])))
-                tasks.append(task)
-                sentences.put_nowait(task)
+            tasks.append(task)
+            segment = AudioSegment(task, event.get("segment_id"))
+            if realtime:
+                realtime_segments.append(segment)
+            await sentences.put(segment)
+
+        async def realtime_emit(event):
+            await emit(event, realtime=True)
 
         async def answer():
-            await self.host.answer(self.conversation_id, self.request_id, text, emit=emit)
+            nonlocal outcome, producer_phase
+            try:
+                result = await self.host.voice_turn(self.conversation_id, self.request_id,
+                                                    base64.b64encode(utterance.wav()).decode("ascii"), emit=realtime_emit)
+                outcome = {"farewell": None, "not_heard": "not_heard", "played": "played"}[result.get("outcome", "played")]
+            except ScopeEnded:
+                raise
+            except (ValueError, asyncio.TimeoutError) as error:
+                if getattr(error, "reason", None) in {"chat_failed", "speech_withheld"}:
+                    producer_phase = "answer"
+                    raise
+                log["realtime_fallback"] = 1
+                for segment in realtime_segments:
+                    if not segment.started:
+                        segment.discarded = True
+                        segment.audio.cancel()
+                producer_phase = "stt"
+                stage("stt")
+                text, outcome = await self._transcribe(utterance, deadline)
+                if outcome == "played":
+                    producer_phase = "answer"
+                    stage("answer")
+                    await self.host.answer(self.conversation_id, self.request_id, text, emit=emit)
             self._timing("answer_complete")
-            sentences.put_nowait(None)
+            await sentences.put(None)
 
-        model = asyncio.create_task(guarded("answer", answer))
-        playback = asyncio.create_task(self._play_sentences(sentences, deadline, enter, log))
+        model = asyncio.create_task(guarded(None, answer))
+        playback = asyncio.create_task(self._play_sentences(sentences, deadline, enter, log, played))
         tasks.extend([model, playback])
         try:
             await asyncio.wait({playback, failed}, return_when=asyncio.FIRST_COMPLETED)
@@ -478,19 +538,38 @@ class Conversation:
                 enter(phase)
                 raise error
             await playback
+            if outcome == "played" and not log.get("speech_frames"):
+                raise ValueError("invalid_audio")
+            return outcome
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             failed.cancel()
 
-    async def _play_sentences(self, sentences, deadline, enter, log):
-        """Play ordered complete WAV futures in one envelope, independent of text generation."""
-        first = await sentences.get()
+    async def _play_sentences(self, sentences, deadline, enter, log, played):
+        """Consume ordered WAV segments from either route using one playback envelope."""
+        async def next_audio():
+            while True:
+                segment = await sentences.get()
+                if segment is None:
+                    return None
+                if segment.discarded:
+                    continue
+                try:
+                    audio = await segment.audio
+                except asyncio.CancelledError:
+                    if segment.discarded:
+                        continue
+                    raise
+                if not segment.discarded:
+                    return segment, audio
+
+        first = await next_audio()
         if first is None:
-            raise ValueError("invalid_audio")
+            return
         enter("tts")
-        audio = await first
+        segment, audio = first
         frames = self.codec.output_frames(audio)
         if len(frames) > MAX_PLAYBACK_FRAMES:
             raise ValueError("invalid_audio")
@@ -499,28 +578,30 @@ class Conversation:
         self._timing("first_audio_validated")
 
         async def frame_stream():
-            count = len(frames)
-            for frame in frames:
-                yield frame
+            count = 0
+            current, following = segment, frames
             while True:
-                pending = await sentences.get()
+                if not current.discarded:
+                    current.started = True
+                    for frame in following:
+                        yield frame
+                    count += len(following)
+                    if current.id is not None:
+                        played.append(current.id)
+                pending = await next_audio()
                 if pending is None:
                     return
-                audio = await pending
-                following = self.codec.output_frames(audio, reset=False)
+                current, data = pending
+                following = self.codec.output_frames(data, reset=count == 0)
                 if time.monotonic() >= deadline:
                     raise ValueError("deadline")
-                count += len(following)
-                if count > MAX_PLAYBACK_FRAMES:
+                if count + len(following) > MAX_PLAYBACK_FRAMES:
                     raise ValueError("invalid_audio")
-                for frame in following:
-                    yield frame
 
         enter("playback")
-        await asyncio.wait_for(self._play(frame_stream(), log), PLAYBACK_SECONDS)
+        await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
 
-
-    async def _play(self, frames, log):
+    async def _play(self, frames, log, played):
         self.playback_id = str(uuid4())
         await self.send("tts", "start", playback=True)
         await self.ack("playback", "started", playback=True)
@@ -538,6 +619,9 @@ class Conversation:
             await asyncio.sleep(max(0.0, due - time.monotonic()))
         await self.send("tts", "stop", playback=True)
         await self.ack("playback", "drained", playback=True)
+        if played:
+            await self.host.call("playback", conversation_id=self.conversation_id,
+                                 request_id=self.request_id, segment_ids=played)
 
 
 def create_app(pairing: Pairing, host=None, *, inactivity=20, threshold=600, settling=0.2,

@@ -291,7 +291,7 @@ def create_app(
         payload = await asyncio.to_thread(_json_object, body)
         arguments = payload.get("arguments")
         if (payload.get("operation") == "device.voice" and isinstance(arguments, dict)
-                and arguments.get("action") == "chat_stream"):
+                and arguments.get("action") in {"chat_stream", "voice_turn"}):
             async def device_stream():
                 # One request owns all work. Backpressure is bounded and closing
                 # the response cancels the same host operation as ordinary IPC.
