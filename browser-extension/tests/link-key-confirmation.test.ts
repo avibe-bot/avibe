@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { InstancePin, KnownPin } from '../lib/manifest-trust';
 import type { PopupCommand, Snapshot } from '../lib/popup-state';
@@ -36,11 +37,15 @@ function fixture() {
   channel.existing.mockResolvedValue([{ pin: original, channelId: old.id }]);
   channel.adopt.mockReturnValue(old);
   channel.open.mockResolvedValue(next);
+  const credential = Buffer.alloc(32, 81).toString('base64url');
+  const scope = { pin: original, accountId: session.account.id,
+    credentialDigest: createHash('sha256').update(Buffer.from(credential, 'base64url')).digest('base64url') };
   const storage = {
-    account: { session, links: { [id]: { bindingId: original.bindingId, credential: 'old-credential' } } as Record<string, unknown>,
+    account: { session, links: { [id]: { bindingId: original.bindingId, credential } } as Record<string, unknown>,
       pins: { [id]: { pin: original, issued: 100, retired: [] } } as Record<string, KnownPin>, confirmed: true },
-    hold: { active: { ...offer, holdId: 'old-hold', startedAt: 0 }, groupId: 4, tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' },
-      waiting: false, channelId: old.id } as unknown,
+    hold: { handover: { scope, nonce: Buffer.alloc(32, 14).toString('base64url'),
+      active: { ...offer, holdId: 'old-hold', startedAt: 0 }, groupId: 4,
+      tab: { id: 2, title: 'Example', url: 'https://page.fixture.test' }, waiting: false } } as unknown,
   };
   const serve = (pin: InstancePin, issued: number) => {
     account.directory.mockResolvedValue([{ id, origin, available: true, linkable: true, relationship: 'owner', name: offer.instanceName }]);
@@ -54,11 +59,12 @@ function fixture() {
       storage: {
         local: { setAccessLevel: vi.fn(), get: async () => ({ avibeBrowserAccount: structuredClone(storage.account) }),
           set: async ({ avibeBrowserAccount }: { avibeBrowserAccount: typeof storage.account }) => { storage.account = structuredClone(avibeBrowserAccount); } },
-        session: { get: async () => ({ encryptedHandover: structuredClone(storage.hold) }),
-          set: async ({ encryptedHandover }: { encryptedHandover: unknown }) => { storage.hold = structuredClone(encryptedHandover); },
+        session: { get: async () => ({ encryptedBrowserConsent: structuredClone(storage.hold) }),
+          set: async ({ encryptedBrowserConsent }: { encryptedBrowserConsent: unknown }) => { storage.hold = structuredClone(encryptedBrowserConsent); },
           remove: async () => { storage.hold = undefined; } },
       },
       runtime: { id: 'fixture', getURL: (path: string) => `chrome-extension://fixture/${path}`,
+        onInstalled: { addListener: vi.fn() }, getManifest: () => ({ version: '1.0.0' }),
         onMessage: { addListener: onMessage }, sendMessage: vi.fn().mockResolvedValue(undefined) },
       action: { setBadgeText: vi.fn().mockResolvedValue(undefined) },
       alarms: { create: vi.fn(), onAlarm: { addListener: onAlarm } },
@@ -99,11 +105,11 @@ describe('instance identity confirmation through the background worker', () => {
     const view = await worker.refresh();
     expect(view.instances[0]?.status).toBe('key-changed');
     expect(view.active).toBeUndefined();
-    expect(f.storage.hold).toBeUndefined();
+    expect(f.storage.hold).toMatchObject({ handover: undefined, pending: undefined });
     expect(f.storage.account.pins[id]?.pin).toEqual(original);
     expect(f.storage.account.links).not.toHaveProperty(id);
     expect(f.old.close).toHaveBeenCalledOnce();
-    expect(f.old.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'hold.take_back', hold_id: 'old-hold' }));
+    expect(f.old.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'hold.take_back' }));
 
     const receive = f.old.listen.mock.calls[0]![0];
     receive({ type: 'handover.offer', request_id: 'late', target: 'target', instance_name: 'Fixture', expires_at: Math.floor(offer.expiresAt) });
@@ -117,6 +123,32 @@ describe('instance identity confirmation through the background worker', () => {
     expect(channel.open).toHaveBeenCalledExactlyOnceWith(pin);
     expect(f.next.exchange).toHaveBeenCalledWith({ type: 'link_challenge' }, 'link_challenge');
     expect((await worker.snapshot()).active).toBeUndefined();
+  });
+
+  it.each([original, rotated])('retries offline unlink only under the original pin', async (reachablePin) => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    channel.open.mockRejectedValueOnce(new Error('Browser route offline'));
+    await worker.send({ type: 'disconnect', instanceId: id });
+    expect((await worker.snapshot()).active).toBeUndefined();
+    expect(f.storage.account.links).not.toHaveProperty(id);
+    expect(f.storage.account).toMatchObject({ pendingRevokes: { [id]: { pin: original } } });
+    channel.existing.mockResolvedValue([]);
+    channel.open.mockClear();
+    f.serve(reachablePin, 101);
+    const nextWorker = f.boot();
+    await nextWorker.snapshot();
+    expect(f.storage.account).toMatchObject({ pendingRevokes: {} });
+    expect(f.storage.account.links).not.toHaveProperty(id);
+    if (reachablePin === original) {
+      expect(f.next.exchange).toHaveBeenCalledWith(expect.objectContaining({ type: 'authenticate' }), 'ready');
+      expect(f.next.exchange).toHaveBeenCalledWith({ type: 'link.revoke' }, 'link.revoked', 1_500);
+      expect(f.next.send).not.toHaveBeenCalled();
+    } else {
+      expect(channel.open).not.toHaveBeenCalled();
+      expect(f.next.exchange).not.toHaveBeenCalled();
+    }
   });
 
   it('rejects declined, superseded and pre-restart confirmations and refuses rollback', async () => {

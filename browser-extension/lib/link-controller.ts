@@ -15,6 +15,7 @@ interface SavedAccount {
   pins: Record<string, KnownPin>;
   confirmed: boolean;
   pendingSignOut?: AccountSession;
+  pendingRevokes?: Record<string, { pin: InstancePin; accountId: string; secret: Secret }>;
   expectsConsent?: boolean;
 }
 interface ConsentScope { pin: InstancePin; accountId: string; credentialDigest: string }
@@ -307,6 +308,7 @@ export class LinkController {
         if (pin) await this.reconcile(pin, channel);
       }
       await this.persist();
+      await this.flushRevokes(session);
       if (reconnect) for (const row of directory) {
         const pin = next.get(row.id);
         if (pin && canDial(row, pin) && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
@@ -322,7 +324,7 @@ export class LinkController {
   private async connect(confirmed: Extract<PopupCommand, { type: 'connect' }>['confirmed']) {
     await this.refresh(false);
     const session = this.saved.session;
-    if (!session) return;
+    if (!session || !this.authorityReady) return;
     this.saved.confirmed = true;
     await this.persist();
     for (const entry of confirmed) {
@@ -366,7 +368,7 @@ export class LinkController {
   }
 
   private async dial(pin: InstancePin, session: AccountSession, confirmed: boolean) {
-    if (this.live.has(pin.id)) return;
+    if (this.live.has(pin.id) || Object.hasOwn(this.saved.pendingRevokes ?? {}, pin.id)) return;
     let channel: BrowserChannel | undefined;
     try {
       this.failed.delete(pin.id);
@@ -409,11 +411,44 @@ export class LinkController {
   }
 
   private async unlink(id: string) {
+    const secret = this.saved.links[id];
+    const pin = this.pins.get(id) ?? this.saved.pins[id]?.pin;
+    const session = this.saved.session;
+    if (!secret || !pin || pin.bindingId !== secret.bindingId || !session) return;
     this.confirmations.delete(id);
+    this.saved.pendingRevokes = {
+      ...this.saved.pendingRevokes, [id]: { pin, accountId: session.account.id, secret },
+    };
     delete this.saved.links[id];
     await this.persist();
-    const channel = this.live.get(id);
-    if (channel) await this.revoke(id, channel);
+    if ((this.handover ?? this.pending)?.scope.pin.id === id) await this.takeBack('taken-back', false);
+    this.live.get(id)?.close();
+    this.live.delete(id);
+    await this.flushRevokes(session);
+  }
+
+  private async flushRevokes(session: AccountSession) {
+    const revokes = this.saved.pendingRevokes ?? {};
+    for (const [id, { pin, accountId, secret }] of Object.entries(revokes)) {
+      const known = this.saved.pins[id];
+      const current = this.pins.get(id);
+      if (accountId !== session.account.id || (known && !matchesPin(known.pending ?? known.pin, pin))) {
+        delete revokes[id];
+        await this.persist();
+        continue;
+      }
+      if (!this.authorityReady || !current || !matchesPin(pin, current)) continue;
+      let channel: BrowserChannel | undefined;
+      try {
+        channel = await BrowserChannel.open(current);
+        await channel.exchange({ type: 'authenticate', credential: secret.credential }, 'ready');
+        await channel.exchange({ type: 'link.revoke' }, 'link.revoked', 1_500);
+      } catch (error) {
+        if (!(error instanceof ChannelError) || error.code !== 'invalid_link') continue;
+      } finally { channel?.close(); }
+      delete revokes[id];
+      await this.persist();
+    }
   }
 
   private async revoke(id: string, channel: BrowserChannel) {
