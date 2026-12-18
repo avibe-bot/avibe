@@ -319,6 +319,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'getOpencodeProviders',
   'getPendingDeviceRequests',
   'getPlatformCatalog',
+  'getPlatformConnectedAccounts',
   'getProjectAgentsMd',
   'getRunningAgents',
   'getSession',
@@ -531,5 +532,45 @@ describe('ApiContext facade parity and identity stability', () => {
     currentT.fn = ((key: string) => `zh:${key}`) as TFunction;
     rerender(<ApiProvider><Probe /></ApiProvider>);
     expect(observed.length).toBe(1);
+  });
+
+  it('parses /api/platforms/connected-accounts defensively and degrades silently on non-OK responses', async () => {
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+    const settingsApi = createSettingsApi(transport);
+
+    apiFetch.mockResolvedValueOnce(
+      jsonResponse({
+        platforms: {
+          slack: {
+            connected_account: {
+              platform: 'slack',
+              workspace_name: 'Acme Labs',
+              workspace_id: 'T1',
+              bot_name: 'Avibe',
+              bot_id: 'B1',
+              verified_at: '2026-12-18T07:43:00+00:00',
+            },
+          },
+          broken: { connected_account: { platform: 'broken' } },
+          empty: {},
+        },
+      }),
+    );
+
+    await expect(settingsApi.getPlatformConnectedAccounts()).resolves.toEqual({
+      slack: {
+        platform: 'slack',
+        workspace_name: 'Acme Labs',
+        workspace_id: 'T1',
+        bot_name: 'Avibe',
+        bot_id: 'B1',
+        verified_at: '2026-12-18T07:43:00+00:00',
+      },
+    });
+    expect(apiFetch).toHaveBeenCalledWith('/api/platforms/connected-accounts');
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ ok: false, error: 'forbidden' }, 403));
+    await expect(settingsApi.getPlatformConnectedAccounts()).resolves.toEqual({});
+    expect(showToast).not.toHaveBeenCalled();
   });
 });

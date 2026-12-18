@@ -26,6 +26,7 @@ export function settingsFixtures(api: Record<string, unknown> = {}, extra: Workb
     api: {
       '/api/config': config,
       '/api/health': { ok: true, system_credentials: { state: 'ok', affected_platforms: [] } },
+      '/api/platforms/connected-accounts': { platforms: {} },
       '/api/version': { current: '3.2.4', latest: '3.2.4', has_update: false, error: null },
       '/api/session': { remote: false },
       '/api/settings/experimental/restore-points': { enabled: false },

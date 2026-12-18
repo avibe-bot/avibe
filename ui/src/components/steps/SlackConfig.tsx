@@ -3,7 +3,9 @@ import { Lock, Shield, RefreshCw, Copy, ExternalLink, Check, ChevronDown, Key, H
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
+import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useToast } from '../../context/ToastContext';
+import { formatSlackValidationIdentity } from '../../lib/platformIdentity';
 import { hasUsableSecret, secretInputValue, withSecretDrafts } from '../../lib/secretFields';
 import { copyTextToClipboard } from '../../lib/utils';
 import { openLinkInNewContext } from '../../lib/pwaNavigation';
@@ -29,6 +31,8 @@ interface SlackConfigProps {
 export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, embedded = false, onApply, onCancel }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { capabilities, provisional } = useInstanceAuthorization();
+  const isOwner = capabilities.is_instance_owner === true && !provisional;
   const { showToast } = useToast();
   const [botToken, setBotToken] = useState(secretInputValue(data.slack, 'bot_token') || data.slackBotToken || '');
   const [appToken, setAppToken] = useState(secretInputValue(data.slack, 'app_token') || data.slackAppToken || '');
@@ -129,6 +133,11 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
     appToken.startsWith('xapp-') || (!appToken && hasUsableSecret(data.slack, 'app_token')),
     Boolean(authResult?.ok),
   ].filter(Boolean).length;
+
+  const slackValidationParts = useMemo(
+    () => (authResult?.ok && isOwner ? formatSlackValidationIdentity(authResult) : []),
+    [authResult, isOwner]
+  );
 
   const buildSubmitData = () => ({
     slack: {
@@ -321,15 +330,22 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
                   </Button>
                   {authResult && (
                     <span
+                      data-testid="slack-validation-pill"
                       className={clsx(
-                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium',
+                        'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium',
                         authResult.ok
                           ? 'border-mint/30 bg-mint/[0.08] text-mint-ink'
                           : 'border-destructive/30 bg-destructive/10 text-destructive-ink'
                       )}
                     >
-                      {authResult.ok ? <Check size={14} /> : null}
-                      {authResult.ok ? t('slackConfig.tokenValidated') : `${t('slackConfig.authFailed')}: ${authResult.error}`}
+                      {authResult.ok ? <Check size={14} className="shrink-0" /> : null}
+                      {authResult.ok ? (
+                        <span className="min-w-0 truncate">
+                          {[t('slackConfig.tokenValidated'), ...slackValidationParts].join(t('devices.partSeparator'))}
+                        </span>
+                      ) : (
+                        `${t('slackConfig.authFailed')}: ${authResult.error}`
+                      )}
                     </span>
                   )}
                 </div>

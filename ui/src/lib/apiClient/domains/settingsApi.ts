@@ -1,3 +1,4 @@
+import { apiFetch } from '../../apiFetch';
 import { configMutationsToPayload, type ConfigMutation } from '../../configMutations';
 import { parseHomePreferences, type HomePreferences, type HomePreferencesPatch } from '../../homePreferences';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
@@ -9,6 +10,8 @@ import {
 } from './initialCoreApi';
 import type {
   DockResponse,
+  PlatformConnectedAccount,
+  PlatformConnectedAccountsResponse,
   ScopeSettingsPatchRequest,
   ScopeSettingsPatchResult,
   WebPushStatus,
@@ -38,6 +41,44 @@ export function createSettingsApi(
   return {
     ...createInitialSettingsApi(transport, { agentActivityQueue }),
     getPlatformCatalog: () => getJson('/api/platforms'),
+    getPlatformConnectedAccounts: async (): Promise<Record<string, PlatformConnectedAccount>> => {
+      const res = await apiFetch('/api/platforms/connected-accounts');
+      if (!res.ok) return {};
+      const data = (await res.json()) as PlatformConnectedAccountsResponse | null;
+      const raw = data?.platforms;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      const accounts: Record<string, PlatformConnectedAccount> = {};
+      for (const [platform, entry] of Object.entries(raw)) {
+        const account = entry?.connected_account;
+        if (
+          account &&
+          typeof account === 'object' &&
+          typeof account.platform === 'string' &&
+          typeof account.verified_at === 'string'
+        ) {
+          accounts[platform] = {
+            platform: account.platform,
+            verified_at: account.verified_at,
+            ...(typeof account.workspace_name === 'string'
+              ? { workspace_name: account.workspace_name }
+              : {}),
+            ...(typeof account.workspace_id === 'string'
+              ? { workspace_id: account.workspace_id }
+              : {}),
+            ...(typeof account.bot_name === 'string'
+              ? { bot_name: account.bot_name }
+              : {}),
+            ...(typeof account.bot_username === 'string'
+              ? { bot_username: account.bot_username }
+              : {}),
+            ...(typeof account.bot_id === 'string'
+              ? { bot_id: account.bot_id }
+              : {}),
+          };
+        }
+      }
+      return accounts;
+    },
     mutateConfig: (mutations: readonly ConfigMutation[]) => {
       const save = async () => {
         const config = await postJson('/api/config', configMutationsToPayload(mutations));
