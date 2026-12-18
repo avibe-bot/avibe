@@ -52,12 +52,13 @@ jobs:
             exit 1
           fi
           if ! jq -e '
+            .can_admins_bypass == false and
             .deployment_branch_policy.custom_branch_policies == true and
             any(.protection_rules[]; .type == "required_reviewers" and
               [.reviewers[] | select(.type == "User") | .reviewer.login] == ["cyhhao"] and
               (.reviewers | length) == 1)
           ' "$RUNNER_TEMP/android-release-environment.json" >/dev/null; then
-            echo '::error::The android-release environment must require cyhhao approval and use a custom deployment branch policy.'
+            echo '::error::The android-release environment must require cyhhao approval, disable administrator bypass, and use a custom deployment branch policy.'
             exit 1
           fi
           if ! GH_PAGER=cat gh api --paginate "$endpoint/deployment-branch-policies" | jq -es '

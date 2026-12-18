@@ -12,11 +12,22 @@ unsigned=$2
 signed=$3
 [[ -f "$unsigned" && ! -e "$signed" ]] || fail 'Expected an unsigned input APK and a new output path.'
 
+verify_release_package() {
+  local metadata
+  if ! metadata=$("$tools/aapt" dump badging "$1"); then
+    fail 'Cannot read Android release package metadata.'
+  fi
+  [[ "$metadata" == "package: name='bot.avibe.android' "* ]] || fail 'Unexpected Android release package ID.'
+  ! grep -qx 'application-debuggable' <<< "$metadata" || fail 'The release APK is debuggable.'
+}
+
+verify_release_package "$unsigned"
+
 umask 077
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/android-signing.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 keystore="$work/release.keystore"
-if ! printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore" || [[ ! -s "$keystore" ]]; then
+if ! printf '%s' "$ANDROID_RELEASE_KEYSTORE_BASE64" | LC_ALL=C tr -d '[:space:]' | base64 --decode > "$keystore" || [[ ! -s "$keystore" ]]; then
   fail 'The Android release keystore secret is not valid nonempty base64.'
 fi
 unset ANDROID_RELEASE_KEYSTORE_BASE64
@@ -37,9 +48,7 @@ if grep -Eiq '^Signer #[0-9]+ certificate DN:.*CN=Android Debug(,|$)' <<< "$repo
   fail 'An Android debug certificate cannot sign this release.'
 fi
 "$tools/zipalign" -c -P 16 4 "$work/signed.apk"
-metadata=$("$tools/aapt" dump badging "$work/signed.apk")
-[[ "$metadata" == "package: name='bot.avibe.android' "* ]] || fail 'Unexpected Android release package ID.'
-! grep -qx 'application-debuggable' <<< "$metadata" || fail 'The release APK is debuggable.'
+verify_release_package "$work/signed.apk"
 
 mkdir -p -- "$(dirname -- "$signed")"
 mv -- "$work/signed.apk" "$signed"
