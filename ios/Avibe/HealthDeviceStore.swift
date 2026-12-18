@@ -112,17 +112,6 @@ struct HealthCredentialStore: HealthCredentialStoring {
 
 enum HealthCredentialReadError: Error { case status(OSStatus) }
 
-enum HealthSyncError: Error, Equatable {
-    case code(String)
-    case http(Int, String, TimeInterval?)
-
-    var code: String {
-        switch self {
-        case .code(let code), .http(_, let code, _): return code
-        }
-    }
-}
-
 struct HealthPendingResult: Codable {
     let id: String
     var claimToken: String
