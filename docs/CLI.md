@@ -918,7 +918,7 @@ raw provider messages are never included).
 | `vibe models list` | The models you can use (chat or image) |
 | `vibe models sources` | Sources, their health, and per-model issues |
 | `vibe models routes` | A backend's source order and routing chains |
-| `vibe models tools` | `web_search`, `web_fetch` and `image_generate` settings and status |
+| `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` settings and status |
 | `vibe models quota` | Subscription quota windows |
 | `vibe models usage` | Token usage and API-equivalent USD cost |
 | `vibe models status` | Engine and runtime status, and recent events |
@@ -954,14 +954,15 @@ vibe models routes                     # the vibey backend (or --backend codex, 
 vibe models tools --tool image_generate
 vibe models quota                      # cached subscription quota (--source <id> prints one source)
 vibe models quota --refresh            # refresh every subscription first, then print
-vibe models usage --window 7d          # 24h, 7d, 30d or 60d; or --days N (default 30)
+vibe models usage --window 7d          # 24h, 7d, 30d or 60d; or --days N; neither: the last 30 days
 vibe models status --events-limit 50   # default 20, at most 100
 ```
 
 `sources` prints each source's `state` (`status`, `retry_at`) and `model_count`.
-`model_issues` gives the health of each visible model (the same state fields,
-including a cooldown's `retry_at`); it is `null` when an older Model Hub does
-not report it.
+`model_issues` lists the visible models that have a recorded health state (the
+same state fields, including a cooldown's `retry_at`); models with none are
+omitted, so an empty list means no recorded issue. It is `null` when an older
+Model Hub does not report it.
 `--source` selects one source; the output is paginated (`--page`, `--limit`).
 
 `routes` follows `--backend` (default `vibey`; `opencode`, `claude`, `codex` and
@@ -982,7 +983,7 @@ names sources whose reading is still being fetched.
 `usage` prints `totals`, `sources` (with per-model rows) and `services`:
 requests, input, cached-input and output tokens, and `api_cost_usd` (what the
 same tokens would cost at API prices; not a bill). `--window` and `--days` are
-mutually exclusive; the default is 30 days.
+mutually exclusive; without either, `usage` covers the last 30 days.
 
 `status` prints `engine` (state and releases), `runtime` (health of the
 installed engine) and the latest `events`. A failed read reports

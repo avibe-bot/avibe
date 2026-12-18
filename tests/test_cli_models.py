@@ -291,6 +291,7 @@ def test_tools_filter_settings_and_refusals_without_provider_text(monkeypatch, c
             {"name": "web_search", "enabled": True, "status": status, "service_order": ["src"], **_PRIVATE,
              "executor_order": None, "effective_order": ["src"], "services": _PRIVATE,
              "executor_candidates": [{**pair, "settings": {"enabled": True, **_PRIVATE}}]},
+            {"name": "x_search", "enabled": True, "status": status, "effective_order": ["src"]},
             {"name": "web_fetch", "enabled": False, "status": status},
             {"name": "image_generate", "enabled": True, "status": status, "default_model": {**pair, "available": False},
              "effective_default": None, "models": [_PRIVATE]},
@@ -298,11 +299,20 @@ def test_tools_filter_settings_and_refusals_without_provider_text(monkeypatch, c
         ]}}
 
     monkeypatch.setattr(model_hub_client, "_rpc", rpc)
-    search, fetch, image = _run(monkeypatch, capsys, "models", "tools", "--json")["tools"]
+    search, x_search, fetch, image = _run(monkeypatch, capsys, "models", "tools", "--json")["tools"]
+    assert x_search["name"] == "x_search" and x_search["effective_order"] == ["src"]
+    assert _run(monkeypatch, capsys, "models", "tools", "--tool", "x_search")["tools"] == [x_search]
     assert search["service_order"] == search["effective_order"] == ["src"] and search["executor_order"] is None
     assert not fetch["enabled"] and image["effective_default"] is None and not image["default_model"]["available"]
     assert image["status"]["refused"] == [{"source_id": "src", "model_id": "ink", "aspect": "size"}]
     assert _run(monkeypatch, capsys, "models", "tools", "--tool", "web_fetch")["tools"] == [fetch]
+
+
+def test_tool_choices_match_model_hub_hosted_tools():
+    from config.v2_config import MODEL_HUB_HOSTED_TOOLS
+    from vibe import cli
+
+    assert set(cli.MODEL_HUB_TOOL_NAMES) == set(MODEL_HUB_HOSTED_TOOLS)
 
 
 def test_quota_refresh_is_explicit_and_filter_does_not_expose_other_accounts(monkeypatch, capsys):

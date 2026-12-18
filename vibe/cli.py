@@ -1134,6 +1134,10 @@ def cmd_debug_prompt(args) -> int:
 SESSION_SPEED_CHOICES = ("fast", "standard")
 
 
+# Mirrors config.v2_config.MODEL_HUB_HOSTED_TOOLS (a test keeps them equal); that module is too heavy to import at parse time.
+MODEL_HUB_TOOL_NAMES = ("web_search", "x_search", "web_fetch", "image_generate")
+
+
 def _add_pagination_args(parser, *, help_command: str, limit_default: str = str(DEFAULT_PAGE_LIMIT)) -> None:
     parser.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
     parser.add_argument(
@@ -16839,8 +16843,8 @@ def build_parser():
     )
     routes.add_argument("--model", metavar="ID", help="Only this model's chain")
 
-    tools = models_read_parser("tools", "Show web_search, web_fetch and image_generate settings and status")
-    tools.add_argument("--tool", choices=("web_search", "web_fetch", "image_generate"), help="Only this tool")
+    tools = models_read_parser("tools", "Show hosted tool (web_search, x_search, web_fetch, image_generate) settings and status")
+    tools.add_argument("--tool", choices=MODEL_HUB_TOOL_NAMES, help="Only this tool")
 
     quota = models_read_parser("quota", "Show subscription quota windows")
     quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
@@ -16850,7 +16854,7 @@ def build_parser():
 
     usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")
     period = usage.add_mutually_exclusive_group()
-    period.add_argument("--window", action="append", metavar="{24h,7d,30d,60d}", help="Preset window instead of --days (default: 30d)")
+    period.add_argument("--window", action="append", metavar="{24h,7d,30d,60d}", help="Preset window (without --window or --days: the last 30 days)")
     period.add_argument("--days", metavar="N", help="Number of days (default: 30)")
 
     status = models_read_parser("status", "Show engine and runtime status and recent events")

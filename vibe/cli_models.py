@@ -270,7 +270,9 @@ def _tool(row: dict) -> dict:
 
 def _tools(service, args: Namespace) -> dict:
     rows = asyncio.run(service.hosted_tools_status())["hosted_tools"]["tools"]
-    return {"tools": [_tool(row) for row in rows if row["name"] in ("web_search", "web_fetch", "image_generate")
+    from vibe import cli
+
+    return {"tools": [_tool(row) for row in rows if row["name"] in cli.MODEL_HUB_TOOL_NAMES
                       and (args.tool is None or row["name"] == args.tool)]}
 
 
