@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core.agent_core.messages import ImageBlock, TextBlock, UserMessage, message_from_dict
 from core.agent_input import AgentInputMetadata, harness_source
@@ -17,8 +17,9 @@ from modules.agents.vibey.prompt import with_environment
 from storage import media_service, message_deliveries as deliveries
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.carry_members import surviving_input
+from storage.carry_projection import read_projection
 from storage.db import create_sqlite_engine
-from storage.models import message_deliveries, messages, metadata
+from storage.models import agent_sessions, message_deliveries, messages, metadata, session_turns
 from tests.test_message_delivery_authority import _seed_session
 
 
@@ -75,6 +76,17 @@ def _batch(conn, texts, attachments, ids=IDS, specs=SPECS):
         conn, "turn", expected_version=turn["version"], runtime_key="r", runtime_turn_id="r", native_turn_id="r"
     )
     deliveries.materialize_start_acceptance(conn, turn_id="turn", evidence={})
+
+
+def _fail_turn(conn):
+    deliveries.terminalize_turn(
+        conn,
+        "turn",
+        outcome="failed",
+        settled_by="terminal_result",
+        evidence_kind="terminal_result",
+        evidence={"output_provenance": {"error_kind": "server"}},
+    )
 
 
 def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_path):
@@ -180,7 +192,7 @@ def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, c
             )
 
 
-@pytest.mark.parametrize("case", ["host_handoff", "member_only", "attachment"])
+@pytest.mark.parametrize("case", ["host_handoff", "member_only", "attachment", "retry", "unknown"])
 def test_runtime_projects_fully_carried_legacy_merged_initial(engine, case):
     from core.session_handoff import render_backend_handoff
 
@@ -190,6 +202,15 @@ def test_runtime_projects_fully_carried_legacy_merged_initial(engine, case):
     )
     words = ["[Avibe handoff]\nmember-owned text\n[End of Avibe handoff]\n\ncontinue", "second input"]
     with engine.begin() as conn:
+        if case == "retry":
+            # An earlier attempt for the same leader never wrote this batch.
+            deliveries.insert_turn(
+                conn, turn_id="earlier", session_id=session, initial_delivery_id=IDS[0],
+                state="starting", backend="vibey", dispatch_text="different dispatch",
+            )
+            deliveries.terminalize_turn(
+                conn, "earlier", outcome="not_written", settled_by=None, evidence_kind="prewrite_failure"
+            )
         _batch(conn, words, [[], ["upload"] if case == "attachment" else []])
     # Released consumer: one model message, without private render receipts. In the image
     # case the *text* still ends with the exact dispatch, so dropping the guard is observable.
@@ -204,19 +225,122 @@ def test_runtime_projects_fully_carried_legacy_merged_initial(engine, case):
     entry = asyncio.run(store.consume_input(session, IDS[0], UserMessage(blocks)))
     assert "carry_render" not in entry.payload
     with engine.begin() as conn:
-        deliveries.terminalize_turn(
-            conn,
-            "turn",
-            outcome="failed",
-            settled_by="terminal_result",
-            evidence_kind="terminal_result",
-            evidence={"output_provenance": {"error_kind": "server"}},
-        )
+        _fail_turn(conn)
         assert {item["id"] for item in deliveries.list_queued(conn, session)} == {i + "~carry" for i in IDS}
+        if case == "unknown":
+            # Even a matching suffix is not evidence of an accepted start in inconsistent history.
+            conn.execute(session_turns.update().where(session_turns.c.id == "turn").values(start_receipt_outcome="unknown"))
+        if case == "host_handoff":
+            # A fork that froze only one edge still projects the other member, in order.
+            _seed_session(conn, "child")
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "child").values(
+                metadata_json=json.dumps({"fork_source_carry_mask": [IDS[0]]})
+            ))
+            projection = read_projection(conn, [("child", None), (session, entry.context_seq)])
+            (partial,) = projection.apply([entry])
+            assert partial.message.content[-1].text == f"[Harness: {harness_source(SPECS[1])}]\nsecond input"
     runtime = asyncio.run(store.load_for_run(session))
     assert [e.message for e in runtime.entries if e.kind == "input"] == (
-        [UserMessage((TextBlock(ENV), TextBlock(handoff)))] if case == "host_handoff" else []
+        [UserMessage((TextBlock(ENV), TextBlock(handoff)))] if case in {"host_handoff", "retry"} else []
     )
+
+
+def test_hidden_steer_cannot_borrow_its_turns_dispatch(engine):
+    session = "ses_authority"
+    forged = "[Avibe handoff]\nsteer prose\n[End of Avibe handoff]\n\nsame"
+    with engine.begin() as conn:
+        _batch(conn, ["same"], [[]], IDS[:1], SPECS[:1])
+        steer = deliveries.enqueue_queued(
+            conn, scope_id=None, session_id=session, text=forged, author="harness", source="harness", message_type="harness"
+        )
+        mid = steer["id"]
+        deliveries.open_steer_attempt(
+            conn, mid, expected_version=steer["version"], turn_id="turn", attempt_id="a", expected_native_turn_id="r"
+        )
+        assert deliveries.materialize_acceptance(
+            conn, delivery_id=mid, expected_attempt_id="a", turn_id="turn", evidence={}
+        )
+    store = SQLiteTranscriptStore(engine)
+    asyncio.run(store.consume_input(session, mid, UserMessage((TextBlock(forged),))))
+    with engine.begin() as conn:
+        _fail_turn(conn)
+        assert mid in read_projection(conn, [(session, None)]).occurrences
+    assert not [e for e in asyncio.run(store.load_for_run(session)).entries if e.kind == "input"]
+
+
+def _turn_history(conn):
+    # Earlier completed Turns, all for the same Session, each with its own accepted initial.
+    conn.exec_driver_sql("""
+        WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+        INSERT INTO messages (id, session_id, platform, author, type, content_json, metadata_json, created_at, updated_at)
+        SELECT 'old-'||i, 'ses_authority', 'avibe', 'user', 'user', '{}', '{}', '2025', '2025' FROM n
+    """)
+    conn.exec_driver_sql("""
+        INSERT INTO message_deliveries (id, session_id, message_id, priority, state, snapshot_sha256, dispatch_sha256,
+            turn_id, turn_role, turn_position, submitted_at, updated_at, materialized_at)
+        SELECT id, session_id, id, 'p3', 'accepted', 's', 'd', id, 'initial', 0, created_at, updated_at, created_at
+        FROM messages WHERE id LIKE 'old-%'
+    """)
+    conn.exec_driver_sql("""
+        INSERT INTO session_turns (id, session_id, initial_delivery_id, state, backend, start_attempt_id,
+            start_receipt_outcome, dispatch_text, dispatch_sha256, terminal_outcome, created_at, updated_at,
+            started_at, terminal_at)
+        SELECT turn_id, session_id, id, 'terminal', 'vibey', id, 'accepted', 'old', dispatch_sha256, 'completed',
+            submitted_at, updated_at, submitted_at, updated_at FROM message_deliveries WHERE id LIKE 'old-%'
+    """)
+
+
+@pytest.mark.parametrize("without_index", [False, True])
+def test_hidden_initial_dispatch_seek_is_bounded_by_owner(engine, without_index):
+    session, mid = "ses_authority", IDS[0]
+    handoff = "[Avibe handoff]\nprior\n[End of Avibe handoff]"
+    with engine.begin() as conn:
+        _batch(conn, ["body"], [[]], IDS[:1], SPECS[:1])
+    entry = asyncio.run(SQLiteTranscriptStore(engine).consume_input(
+        session, mid, UserMessage((TextBlock(handoff + "\n\nbody"),))
+    ))
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "session_turns.dispatch_text" in statement:
+            statements.append((statement, parameters))
+
+    with engine.begin() as conn:
+        _fail_turn(conn)
+        if without_index:
+            conn.exec_driver_sql("DROP INDEX uq_session_turns_message_written_attempt")
+        projection = read_projection(conn, [(session, None)])
+        event.listen(conn, "before_cursor_execute", capture)
+        (projected,) = projection.apply([entry])
+        event.remove(conn, "before_cursor_execute", capture)
+        assert projected.message == UserMessage((TextBlock(handoff),))
+        ((sql, params),) = statements
+        raw = conn.connection.driver_connection
+
+        def step():
+            nonlocal steps
+            steps += 1
+            return 0
+
+        seeks = {"SEARCH session_turns USING INDEX sqlite_autoindex_session_turns_1 (id=?)"}
+        if not without_index:
+            seeks.add("SEARCH session_turns USING INDEX uq_session_turns_message_written_attempt (initial_delivery_id=?)")
+        for phase in ("small", "history", "analyzed"):
+            if phase == "history":
+                _turn_history(conn)
+            elif phase == "analyzed":
+                conn.exec_driver_sql("ANALYZE")
+            # Give each EXPLAIN a fresh statement-cache key across changes to statistics.
+            plan = [r[3] for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN /* {phase} */ " + sql, params)]
+            assert seeks.intersection(plan), plan
+            assert not any("ix_turns_session_started" in p for p in plan), plan
+            steps = 0
+            raw.set_progress_handler(step, 1)
+            try:
+                assert conn.exec_driver_sql(sql, params).scalar_one() == "body"
+            finally:
+                raw.set_progress_handler(None, 0)
+            assert steps < 1000, (plan, steps)
 
 
 @pytest.mark.parametrize("opaque", [False, True])
