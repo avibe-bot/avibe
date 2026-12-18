@@ -317,11 +317,13 @@ def test_e7_a_slow_control_plane_cannot_stall_requests_on_the_active_name(addres
     run()
     clocks.advance(61)
     plane.calls.clear()
+    started = threading.Event()
     release = threading.Event()
     original = plane.state
 
     def slow_state():
-        release.wait(timeout=5)
+        started.set()
+        assert release.wait(timeout=10)
         return original()
 
     plane.state = slow_state
@@ -343,17 +345,22 @@ def test_e7_a_slow_control_plane_cannot_stall_requests_on_the_active_name(addres
             await middleware(scope, None, send)
             return sent[0]["status"], dict(sent[0]["headers"]).get(b"clear-site-data")
 
+        limit = ui_server._ADDRESS_STATE_WAITERS_MAX
         old = [asyncio.create_task(request(OLD)) for _ in range(40)]
-        await asyncio.sleep(0.2)  # the read is in flight and every old-name request is waiting on it
-        for _ in range(20):
-            assert await asyncio.wait_for(request(NEW), timeout=2) == (200, None)
-        # A bounded number wait for the one read; the rest were answered at once with nothing.
-        assert sum(not task.done() for task in old) == ui_server._ADDRESS_STATE_WAITERS_MAX
-        release.set()
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            # Even a refused request still has a cleanup_ready check to finish off-loop.
+            # Require the overflow answers before releasing the shared read.
+            completed = iter(asyncio.as_completed(old, timeout=5))
+            for _ in range(len(old) - limit):
+                assert await next(completed) == (503, None)
+            for _ in range(20):
+                assert await asyncio.wait_for(request(NEW), timeout=2) == (200, None)
+            assert ui_server._address_state_waiters == limit
+        finally:
+            release.set()
         answers = await asyncio.wait_for(asyncio.gather(*old), timeout=5)
-        cleaned = [answer for answer in answers if answer == (410, b'"cache", "storage"')]
-        refused = [answer for answer in answers if answer == (503, None)]
-        assert len(cleaned) == ui_server._ADDRESS_STATE_WAITERS_MAX and len(cleaned) + len(refused) == 40
+        assert answers.count((410, b'"cache", "storage"')) == limit
 
     asyncio.run(scenario())
     assert len([call for call in plane.calls if call[1] == "hostname-state"]) == 1
