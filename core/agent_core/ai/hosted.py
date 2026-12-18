@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Iterable, Mapping, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
 from urllib.parse import urlsplit
 
 from core.agent_core.ai.errors import redact_provider_text
@@ -594,13 +594,12 @@ def portable_hosted(
     return plan
 
 
-def portable_sizes(message: AssistantMessage, *, interrupted: str) -> dict[int, int]:
-    """What each hosted call of ``message`` costs on the wire in UTF-8 bytes, by the block's identity: the larger of
-    its two portable forms, so an estimate holds wherever the message sits in a request."""
+def portable_sizes(message: AssistantMessage, *, interrupted: str, measure: Callable[[str], float]) -> dict[int, float]:
+    """Cost of each hosted call by block identity: the larger of its two portable forms, measured like native text."""
 
-    sizes: dict[int, int] = {}
+    sizes: dict[int, float] = {}
     for in_flight in (False, True):
         for key, unit in portable_hosted(message, in_flight=in_flight, interrupted=interrupted).items():
             arguments = json.dumps(dict(unit.arguments), ensure_ascii=False, separators=(",", ":")) if unit.kind == "call" else ""
-            sizes[key] = max(sizes.get(key, 0), len((unit.name + arguments + unit.text).encode("utf-8")))
+            sizes[key] = max(sizes.get(key, 0), measure(unit.name + arguments + unit.text))
     return sizes

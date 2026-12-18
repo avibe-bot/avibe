@@ -1788,13 +1788,13 @@ async def test_a_return_to_a_long_reasoning_session_never_checkpoints_at_57_perc
     assert len(edits) == cleared and len(model.conversation_requests) == 12
 
 
-async def test_chinese_output_reaches_the_threshold_by_its_utf8_size():
-    chinese = "压缩" * 3_000  # 6,000 characters, 18,000 bytes: 4,500 tokens, where characters / 4 says 1,500
+async def test_chinese_output_reaches_the_threshold_by_its_multibyte_estimate():
+    chinese = "压缩" * 3_000  # 6,000 characters: 6,000 estimated tokens instead of 4,500
     model = Model(growing(5), [[Done(assistant(CHECKPOINT))]])
     agent = make_agent(model, tools=[reader(chinese)])
     await run(agent)
     crossing = next(index for index, request in enumerate(model.requests) if is_checkpoint(request))
-    assert crossing == 5  # five results of 4,500 tokens cross 19,904; at characters / 4 none would
+    assert crossing == 4  # four results cross 19,904; bytes / 4 would wait for five
 
 
 async def test_a_long_session_keeps_every_conversation_request_under_T():

@@ -20,7 +20,7 @@ import pytest
 from sqlalchemy import event
 
 from core.agent_core.ai.provider import Done, ProviderError
-from core.agent_core.harness.context import StateRequest, text_tokens
+from core.agent_core.harness.context import StateRequest
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
 from core.agent_core.tools.base import ToolResult
 from modules.agents.vibey.context import VibeyContextHost, mark_skill_loads
@@ -438,7 +438,7 @@ async def test_the_state_is_the_environment_core_fields_each_bounded_in_bytes(en
     assert [line.split(": ", 1)[0] for line in lines] == ["cwd", "os", "shell"]
     assert lines[0] == f"cwd: {fields['cwd']}"
     assert all(len(line.split(": ", 1)[1].encode()) <= 160 for line in lines[1:])
-    assert text_tokens(environment) <= (len(fields["cwd"].encode()) + 2 * 160 + 80) // 4
+    assert len(environment.encode()) <= len(fields["cwd"].encode()) + 2 * 160 + 80
 
 
 async def test_a_3000_byte_cwd_is_kept_whole_on_every_input_and_in_the_state(engine, session):

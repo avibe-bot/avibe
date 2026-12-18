@@ -2135,9 +2135,9 @@ class Agent:
                 # Not even the request the drop would leave (its row and the last unit, without the previous
                 # checkpoint's text) can fit: moving the conversation out cannot help. The newest tool batch is cut
                 # to fit (section 3); anything else is (d), and the provider never sees it.
-                rest = minimal.est - self._batch_tokens(view)
+                rest = minimal.est - self._batch_tokens(view, minimal)
                 room = minimal.input_limit - minimal.output - rest
-                if await self._fit_batch(view, (room - minimal.margin, room)):
+                if await self._fit_batch(view, minimal, (room - minimal.margin, room)):
                     return True
                 raise self._exhausted(request, view, plan, kind=self._cause(view, minimal))
             # The minimal check is admission, not a replacement for the normal
@@ -2356,7 +2356,7 @@ class Agent:
                 return True
             # Nothing more can move out. A refused request's newest tool batch is cut to half of what the model read
             # (the provider counts more than the estimate), down to its notes; the refusals bound the halvings.
-            if ladder.overflows and await self._fit_batch(view, (self._batch_tokens(view) // 2,), floor=True):
+            if ladder.overflows and await self._fit_batch(view, plan, (self._batch_tokens(view, plan) // 2,), floor=True):
                 return True
             if ladder.overflows or not plan.can_fit:
                 kind = self._cause(view, None if ladder.overflows else plan)
@@ -2371,10 +2371,10 @@ class Agent:
             return []
         return [(entry, message) for entry, message in last.entries[1:] if entry is not None]
 
-    def _batch_tokens(self, view: ContextView) -> int:
-        return sum(message_tokens(message) for _, message in self._newest_batch(view))
+    def _batch_tokens(self, view: ContextView, plan: Budget) -> int:
+        return sum(message_tokens(message, extra=plan.extra) for _, message in self._newest_batch(view))
 
-    async def _fit_batch(self, view: ContextView, rooms: Sequence[int], *, floor: bool = False) -> bool:
+    async def _fit_batch(self, view: ContextView, plan: Budget, rooms: Sequence[int], *, floor: bool = False) -> bool:
         """Section 3: cut the newest tool batch, which nothing can move out, to the first of ``rooms`` (tokens) it can
         fit, or with ``floor`` to its notes when none can; True when it committed the cuts as ``fit_tool_result``
         edits.
@@ -2387,9 +2387,9 @@ class Agent:
             return False
         originals = [entry.message for entry, _ in results]
         if floor:
-            rooms = (*rooms, notes_tokens(originals))
+            rooms = (*rooms, notes_tokens(originals, extra=plan.extra))
         for room in rooms:
-            texts = fit_batch(originals, room)
+            texts = fit_batch(originals, room, extra=plan.extra)
             if texts is not None:
                 break
         else:
@@ -2419,16 +2419,16 @@ class Agent:
         if last.lead.kind == "input":
             if measured is None:
                 return "context_exhausted"
-            without = measured.est - message_tokens(last.lead.message) + measured.output
+            without = measured.est - message_tokens(last.lead.message, extra=measured.extra) + measured.output
             return "input_too_large" if without <= measured.input_limit else "context_exhausted"
-        results = self._batch_tokens(view)
-        at_notes = results <= notes_tokens([entry.message for entry, _ in self._newest_batch(view)])
         if measured is None:
+            batch = self._newest_batch(view)
+            at_notes = messages_tokens([msg for _, msg in batch]) <= notes_tokens([entry.message for entry, _ in batch])
             return "step_too_large" if at_notes else "tool_output_too_large"
-        rest = measured.est - results + measured.output
+        rest = measured.est - self._batch_tokens(view, measured) + measured.output
         if rest <= measured.input_limit:
             return "tool_output_too_large"  # the results, even at their notes, are the excess
-        if rest - message_tokens(last.lead.message) <= measured.input_limit:
+        if rest - message_tokens(last.lead.message, extra=measured.extra) <= measured.input_limit:
             return "step_too_large"  # the step itself: its tool-call arguments or text
         return "context_exhausted"
 
@@ -2437,11 +2437,11 @@ class Agent:
     ) -> _Exhausted:
         """Section 8 (d): what fills the request, for the user's stop message, and the error's ``kind`` (``_cause``)."""
         last = view.units[-1] if view.units else None
-        last_tokens = unit_tokens(last) if last is not None else 0
+        last_tokens = unit_tokens(last, extra=plan.extra) if last is not None else 0
         parts = [
-            ContextPart("system", text_tokens(request.system)),
-            ContextPart("tools", request_tokens("", request.tools, (), native_hosted_tools(request))),
-            ContextPart("history", max(0, messages_tokens(request.messages) - last_tokens)),
+            ContextPart("system", text_tokens(request.system, extra=plan.extra)),
+            ContextPart("tools", request_tokens("", request.tools, (), native_hosted_tools(request), extra=plan.extra)),
+            ContextPart("history", max(0, messages_tokens(request.messages, extra=plan.extra) - last_tokens)),
         ]
         if last is not None:
             name = "current_request" if last.lead.kind == "input" else "latest_tool_batch"
@@ -2513,7 +2513,7 @@ class Agent:
         room = fixed.input_limit - fixed.output - fixed.margin - fixed.est
         start = len(view.units)
         while start > skip:
-            room -= unit_tokens(view.units[start - 1])
+            room -= unit_tokens(view.units[start - 1], extra=fixed.extra)
             if room < 0:
                 break
             start -= 1
@@ -2904,7 +2904,7 @@ class Agent:
                         break
                     rounds += 1
                     sent = measured[0]
-                    grown = sent.est + message_tokens(message)
+                    grown = sent.est + message_tokens(message, extra=sent.extra)
                     calls = message.tool_calls
                     for index, call in enumerate(calls):
                         self._scope.check()
@@ -2919,10 +2919,10 @@ class Agent:
                         gate.open = gate.open and rounds <= policy.max_rounds and room >= floor
                         closed = closed or not gate.open
                         limit = room if scratch else room - policy.room_slack
-                        result = await self._side_tool(call, tools, gate, limit=limit)
+                        result = await self._side_tool(call, tools, gate, limit=limit, extra=sent.extra)
                         so_far.append(result)
                         produced.append(result)
-                        grown += message_tokens(result)
+                        grown += message_tokens(result, extra=sent.extra)
             finally:
                 gate.close()  # the scratch root's descriptor lives for this turn only
             if turn.refused is not None:
@@ -3019,7 +3019,7 @@ class Agent:
         return {**record, **finished}
 
     async def _side_tool(
-        self, original: ToolCallBlock, tools: Mapping[str, Tool], gate: PolicyGate, *, limit: int
+        self, original: ToolCallBlock, tools: Mapping[str, Tool], gate: PolicyGate, *, limit: int, extra: float
     ) -> ToolResultMessage:
         """The side turn's tool pipeline (section 7 step 3); nothing it produces is committed.
 
@@ -3044,7 +3044,7 @@ class Agent:
             result = await self._execute(tool, call, None, _silent)
         # Every other result that enters the turn is bounded to the room the window leaves (C-9 section 6).
         return ToolResultMessage(
-            call.id, call.name, fit_result(result.content, limit), result.is_error, hosted=result.hosted
+            call.id, call.name, fit_result(result.content, limit, extra=extra), result.is_error, hosted=result.hosted
         )
 
     async def _drop(
@@ -3136,7 +3136,7 @@ class Agent:
         after = _borrowed_context_view([*self._rows, candidate])
         # What the next request would carry; it is budgeted for real when it is built.
         payload["tokens_after_estimate"] = request_tokens(
-            request.system, request.tools, self._carried(after), native_hosted_tools(request)
+            request.system, request.tools, self._carried(after), native_hosted_tools(request), extra=plan.extra
         )
         return payload, after
 
