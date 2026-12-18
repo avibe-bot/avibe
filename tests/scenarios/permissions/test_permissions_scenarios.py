@@ -56,9 +56,21 @@ def test_permissions_003_viewer_mutation_fails_before_backend_contact(harness) -
     assert len(harness.backend_requests) == before
 
 
-def test_permissions_004_instance_managed_write_advances_revision(harness) -> None:
+@pytest.mark.parametrize(("language", "configured", "expected"), [
+    ("zh", "en", "zh"),
+    ("en", "zh", "en"),
+    ("zh-CN, en;q=0.8", "en", "zh"),
+    (None, "zh", "zh"),
+    ("junk", "en", "en"),
+])
+def test_permissions_004_instance_managed_write_advances_revision(harness, language, configured, expected) -> None:
     """Scenario: PERMISSIONS-004."""
+    harness.config.language = configured
+    harness.config.save()
     client = harness.local_client()
+    headers = harness.csrf(client)
+    if language is not None:
+        headers["Accept-Language"] = language
     response = client.put(
         "/api/permissions/authorized-users",
         json={
@@ -66,11 +78,11 @@ def test_permissions_004_instance_managed_write_advances_revision(harness) -> No
             "if_match_revision": 0,
             "if_match_instance_id": "inst-current",
         },
-        headers={**harness.csrf(client), "Accept-Language": "zh-CN, en;q=0.8"},
+        headers=headers,
     )
 
     assert response.status_code == 200
-    assert harness.backend_requests[-1]["headers"]["Accept-Language"] == "zh"
+    assert harness.backend_requests[-1]["headers"]["Accept-Language"] == expected
     assert response.get_json()["instance_id"] == "inst-current"
     assert response.get_json()["authorization_revision"] == 1
     assert harness.projection["access"]["entries"][0]["role"] == "editor"

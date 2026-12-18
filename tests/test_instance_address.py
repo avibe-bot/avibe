@@ -558,26 +558,27 @@ def test_a1_only_the_owner_or_this_computer_may_use_the_routes(address):
 
 
 @pytest.mark.parametrize(("language", "configured", "expected"), [
+    ("zh", "en", "zh"),
+    ("en", "zh", "en"),
     ("zh-Hant, en;q=0.5", "en", "zh"),
     ("EN-US", "zh", "en"),
     ("fr", "zh", "zh"),
-    ("fr", "unknown", "en"),
-    (None, "zh", "zh"),  # direct/headless caller
+    ("junk", "unknown", "en"),
+    (None, "zh", "zh"),
 ])
 def test_rename_records_notice_language_at_confirmation(address, language, configured, expected):
     config = settings_service.load_config()
     config.language = configured
     config.save()
-    if language is None:
-        rename_to("new")
-    else:
-        client = ui_server.app.test_client()
-        confirmation = instance_address.preview("new", ("loopback",))["confirmation_id"]
-        response = client.post(
-            "/api/instance-address/change", base_url=LOCAL, json={"confirmation_id": confirmation},
-            headers={**csrf_headers(client, LOCAL), "Accept-Language": language},
-        )
-        assert response.status_code == 202
+    client = ui_server.app.test_client()
+    confirmation = instance_address.preview("new", ("loopback",))["confirmation_id"]
+    headers = csrf_headers(client, LOCAL)
+    if language is not None:
+        headers["Accept-Language"] = language
+    response = client.post(
+        "/api/instance-address/change", base_url=LOCAL, json={"confirmation_id": confirmation}, headers=headers,
+    )
+    assert response.status_code == 202
     assert instance_address._journal(binding())["notice_language"] == expected
 
 
@@ -587,7 +588,7 @@ def test_rename_replays_only_the_recorded_notice_language(address, monkeypatch, 
     config = settings_service.load_config()
     config.language = stored if expected else "zh"
     config.save()
-    rename_to("new")
+    rename_to("new")  # no page language for a headless caller
     if expected is None:
         journal = instance_address._journal(binding())
         if stored is None:
