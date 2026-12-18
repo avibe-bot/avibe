@@ -296,9 +296,9 @@ Android evidence.
 
 ### Package identity and signing
 
-The proposed package name is `bot.avibe.android`, matching the confirmed
-`bot.avibe.ios` identifier. It remains open until the first APK is signed and
-shared.
+Max confirmed on December 18, 2026 that the release package is
+`bot.avibe.android`, the existing Android application ID. Debug builds keep
+`bot.avibe.android.debug`.
 
 Android requires installed and updated APKs to be signed. Updates are accepted
 only when the signing certificates match; a different certificate requires a
@@ -309,9 +309,11 @@ the installed app; affected users would have to uninstall and reinstall a
 differently signed build, losing app-local state unless it was exported.
 Therefore the package name and release signing identity are one-time decisions.
 
-The release key is created once, held through Avibe Vault and protected CI
-secret plumbing, and never stored in the repository or passed as a command-line
-value. CI signs the APK and verifies it with
+Max designated `@cyhhao` as release signing key custodian. Custody acceptance,
+keystore storage and backup, and protected CI signing setup are tracked in
+[#5778](https://github.com/avibe-bot/avibe/issues/5778). The key must never be
+stored in the repository or passed as a command-line value. CI signs the APK
+and verifies it with
 [`apksigner`](https://developer.android.com/tools/apksigner). APK Signature
 Scheme v2 provides whole-file integrity and is available from Android 7.0
 ([AOSP](https://source.android.com/docs/security/features/apksigning/v2),
@@ -454,7 +456,7 @@ with Web UI and release help available in parallel.
 | --- | --- | --- |
 | Native | Kotlin project, System WebView, instance picker, three-class navigation, bridge feature gates, microphone, files, downloads, back behavior | 2.5 weeks |
 | Shared Web UI | Android shell detection, bridge fixtures, recovery hooks, diagnostics | 1 week, parallel |
-| Release | Package and signing decision, CI-signed APK, signed update manifest, install/update path | 1 week, parallel |
+| Release | Release key custody setup, CI-signed APK, signed update manifest, install/update path | 1 week, parallel |
 | Devices | Bring-up on one reference phone and two mainland OEM phones | 0.5 week, overlapping |
 
 Exit: connection, login, chat, voice, attachments, draft restore, renderer
@@ -644,11 +646,11 @@ Settled:
    message catch-up. Formal vendor push is out, and a long-connection foreground
    service is only an evaluation.
 6. **Approved 2026-11-05:** native HarmonyOS is a separate future platform.
+7. **Approved 2026-12-18:** use `bot.avibe.android` for release and keep `.debug`
+   for debug builds. Max designated `@cyhhao` to hold the release signing key;
+   custody confirmation and setup are tracked in #5778.
 
 Open:
-
-7. Confirm the package name (`bot.avibe.android` proposed) before the first
-   release key and APK.
 8. Choose the minimum Android API level and minimum supported WebView from the
    device lab.
 9. Name the exact first five physical devices and their owners.
