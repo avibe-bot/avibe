@@ -6,7 +6,7 @@ import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
 import { whenIdle } from '@/lib/chatPrefetch';
-import { hasNativeVoiceCapture } from '@/lib/native';
+import { appRecordsEveryTake } from '@/lib/voiceRuntimeCore';
 import { preloadableLazy } from '@/lib/preloadableLazy';
 import { voiceConsentForPress } from '@/lib/voiceConsent';
 import { loadVoiceContext, type VoiceContext } from '@/lib/voiceContext';
@@ -172,7 +172,7 @@ function ActiveBotHold({
   // Idle-prewarm AudioContext/AudioWorklet on desktop/Web (no getUserMedia / mic access) so
   // holding a Bot avatar on Home/Inbox does not cold-compile the worklet on first press.
   useEffect(() => {
-    if (hold.available !== true || hasNativeVoiceCapture()) return;
+    if (hold.available !== true || appRecordsEveryTake()) return;
     let cancelled = false;
     const cancelIdle = whenIdle(() => {
       if (cancelled) return;

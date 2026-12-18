@@ -1,9 +1,9 @@
-// Whether, in the iOS App, the App recognises a hold itself and records every voice take
-// (lib/nativeVoiceHold, lib/nativeVoiceCapture). The instance can turn that off
-// (`audio_asr.app_hold`, said by `/api/asr/status`): its pages then recognise a hold
-// themselves and record tap and Show Page takes through the page, as they did before. An off
-// switch that needs no new build: it takes effect at the next status read (a conversation
-// opened, the App reopened).
+// Whether, in the iOS App and on macOS Desktop, the native App records every voice take
+// (lib/nativeVoiceHold, lib/nativeVoiceCapture, lib/desktopVoiceCapture). The instance can turn
+// that off (`audio_asr.app_hold`, said by `/api/asr/status`): its pages then recognise holds
+// themselves and record every take through Web Audio, as they did before. An off switch that
+// needs no new build: it takes effect at the next status read (a conversation opened, the App
+// reopened).
 //
 // And where the main Bot's button in the tab bar opens the microphone
 // (`audio_asr.app_hold_main_at_touch`, said the same way): at touch-down, as the composer does,

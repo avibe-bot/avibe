@@ -23,6 +23,7 @@ use std::time::Duration;
 
 pub mod app_lock;
 mod app_windows;
+pub mod desktop_voice;
 mod device_description;
 pub mod direct;
 pub mod instance_client;
@@ -2151,6 +2152,7 @@ fn build_main_window(
         .initialization_script(show_entry::marker())
         .initialization_script(app_lock::MARKER)
         .initialization_script(app_lock::VOICE_MARKER)
+        .initialization_script(desktop_voice::MARKER)
         .initialization_script(mic_authorization::marker_script())
         .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
         .initialization_script(format!(
@@ -2168,6 +2170,7 @@ fn build_main_window(
             payload.event() == tauri::webview::PageLoadEvent::Started,
         );
         if payload.event() == tauri::webview::PageLoadEvent::Started {
+            desktop_voice::stop_for_webview(webview.app_handle(), webview.label(), "background");
             // The document that opened a Vault sandbox window is gone.
             #[cfg(target_os = "macos")]
             macos_vault_window::opener_navigated(webview.as_ref());
@@ -2247,6 +2250,7 @@ fn build_main_child(
             .initialization_script(show_entry::marker())
             .initialization_script(app_lock::MARKER)
             .initialization_script(app_lock::VOICE_MARKER)
+            .initialization_script(desktop_voice::MARKER)
             .initialization_script(mic_authorization::marker_script())
             .initialization_script(window_return::DESKTOP_FOCUS_MARKER)
             .initialization_script(format!(
@@ -2264,6 +2268,7 @@ fn build_main_child(
                     payload.event() == tauri::webview::PageLoadEvent::Started,
                 );
                 if payload.event() == tauri::webview::PageLoadEvent::Started {
+                    desktop_voice::stop_for_webview(view.app_handle(), view.label(), "background");
                     // The document that opened a Vault sandbox window is gone.
                     #[cfg(target_os = "macos")]
                     macos_vault_window::opener_navigated(&view);
@@ -2340,6 +2345,7 @@ fn build_main_child(
         // Another computer's page draws the same drag strip from its own origin.
         if disposable {
             macos_title_bar::grant_remote_drag(app, label, destination);
+            desktop_voice::grant_remote_voice(app, label, destination);
         }
         #[cfg(acceptance_web_inspector)]
         macos_web_inspector::enable_workbench(&view);
@@ -3211,6 +3217,7 @@ pub fn run() {
                     direct::shell::page_loaded(webview);
                     if payload.event() == tauri::webview::PageLoadEvent::Finished { app_lock::voice_document_ready(webview); }
                     if webview.label() == pet::PET_WINDOW && payload.event() == tauri::webview::PageLoadEvent::Started {
+                        desktop_voice::stop_for_webview(webview.app_handle(), webview.label(), "background");
                         pet::page_loading(webview.app_handle());
                     }
                     if instance_client::is_main_view(webview.app_handle(), webview.label()) && payload.event() == tauri::webview::PageLoadEvent::Finished {
@@ -3222,7 +3229,10 @@ pub fn run() {
                     if matches!(event, RunEvent::WindowEvent { .. }) { app_lock::sync_windows(app); }
                     if matches!(event, RunEvent::Ready) { app_lock::ready(app); }
                     #[cfg(target_os = "macos")]
-                    if matches!(event, RunEvent::Exit) { macos_services::remove(); }
+                    if matches!(event, RunEvent::Exit) {
+                        desktop_voice::stop_all(app, "interrupted");
+                        macos_services::remove();
+                    }
                     #[cfg(target_os = "macos")]
                     if let RunEvent::WindowEvent { label, event: WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(true), .. } = event {
                         if label == MAIN_WINDOW {
@@ -3230,9 +3240,13 @@ pub fn run() {
                         }
                     }
                     if let RunEvent::WindowEvent { label, event: WindowEvent::Destroyed, .. } = event {
+                        desktop_voice::stop_for_webview(app, label, "background");
                         #[cfg(any(windows, target_os = "macos"))]
                         instance_downloads::view_destroyed(label);
-                        if label == MAIN_WINDOW { instance_client::window_destroyed(app); }
+                        if label == MAIN_WINDOW {
+                            desktop_voice::stop_all(app, "background");
+                            instance_client::window_destroyed(app);
+                        }
                     }
                     if let RunEvent::WindowEvent {
                         label,
@@ -3342,7 +3356,13 @@ pub fn run() {
             window_return::focus_main_window,
             show_share::desktop_show_share,
             show_entry::desktop_show_install,
-            show_entry::desktop_show_status
+            show_entry::desktop_show_status,
+            desktop_voice::desktop_voice_permission,
+            desktop_voice::desktop_voice_prepare,
+            desktop_voice::desktop_voice_start,
+            desktop_voice::desktop_voice_adopt,
+            desktop_voice::desktop_voice_stop,
+            desktop_voice::desktop_voice_list_devices
         ])
         .setup(|app| {
             show_entry::refresh_installed(app.handle());
@@ -3366,6 +3386,7 @@ pub fn run() {
             #[cfg(not(feature = "bundled-runtime"))]
             let bootstrap_log = BootstrapLog::disabled();
             app.manage(Shell::new(host, bootstrap_log.clone()));
+            app.manage(desktop_voice::DesktopVoice::new());
             #[cfg(target_os = "macos")]
             app_lock::init(app.handle())?;
             #[cfg(any(target_os = "macos", all(target_os = "windows", target_arch = "x86_64")))]

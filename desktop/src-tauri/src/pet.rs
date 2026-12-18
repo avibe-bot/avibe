@@ -765,6 +765,7 @@ fn build_window(app: &AppHandle, origin: &LoopbackOrigin) -> Option<WebviewWindo
         .initialization_script(DESKTOP_SHELL_MARKER)
         .initialization_script(PET_DRAG_MARKER)
         .initialization_script(crate::app_lock::VOICE_MARKER)
+        .initialization_script(crate::desktop_voice::MARKER)
         .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .title("Avibe")
         .inner_size(width, height)
@@ -1157,6 +1158,18 @@ fn ensure_pet_page(window: &WebviewWindow) -> Result<(), String> {
 
 fn is_pet_caller(label: &str, built_for: Option<&LoopbackOrigin>, url: &Url) -> bool {
     label == PET_WINDOW && is_pet_page(built_for, url)
+}
+
+/// The active Desktop Mini pet WebView showing its own route on the Runtime it
+/// was built for.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_pet_webview(window: &Webview) -> bool {
+    let Some(pet) = window.try_state::<Pet>() else {
+        return false;
+    };
+    window
+        .url()
+        .is_ok_and(|url| is_pet_caller(window.label(), lock(&pet.window_origin).as_ref(), &url))
 }
 
 /// The Workbench in `main`, on the Runtime the shell navigated it to.

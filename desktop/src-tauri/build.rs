@@ -30,7 +30,8 @@ fn main() {
         }
         // main.swift last: it holds the program's top-level code.
         let sources = ["../show-entry/Lifecycle.swift", "../show-entry/main.swift"];
-        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output")).join("show-entry");
+        let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
+        let output = out_dir.join("show-entry");
         for source in sources {
             println!("cargo:rerun-if-changed={source}");
         }
@@ -47,6 +48,43 @@ fn main() {
             .status()
             .expect("build macOS Show entry launcher");
         assert!(status.success(), "macOS Show entry launcher compilation failed");
+
+        let voice_src = "src/macos_voice_capture.m";
+        println!("cargo:rerun-if-changed={voice_src}");
+        let voice_obj = out_dir.join("macos_voice_capture.o");
+        let voice_lib = out_dir.join("libavibe_macos_voice.a");
+        let target = format!("{arch}-apple-macosx12.0");
+        let clang_status = std::process::Command::new("xcrun")
+            .args([
+                "clang",
+                "-c",
+                "-fobjc-arc",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-target",
+                &target,
+                "-mmacosx-version-min=12.0",
+                voice_src,
+                "-o",
+            ])
+            .arg(&voice_obj)
+            .status()
+            .expect("compile macOS native voice capture");
+        assert!(clang_status.success(), "macOS native voice capture compilation failed");
+        let ar_status = std::process::Command::new("xcrun")
+            .args(["ar", "rcs"])
+            .arg(&voice_lib)
+            .arg(&voice_obj)
+            .status()
+            .expect("archive macOS native voice capture");
+        assert!(ar_status.success(), "macOS native voice capture archive failed");
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=avibe_macos_voice");
+        for framework in ["AVFoundation", "CoreAudio", "AudioToolbox", "Foundation"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
     }
     // Packaging cannot enable the native authentication test peer, including a
     // release profile that happens to retain debug assertions.
@@ -121,6 +159,12 @@ fn main() {
         "desktop_show_share",
         "desktop_show_install",
         "desktop_show_status",
+        "desktop_voice_permission",
+        "desktop_voice_prepare",
+        "desktop_voice_start",
+        "desktop_voice_adopt",
+        "desktop_voice_stop",
+        "desktop_voice_list_devices",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(manifest);
     // tauri-build embeds its Windows application manifest, which binds Common

@@ -24,6 +24,8 @@ import { useVaultRequestRefresh } from '@/lib/useVaultRequestRefresh';
 import { vaultRequestType } from '@/lib/vaultRequestPlacement';
 import { useBots } from '@/context/BotsContext';
 import { referenceToMarker, type MentionReference, type SessionReference } from '@/lib/mentions';
+import { appVoiceEnabled } from '@/lib/appVoice';
+import { hasDesktopNativeVoiceCapture } from '@/lib/desktopShell';
 import { ShowPageVoiceDictation } from '@/lib/showPageVoiceDictation';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { VOICE_MESSAGE_METADATA } from '@/lib/voiceMessage';
@@ -1431,7 +1433,8 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
   const [error, setError] = useState<VoiceFailure | null>(null);
   type Capture = { dictation: ShowPageVoiceDictation; ending: boolean; cancelled: boolean };
   const captureRef = useRef<Capture | null>(null);
-  const supported = typeof navigator !== 'undefined' && Boolean(navigator.locks && navigator.mediaDevices?.getUserMedia);
+  const desktopNative = hasDesktopNativeVoiceCapture() && appVoiceEnabled();
+  const supported = typeof navigator !== 'undefined' && Boolean(navigator.locks && (desktopNative || navigator.mediaDevices?.getUserMedia));
   const asrForEpoch = asr.epoch === epoch && asr.enabled === enabled ? asr : { epoch, enabled, available: false, checked: false };
   const available = enabled && supported && asrForEpoch.available;
   // Read ASR status as soon as voice may be used. The pet window is created
@@ -1499,6 +1502,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
       return;
     }
     const before = draft;
+    const useNativeCapture = hasDesktopNativeVoiceCapture() && appVoiceEnabled();
     const capture: Capture = {
       // Kept on the device until its words reach the pet's draft; a take that cannot be
       // transcribed waits in the bound conversation's composer (lib/voiceTakeStore).
@@ -1506,6 +1510,7 @@ function usePetVoice({ enabled, epoch, draft, keepTarget, onOpenComposer, onCapt
         before,
         after: '',
         maxFileBytes: asrForEpoch.maxFileBytes,
+        ...(useNativeCapture ? { nativeCapture: true } : {}),
         onPreview: (text) => { if (epoch.isCurrent() && desktopVoiceLock.current(lockToken) && captureRef.current === capture) setPreview(text); },
         ...(keepTarget ? { keep: { target: keepTarget, intent: 'insert' as const } } : {}),
       }),

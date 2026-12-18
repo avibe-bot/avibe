@@ -4,9 +4,10 @@ import { flushSync } from 'react-dom';
 
 import { apiFetch } from '../../lib/apiFetch';
 import { primeCloudToken } from '../../lib/avibeFetch';
-import { appHoldStartMs, mouseHoldStartMs } from '../../lib/appVoice';
+import { appHoldStartMs, appVoiceEnabled, mouseHoldStartMs } from '../../lib/appVoice';
 import { ignoreDesktopMicAuthorization, isDesktopMicAuthorized } from '../../lib/desktopMicAuthorization';
-import { isDesktopShell } from '../../lib/desktopShell';
+import { hasDesktopNativeVoiceCapture, isDesktopShell } from '../../lib/desktopShell';
+import { desktopVoiceStart, desktopVoiceStop } from '../../lib/desktopVoiceCapture';
 import {
   watchNativeCompatibilityReady,
   hasNativeVoiceCapture,
@@ -31,7 +32,11 @@ import {
 } from '../../lib/nativeVoiceHold';
 import { IS_APPLE, isIosDevice } from '../../lib/platform';
 import type { ShowPageVoiceDictation } from '../../lib/showPageVoiceDictation';
-import { requestVoiceInputStream } from '../../lib/voiceInput';
+import {
+  readVoiceInputSelection,
+  requestVoiceInputStream,
+  SYSTEM_DEFAULT_VOICE_INPUT,
+} from '../../lib/voiceInput';
 import type { VoiceContextSource } from '../../lib/voiceContext';
 import type { VoiceTakeKeep } from '../../lib/voiceTakeKeeper';
 import { createVoiceLevel } from '../../lib/voiceLevel';
@@ -39,6 +44,7 @@ import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voi
 import type { VoiceCaptureState } from '../../lib/voiceRecording';
 import { emitVoiceTelemetry, type VoiceTelemetryEvent, type VoiceTelemetryOutcome } from '../../lib/voiceTelemetry';
 import {
+  appRecordsEveryTake,
   micErrorName,
   notePageHoldTap,
   VoiceTranscriptionError,
@@ -235,6 +241,8 @@ type Press = {
   mouse: boolean;
   /** The microphone this press opened (`pressMicStart`), until its take takes it at the hold. */
   mic: Promise<MediaStream> | null;
+  /** The macOS Desktop native early take started at `pressMicStart`, until adopted or stopped. */
+  earlyNativeTake: string | null;
   micTimer: ReturnType<typeof setTimeout> | null;
   /** The hold-start threshold actually applied to this press, when its timer was armed. */
   holdStart: HoldStartApplied | null;
@@ -257,6 +265,8 @@ type Take = {
   reports: number;
   /** The App's take this one takes: a hold the App recognised itself, recording since touch-down. */
   adopt?: string;
+  /** The macOS Desktop early native take adopted by this take at hold recognition. */
+  desktopAdopt?: string;
   /** This take was locked (hands-free) before or after the microphone opened. */
   locked?: boolean;
   /** Seconds already elapsed before a cancel-undo resumed this take. */
@@ -411,6 +421,11 @@ const noteMicOpened = (opened: boolean): void => {
     // Not kept: this page still knows.
   }
 };
+
+const isDesktopNativeVoice = (): boolean => hasDesktopNativeVoiceCapture() && appVoiceEnabled();
+
+const newDesktopEarlyTakeId = (): string =>
+  `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 
 const stopStream = (stream: MediaStream) => stream.getTracks().forEach((track) => track.stop());
 /** Closes a microphone a press opened and no take used. */
@@ -674,6 +689,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (current.micTimer) clearTimeout(current.micTimer);
     closeMic(current.mic);
     current.mic = null;
+    if (current.earlyNativeTake) {
+      void desktopVoiceStop(current.earlyNativeTake);
+      current.earlyNativeTake = null;
+    }
     releasing.current = true;
     try {
       if (current.element.hasPointerCapture?.(current.pointerId)) current.element.releasePointerCapture(current.pointerId);
@@ -714,6 +733,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (how) reportHold(TELEMETRY_OUTCOME[how], take.current);
     // Over before the page had taken the App's take: the App drops it now, not after its wait.
     if (take.current?.adopt && !take.current.started) void nativeVoiceHoldReject(take.current.adopt);
+    if (take.current?.desktopAdopt && !take.current.started) void desktopVoiceStop(take.current.desktopAdopt);
     // Nothing of the take is kept: its stored copy goes too (a no-op once it was discarded).
     pendingPriorRef.current = null;
     restoredSettleRef.current = null;
@@ -939,15 +959,20 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const startupAsk = isDesktopShell() ? Symbol('capture-start') : null;
     if (startupAsk) permissionAsk.current = startupAsk;
     const keep = latest.current.keep?.();
-    const nativeCapture = hasNativeVoiceCapture() && (granted || isAndroidNativeShell());
+    const desktopNative = isDesktopNativeVoice();
+    const nativeCapture = desktopNative
+      ? true
+      : (hasNativeVoiceCapture() && !hasDesktopNativeVoiceCapture() && (granted || isAndroidNativeShell()));
+    const desktopAdopt = !adopt && desktopNative ? press.current?.earlyNativeTake ?? null : null;
     const pageMic = !adopt && !nativeCapture;
     // The microphone the press opened is this take's from here: it records from now on.
     const opened = pageMic ? press.current?.mic ?? null : null;
-    const holdStart = pageMic ? press.current?.holdStart ?? null : null;
+    const holdStart = (pageMic || desktopNative) ? press.current?.holdStart ?? null : null;
     if (press.current) {
       if (press.current.micTimer) clearTimeout(press.current.micTimer);
       press.current.micTimer = null;
       if (opened) press.current.mic = null;
+      if (desktopAdopt) press.current.earlyNativeTake = null;
     }
     const prefixText = extra.prefixText ?? '';
     const offsetSeconds = extra.offsetSeconds ?? 0;
@@ -957,8 +982,14 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       // The page's own take of a press the App did not follow, or could not record: why.
       ...(!adopt && press.current?.miss ? { holdMiss: press.current.miss } : {}),
       ...(holdStart ? { holdStart } : {}),
-      ...(pageMic && latest.current.holdSurface ? { holdSurface: latest.current.holdSurface } : {}),
-      ...(adopt ? { nativeCapture: { adopt } } : nativeCapture ? { nativeCapture: true } : {}),
+      ...((pageMic || desktopNative) && latest.current.holdSurface ? { holdSurface: latest.current.holdSurface } : {}),
+      ...(adopt
+        ? { nativeCapture: { adopt } }
+        : desktopAdopt
+          ? { nativeCapture: { desktopAdopt } }
+          : nativeCapture
+            ? { nativeCapture: true }
+            : {}),
       before: prefixText,
       after: '',
       context: latest.current.context?.(),
@@ -1000,6 +1031,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       ...(extra.priorPromise ? { priorPromise: extra.priorPromise } : {}),
       ...(extra.priorTakes?.length ? { priorTakes: extra.priorTakes } : {}),
       ...(adopt ? { adopt } : {}),
+      ...(desktopAdopt ? { desktopAdopt } : {}),
     };
     take.current = current;
     // The last take's words (kept for its toast) are not this one's (except when undo-resuming).
@@ -1017,7 +1049,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         return;
       }
       current.started = true;
-      if (pageMic) noteMicOpened(true);
+      if (pageMic || desktopNative) noteMicOpened(true);
       // The take runs from here: setup time is not speech, so it cannot carry a slip past the
       // minimum. A take the App began has been recording since touch-down: it runs from its cue.
       if (!adopt) current.startedAt = Date.now();
@@ -1046,7 +1078,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }, (error: unknown) => {
       // The App no longer had the take (it waits a second for the page, or the system ended it):
       // while the finger is still down, the page starts the take itself, as it does elsewhere.
-      if (adopt && voiceRuntime.isNativeHoldGone(error) && take.current === current && current.ending === 'none' && mounted.current) {
+      if ((adopt || desktopAdopt) && voiceRuntime.isNativeHoldGone(error) && take.current === current && current.ending === 'none' && mounted.current) {
         if (press.current) press.current.miss = 'gone';
         take.current = null;
         dictation.abort();
@@ -1158,6 +1190,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     }
     if (permission === 'denied') {
       end('denied');
+      return;
+    }
+    // macOS Desktop prompts macOS TCC natively during desktop_voice_start.
+    if (isDesktopNativeVoice()) {
+      startTake(permission === 'granted', current.startedAt);
       return;
     }
     if (permission === 'prompt' && !allowedOnAsk) {
@@ -1781,6 +1818,11 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       end('denied');
       return;
     }
+    if (isDesktopNativeVoice()) {
+      void nativeHapticNotify('success');
+      startTake(permission === 'granted', Date.now(), undefined, { locked: true });
+      return;
+    }
     if (permission === 'prompt' && !allowedOnAsk) {
       end('asking');
       const ask = Symbol('permission-ask');
@@ -1917,6 +1959,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       press.current.ends?.();
       if (press.current.micTimer) clearTimeout(press.current.micTimer);
       closeMic(press.current.mic);
+      if (press.current.earlyNativeTake) {
+        void desktopVoiceStop(press.current.earlyNativeTake);
+        press.current.earlyNativeTake = null;
+      }
       press.current.mic = null;
     }
   }, []);
@@ -1963,10 +2009,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (!current || event.pointerId !== current.pointerId) return;
     if (!take.current) {
       if (phaseRef.current !== 'pressing') return;
-      if (!current.reached && !hasNativeVoiceCapture() && availableRef.current !== false && latest.current.holdSurface) {
+      if (!current.reached && (!hasNativeVoiceCapture() || hasDesktopNativeVoiceCapture()) && availableRef.current !== false && latest.current.holdSurface) {
         notePageHoldTap({
           durationMs: Date.now() - current.startedAt,
-          opened: Boolean(current.mic),
+          opened: Boolean(current.mic || current.earlyNativeTake),
           holdSurface: latest.current.holdSurface,
           holdStart: current.holdStart,
         });
@@ -2023,6 +2069,43 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       allowedOnAsk = false;
     });
     current.mic = mic;
+  }, []);
+
+  /** At `pressMicStart` into a macOS Desktop press: start an early native AVAudioEngine take
+   *  when TCC is already authorized so CoreAudio wakes up and buffers speech before `holdMs`. */
+  const openEarlyNative = useCallback(async (startedAt: number, permission: Promise<PermissionState | null>) => {
+    const state = await permission.catch(() => null);
+    if (!mounted.current) return;
+    const current = press.current;
+    if (!current || current.startedAt !== startedAt || current.reached || current.earlyNativeTake) return;
+    if (availableRef.current !== true || voiceConsentForPress() !== 'granted') return;
+    if (!desktopVoiceLock.allowed() || isAnyVoiceCaptureActive()) return;
+    if (!isDesktopNativeVoice()) return;
+    const allowed = state === 'granted' || (state === null && (isDesktopMicAuthorized() || micOpenedBefore() || allowedOnAsk));
+    if (!allowed) return;
+    const earlyTakeId = newDesktopEarlyTakeId();
+    current.earlyNativeTake = earlyTakeId;
+    const selection = readVoiceInputSelection();
+    const deviceUid = selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined;
+    void desktopVoiceStart(earlyTakeId, { early: true, ...(deviceUid ? { deviceUid } : {}) }).then(
+      () => {
+        if ((press.current !== current || current.earlyNativeTake !== earlyTakeId) && take.current?.desktopAdopt !== earlyTakeId) {
+          void desktopVoiceStop(earlyTakeId);
+        }
+      },
+      (error: unknown) => {
+        if (current.earlyNativeTake === earlyTakeId) current.earlyNativeTake = null;
+        const reason = typeof error === 'string'
+          ? error
+          : error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+            ? (error as { message: string }).message
+            : '';
+        if (reason === 'permission') {
+          noteMicOpened(false);
+          allowedOnAsk = false;
+        }
+      },
+    );
   }, []);
 
   const onPointerDown = useCallback((event: ReactPointerEvent<HTMLElement>) => {
@@ -2093,10 +2176,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     // pointerdown call stack so Safari/WebKit preserves user activation for AudioContext.
     const loadedRuntime = getLoadedVoiceRuntime();
     if (loadedRuntime) {
-      if (!hasNativeVoiceCapture()) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
+      if (!appRecordsEveryTake()) void loadedRuntime.prewarmVoiceCapture().catch(() => undefined);
     } else {
       void loadVoiceRuntime().then((rt) => {
-        if (!hasNativeVoiceCapture()) void rt.prewarmVoiceCapture().catch(() => undefined);
+        if (!appRecordsEveryTake()) void rt.prewarmVoiceCapture().catch(() => undefined);
       }).catch(() => undefined);
     }
     const startedAt = Date.now();
@@ -2127,20 +2210,26 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       taken: false,
       mouse: isMouse,
       mic: null,
+      earlyNativeTake: null,
       micTimer: null,
       holdStart: null,
     };
     press.current = current;
-    // The App records its own takes; in a page, the device is started while the press is held,
-    // where a take may record: nothing about the microphone is asked before this account's yes.
-    // When the start value is at or above `holdMs`, the microphone opens at recognition instead
-    // of racing a second timer against `holdReached`.
-    if (!isAndroidCompatibility() && !hasNativeVoiceCapture() && availableRef.current === true && voiceConsentForPress() === 'granted') {
+    // The App records its own takes; in a page (or on macOS Desktop with early native capture),
+    // the device is started while the press is held, where a take may record: nothing about the
+    // microphone is asked before this account's yes. When the start value is at or above `holdMs`,
+    // the microphone opens at recognition instead of racing a second timer against `holdReached`.
+    const desktopNative = isDesktopNativeVoice();
+    const useEarlyTimer = desktopNative || !hasNativeVoiceCapture() || hasDesktopNativeVoiceCapture();
+    if (!isAndroidCompatibility() && useEarlyTimer && availableRef.current === true && voiceConsentForPress() === 'granted') {
       const start = pressMicStart(event.pointerType);
       current.holdStart = start;
       if (start.ms < holdMs) {
         const permission = permissionState();
-        current.micTimer = setTimeout(() => void openMic(startedAt, permission), start.ms);
+        current.micTimer = setTimeout(
+          () => void (desktopNative ? openEarlyNative(startedAt, permission) : openMic(startedAt, permission)),
+          start.ms,
+        );
       }
     }
     setOutcome(null);
@@ -2163,7 +2252,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
         latest.current.onRingStart?.();
       }, ringDelayMs);
     }
-  }, [clearUndo, holdReached, onPointerCancel, onPointerMove, onPointerUp, openMic, setGeo, setOver, surfaceId, toPhase]);
+  }, [clearUndo, holdReached, onPointerCancel, onPointerMove, onPointerUp, openEarlyNative, openMic, setGeo, setOver, surfaceId, toPhase]);
 
   const onLostPointerCapture = useCallback((event: ReactPointerEvent<HTMLElement>) => {
     if (releasing.current) return;

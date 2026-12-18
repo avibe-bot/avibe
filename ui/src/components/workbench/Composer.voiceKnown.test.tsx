@@ -156,4 +156,42 @@ describe('Composer voice control from the last known status', () => {
       closeVoiceConsent();
     }
   });
+
+  it('shows voicePermissionFailed when macOS Desktop native capture rejects with permission', async () => {
+    const win = window as Window & {
+      __AVIBE_DESKTOP_SHELL__?: true;
+      __AVIBE_DESKTOP_VOICE__?: 1;
+      __TAURI_INTERNALS__?: { invoke?: ReturnType<typeof vi.fn> };
+    };
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'desktop_voice_permission') return { state: 'undetermined' };
+      if (cmd === 'desktop_voice_start') throw 'permission';
+      return null;
+    });
+    win.__AVIBE_DESKTOP_SHELL__ = true;
+    win.__AVIBE_DESKTOP_VOICE__ = 1;
+    win.__TAURI_INTERNALS__ = { invoke };
+    know(true);
+    noteVoiceStatus({ voice_consent: 'granted' });
+    try {
+      render(composer());
+      const button = voiceButton();
+      expect(button).not.toBeNull();
+
+      await act(async () => {
+        fireEvent.click(button!);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(await screen.findByText(en.chat.compose.voicePermissionFailed)).toBeTruthy();
+      expect(screen.queryByText(en.chat.compose.voiceStartFailed)).toBeNull();
+    } finally {
+      delete win.__AVIBE_DESKTOP_SHELL__;
+      delete win.__AVIBE_DESKTOP_VOICE__;
+      delete win.__TAURI_INTERNALS__;
+      answerVoiceConsent('denied');
+      closeVoiceConsent();
+    }
+  });
 });

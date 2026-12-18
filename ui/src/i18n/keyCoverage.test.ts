@@ -1020,6 +1020,7 @@ const NON_KEY_LITERALS = [
   'avibe.vault.crypto',
   'avibe.vault.hdAddressCheckFailed',
   'avibe.voice.desktopMicOpened',
+  'avibe.voiceInput.desktopDeviceUid',
   'avibe.voiceInput.deviceId',
   'avibe.workbench.windows.v1',
   'vibe.nativePush.pendingRegistration',

@@ -49,6 +49,7 @@ import {
   claimVoiceCapture,
   deleteMapValueIfCurrent,
   isVoiceControlDisabled,
+  micErrorName,
   VOICE_SEGMENT_MS,
   VOICE_SETTLE_RETRY_WINDOW_MS,
   VOICE_TRANSCRIPTION_CONCURRENCY,
@@ -1668,8 +1669,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       stream?.getTracks().forEach((track) => track.stop());
       if (!unmountedRef.current && desktopVoiceLock.current(lockToken)) {
         setRecording(false);
+        const permissionDenied = micErrorName(error) === 'NotAllowedError';
         showToast(t(
-          stream
+          !permissionDenied && stream
             ? 'chat.compose.voiceStartFailed'
             : 'chat.compose.voicePermissionFailed',
         ), 'error');

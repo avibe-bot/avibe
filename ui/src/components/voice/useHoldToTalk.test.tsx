@@ -26,7 +26,7 @@ type Fake = {
     context?: unknown;
     onLevel?: (rms: number) => void;
     onCaptureState?: (state: 'live' | 'recorder' | 'no_sound') => void;
-    nativeCapture?: boolean | { adopt: string };
+    nativeCapture?: boolean | { adopt: string } | { desktopAdopt: string };
     pressedAt?: number;
     holdMiss?: string;
     holdStart?: { ms: number; source: 'mouse_status' | 'status' | 'default' };
@@ -3602,5 +3602,324 @@ describe('plain release within 500 ms converts to a tap', () => {
     const snapshot = container.querySelectorAll('circle')[1] as SVGCircleElement;
     expect(snapshot.getAttribute('class')).not.toContain('voice-press-ring-fill');
     expect(snapshot.getAttribute('stroke-dasharray')).toContain(String(2 * Math.PI * 15 * 0.55));
+  });
+});
+
+describe('macOS Desktop native AVAudioEngine hold-to-talk', () => {
+  type DesktopWindow = Window & {
+    __AVIBE_DESKTOP_SHELL__?: true;
+    __AVIBE_DESKTOP_VOICE__?: 1;
+    __AVIBE_DESKTOP_MIC__?: 'authorized' | 'denied' | 'restricted' | 'notDetermined';
+    __TAURI_INTERNALS__?: { invoke?: ReturnType<typeof vi.fn> };
+  };
+
+  afterEach(() => {
+    const win = window as DesktopWindow;
+    delete win.__AVIBE_DESKTOP_SHELL__;
+    delete win.__AVIBE_DESKTOP_VOICE__;
+    delete win.__AVIBE_DESKTOP_MIC__;
+    delete win.__TAURI_INTERNALS__;
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: undefined });
+  });
+
+  const installDesktopNative = (permissionStateValue: 'granted' | 'prompt' | 'denied' = 'granted') => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'desktop_voice_permission') {
+        return { state: permissionStateValue === 'prompt' ? 'undetermined' : permissionStateValue };
+      }
+      if (cmd === 'desktop_voice_start') return { sampleRate: 16_000, early: true };
+      if (cmd === 'desktop_voice_stop') return null;
+      return null;
+    });
+    const win = window as DesktopWindow;
+    win.__AVIBE_DESKTOP_SHELL__ = true;
+    win.__AVIBE_DESKTOP_VOICE__ = 1;
+    win.__AVIBE_DESKTOP_MIC__ = permissionStateValue === 'granted' ? 'authorized' : 'notDetermined';
+    win.__TAURI_INTERNALS__ = { invoke };
+    native.capture.mockReturnValue(true);
+    native.permission.mockResolvedValue(permissionStateValue);
+    return invoke;
+  };
+
+  it('starts early native capture at mouse_hold_start_ms, stops on early release, and waits for adopt before listening', async () => {
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+    const invoke = installDesktopNative('granted');
+    pipeline.startMs = 120;
+
+    const el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+
+    // Short press past 200 ms but released before 350 ms holdMs: early take starts and stops cleanly.
+    down(el, 500, 'mouse');
+    await elapse(199);
+    expect(invoke).not.toHaveBeenCalledWith('desktop_voice_start', expect.anything());
+    await elapse(1);
+    await flush();
+    const earlyCalls = invoke.mock.calls.filter(([cmd]) => cmd === 'desktop_voice_start');
+    expect(earlyCalls).toHaveLength(1);
+    const shortEarlyTake = (earlyCalls[0][1] as { take: string; early: boolean }).take;
+    expect(earlyCalls[0][1]).toMatchObject({ take: shortEarlyTake, early: true });
+
+    up(el, 500);
+    await flush();
+    expect(invoke).toHaveBeenCalledWith('desktop_voice_stop', { take: shortEarlyTake });
+    expect(pipeline.takes).toHaveLength(0);
+
+    // Full hold: adopts early take at 350 ms, keeps phase === 'pressing' until start() resolves!
+    invoke.mockClear();
+    down(el, 500, 'mouse');
+    await elapse(200);
+    await flush();
+    const holdEarlyCall = invoke.mock.calls.find(([cmd]) => cmd === 'desktop_voice_start');
+    expect(holdEarlyCall).toBeDefined();
+    const adoptedTakeId = (holdEarlyCall![1] as { take: string }).take;
+
+    await elapse(150);
+    await flush();
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toEqual({ desktopAdopt: adoptedTakeId });
+    // CRITICAL UX: stays in 'pressing' while desktop_voice_adopt awaits first CoreAudio buffer.
+    expect(hold.phase).toBe('pressing');
+
+    await elapse(120);
+    await flush();
+    expect(hold.phase).toBe('listening');
+
+    up(el, 500);
+    await flush();
+    pipeline.takes[0].resolve('hello desktop');
+    await flush();
+  });
+
+  it('recovers cleanly to direct nativeCapture when desktopAdopt rejects with NATIVE_HOLD_GONE', async () => {
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+    installDesktopNative('granted');
+    pipeline.startError = Object.assign(new Error('gone'), { name: NATIVE_HOLD_GONE });
+
+    const el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(200);
+    await flush();
+
+    // Clear startError after the first take's start rejects so the fallback direct take succeeds.
+    await elapse(150);
+    await flush();
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toMatchObject({ desktopAdopt: expect.any(String) });
+
+    pipeline.startError = null;
+    await elapse(1);
+    await flush();
+    expect(pipeline.takes).toHaveLength(2);
+    expect(pipeline.takes[1].input.nativeCapture).toBe(true);
+    await elapse(0);
+    await flush();
+    expect(hold.phase).toBe('listening');
+
+    up(el, 500);
+    await flush();
+    pipeline.takes[1].resolve('recovered');
+    await flush();
+  });
+
+  it('routes undetermined macOS TCC directly to desktop native capture without calling getUserMedia', async () => {
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+    installDesktopNative('prompt');
+    const getUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(350);
+    await flush();
+    await elapse(0);
+    await flush();
+
+    expect(getUserMedia).not.toHaveBeenCalled();
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toBe(true);
+    expect(hold.phase).toBe('listening');
+
+    up(el, 500);
+    await flush();
+    pipeline.takes[0].resolve('prompted natively');
+    await flush();
+  });
+
+  it('stops adopted desktop mic cleanly without mic-failed when pointer releases while desktop_voice_adopt is pending', async () => {
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+    const invoke = installDesktopNative('granted');
+    pipeline.startMs = 500;
+
+    const el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(200);
+    await flush();
+    const earlyTakeId = (invoke.mock.calls.find(([cmd]) => cmd === 'desktop_voice_start')![1] as { take: string }).take;
+
+    // Hold reaches 350 ms -> starts adoption, still pending in 'pressing'.
+    await elapse(150);
+    await flush();
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toEqual({ desktopAdopt: earlyTakeId });
+    expect(hold.phase).toBe('pressing');
+
+    // Release while adopt is still pending: mic stops cleanly, phase returns to idle, zero mic-failed.
+    up(el, 500);
+    await flush();
+    expect(invoke).toHaveBeenCalledWith('desktop_voice_stop', { take: earlyTakeId });
+    expect(pipeline.takes[0].abort).toHaveBeenCalled();
+    expect(hold.phase).toBe('idle');
+    expect(hold.outcome).not.toBe('mic-failed');
+  });
+
+  it('never starts early desktop capture on prompt/denied TCC, missing consent, or unavailable ASR, and stops early take on slop cancel', async () => {
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+
+    // 1) Prompt TCC
+    const invokePrompt = installDesktopNative('prompt');
+    let el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(250);
+    await flush();
+    expect(invokePrompt).not.toHaveBeenCalledWith('desktop_voice_start', expect.anything());
+    up(el, 500);
+    await flush();
+    cleanup();
+
+    // 2) Denied TCC
+    const invokeDenied = installDesktopNative('denied');
+    el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(250);
+    await flush();
+    expect(invokeDenied).not.toHaveBeenCalledWith('desktop_voice_start', expect.anything());
+    up(el, 500);
+    await flush();
+    cleanup();
+
+    // 3) Missing consent
+    pipeline.asr.consent = null;
+    noteVoiceStatus({ available: true, consent: null });
+    const invokeNoConsent = installDesktopNative('granted');
+    el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(250);
+    await flush();
+    expect(invokeNoConsent).not.toHaveBeenCalledWith('desktop_voice_start', expect.anything());
+    up(el, 500);
+    await flush();
+    cleanup();
+    pipeline.asr.consent = 'granted';
+    noteVoiceStatus({ available: true, consent: 'granted' });
+
+    // 4) Unavailable ASR
+    pipeline.asr.available = false;
+    const invokeUnavail = installDesktopNative('granted');
+    el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(250);
+    await flush();
+    expect(invokeUnavail).not.toHaveBeenCalledWith('desktop_voice_start', expect.anything());
+    up(el, 500);
+    await flush();
+    cleanup();
+    pipeline.asr.available = true;
+
+    // 5) Slop slide-cancel before holdMs stops the early take cleanly.
+    const invokeSlop = installDesktopNative('granted');
+    el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(200);
+    await flush();
+    const earlyTakeId = (invokeSlop.mock.calls.find(([cmd]) => cmd === 'desktop_voice_start')![1] as { take: string }).take;
+    // Slide past mouse slop threshold (before 350 ms holdMs).
+    move(el, 500 - 40);
+    await flush();
+    expect(invokeSlop).toHaveBeenCalledWith('desktop_voice_stop', { take: earlyTakeId });
+    expect(hold.phase).toBe('idle');
+  });
+
+  it('falls back to Web Audio getUserMedia on macOS Desktop when app_hold is false', async () => {
+    pipeline.asr.appHold = false;
+    noteAppVoice({ app_hold: false, mouse_hold_start_ms: 200 });
+    const invoke = installDesktopNative('granted');
+    native.capture.mockReturnValue(false);
+    native.permission.mockResolvedValue(null);
+
+    const stopTrack = vi.fn();
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] }) as unknown as MediaStream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const el = await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    down(el, 500, 'mouse');
+    await elapse(200);
+    await flush();
+    expect(invoke).not.toHaveBeenCalledWith('desktop_voice_start', expect.anything());
+    expect(getUserMedia).toHaveBeenCalledOnce();
+
+    await elapse(150);
+    await flush();
+    await elapse(0);
+    await flush();
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toBeUndefined();
+    expect(pipeline.takes[0].input.stream).toBeDefined();
+
+    up(el, 500);
+    await flush();
+    pipeline.takes[0].resolve('web audio fallback');
+    await flush();
+  });
+
+  it('supports startLocked and cancel-undo resume on macOS Desktop native capture', async () => {
+    noteAppVoice({ app_hold: true, mouse_hold_start_ms: 200 });
+    installDesktopNative('granted');
+
+    await mount({ gesture: MOUSE_HOLD_GESTURE, holdSurface: 'composer' });
+    await act(async () => {
+      hold.startLocked();
+    });
+    await flush();
+    await elapse(0);
+    await flush();
+
+    expect(pipeline.takes).toHaveLength(1);
+    expect(pipeline.takes[0].input.nativeCapture).toBe(true);
+    expect(hold.phase).toBe('locked');
+
+    // Feed live words, cancel locked take, then undo within 5 s to resume natively.
+    await act(async () => {
+      pipeline.takes[0].input.onPreviewParts?.({ text: 'first part', stash: '' });
+    });
+    await act(async () => {
+      hold.cancelLocked();
+    });
+    await flush();
+    expect(hold.phase).toBe('idle');
+    expect(hold.canUndoCancel).toBe(true);
+
+    await act(async () => {
+      hold.undoCancel();
+    });
+    await flush();
+    await elapse(0);
+    await flush();
+
+    expect(pipeline.takes).toHaveLength(2);
+    expect(pipeline.takes[1].input.nativeCapture).toBe(true);
+    expect(hold.phase).toBe('locked');
+
+    await act(async () => {
+      hold.sendLocked();
+    });
+    await flush();
+    pipeline.takes[1].resolve('second part');
+    await flush();
   });
 });
