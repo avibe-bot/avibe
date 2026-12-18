@@ -1588,12 +1588,16 @@ def update_session(
         # (or pin the picker to the fork's backend) on the next turn.
         existing_metadata.pop("fork_source_native_session_id", None)
         existing_metadata.pop("fork_source_backend", None)
-    # Switching straight back before the other backend binds still needs a fresh
-    # marker: Vibey must bind the very Session id the outbound marker rejects.
-    if bound_switch or (
-        backend_changes and agent_backend == "vibey"
-        and (pending_backend_handoff(existing_metadata) or {}).get("from_native") == session_id
-    ):
+    pending = pending_backend_handoff(existing_metadata) if backend_changes and agent_backend == "vibey" else None
+    returning_to_native = pending is not None and pending["from_native"] == session_id
+    if not bound_native and returning_to_native and pending["from_backend"] == "vibey" and not pending["accepted"]:
+        # No other backend took over. Restore Vibey's unchanged binding so a late bind cannot claim the row
+        # and another switch before the next turn still starts from Vibey.
+        values["native_session_id"] = session_id
+        existing_metadata.pop(BACKEND_HANDOFF_METADATA_KEY)
+        values["metadata_json"] = _dumps_metadata(existing_metadata)
+    elif bound_switch or returning_to_native:
+        # An accepted turn can precede the bind. Refresh its handoff: the old marker rejects Vibey's own id.
         existing_metadata[BACKEND_HANDOFF_METADATA_KEY] = {
             "id": uuid.uuid4().hex,
             "from_backend": current_backend,

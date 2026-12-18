@@ -3221,6 +3221,12 @@ def test_bind_agent_session_by_id_holds_a_switched_session_for_the_new_backend(t
     db_path = tmp_path / "vibe.sqlite"
     service = SQLiteSessionsService(db_path)
 
+    def switch(session_id: str, backend: str) -> None:
+        with service.engine.begin() as conn:
+            workbench_sessions_service.update_session(
+                conn, session_id, agent_backend=backend, agent_name=backend, runtime_idle_through_turn=""
+            )
+
     def switched(anchor: str, from_backend: str, to_backend: str) -> str:
         reserved_id = service.reserve_agent_session(
             scope_key="slack::channel::C123",
@@ -3230,10 +3236,7 @@ def test_bind_agent_session_by_id_holds_a_switched_session_for_the_new_backend(t
         )
         assert reserved_id is not None
         service.bind_agent_session_by_id(session_id=reserved_id, native_session_id=f"{from_backend}-native")
-        with service.engine.begin() as conn:
-            workbench_sessions_service.update_session(
-                conn, reserved_id, agent_backend=to_backend, agent_name=to_backend, runtime_idle_through_turn=""
-            )
+        switch(reserved_id, to_backend)
         return reserved_id
 
     def state(session_id: str) -> tuple[str, str, dict | None]:
@@ -3263,17 +3266,33 @@ def test_bind_agent_session_by_id_holds_a_switched_session_for_the_new_backend(t
         accept(vibey)
         assert state(vibey) == ("vibey", vibey, None)
 
-        # Return without ever starting Codex. Vibey binds the same id as before,
-        # which must not be mistaken for a late bind from the abandoned route.
-        for backend in ("codex", "vibey"):
-            with service.engine.begin() as conn:
-                workbench_sessions_service.update_session(
-                    conn, vibey, agent_backend=backend, agent_name=backend, runtime_idle_through_turn=""
-                )
+        # Picking Claude and switching straight back kept Vibey's context. No handoff is due,
+        # and a late bind cannot take the session before the next Vibey turn.
+        switch(vibey, "claude")
+        switch(vibey, "vibey")
+        assert state(vibey)[2] is None
+        service.bind_agent_session_by_id(session_id=vibey, native_session_id="late", vibe_agent_backend="claude")
+        assert state(vibey) == ("vibey", vibey, None)
+
+        # Claude can accept a turn before binding. Returning then still owes a fresh handoff.
+        switch(vibey, "claude")
+        accept(vibey)
+        switch(vibey, "vibey")
+        marker = state(vibey)[2]
+        assert marker["from_backend"] == "claude" and not marker["accepted"]
         service.bind_agent_session_by_id(session_id=vibey, native_session_id=vibey, vibe_agent_backend="vibey")
         assert state(vibey)[:2] == ("vibey", vibey)
         accept(vibey)
         assert state(vibey)[2] is None
+
+        # The reverse trip is different: Claude needs a new native, not its superseded id.
+        original = switched("slack_return", "claude", "vibey")
+        switch(original, "claude")
+        service.bind_agent_session_by_id(
+            session_id=original, native_session_id="claude-native", vibe_agent_backend="claude"
+        )
+        assert state(original)[:2] == ("claude", "")
+        assert state(original)[2]["from_native"] == "claude-native"
 
         # Accept-then-bind (Claude reports acceptance before its init binds the id).
         claude = switched("slack_claude", "codex", "claude")
