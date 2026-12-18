@@ -650,6 +650,32 @@ def strip_file_links(text: str) -> str:
     return _strip_file_links(text)
 
 
+def add_reply_attachments(text: str, links: str) -> str:
+    """Add generated file links before an existing trailing quick-reply group."""
+    if not links:
+        return text
+    ranges, mask = _reply_markdown_source(text)
+    visible = _remove_ranges(text, ranges) if ranges else text
+    body, mask = (
+        _trim_blank_boundary_lines_with_mask(visible, _remove_ranges(mask, ranges))
+        if ranges else (text, mask)
+    )
+    buttons, prefix = _extract_buttons(body, mask)
+    if not buttons:
+        return f"{text.rstrip()}\n\n{links}"
+
+    # Insert into the original source so its silent controls still reach the
+    # dispatcher intact. Map the cut back through trimming and control removal.
+    cut = len(prefix)
+    if ranges:
+        cut += visible.index(body)
+        for start, end in ranges:
+            if start > cut:
+                break
+            cut += end - start
+    return f"{text[:cut].rstrip()}\n\n{links}\n{text[cut:]}"
+
+
 def strip_silent_blocks(text: str) -> str:
     """Remove silent directives outside Markdown code spans and fences."""
     return _strip_silent_blocks_with_mask(text)[0]
@@ -657,20 +683,21 @@ def strip_silent_blocks(text: str) -> str:
 
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:
     """Remove controls and retain the original Markdown eligibility mask."""
-    if not text:
-        return text, text
-    if "<silent" not in text.lower():
-        return text, mask_markdown_code(text)
-
-    candidates = _silent_control_candidates(text)
-    ranges, markdown_mask = _silent_control_ranges_and_mask(text, candidates)
-
+    ranges, markdown_mask = _reply_markdown_source(text)
     if not ranges:
         return text, markdown_mask
 
     cleaned = _remove_ranges(text, ranges)
     cleaned_mask = _remove_ranges(markdown_mask, ranges)
     return _trim_blank_boundary_lines_with_mask(cleaned, cleaned_mask)
+
+
+def _reply_markdown_source(text: str) -> Tuple[List[Tuple[int, int]], str]:
+    if not text:
+        return [], text
+    if "<silent" not in text.lower():
+        return [], mask_markdown_code(text)
+    return _silent_control_ranges_and_mask(text, _silent_control_candidates(text))
 
 
 # ---------------------------------------------------------------------------

@@ -10,6 +10,8 @@ from unittest.mock import ANY, AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.reply_enhancer import process_reply
+
 # Beside the installed ``modules`` package, which is the repository in a source
 # checkout and site-packages when the tests run against a released wheel.
 _MODULES_SPEC = importlib.util.find_spec("modules")
@@ -909,12 +911,12 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         result = agent.emit_result_message.await_args.args[1]
         assert "![generated image](" in result
 
-    async def test_completed_inline_images_are_bound_to_call_and_appended_to_text_result(self):
+    async def test_completed_inline_images_are_bound_to_call_and_preserve_quick_replies(self):
         agent = _StubAgent()
         handler = CodexEventHandler(agent)
         request = SimpleNamespace(base_session_id="session-1", context=object(), started_at=0)
         state = agent._turn_registry.register_turn("turn-1", request)
-        state.pending_assistant = ("Image ready.", "markdown")
+        state.pending_assistant = ("Image ready.\n\n---\n[Keep] | [Revise]", "markdown")
 
         image = base64.b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
@@ -958,7 +960,10 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
 
         result = agent.emit_result_message.await_args.args[1]
         assert result.startswith("Image ready.\n\n![generated image](file://")
-        assert result.count("![generated image](") == 2
+        for keep_file_links in (False, True):
+            reply = process_reply(result, keep_file_links=keep_file_links)
+            assert {file.path for file in reply.files} == {str(path.resolve()) for path in generated}
+            assert [button.text for button in reply.buttons] == ["Keep", "Revise"]
 
     async def test_terminal_turn_snapshot_persists_image_without_item_notification(self):
         agent = _StubAgent()

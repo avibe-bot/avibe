@@ -108,7 +108,7 @@ from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, r
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import should_retry_silent_reply, turn_owes_direct_reply
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
     VibeyContextHost,
@@ -540,17 +540,19 @@ class VibeyAgent(BaseAgent):
         found = await asyncio.to_thread(self._committed_final, run.session_id, run.turn_id)
         if found is None:
             return False
-        row_id, message_type, message, display = found
+        row_id, message_type, message, display, images = found
         run.final_row, run.reason = row_id, "completed"
         run.responses[row_id] = message
         run.replied[row_id] = message_type != "error"
         run.committed_display = display
+        if images:
+            run.reply_images[row_id] = images
         return True
 
     def _committed_final(
         self, session_id: str, turn_id: str
-    ) -> Optional[tuple[str, str, AssistantMessage, Optional[str]]]:
-        """``(row_id, type, message, committed display or None once delivered)`` of the Turn's final."""
+    ) -> Optional[tuple[str, str, AssistantMessage, Optional[str], tuple[HostedImage, ...]]]:
+        """Read the model response and the display inputs for a final not yet delivered."""
         with self._engine.connect() as conn:
             final = committed_final(conn, session_id, turn_id)
             row = (
@@ -564,13 +566,21 @@ class VibeyAgent(BaseAgent):
             return None
         try:
             content = json.loads(row.content_json or "{}")
-            message = message_from_dict(content["model"]["message"])
+            model = content["model"]
+            message = message_from_dict(model["message"])
         except (TypeError, ValueError, KeyError):
             logger.warning("Vibey could not read the committed final %s of Turn %s", final.row_id, turn_id)
             return None
         if not isinstance(message, AssistantMessage):
             return None
-        return final.row_id, final.message_type, message, None if "kind" in content else str(row.content_text or "")
+        display = None if "kind" in content else str(row.content_text or "")
+        images: tuple[HostedImage, ...] = ()
+        if display is not None:
+            try:
+                images = tuple(HostedImage(**image) for image in model.get("reply_images", ()))
+            except (TypeError, ValueError):
+                logger.warning("Vibey could not read the committed final's reply images for Turn %s", turn_id)
+        return final.row_id, final.message_type, message, display, images
 
     def _cut_by_service_stop(self, run: _Run) -> bool:
         """Whether a run that did not complete ended while the service was stopping."""
@@ -1671,10 +1681,9 @@ class VibeyAgent(BaseAgent):
             failed = final_outcome(final, replied=replied) == "failed" or run_failed_after_commit
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
-            body, citations = self._display_with_citations(
-                final, final=True, replied=bool(replied), images=run.reply_images.get(run.final_row, ())
-            )
-            if run.committed_display is not None and citations is None:
+            images = run.reply_images.get(run.final_row, ())
+            body, citations = self._display_with_citations(final, final=True, replied=bool(replied), images=images)
+            if run.committed_display is not None and citations is None and not images:
                 body = run.committed_display
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
@@ -2524,7 +2533,7 @@ class VibeyAgent(BaseAgent):
             return body
         # A reply that is only images still says what it carries, as the Codex backend's does.
         lead = body.rstrip() or i18n_t("info.generatedImagesFallback", self._language())
-        return f"{lead}\n\n{links}"
+        return add_reply_attachments(lead, links)
 
     @staticmethod
     def _image_links(images: Sequence[tuple[str, str]], body: str) -> str:

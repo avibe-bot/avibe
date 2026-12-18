@@ -25,6 +25,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import struct
 import threading
 import time
@@ -86,6 +87,7 @@ from storage.models import (
     agent_events,
     agent_runs,
     agent_sessions,
+    media_objects,
     message_deliveries as message_deliveries_table,
     messages,
     session_turns,
@@ -146,6 +148,7 @@ class _IMClient:
         self.sent: list[str] = []
         self.routes: list[tuple[str, str, str]] = []
         self.uploads: list[str] = []
+        self.keyboards = []
         self.attempts = 0
         self.fail_sends: set[int] = set()
         self.fail_uploads = 0
@@ -170,6 +173,8 @@ class _IMClient:
         return f"im-{self.attempts}"
 
     async def send_markdown_message(self, context, text, keyboard=None, subtext=None):
+        if keyboard is not None:
+            self.keyboards.append(keyboard)
         return await self.send_message(context, text, subtext=subtext, _route="reply")
 
     async def upload_file_from_path(self, context, file_path, title=None):
@@ -182,6 +187,7 @@ class _IMClient:
         return f"file-{len(self.uploads)}"
 
     async def send_message_with_buttons(self, context, text, keyboard, parse_mode=None, subtext=None):
+        self.keyboards.append(keyboard)
         return await self.send_message(context, text, parse_mode=parse_mode)
 
     async def edit_message(self, context, message_id, text=None, keyboard=None, parse_mode=None, subtext=None):
@@ -4192,6 +4198,13 @@ async def test_a_restart_rerun_ends_with_the_final_its_cut_run_committed(
         SESSION, assistant("<silent>done</silent>" if case == "silent" else answer), final=True,
         images=(HostedImage(path=str(image), mime="image/jpeg"),) if case == "undelivered" else (),
     )
+    if case == "undelivered":
+        # A pre-upgrade final has its complete display but no separate image facts.
+        [committed] = harness.rows("result")
+        content = json.loads(committed["content_json"])
+        del content["model"]["reply_images"]
+        with engine.begin() as conn:
+            conn.execute(update(messages).where(messages.c.id == final.row_id).values(content_json=json.dumps(content)))
     if case == "delivered":
         # It was delivered before the process died, but the Turn was not yet settled.
         await harness.agent.emit_result_message(
@@ -5987,6 +6000,108 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
         [row] = harness.rows("error")
         assert harness.rows("result") == []
         assert (empty in row["content_text"]) is (stop == "stop")
+
+
+@pytest.mark.parametrize("platform", ["avibe", "telegram"])
+@pytest.mark.parametrize("mode", ["live", "recovered-final", "replayed-delivery"])
+async def test_generated_image_and_quick_replies_survive_settlement(
+    engine, session, tmp_path, monkeypatch, published, platform, mode,
+) -> None:
+    """MH-HOSTED-UI-012 / MESSAGE-DELIVERY-333: the same file and choices are delivered once."""
+    import httpx
+    from dataclasses import replace
+
+    from core.reply_enhancer import process_reply
+
+    choice_labels = ["Keep", "Revise"]
+    comparison = tmp_path / "comparison.jpg"
+    comparison.write_bytes(_JPEG)
+    answer = "Compare with the previous version."
+    body = f"{answer}\n\n![Comparison]({comparison.as_uri()})\n\n---\n[Keep] | [Revise]"
+    citation = Citation(url="https://example.test/reference", start=0, end=len(answer))
+    final = AssistantMessage((TextBlock(text=body, citations=(citation,)),), ORIGIN, "stop")
+    call = ToolCallBlock(id="call_img", name="image_generate", arguments={"model": "gpt-image-2", "prompt": "Draw a square"})
+
+    def gateway(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/vibey/v1/hosted-tools/image_generate"
+        return httpx.Response(200, json={
+            "record": {"status": "completed", "sources": []},
+            "execution": _DIRECT,
+            "generation": {"size": "1024x1024"},
+            "images": [{"data": base64.b64encode(_JPEG).decode()}],
+        })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
+        harness = _Harness(
+            engine, tmp_path, platform,
+            [[Done(AssistantMessage((call,), ORIGIN, "tool_use"))], [Done(final)]],
+            gateway_client=client,
+        )
+        harness.controller.hub_hosted_tools = {"image_generate": _image_entry("gpt-image-2")}
+        request = harness.request("Draw a square")
+        turn_id = _turn(request.context)
+        readback = []
+        settle = harness.agent._settle
+
+        async def capture_committed_final(run):
+            [row] = harness.rows("result")
+            readback.append(row)
+            if mode != "recovered-final":
+                await settle(run)
+
+        with monkeypatch.context() as cut:
+            cut.setattr(harness.agent, "_settle", capture_committed_final)
+            await harness.agent.handle_message(request)
+        [committed] = readback
+        model = json.loads(committed["content_json"])["model"]
+        assert model["message"]["content"][0]["text"] == body
+        parsed_commit = process_reply(committed["content_text"], keep_file_links=True)
+        assert [button.text for button in parsed_commit.buttons] == choice_labels
+        authored, generated = parsed_commit.files
+        assert authored.path == str(comparison)
+        assert Path(generated.path).read_bytes() == _JPEG
+
+        # An authored link to the exact generated file consumes that attachment once.
+        [generated_record] = model["reply_images"]
+        assert generated_record["path"] == generated.path
+        already_linked = body.replace(comparison.as_uri(), Path(generated.path).as_uri())
+        assert harness.agent._with_images(already_linked, (HostedImage(**generated_record),)) == already_linked
+
+        if mode != "live":
+            assert bool(harness.controller.terminals) is (mode == "replayed-delivery")
+            with engine.begin() as conn:
+                turn = message_deliveries.get_turn(conn, turn_id)
+                assert message_deliveries.rotate_restart_generation(
+                    conn, turn_id, expected_version=int(turn["version"]), streak=1,
+                    response_seq=committed["context_seq"],
+                )
+            harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
+            harness.new_agent()
+            context = _context(platform, SESSION, turn_id=turn_id, delivery_id=request.context.platform_specific["delivery_id"])
+            context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+            calls_before_restart = len(harness.provider.requests)
+            await harness.agent.handle_message(replace(request, context=context, message="", user_message=""))
+            assert len(harness.provider.requests) == calls_before_restart
+
+    [result] = harness.rows("result")
+    assert result["id"] == committed["id"]
+    assert harness.controller.terminals[-1]["is_error"] is False
+    assert "[Keep]" not in result["content_text"]
+    assert "https://example.test/reference" in result["content_text"]
+    if platform == "avibe":
+        assert _announced(published, result["id"]) == 1
+        assert json.loads(result["content_json"])["quick_replies"] == choice_labels
+        tokens = re.findall(r"/api/media/([\w-]+)", result["content_text"])
+        assert len(tokens) == 2
+        with engine.connect() as conn:
+            saved_paths = [conn.execute(
+                select(media_objects.c.local_path).where(media_objects.c.token == token)
+            ).scalar_one() for token in tokens]
+        assert saved_paths == [str(comparison.resolve()), str(Path(generated.path).resolve())]
+    else:
+        [keyboard] = harness.controller.im_client.keyboards
+        assert [button.text for row in keyboard.buttons for button in row] == choice_labels
+        assert harness.controller.im_client.uploads == [str(comparison.resolve()), str(Path(generated.path).resolve())]
 
 
 async def test_a_proxied_call_after_the_turn_moved_to_another_source_runs_on_the_hop_it_now_holds(

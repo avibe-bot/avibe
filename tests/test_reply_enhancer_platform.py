@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import core.reply_enhancer as reply_enhancer
@@ -18,6 +20,55 @@ from core.system_prompt_injection import build_system_prompt_injection
 from modules.agents.base import AgentRequest, BaseAgent
 from modules.im import MessageContext
 
+
+_CHOICES = ("Keep", "Revise")
+_GROUP = "---\n[Keep] | [Revise]"
+_AUTHORED_IMAGE = "![Comparison](file:///tmp/comparison.jpg)"
+_GENERATED_IMAGES = (
+    "![First](file:///tmp/first.png)",
+    "![Second](file:///tmp/second.png)",
+)
+
+
+@pytest.mark.parametrize("keep_file_links", [True, False], ids=["web", "im"])
+@pytest.mark.parametrize(
+    ("body", "count", "choices"),
+    [
+        ("Plain reply", 0, ()),
+        ("Plain reply", 1, ()),
+        (f"Compare these.\n\n{_AUTHORED_IMAGE}\n\n{_GROUP}", 1, _CHOICES),
+        (f"Compare these.\n\n{_AUTHORED_IMAGE}\n\n{_GROUP}", 2, _CHOICES),
+        ("Choose an edit.\n\n[Keep] | [Revise]", 1, _CHOICES),
+        (f"> A source quote\n\nChoose an edit.\n\n{_GROUP}", 1, _CHOICES),
+        (f"Literal Markdown:\n\n```markdown\n{_GROUP}\n```", 1, ()),
+        ("Source:\n\n---\n[Release notes](https://example.test/notes)", 1, ()),
+        ("| A | B |\n| - | - |\n| [Keep] | [Revise] |", 1, ()),
+        (f"Read this.\n\n{_GROUP}\n\n{_AUTHORED_IMAGE}", 1, ()),
+        (f"<silent>private</silent>\n\nChoose.\n\n{_GROUP}\n\n<silent>trace</silent>", 2, _CHOICES),
+    ],
+    ids=[
+        "text-without-attachments", "text-and-image", "authored-and-generated-image",
+        "authored-and-two-generated-images", "without-rule", "after-blockquote", "code-example",
+        "reference-links", "table-row", "nonterminal-authored-block", "silent-controls",
+    ],
+)
+def test_automatic_attachments_preserve_reply_choices_and_content(body, count, choices, keep_file_links):
+    """Only a group the existing parser accepts is repositioned around generated links."""
+    original = process_reply(body, keep_file_links=keep_file_links)
+    images = "\n\n".join(_GENERATED_IMAGES[:count])
+    composed = reply_enhancer.add_reply_attachments(body, images)
+    parsed = process_reply(composed, keep_file_links=keep_file_links)
+
+    assert tuple(button.text for button in original.buttons) == choices
+    assert tuple(button.text for button in parsed.buttons) == choices
+    if not count:
+        assert composed == body
+        return
+    generated = process_reply(images, keep_file_links=keep_file_links)
+    assert parsed.files == [*original.files, *generated.files]
+    assert parsed.text == f"{original.text}\n\n{generated.text}"
+    if "<silent>" in body:
+        assert composed.count("<silent>") == 2
 
 
 # Each input grows by this factor between the two timed runs.
