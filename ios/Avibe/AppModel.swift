@@ -484,6 +484,9 @@ final class AppModel: ObservableObject {
     let deviceChannelEnabled: Bool
     private let deviceLinkStore: DeviceLinkStoring
     private let deviceChannelClient: DeviceChannelRequesting
+    #if DEBUG
+    private let testDeviceProxy: DeviceSecureProxyRoute?
+    #endif
     private let deviceResultStore: DeviceResultStoring
     /// The device channel's links (#4510).
     private lazy var deviceLink = DeviceLinkCoordinator(
@@ -492,8 +495,7 @@ final class AppModel: ObservableObject {
         client: deviceChannelClient,
         shellVersion: NativeShellMetadata().shellVersion,
         route: { [weak self] origin in
-            guard let url = URL(string: origin) else { return .unavailable }
-            return self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
+            self?.secureNativeDeviceRoute(origin: origin) ?? .unavailable
         },
         manifestBody: {
             DeviceChannelManifest.body(
@@ -526,12 +528,7 @@ final class AppModel: ObservableObject {
         links: deviceLink,
         client: deviceChannelClient,
         route: { [weak self] origin in
-            guard let url = URL(string: origin) else { return .unavailable }
-            let route = self?.directPathController?.nativeRoute(forInstanceURL: url) ?? .normal
-            // The native route is a foreground one: in the background the
-            // listener is closed and its port may be another process's.
-            if case .listener = route, UIApplication.shared.applicationState == .background { return .unavailable }
-            return route
+            self?.secureNativeDeviceRoute(origin: origin) ?? .unavailable
         },
         results: deviceResultStore,
         accountID: { [weak self] in self?.sessionCoordinator.settledAccountID },
@@ -563,6 +560,14 @@ final class AppModel: ObservableObject {
             self?.sessionCoordinator.confirmedListedOrigin(accountID: accountID, instanceID: instanceID) ?? .unconfirmed
         }
     )
+
+    private func secureNativeDeviceRoute(origin: String) -> DeviceChannelRoute {
+        guard UIApplication.shared.applicationState != .background, let url = URL(string: origin) else { return .unavailable }
+        #if DEBUG
+        if let testDeviceProxy, testDeviceProxy.available { return .secureListener(testDeviceProxy) }
+        #endif
+        return directPathController?.secureDeviceRoute(forInstanceURL: url) ?? .unavailable
+    }
 
     /// The instance open in front, for the device channel.
     private var openDeviceInstanceID: String? {
@@ -920,6 +925,7 @@ final class AppModel: ObservableObject {
         networkPath: NetworkPathReading? = nil,
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
+        testDeviceProxy: DeviceSecureProxyRoute? = nil,
         deviceResultStore: DeviceResultStoring? = nil,
         // Mirrors `DeviceChannelRelease.shipsV1`; tests inject `false`.
         deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
@@ -928,6 +934,9 @@ final class AppModel: ObservableObject {
         self.deviceChannelEnabled = deviceChannelEnabled
         self.deviceLinkStore = deviceLinkStore ?? DeviceLinkKeychainStore()
         self.deviceChannelClient = deviceChannelClient ?? DeviceChannelClient()
+        #if DEBUG
+        self.testDeviceProxy = deviceChannelClient == nil ? nil : testDeviceProxy
+        #endif
         self.deviceResultStore = deviceResultStore
             ?? DeviceResultFileStore.standard().map { $0 as DeviceResultStoring } ?? DeviceResultUnavailableStore()
         self.defaults = defaults
@@ -1086,6 +1095,9 @@ final class AppModel: ObservableObject {
         // sent now and whenever the network returns (#4510).
         deviceLink.watchNetwork()
         deviceRequestsReady = true
+        healthSync?.secureDeviceRoute = { [weak self] origin in
+            self?.secureNativeDeviceRoute(origin: origin) ?? .unavailable
+        }
         // Off, nothing claims, whatever links an earlier build left.
         if deviceChannelEnabled {
             deviceRequests.register(SystemScheduleClaimHandler { [weak self] claim, reporter in
@@ -1137,6 +1149,10 @@ final class AppModel: ObservableObject {
                 else {
                     return .unavailable
                 }
+                let foreground = UIApplication.shared.applicationState != .background
+                guard foreground, self.secureNativeDeviceRoute(origin: origin).securePort != nil else {
+                    return .waitingForSecureConnection
+                }
                 // Only a link its instance has confirmed (since this launch and
                 // any lapse) carries Health's data. One kept but unconfirmed is
                 // confirmed first: nothing goes until its manifest is answered.
@@ -1166,13 +1182,9 @@ final class AppModel: ObservableObject {
                 else {
                     return .unavailable
                 }
-                // The public address only in the background (the contract's
-                // exception for background uploads); otherwise the instance's
-                // own route, for this exact link.
-                let foreground = UIApplication.shared.applicationState != .background
                 let accepted = "\(link.deviceID)#\(link.linkEpoch)"
                 return .link(HealthLinkTransport(
-                    bearer: link.bearer, foreground: foreground,
+                    foreground: foreground,
                     authorizes: { [weak self] body in
                         // Health's own authority for this body's frozen grant
                         // (current, not retired, nothing held, owed or
@@ -1194,19 +1206,6 @@ final class AppModel: ObservableObject {
                         await self?.deviceRequests.healthDays(link: link, body: body)
                     }
                 ))
-            }
-            healthSync?.onLinkRefused = { [weak self] bearer, updateRequired in
-                // A background upload's answer about its exact credential: a
-                // typed refusal retires it, a 426 stops it, as the request loop
-                // does for its own requests — only while the address is still
-                // the confirmed listed one.
-                guard let self, let accountID = self.sessionCoordinator.settledAccountID else { return }
-                for link in self.deviceLink.confirmationUses(accountID: accountID) where link.bearer == bearer {
-                    guard case .confirmed(let listed) = self.sessionCoordinator.confirmedListedOrigin(
-                        accountID: link.accountID, instanceID: link.instanceID
-                    ), DeviceRequestLoop.sameOrigin(link.origin, listed) else { continue }
-                    if updateRequired { self.deviceRequests.updateRequired(link) } else { self.deviceLink.linkRefused(link) }
-                }
             }
         }
     }

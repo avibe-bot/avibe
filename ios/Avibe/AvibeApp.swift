@@ -118,6 +118,9 @@ final class AvibeAppDelegate: NSObject, UIApplicationDelegate,
             MainActor.assumeIsolated { AppLockController.shared.start() }
         }
         VoiceCaptureLaunch.markLaunched()
+        if LaunchServices.current.healthSync {
+            MainActor.assumeIsolated { Self.healthSync.backgroundUploader?.reconnect() }
+        }
         #if DEBUG
         Task { @MainActor in
             await TurnActivityFixtureLaunch.run()

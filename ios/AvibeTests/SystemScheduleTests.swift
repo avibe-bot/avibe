@@ -3515,6 +3515,7 @@ final class SystemScheduleTests: XCTestCase {
             badgeCenter: SystemScheduleRaceBadgeCenter(),
             deviceLinkStore: linkStore,
             deviceChannelClient: channel,
+            testDeviceProxy: DeviceSecureProxyRoute(port: 4711) { true },
             deviceResultStore: DeviceResultMemoryStore(),
             deviceChannelEnabled: true
         )

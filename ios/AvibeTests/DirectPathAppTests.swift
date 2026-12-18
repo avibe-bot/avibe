@@ -10200,6 +10200,7 @@ final class DirectPathAppTests: XCTestCase {
                     networkPath: networkPath,
                     deviceLinkStore: deviceChannel?.store,
                     deviceChannelClient: deviceChannel?.client,
+                    testDeviceProxy: deviceChannel.map { _ in DeviceSecureProxyRoute(port: 4711) { true } },
                     deviceResultStore: deviceChannel?.results,
                     deviceChannelEnabled: deviceChannelEnabled
                 )
@@ -10225,6 +10226,7 @@ final class DirectPathAppTests: XCTestCase {
                 networkPath: networkPath,
                 deviceLinkStore: deviceChannel?.store,
                 deviceChannelClient: deviceChannel?.client,
+                testDeviceProxy: deviceChannel.map { _ in DeviceSecureProxyRoute(port: 4711) { true } },
                 deviceResultStore: deviceChannel?.results,
                 deviceChannelEnabled: deviceChannelEnabled
             )
