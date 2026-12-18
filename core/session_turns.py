@@ -12967,15 +12967,22 @@ class SessionTurnManager:
         with self._sqlite_engine().connect() as conn:
             deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
             run_ids = [rid for row in deliveries for rid in delivery_store.agent_run_ids_for_delivery(conn, row)]
-        if not run_ids:
-            return True
+            if not run_ids:
+                return True
+            if all(row["state"] == "accepted" for row in deliveries):
+                # A transferred runner already owns native work, including its
+                # pending Stop. Only a terminal Run prevents it from joining.
+                statuses = conn.execute(select(agent_runs.c.status).where(agent_runs.c.id.in_(run_ids))).scalars().all()
+                return len(statuses) == len(run_ids) and all(
+                    normalize_run_status(status) in {"queued", "running"} for status in statuses
+                )
 
         def fence() -> bool:
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
                 turn = delivery_store.get_turn(conn, turn_id)
                 if (
-                    turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES
+                    turn is None or turn["state"] != "starting"
                     or (attempt_id and turn["start_attempt_id"] != attempt_id)
                 ):
                     return False
@@ -12986,9 +12993,7 @@ class SessionTurnManager:
                     run.cancel_requested or normalize_run_status(run.status) not in {"queued", "running"} for run in runs
                 ):
                     return False
-                # Accepted Vibey reruns and already-fenced outage trials keep their own lifecycle.
-                if turn["state"] == "active":
-                    return bool(delivery_store.restart_receipt(turn))
+                # Outage trials already fenced before _run.
                 if any(delivery_store.no_automatic_unknown_start_replay(row, turn_id) for row in deliveries):
                     return True
                 return turn.get("start_receipt_outcome") is None and delivery_store.mark_start_unknown(
