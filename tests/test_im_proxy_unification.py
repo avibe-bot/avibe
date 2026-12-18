@@ -375,7 +375,8 @@ def test_telegram_auth_test_uses_resolve_proxy_for_system_fallback() -> None:
     assert captured["proxy_url"] == "socks5://system:1080"
 
 
-def test_telegram_auth_test_prefers_explicit_over_system() -> None:
+@pytest.mark.parametrize("scheme", ["socks4", "socks5"])
+def test_telegram_auth_test_prefers_explicit_over_system(scheme) -> None:
     """Explicit proxy_url still wins over the detected system proxy."""
     from vibe import api as vibe_api
 
@@ -388,9 +389,10 @@ def test_telegram_auth_test_prefers_explicit_over_system() -> None:
     with patch.object(vibe_api, "_telegram_get_me", new=fake_get_me), patch.object(
         proxy_module, "get_system_socks_proxy", return_value="socks5://system:1080"
     ):
-        vibe_api.telegram_auth_test("123456:abc", proxy_url="socks5://explicit:1080")
+        result = vibe_api.telegram_auth_test("123456:abc", proxy_url=f"{scheme}://explicit:1080")
 
-    assert captured["proxy_url"] == "socks5://explicit:1080"
+    assert result["ok"] is True
+    assert captured["proxy_url"] == f"{scheme}://explicit:1080"
 
 
 # ---------------------------------------------------------------------------

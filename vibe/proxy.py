@@ -70,9 +70,9 @@ def verification_proxy_url(value: str | None, *, telegram: bool = False) -> str 
     try:
         parts = urlsplit(value)
         # Telegram always uses ProxyConnector; Discord and Lark use it for
-        # SOCKS. It requires an explicit port and accepts http or socks5.
-        connector = telegram or parts.scheme == "socks5"
-        schemes = {"http", "socks5"} if connector else {"http", "https"}
+        # SOCKS. It requires an explicit port and accepts http, socks4 and socks5.
+        connector = telegram or parts.scheme in {"socks4", "socks5"}
+        schemes = {"http", "socks4", "socks5"} if connector else {"http", "https"}
         if (parts.scheme in schemes and parts.hostname
                 and (not connector or parts.port is not None)
                 and parts.port != 0 and not parts.netloc.endswith(":")
