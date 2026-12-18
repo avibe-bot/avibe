@@ -166,8 +166,6 @@ from core.agent_core.harness.store import ContextEntry, EntryKind, TranscriptSto
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
-    HostedImage,
-    HostedRecord,
     Message,
     Origin,
     TextBlock,
@@ -177,7 +175,6 @@ from core.agent_core.messages import (
     Usage,
     UserMessage,
     has_reply,
-    image_deliverable,
     message_to_dict,
     text,
     usage_to_dict,
@@ -449,9 +446,6 @@ class Agent:
         # an unfinished continuation or fork after an earlier physical POST already completed.
         self._unsettled_wire_facts: dict[int, dict[str, Any]] = {}
         self._refusals = _Refusals()
-        # The images the run's committed tool results generated, which its final delivers: a reply even without text
-        # (``has_reply``). Read from the committed rows, so a result another writer settled counts as it committed.
-        self._generated_images: list[HostedImage] = []
         # The C-9 cache clock deliberately keys the served provider/model boundary;
         # canonical rows also retain Source identity, but it is not a separate clock.
         self._last_model_at: dict[tuple[str, str], float] = {}
@@ -806,7 +800,6 @@ class Agent:
                 deepcopy(message),
                 final=final,
                 replied=replied,
-                images=tuple(self._generated_images) if final else (),
                 superseded=superseded,
                 **facts,
             ),
@@ -862,8 +855,6 @@ class Agent:
                 self._attempts = []
                 # The Session's earlier opaque refusals hold from this run's first request.
                 self._refusals = _Refusals(opaque=set(projection.opaque_refused))
-                if consume:
-                    self._generated_images = []
                 loaded = True
                 system = self.system
                 self._run_tools = dict(self._tools)
@@ -1252,7 +1243,7 @@ class Agent:
                         and isinstance(terminal, Done)
                         and terminal.message.stop_reason == "refusal"
                         and not streamed_text
-                        and not has_reply(terminal.message, generated_images=bool(self._generated_images))
+                        and not has_reply(terminal.message)
                         and not self._steers
                         and not self._follow_ups
                     )
@@ -1475,7 +1466,7 @@ class Agent:
                                 for item in malformed
                             )
                         ):
-                            replied = has_reply(terminal.partial, generated_images=bool(self._generated_images))
+                            replied = has_reply(terminal.partial)
                             response, _ = await self._commit_model_message(
                                 terminal.partial, emit, replied=replied, keep_open=True
                             )
@@ -1520,13 +1511,10 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    generated_images = bool(self._generated_images)
-                    replied = has_reply(message, generated_images=generated_images)
-                    normal_unanswered_stop = message.stop_reason == "stop" and not generated_images
+                    replied = has_reply(message)
+                    normal_unanswered_stop = message.stop_reason == "stop"
                     # A tool_use stop with only thinking or whitespace has no call to execute.
-                    blank_stop = (
-                        not generated_images and message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
-                    )
+                    blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message)
                     response, final = await self._commit_model_message(
                         message,
                         emit,
@@ -1878,12 +1866,6 @@ class Agent:
             )
             facts_committed = False
         self._rows.append(row)
-        # The committed result, which a settlement race may have taken from another writer, not this execution's.
-        committed = row.message.hosted if isinstance(row.message, ToolResultMessage) else None
-        if (committed is not None and isinstance(committed.record, HostedRecord)
-                and committed.record.status == "completed" and call.name == "image_generate"):
-            # Only an image a surface can deliver counts toward the reply, and is carried with it.
-            self._generated_images.extend(image for image in committed.record.images or () if image_deliverable(image))
         if emit_finished:
             await emit(
                 ToolFinished,

@@ -14,8 +14,8 @@ Two adapter rules live at this boundary, where the loop consumes an input:
   consumption waits, bounded, for the row to exist.
 
 Each committed response is handed to ``on_response`` once, with the loop's
-decision whether it replies and the images a final delivers, for the run that
-owns it; nothing here keeps responses after that.
+decision whether it replies, for the run that owns it; nothing here keeps
+responses after that.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from sqlalchemy.engine import Engine
 from core.agent_core.harness.projection import context_view
 from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry
-from core.agent_core.messages import AssistantMessage, HostedImage, ToolResultMessage, UserMessage
+from core.agent_core.messages import AssistantMessage, ToolResultMessage, UserMessage
 from core.agent_core.tools.paths import to_thread_joined
 from modules.agents.vibey.prompt import (
     EnvironmentValue,
@@ -46,7 +46,7 @@ from storage.agent_transcript import SQLiteTranscriptStore, fork_link
 from storage.models import agent_sessions, messages
 
 EnvironmentSource = Callable[[str], Mapping[str, EnvironmentValue]]
-ResponseObserver = Callable[[str, str, AssistantMessage, Optional[bool], tuple[HostedImage, ...]], None]
+ResponseObserver = Callable[[str, str, AssistantMessage, Optional[bool]], None]
 ResponseMetadata = Callable[[str, AssistantMessage], Mapping[str, Any]]
 
 #: How long consumption waits for an accepted steer's row before failing the run.
@@ -167,7 +167,6 @@ class AdapterTranscriptStore:
         request: Optional[Mapping[str, Any]] = None,
         cache: Optional[Mapping[str, Any]] = None,
         replied: Optional[bool] = None,
-        images: Sequence[HostedImage] = (),
         superseded: bool = False,
     ) -> ContextEntry:
         entry = await self._store.append_response(
@@ -177,13 +176,12 @@ class AdapterTranscriptStore:
             request=request,
             cache=cache,
             replied=replied,
-            images=images,
             superseded=superseded,
             metadata=self._response_metadata(session_id, message) if self._response_metadata else None,
             agent_name=self._agents.get(session_id),
             turn_id=self._turns.get(session_id),
         )
-        self._on_response(session_id, entry.row_id, message, replied, tuple(images))
+        self._on_response(session_id, entry.row_id, message, replied)
         return entry
 
     async def _append_tool_result(

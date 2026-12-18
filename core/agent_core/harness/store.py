@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, Mapping, Optional, Protocol, Seq
 if TYPE_CHECKING:
     from core.agent_core.harness.runtime import RunTranscript
 
-from core.agent_core.messages import AssistantMessage, HostedImage, Message, ToolResultMessage, UserMessage
+from core.agent_core.messages import AssistantMessage, Message, ToolResultMessage, UserMessage
 
 EntryKind = Literal["input", "response", "tool_result", "compaction", "context_edit", "agent_state", "replay_refusal",
                     "context_return"]
@@ -77,17 +77,14 @@ class TranscriptStore(Protocol):
         request: Optional[Mapping[str, Any]] = None,
         cache: Optional[Mapping[str, Any]] = None,
         replied: Optional[bool] = None,
-        images: Sequence[HostedImage] = (),
         superseded: bool = False,
     ) -> ContextEntry:
         """Commit a response; ``request`` (C-9 ``ModelResponse.request``) is stored with it and read back in ``payload``.
 
         The loop passes ``request`` only when context management is on. ``replied`` is the loop's decision whether the
         response replies (``has_reply``), which a final's row type takes as given; without one, the response alone
-        decides. ``images`` are those the run's committed tool results generated, which a final delivers with its
-        reply: its committed display carries them, so the row is a complete result even if delivery never runs.
-        ``superseded``: a non-final response is a completed reply that pending input took the final word from, which
-        commits as a reply (``result``) like a final, so it stays one even if delivery never runs.
+        decides. ``superseded``: a non-final response is a completed reply that pending input took the final word from,
+        which commits as a reply (``result``) like a final, so it stays one even if delivery never runs.
         """
         ...
 

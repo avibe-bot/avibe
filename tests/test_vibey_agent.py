@@ -4194,15 +4194,17 @@ async def test_a_restart_rerun_ends_with_the_final_its_cut_run_committed(
         [shown] = harness.rows("result")
     image = tmp_path / "lighthouse.jpg"
     image.write_bytes(_JPEG)
+    undelivered_body = f"{answer}\n\n![Lighthouse]({image.as_uri()})"
     final = await harness.agent.store.append_response(
-        SESSION, assistant("<silent>done</silent>" if case == "silent" else answer), final=True,
-        images=(HostedImage(path=str(image), mime="image/jpeg"),) if case == "undelivered" else (),
+        SESSION,
+        assistant("<silent>done</silent>" if case == "silent" else (undelivered_body if case == "undelivered" else answer)),
+        final=True,
     )
     if case == "undelivered":
-        # A pre-upgrade final has its complete display but no separate image facts.
+        # A pre-upgrade final row may carry a legacy reply_images field in model JSON; recovery ignores it cleanly.
         [committed] = harness.rows("result")
         content = json.loads(committed["content_json"])
-        del content["model"]["reply_images"]
+        content["model"]["reply_images"] = [{"path": str(image), "mime": "image/jpeg"}]
         with engine.begin() as conn:
             conn.execute(update(messages).where(messages.c.id == final.row_id).values(content_json=json.dumps(content)))
     if case == "delivered":
@@ -5724,6 +5726,7 @@ async def test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and
         text = result.content[0].text
         assert text.startswith('[image_generate: "a lighthouse"]\nModel: gpt-image-2 via openai · cost: ≈ $0.04\n')
         assert f"Image saved: {image.path}" in text
+        assert f"Not sent automatically; to show it, include ![caption]({Path(image.path).as_uri()}) in your reply." in text
         assert images[0]["data"] not in json.dumps(message_to_dict(
             ToolResultMessage("call_1", "image_generate", result.content, hosted=result.hosted)
         ))
@@ -5908,26 +5911,25 @@ def _image_entry(*model_ids: str) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("said", "stop", "status", "replied"),
+    ("case", "stop", "status", "replied"),
     [
-        ("Here is your lighthouse.", "stop", "completed", True),
-        (None, "stop", "completed", True),
-        # A refusal is the turn's outcome even after an image: the image is still delivered.
-        (None, "refusal", "completed", False),
-        # Only a completed call's images count: a final that says nothing after a failed one is an empty reply.
-        (None, "stop", "failed", False),
+        ("agent-links-image", "stop", "completed", True),
+        ("agent-omits-image", "stop", "completed", True),
+        ("textless-stop-after-image", "stop", "completed", False),
+        ("refusal-after-image", "refusal", "completed", False),
+        ("after-failed-call", "stop", "failed", False),
     ],
-    ids=["with-text", "image-only", "refusal-after-an-image", "after-a-failed-call"],
+    ids=["agent-links-image", "agent-omits-image", "textless-stop-after-image", "refusal-after-image", "after-failed-call"],
 )
-async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when_the_model_says_nothing(
-    engine, session, tmp_path, published, said, stop, status, replied
+async def test_generated_images_are_attached_only_when_the_agent_links_them(
+    engine, session, tmp_path, published, case, stop, status, replied
 ) -> None:
     """MH-HOSTED-UI-012 (vibey-hosted-tools.md §3.4, §7.3): the turn declares ``image_generate`` with the image models
-    its first hop offers, and keeps that enum for the whole turn even when a later hop offers others. A completed
-    image is delivered with the turn's reply as an attachment. A final that ends normally without text after it is
-    still a reply, the image under its heading, never the empty-reply error; a refusal stays the turn's failure. The
-    final row is that complete reply as it commits, before delivery rewrites it, so a process that stops in between
-    still leaves the image's terminal result."""
+    its first hop offers and keeps that schema for the whole turn even when a later hop offers others. Completed images
+    are saved and registered on the tool row (for the tool card), and the tool result gives the saved path and exact
+    ``file://`` URI. Vibey never auto-appends unlinked generated images to the final reply or emits orphan image
+    messages: images are delivered in the reply only when the Agent explicitly links them via Send files Markdown, and
+    a textless stop after ``image_generate`` is treated as an empty reply."""
     import httpx
 
     from modules.agents.vibey.store import AdapterTranscriptStore
@@ -5948,20 +5950,32 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
         return httpx.Response(200, json=answer)
 
     call = ToolCallBlock(id="call_img", name="image_generate", arguments={"model": "gpt-image-2", "prompt": "a lighthouse"})
-    final = AssistantMessage((TextBlock(text=said),) if said else (), ORIGIN, stop)
+    saved_uris: list[str] = []
+
+    async def reply_after_tool(request, cancel):
+        # Read the tool result the model received to extract the exact file:// URI when the Agent chooses to link it.
+        tool_results = [m for m in request.messages if isinstance(m, ToolResultMessage)]
+        assert len(tool_results) == 1
+        tool_text = tool_results[0].content[0].text
+        if status == "completed":
+            match = re.search(r"!\[caption\]\((file://[^)]+)\)", tool_text)
+            assert match is not None, tool_text
+            saved_uris.append(match.group(1))
+        if case == "agent-links-image":
+            reply_text = f"Here is your lighthouse.\n\n![Lighthouse]({saved_uris[0]})"
+            yield Done(AssistantMessage((TextBlock(text=reply_text),), ORIGIN, stop))
+        elif case == "agent-omits-image":
+            yield Done(AssistantMessage((TextBlock(text="Draft discarded; trying a new angle instead."),), ORIGIN, stop))
+        else:
+            yield Done(AssistantMessage((), ORIGIN, stop))
+
+    scripts = [[Done(AssistantMessage((call,), ORIGIN, "tool_use"))], reply_after_tool]
+    if not replied:
+        scripts.append(reply_after_tool)
+
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        scripts = [[Done(AssistantMessage((call,), ORIGIN, "tool_use"))], [Done(final)]]
-        if (status == "failed" and stop == "stop") or stop == "refusal":
-            scripts.append([Done(final)])
-        harness = _Harness(
-            engine,
-            tmp_path,
-            "telegram",
-            scripts,
-            gateway_client=client,
-        )
+        harness = _Harness(engine, tmp_path, "telegram", scripts, gateway_client=client)
         harness.controller.hub_hosted_tools = {"image_generate": _image_entry("gpt-image-2", "gemini-3.1-flash-image")}
-        # The final row as it commits, before delivery rewrites it.
         committed: list[dict] = []
         append = AdapterTranscriptStore.append_response
 
@@ -5981,33 +5995,49 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
         next(tool for tool in request.tools if tool.name == "image_generate") for request in harness.provider.requests
     ]
     assert all(tool == image_tools[0] for tool in image_tools)
-    assert len(image_tools) == (3 if (status == "failed" and stop == "stop") or stop == "refusal" else 2)
+    assert len(image_tools) == (3 if not replied else 2)
     first = image_tools[0]
     assert first.input_schema["required"] == ["prompt"]
+    assert "Not sent automatically" in first.description
     model = first.input_schema["properties"]["model"]
     assert "enum" not in model and model["type"] == "string"
-    # The default is named; the other models are listed by `vibe models list --type image`, not by the schema.
     assert "(gpt-image-2)" in model["description"] and "gemini-3.1-flash-image" not in model["description"]
     assert "vibe models list --type image" in model["description"]
     assert harness.controller.terminals[-1]["is_error"] is not replied
+
     result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
     images = result.hosted.record.images
-    assert harness.controller.im_client.uploads == [str(Path(image.path).resolve()) for image in images]
     assert len(images) == (1 if status == "completed" else 0)
+    if images:
+        # The committed tool row still registers the generated image for the Web tool card and sweep protection.
+        with engine.connect() as conn:
+            registered = conn.execute(
+                select(media_objects.c.local_path).where(media_objects.c.local_path == str(Path(images[0].path).resolve()))
+            ).scalar_one_or_none()
+        assert registered == str(Path(images[0].path).resolve())
+
+    # No orphan image output messages are ever emitted on error/refusal/empty stops.
+    assert harness.rows("output") == []
     empty = i18n_t("vibeyAgent.error.emptyResponse", "en")
     (as_committed,) = committed
-    links = [f"]({Path(image.path).as_uri()})" for image in images]
-    assert all(link in as_committed["text"] for link in links)
-    if replied:
+    if case == "agent-links-image":
+        assert harness.controller.im_client.uploads == [str(Path(images[0].path).resolve())]
         [row] = harness.rows("result")
-        assert row["content_text"].startswith(said or i18n_t("info.generatedImagesFallback", "en"))
-        assert not any(empty in item for item in harness.controller.im_client.sent)
+        assert row["content_text"].startswith("Here is your lighthouse.")
         assert as_committed["type"] == "result"
-        assert as_committed["text"].startswith(said or i18n_t("info.generatedImagesFallback", "en"))
+        assert Path(images[0].path).as_uri() in as_committed["text"]
+    elif case == "agent-omits-image":
+        assert harness.controller.im_client.uploads == []
+        [row] = harness.rows("result")
+        assert row["content_text"] == "Draft discarded; trying a new angle instead."
+        assert as_committed["type"] == "result"
+        assert "file://" not in as_committed["text"]
     else:
+        assert harness.controller.im_client.uploads == []
         assert as_committed["type"] == "error"
         [row] = harness.rows("error")
         assert harness.rows("result") == []
+        assert "file://" not in as_committed["text"]
         assert (empty in row["content_text"]) is (stop == "stop")
 
 
@@ -6016,7 +6046,8 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
 async def test_generated_image_and_quick_replies_survive_settlement(
     engine, session, tmp_path, monkeypatch, published, platform, mode,
 ) -> None:
-    """MH-HOSTED-UI-012 / MESSAGE-DELIVERY-333: the same file and choices are delivered once."""
+    """MH-HOSTED-UI-012 / MESSAGE-DELIVERY-333: an Agent's authored image, citations, and quick replies are delivered
+    once without auto-appending unlinked raw generated images."""
     import httpx
     from dataclasses import replace
 
@@ -6064,17 +6095,17 @@ async def test_generated_image_and_quick_replies_survive_settlement(
         [committed] = readback
         model = json.loads(committed["content_json"])["model"]
         assert model["message"]["content"][0]["text"] == body
+        assert "reply_images" not in model
         parsed_commit = process_reply(committed["content_text"], keep_file_links=True)
         assert [button.text for button in parsed_commit.buttons] == choice_labels
-        authored, generated = parsed_commit.files
+        # Only the Agent-authored comparison image is attached; the unlinked raw generated file is not appended.
+        [authored] = parsed_commit.files
         assert authored.path == str(comparison)
-        assert Path(generated.path).read_bytes() == _JPEG
 
-        # An authored link to the exact generated file consumes that attachment once.
-        [generated_record] = model["reply_images"]
-        assert generated_record["path"] == generated.path
-        already_linked = body.replace(comparison.as_uri(), Path(generated.path).as_uri())
-        assert harness.agent._with_images(already_linked, (HostedImage(**generated_record),)) == already_linked
+        # The raw generated image is still persisted and registered on the tool row for the Web tool card.
+        tool_result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
+        [generated_image] = tool_result.hosted.record.images
+        assert Path(generated_image.path).read_bytes() == _JPEG
 
         if mode != "live":
             assert bool(harness.controller.terminals) is (mode == "replayed-delivery")
@@ -6101,16 +6132,16 @@ async def test_generated_image_and_quick_replies_survive_settlement(
         assert _announced(published, result["id"]) == 1
         assert json.loads(result["content_json"])["quick_replies"] == choice_labels
         tokens = re.findall(r"/api/media/([\w-]+)", result["content_text"])
-        assert len(tokens) == 2
+        assert len(tokens) == 1
         with engine.connect() as conn:
             saved_paths = [conn.execute(
                 select(media_objects.c.local_path).where(media_objects.c.token == token)
             ).scalar_one() for token in tokens]
-        assert saved_paths == [str(comparison.resolve()), str(Path(generated.path).resolve())]
+        assert saved_paths == [str(comparison.resolve())]
     else:
         [keyboard] = harness.controller.im_client.keyboards
         assert [button.text for row in keyboard.buttons for button in row] == choice_labels
-        assert harness.controller.im_client.uploads == [str(comparison.resolve()), str(Path(generated.path).resolve())]
+        assert harness.controller.im_client.uploads == [str(comparison.resolve())]
 
 
 async def test_a_proxied_call_after_the_turn_moved_to_another_source_runs_on_the_hop_it_now_holds(
@@ -7836,17 +7867,6 @@ async def test_a_search_chain_shows_its_sources_as_model_hub_holds_them_now(
         " · My Tavily needs a replacement key; DeepSeek failed on this request; a later action has since updated"
         " its state; Exa needs web search enabled in Models › Tools · $0"
     ]
-
-
-def test_an_image_is_attached_unless_the_reply_already_links_it(tmp_path) -> None:
-    """A prose mention of the path is not a delivered file; a relative path names no file to send."""
-    from modules.agents.vibey.agent import VibeyAgent
-
-    image = tmp_path / "image-3f2a.png"
-    images = [("relative.png", "relative.png"), (str(image), image.name)]
-
-    assert VibeyAgent._image_links(images, f"Saved it to {image}.") == f"![{image.name}]({image.as_uri()})"
-    assert VibeyAgent._image_links(images, f"Here: ![night]({image.as_uri()})") == ""
 
 
 async def test_a_hosted_named_call_without_a_record_still_shows_its_tool_line(engine, session, tmp_path, published) -> None:

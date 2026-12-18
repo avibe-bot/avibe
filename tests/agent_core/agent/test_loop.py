@@ -184,50 +184,18 @@ async def test_resume_replays_a_fetch_record_without_refetch_or_image_assumption
     first = await collect(agent)
     second = [event async for event in agent.resume(input_row("retry", "ignored"), turn_id="turn")]
     assert first[-1].reason == "error" and second[-1].reason == "completed"
-    assert agent._generated_images == []
     results = [row for row in await agent.store.load("session") if row.kind == "tool_result"]
     assert len(results) == 1 and results[0].message.content == message.content
     assert len(tool.calls) == 1
 
 
-async def test_resume_preserves_images_committed_by_an_earlier_tool_call():
+async def test_a_textless_final_after_image_generate_is_still_an_empty_reply():
+    """MH-HOSTED-UI-012: generated images are not auto-attached to replies, so a final that stops with no text after
+    a completed ``image_generate`` call does not count as a reply; it ends as the empty-reply error."""
     from core.agent_core.messages import HostedResult, ProxyExecution
 
     hosted = HostedResult(
         HostedRecord(status="completed", images=(HostedImage(path="/media/winner.png", mime="image/png"),)),
-        ProxyExecution(ORIGIN, "src_executor01", "metered", mode="direct"),
-    )
-    tool = FakeTool("image_generate", result=ToolResult((text("saved"),), hosted=hosted))
-    provider = ScriptedProvider(
-        [
-            [Done(assistant("", calls=[ToolCallBlock("call_img", "image_generate", {})]))],
-            [ProviderError("server", "temporary upstream failure", False)],
-            [Done(assistant("recovered"))],
-        ]
-    )
-    agent = make_agent(provider, tools=[tool])
-
-    first_events = await collect(agent, value="make an image")
-    second_events = [event async for event in agent.resume(input_row("retry", "ignored"), turn_id="turn")]
-
-    assert first_events[-1].reason == "error"
-    assert second_events[-1].reason == "completed"
-    assert agent._generated_images == [HostedImage(path="/media/winner.png", mime="image/png")]
-
-
-@pytest.mark.parametrize(
-    ("path", "reason"),
-    [("/media/winner.png", "completed"), ("media/winner.png", "error")],
-    ids=["deliverable", "relative-path"],
-)
-async def test_only_an_image_a_surface_can_deliver_makes_a_silent_final_a_reply(path, reason):
-    """MH-HOSTED-UI-012: a final that says nothing after an image call is a reply only if the image can be delivered.
-    A relative path names no file a surface can attach, so counting it would end the turn as a success with nothing
-    delivered; it is the empty-reply error instead (``image_deliverable``, shared with delivery)."""
-    from core.agent_core.messages import HostedResult, ProxyExecution
-
-    hosted = HostedResult(
-        HostedRecord(status="completed", images=(HostedImage(path=path, mime="image/png"),)),
         ProxyExecution(ORIGIN, "src_executor01", "metered", mode="direct"),
     )
     tool = FakeTool("image_generate", result=ToolResult((text("saved"),), hosted=hosted))
@@ -241,7 +209,7 @@ async def test_only_an_image_a_surface_can_deliver_makes_a_silent_final_a_reply(
 
     events = await collect(agent, value="make an image")
 
-    assert events[-1].reason == reason
+    assert events[-1].reason == "error"
 
 
 async def test_C1_tool_set_is_captured_per_request_and_unavailable_calls_are_errors():
@@ -714,12 +682,12 @@ async def test_C4_pending_steer_prevents_finality_and_late_steer_is_refused_duri
             super().__init__()
             self.final_entered, self.final_release = asyncio.Event(), asyncio.Event()
 
-        async def append_response(self, session_id, message, *, final, replied=None, images=(), superseded=False):
+        async def append_response(self, session_id, message, *, final, replied=None, superseded=False):
             if final:
                 self.final_entered.set()
                 await self.final_release.wait()
             return await super().append_response(
-                session_id, message, final=final, replied=replied, images=images, superseded=superseded
+                session_id, message, final=final, replied=replied, superseded=superseded
             )
 
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1076,7 +1044,7 @@ async def test_retry_keeps_a_usage_only_partial_out_of_the_context():
 
 
 class _FailingResponses(InMemoryTranscriptStore):
-    async def append_response(self, session_id, message, *, final, request=None, replied=None, images=(), superseded=False):
+    async def append_response(self, session_id, message, *, final, request=None, replied=None, superseded=False):
         raise RuntimeError("disk full")
 
 
@@ -1697,7 +1665,7 @@ async def test_failed_queued_input_commit_keeps_pending_input_and_announces_prio
 
 async def test_partial_response_commit_failure_still_emits_a_terminal_error():
     class Store(InMemoryTranscriptStore):
-        async def append_response(self, session_id, message, *, final, replied=None, images=(), superseded=False):
+        async def append_response(self, session_id, message, *, final, replied=None, superseded=False):
             raise OSError("response persistence unavailable")
 
     provider = ScriptedProvider(
@@ -2342,10 +2310,9 @@ def _image_result(call_id: str, *, completed: bool) -> ToolResultMessage:
 
 
 @pytest.mark.parametrize(("ours", "theirs"), [(False, True), (True, False)], ids=["they-saved-it", "they-failed-it"])
-async def test_a_reply_counts_the_images_of_the_tool_result_that_committed_not_the_writer_that_lost(ours, theirs):
-    """MH-HOSTED-UI-012: a call instance is settled once, whoever writes (a recovery pass may settle it first), and the
-    store returns the row that committed. Whether a final that says nothing after it replies with an image follows
-    that row, never the result this execution produced and lost."""
+async def test_tool_result_settlement_keeps_the_first_committed_image_record(ours, theirs):
+    """MH-HOSTED-UI-012: a call instance is settled once, whoever writes (a recovery pass may settle it first), and
+    the store keeps that first committed ``image_generate`` row rather than the execution that lost the race."""
 
     store = InMemoryTranscriptStore()
 
@@ -2357,12 +2324,14 @@ async def test_a_reply_counts_the_images_of_the_tool_result_that_committed_not_t
 
     tool = FakeTool("image_generate", execute=execute)
     provider = ScriptedProvider(
-        [[Done(assistant("", calls=[ToolCallBlock("call_img", "image_generate", {})]))], [Done(assistant(""))]]
+        [[Done(assistant("", calls=[ToolCallBlock("call_img", "image_generate", {})]))], [Done(assistant("done"))]]
     )
     events = await collect(make_agent(provider, store=store, tools=[tool]))
 
     ended = events[-1]
-    assert isinstance(ended, RunEnded) and ended.reason == ("completed" if theirs else "error")
+    assert isinstance(ended, RunEnded) and ended.reason == "completed"
+    [row] = [entry for entry in await store.load("session") if entry.kind == "tool_result"]
+    assert row.message.hosted.record.status == ("completed" if theirs else "failed")
 
 
 @pytest.mark.parametrize(
