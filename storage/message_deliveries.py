@@ -41,6 +41,7 @@ from storage.delivery_states import (
 )
 from storage.models import (
     DELIVERY_SESSION_ORDER_PREDICATE,
+    MESSAGE_TURN_ID_SQL,
     agent_events,
     agent_runs,
     agent_sessions,
@@ -1240,11 +1241,17 @@ def turn_last_reply(conn: Connection, turn_id: str) -> str | None:
     ).scalar_one_or_none()
 
 
-def turn_has_reply_or_tool_call(conn: Connection, turn_id: str) -> bool:
-    """A later failure cannot make an already-used input safe to send again."""
+def turn_has_native_output(conn: Connection, turn_id: str) -> bool:
+    """A Vibey tool can leave only a context result, not a mirrored tool trace."""
     return turn_last_reply(conn, turn_id) is not None or conn.execute(
         select(agent_events.c.id).where(
-            agent_events.c.turn_id == turn_id, agent_events.c.event_type == "tool_call",
+            agent_events.c.turn_id == turn_id,
+            agent_events.c.event_type.in_(("tool_call", "tool_result", "silent_terminal")),
+        ).limit(1)
+    ).first() is not None or conn.execute(
+        select(messages.c.id).where(
+            literal_column(MESSAGE_TURN_ID_SQL) == turn_id,
+            messages.c.context_seq.is_not(None), messages.c.author == "agent",
         ).limit(1)
     ).first() is not None
 
@@ -2948,7 +2955,11 @@ def carry_accepted_inputs(
         # The Hub records possible model output cumulatively. Also check the
         # Turn's own durable reply and tool trace; a later refusal cannot
         # make an already-used input safe to send again.
-        outage = not turn_has_reply_or_tool_call(conn, turn_id)
+        outage = turn_last_reply(conn, turn_id) is None and not conn.execute(
+            select(agent_events.c.id).where(
+                agent_events.c.turn_id == turn_id, agent_events.c.event_type == "tool_call",
+            ).limit(1)
+        ).first()
     owns_outage_failure = trial is not None or recorded_outage
     provider_failed = reason == "failed" and (outage or (
         not owns_outage_failure and provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS

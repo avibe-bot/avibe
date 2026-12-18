@@ -8476,26 +8476,23 @@ class SessionTurnManager:
         if statuses <= {"queued", "running"} and not any(run.cancel_requested for run in runs):
             # Ordinary restart recovery owns live Runs and inputs without a Run.
             return "restart_unknown_start" if restart else None
-        executed = delivery_store.turn_has_reply_or_tool_call(conn, turn["id"]) or any(
+        executed = delivery_store.turn_has_native_output(conn, turn["id"]) or any(
             run.has_output or (run.started_at and normalize_run_status(run.status) == "succeeded") for run in runs
         )
         if executed:
             # A batch has one native outcome. A pending cancel or conflicting
             # participant results cannot tell us what that outcome was.
             if len(statuses) == 1:
-                return {"succeeded": "completed", "failed": "failed", "canceled": "canceled"}.get(statuses.pop())
-            return None
-        if turn.get("start_receipt_outcome") is not None:
-            return None
-        # A pending Stop before launch fences a live batch, even though claiming
-        # the Runs stamped started_at. It is not a terminal result from a runner.
-        if statuses <= {"queued", "running"} and turn.get("control_state") == "pending":
+                outcome = {"succeeded": "completed", "failed": "failed", "canceled": "canceled"}.get(next(iter(statuses)))
+                if outcome:
+                    return outcome
+        elif turn.get("start_receipt_outcome") is None and statuses <= {"queued", "running", "failed", "canceled"}:
+            # Only the absence of the dispatch fence proves prewrite here.
+            # started_at is set at claim and a Stop can be pending on either side.
             return "not_written"
-        if any(run.started_at for run in runs):
-            return None
-        if statuses <= {"queued", "running", "failed", "canceled"}:
-            return "not_written"
-        return None
+        # Restart without an adapter is the verification boundary. The existing
+        # unknown-start path cannot replay a terminal or cancel-requested Run.
+        return "restart_unknown_start" if restart else None
 
     def _run_terminalize_transaction(
         self,
@@ -9001,7 +8998,9 @@ class SessionTurnManager:
                         and delivery_store.claimable_fifo_head(conn, session_id)
                         is not None
                     ):
-                        start_deferred = True
+                        # A Run that lost the last dispatch check leaves queued
+                        # siblings for the runner to resume after dropping its projection.
+                        start_deferred = not resume_successors or evidence_kind != "terminal_run_before_native_dispatch"
                     latest_turn = delivery_store.get_turn(conn, turn_id)
                     if (
                         not linked_activation_deferred
@@ -12963,32 +12962,40 @@ class SessionTurnManager:
         else:
             await self.drain_delivery_queue(session_id)
 
-    def _turn_has_terminal_run(self, turn_id: str) -> bool:
+    async def _run_dispatch_allowed(self, turn_id: str, attempt_id: str | None) -> bool:
+        """An ordinary Run must durably fence dispatch even if the later native bind fails."""
         with self._sqlite_engine().connect() as conn:
             deliveries = delivery_store.initial_deliveries_for_turn(conn, turn_id)
-            run_ids = list(
-                dict.fromkeys(
-                    run_id
-                    for delivery in deliveries
-                    for run_id in delivery_store.agent_run_ids_for_delivery(
-                        conn, delivery
-                    )
-                )
-            )
-            if not run_ids:
-                return False
-            statuses = {
-                str(row["id"]): normalize_run_status(row["status"])
-                for row in conn.execute(
-                    select(agent_runs.c.id, agent_runs.c.status).where(
-                        agent_runs.c.id.in_(run_ids)
-                    )
-                ).mappings()
-            }
-        return any(
-            statuses.get(run_id) not in {"queued", "running"}
-            for run_id in run_ids
-        )
+            run_ids = [rid for row in deliveries for rid in delivery_store.agent_run_ids_for_delivery(conn, row)]
+        if not run_ids:
+            return True
+
+        def fence() -> bool:
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                turn = delivery_store.get_turn(conn, turn_id)
+                if (
+                    turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES
+                    or (attempt_id and turn["start_attempt_id"] != attempt_id)
+                ):
+                    return False
+                runs = conn.execute(select(agent_runs.c.status, agent_runs.c.cancel_requested).where(
+                    agent_runs.c.id.in_(run_ids), agent_runs.c.delivery_id.in_([row["id"] for row in deliveries]),
+                )).all()
+                if len(runs) != len(run_ids) or any(
+                    run.cancel_requested or normalize_run_status(run.status) not in {"queued", "running"} for run in runs
+                ):
+                    return False
+                # Accepted Vibey reruns and already-fenced outage trials keep their own lifecycle.
+                if turn["state"] == "active":
+                    return bool(delivery_store.restart_receipt(turn))
+                if any(delivery_store.no_automatic_unknown_start_replay(row, turn_id) for row in deliveries):
+                    return True
+                return turn.get("start_receipt_outcome") is None and delivery_store.mark_start_unknown(
+                    conn, turn_id, expected_version=int(turn["version"]), receipt={"reason": "run_dispatch_attempted"},
+                ) is not None
+
+        return await self._run_off_loop(fence)
 
     async def submit(
         self,
@@ -13164,10 +13171,9 @@ class SessionTurnManager:
             # turn ends, so nobody downstream can do it (Codex P1).
             settled_by: Optional[str] = None
             try:
-                if (
-                    durable_turn_registered
-                    and logical_turn_id
-                    and self._turn_has_terminal_run(logical_turn_id)
+                attempt_id = context.platform_specific.get("delivery_start_attempt_id")
+                if durable_turn_registered and logical_turn_id and not await self._run_dispatch_allowed(
+                    logical_turn_id, attempt_id,
                 ):
                     # Do not let generic prewrite cleanup override an inconclusive
                     # Run check: a previous launch may already have executed.
@@ -13176,6 +13182,7 @@ class SessionTurnManager:
                         "not_written",
                         settled_by="terminal_run",
                         evidence_kind="terminal_run_before_native_dispatch",
+                        expected_start_attempt_id=attempt_id,
                     )
                     return
                 snapshot_options = (
