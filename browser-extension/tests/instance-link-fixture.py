@@ -17,6 +17,8 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import Request, Response
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -50,13 +52,18 @@ def encode(value):
 
 
 @pytest.mark.parametrize("paired_config", ["personal"], indirect=True)
-def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
+@pytest.mark.parametrize("build_mode", ["encrypted-fixture", "staging"])
+def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mode):
     assert os.environ.get("AVIBE_HOME") == str(tmp_path)
+    staging = build_mode == "staging"
+    client_id = "avibe-browser-staging-test" if staging else CID
+    run_snapshot = staging or os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1"
     cert = tmp_path / "cert.pem"
     key = tmp_path / "key.pem"
     subprocess.run([
         "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:instance.fixture.test,DNS:page.fixture.test",
+        "-subj", "/CN=127.0.0.1", "-addext",
+        "subjectAltName=IP:127.0.0.1,DNS:instance.fixture.test,DNS:page.fixture.test,DNS:page.example.test",
         "-keyout", str(key), "-out", str(cert),
     ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     manifest_signer = Ed25519PrivateKey.generate()
@@ -121,7 +128,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
     monkeypatch.setattr(ui_browser_account_channel._ProtectedStream, "read", read_for_disconnect)
     assert browser_channel_identity.load_registered_browser_identity().public_key == encode(state.key)
     caller = _account_caller(state, "ses_extension_chromium_fixture")
-    if os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1":
+    if run_snapshot:
         from tests.test_browser_channel_identity import _start_snapshot_turn
 
         state.client.portal.call(_start_snapshot_turn, state, caller)
@@ -163,8 +170,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
         port = listener.getsockname()[1]
         loopback_port = loopback_listener.getsockname()[1]
         account_origin = f"https://127.0.0.1:{port}"
-        instance_origin = f"https://instance.fixture.test:{port}"
-        page_origin = f"https://page.fixture.test:{port}"
+        instance_origin = "https://browser-test-app.avibe.tech" if staging else f"https://instance.fixture.test:{port}"
+        page_origin = f"https://{'page.example.test' if staging else 'page.fixture.test'}:{port}"
         config = V2Config.load()
         config.remote_access.vibe_cloud.public_url = instance_origin
         config.save()
@@ -316,7 +323,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 return Response(status_code=204)
             redirect = origin.replace("chrome-extension://", "https://") + ".chromiumapp.org/account"
             if path == PREFIX + "/auth/authorize":
-                assert params["client_id"] == CID and params["redirect_uri"] == redirect
+                assert params["client_id"] == client_id and params["redirect_uri"] == redirect
                 assert params["response_type"] == "code" and params["code_challenge_method"] == "S256"
                 code = secrets.token_urlsafe(16)
                 code_store[code] = params["code_challenge"]
@@ -324,7 +331,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                 return RedirectResponse(f"{redirect}?code={code}&state={params['state']}")
             if path == PREFIX + "/auth/exchange":
                 body = await request.json()
-                assert request.method == "POST" and body["redirect_uri"] == redirect and body["client_id"] == CID
+                assert request.method == "POST" and body["redirect_uri"] == redirect and body["client_id"] == client_id
                 assert code_store.pop(body["code"]) == encode(hashlib.sha256(body["code_verifier"].encode()).digest())
                 return JSONResponse({"access_token": bearer, "token_type": "Bearer", "expires_in": 300, "account": ACCOUNT})
             if request.headers.get("Authorization") != f"Bearer {bearer}" or "cookie" in request.headers:
@@ -332,7 +339,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
             if path == PREFIX + "/session":
                 return JSONResponse({"account": ACCOUNT, "instances": [{
                     "id": claims["instance_id"], "name": "Local café", "origin": instance_origin,
-                    "relationship": "owner", "available": True, "browser_linkable": True,
+                    "relationship": "owner", "available": not staging, "browser_linkable": True,
                 }]})
             if path == PREFIX + "/manifest":
                 if manifest_gate is not None:
@@ -342,12 +349,12 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                     finally:
                         manifest_waiting = False
                 now = int(time.time())
-                fields = {"v": 1, "iss": account_origin, "aud": CID, "sub": ACCOUNT["id"], "iat": now, "exp": now + 300,
+                fields = {"v": 1, "iss": account_origin, "aud": client_id, "sub": ACCOUNT["id"], "iat": now, "exp": now + 300,
                           "instances": [{"instance_id": claims["instance_id"], "origin": instance_origin,
                                          "binding_id": claims["binding_id"], "key_version": claims["key_version"],
                                          "public_key": encode(state.key),
                                          "local_candidate": {"port": loopback_port, "exp": now + 180}}]}
-                head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": CID}
+                head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": client_id}
                 signed = ".".join(encode(json.dumps(part).encode()) for part in (head, fields))
                 return JSONResponse({"manifest": signed + "." + encode(manifest_signer.sign(signed.encode()))})
             if path == PREFIX + f"/instances/{claims['instance_id']}/assertion":
@@ -437,12 +444,33 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path):
                    "AVIBE_LINK_FIXTURE_MANIFEST_ROOT": encode(manifest_signer.public_key().public_bytes_raw()),
                    "AVIBE_LINK_FIXTURE_TLS_CERT": str(cert), "AVIBE_LINK_FIXTURE_CONTROL": control,
                    "AVIBE_LINK_FIXTURE_TMP": str(tmp_path),
-                   "AVIBE_LINK_FIXTURE_TEST_SNAPSHOT": os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT", "0")}
+                   "AVIBE_LINK_FIXTURE_TEST_SNAPSHOT": "1" if run_snapshot else "0"}
             if evidence_path:
                 output = Path(evidence_path)
                 output.mkdir(parents=True, exist_ok=True)
                 env["AVIBE_LINK_FIXTURE_EVIDENCE"] = str(output.resolve())
-            subprocess.run(["npm", "run", "build"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=180)
+            if staging:
+                chrome_key = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_bytes(
+                    serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+                )
+                staging_env = {key: value for key, value in os.environ.items()
+                               if not (key.startswith("AVIBE_") and "FIXTURE" in key)}
+                staging_env.update({
+                    "AVIBE_STAGING_ACCOUNT_ORIGIN": account_origin,
+                    "AVIBE_STAGING_OAUTH_CLIENT_ID": client_id,
+                    "AVIBE_STAGING_CHROME_PUBLIC_KEY": base64.b64encode(chrome_key).decode(),
+                    "AVIBE_STAGING_MANIFEST_ACTIVE_KID": client_id,
+                    "AVIBE_STAGING_MANIFEST_ACTIVE_PUBLIC_KEY": encode(manifest_signer.public_key().public_bytes_raw()),
+                    "AVIBE_STAGING_MANIFEST_STANDBY_KID": "staging-test-standby",
+                    "AVIBE_STAGING_MANIFEST_STANDBY_PUBLIC_KEY": encode(
+                        Ed25519PrivateKey.generate().public_key().public_bytes_raw(),
+                    ),
+                })
+                subprocess.run(["npm", "run", "build:staging"], cwd=ROOT / "browser-extension",
+                               env=staging_env, check=True, timeout=180)
+            else:
+                subprocess.run(["npm", "run", "build"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=180)
+            env["AVIBE_LINK_FIXTURE_BUILD_MODE"] = build_mode
             subprocess.run(["node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=120)
         finally:
             server.should_exit = True

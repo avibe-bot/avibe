@@ -1,9 +1,14 @@
 import type { Tab } from './popup-state';
 
 export function fixtureTab(tab: chrome.tabs.Tab | undefined, origin: string): Tab | undefined {
+  return browserTab(tab, origin);
+}
+
+export function browserTab(tab: chrome.tabs.Tab | undefined, requiredOrigin?: string, accountHost?: string): Tab | undefined {
   if (tab?.id === undefined || !tab.url || tab.pendingUrl) return;
-  const url = new URL(tab.url);
-  if (url.origin !== origin) return;
+  const url = URL.parse(tab.url);
+  if (!url || (url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password ||
+      (requiredOrigin && url.origin !== requiredOrigin) || url.hostname === accountHost) return;
   return { id: tab.id, title: tab.title || url.hostname, url: url.href };
 }
 
@@ -14,7 +19,11 @@ interface GroupEvents {
 }
 
 export class BrowserGroup {
-  constructor(private readonly origin: string) {}
+  constructor(private readonly origin?: string, private readonly accountHost?: string) {}
+
+  private eligible(tab: chrome.tabs.Tab | undefined) {
+    return browserTab(tab, this.origin, this.accountHost);
+  }
 
   listen({ changed, removed, tabCreated }: GroupEvents) {
     chrome.tabs.onUpdated.addListener((_id, info) => {
@@ -29,7 +38,7 @@ export class BrowserGroup {
 
   async activeTab(windowId: number): Promise<Tab | undefined> {
     const [tab] = await chrome.tabs.query({ active: true, windowId });
-    return fixtureTab(tab, this.origin);
+    return this.eligible(tab);
   }
 
   async begin(windowId: number, expected: Tab) {
@@ -53,14 +62,14 @@ export class BrowserGroup {
 
   async list(groupId: number | undefined): Promise<Tab[]> {
     if (groupId === undefined) return [];
-    return (await chrome.tabs.query({ groupId })).flatMap((tab) => fixtureTab(tab, this.origin) ?? []);
+    return (await chrome.tabs.query({ groupId })).flatMap((tab) => this.eligible(tab) ?? []);
   }
 
   async includeChild(groupId: number, tab: chrome.tabs.Tab) {
     const { id, openerTabId } = tab;
     if (id === undefined || openerTabId === undefined || tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) return;
     const [group, opener, child] = await Promise.all([chrome.tabGroups.get(groupId), chrome.tabs.get(openerTabId), chrome.tabs.get(id)]);
-    if (opener.groupId === groupId && fixtureTab(opener, this.origin) && child.windowId === group.windowId &&
+    if (opener.groupId === groupId && this.eligible(opener) && child.windowId === group.windowId &&
         child.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) {
       await chrome.tabs.group({ tabIds: id, groupId });
     }
