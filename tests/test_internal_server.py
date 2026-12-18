@@ -6148,6 +6148,13 @@ def test_scheduled_send_now_recovers_transferred_reservation(monkeypatch, tmp_pa
             "duplicate",
             delivery_intent="send_now",
         )
+        # Duplicate admission can finish before the recovered Turn's off-loop
+        # guard. Join only after observing the duplicate, before loop teardown.
+        turn = manager.in_flight.get(session_id)
+        if turn is not None:
+            await asyncio.wait_for(asyncio.shield(turn.task), timeout=3)
+        with engine.connect() as conn:
+            assert message_deliveries.get_delivery(conn, held["delivery_id"])["state"] == "accepted"
         return resumed_owner
 
     resumed_owner = asyncio.run(_go())
