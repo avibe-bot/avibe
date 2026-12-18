@@ -1240,6 +1240,15 @@ def turn_last_reply(conn: Connection, turn_id: str) -> str | None:
     ).scalar_one_or_none()
 
 
+def turn_has_reply_or_tool_call(conn: Connection, turn_id: str) -> bool:
+    """A later failure cannot make an already-used input safe to send again."""
+    return turn_last_reply(conn, turn_id) is not None or conn.execute(
+        select(agent_events.c.id).where(
+            agent_events.c.turn_id == turn_id, agent_events.c.event_type == "tool_call",
+        ).limit(1)
+    ).first() is not None
+
+
 def cas_delivery(
     conn: Connection,
     delivery_id: str,
@@ -2939,11 +2948,7 @@ def carry_accepted_inputs(
         # The Hub records possible model output cumulatively. Also check the
         # Turn's own durable reply and tool trace; a later refusal cannot
         # make an already-used input safe to send again.
-        outage = turn_last_reply(conn, turn_id) is None and not conn.execute(
-            select(agent_events.c.id).where(
-                agent_events.c.turn_id == turn_id, agent_events.c.event_type == "tool_call",
-            ).limit(1)
-        ).first()
+        outage = not turn_has_reply_or_tool_call(conn, turn_id)
     owns_outage_failure = trial is not None or recorded_outage
     provider_failed = reason == "failed" and (outage or (
         not owns_outage_failure and provenance.get("error_kind") in TRANSIENT_FAILURE_KINDS

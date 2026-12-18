@@ -7023,6 +7023,7 @@ class SessionTurnManager:
                 "not_written",
                 settled_by="agent_run_terminal",
                 evidence_kind="agent_run_terminal_before_native_dispatch",
+                expected_start_attempt_id=attempt_id,
             )
             if terminal.get("changed"):
                 await self._resume_post_terminal(str(turn["session_id"]))
@@ -8459,6 +8460,37 @@ class SessionTurnManager:
                 {"session_id": owner_session_id, "agent_status": projected_status},
             )
 
+    @staticmethod
+    def _terminal_run_start_outcome(
+        conn: Connection, turn: dict[str, Any], initial_batch: list[dict[str, Any]],
+        *, restart: bool,
+    ) -> str | None:
+        """Recheck under the terminal writer. A claim starts a Run, not necessarily native work."""
+        runs = conn.execute(
+            select(
+                agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.started_at,
+                (func.trim(agent_runs.c.result_text) != "").label("has_output"),
+            ).where(agent_runs.c.delivery_id.in_([row["id"] for row in initial_batch]))
+        ).all()
+        statuses = {normalize_run_status(run.status) for run in runs}
+        if statuses <= {"queued", "running"} and not any(run.cancel_requested for run in runs):
+            # Ordinary restart recovery owns live Runs and inputs without a Run.
+            return "restart_unknown_start" if restart else None
+        executed = delivery_store.turn_has_reply_or_tool_call(conn, turn["id"]) or any(
+            run.has_output or (run.started_at and normalize_run_status(run.status) == "succeeded") for run in runs
+        )
+        if executed:
+            # A batch has one native outcome. A pending cancel or conflicting
+            # participant results cannot tell us what that outcome was.
+            if len(statuses) == 1:
+                return {"succeeded": "completed", "failed": "failed", "canceled": "canceled"}.get(statuses.pop())
+            return None
+        if turn.get("start_receipt_outcome") is not None or any(run.started_at for run in runs):
+            return None
+        if statuses <= {"queued", "running", "failed", "canceled"}:
+            return "not_written"
+        return None
+
     def _run_terminalize_transaction(
         self,
         *,
@@ -8523,6 +8555,30 @@ class SessionTurnManager:
                     select(agent_sessions.c.status).where(agent_sessions.c.id == session_id)
                 ).scalar_one_or_none()
                 initial_batch = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                if evidence_kind in {
+                    "agent_run_terminal_before_native_dispatch", "terminal_run_before_native_dispatch", "restart_unknown_start",
+                }:
+                    if (
+                        turn["state"] != "starting" or not initial_batch
+                        or any(row["state"] != "claimed" for row in initial_batch)
+                    ):
+                        return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
+                    resolved = self._terminal_run_start_outcome(
+                        conn, turn, initial_batch, restart=evidence_kind == "restart_unknown_start",
+                    )
+                    if resolved is None:
+                        return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
+                    if resolved not in {"not_written", "restart_unknown_start"}:
+                        # Native acceptance may have lost its write lock. Bind in
+                        # this transaction so terminal_proof materializes exactly once.
+                        bound = delivery_store.bind_native_start(
+                            conn, turn_id, expected_version=int(turn["version"]),
+                            runtime_key=None, runtime_turn_id=None, native_turn_id=None,
+                        )
+                        if bound is None:
+                            return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
+                        turn, outcome = bound, resolved
+                        evidence_kind, settled_by, evidence = "agent_run_terminal_after_native_dispatch", "agent_run_terminal", None
                 unknown_start_reconciliation = bool(
                     replay_unknown_start
                     and outcome == "failed"
@@ -13093,6 +13149,7 @@ class SessionTurnManager:
             cancelled = False
             failed = False
             prewrite_refused = False
+            durable_terminal_result: dict[str, Any] = {}
             definitive_prewrite_exit = False
             # How this turn's waiter was released, in the ``core.run_settlement``
             # vocabulary. Anything other than a real terminal result means no result
@@ -13106,8 +13163,9 @@ class SessionTurnManager:
                     and logical_turn_id
                     and self._turn_has_terminal_run(logical_turn_id)
                 ):
-                    prewrite_refused = True
-                    await self._terminalize_durable_turn_async(
+                    # Do not let generic prewrite cleanup override an inconclusive
+                    # Run check: a previous launch may already have executed.
+                    durable_terminal_result = await self._terminalize_durable_turn_async(
                         logical_turn_id,
                         "not_written",
                         settled_by="terminal_run",
@@ -13182,7 +13240,6 @@ class SessionTurnManager:
                     )
                     await self._join_pending_native_start(logical_turn_id)
                     await self._join_terminal_cleanup(logical_turn_id)
-                    durable_terminal_result: dict[str, Any] = {}
                     prewrite_refused = prewrite_refused or (
                         settled_by == SETTLED_BY_REFUSED_CONCURRENT_TURN
                     )
@@ -13215,7 +13272,7 @@ class SessionTurnManager:
                     terminal_commit = (context.platform_specific or {}).pop(
                         TERMINAL_COMMIT_KEY, None
                     )
-                    reconciled = False
+                    reconciled = "changed" in durable_terminal_result
 
                     async def reconcile_release() -> dict[str, Any]:
                         result = await self._reconcile_durable_runner_release_async(

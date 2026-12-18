@@ -598,5 +598,13 @@ scenarios:
       - tests/test_input_origins.py::test_ambiguous_initial_batch_and_unrelated_harness_runs_have_no_here
       - tests/test_input_origins.py::test_unwritten_turn_origin_survives_detach_and_retained_input_retry
       - tests/test_input_origins.py::test_run_origin_failure_does_not_abort_the_callers_transaction
+  - id: MESSAGE-DELIVERY-344
+    name: A terminal Run cannot turn an executed native start into an unwritten input; inconclusive starts retain their claim
+    status: covered
+    kind: recovery
+    layer: contract
+    test:
+      - tests/test_session_delivery_fsm.py::test_terminal_run_recovery_after_busy_native_bind
+      - tests/test_session_delivery_fsm.py::test_terminal_agent_run_wins_after_start_claim_before_native_dispatch
 next_priority:
   - MESSAGE-DELIVERY-342
