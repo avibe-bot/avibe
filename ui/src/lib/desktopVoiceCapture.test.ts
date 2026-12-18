@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { noteAppVoice } from './appVoice';
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import {
   DESKTOP_VOICE_EVENT,
@@ -13,6 +14,7 @@ import {
   desktopVoiceStop,
   listDesktopVoiceInputDevices,
   onDesktopVoiceEvent,
+  sanitizeDesktopDeviceUid,
 } from './desktopVoiceCapture';
 import {
   hasNativeVoiceCapture,
@@ -48,6 +50,7 @@ const installDesktopVoice = (invoke = vi.fn()) => {
 
 afterEach(() => {
   clearDesktopVoiceGlobals();
+  noteAppVoice({ app_hold: true });
   vi.restoreAllMocks();
 });
 
@@ -160,5 +163,27 @@ describe('macOS Desktop native voice capture bridge', () => {
     unsubscribe();
     window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, { detail: { take: 't1', pcm: 'AAAA' } }));
     expect(received).toHaveLength(2);
+  });
+
+  it('disables desktopVoiceBridge when app_hold is false and sanitizes invalid device UIDs', async () => {
+    const invoke = installDesktopVoice(vi.fn(async () => ({ sampleRate: 16_000 })));
+
+    expect(desktopVoiceBridge()).not.toBeNull();
+    noteAppVoice({ app_hold: false });
+    expect(desktopVoiceBridge()).toBeNull();
+    expect(hasNativeVoiceCapture()).toBe(false);
+    noteAppVoice({ app_hold: true });
+    expect(desktopVoiceBridge()).not.toBeNull();
+
+    expect(sanitizeDesktopDeviceUid('BuiltInMic')).toBe('BuiltInMic');
+    expect(sanitizeDesktopDeviceUid('default')).toBeUndefined();
+    expect(sanitizeDesktopDeviceUid('')).toBeUndefined();
+    expect(sanitizeDesktopDeviceUid('bad\nuid')).toBeUndefined();
+    expect(sanitizeDesktopDeviceUid('bad\0uid')).toBeUndefined();
+    expect(sanitizeDesktopDeviceUid('u'.repeat(257))).toBeUndefined();
+
+    // Passing an invalid UID silently omits deviceUid so Rust uses system default.
+    await desktopVoiceStart('take_safe', { deviceUid: 'bad\nuid' });
+    expect(invoke).toHaveBeenCalledWith('desktop_voice_start', { take: 'take_safe' });
   });
 });

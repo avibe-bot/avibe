@@ -72,10 +72,7 @@ fn main() {
             .arg(&voice_obj)
             .status()
             .expect("compile macOS native voice capture");
-        assert!(
-            clang_status.success(),
-            "macOS native voice capture compilation failed"
-        );
+        assert!(clang_status.success(), "macOS native voice capture compilation failed");
         let ar_status = std::process::Command::new("xcrun")
             .args(["ar", "rcs"])
             .arg(&voice_lib)

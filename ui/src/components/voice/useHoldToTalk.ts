@@ -733,6 +733,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (how) reportHold(TELEMETRY_OUTCOME[how], take.current);
     // Over before the page had taken the App's take: the App drops it now, not after its wait.
     if (take.current?.adopt && !take.current.started) void nativeVoiceHoldReject(take.current.adopt);
+    if (take.current?.desktopAdopt && !take.current.started) void desktopVoiceStop(take.current.desktopAdopt);
     // Nothing of the take is kept: its stored copy goes too (a no-op once it was discarded).
     pendingPriorRef.current = null;
     restoredSettleRef.current = null;
@@ -2088,7 +2089,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const deviceUid = selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined;
     void desktopVoiceStart(earlyTakeId, { early: true, ...(deviceUid ? { deviceUid } : {}) }).then(
       () => {
-        if (press.current !== current && take.current?.desktopAdopt !== earlyTakeId) {
+        if ((press.current !== current || current.earlyNativeTake !== earlyTakeId) && take.current?.desktopAdopt !== earlyTakeId) {
           void desktopVoiceStop(earlyTakeId);
         }
       },

@@ -21,6 +21,15 @@ static const double kAvibeTargetSampleRate = 16000.0;
 static const NSUInteger kAvibeChunkBytes = 3200; // 100 ms of 16 kHz mono Int16LE (1600 samples * 2 bytes)
 static const uint32_t kAvibeMaxConfigRestarts = 4;
 
+static dispatch_queue_t avibe_voice_capture_queue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("com.avibe.desktop.voice-capture", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
 static uint64_t avibe_monotonic_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
@@ -144,6 +153,7 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
 @public
     dispatch_queue_t _queue;
     atomic_bool _stopRequested;
+    atomic_bool _discardQueued;
     NSString *_deviceUid;
     void *_ctx;
     AvibeVoiceLiveFn _onLive;
@@ -177,8 +187,9 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
                         onRelease:(AvibeVoiceReleaseFn)onRelease {
     self = [super init];
     if (self != nil) {
-        _queue = dispatch_queue_create("com.avibe.desktop.voice-capture", DISPATCH_QUEUE_SERIAL);
+        _queue = avibe_voice_capture_queue();
         atomic_init(&_stopRequested, false);
+        atomic_init(&_discardQueued, false);
         _deviceUid = [deviceUid copy];
         _ctx = ctx;
         _onLive = onLive;
@@ -216,18 +227,58 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
     _converter = nil;
 }
 
+- (void)drainConverterTailOnQueue {
+    if (_converter == nil || _targetFormat == nil) {
+        return;
+    }
+    AVAudioPCMBuffer *outBuffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:_targetFormat frameCapacity:2048];
+    if (outBuffer == nil) {
+        return;
+    }
+    NSError *convertError = nil;
+    AVAudioConverterOutputStatus status = [_converter convertToBuffer:outBuffer
+                                                                error:&convertError
+                                                   withInputFromBlock:^AVAudioBuffer *(
+                                                       AVAudioPacketCount inNumberOfPackets,
+                                                       AVAudioConverterInputStatus *outStatus
+                                                   ) {
+        (void)inNumberOfPackets;
+        *outStatus = AVAudioConverterInputStatus_EndOfStream;
+        return nil;
+    }];
+    if (status == AVAudioConverterOutputStatus_Error || outBuffer.frameLength == 0) {
+        return;
+    }
+    if (outBuffer.int16ChannelData == NULL || outBuffer.int16ChannelData[0] == NULL) {
+        return;
+    }
+    size_t convertedBytes = (size_t)outBuffer.frameLength * sizeof(int16_t);
+    if (convertedBytes > 0) {
+        [_pcmAccum appendBytes:outBuffer.int16ChannelData[0] length:convertedBytes];
+    }
+}
+
 - (void)finishOnQueueWithReason:(const char *)reason flushTail:(bool)flushTail {
     if (_finished) {
         return;
     }
     _finished = true;
     atomic_store(&_stopRequested, true);
+    atomic_store(&_discardQueued, true);
     _tapGeneration += 1;
+
+    if (flushTail && _liveFired) {
+        [self drainConverterTailOnQueue];
+    }
 
     [self removeEngineOnQueue];
 
-    if (flushTail && _liveFired && _pcmAccum.length > 0 && _onPcm != NULL) {
-        _onPcm(_ctx, (const uint8_t *)_pcmAccum.bytes, _pcmAccum.length);
+    if (flushTail && _liveFired && _onPcm != NULL) {
+        while (_pcmAccum.length > 0) {
+            NSUInteger chunkLen = _pcmAccum.length >= kAvibeChunkBytes ? kAvibeChunkBytes : _pcmAccum.length;
+            _onPcm(_ctx, (const uint8_t *)_pcmAccum.bytes, chunkLen);
+            [_pcmAccum replaceBytesInRange:NSMakeRange(0, chunkLen) withBytes:NULL length:0];
+        }
     }
     [_pcmAccum setLength:0];
 
@@ -249,14 +300,22 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
     }
 }
 
-- (bool)configureAndStartEngineOnQueue:(bool)isRestart {
+- (bool)configureAndStartEngineOnQueue:(bool)isRestart failureReason:(const char **)failureReasonOut {
+    if (failureReasonOut != NULL) {
+        *failureReasonOut = "failed";
+    }
     if (_finished || atomic_load(&_stopRequested) || _targetFormat == nil) {
         return false;
     }
     @try {
         AVAudioEngine *engine = [[AVAudioEngine alloc] init];
+        _engine = engine;
         AVAudioInputNode *inputNode = [engine inputNode];
         if (inputNode == nil) {
+            if (failureReasonOut != NULL) {
+                *failureReasonOut = "no_device";
+            }
+            [self removeEngineOnQueue];
             return false;
         }
 
@@ -286,16 +345,22 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
 
         AVAudioFormat *inputFormat = [inputNode inputFormatForBus:0];
         if (inputFormat == nil || inputFormat.sampleRate <= 0.0 || inputFormat.channelCount == 0) {
+            if (failureReasonOut != NULL) {
+                *failureReasonOut = "no_device";
+            }
+            [self removeEngineOnQueue];
             return false;
         }
 
         AVAudioConverter *converter = [[AVAudioConverter alloc] initFromFormat:inputFormat toFormat:_targetFormat];
         if (converter == nil) {
+            [self removeEngineOnQueue];
             return false;
         }
         if (inputFormat.channelCount > 2) {
             converter.channelMap = @[@0];
         }
+        _converter = converter;
 
         _tapGeneration += 1;
         uint64_t expectedGeneration = _tapGeneration;
@@ -319,6 +384,22 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
             });
         }];
 
+        uint64_t engineStartNs = avibe_monotonic_ns();
+        [engine prepare];
+        NSError *startError = nil;
+        BOOL started = [engine startAndReturnError:&startError];
+        if (!started) {
+            [self removeEngineOnQueue];
+            return false;
+        }
+
+        if (!isRestart) {
+            _engineStartMs = avibe_elapsed_ms(engineStartNs);
+        }
+
+        // Register configuration-change observer only after start succeeds so
+        // selecting a non-default input device during setup cannot self-trigger
+        // a restart loop.
         _configObserver = [[NSNotificationCenter defaultCenter]
             addObserverForName:AVAudioEngineConfigurationChangeNotification
                         object:engine
@@ -333,29 +414,6 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
                 [strongSelf handleConfigChangeOnQueue:engine];
             });
         }];
-
-        uint64_t engineStartNs = avibe_monotonic_ns();
-        [engine prepare];
-        NSError *startError = nil;
-        BOOL started = [engine startAndReturnError:&startError];
-        if (!started) {
-            if (_configObserver != nil) {
-                [[NSNotificationCenter defaultCenter] removeObserver:_configObserver];
-                _configObserver = nil;
-            }
-            @try {
-                [inputNode removeTapOnBus:0];
-            } @catch (NSException *exception) {
-                (void)exception;
-            }
-            return false;
-        }
-
-        if (!isRestart) {
-            _engineStartMs = avibe_elapsed_ms(engineStartNs);
-        }
-        _engine = engine;
-        _converter = converter;
         return true;
     } @catch (NSException *exception) {
         (void)exception;
@@ -369,13 +427,19 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
         [self finishOnQueueWithReason:NULL flushTail:false];
         return;
     }
-    if (![self configureAndStartEngineOnQueue:false]) {
-        [self finishOnQueueWithReason:"failed" flushTail:false];
+    const char *failureReason = "failed";
+    if (![self configureAndStartEngineOnQueue:false failureReason:&failureReason]) {
+        [self finishOnQueueWithReason:failureReason flushTail:false];
     }
 }
 
 - (void)handleConfigChangeOnQueue:(AVAudioEngine *)changedEngine {
     if (_finished || atomic_load(&_stopRequested) || _engine != changedEngine) {
+        return;
+    }
+    // On a genuine hardware route/format change, AVAudioEngine stops itself
+    // before posting AVAudioEngineConfigurationChangeNotification.
+    if (changedEngine.isRunning) {
         return;
     }
     if (_restarts >= kAvibeMaxConfigRestarts) {
@@ -384,13 +448,13 @@ static AVAudioPCMBuffer *avibe_copy_pcm_buffer(AVAudioPCMBuffer *source) {
     }
     _restarts += 1;
     [self removeEngineOnQueue];
-    if (![self configureAndStartEngineOnQueue:true]) {
+    if (![self configureAndStartEngineOnQueue:true failureReason:NULL]) {
         [self finishOnQueueWithReason:"route" flushTail:false];
     }
 }
 
 - (void)processBufferOnQueue:(AVAudioPCMBuffer *)inputBuffer generation:(uint64_t)generation {
-    if (_finished || atomic_load(&_stopRequested) || generation != _tapGeneration) {
+    if (_finished || atomic_load(&_discardQueued) || generation != _tapGeneration) {
         return;
     }
     if (_converter == nil || _targetFormat == nil || inputBuffer.frameLength == 0) {
@@ -479,9 +543,13 @@ void avibe_macos_voice_request_permission(void *ctx, AvibeVoicePermissionFn cb) 
     if (cb == NULL) {
         return;
     }
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
-        cb(ctx, granted ? true : false);
-    }];
+    @autoreleasepool {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            @autoreleasepool {
+                cb(ctx, granted ? true : false);
+            }
+        }];
+    }
 }
 
 void avibe_macos_voice_list_input_devices(void *ctx, AvibeVoiceDeviceFn cb) {
@@ -568,15 +636,16 @@ int32_t avibe_macos_voice_start(
     }
 }
 
-void avibe_macos_voice_stop(void *handle) {
+void avibe_macos_voice_stop(void *handle, bool flush_tail) {
     if (handle == NULL) {
         return;
     }
     @autoreleasepool {
         AvibeVoiceCaptureSession *session = CFBridgingRelease(handle);
         atomic_store(&session->_stopRequested, true);
+        atomic_store(&session->_discardQueued, !flush_tail);
         dispatch_async(session->_queue, ^{
-            [session finishOnQueueWithReason:NULL flushTail:true];
+            [session finishOnQueueWithReason:NULL flushTail:flush_tail];
         });
     }
 }

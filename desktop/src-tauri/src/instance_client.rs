@@ -3003,6 +3003,7 @@ impl NativeView {
                 return Err(ClientError::new("stale_generation"));
             }
             if let Some(runtime) = runtime_webview(&self.app) {
+                crate::desktop_voice::stop_for_webview(&self.app, runtime.label(), "background");
                 runtime.hide().map_err(failure)?;
             }
             view.show().map_err(failure)?;

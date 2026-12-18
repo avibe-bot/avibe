@@ -1,11 +1,13 @@
 //! macOS Desktop native voice capture (`AVAudioEngine` + `AVAudioConverter`).
 //!
 //! Eliminates WKWebView CoreAudio cold-start clock freezes by capturing 16 kHz
-//! mono Int16LE PCM natively on a dedicated serial queue and delivering pure
-//! ASCII Base64 chunks only to the owning Workbench or Desktop Mini WebView.
+//! mono Int16LE PCM natively on a shared serial queue and delivering pure ASCII
+//! Base64 chunks only to the owning Workbench or Desktop Mini WebView.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(any(target_os = "macos", test))]
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -16,11 +18,12 @@ use tokio::sync::oneshot;
 #[cfg(target_os = "macos")]
 use tauri::Manager;
 
-/// Advertises macOS native desktop voice capture to trusted top-level documents
-/// before any page script executes.
+/// Advertises macOS native desktop voice capture to trusted top-level HTTP(S)
+/// Workbench and Desktop Mini documents (never `/show/*`, `tauri://`, or
+/// subframes) before any page script executes.
 #[cfg(target_os = "macos")]
 pub const MARKER: &str =
-    "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VOICE__', { value: 1 });";
+    "if (window.self === window.top && (location.protocol === 'http:' || location.protocol === 'https:') && !location.pathname.startsWith('/show/')) Object.defineProperty(window, '__AVIBE_DESKTOP_VOICE__', { value: 1 });";
 
 #[cfg(not(target_os = "macos"))]
 pub const MARKER: &str = "";
@@ -41,13 +44,27 @@ pub const MAX_EARLY_BUFFER_BYTES: usize = 160_000; // 5 seconds of 16 kHz mono I
 pub const EARLY_WATCHDOG_MS: u64 = 3_500;
 pub const LIVE_TIMEOUT_MS: u64 = 5_000;
 
+/// Escapes URLPattern metacharacters in a URL host string (notably `:` in IPv6
+/// literals such as `[2001:db8::1]`) so `urlpattern` matches the literal host
+/// rather than interpreting segments as named capture groups.
+fn escape_url_pattern_host(host: &str) -> String {
+    let mut escaped = String::with_capacity(host.len());
+    for ch in host.chars() {
+        if matches!(ch, '+' | '*' | '?' | ':' | '{' | '}' | '(' | ')' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 /// Grants macOS native voice capture permissions to a single remote-instance
 /// Workbench WebView for its one `http`/`https` origin only.
 pub fn remote_voice_capability(label: &str, destination: &url::Url) -> Option<tauri::ipc::CapabilityBuilder> {
     if destination.scheme() != "https" && destination.scheme() != "http" {
         return None;
     }
-    let host = destination.host_str()?;
+    let host = escape_url_pattern_host(destination.host_str()?);
     let origin = match destination.port() {
         Some(port) => format!("{}://{host}:{port}/*", destination.scheme()),
         None => format!("{}://{host}/*", destination.scheme()),
@@ -161,6 +178,7 @@ struct ActiveTake<H> {
     owner_label: String,
     generation: u64,
     mode: TakeMode,
+    adopting: bool,
     live: Option<LiveMetrics>,
     live_waiters: Vec<oneshot::Sender<Result<LiveMetrics, String>>>,
     watchdog_cancel: Option<oneshot::Sender<()>>,
@@ -179,6 +197,8 @@ struct VoiceCore<H> {
     draining: HashMap<u64, DrainingTake>,
     outbound: VecDeque<(String, String)>,
     next_generation: u64,
+    global_epoch: u64,
+    webview_epochs: HashMap<String, u64>,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -194,6 +214,9 @@ enum AdoptDecision {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+type BeginTakeResult<H> = (u64, Option<H>, Option<oneshot::Receiver<Result<LiveMetrics, String>>>);
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl<H> VoiceCore<H> {
     fn new() -> Self {
         Self {
@@ -201,7 +224,16 @@ impl<H> VoiceCore<H> {
             draining: HashMap::new(),
             outbound: VecDeque::new(),
             next_generation: 0,
+            global_epoch: 0,
+            webview_epochs: HashMap::new(),
         }
+    }
+
+    fn snapshot_epochs(&self, owner_label: &str) -> (u64, u64) {
+        (
+            self.global_epoch,
+            self.webview_epochs.get(owner_label).copied().unwrap_or(0),
+        )
     }
 
     fn enqueue_event(&mut self, owner_label: &str, event: DesktopVoiceEvent) {
@@ -214,10 +246,16 @@ impl<H> VoiceCore<H> {
         owner_label: &str,
         take_id: &str,
         early: bool,
-    ) -> Result<(u64, Option<H>, Option<oneshot::Receiver<Result<LiveMetrics, String>>>), String> {
+        expected_epochs: (u64, u64),
+    ) -> Result<BeginTakeResult<H>, String> {
+        if self.snapshot_epochs(owner_label) != expected_epochs {
+            return Err("background".into());
+        }
         let mut replaced_handle = None;
         if let Some(existing) = &self.active {
-            let can_replace = matches!(existing.mode, TakeMode::Early { .. }) && existing.owner_label == owner_label;
+            let can_replace = matches!(existing.mode, TakeMode::Early { .. })
+                && !existing.adopting
+                && existing.owner_label == owner_label;
             if !can_replace {
                 return Err("busy".into());
             }
@@ -255,6 +293,7 @@ impl<H> VoiceCore<H> {
             owner_label: owner_label.to_owned(),
             generation,
             mode,
+            adopting: false,
             live: None,
             live_waiters,
             watchdog_cancel: None,
@@ -274,7 +313,7 @@ impl<H> VoiceCore<H> {
 
     fn attach_watchdog(&mut self, generation: u64, cancel: oneshot::Sender<()>) {
         if let Some(active) = self.active.as_mut().filter(|take| take.generation == generation) {
-            if matches!(active.mode, TakeMode::Early { .. }) {
+            if matches!(active.mode, TakeMode::Early { .. }) && !active.adopting {
                 active.watchdog_cancel = Some(cancel);
             } else {
                 let _ = cancel.send(());
@@ -354,9 +393,11 @@ impl<H> VoiceCore<H> {
         None
     }
 
-    fn on_ended(&mut self, generation: u64, reason: Option<&'static str>) {
+    /// Returns any attached native handle so the caller drops/stops it outside
+    /// the core lock.
+    fn on_ended(&mut self, generation: u64, reason: Option<&'static str>) -> Option<H> {
         if let Some(active) = self.active.as_ref().filter(|take| take.generation == generation) {
-            let is_live = matches!(active.mode, TakeMode::Live);
+            let should_emit = matches!(active.mode, TakeMode::Live) && active.live.is_some();
             let mut finished = self.active.take().expect("checked active");
             if let Some(cancel) = finished.watchdog_cancel.take() {
                 let _ = cancel.send(());
@@ -365,7 +406,7 @@ impl<H> VoiceCore<H> {
             for waiter in finished.live_waiters.drain(..) {
                 let _ = waiter.send(Err(err_reason.clone()));
             }
-            if is_live {
+            if should_emit {
                 self.enqueue_event(
                     &finished.owner_label,
                     DesktopVoiceEvent {
@@ -376,9 +417,7 @@ impl<H> VoiceCore<H> {
                     },
                 );
             }
-            // Release native handle if still attached (ObjC has already torn down).
-            let _ = finished.handle.take();
-            return;
+            return finished.handle.take();
         }
         if let Some(draining) = self.draining.remove(&generation) {
             self.enqueue_event(
@@ -391,6 +430,7 @@ impl<H> VoiceCore<H> {
                 },
             );
         }
+        None
     }
 
     fn begin_adopt(&mut self, owner_label: &str, take_id: &str) -> Result<AdoptDecision, String> {
@@ -403,6 +443,9 @@ impl<H> VoiceCore<H> {
         if !matches!(active.mode, TakeMode::Early { .. }) {
             return Err("gone".into());
         }
+        if active.adopting {
+            return Err("busy".into());
+        }
         // Cancel the early watchdog immediately so an active adopt wait is never aborted.
         if let Some(cancel) = active.watchdog_cancel.take() {
             let _ = cancel.send(());
@@ -414,6 +457,7 @@ impl<H> VoiceCore<H> {
                 buffered_bytes,
             });
         }
+        active.adopting = true;
         let generation = active.generation;
         let (tx, rx) = oneshot::channel();
         active.live_waiters.push(tx);
@@ -437,6 +481,7 @@ impl<H> VoiceCore<H> {
         let Some(active) = self.active.as_mut() else {
             return 0;
         };
+        active.adopting = false;
         let prev = std::mem::replace(&mut active.mode, TakeMode::Live);
         let owner = active.owner_label.clone();
         let take = active.take_id.clone();
@@ -467,9 +512,10 @@ impl<H> VoiceCore<H> {
     }
 
     /// Stops an active take owned by `owner_label` matching `take_id`.
-    /// For a live take, moves it into `draining` so its final flushed tail and
-    /// `ended` event still reach the owning WebView while unblocking new takes.
-    fn stop_take(&mut self, owner_label: &str, take_id: &str) -> Option<H> {
+    /// Returns `(handle, flush_tail)`: `true` for a graceful live stop (which
+    /// also moves the take into `draining` so its final flushed tail and
+    /// `ended` event still reach the owning WebView), and `false` for early.
+    fn stop_take(&mut self, owner_label: &str, take_id: &str) -> Option<(H, bool)> {
         let matches = self
             .active
             .as_ref()
@@ -485,7 +531,8 @@ impl<H> VoiceCore<H> {
             let _ = waiter.send(Err("gone".into()));
         }
         let handle = active.handle.take();
-        if matches!(active.mode, TakeMode::Live) {
+        let is_live = matches!(active.mode, TakeMode::Live);
+        if is_live {
             if handle.is_some() {
                 self.draining.insert(
                     active.generation,
@@ -494,7 +541,7 @@ impl<H> VoiceCore<H> {
                         owner_label: active.owner_label,
                     },
                 );
-            } else {
+            } else if active.live.is_some() {
                 self.enqueue_event(
                     &active.owner_label,
                     DesktopVoiceEvent {
@@ -506,11 +553,11 @@ impl<H> VoiceCore<H> {
                 );
             }
         }
-        handle
+        handle.map(|h| (h, is_live))
     }
 
     fn abort_generation(&mut self, generation: u64, err_reason: &str) -> Option<H> {
-        if !self.active.as_ref().is_some_and(|take| take.generation == generation) {
+        if self.active.as_ref().is_none_or(|take| take.generation != generation) {
             return None;
         }
         let mut active = self.active.take().expect("checked active");
@@ -524,10 +571,9 @@ impl<H> VoiceCore<H> {
     }
 
     fn expire_early(&mut self, generation: u64) -> Option<H> {
-        let should_expire = self
-            .active
-            .as_ref()
-            .is_some_and(|take| take.generation == generation && matches!(take.mode, TakeMode::Early { .. }));
+        let should_expire = self.active.as_ref().is_some_and(|take| {
+            take.generation == generation && matches!(take.mode, TakeMode::Early { .. }) && !take.adopting
+        });
         if !should_expire {
             return None;
         }
@@ -535,6 +581,7 @@ impl<H> VoiceCore<H> {
     }
 
     fn stop_all(&mut self, reason: &'static str) -> Option<H> {
+        self.global_epoch = self.global_epoch.wrapping_add(1);
         self.draining.clear();
         let mut active = self.active.take()?;
         if let Some(cancel) = active.watchdog_cancel.take() {
@@ -543,7 +590,7 @@ impl<H> VoiceCore<H> {
         for waiter in active.live_waiters.drain(..) {
             let _ = waiter.send(Err(reason.to_owned()));
         }
-        if matches!(active.mode, TakeMode::Live) {
+        if matches!(active.mode, TakeMode::Live) && active.live.is_some() {
             self.enqueue_event(
                 &active.owner_label,
                 DesktopVoiceEvent {
@@ -558,6 +605,8 @@ impl<H> VoiceCore<H> {
     }
 
     fn stop_for_webview(&mut self, label: &str, reason: &'static str) -> Option<H> {
+        let entry = self.webview_epochs.entry(label.to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
         self.draining.retain(|_, draining| draining.owner_label != label);
         self.outbound.retain(|(owner, _)| owner != label);
         let owned = self.active.as_ref().is_some_and(|take| take.owner_label == label);
@@ -583,8 +632,7 @@ mod macos {
 
     type PermissionCb = unsafe extern "C" fn(ctx: *mut c_void, granted: bool);
     type DeviceCb = unsafe extern "C" fn(ctx: *mut c_void, uid: *const c_char, name: *const c_char);
-    type LiveCb =
-        unsafe extern "C" fn(ctx: *mut c_void, first_buffer_ms: u32, engine_ms: u32, device_fallback: bool);
+    type LiveCb = unsafe extern "C" fn(ctx: *mut c_void, first_buffer_ms: u32, engine_ms: u32, device_fallback: bool);
     type PcmCb = unsafe extern "C" fn(ctx: *mut c_void, bytes: *const u8, len: usize);
     type EndedCb = unsafe extern "C" fn(ctx: *mut c_void, reason: *const c_char);
     type ReleaseCb = unsafe extern "C" fn(ctx: *mut c_void);
@@ -602,7 +650,7 @@ mod macos {
             on_ended: EndedCb,
             on_release: ReleaseCb,
         ) -> i32;
-        fn avibe_macos_voice_stop(handle: *mut c_void);
+        fn avibe_macos_voice_stop(handle: *mut c_void, flush_tail: bool);
     }
 
     pub struct NativeHandle {
@@ -610,15 +658,15 @@ mod macos {
     }
 
     // SAFETY: `avibe_macos_voice_stop` is thread-safe and dispatches teardown
-    // onto the Objective-C session's private serial GCD queue.
+    // onto the shared serial GCD queue.
     unsafe impl Send for NativeHandle {}
 
     impl NativeHandle {
-        pub fn stop(mut self) {
+        pub fn stop_flushing(mut self, flush_tail: bool) {
             if let Some(ptr) = self.ptr.take() {
                 // SAFETY: `ptr` was produced by `avibe_macos_voice_start` and
                 // consumed at most once via `Option::take`.
-                unsafe { avibe_macos_voice_stop(ptr.as_ptr()) };
+                unsafe { avibe_macos_voice_stop(ptr.as_ptr(), flush_tail) };
             }
         }
     }
@@ -626,9 +674,9 @@ mod macos {
     impl Drop for NativeHandle {
         fn drop(&mut self) {
             if let Some(ptr) = self.ptr.take() {
-                // SAFETY: balances the `CFBridgingRetain` from start if `stop()`
-                // was not called explicitly.
-                unsafe { avibe_macos_voice_stop(ptr.as_ptr()) };
+                // SAFETY: balances the `CFBridgingRetain` from start if
+                // `stop_flushing()` was not called explicitly.
+                unsafe { avibe_macos_voice_stop(ptr.as_ptr(), false) };
             }
         }
     }
@@ -689,12 +737,7 @@ mod macos {
         }
     }
 
-    unsafe extern "C" fn on_live_cb(
-        ctx: *mut c_void,
-        first_buffer_ms: u32,
-        engine_ms: u32,
-        device_fallback: bool,
-    ) {
+    unsafe extern "C" fn on_live_cb(ctx: *mut c_void, first_buffer_ms: u32, engine_ms: u32, device_fallback: bool) {
         if ctx.is_null() {
             return;
         }
@@ -722,7 +765,7 @@ mod macos {
             .expect("voice core")
             .on_pcm(state.generation, slice);
         if let Some(handle) = overflow_handle {
-            handle.stop();
+            handle.stop_flushing(false);
         }
         state.inner.drain_outbound(&state.app);
     }
@@ -737,6 +780,7 @@ mod macos {
             "interrupted" => "interrupted",
             "background" => "background",
             "overflow" => "overflow",
+            "no_device" => "no_device",
             "failed" => "failed",
             _ => "other",
         })
@@ -748,12 +792,16 @@ mod macos {
         }
         let state = &*ctx.cast::<CallbackContext>();
         let mapped = map_ended_reason(reason);
-        state
+        let stale_handle = state
             .inner
             .core
             .lock()
             .expect("voice core")
             .on_ended(state.generation, mapped);
+        // Drop/release the Objective-C handle strictly outside the core lock.
+        if let Some(handle) = stale_handle {
+            handle.stop_flushing(false);
+        }
         state.inner.drain_outbound(&state.app);
     }
 
@@ -898,7 +946,7 @@ pub fn stop_all(app: &AppHandle, reason: &'static str) {
         if let Some(state) = app.try_state::<DesktopVoice>() {
             let handle = state.inner.core.lock().expect("voice core").stop_all(reason);
             if let Some(handle) = handle {
-                handle.stop();
+                handle.stop_flushing(false);
             }
             state.inner.drain_outbound(app);
         }
@@ -910,7 +958,7 @@ pub fn stop_all(app: &AppHandle, reason: &'static str) {
 }
 
 /// Stops any active native capture owned by a specific WebView (used on page
-/// navigation, WebView retirement, and window destruction).
+/// navigation, WebView hide/retirement, and window destruction).
 pub fn stop_for_webview(app: &AppHandle, label: &str, reason: &'static str) {
     #[cfg(target_os = "macos")]
     {
@@ -922,7 +970,7 @@ pub fn stop_for_webview(app: &AppHandle, label: &str, reason: &'static str) {
                 .expect("voice core")
                 .stop_for_webview(label, reason);
             if let Some(handle) = handle {
-                handle.stop();
+                handle.stop_flushing(false);
             }
         }
     }
@@ -998,6 +1046,12 @@ pub async fn desktop_voice_start(
                 return Err("invalid_device".into());
             }
         }
+        let app = window.app_handle().clone();
+        let owner_label = window.label().to_owned();
+        let state = app.state::<DesktopVoice>();
+        let inner = Arc::clone(&state.inner);
+        let epochs = inner.core.lock().expect("voice core").snapshot_epochs(&owner_label);
+
         let is_early = early == Some(true);
         let status = macos::permission_raw();
         if is_early {
@@ -1020,40 +1074,29 @@ pub async fn desktop_voice_start(
             }
         }
 
-        let app = window.app_handle().clone();
-        let owner_label = window.label().to_owned();
-        let state = app.state::<DesktopVoice>();
-        let inner = Arc::clone(&state.inner);
-
-        let (generation, replaced_handle, live_rx) =
+        let (generation, replaced_handle, mut live_rx) =
             inner
                 .core
                 .lock()
                 .expect("voice core")
-                .begin_take(&owner_label, &take, is_early)?;
+                .begin_take(&owner_label, &take, is_early, epochs)?;
         if let Some(old) = replaced_handle {
-            old.stop();
+            old.stop_flushing(false);
         }
 
         let handle = match macos::start_native(app.clone(), Arc::clone(&inner), generation, device_uid.as_deref()) {
             Ok(handle) => handle,
             Err(err) => {
-                let _ = inner
-                    .core
-                    .lock()
-                    .expect("voice core")
-                    .abort_generation(generation, err);
+                let _ = inner.core.lock().expect("voice core").abort_generation(generation, err);
                 return Err(err.into());
             }
         };
 
-        if let Some(orphan) = inner
-            .core
-            .lock()
-            .expect("voice core")
-            .attach_handle(generation, handle)
-        {
-            orphan.stop();
+        if let Some(orphan) = inner.core.lock().expect("voice core").attach_handle(generation, handle) {
+            orphan.stop_flushing(false);
+            if let Some(Ok(Err(reason))) = live_rx.as_mut().map(oneshot::Receiver::try_recv) {
+                return Err(reason);
+            }
             return Err("gone".into());
         }
 
@@ -1075,7 +1118,7 @@ pub async fn desktop_voice_start(
                             .expect("voice core")
                             .expire_early(generation);
                         if let Some(handle) = expired {
-                            handle.stop();
+                            handle.stop_flushing(false);
                         }
                     }
                 }
@@ -1107,7 +1150,7 @@ pub async fn desktop_voice_start(
                     .expect("voice core")
                     .abort_generation(generation, &reason);
                 if let Some(handle) = stale {
-                    handle.stop();
+                    handle.stop_flushing(false);
                 }
                 Err(reason)
             }
@@ -1118,7 +1161,7 @@ pub async fn desktop_voice_start(
                     .expect("voice core")
                     .abort_generation(generation, "failed");
                 if let Some(handle) = timed_out {
-                    handle.stop();
+                    handle.stop_flushing(false);
                 }
                 Err("failed".into())
             }
@@ -1175,15 +1218,16 @@ pub async fn desktop_voice_adopt(window: Webview, take: String) -> Result<Deskto
                                 .expect("voice core")
                                 .abort_generation(generation, &err);
                             if let Some(handle) = handle {
-                                handle.stop();
+                                handle.stop_flushing(false);
                             }
                             return Err(err);
                         }
-                        let buffered_bytes = inner
-                            .core
-                            .lock()
-                            .expect("voice core")
-                            .finish_adopt(generation, &owner_label, &take)?;
+                        let buffered_bytes =
+                            inner
+                                .core
+                                .lock()
+                                .expect("voice core")
+                                .finish_adopt(generation, &owner_label, &take)?;
                         inner.drain_outbound(&app);
                         Ok(DesktopVoiceStarted {
                             sample_rate: SAMPLE_RATE,
@@ -1201,7 +1245,7 @@ pub async fn desktop_voice_adopt(window: Webview, take: String) -> Result<Deskto
                             .expect("voice core")
                             .abort_generation(generation, "gone");
                         if let Some(handle) = stale {
-                            handle.stop();
+                            handle.stop_flushing(false);
                         }
                         Err("gone".into())
                     }
@@ -1220,20 +1264,22 @@ pub async fn desktop_voice_adopt(window: Webview, take: String) -> Result<Deskto
 pub fn desktop_voice_stop(window: Webview, take: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        macos::ensure_voice_caller(&window)?;
+        // Stop relies on Tauri's capability ACL + valid_take_id + exact
+        // (owner_label, take_id) matching so hiding behind Account/staging or
+        // locking can never prevent the owning WebView from releasing the mic.
         if !valid_take_id(&take) {
             return Err("invalid_take".into());
         }
         let app = window.app_handle();
         let state = app.state::<DesktopVoice>();
-        let handle = state
+        let stopped = state
             .inner
             .core
             .lock()
             .expect("voice core")
             .stop_take(window.label(), &take);
-        if let Some(handle) = handle {
-            handle.stop();
+        if let Some((handle, flush_tail)) = stopped {
+            handle.stop_flushing(flush_tail);
         }
         state.inner.drain_outbound(app);
         Ok(())
@@ -1253,16 +1299,16 @@ mod tests {
     #[derive(Clone)]
     struct FakeHandle {
         id: u64,
-        stopped: Arc<Mutex<Vec<u64>>>,
+        stopped: Arc<Mutex<Vec<(u64, bool)>>>,
     }
 
     impl FakeHandle {
-        fn stop(self) {
-            self.stopped.lock().unwrap().push(self.id);
+        fn stop_flushing(self, flush_tail: bool) {
+            self.stopped.lock().unwrap().push((self.id, flush_tail));
         }
     }
 
-    fn fake_handle(id: u64, stopped: &Arc<Mutex<Vec<u64>>>) -> FakeHandle {
+    fn fake_handle(id: u64, stopped: &Arc<Mutex<Vec<(u64, bool)>>>) -> FakeHandle {
         FakeHandle {
             id,
             stopped: Arc::clone(stopped),
@@ -1299,7 +1345,9 @@ mod tests {
             reason: None,
         });
         assert!(script.is_ascii());
-        assert!(script.starts_with("if (window.self === window.top) window.dispatchEvent(new CustomEvent('avibe:desktop-voice', { detail: "));
+        assert!(script.starts_with(
+            "if (window.self === window.top) window.dispatchEvent(new CustomEvent('avibe:desktop-voice', { detail: "
+        ));
         assert!(script.contains("\"take\":\"take_01\""));
         assert!(script.contains("\"pcm\":\"AQIDBA==\""));
         assert!(!script.contains("ended"));
@@ -1316,11 +1364,43 @@ mod tests {
     }
 
     #[test]
+    fn epoch_change_cancels_pending_start_after_navigation_or_stop_all() {
+        let mut core = VoiceCore::<FakeHandle>::new();
+
+        let epochs_main = core.snapshot_epochs("main");
+        let epochs_pet = core.snapshot_epochs("pet");
+        // Navigation/reload on `main` increments only `main`'s webview epoch.
+        assert!(core.stop_for_webview("main", "background").is_none());
+        assert_eq!(
+            core.begin_take("main", "take_stale", false, epochs_main)
+                .err()
+                .as_deref(),
+            Some("background")
+        );
+        assert!(core.active.is_none());
+        // `pet` is unaffected by `main`'s navigation.
+        assert!(core.begin_take("pet", "take_pet", false, epochs_pet).is_ok());
+        core.stop_for_webview("pet", "background");
+
+        // `stop_all` (App Lock / exit) increments global epoch for every webview.
+        let fresh_main = core.snapshot_epochs("main");
+        assert!(core.stop_all("interrupted").is_none());
+        assert_eq!(
+            core.begin_take("main", "take_locked", false, fresh_main)
+                .err()
+                .as_deref(),
+            Some("background")
+        );
+        assert!(core.active.is_none());
+    }
+
+    #[test]
     fn early_to_adopt_flushes_buffered_pcm_in_fifo_order() {
         let stopped = Arc::new(Mutex::new(Vec::new()));
         let mut core = VoiceCore::<FakeHandle>::new();
 
-        let (gen, replaced, rx) = core.begin_take("main", "take_early", true).unwrap();
+        let epochs = core.snapshot_epochs("main");
+        let (gen, replaced, rx) = core.begin_take("main", "take_early", true, epochs).unwrap();
         assert!(replaced.is_none());
         assert!(rx.is_none());
         assert!(core.attach_handle(gen, fake_handle(1, &stopped)).is_none());
@@ -1356,13 +1436,59 @@ mod tests {
         // Subsequent live chunk follows buffered chunks in FIFO order.
         assert!(core.on_pcm(gen, &[5, 0, 6, 0]).is_none());
         assert_eq!(core.outbound.len(), 3);
-        let scripts: Vec<String> = core.outbound.drain(..).map(|(owner, s)| {
-            assert_eq!(owner, "main");
-            s
-        }).collect();
+        let scripts: Vec<String> = core
+            .outbound
+            .drain(..)
+            .map(|(owner, s)| {
+                assert_eq!(owner, "main");
+                s
+            })
+            .collect();
         assert!(scripts[0].contains(&base64::engine::general_purpose::STANDARD.encode([1u8, 0, 2, 0])));
         assert!(scripts[1].contains(&base64::engine::general_purpose::STANDARD.encode([3u8, 0, 4, 0])));
         assert!(scripts[2].contains(&base64::engine::general_purpose::STANDARD.encode([5u8, 0, 6, 0])));
+    }
+
+    #[test]
+    fn begin_adopt_before_attach_watchdog_cancels_watchdog_and_blocks_expiry() {
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let mut core = VoiceCore::<FakeHandle>::new();
+
+        let epochs = core.snapshot_epochs("main");
+        let (gen, _, _) = core.begin_take("main", "take_race", true, epochs).unwrap();
+        assert!(core.attach_handle(gen, fake_handle(5, &stopped)).is_none());
+
+        // Adopt starts BEFORE attach_watchdog runs and before live arrives.
+        let decision = core.begin_adopt("main", "take_race").unwrap();
+        assert!(matches!(decision, AdoptDecision::Wait { .. }));
+        // A second concurrent adopt is rejected as busy.
+        assert_eq!(core.begin_adopt("main", "take_race").err().as_deref(), Some("busy"));
+
+        // Watchdog attached afterwards is immediately cancelled, and expire_early is a no-op.
+        let (wd_tx, mut wd_rx) = oneshot::channel();
+        core.attach_watchdog(gen, wd_tx);
+        assert!(wd_rx.try_recv().is_ok());
+        assert!(core.expire_early(gen).is_none());
+        assert!(core.active.is_some());
+    }
+
+    #[test]
+    fn on_ended_before_on_live_emits_no_dom_event_and_returns_handle_for_outside_drop() {
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let mut core = VoiceCore::<FakeHandle>::new();
+
+        let epochs = core.snapshot_epochs("main");
+        let (gen, _, rx) = core.begin_take("main", "take_fail", false, epochs).unwrap();
+        let mut rx = rx.unwrap();
+        assert!(core.attach_handle(gen, fake_handle(9, &stopped)).is_none());
+
+        // Failure occurs before first buffer (`on_live` never fired).
+        let handle = core.on_ended(gen, Some("no_device")).expect("returns handle");
+        assert!(core.outbound.is_empty(), "must not emit ended DOM event before live");
+        assert_eq!(rx.try_recv().unwrap(), Err("no_device".into()));
+        // Handle released outside core lock.
+        handle.stop_flushing(false);
+        assert_eq!(*stopped.lock().unwrap(), vec![(9, false)]);
     }
 
     #[test]
@@ -1370,30 +1496,33 @@ mod tests {
         let stopped = Arc::new(Mutex::new(Vec::new()));
         let mut core = VoiceCore::<FakeHandle>::new();
 
-        let (gen, _, _) = core.begin_take("main", "take_over", true).unwrap();
+        let epochs = core.snapshot_epochs("main");
+        let (gen, _, _) = core.begin_take("main", "take_over", true, epochs).unwrap();
         assert!(core.attach_handle(gen, fake_handle(7, &stopped)).is_none());
 
         let chunk = vec![0x11u8; MAX_EARLY_BUFFER_BYTES];
         assert!(core.on_pcm(gen, &chunk).is_none());
         // One more byte exceeds MAX_EARLY_BUFFER_BYTES and stops the engine.
         let overflow_handle = core.on_pcm(gen, &[0x22, 0x33]).expect("overflow returns handle");
-        overflow_handle.stop();
-        assert_eq!(*stopped.lock().unwrap(), vec![7]);
+        overflow_handle.stop_flushing(false);
+        assert_eq!(*stopped.lock().unwrap(), vec![(7, false)]);
         assert_eq!(core.begin_adopt("main", "take_over").err().as_deref(), Some("gone"));
     }
 
     #[test]
-    fn early_stop_before_adopt_tears_down_silently() {
+    fn early_stop_before_adopt_tears_down_silently_without_tail_flush() {
         let stopped = Arc::new(Mutex::new(Vec::new()));
         let mut core = VoiceCore::<FakeHandle>::new();
 
-        let (gen, _, _) = core.begin_take("main", "take_short", true).unwrap();
+        let epochs = core.snapshot_epochs("main");
+        let (gen, _, _) = core.begin_take("main", "take_short", true, epochs).unwrap();
         assert!(core.attach_handle(gen, fake_handle(2, &stopped)).is_none());
         assert!(core.on_pcm(gen, &[1, 2, 3, 4]).is_none());
 
-        let handle = core.stop_take("main", "take_short").expect("stop returns handle");
-        handle.stop();
-        assert_eq!(*stopped.lock().unwrap(), vec![2]);
+        let (handle, flush_tail) = core.stop_take("main", "take_short").expect("stop returns handle");
+        assert!(!flush_tail);
+        handle.stop_flushing(flush_tail);
+        assert_eq!(*stopped.lock().unwrap(), vec![(2, false)]);
         assert!(core.outbound.is_empty(), "unadopted early stop emits no page event");
         assert_eq!(core.begin_adopt("main", "take_short").err().as_deref(), Some("gone"));
     }
@@ -1405,21 +1534,32 @@ mod tests {
 
         assert_eq!(core.begin_adopt("main", "missing").err().as_deref(), Some("gone"));
 
-        let (gen, _, _) = core.begin_take("main", "take_a", true).unwrap();
+        let epochs_main = core.snapshot_epochs("main");
+        let epochs_pet = core.snapshot_epochs("pet");
+        let (gen, _, _) = core.begin_take("main", "take_a", true, epochs_main).unwrap();
         assert!(core.attach_handle(gen, fake_handle(10, &stopped)).is_none());
         // Different owner cannot adopt or replace early take.
         assert_eq!(core.begin_adopt("pet", "take_a").err().as_deref(), Some("gone"));
-        assert_eq!(core.begin_take("pet", "take_b", false).err().as_deref(), Some("busy"));
+        assert_eq!(
+            core.begin_take("pet", "take_b", false, epochs_pet).err().as_deref(),
+            Some("busy")
+        );
 
         // Same owner CAN replace an unadopted early take cleanly.
-        let (gen2, replaced, _rx) = core.begin_take("main", "take_b", false).unwrap();
-        replaced.expect("old early handle").stop();
-        assert_eq!(*stopped.lock().unwrap(), vec![10]);
+        let (gen2, replaced, _rx) = core.begin_take("main", "take_b", false, epochs_main).unwrap();
+        replaced.expect("old early handle").stop_flushing(false);
+        assert_eq!(*stopped.lock().unwrap(), vec![(10, false)]);
         assert!(core.attach_handle(gen2, fake_handle(11, &stopped)).is_none());
 
         // While a live take is active, even the same owner gets `busy`.
-        assert_eq!(core.begin_take("main", "take_c", false).err().as_deref(), Some("busy"));
-        assert_eq!(core.begin_take("main", "take_c", true).err().as_deref(), Some("busy"));
+        assert_eq!(
+            core.begin_take("main", "take_c", false, epochs_main).err().as_deref(),
+            Some("busy")
+        );
+        assert_eq!(
+            core.begin_take("main", "take_c", true, epochs_main).err().as_deref(),
+            Some("busy")
+        );
     }
 
     #[test]
@@ -1427,23 +1567,35 @@ mod tests {
         let stopped = Arc::new(Mutex::new(Vec::new()));
         let mut core = VoiceCore::<FakeHandle>::new();
 
-        let (gen1, _, _) = core.begin_take("main", "take_live", false).unwrap();
+        let epochs_main = core.snapshot_epochs("main");
+        let (gen1, _, _) = core.begin_take("main", "take_live", false, epochs_main).unwrap();
         assert!(core.attach_handle(gen1, fake_handle(21, &stopped)).is_none());
-        core.stop_all("interrupted").expect("stop_all returns handle").stop();
-        assert_eq!(*stopped.lock().unwrap(), vec![21]);
+        core.on_live(
+            gen1,
+            LiveMetrics {
+                first_buffer_ms: 10,
+                engine_ms: 5,
+                device_fallback: false,
+            },
+        );
+        core.stop_all("interrupted")
+            .expect("stop_all returns handle")
+            .stop_flushing(false);
+        assert_eq!(*stopped.lock().unwrap(), vec![(21, false)]);
         assert_eq!(core.outbound.len(), 1);
         assert!(core.outbound[0].1.contains("\"reason\":\"interrupted\""));
         core.outbound.clear();
 
-        let (gen2, _, _) = core.begin_take("pet", "take_pet", false).unwrap();
+        let epochs_pet = core.snapshot_epochs("pet");
+        let (gen2, _, _) = core.begin_take("pet", "take_pet", false, epochs_pet).unwrap();
         assert!(core.attach_handle(gen2, fake_handle(22, &stopped)).is_none());
         // Stopping another webview does not disturb pet's take.
         assert!(core.stop_for_webview("main", "background").is_none());
         // Stopping pet tears down its take.
         core.stop_for_webview("pet", "background")
             .expect("stop_for_webview returns handle")
-            .stop();
-        assert_eq!(*stopped.lock().unwrap(), vec![21, 22]);
+            .stop_flushing(false);
+        assert_eq!(*stopped.lock().unwrap(), vec![(21, false), (22, false)]);
     }
 
     #[test]
@@ -1451,18 +1603,21 @@ mod tests {
         let stopped = Arc::new(Mutex::new(Vec::new()));
         let mut core = VoiceCore::<FakeHandle>::new();
 
-        let (gen1, _, _) = core.begin_take("main", "take_1", false).unwrap();
+        let epochs = core.snapshot_epochs("main");
+        let (gen1, _, _) = core.begin_take("main", "take_1", false, epochs).unwrap();
         assert!(core.attach_handle(gen1, fake_handle(31, &stopped)).is_none());
-        core.stop_take("main", "take_1").expect("stop handle").stop();
-        assert_eq!(*stopped.lock().unwrap(), vec![31]);
+        let (handle1, flush_tail) = core.stop_take("main", "take_1").expect("stop handle");
+        assert!(flush_tail);
+        handle1.stop_flushing(flush_tail);
+        assert_eq!(*stopped.lock().unwrap(), vec![(31, true)]);
 
         // A new take can start immediately while take_1 drains its tail.
-        let (gen2, _, _) = core.begin_take("main", "take_2", false).unwrap();
+        let (gen2, _, _) = core.begin_take("main", "take_2", false, epochs).unwrap();
         assert!(core.attach_handle(gen2, fake_handle(32, &stopped)).is_none());
 
         // Tail PCM and ended from take_1 still deliver cleanly.
         assert!(core.on_pcm(gen1, &[9, 9]).is_none());
-        core.on_ended(gen1, None);
+        assert!(core.on_ended(gen1, None).is_none());
         assert_eq!(core.outbound.len(), 2);
         assert!(core.outbound[0].1.contains("\"take\":\"take_1\""));
         assert!(core.outbound[0].1.contains("\"pcm\":"));
@@ -1472,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_voice_capability_is_strictly_scoped() {
+    fn remote_voice_capability_is_strictly_scoped_including_ipv6_hosts() {
         let count = AtomicUsize::new(0);
         let built = |raw: &str| {
             let label = format!("main-runtime-{}", count.fetch_add(1, Ordering::Relaxed));
@@ -1486,11 +1641,44 @@ mod tests {
             })
         };
         let https = built("https://studio.avibe.bot/chat/1?x=2").unwrap();
-        assert_eq!(https["remote"]["urls"], serde_json::json!(["https://studio.avibe.bot/*"]));
+        assert_eq!(
+            https["remote"]["urls"],
+            serde_json::json!(["https://studio.avibe.bot/*"])
+        );
         assert_eq!(https["local"], false);
         assert_eq!(https["platforms"], serde_json::json!(["macOS"]));
         assert_eq!(https["permissions"], serde_json::json!(VOICE_PERMISSIONS));
         assert!(built("tauri://localhost/").is_none());
         assert!(built("file:///tmp/index.html").is_none());
+
+        // IPv6 hosts escape colons so RemoteUrlPattern parses without panic and
+        // matches only the exact literal IPv6 host (never wildcard groups).
+        for (raw, expected_pattern, allowed, rejected) in [
+            (
+                "https://[2001:db8::1]:8443/chat",
+                "https://[2001\\:db8\\:\\:1]:8443/*",
+                "https://[2001:db8::1]:8443/session/1",
+                "https://[2001:db8::2]:8443/session/1",
+            ),
+            (
+                "http://[::1]:5123/",
+                "http://[\\:\\:1]:5123/*",
+                "http://[::1]:5123/chat",
+                "http://[::2]:5123/chat",
+            ),
+            (
+                "https://[2001:db8:cafe:babe:face:dead:beef:aaaa]/",
+                "https://[2001\\:db8\\:cafe\\:babe\\:face\\:dead\\:beef\\:aaaa]/*",
+                "https://[2001:db8:cafe:babe:face:dead:beef:aaaa]/chat",
+                "https://[2001:db8:0000:1111:2222:3333:4444:5555]/chat",
+            ),
+        ] {
+            let cap = built(raw).unwrap();
+            let pattern_str = cap["remote"]["urls"][0].as_str().unwrap();
+            assert_eq!(pattern_str, expected_pattern);
+            let parsed: tauri::utils::acl::RemoteUrlPattern = pattern_str.parse().unwrap();
+            assert!(parsed.test(&url::Url::parse(allowed).unwrap()), "{allowed}");
+            assert!(!parsed.test(&url::Url::parse(rejected).unwrap()), "{rejected}");
+        }
     }
 }

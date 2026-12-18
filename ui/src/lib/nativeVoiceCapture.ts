@@ -4,7 +4,7 @@
 // pipeline (lib/voiceRecording) segments, previews and sends the App's PCM as it does the
 // page's own.
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
-import { desktopVoiceAdopt } from './desktopVoiceCapture';
+import { desktopVoiceAdopt, sanitizeDesktopDeviceUid } from './desktopVoiceCapture';
 import { appRecordsEveryTake, VoiceTranscriptionError } from './voiceRuntimeCore';
 import {
   isAndroidNativeShell,
@@ -104,6 +104,7 @@ const bridgeErrorName = (error: unknown): string => {
   const code = (error as { code?: unknown } | null)?.code;
   const reason = bridgeErrorReason(error);
   if ((code === undefined || code === 'failed') && reason === 'permission') return 'NotAllowedError';
+  if ((code === undefined || code === 'failed') && reason === 'no_device') return 'NotFoundError';
   if ((code === undefined || code === 'failed') && reason === 'busy') return 'NotReadableError';
   if ((code === undefined || code === 'failed') && reason === 'gone') return NATIVE_HOLD_GONE;
   return 'other';
@@ -324,7 +325,7 @@ export class NativePcmCapture implements VoicePcmCapture {
         }
       } else {
         const selection = hasDesktopNativeVoiceCapture() ? readVoiceInputSelection() : SYSTEM_DEFAULT_VOICE_INPUT;
-        const deviceUid = selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined;
+        const deviceUid = sanitizeDesktopDeviceUid(selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined);
         const started = await nativeVoiceCaptureStart(this.take, deviceUid ? { deviceUid } : undefined);
         if (started.deviceFallback === true && typeof window !== 'undefined') {
           window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));

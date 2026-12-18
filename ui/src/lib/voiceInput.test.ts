@@ -7,11 +7,13 @@ import { DESKTOP_VOICE_EVENT } from './desktopVoiceCapture';
 import { startVoiceInputTest } from './voiceInputTest';
 
 import {
+  desktopVoiceInputStorageKey,
   listVoiceInputDevices,
   readVoiceInputSelection,
   requestVoiceInputStream,
   SYSTEM_DEFAULT_VOICE_INPUT,
   VOICE_INPUT_FALLBACK_EVENT,
+  voiceInputStorageKey,
   writeVoiceInputSelection,
 } from './voiceInput';
 
@@ -237,8 +239,55 @@ describe('macOS Desktop native voice input listing and testing', () => {
     test2.stop();
     expect(invoke).toHaveBeenCalledWith('desktop_voice_stop', { take: take2 });
 
-    // Permission error maps to NotAllowedError for MicrophoneSettingsPage.
+    // Permission and no_device errors map to DOMException-equivalent names for Settings.
     invoke.mockRejectedValueOnce('permission');
     await expect(startVoiceInputTest()).rejects.toMatchObject({ name: 'NotAllowedError' });
+
+    invoke.mockRejectedValueOnce('no_device');
+    await expect(startVoiceInputTest()).rejects.toMatchObject({ name: 'NotFoundError' });
+
+    // Hiding the document stops an active native test and notifies onStreamEnded.
+    const onHiddenEnded = vi.fn();
+    const hiddenTest = await startVoiceInputTest({ onStreamEnded: onHiddenEnded });
+    const hiddenTake = String(
+      (invoke.mock.calls.filter(([cmd]) => cmd === 'desktop_voice_start').at(-1)?.[1] as { take?: string })?.take ?? '',
+    );
+    const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(invoke).toHaveBeenCalledWith('desktop_voice_stop', { take: hiddenTake });
+      expect(onHiddenEnded).toHaveBeenCalledOnce();
+    } finally {
+      vis.mockRestore();
+      hiddenTest.stop();
+    }
+  });
+
+  it('isolates CoreAudio device selection from WebRTC deviceId storage and sanitizes invalid stored UIDs', () => {
+    // WebRTC hash stored before macOS Desktop native capture enabled.
+    window.localStorage.setItem(voiceInputStorageKey, 'webrtc-opaque-hash-123');
+    expect(readVoiceInputSelection()).toBe('webrtc-opaque-hash-123');
+
+    const win = window as DesktopWindow;
+    win.__AVIBE_DESKTOP_SHELL__ = true;
+    win.__AVIBE_DESKTOP_VOICE__ = 1;
+    win.__TAURI_INTERNALS__ = { invoke: vi.fn() };
+
+    // On macOS Desktop native capture, the old WebRTC hash is NOT read as a CoreAudio UID.
+    expect(readVoiceInputSelection()).toBe(SYSTEM_DEFAULT_VOICE_INPUT);
+    expect(writeVoiceInputSelection('AppleUSBAudioEngine:Mic:1')).toBe(true);
+    expect(window.localStorage.getItem(desktopVoiceInputStorageKey)).toBe('AppleUSBAudioEngine:Mic:1');
+    expect(window.localStorage.getItem(voiceInputStorageKey)).toBe('webrtc-opaque-hash-123');
+
+    // Invalid stored CoreAudio UIDs safely degrade to system default.
+    window.localStorage.setItem(desktopVoiceInputStorageKey, 'corrupt\nuid');
+    expect(readVoiceInputSelection()).toBe(SYSTEM_DEFAULT_VOICE_INPUT);
+    window.localStorage.setItem(desktopVoiceInputStorageKey, 'x'.repeat(300));
+    expect(readVoiceInputSelection()).toBe(SYSTEM_DEFAULT_VOICE_INPUT);
+
+    // Turning app_hold off returns to the WebRTC key without leaking CoreAudio UID.
+    window.localStorage.setItem(desktopVoiceInputStorageKey, 'AppleUSBAudioEngine:Mic:1');
+    noteAppVoice({ app_hold: false });
+    expect(readVoiceInputSelection()).toBe('webrtc-opaque-hash-123');
   });
 });

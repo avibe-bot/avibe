@@ -2032,10 +2032,7 @@ fn desktop_voice_capability_is_macos_only_loopback_and_strictly_scoped() {
         serde_json::json!(avibe_desktop_lib::desktop_voice::VOICE_PERMISSIONS)
     );
     let patterns = loopback_patterns(&grant);
-    for allowed in [
-        "http://127.0.0.1:5123/chat/ses_1",
-        "http://[::1]:6174/pet",
-    ] {
+    for allowed in ["http://127.0.0.1:5123/chat/ses_1", "http://[::1]:6174/pet"] {
         let url = url::Url::parse(allowed).unwrap();
         assert!(patterns.iter().any(|pattern| pattern.test(&url)), "{url}");
     }
@@ -2068,16 +2065,17 @@ fn desktop_voice_remote_capability_and_marker_respect_shell_boundaries() {
     let build = |raw: &str| {
         avibe_desktop_lib::desktop_voice::remote_voice_capability("main-runtime-5", &raw.parse().unwrap()).map(|c| {
             match tauri::ipc::RuntimeCapability::build(c) {
-                tauri::utils::acl::capability::CapabilityFile::Capability(cap) => {
-                    serde_json::to_value(cap).unwrap()
-                }
+                tauri::utils::acl::capability::CapabilityFile::Capability(cap) => serde_json::to_value(cap).unwrap(),
                 _ => panic!("expected one capability"),
             }
         })
     };
     let https = build("https://studio.avibe.bot/chat/1?x=2").unwrap();
     assert_eq!(https["webviews"], serde_json::json!(["main-runtime-5"]));
-    assert_eq!(https["remote"]["urls"], serde_json::json!(["https://studio.avibe.bot/*"]));
+    assert_eq!(
+        https["remote"]["urls"],
+        serde_json::json!(["https://studio.avibe.bot/*"])
+    );
     assert_eq!(https["local"], false);
     assert_eq!(https["platforms"], serde_json::json!(["macOS"]));
     assert_eq!(
@@ -2085,7 +2083,37 @@ fn desktop_voice_remote_capability_and_marker_respect_shell_boundaries() {
         serde_json::json!(avibe_desktop_lib::desktop_voice::VOICE_PERMISSIONS)
     );
     let http_port = build("http://10.0.0.5:8443/chat").unwrap();
-    assert_eq!(http_port["remote"]["urls"], serde_json::json!(["http://10.0.0.5:8443/*"]));
+    assert_eq!(
+        http_port["remote"]["urls"],
+        serde_json::json!(["http://10.0.0.5:8443/*"])
+    );
+    for (raw, expected_pattern, allowed, rejected) in [
+        (
+            "https://[2001:db8::1]:8443/",
+            "https://[2001\\:db8\\:\\:1]:8443/*",
+            "https://[2001:db8::1]:8443/chat",
+            "https://[2001:db8::2]:8443/chat",
+        ),
+        (
+            "http://[::1]:5123/",
+            "http://[\\:\\:1]:5123/*",
+            "http://[::1]:5123/chat",
+            "http://[::2]:5123/chat",
+        ),
+        (
+            "https://[2001:db8:cafe:babe:face:dead:beef:aaaa]/",
+            "https://[2001\\:db8\\:cafe\\:babe\\:face\\:dead\\:beef\\:aaaa]/*",
+            "https://[2001:db8:cafe:babe:face:dead:beef:aaaa]/chat",
+            "https://[2001:db8:0000:1111:2222:3333:4444:5555]/chat",
+        ),
+    ] {
+        let cap = build(raw).unwrap();
+        let pattern_str = cap["remote"]["urls"][0].as_str().unwrap();
+        assert_eq!(pattern_str, expected_pattern);
+        let parsed: tauri::utils::acl::RemoteUrlPattern = pattern_str.parse().unwrap();
+        assert!(parsed.test(&url::Url::parse(allowed).unwrap()), "{allowed}");
+        assert!(!parsed.test(&url::Url::parse(rejected).unwrap()), "{rejected}");
+    }
     assert!(build("tauri://localhost/").is_none());
     assert!(build("about:blank").is_none());
     assert!(build("javascript:alert(1)").is_none());
@@ -2095,7 +2123,7 @@ fn desktop_voice_remote_capability_and_marker_respect_shell_boundaries() {
         let marker = avibe_desktop_lib::desktop_voice::MARKER;
         assert_eq!(
             marker,
-            "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VOICE__', { value: 1 });"
+            "if (window.self === window.top && (location.protocol === 'http:' || location.protocol === 'https:') && !location.pathname.startsWith('/show/')) Object.defineProperty(window, '__AVIBE_DESKTOP_VOICE__', { value: 1 });"
         );
         assert!(!marker.contains("writable") && !marker.contains("configurable"));
     }

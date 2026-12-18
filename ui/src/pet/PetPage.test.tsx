@@ -1633,6 +1633,51 @@ describe('desktop mini v2 interaction contract', () => {
     });
   });
 
+  it('uses macOS Desktop native voice capture in Desktop Mini even without navigator.mediaDevices', async () => {
+    const captures: Array<{
+      input: { nativeCapture?: unknown; onPreview: (text: string) => void };
+      ready: Deferred<void>;
+      result: Deferred<string>;
+    }> = [];
+    class Dictation {
+      ready = deferred<void>(); result = deferred<string>(); done = this.result.promise;
+      start = vi.fn(() => this.ready.promise); finish = vi.fn();
+      abort = vi.fn(); detach = vi.fn(); setAside = vi.fn(); landed = vi.fn();
+      constructor(public input: { nativeCapture?: unknown; onPreview: (text: string) => void }) { captures.push(this); }
+    }
+    const win = window as Window & {
+      __AVIBE_DESKTOP_SHELL__?: true;
+      __AVIBE_DESKTOP_VOICE__?: 1;
+      __TAURI_INTERNALS__?: { invoke?: ReturnType<typeof vi.fn> };
+    };
+    const prevShell = win.__AVIBE_DESKTOP_SHELL__;
+    const prevVoice = win.__AVIBE_DESKTOP_VOICE__;
+    const prevTauri = win.__TAURI_INTERNALS__;
+    win.__AVIBE_DESKTOP_SHELL__ = true;
+    win.__AVIBE_DESKTOP_VOICE__ = 1;
+    win.__TAURI_INTERNALS__ = { invoke: vi.fn(async () => null) };
+    try {
+      await withVoiceEnv(() => true, Dictation, async () => {
+        Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: undefined });
+        mainSession('S');
+        render(<PetPage />);
+        tapHotkey();
+        await userEvent.click(await screen.findByLabelText('pet.voice.open'));
+        expect(captures).toHaveLength(1);
+        expect(captures[0].input.nativeCapture).toBe(true);
+        await act(async () => { captures[0].ready.resolve(); captures[0].result.resolve('native pet speech'); });
+        expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('native pet speech');
+      });
+    } finally {
+      if (prevShell === undefined) delete win.__AVIBE_DESKTOP_SHELL__;
+      else win.__AVIBE_DESKTOP_SHELL__ = prevShell;
+      if (prevVoice === undefined) delete win.__AVIBE_DESKTOP_VOICE__;
+      else win.__AVIBE_DESKTOP_VOICE__ = prevVoice;
+      if (prevTauri === undefined) delete win.__TAURI_INTERNALS__;
+      else win.__TAURI_INTERNALS__ = prevTauri;
+    }
+  });
+
   it.each(['stop', 'escape', 'failure', 'completion'] as const)('resets native toggle voice state on %s so the next press starts again', async (ending) => {
     const captures: Array<Deferred<string>> = [];
     const start = vi.fn(async () => {});

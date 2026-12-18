@@ -1,6 +1,11 @@
 import { appVoiceEnabled } from './appVoice';
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
-import { desktopVoiceStart, desktopVoiceStop, onDesktopVoiceEvent } from './desktopVoiceCapture';
+import {
+  desktopVoiceStart,
+  desktopVoiceStop,
+  onDesktopVoiceEvent,
+  sanitizeDesktopDeviceUid,
+} from './desktopVoiceCapture';
 import { createVoiceLevel, type VoiceLevel } from './voiceLevel';
 import {
   readVoiceInputSelection,
@@ -58,6 +63,7 @@ const desktopStartError = (error: unknown): Error => {
       : 'Microphone test unavailable';
   const mapped = new Error(message);
   if (message === 'permission') mapped.name = 'NotAllowedError';
+  else if (message === 'no_device') mapped.name = 'NotFoundError';
   else if (message === 'busy') mapped.name = 'NotReadableError';
   else if (message === 'locked') mapped.name = 'AbortError';
   return mapped;
@@ -68,10 +74,23 @@ const startDesktopVoiceInputTest = async (
 ): Promise<VoiceInputTest> => {
   const take = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const selection = readVoiceInputSelection();
-  const deviceUid = selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined;
+  const deviceUid = sanitizeDesktopDeviceUid(selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined);
   const level = createVoiceLevel();
   const stream = emptyDesktopStream();
   let stopped = false;
+
+  const onVisibilityChange = () => {
+    if (stopped || typeof document === 'undefined' || document.visibilityState !== 'hidden') return;
+    stop();
+    options.onStreamEnded?.();
+  };
+
+  const cleanupListeners = () => {
+    unsubscribe();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    }
+  };
 
   const unsubscribe = onDesktopVoiceEvent((event) => {
     if (event.take !== take || stopped) return;
@@ -81,28 +100,36 @@ const startDesktopVoiceInputTest = async (
     }
     if (event.ended) {
       stopped = true;
-      unsubscribe();
+      cleanupListeners();
       options.onStreamEnded?.();
     }
   });
 
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    unsubscribe();
+    cleanupListeners();
     void desktopVoiceStop(take);
   };
 
   try {
     const started = await desktopVoiceStart(take, deviceUid ? { deviceUid } : undefined);
+    if (stopped) {
+      void desktopVoiceStop(take);
+      return { level, stream, stop };
+    }
     if (started.deviceFallback === true) {
       if (options.onDeviceFallback) options.onDeviceFallback();
       else if (typeof window !== 'undefined') window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
     }
     return { level, stream, stop };
   } catch (error) {
-    unsubscribe();
     stopped = true;
+    cleanupListeners();
     throw desktopStartError(error);
   }
 };

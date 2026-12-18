@@ -642,6 +642,21 @@ describe('NativePcmCapture', () => {
       await expect(new NativePcmCapture(handlers(), 5_000).start()).rejects.toMatchObject({
         name: 'NotReadableError',
       });
+
+      invoke.mockRejectedValueOnce('no_device');
+      await expect(new NativePcmCapture(handlers(), 5_000).start()).rejects.toMatchObject({
+        name: 'NotFoundError',
+      });
+
+      // Invalid stored CoreAudio UID omits deviceUid instead of failing with invalid_device.
+      window.localStorage.setItem('avibe.voiceInput.desktopDeviceUid', 'bad\nuid');
+      invoke.mockClear();
+      const safeCapture = new NativePcmCapture(handlers(), 5_000);
+      await safeCapture.start();
+      const startArgs = invoke.mock.calls.find(([cmd]) => cmd === 'desktop_voice_start')?.[1] as Record<string, unknown>;
+      expect(startArgs).not.toHaveProperty('deviceUid');
+      safeCapture.stop();
+      window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, { detail: { take: String(startArgs?.take ?? ''), ended: true } }));
     } finally {
       window.removeEventListener(VOICE_INPUT_FALLBACK_EVENT, fallbacks);
       writeVoiceInputSelection(SYSTEM_DEFAULT_VOICE_INPUT);

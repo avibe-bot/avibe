@@ -1,8 +1,9 @@
 import { appVoiceEnabled } from './appVoice';
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
-import { listDesktopVoiceInputDevices } from './desktopVoiceCapture';
+import { listDesktopVoiceInputDevices, sanitizeDesktopDeviceUid } from './desktopVoiceCapture';
 
 const VOICE_INPUT_STORAGE_KEY = 'avibe.voiceInput.deviceId';
+const DESKTOP_VOICE_INPUT_STORAGE_KEY = 'avibe.voiceInput.desktopDeviceUid';
 
 export const SYSTEM_DEFAULT_VOICE_INPUT = 'default' as const;
 
@@ -35,17 +36,30 @@ const storage = (): Storage | null => {
   }
 };
 
+const isDesktopNativeVoiceInput = (): boolean => (
+  hasDesktopNativeVoiceCapture() && appVoiceEnabled()
+);
+
+const activeStorageKey = (): string => (
+  isDesktopNativeVoiceInput() ? DESKTOP_VOICE_INPUT_STORAGE_KEY : VOICE_INPUT_STORAGE_KEY
+);
+
 export const readVoiceInputSelection = (): VoiceInputSelection => {
-  const value = storage()?.getItem(VOICE_INPUT_STORAGE_KEY);
-  return value || SYSTEM_DEFAULT_VOICE_INPUT;
+  const value = storage()?.getItem(activeStorageKey());
+  if (!value) return SYSTEM_DEFAULT_VOICE_INPUT;
+  if (isDesktopNativeVoiceInput()) {
+    return sanitizeDesktopDeviceUid(value) ?? SYSTEM_DEFAULT_VOICE_INPUT;
+  }
+  return value;
 };
 
 export const writeVoiceInputSelection = (selection: VoiceInputSelection): boolean => {
   const target = storage();
   if (!target) return false;
+  const key = activeStorageKey();
   try {
-    if (selection === SYSTEM_DEFAULT_VOICE_INPUT) target.removeItem(VOICE_INPUT_STORAGE_KEY);
-    else target.setItem(VOICE_INPUT_STORAGE_KEY, selection);
+    if (selection === SYSTEM_DEFAULT_VOICE_INPUT) target.removeItem(key);
+    else target.setItem(key, selection);
     return true;
   } catch {
     return false;
@@ -107,3 +121,4 @@ export const requestVoiceInputStream = async (
 };
 
 export const voiceInputStorageKey = VOICE_INPUT_STORAGE_KEY;
+export const desktopVoiceInputStorageKey = DESKTOP_VOICE_INPUT_STORAGE_KEY;

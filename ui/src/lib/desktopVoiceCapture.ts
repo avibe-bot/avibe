@@ -1,8 +1,33 @@
+import { appVoiceEnabled } from './appVoice';
 import { hasDesktopNativeVoiceCapture } from './desktopShell';
 import type { AvibeNative } from './native';
 import type { VoiceInputDevice } from './voiceInput';
 
 export const DESKTOP_VOICE_EVENT = 'avibe:desktop-voice';
+const MAX_DESKTOP_DEVICE_UID_BYTES = 256;
+
+const hasControlChar = (value: string): boolean => {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+};
+
+/**
+ * Validates a CoreAudio input device UID before passing it across Tauri IPC.
+ * Invalid, empty, or `'default'` values return `undefined` so Rust cleanly
+ * falls back to the system default input instead of rejecting with `invalid_device`.
+ */
+export function sanitizeDesktopDeviceUid(uid: string | undefined | null): string | undefined {
+  if (typeof uid !== 'string' || !uid || uid === 'default') return undefined;
+  if (hasControlChar(uid)) return undefined;
+  const byteLength = typeof TextEncoder === 'function'
+    ? new TextEncoder().encode(uid).length
+    : uid.length;
+  if (byteLength === 0 || byteLength > MAX_DESKTOP_DEVICE_UID_BYTES) return undefined;
+  return uid;
+}
 
 export type DesktopVoicePermissionState = 'granted' | 'denied' | 'undetermined';
 
@@ -74,7 +99,8 @@ export async function desktopVoiceStart(
   if (!invoke) throw { code: 'unavailable', message: 'Desktop native voice capture is unavailable.' };
   const args: Record<string, unknown> = { take };
   if (options?.early) args.early = true;
-  if (options?.deviceUid) args.deviceUid = options.deviceUid;
+  const safeDeviceUid = sanitizeDesktopDeviceUid(options?.deviceUid);
+  if (safeDeviceUid) args.deviceUid = safeDeviceUid;
   try {
     return (await invoke('desktop_voice_start', args)) as DesktopVoiceStarted;
   } catch (error) {
@@ -138,10 +164,11 @@ export function onDesktopVoiceEvent(handler: (event: DesktopVoiceEvent) => void)
 
 /**
  * Returns an AvibeNative-compatible voice bridge for macOS Desktop native
- * AVAudioEngine capture, or null outside macOS Desktop with the voice marker.
+ * AVAudioEngine capture, or null outside macOS Desktop with the voice marker
+ * or while `audio_asr.app_hold` has disabled App capture.
  */
 export function desktopVoiceBridge(): AvibeNative | null {
-  if (!hasDesktopNativeVoiceCapture()) return null;
+  if (!hasDesktopNativeVoiceCapture() || !appVoiceEnabled()) return null;
   return {
     contract: 1,
     platform: 'macos',
