@@ -1464,6 +1464,16 @@ async def test_a_refused_step_whose_results_are_already_at_their_notes_is_named_
     assert [e.kind for e in events if isinstance(e, AgentError)] == ["step_too_large"]
 
 
+async def test_a_refused_claude_result_cut_to_its_note_names_the_step():
+    # 20 CJK characters cost 30 on this route, not the default 20. The 27-token note really is the floor.
+    model = Model([call("read", "r", path="f"), [OVERFLOW], [OVERFLOW]])
+    agent = make_agent(model, tools=[reader("汉" * 20)], selection=ModelSelection(CLAUDE, SMALL.capabilities))
+    events = await run(agent)
+    result = model.conversation_requests[-1].messages[-1]
+    assert isinstance(result, ToolResultMessage) and result.content == (text(TOOL_TRUNCATED),)
+    assert [e.kind for e in events if isinstance(e, AgentError)] == ["step_too_large"]
+
+
 async def test_the_stop_names_the_tool_output_when_even_its_notes_cannot_fit():
     # 300 results on an 8,000-token route: cut to their notes, they still do not fit beside the step that asked for
     # them. The newest tool output is the cause, not the conversation's length, and the error says so.
@@ -1788,13 +1798,13 @@ async def test_a_return_to_a_long_reasoning_session_never_checkpoints_at_57_perc
     assert len(edits) == cleared and len(model.conversation_requests) == 12
 
 
-async def test_chinese_output_reaches_the_threshold_by_its_utf8_size():
-    chinese = "压缩" * 3_000  # 6,000 characters, 18,000 bytes: 4,500 tokens, where characters / 4 says 1,500
+async def test_chinese_output_reaches_the_threshold_by_its_multibyte_estimate():
+    chinese = "压缩" * 3_000  # 6,000 characters: 6,000 estimated tokens instead of 4,500
     model = Model(growing(5), [[Done(assistant(CHECKPOINT))]])
     agent = make_agent(model, tools=[reader(chinese)])
     await run(agent)
     crossing = next(index for index, request in enumerate(model.requests) if is_checkpoint(request))
-    assert crossing == 5  # five results of 4,500 tokens cross 19,904; at characters / 4 none would
+    assert crossing == 4  # four results cross 19,904; bytes / 4 would wait for five
 
 
 async def test_a_long_session_keeps_every_conversation_request_under_T():

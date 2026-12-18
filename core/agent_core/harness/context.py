@@ -19,6 +19,7 @@ import math
 import re
 import time
 import unicodedata
+from bisect import bisect_right
 from copy import deepcopy
 from collections import Counter
 from itertools import accumulate
@@ -26,6 +27,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence
 
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools
+from core.agent_core.ai.claude_thinking import is_claude_model
 from core.agent_core.ai.hosted import portable_sizes
 from core.agent_core.ai.transform import SYNTHETIC_TOOL_RESULT
 from core.agent_core.ai.provider import HostedToolRoute, ModelCapabilities, ModelEndpoint, ModelRequest
@@ -36,6 +38,7 @@ from core.agent_core.messages import (
     HostedToolBlock,
     ImageBlock,
     Message,
+    Origin,
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
@@ -82,7 +85,7 @@ ARTIFACTS_MODIFIED = 10
 ARTIFACTS_SHOWN_MIN = 5
 ARTIFACTS_SHOWN_RATIO = 4_000
 #: Every path an artifact list carries, and every field of the state's environment block, is cut in the middle to this
-#: many UTF-8 bytes: at most about 40 tokens each under the estimate, whatever the script (section 7).
+#: many UTF-8 bytes, independent of the request estimate (section 7).
 ITEM_BYTES = 160
 #: A checkpoint carries back at most this many skills (section 7).
 SKILLS_LISTED = 20
@@ -401,49 +404,70 @@ class ContextConfig:
 # --- token estimate (context.md section 2) -----------------------------------------
 
 
-def text_tokens(value: str) -> int:
+def _utf8(value: str) -> int:
+    return len(value) if value.isascii() else len(value.encode("utf-8", "surrogatepass"))
+
+
+_DEFAULT_EXTRA = 0.5
+
+
+def _text_size(value: str, extra: float) -> float:
+    """Quarter tokens. Charge only UTF-8 continuation bytes extra, without scanning characters in Python.
+
+    Three-byte characters cost one token by default, 1.5 on Claude; ASCII always costs a quarter.
+    Keep fractions until the whole message (or system and definitions together) is rounded.
+    """
+    size = _utf8(value)
+    return size + extra * (size - len(value))
+
+
+def text_tokens(value: str, *, extra: float = _DEFAULT_EXTRA) -> int:
+    return math.ceil(_text_size(value, extra) / 4)
+
+
+def _checkpoint_tokens(value: str) -> int:
+    """Editorial limits and their byte-based cuts stay stable; budget the rendered text separately."""
     return math.ceil(_utf8(value) / 4)
 
 
-def _utf8(value: str) -> int:
-    return len(value.encode("utf-8", "surrogatepass"))
-
-
-def message_tokens(message: Message) -> int:
-    """``tokens()`` of a message as replayed (section 2): UTF-8 bytes / 4 of its text, its thinking text, and each tool
+def message_tokens(message: Message, *, extra: float = _DEFAULT_EXTRA) -> int:
+    """``tokens()`` of a message as replayed (section 2): its text, its thinking text, and each tool
     call's name and JSON arguments, 1,600 per image, and, when it carries an opaque reasoning payload, its reasoning
     in place of the payload's size."""
-    size = 0
+    size = 0.0
     images = 0
-    signed = 0  # thinking text that rides with a payload: the reported reasoning covers it
+    signed = 0.0  # thinking text that rides with a payload: the reported reasoning covers it
     payload: Optional[int] = None  # UTF-8 bytes of its opaque payloads, None without any
-    hosted_bytes = 0  # UTF-8 bytes of its hosted calls as replayed
-    hosted: Optional[dict[int, int]] = None
+    hosted_size = 0.0
+    hosted: Optional[dict[int, float]] = None
     for block in message.content:
         if isinstance(block, TextBlock):
-            size += _utf8(block.text) if block.text is not None else block.ref.bytes
+            size += _text_size(block.text, extra) if block.text is not None else block.ref.bytes
         elif isinstance(block, ImageBlock):
             images += 1
         elif isinstance(block, ThinkingBlock):
             if block.signature is None:
-                size += _utf8(block.text)
+                size += _text_size(block.text, extra)
             else:
-                signed += _utf8(block.text)
+                signed += _text_size(block.text, extra)
                 payload = (payload or 0) + _utf8(block.signature)
         elif isinstance(block, ToolCallBlock):
             arguments = json.dumps(block.arguments, ensure_ascii=False, separators=(",", ":"))
-            size += _utf8(block.name) + _utf8(arguments)
+            size += _text_size(block.name, extra) + _text_size(arguments, extra)
             if block.signature is not None:
                 payload = (payload or 0) + _utf8(block.signature)
         elif isinstance(block, HostedToolBlock):
             # The largest form it can go back in (§5), so the estimate holds wherever the message sits and whatever
             # hop it goes to: its synthetic call and result, its in-place text, or its native payload verbatim.
             if hosted is None:
-                hosted = portable_sizes(message, interrupted=SYNTHETIC_TOOL_RESULT)  # type: ignore[arg-type]
+                hosted = portable_sizes(
+                    message,  # type: ignore[arg-type]
+                    interrupted=SYNTHETIC_TOOL_RESULT, measure=lambda s: _text_size(s, extra),
+                )
             native = json.dumps(list(block.native.payload), ensure_ascii=False, separators=(",", ":"))
-            hosted_bytes += max(hosted[id(block)], _utf8(native))
+            hosted_size += max(hosted[id(block)], _text_size(native, extra))
     reasoning = 0 if payload is None else max(math.ceil(signed / 4), _reasoning(message, payload))
-    return math.ceil((size + hosted_bytes) / 4) + images * IMAGE_TOKENS + reasoning
+    return math.ceil((size + hosted_size) / 4) + images * IMAGE_TOKENS + reasoning
 
 
 def _reasoning(message: Message, payload: int) -> int:
@@ -458,8 +482,8 @@ def _reasoning(message: Message, payload: int) -> int:
     return usage.output_tokens if usage.reasoning_tokens is None else usage.reasoning_tokens
 
 
-def messages_tokens(messages: Sequence[Message]) -> int:
-    return sum(message_tokens(message) for message in messages)
+def messages_tokens(messages: Sequence[Message], *, extra: float = _DEFAULT_EXTRA) -> int:
+    return sum(message_tokens(message, extra=extra) for message in messages)
 
 
 def request_image_tokens(messages: Sequence[Message]) -> tuple[str, ...]:
@@ -498,6 +522,8 @@ def request_tokens(
     tools: Sequence[ToolSpec],
     messages: Sequence[Message],
     native: Optional[Mapping[str, HostedToolRoute]] = None,
+    *,
+    extra: float = _DEFAULT_EXTRA,
 ) -> int:
     """The whole request: system prompt, tool definitions, and messages.
 
@@ -506,17 +532,18 @@ def request_tokens(
     """
     native = native or {}
     definitions = sum(
-        _utf8(
+        _text_size(
             json.dumps(
                 dict(native[spec.name].declaration or {})
                 if spec.name in native
                 else [spec.name, spec.description, dict(spec.input_schema)],
                 ensure_ascii=False,
-            )
+            ),
+            extra,
         )
         for spec in tools
     )
-    return math.ceil((_utf8(system) + definitions) / 4) + messages_tokens(messages)
+    return math.ceil((_text_size(system, extra) + definitions) / 4) + messages_tokens(messages, extra=extra)
 
 
 def usage_total(usage: Usage) -> int:
@@ -562,7 +589,7 @@ class Anchor:
     #: What its request carried from the transcript, before the response.
     transcript: tuple[Message, ...]
     response: AssistantMessage
-    #: ``tokens()`` of the whole request it answered, as sent (``ModelResponse.request.tokens``).
+    #: The request's stable bytes/4 baseline (``ModelResponse.request.tokens``), across estimator versions.
     request_tokens: int
 
 
@@ -578,9 +605,43 @@ def _valid_usage(message: Optional[Message]) -> bool:
     )
 
 
-def sent_tokens(request: ModelRequest) -> int:
-    """``tokens()`` of a whole request (section 2): system prompt, tool definitions, and messages."""
-    return request_tokens(request.system, request.tools, request.messages, native_hosted_tools(request))
+def _tokenizer_family(origin: Origin) -> Optional[str]:
+    """Only native provider/API pairs and whole versioned IDs; never bridge major generations."""
+    pair = origin.provider, origin.api
+    if pair == ("anthropic", "anthropic"):
+        pattern = r"claude-(?P<tier>[a-z]{2,12})-(?P<major>[0-9]+)(?:[.-][0-9]{1,2})?(?:-[0-9]{8})?"
+    elif pair == ("openai", "openai_responses"):
+        pattern = r"gpt-(?P<major>[0-9]+)(?:\.[0-9]{1,2})?(?:-(?P<tier>[a-z]{2,12}))?(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?"
+    elif pair == ("gemini", "google"):
+        pattern = r"gemini-(?P<major>[0-9]+)(?:\.[0-9]{1,2})?-(?P<tier>[a-z]{2,12})(?:-lite)?(?:-preview)?"
+    else:
+        return None
+    # A new tier and an arbitrary single-word alias can have the same shape. Exclude known routing,
+    # fine-tune and modality labels; _shares_usage also requires the same nonempty Source identity.
+    match = re.fullmatch(pattern, origin.model)
+    if not match or match["tier"] in {
+        "custom", "auto", "latest", "oss", "proxy", "relay", "alias", "ft", "finetune",
+        "image", "audio", "realtime", "preview", "lite",
+    }:
+        return None
+    return f"{origin.provider}-{match['major']}"
+
+
+def _shares_usage(response: AssistantMessage, endpoint: ModelEndpoint) -> bool:
+    previous, current = response.origin, endpoint_origin(endpoint)
+    if previous == current:
+        return True
+    # A vendor label can also belong to a relay. A model change needs the same verified Source,
+    # not just two compatible-looking model names or two legacy rows with missing identities.
+    if not response.source_identity or response.source_identity != endpoint.source_identity:
+        return False
+    family = _tokenizer_family(previous)
+    return family is not None and family == _tokenizer_family(current)
+
+
+def sent_tokens(request: ModelRequest, *, extra: float = 0) -> int:
+    """The whole request, defaulting to the stable measure stored on the response row."""
+    return request_tokens(request.system, request.tools, request.messages, native_hosted_tools(request), extra=extra)
 
 
 def request_facts(request: ModelRequest) -> dict[str, int]:
@@ -645,33 +706,37 @@ def checkpoint_max_tokens(capabilities: ModelCapabilities, configured: int) -> i
     return min(CHECKPOINT_MAX_TOKENS, output_tokens(capabilities, configured))
 
 
-def _estimate(request: ModelRequest, transcript: Sequence[Message], anchor: Optional[Anchor]) -> int:
+def _estimate(request: ModelRequest, transcript: Sequence[Message], anchor: Optional[Anchor], extra: float) -> int:
     """The anchored usage while it holds, grown by the ``tokens()`` of what changed since; else ``tokens()`` of the
     request (section 2).
 
-    The anchor holds while the request goes to the route that answered it and the transcript up to its response is
-    the one its request carried, but for the content of tool results, all that clearing and a cut to fit change. The
-    growth is the larger of the whole request's and the transcript's own: a stored request size adds a changed system
-    prompt, tool set, or rehydrated state, and never takes away more than the transcript accounts for. While a tool
+    The transcript through the anchor must still match except for tool result content (clearing or cutting).
+    A changed system prompt, tool set or rehydrated state can only add to the estimate. While a tool
     result before the response differs, the estimate is at least ``tokens()`` of the request, since what the change
     removed is a local estimate taken from a provider count.
     """
-    whole = sent_tokens(request)
-    if anchor is None or anchor.response.origin != endpoint_origin(request.endpoint):
-        return whole
+    if anchor is None or not _shares_usage(anchor.response, request.endpoint):
+        return sent_tokens(request, extra=extra)
     sent = len(anchor.transcript)
     if len(transcript) <= sent or transcript[sent] != anchor.response:
-        return whole
-    edited = False
+        return sent_tokens(request, extra=extra)
+    changed = []
+    removed = []
     for now, then in zip(transcript, anchor.transcript):
         if now == then:
             continue
         if not _same_result(now, then):
-            return whole
-        edited = True
-    growth = max(whole - anchor.request_tokens, messages_tokens(transcript) - messages_tokens(anchor.transcript))
-    est = usage_total(anchor.response.usage) - message_tokens(anchor.response) + growth
-    return max(est, whole) if edited else est
+            return sent_tokens(request, extra=extra)
+        changed.append(now)
+        removed.append(then)
+    # Keep both sides of the persisted delta in the original units. Only the changed transcript needs
+    # re-pricing: the provider already counted the shared prefix and the anchored response itself.
+    added = [*changed, *transcript[sent + 1:]]
+    delta = messages_tokens(added, extra=0) - messages_tokens(removed, extra=0)
+    overhead = sent_tokens(request) - anchor.request_tokens - message_tokens(anchor.response, extra=0) - delta
+    growth = messages_tokens(added, extra=extra) - messages_tokens(removed, extra=extra)
+    est = usage_total(anchor.response.usage) + growth + max(0, overhead)
+    return max(est, sent_tokens(request, extra=extra)) if changed else est
 
 
 def _same_result(now: Message, then: Message) -> bool:
@@ -684,22 +749,23 @@ def _same_result(now: Message, then: Message) -> bool:
 
 
 def fit_result(
-    content: Sequence[UserContent], limit: int, *, note: str = CHECKPOINT_TRUNCATED, cut: bool = False
+    content: Sequence[UserContent], limit: int, *, note: str = CHECKPOINT_TRUNCATED, cut: bool = False,
+    extra: float = _DEFAULT_EXTRA,
 ) -> tuple[UserContent, ...]:
     """A tool result cut to ``limit`` tokens, head kept, ending with ``note`` to say so: a checkpoint turn's (section
     6), and through ``fit_batch`` a conversation's (section 3). ``cut``: the caller already dropped part of it (an
     image a text replacement cannot carry), so it says so even when what is left fits."""
-    total = message_tokens(ToolResultMessage("fit", "fit", tuple(content)))
+    total = message_tokens(ToolResultMessage("fit", "fit", tuple(content)), extra=extra)
     if total <= limit and not cut:
         return tuple(content)
     note = note.format(shown=max(0, limit), total=total)
-    room = max(0, limit - text_tokens(note) - 1) * 4
+    room = max(0, limit - text_tokens(note, extra=extra) - 1) * 4
     kept: list[UserContent] = []
     for block in content:
         if isinstance(block, TextBlock) and block.text is not None and room > 0:
-            data = block.text.encode("utf-8", "surrogatepass")[:room]
-            kept.append(TextBlock(text=data.decode("utf-8", "ignore")))
-            room -= len(data)
+            value = _within(block.text, room, extra=extra)
+            kept.append(TextBlock(text=value))
+            room -= _text_size(value, extra)
         elif isinstance(block, ImageBlock) and room >= IMAGE_TOKENS * 4:
             kept.append(block)
             room -= IMAGE_TOKENS * 4
@@ -721,6 +787,8 @@ class Budget:
     est: int
     image_count: int = 0
     image_bytes: int = 0
+    #: Extra quarter tokens per UTF-8 continuation byte, also used for fitting on this route.
+    extra: float = _DEFAULT_EXTRA
 
     @property
     def fits(self) -> bool:
@@ -778,6 +846,8 @@ def budget(
     image_count, image_bytes = (
         request_image_stats(request.messages, image_sizes) if request.supports_images else (0, 0)
     )
+    # Keep Claude's higher text estimate on relays even where sharing billed usage is unsafe.
+    extra = 1.5 if is_claude_model(request.endpoint.model_id) else _DEFAULT_EXTRA
     return Budget(
         window,
         limit,
@@ -785,9 +855,10 @@ def budget(
         margin,
         threshold,
         keep,
-        _estimate(request, transcript, anchor),
+        _estimate(request, transcript, anchor, extra),
         image_count=image_count,
         image_bytes=image_bytes,
+        extra=extra,
     )
 
 
@@ -888,17 +959,19 @@ def _edit(entry: ContextEntry, text: str, reason: str) -> dict[str, Any]:
     return {"version": 1, "target_event_id": entry.row_id, "replacement": {"text": text}, "reason": reason}
 
 
-def notes_tokens(results: Sequence[ToolResultMessage]) -> int:
+def notes_tokens(results: Sequence[ToolResultMessage], *, extra: float = _DEFAULT_EXTRA) -> int:
     """The tokens of a tool batch with every result cut to its note, the least ``fit_batch`` can make of it."""
     floor = message_tokens(ToolResultMessage("fit", "fit", (text(TOOL_TRUNCATED),)))
-    return sum(min(message_tokens(result), floor) for result in results)
+    return sum(min(message_tokens(result, extra=extra), floor) for result in results)
 
 
-def fit_batch(results: Sequence[ToolResultMessage], room: int) -> Optional[list[Optional[str]]]:
+def fit_batch(
+    results: Sequence[ToolResultMessage], room: int, *, extra: float = _DEFAULT_EXTRA,
+) -> Optional[list[Optional[str]]]:
     """A tool batch cut to ``room`` tokens (section 3): the largest results cut to one common cap, water-filling, each
     ending with ``TOOL_TRUNCATED``; the others whole. Each result's cut text, or None where it stays whole; None for the
     batch when even every result cut to its note cannot fit (``notes_tokens``)."""
-    sizes = [message_tokens(result) for result in results]
+    sizes = [message_tokens(result, extra=extra) for result in results]
     if sum(sizes) <= room:
         return [None] * len(results)
     floor = message_tokens(ToolResultMessage("fit", "fit", (text(TOOL_TRUNCATED),)))
@@ -906,7 +979,7 @@ def fit_batch(results: Sequence[ToolResultMessage], room: int) -> Optional[list[
     def total(cap: int) -> int:
         return sum(min(size, cap) for size in sizes)
 
-    if notes_tokens(results) > room:
+    if total(floor) > room:
         return None
     low, high = floor, max(sizes)  # total(low) <= room < total(high)
     while high - low > 1:
@@ -920,7 +993,7 @@ def fit_batch(results: Sequence[ToolResultMessage], room: int) -> Optional[list[
         # The replacement is one text: join the result's blocks first, so the cut measures what the model reads, and
         # it always says it was cut, an image dropped included.
         body = "\n".join(block.text or "" for block in result.content if isinstance(block, TextBlock))
-        kept = fit_result((text(body),), low, note=TOOL_TRUNCATED, cut=True)
+        kept = fit_result((text(body),), low, note=TOOL_TRUNCATED, cut=True, extra=extra)
         cut.append("\n".join(block.text or "" for block in kept if isinstance(block, TextBlock)))
     return cut
 
@@ -928,8 +1001,8 @@ def fit_batch(results: Sequence[ToolResultMessage], room: int) -> Optional[list[
 # --- cut points (context.md section 5) ----------------------------------------------
 
 
-def unit_tokens(unit: Unit) -> int:
-    return messages_tokens(unit.messages)
+def unit_tokens(unit: Unit, *, extra: float = _DEFAULT_EXTRA) -> int:
+    return messages_tokens(unit.messages, extra=extra)
 
 
 def _turn(units: Sequence[Unit], turn_inputs: Collection[int]) -> tuple[list[int], list[int]]:
@@ -1129,7 +1202,7 @@ def checkpoint_block(reply: str, window: int) -> tuple[str, Optional[str]]:
     checkpoint = reply[opening.end() : closing.start()].strip()
     if not checkpoint:
         return "", "its <checkpoint> block is empty"
-    size, floor = text_tokens(checkpoint), checkpoint_floor(window)
+    size, floor = _checkpoint_tokens(checkpoint), checkpoint_floor(window)
     if size < floor:
         return "", f"the checkpoint is too short: about {size} tokens, and it needs at least {floor}"
     return checkpoint, None
@@ -1148,9 +1221,7 @@ def _unique(items: Sequence[str]) -> list[str]:
 def truncate_middle_bytes(text: str, limit: int) -> str:
     """``text`` cut in the middle to at most ``limit`` UTF-8 bytes with an ellipsis, on character boundaries.
 
-    Its head and its tail (a file name) stay. Bytes are counted as the estimate counts them (section 2, lone
-    surrogates included, as a POSIX path's undecodable bytes arrive), so a byte bound is a token bound whatever the
-    script.
+    Its head and its tail (a file name) stay. Count lone surrogates too, as a POSIX path's undecodable bytes arrive.
     """
     if _utf8(text) <= limit:
         return text
@@ -1160,14 +1231,13 @@ def truncate_middle_bytes(text: str, limit: int) -> str:
     return f"{head}…{tail}"
 
 
-def _within(text: str, limit: int) -> str:
-    """The longest prefix of ``text`` within ``limit`` estimate bytes."""
-    used = 0
-    for index, char in enumerate(text):
-        used += _utf8(char)
-        if used > limit:
-            return text[:index]
-    return text
+def _within(text: str, limit: float, *, extra: float = 0) -> str:
+    """Longest prefix within a byte limit, or a weighted quarter-token limit for tool results."""
+    prefix = text[:max(0, int(limit))]
+    if _text_size(prefix, extra) <= limit:
+        return prefix
+    end = bisect_right(range(len(prefix)), limit, key=lambda i: _text_size(prefix[:i], extra)) - 1
+    return prefix[:end]
 
 
 @dataclass(frozen=True)
@@ -1348,7 +1418,7 @@ def _without(blocks: Sequence[MindBlock], spans: Mapping[str, Sequence[tuple[int
 
 def _span_tokens(blocks: Sequence[MindBlock], spans: Mapping[str, Sequence[tuple[int, int]]]) -> int:
     lines = [line for name, body in blocks for start, end in spans.get(name, ()) for line in body[start:end]]
-    return text_tokens("\n".join(lines)) if lines else 0
+    return _checkpoint_tokens("\n".join(lines)) if lines else 0
 
 
 def _unboxed(blocks: Sequence[MindBlock]) -> int:
@@ -1394,7 +1464,7 @@ def _holds_only(body: Sequence[str], line: str) -> bool:
 def _section_tokens(blocks: Sequence[MindBlock]) -> int:
     """What a section counts toward its limit (section 7): its text, but a block that holds only its own placeholder
     counts as empty. A placeholder anywhere else, or repeated, counts like any text."""
-    return text_tokens(
+    return _checkpoint_tokens(
         _block_text([(name, () if _holds_only(body, MIND_PLACEHOLDERS.get(name, "")) else body) for name, body in blocks])
     )
 
@@ -1493,7 +1563,7 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
         return MindReview(structure="it is not a readable file")
     parsed, problem = mind_blocks(text)
     if parsed is None:
-        return MindReview(structure=problem, tokens=text_tokens(text))
+        return MindReview(structure=problem, tokens=_checkpoint_tokens(text))
     preamble, blocks = parsed
     before = mind_blocks(previous)[0]
     lost = None
@@ -1512,7 +1582,7 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
     over = tuple(
         (_section_title(top), size, limit) for top, limit, own in sections if (size := _section_tokens(own)) > limit
     )
-    tokens = text_tokens(text)
+    tokens = _checkpoint_tokens(text)
     foldable, waived = 0, False
     if any(title == "Goals" for title, _, _ in over):
         _, limit, own = next(section for section in sections if _section_title(section[0]) == "Goals")
@@ -1650,7 +1720,7 @@ class MemoItem:
 def memo_item(seq: int, typed: str, limit: int = MEMO_ITEM) -> MemoItem:
     """A message cut to ``limit`` tokens, head kept. Its text is as typed, whitespace included (an indented block or
     leading blank lines may be data); only the list's preview is normalized (``_preview``)."""
-    if text_tokens(typed) <= limit:
+    if _checkpoint_tokens(typed) <= limit:
         return MemoItem(seq, typed)
     return MemoItem(seq, _within(typed, 4 * limit).rstrip(), True)
 
@@ -1703,7 +1773,7 @@ def memo_tokens(items: Sequence[MemoItem]) -> int:
 
 
 def _memo_entry_tokens(item: MemoItem) -> int:
-    return text_tokens("\n".join(_memo_lines((item,))[1:]) + "\n")
+    return _checkpoint_tokens("\n".join(_memo_lines((item,))[1:]) + "\n")
 
 
 def memo_problems(memo: MemoList, content: Optional[str], window: Optional[int] = None) -> list[str]:
@@ -1730,12 +1800,12 @@ def fit_memo(items: Sequence[MemoItem], budget: int = MEMO_BUDGET) -> tuple[Memo
 
     def cut(share: int) -> list[MemoItem]:
         return [
-            item if text_tokens(item.text) <= share else MemoItem(item.seq, _within(item.text, 4 * share).rstrip(), True)
+            item if _checkpoint_tokens(item.text) <= share else MemoItem(item.seq, _within(item.text, 4 * share).rstrip(), True)
             for item in kept
         ]
 
     kept = list(items)
-    floor = min(MEMO_SHARE_FLOOR, max(text_tokens(item.text) for item in items))
+    floor = min(MEMO_SHARE_FLOOR, max(_checkpoint_tokens(item.text) for item in items))
     if memo_tokens(cut(floor)) > budget:
         costs = [_memo_entry_tokens(item) for item in cut(floor)]
         room, newest = budget - costs[0], len(kept)
@@ -1745,7 +1815,7 @@ def fit_memo(items: Sequence[MemoItem], budget: int = MEMO_BUDGET) -> tuple[Memo
         kept = [kept[0], *kept[newest:]]
         if memo_tokens(cut(floor)) > budget:
             floor = 0  # one message past the budget even at the floor: its entry names it
-    low, high = floor, max(text_tokens(item.text) for item in kept) + 1  # the largest share whose entries fit
+    low, high = floor, max(_checkpoint_tokens(item.text) for item in kept) + 1  # the largest share whose entries fit
     while high - low > 1:
         middle = (low + high) // 2
         low, high = (middle, high) if memo_tokens(cut(middle)) <= budget else (low, middle)
@@ -1861,11 +1931,11 @@ def carry_skills(
         if rendered is None:
             continue
         revision, body = rendered
-        truncated = text_tokens(body) > SKILL_TOKENS
+        truncated = _checkpoint_tokens(body) > SKILL_TOKENS
         if truncated:
             note = SKILL_CUT.format(name=name)
-            body = _within(body, 4 * (SKILL_TOKENS - text_tokens(note) - 1)).rstrip() + "\n" + note
-        size = text_tokens(body)
+            body = _within(body, 4 * (SKILL_TOKENS - _checkpoint_tokens(note) - 1)).rstrip() + "\n" + note
+        size = _checkpoint_tokens(body)
         if size > room:
             continue
         room -= size

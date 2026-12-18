@@ -155,17 +155,23 @@ class Rows:
         return call
 
 
-def test_the_estimate_counts_utf8_bytes_so_chinese_is_not_undercounted():
-    chinese = "上下文管理在这里决定什么时候压缩对话" * 4  # 72 characters, 216 UTF-8 bytes
-    assert len(chinese) == 72
-    assert text_tokens(chinese) == 54  # characters / 4 would claim 18
-    assert message_tokens(user(chinese)) == 54
+@pytest.mark.parametrize(
+    "body,tokens",
+    [("", 0), ("plain English", 4), ("上下文管理在这里决定什么时候压缩对话" * 4, 72),
+     ("abc中文", 3), ("é" * 8, 5), ("🙂" * 8, 11)],
+)
+def test_multibyte_text_counts_in_messages_and_request_overhead(body, tokens):
+    assert text_tokens(body) == tokens
+    assert message_tokens(user(body)) == tokens
+    assert request_tokens(body, (), (user(body),)) == 2 * tokens
+
+
+def test_text_rounds_once_per_message_alongside_images_thinking_and_call_arguments():
     image = UserMessage((TextBlock(text="see"), ImageBlock("image/png", "media-token")))
     assert message_tokens(image) == 1 + 1_600
-    call = ToolCallBlock("id", "read", {"path": "中"})
-    reply = AssistantMessage((ThinkingBlock("ab"), call), ORIGIN, "tool_use")  # unsigned thinking replays as text
-    replayed = len("ab") + len("read") + len('{"path":"中"}'.encode())
-    assert message_tokens(reply) == math.ceil(replayed / 4)
+    call = ToolCallBlock("id", "read", {"path": "中文"})
+    reply = AssistantMessage((ThinkingBlock("思考"), call), ORIGIN, "tool_use")
+    assert message_tokens(reply) == 4 + 4  # four CJK characters and 15 ASCII bytes, rounded together
 
 
 @pytest.mark.parametrize(
@@ -340,7 +346,7 @@ def _anchored_rows(billed: int = 5_000, *, endpoint=ENDPOINT, origin=ORIGIN):
     sent = make_request(context_view(rows.rows).messages, endpoint=endpoint)
     anchored = rows.add(
         "response",
-        AssistantMessage((read,), origin, "tool_use", usage=_usage(billed)),
+        AssistantMessage((read,), origin, "tool_use", usage=_usage(billed), source_identity=endpoint.source_identity),
         payload={"request": request_facts(sent)},
     )
     result = rows.result(read, "y" * 4_000)
@@ -504,6 +510,126 @@ def test_a_stored_request_size_the_transcript_cannot_explain_hides_at_most_its_e
     assert _est(rows) == 12_000 + after > _whole(rows)
     assert _est(rows, grown(rows, 20_000)) == 12_000 + after  # under the excess: hidden
     assert _est(rows, grown(rows, 40_000)) == 12_000 + after + 40_000 - excess  # over it: all but the excess
+
+
+@pytest.mark.parametrize(
+    "provider,api,previous,current,keep",
+    [
+        ("anthropic", "anthropic", "claude-fable-5-2", "claude-opus-5-5", True),
+        ("anthropic", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", True),
+        ("anthropic", "anthropic", "claude-sonnet-5-5", "claude-fable-5.2", True),
+        ("openai", "openai_responses", "gpt-6.2", "gpt-6.3-astra", True),
+        ("gemini", "google", "gemini-4-argon", "gemini-4-neon", True),
+        ("gemini", "google", "gemini-3.8-flash", "gemini-3.1-pro", True),
+        ("anthropic", "anthropic", "claude-opus-6", "claude-sonnet-6", True),
+        ("anthropic", "anthropic", "claude-orbit-6-1", "claude-opus-6-20280101", True),
+        ("openai", "openai_responses", "gpt-7.1-nova", "gpt-7.2", True),
+        ("gemini", "google", "gemini-5-flash", "gemini-5.1-orbit-lite-preview", True),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-7.1-nova", False),
+        ("openai", "openai_responses", "gpt-6.2", "gpt-6-latest", False),
+        ("openai", "openai_responses", "gpt-6.2", "gpt-6-oss", False),
+        ("openai", "openai_responses", "gpt-7.1-nova", "gpt-7-image", False),
+        ("openai", "openai_responses", "gpt-7.1-nova", "gpt-7-realtime", False),
+        ("openai", "openai_responses", "gpt-7.1-nova", "gpt-7-audio", False),
+        ("openai", "openai_responses", "gpt-7.1-nova", "gpt-7-nova-custom", False),
+        ("anthropic", "anthropic", "claude-opus-6", "claude-custom-6", False),
+        ("gemini", "google", "gemini-5-flash", "models/gemini-5-flash", False),
+        ("gemini", "google", "gemini-5-flash", "gemini-5-foo2", False),
+        ("custom", "openai_chat", "glm-5.4", "deepseek-v4-flash", False),
+        ("anthropic", "anthropic", "claude-opus-5-5", "gpt-6.3-astra", False),
+        ("anthropic", "anthropic", "claude-fable-5-2", "claude-compatible", False),
+        ("anthropic", "anthropic", "claude-opus-3", "claude-sonnet-5-5", False),
+        ("anthropic", "anthropic", "claude-fable-5-2", "claude-opus-6", False),
+        ("custom", "anthropic", "claude-fable-5-2", "claude-opus-5-5", False),
+        ("deepseek", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("minimax", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("endpoint:relay", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("anthropic", "openai_chat", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("openai", "openai_chat", "gpt-6.2", "gpt-6.3-astra", False),
+        ("custom", "openai_responses", "gpt-6.2", "gpt-6.3-astra", False),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-5.6", False),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-60", False),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-6-custom", False),
+        ("openai", "openai_responses", "gpt-6-auto", "gpt-6.2", False),
+        ("openai", "openai_responses", "gpt-6.2", "ft:gpt-6.2:org:trial", False),
+        ("openai", "openai_responses", "gpt-6.2-ft-myorg", "gpt-6.3-astra", False),
+        ("gemini", "google", "gemini-3.8-flash", "gemini-4-neon", False),
+        ("gemini", "google", "gemini-3.8-flash", "gemini-5", False),
+        ("gemini", "google", "gemini-4-neon", "gemini-5-pro", False),
+        ("gemini", "google", "gemini-4-neon", "gemini-4-custom", False),
+        ("gemini", "google", "gemini-4-neon", "gemini-4-proxy", False),
+        ("gemini", "google", "gemini-4-latest", "gemini-4-neon", False),
+        ("custom", "google", "gemini-4-argon", "gemini-4-neon", False),
+        ("gemini", "openai_chat", "gemini-4-argon", "gemini-4-neon", False),
+    ],
+)
+def test_usage_follows_only_known_tokenizer_families_on_the_same_provider_and_api(provider, api, previous, current, keep):
+    origin = Origin(provider, api, previous)
+    endpoint = replace(ENDPOINT, provider=provider, protocol=api, model_id=previous, source_identity="official")
+    rows, _, _ = _anchored_rows(endpoint=endpoint, origin=origin)
+    switched = make_request(context_view(rows.rows).messages, endpoint=replace(endpoint, model_id=current))
+    # Billed usage plus the 1,000-token result and 10-token reply since the anchor, not their entire history.
+    assert _whole(rows, switched) == 2_120
+    assert _est(rows, switched) == (6_010 if keep else 2_120)
+    if keep:
+        other = "openai_chat" if api != "openai_chat" else "openai_responses"
+        assert _est(rows, replace(switched, endpoint=replace(switched.endpoint, provider="other"))) == 2_120
+        assert _est(rows, replace(switched, endpoint=replace(switched.endpoint, protocol=other))) == 2_120
+        # Even identical provider/API labels can hide a different upstream behind a relay.
+        for identity in ("relay", None):
+            assert _est(rows, replace(switched, endpoint=replace(switched.endpoint, source_identity=identity))) == 2_120
+
+
+def test_legacy_response_without_source_identity_anchors_only_the_exact_origin():
+    origin = Origin("openai", "openai_responses", "gpt-6.2")
+    endpoint = replace(ENDPOINT, provider=origin.provider, protocol=origin.api, model_id=origin.model)
+    rows, _, _ = _anchored_rows(endpoint=endpoint, origin=origin)
+    request = make_request(context_view(rows.rows).messages, endpoint=endpoint)
+    assert _est(rows, request) == 6_010
+    assert _est(rows, replace(request, endpoint=replace(endpoint, model_id="gpt-6.3-astra"))) == 2_120
+
+
+@pytest.mark.parametrize("model,expected", [("claude-sonnet-5-5", 130), ("gpt-6.3-astra", 110), ("gemini-4-neon", 110)])
+def test_unanchored_mixed_request_keeps_the_persisted_baseline(model, expected):
+    # 30% three-byte text by byte volume: 120 of 400 bytes, split across the system and transcript.
+    body = "a" * 140 + "文" * 20
+    request = make_request((user(body),), system=body, endpoint=replace(ENDPOINT, model_id=model))
+    assert request_facts(request) == {"tokens": 100}
+    assert budget(request, CAPABILITIES, transcript=request.messages).est == expected
+
+
+def test_a_legacy_cjk_prefix_is_not_charged_twice_on_a_claude_switch():
+    rows = Rows()
+    rows.input("历史" * 2_000)
+    origin = Origin("anthropic", "anthropic", "claude-fable-5-2")
+    reply = AssistantMessage((text("好"),), origin, "stop", usage=_usage(6_000), source_identity="official")
+    # An existing response: 12,000 UTF-8 bytes / 4, plus the two-token system prompt.
+    rows.add("response", reply, payload={"request": {"tokens": 3_002}})
+    rows.input("新增" * 100)
+    endpoint = replace(ENDPOINT, model_id="claude-opus-5-5", provider="anthropic", source_identity="official")
+    request = make_request(context_view(rows.rows).messages, endpoint=endpoint)
+    assert _est(rows, request) == 6_300
+    assert _est(rows, replace(request, system="system" + "a" * 400)) == 6_400
+    assert _est(rows, replace(request, endpoint=replace(ENDPOINT, model_id="gpt-6.3"))) == 4_203
+
+
+@pytest.mark.parametrize(
+    "window,output,threshold,margin,room",
+    [(1_000_000, 128_000, 811_000, 30_000, 125_000), (200_000, 32_000, 143_000, 8_000, 25_000)],
+)
+def test_claude_multibyte_trigger_preserves_checkpoint_headroom(window, output, threshold, margin, room):
+    caps = ModelCapabilities(context_window=window, max_output_tokens=output)
+    # Four CJK characters + sixteen ASCII bytes: ten tokens on this route, seven with bytes/4.
+    body = ("这里压缩" + "a" * 16) * (threshold // 10)
+    request = make_request(system=body, endpoint=replace(ENDPOINT, model_id="claude-opus-5-5"), max_tokens=output)
+    plan = budget(request, caps, transcript=())
+    assert plan.est == plan.threshold == threshold
+    assert plan.margin == margin and plan.fits
+    fork = replace(request, max_tokens=min(output, 64_000))
+    assert window - threshold - fork.max_tokens == room
+    prompt = "p" * (4 * (room - window * 3 // 100))
+    assert budget(replace(fork, system=body + prompt), caps, transcript=()).can_start_checkpoint
+    assert not budget(replace(fork, system=body + prompt + "x"), caps, transcript=()).can_start_checkpoint
 
 
 def test_a_checkpoint_or_another_route_invalidates_the_anchor():
@@ -739,6 +865,17 @@ def test_a_cut_inside_the_turn_counts_every_input_it_keeps():
     assert normal_cut(only, 10**6, turn_inputs=turn) is None and half_cut(only, turn_inputs=turn) is None
 
 
+def test_claude_tool_batch_cut_fits_the_same_budget_as_admission():
+    endpoint = replace(ENDPOINT, model_id="claude-sonnet-5-5")
+    result = ToolResultMessage("c", "read", (text("中文🙂" * 500),))
+    request = make_request((result,), system="", endpoint=endpoint)
+    plan = budget(request, CAPABILITIES, transcript=request.messages)
+    (cut,) = fit_batch([result], 300, extra=plan.extra)
+    fitted = (replace(result, content=(text(cut),)),)
+    assert cut.endswith(TOOL_TRUNCATED)
+    assert 295 <= budget(replace(request, messages=fitted), CAPABILITIES, transcript=fitted).est <= 300
+
+
 def test_a_tool_batch_is_cut_by_water_filling_the_largest_results_first():
     big = ToolResultMessage("a", "read", (text("a" * 16_000),))  # 4,000 tokens
     small = [ToolResultMessage(name, "read", (text("b" * 1_600),)) for name in ("b", "c")]  # 400 each
@@ -938,7 +1075,7 @@ def test_an_artifact_path_is_middle_truncated_so_a_list_stays_small(segment):
     # Each path keeps its head and its file name, cut in the middle to 160 UTF-8 bytes on a character boundary.
     assert len(shown) == 10 and all(len(path.encode()) <= 160 and "…" in path for path in shown)
     assert shown[0].endswith("file-59.py")
-    assert text_tokens(artifacts) <= 10 * 41 + 20  # a line: "- ", at most 160 bytes, a newline
+    assert len(artifacts.encode()) <= 10 * 163 + 80  # a line: "- ", at most 160 bytes, a newline
 
 
 @pytest.mark.parametrize("window,shown", [(8_000, 5), (200_000, 10)], ids=["8K", "200K"])
@@ -1916,7 +2053,7 @@ def test_skills_are_carried_as_they_read_now_within_their_share_and_the_window_s
     assert [skill.name for skill in carry_skills(candidates, mixed.get, 40_000)] == ["skill-23"]
 
 
-@pytest.mark.parametrize("body", ["x" * 40_000, "上下文" * 5_000])
+@pytest.mark.parametrize("body", ["x" * 40_000, "上下文" * 5_000, "🙂abc" * 4_000])
 def test_a_checkpoint_tool_result_is_cut_to_its_limit_keeping_the_head_and_saying_so(body):
     image = ImageBlock("image/png", "media-token")
     content = (text(body), image)

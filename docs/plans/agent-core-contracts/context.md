@@ -78,8 +78,15 @@ and estimation error, triggering at 811k. A tool batch can still jump past this 
 
 ## 2. Token estimate
 
-`tokens(x) = ceil(utf8_bytes(x) / 4)`: characters / 4 undercounts Chinese by about 65%, UTF-8 bytes / 4 is within 6%.
-A message counts its text, its thinking text, each tool call's name and JSON arguments, and 1,600 tokens per image.
+For request admission, `tokens(x) = ceil((B + extra * (B - N)) / 4)`, with `B` the UTF-8 bytes and `N` the
+code points. `B - N` counts continuation bytes. ASCII stays at four bytes per token. Three-byte characters count
+as one token by default (`extra = 0.5`) and 1.5 on Claude-named routes, including relays (`extra = 1.5`). Across seven days of
+paired requests the provider-to-local input ratios were 1.44 for Claude, 1.11 for GPT and 1.16 for Gemini. Those
+whole-request ratios inform the relative weights, not a multiplier on English or proof of a particular CJK share.
+A message rounds its text, thinking text, and tool names and JSON arguments together; each image adds 1,600.
+The system and tool definitions round together. Use the route's weight for fitting tool results and checkpoint
+admission. Route-independent size hints and history cuts use the default. The editorial limits on the checkpoint,
+mind, memo and skills stay in `ceil(B / 4)` units; the rendered text counts at the route rate when sent.
 
 An opaque reasoning payload (a thinking or tool-call `signature`, redacted thinking: Anthropic's signed thinking, an
 OpenAI Responses reasoning item's `encrypted_content`, and the like) is never counted like text. It is
@@ -95,7 +102,8 @@ is edited, and not after that, which the next response's usage shows. A payload 
 
 The **anchor** is the latest response in the context that neither failed nor was aborted, reports non-zero usage,
 ran no provider-executed tool, and records the request it answered on its row (`ModelResponse.request.tokens`:
-`tokens()` of that whole request as sent). Recorded usage stays unchanged; it can include several provider iterations
+`base()` of that whole request as sent, the original estimate with `extra = 0`, for both old and new rows). Recorded
+usage stays unchanged; it can include several provider iterations
 over the same input, not the size of one context. A `HostedToolBlock` identifies such a response. If the provider
 ran a tool but its opaque block cannot be retained (e.g. no verified serving Source), the row records only that
 fact as `hosted_call_unretained` metadata. Count the response once in growth from the previous eligible anchor,
@@ -104,28 +112,32 @@ Merely declaring a hosted tool, or calling one executed by the client, does not 
 is rebuilt from the rows, so it holds across a new Agent and a new Turn.
 
 ```text
-est    = usage(R) - tokens(R) + growth                     while the anchor R holds
-growth = max(tokens(this request) - R.request.tokens, tokens(transcript) - tokens(R's transcript))
+delta(f) = f(transcript) - f(R's transcript) - f(R)
+overhead = max(0, base(this request) - R.request.tokens - base(R) - delta(base))
+est    = usage(R) + delta(tokens) + overhead               while the anchor R holds
 est    = max(est, tokens(this request))                    while a tool result before R differs (b)
        = tokens(this request)                              otherwise
 usage(R) = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
 ```
 
 `transcript` is what the rows put in this request (rehydrated messages aside); `R's transcript` is what they put
-before `R` when its request was built. The anchor holds while (a) this request goes to the route that answered it
-(`R.origin` equals the request endpoint's origin, because tokenizers differ), and (b) the transcript up to `R` is the
+before `R` when its request was built. The anchor holds while (a) the origin is unchanged, or only the model changes
+with a matching nonempty Source identity and recognized model IDs on the family's native provider/API. These are
+Claude on `anthropic/anthropic`, GPT on `openai/openai_responses`, and Gemini on `gemini/google`, always within
+the same numeric major. A tier is one lowercase ASCII word of 2–12 letters, not a list of generations or codenames.
+Known routing, fine-tune and modality labels are excluded. A new tier and a same-shaped alias cannot be distinguished
+by spelling alone; custom providers and changed or missing Source identities cannot extend usage across models.
+Condition (b) is that the transcript up to `R` is the
 one `R`'s request carried, the content of tool results aside: the messages the rows put before `R` now are the ones
 they put there then, but a tool result's content may differ (its call id, tool name, and error flag the same), and
 `R` follows them. Clearing (§4) and a cut to fit (§3) change only that content, so the anchor survives them and the
 growth takes away what they removed by its `tokens()`; what they removed is a local estimate taken from a provider
 count, so while such a change stands the estimate is never below `tokens(this request)`. A checkpoint breaks (b), and
 so does any other change before `R`. A changed system prompt, tool set, or rehydrated state does not invalidate the
-anchor: the difference between this request's `tokens()` and `R.request.tokens` carries it, but only to add, since
-the growth is never less than the transcript's own. So a recorded size larger than what the transcript's growth
-explains (a row recorded under another estimate rule, such as one that counted payload ciphertext) cannot take the
-estimate below `usage(R)` and what follows `R`. No rule version is recorded, so such a size hides growth of the
-system prompt, tools, or rehydrated state up to its excess, until the next response anchors. Anything after `R`, an
-edit there included, counts by its `tokens()`.
+anchor: count positive growth outside the transcript in the same baseline units as the stored request. This keeps
+an old row from charging the new multibyte weight again for a prefix already counted by the provider. A stored
+size larger than the baseline can hide such growth until the next response anchors; it never reduces the
+transcript delta. Only the usage estimate is shared: cache identity and native replay rules do not change.
 
 ## 3. Before every model request
 
@@ -321,14 +333,14 @@ applies them:
     early or open another one; a checkpoint that has to mention the tags describes them in words (§11).
   - **The block's text is the checkpoint.** The text between the tags, trimmed, is what the row keeps; text outside
     the block (narration before or after it) is ignored.
-  - **A substance floor.** The checkpoint holds at least `min(128, max(32, W / 2,000))` tokens by the §2 estimate,
+  - **A substance floor.** The checkpoint holds at least `min(128, max(32, W / 2,000))` tokens by the §2 editorial measure,
     where `W` is the window of the route the checkpoint was planned on. The floor only separates a checkpoint from a
     token reply (an acknowledgement, a pointer to a file, a bare "(none)"), which no checkpoint of a conversation
     long enough to compact is; it is not a quality bar. Up to a 64,000-token window it is 32 tokens, 128 UTF-8
     bytes, about two terse sentences (25 English words or 40 Chinese characters), so a short checkpoint on a small
     window passes. It grows with the window, whose compactions summarize more: on a 200,000-token window it is 100
     tokens, more than the template's headings with "(none)" under each (84), and from 256,000 tokens up it is 128.
-    The estimate counts bytes, so the floor reads the same in every language.
+    The editorial measure counts bytes, so the floor reads the same in every language.
 
   The now's template (§11) is writing guidance and is not judged: headings at any level, in any language, or none
   are accepted. Then the files, as §10 checks them: the mind's structure and its sections' limits, and that `memo.md`
@@ -488,7 +500,7 @@ is written, so projection stays a pure function of the rows:
   still clears like any other (§4).
 - Every path the model reads is one line of plain text (`display`): escaped (`escape`: a backslash doubled, then
   control characters and `<`, `>` as `\uXXXX`, or `\UXXXXXXXX` past the BMP), then cut in the middle to 160 UTF-8 bytes
-  on a character boundary (its head and its file name stay), at most about 40 tokens whatever the script, so a
+  on a character boundary (its head and its file name stay), so a
   filename can neither add a line nor close a tag. Escaping is injective, so two paths look alike only when a cut
   hides where they differ. The mind, the memo, the now, and each skill keep their lines, but the `<` of any of the
   frame's own tags in them reads as `\u003c`. `<earlier-record>` is the adapter's short hint, left out when it
@@ -745,7 +757,7 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
    exit but an abort, whichever step ends it (compose, provider, admission, the host's state or hint, building the
    row, commit). A failed request or a host failure after the model answered is a failed checkpoint, counted by the
    run's bound; an engine error building the row, or a failed commit, ends the run with nothing landed (invariant 3).
-5. **Route- and transcript-scoped anchors.** An anchor answered by another origin (provider, api, model) is invalid,
+5. **Route- and transcript-scoped anchors.** An anchor outside the origin or tokenizer family in §2 is invalid,
    and so is one whose transcript a checkpoint, or any change but a tool result's content, altered; while a tool
    result before it differs, the estimate is at least the request's own `tokens()` (§2).
 6. **One admission path.** Every response, of every purpose (conversation, checkpoint), and every partial with
