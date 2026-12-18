@@ -5954,13 +5954,13 @@
       "other": "{{platform}} DM",
       "indexed": "{{label}} · {{index}}"
     },
+    "dmSubjectUnnamed": "this user",
     "remarkLabel": "Remark name",
     "remarkHintPlatform": "Using platform name",
-    "remarkHintFallback": "No platform name; shows \"{{fallback}}\" when empty",
+    "remarkHintFallback": "No name from the platform",
     "remarkHintCustom": "Custom",
-    "remarkReset": "Reset",
+    "remarkReset": "Clear remark",
     "remarkClear": "Clear remark name",
-    "remarkOwnerOnly": "Only the owner can change this",
     "remarkSaveFailed": "Failed to save remark name"
   },
   "bindCode": {

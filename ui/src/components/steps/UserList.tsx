@@ -1,4 +1,5 @@
 import { platformText } from '@/lib/platforms';
+import { isComposingKey } from '@/lib/imeComposition';
 import type { TFunction } from 'i18next';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -166,6 +167,7 @@ const RemarkField: React.FC<RemarkFieldProps> = ({
 }) => {
   const { t } = useTranslation();
   const inputId = useId();
+  const hintId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const skipNextBlurRef = useRef(false);
   const lastSubmittedRef = useRef<string | null>(null);
@@ -212,11 +214,14 @@ const RemarkField: React.FC<RemarkFieldProps> = ({
           >
             {t('userList.remarkLabel')}
           </label>
-          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-scope-body leading-snug text-muted">
+          <div
+            id={hintId}
+            className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-scope-body leading-snug text-muted"
+          >
             {disabled ? (
               <span className="inline-flex items-center gap-1">
                 <Lock size={12} className="shrink-0" />
-                {t('userList.remarkOwnerOnly')}
+                {t('channelList.botLockedOwnerOnly')}
               </span>
             ) : isCustom ? (
               <>
@@ -233,7 +238,7 @@ const RemarkField: React.FC<RemarkFieldProps> = ({
             ) : realName ? (
               <span>{t('userList.remarkHintPlatform')}</span>
             ) : (
-              <span>{t('userList.remarkHintFallback', { fallback: fallbackTitle })}</span>
+              <span>{t('userList.remarkHintFallback')}</span>
             )}
           </div>
         </div>
@@ -242,10 +247,12 @@ const RemarkField: React.FC<RemarkFieldProps> = ({
             ref={inputRef}
             id={inputId}
             type="text"
+            maxLength={80}
             value={draft}
             disabled={disabled}
             placeholder={placeholder}
             aria-label={t('userList.remarkLabel')}
+            aria-describedby={hintId}
             onChange={(e) => {
               lastSubmittedRef.current = null;
               setDraft(e.target.value);
@@ -258,7 +265,7 @@ const RemarkField: React.FC<RemarkFieldProps> = ({
               commit(draft);
             }}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              if (isComposingKey(e)) return;
               if (e.key === 'Enter') {
                 e.preventDefault();
                 commit(draft);
@@ -764,7 +771,11 @@ export const UserList: React.FC = () => {
     return flat.sort(
       (a, b) =>
         Number(b.config.is_admin) - Number(a.config.is_admin) ||
-        displayNameForUser(a, t, unnamedOrdinalByKey).localeCompare(displayNameForUser(b, t, unnamedOrdinalByKey)) ||
+        displayNameForUser(a, t, unnamedOrdinalByKey).localeCompare(
+          displayNameForUser(b, t, unnamedOrdinalByKey),
+          undefined,
+          { numeric: true },
+        ) ||
         a.userId.localeCompare(b.userId)
     );
   }, [usersByPlatform, t, unnamedOrdinalByKey]);
@@ -777,10 +788,9 @@ export const UserList: React.FC = () => {
       if (!q) return true;
       const real = (realDisplayName(u.config.display_name, u.userId) || '').toLowerCase();
       const title = displayNameForUser(u, t, unnamedOrdinalByKey).toLowerCase();
-      const fallback = platformDmFallback(t, u.platform).toLowerCase();
       const platformTitle = platformText(t, u.platform, 'title').toLowerCase();
       const id = u.userId.toLowerCase();
-      return real.includes(q) || title.includes(q) || fallback.includes(q) || platformTitle.includes(q) || id.includes(q);
+      return real.includes(q) || title.includes(q) || platformTitle.includes(q) || id.includes(q);
     });
   }, [aggregated, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
 
@@ -793,6 +803,7 @@ export const UserList: React.FC = () => {
     const rowKey = `${platform}::${userId}`;
     const version = (userSaveVersionRef.current[rowKey] || 0) + 1;
     userSaveVersionRef.current[rowKey] = version;
+    const remarkVersionAtStart = remarkSaveVersionRef.current[rowKey] || 0;
     // The session note answers the latest route change, whatever else saved since.
     const routeVersion = 'routing' in change.changes ? (routeSaveVersionRef.current[rowKey] || 0) + 1 : null;
     if (routeVersion !== null) routeSaveVersionRef.current[rowKey] = routeVersion;
@@ -807,7 +818,10 @@ export const UserList: React.FC = () => {
       if (stored) {
         setUsersByPlatform((prev) => {
           const current = prev[platform]?.[userId];
-          const merged = (remarkSavingRef.current[rowKey] || 0) > 0 && current
+          const remarkChanged =
+            (remarkSavingRef.current[rowKey] || 0) > 0 ||
+            (remarkSaveVersionRef.current[rowKey] || 0) !== remarkVersionAtStart;
+          const merged = remarkChanged && current
             ? { ...stored, display_name: current.display_name, display_name_custom: current.display_name_custom }
             : stored;
           return { ...prev, [platform]: { ...(prev[platform] || {}), [userId]: merged } };
@@ -818,7 +832,23 @@ export const UserList: React.FC = () => {
       showToast(t(isConflict ? 'userList.routeChangedElsewhere' : 'userList.settingsSaveFailed'), 'error');
       const result = await api.getUsers(platform).catch(() => null);
       if (result?.ok && userSaveVersionRef.current[rowKey] === version) {
-        setUsersByPlatform((prev) => ({ ...prev, [platform]: result.users || {} }));
+        setUsersByPlatform((prev) => {
+          const reloaded = (result.users || {}) as Record<string, UserConfig>;
+          const currentMap = prev[platform] || {};
+          const mergedMap: Record<string, UserConfig> = {};
+          for (const [id, row] of Object.entries(reloaded)) {
+            const key = `${platform}::${id}`;
+            const current = currentMap[id];
+            const keepRemark =
+              current &&
+              ((remarkSavingRef.current[key] || 0) > 0 ||
+                (id === userId && (remarkSaveVersionRef.current[rowKey] || 0) !== remarkVersionAtStart));
+            mergedMap[id] = keepRemark
+              ? { ...row, display_name: current.display_name, display_name_custom: current.display_name_custom }
+              : row;
+          }
+          return { ...prev, [platform]: mergedMap };
+        });
       }
     } finally {
       setSavingRows((prev) => ({ ...prev, [rowKey]: Math.max(0, (prev[rowKey] || 1) - 1) }));
@@ -838,7 +868,7 @@ export const UserList: React.FC = () => {
   const saveRemark = async (platform: string, userId: string, rawRemark: string) => {
     if (!canManageAccessMembers) return;
     const base = (usersByPlatform[platform] || {})[userId];
-    if (!base) return;
+    if (!base || typeof base.display_name_custom !== 'boolean') return;
     const trimmed = rawRemark.trim();
     const rowKey = `${platform}::${userId}`;
     const version = (remarkSaveVersionRef.current[rowKey] || 0) + 1;
@@ -1094,7 +1124,7 @@ export const UserList: React.FC = () => {
                         : 'border-edge bg-background/60 opacity-70 shadow-elevation-0'
                   )}
                 >
-                  {/* Master row — matches /groups layout */}
+                  {/* Master row — matches /groups layout; on phone, subtitle spans full row width below */}
                   <div
                     role="button"
                     tabIndex={0}
@@ -1106,10 +1136,10 @@ export const UserList: React.FC = () => {
                         setExpandedKey(expanded ? null : u.key);
                       }
                     }}
-                    className="flex w-full cursor-pointer items-center gap-3.5 px-5 py-3.5 text-left"
+                    className="grid w-full cursor-pointer grid-cols-[auto_auto_minmax(0,1fr)_auto_auto] items-center gap-x-2.5 px-4 py-3.5 text-left sm:gap-x-3.5 sm:px-5"
                   >
                     {/* Enabled toggle */}
-                    <span onClick={(e) => e.stopPropagation()}>
+                    <span className="col-start-1 row-start-1 sm:row-span-2" onClick={(e) => e.stopPropagation()}>
                       <ToggleSwitch
                         disabled={!canManageAccessMembers}
                         enabled={userConfig.enabled}
@@ -1118,7 +1148,7 @@ export const UserList: React.FC = () => {
                     </span>
 
                     {/* Avatar — tone-colored ring with platform corner badge */}
-                    <span className="relative shrink-0">
+                    <span className="relative col-start-2 row-start-1 shrink-0 sm:row-span-2">
                       <span
                         className="flex size-[40px] items-center justify-center rounded-full border font-mono text-[13px] font-bold"
                         style={{ backgroundColor: tone.bg, borderColor: tone.border }}
@@ -1139,80 +1169,82 @@ export const UserList: React.FC = () => {
                       </span>
                     </span>
 
-                    {/* Name + meta */}
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[13px] font-semibold text-foreground">
-                        {displayName}
-                      </span>
-                      <span className="flex items-center gap-1 truncate font-mono text-[11px] text-muted">
-                        {userConfig.enabled && botHandle ? (
-                          <>
-                            <BotRouteMeta handle={botHandle} available={userConfig.bot_available} className="font-sans" />
-                            <span className="truncate">{t('userList.botRouteMetaSuffix', { id: u.userId })}</span>
-                          </>
-                        ) : (
-                          `${metaPrefix} · ${u.userId}`
-                        )}
-                      </span>
+                    {/* Title */}
+                    <span className="col-start-3 row-start-1 min-w-0 truncate text-[13px] font-semibold text-foreground sm:self-end">
+                      {displayName}
                     </span>
 
-                    {/* Admin badge — clickable; bot renders as static label */}
-                    {isBot ? (
-                      <span className="inline-flex shrink-0 items-center rounded-full border border-edge px-2 py-0.5 text-[11px] font-semibold text-muted bg-field">
-                        {t('userList.bot')}
-                      </span>
-                    ) : (
-                      <span
-                        role="button"
-                        tabIndex={canManageAccessMembers ? 0 : -1}
-                        aria-disabled={!canManageAccessMembers}
-                        aria-pressed={userConfig.is_admin}
-                        onClick={(e) => { e.stopPropagation(); toggleAdmin(); }}
-                        onKeyDown={(e) => {
-                          if (e.key === ' ' || e.key === 'Enter') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            toggleAdmin();
-                          }
-                        }}
-                        title={userConfig.is_admin
-                          ? t('userList.demoteAdminTitle')
-                          : t('userList.promoteAdminTitle')}
-                        className={clsx(
-                          'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors',
-                          userConfig.is_admin
-                            ? 'border-gold/40 bg-gold/10 font-bold text-gold-ink hover:bg-gold/15'
-                            : 'border-edge text-muted hover:text-foreground bg-field'
-                        )}
-                      >
-                        <Shield size={11} strokeWidth={2.4} />
-                        {userConfig.is_admin ? t('userList.admin') : t('userList.user')}
-                      </span>
-                    )}
+                    {/* Meta + single ID — spans full card width on phone so ID is readable */}
+                    <span className="col-span-5 col-start-1 row-start-2 mt-1.5 flex min-w-0 items-center gap-1 truncate font-mono text-[11px] text-muted sm:col-span-1 sm:col-start-3 sm:row-start-2 sm:mt-0 sm:self-start">
+                      {userConfig.enabled && botHandle ? (
+                        <>
+                          <BotRouteMeta handle={botHandle} available={userConfig.bot_available} className="font-sans" />
+                          <span className="min-w-0 truncate">{t('userList.botRouteMetaSuffix', { id: u.userId })}</span>
+                        </>
+                      ) : (
+                        `${metaPrefix} · ${u.userId}`
+                      )}
+                    </span>
 
-                    {saving && (
-                      <Loader2 size={14} className="shrink-0 animate-spin text-muted" aria-label={t('common.saving')} />
-                    )}
+                    {/* Admin badge + saving indicator */}
+                    <span className="col-start-4 row-start-1 flex shrink-0 items-center gap-2 sm:row-span-2">
+                      {isBot ? (
+                        <span className="inline-flex shrink-0 items-center rounded-full border border-edge px-2 py-0.5 text-[11px] font-semibold text-muted bg-field">
+                          {t('userList.bot')}
+                        </span>
+                      ) : (
+                        <span
+                          role="button"
+                          tabIndex={canManageAccessMembers ? 0 : -1}
+                          aria-disabled={!canManageAccessMembers}
+                          aria-pressed={userConfig.is_admin}
+                          onClick={(e) => { e.stopPropagation(); toggleAdmin(); }}
+                          onKeyDown={(e) => {
+                            if (e.key === ' ' || e.key === 'Enter') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              toggleAdmin();
+                            }
+                          }}
+                          title={userConfig.is_admin
+                            ? t('userList.demoteAdminTitle')
+                            : t('userList.promoteAdminTitle')}
+                          className={clsx(
+                            'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors',
+                            userConfig.is_admin
+                              ? 'border-gold/40 bg-gold/10 font-bold text-gold-ink hover:bg-gold/15'
+                              : 'border-edge text-muted hover:text-foreground bg-field'
+                          )}
+                        >
+                          <Shield size={11} strokeWidth={2.4} />
+                          {userConfig.is_admin ? t('userList.admin') : t('userList.user')}
+                        </span>
+                      )}
+
+                      {saving && (
+                        <Loader2 size={14} className="shrink-0 animate-spin text-muted" aria-label={t('common.saving')} />
+                      )}
+                    </span>
 
                     {/* Chevron */}
-                    {expanded ? (
-                      <ChevronUp size={18} className="shrink-0 text-muted" />
-                    ) : (
-                      <ChevronDown size={18} className="shrink-0 text-muted" />
-                    )}
+                    <span className="col-start-5 row-start-1 shrink-0 text-muted sm:row-span-2">
+                      {expanded ? <ChevronUp size={18} /> : <ChevronDown size={18} />}
+                    </span>
                   </div>
 
-                  {/* Expanded body — Remark field + RoutingConfigPanel shared with /groups, no @mention toggle (ui/design: settings/direct-messages/expanded) */}
+                  {/* Expanded body — Remark field (gated on backend partial-update flag) + RoutingConfigPanel (ui/design: settings/direct-messages/expanded) */}
                   {expanded && (
                     <>
-                      <RemarkField
-                        realName={realName}
-                        rawDisplayName={userConfig.display_name || ''}
-                        isCustom={Boolean(userConfig.display_name_custom)}
-                        fallbackTitle={fallbackTitle}
-                        disabled={!canManageAccessMembers}
-                        onSave={(nextName) => { void saveRemark(u.platform, u.userId, nextName); }}
-                      />
+                      {typeof userConfig.display_name_custom === 'boolean' && (
+                        <RemarkField
+                          realName={realName}
+                          rawDisplayName={userConfig.display_name || ''}
+                          isCustom={userConfig.display_name_custom}
+                          fallbackTitle={fallbackTitle}
+                          disabled={!canManageAccessMembers}
+                          onSave={(nextName) => { void saveRemark(u.platform, u.userId, nextName); }}
+                        />
+                      )}
                       <RoutingConfigPanel
                         value={userConfig}
                         onChange={(patch) => updateRow(patch)}
@@ -1223,7 +1255,7 @@ export const UserList: React.FC = () => {
                         availableMessageTypes={availableMessageTypes(u.platform)}
                         showRequireMention={false}
                         scopeKind="user"
-                        dmUser={{ name: displayName, isAdmin: userConfig.is_admin }}
+                        dmUser={{ name: realName ?? t('userList.dmSubjectUnnamed'), isAdmin: userConfig.is_admin }}
                         saving={saving}
                         routeNotice={newSessionRows[u.key] ? t('channelList.newSessionHint') : null}
                         footerActions={

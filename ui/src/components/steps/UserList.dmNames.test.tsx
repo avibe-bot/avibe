@@ -222,23 +222,30 @@ describe('UserList DM title precedence, avatar, subtitle and search', () => {
     expect(screen.getByText('Feishu DM')).toBeTruthy();
   });
 
-  it('disambiguates 2+ unnamed users on the same platform stably without putting raw IDs in titles', async () => {
-    mockPlatforms({
-      wechat: {
-        'o9cq800xSecond@im.wechat': makeUser('WeChat User', { bound_at: '2026-12-09T08:00:00.000Z' }),
-        'o9cq800wFirst@im.wechat': makeUser('', { bound_at: '2026-12-05T08:00:00.000Z' }),
-      },
-    });
+  it('disambiguates 2+ unnamed users on the same platform stably and sorts ordinals numerically without raw IDs in titles', async () => {
+    const wechatUsers: Record<string, TestUser> = {};
+    for (let i = 1; i <= 10; i++) {
+      const padded = String(i).padStart(2, '0');
+      wechatUsers[`o9cq800wUser${padded}@im.wechat`] = makeUser(i === 2 ? 'WeChat User' : '', {
+        bound_at: `2026-12-${padded}T08:00:00.000Z`,
+      });
+    }
+    mockPlatforms({ wechat: wechatUsers });
 
     renderUserList({ lang: 'zh' });
     expect(await screen.findByText('微信私聊 · 1')).toBeTruthy();
     expect(screen.getByText('微信私聊 · 2')).toBeTruthy();
+    expect(screen.getByText('微信私聊 · 10')).toBeTruthy();
+
+    // Numeric order: 微信私聊 · 2 appears before 微信私聊 · 10.
+    const titles = screen.getAllByText(/^微信私聊 · \d+$/).map((el) => el.textContent);
+    expect(titles.indexOf('微信私聊 · 2')).toBeLessThan(titles.indexOf('微信私聊 · 10'));
 
     // First bound user gets ordinal 1; raw ID appears only once (in subtitle), never in the bold title.
     const row1 = screen.getByText('微信私聊 · 1').closest('.rounded-xl') as HTMLElement;
     const row2 = screen.getByText('微信私聊 · 2').closest('.rounded-xl') as HTMLElement;
-    expect(within(row1).getAllByText(/o9cq800wFirst@im\.wechat/)).toHaveLength(1);
-    expect(within(row2).getAllByText(/o9cq800xSecond@im\.wechat/)).toHaveLength(1);
+    expect(within(row1).getAllByText(/o9cq800wUser01@im\.wechat/)).toHaveLength(1);
+    expect(within(row2).getAllByText(/o9cq800wUser02@im\.wechat/)).toHaveLength(1);
   });
 
   it('renders initials for named users, a User icon (never ID slices) for unnamed users, and shows each ID once in the subtitle', async () => {
@@ -272,30 +279,38 @@ describe('UserList DM title precedence, avatar, subtitle and search', () => {
     expect(within(larkCard).getAllByText(/ou_158856a9bc/)).toHaveLength(1);
   });
 
-  it('passes the resolved fallback title (not raw ID) as dmUser.name to RoutingConfigPanel', async () => {
+  it('passes a neutral unnamed subject (not fallback title or raw ID) as dmUser.name to RoutingConfigPanel', async () => {
     mockPlatforms({
       wechat: { 'o9cq800wPaRTvvjcyu2rceLrVCpg@im.wechat': makeUser('') },
     });
 
-    renderUserList({ lang: 'zh' });
+    const { unmount } = renderUserList({ lang: 'zh' });
     await userEvent.click(await screen.findByText('微信私聊'));
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
-      screen.getByText('微信私聊 的私聊会进奶酪包的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。'),
+      screen.getByText('这位用户 的私聊会进奶酪包的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。'),
+    ).toBeTruthy();
+    unmount();
+
+    renderUserList({ lang: 'en' });
+    await userEvent.click(await screen.findByText('WeChat DM'));
+    await userEvent.click(screen.getByRole('button', { name: 'About this binding' }));
+    expect(
+      screen.getByText("Direct messages from this user go into the same conversation you have with 奶酪包; it will help this user, but it won't use your credentials for them or repeat what you said elsewhere."),
     ).toBeTruthy();
   });
 
-  it('matches real name, platform fallback text, and raw ID in search', async () => {
+  it('matches real name, unnamed fallback text, and raw ID in search without matching fallback text for named users', async () => {
     mockPlatforms({
       slack: { U0E0FM3QT: makeUser('Alex Liu') },
       wechat: { 'o9cq800wPaRTvvjcyu2rceLrVCpg@im.wechat': makeUser('') },
     });
 
     renderUserList({ lang: 'zh' });
-    await screen.findByText('Alex Liu');
+    await screen.findByText('微信私聊');
     const search = screen.getByPlaceholderText('搜索用户…');
 
-    await userEvent.type(search, '微信私聊');
+    await userEvent.type(search, '私聊');
     expect(screen.getByText('微信私聊')).toBeTruthy();
     expect(screen.queryByText('Alex Liu')).toBeNull();
 
@@ -330,11 +345,15 @@ describe('UserList remark field', () => {
     const input = screen.getByLabelText('备注名') as HTMLInputElement;
     expect(input.placeholder).toBe('微信私聊');
     expect(input.value).toBe('');
-    expect(screen.getByText('暂无平台名称，留空显示「微信私聊」')).toBeTruthy();
+    expect(input.maxLength).toBe(80);
+    const describedById = input.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    expect(document.getElementById(describedById!)?.textContent).toBe('平台没有提供名称');
 
     await userEvent.type(input, '老板微信');
-    // IME composition Enter must not submit early.
+    // IME composition Enter (standard isComposing AND WebKit keyCode 229) must not submit early.
     fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, isComposing: false });
     expect(api.saveUsers).not.toHaveBeenCalled();
 
     // Real Enter saves once; subsequent blur must not fire a second POST.
@@ -399,8 +418,8 @@ describe('UserList remark field', () => {
     expect(input.value).toBe('产品老刘');
     expect(screen.getByText('已自定义')).toBeTruthy();
 
-    // Reset button clears the custom remark and restores the platform name from server response.
-    await userEvent.click(screen.getByRole('button', { name: '恢复默认' }));
+    // Clear remark button clears the custom remark and reconciles server response.
+    await userEvent.click(screen.getByRole('button', { name: '清除备注' }));
     await waitFor(() => expect(api.saveUsers).toHaveBeenCalledTimes(1));
     expect(api.saveUsers).toHaveBeenCalledWith(
       { users: { U0E0FM3QT: { display_name: '' } } },
@@ -454,8 +473,58 @@ describe('UserList remark field', () => {
     expect(within(remarkSection).getByText('只有所有者能改')).toBeTruthy();
     expect(remarkSection.querySelector('svg.lucide-lock')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '清空备注名' })).toBeNull();
-    expect(screen.queryByRole('button', { name: '恢复默认' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清除备注' })).toBeNull();
     expect(api.saveUsers).not.toHaveBeenCalled();
+  });
+
+  it('gates remark editing off when the backend omits display_name_custom', async () => {
+    const legacyUser = makeUser('Alex Liu');
+    delete legacyUser.display_name_custom;
+    mockPlatforms({ slack: { U0E0FM3QT: legacyUser } });
+
+    renderUserList({ lang: 'zh' });
+    await userEvent.click(await screen.findByText('Alex Liu'));
+    expect(screen.queryByLabelText('备注名')).toBeNull();
+  });
+
+  it('preserves a completed remark edit when an older settings patch resolves afterward', async () => {
+    const userId = 'o9cq800wPaRTvvjcyu2rceLrVCpg@im.wechat';
+    const initial = makeUser('', { enabled: true });
+    mockPlatforms({ wechat: { [userId]: initial } });
+
+    const slowPatch = deferred<object>();
+    api.patchScopeSettings.mockReturnValueOnce(slowPatch.promise);
+    api.saveUsers.mockResolvedValueOnce({
+      ok: true,
+      users: { [userId]: makeUser('老板微信', { display_name_custom: true, enabled: false }) },
+    });
+
+    renderUserList({ lang: 'zh' });
+    await userEvent.click(await screen.findByText('微信私聊'));
+    // Show disabled so toggling enabled keeps the row visible.
+    await userEvent.click(screen.getByText('显示已停用'));
+
+    // Start a slow enabled toggle (captures pre-remark display_name '').
+    const card = screen.getByText('微信私聊').closest('.rounded-xl') as HTMLElement;
+    await userEvent.click(within(card).getByRole('switch'));
+    expect(api.patchScopeSettings).toHaveBeenCalledTimes(1);
+
+    // Save a remark while patchScopeSettings is still in flight; remark completes first.
+    const input = screen.getByLabelText('备注名') as HTMLInputElement;
+    await userEvent.type(input, '老板微信{Enter}');
+    await waitFor(() => expect(api.saveUsers).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('老板微信')).toBeTruthy();
+
+    // Now the older patchScopeSettings returns with stale empty display_name.
+    slowPatch.resolve({
+      ok: true,
+      settings: { ...initial, enabled: false, display_name: '', display_name_custom: false },
+    });
+
+    // Completed remark must remain intact.
+    await waitFor(() => expect(screen.queryByLabelText('保存中…')).toBeNull());
+    expect(screen.getByText('老板微信')).toBeTruthy();
+    expect(input.value).toBe('老板微信');
   });
 
   it('rolls back optimistic update and shows an error toast when saveUsers fails', async () => {

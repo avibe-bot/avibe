@@ -5954,13 +5954,13 @@
       "other": "{{platform}} 私聊",
       "indexed": "{{label}} · {{index}}"
     },
+    "dmSubjectUnnamed": "这位用户",
     "remarkLabel": "备注名",
     "remarkHintPlatform": "当前使用平台名称",
-    "remarkHintFallback": "暂无平台名称，留空显示「{{fallback}}」",
+    "remarkHintFallback": "平台没有提供名称",
     "remarkHintCustom": "已自定义",
-    "remarkReset": "恢复默认",
+    "remarkReset": "清除备注",
     "remarkClear": "清空备注名",
-    "remarkOwnerOnly": "只有所有者能改",
     "remarkSaveFailed": "保存备注名失败"
   },
   "bindCode": {
