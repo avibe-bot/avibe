@@ -846,9 +846,14 @@ describe('voice capture audio context', () => {
     expect(contexts.every((context) => context.state === 'closed')).toBe(true);
   });
 
-  it('rebuilds a prewarmed context that lived through a hidden page, though it reports running', async () => {
+  it('rebuilds a prewarmed context that lived through a hidden page on iOS, though it reports running', async () => {
     // On iOS the app's audio stops in the background; the context comes back `running` and
     // renders nothing (owner's iPhone, 2026-11-04: zero frames on every take after a trip away).
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
     const page = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState });
     vi.stubGlobal('document', page);
     vi.stubGlobal('window', new EventTarget());
@@ -872,6 +877,52 @@ describe('voice capture audio context', () => {
     expect(before.createMediaStreamSource).not.toHaveBeenCalled();
     expect(contexts.at(-1)).not.toBe(before);
     expect(contexts.at(-1)!.createMediaStreamSource).toHaveBeenCalledWith(stream);
+  });
+
+  it('reuses a prewarmed context across hidden/visible on non-iOS desktop without recompiling the worklet, while still dropping if interrupted or closed', async () => {
+    vi.stubGlobal('navigator', {
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      platform: 'MacIntel',
+      maxTouchPoints: 0,
+    });
+    const page = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState });
+    vi.stubGlobal('document', page);
+    vi.stubGlobal('window', new EventTarget());
+    vi.resetModules();
+    const voice = await import('./voiceRecording');
+    await voice.prewarmVoiceCapture();
+    const before = contexts.at(-1)!;
+    expect(before.audioWorklet.addModule).toHaveBeenCalledTimes(1);
+
+    page.visibilityState = 'hidden';
+    page.dispatchEvent(new Event('visibilitychange'));
+    page.visibilityState = 'visible';
+    page.dispatchEvent(new Event('visibilitychange'));
+
+    await voice.prewarmVoiceCapture();
+    const { stream } = microphone();
+    const pipeline = new voice.VoiceRecordingPipeline({ stream, segmentMs: 1000, onSegment: vi.fn(), onStopped: vi.fn() });
+    pipelines.push(pipeline);
+    await expect(pipeline.start()).resolves.toBe(true);
+
+    expect(before.close).not.toHaveBeenCalled();
+    expect(before.audioWorklet.addModule).toHaveBeenCalledTimes(1);
+    expect(before.createMediaStreamSource).toHaveBeenCalledWith(stream);
+    expect(contexts).toHaveLength(1);
+    pipeline.abort();
+
+    // Still drops and rebuilds if the context enters interrupted or closed state.
+    before.state = 'interrupted';
+    await voice.prewarmVoiceCapture();
+    expect(before.close).toHaveBeenCalledTimes(1);
+    const second = contexts.at(-1)!;
+    expect(second).not.toBe(before);
+    expect(second.audioWorklet.addModule).toHaveBeenCalledTimes(1);
+
+    second.state = 'closed';
+    await voice.prewarmVoiceCapture();
+    expect(contexts.at(-1)).not.toBe(second);
+    expect(contexts).toHaveLength(3);
   });
 
   it('rebuilds a take whose graph delivers no frames on its microphone, within the take', async () => {
@@ -1263,7 +1314,12 @@ describe('voice capture audio context', () => {
       expect(traces()[0]).toMatchObject({ captureClass: 'muted', trackEvents: [['mute', expect.any(Number)], ['unmute', expect.any(Number)]] });
     });
 
-    it('names why a prewarmed context was not used: it lived through a hidden page', async () => {
+    it('names why a prewarmed context was not used on iOS: it lived through a hidden page', async () => {
+      vi.stubGlobal('navigator', {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+        platform: 'iPhone',
+        maxTouchPoints: 5,
+      });
       const page = Object.assign(new EventTarget(), { visibilityState: 'visible' as DocumentVisibilityState });
       vi.stubGlobal('document', page);
       vi.stubGlobal('window', new EventTarget());
@@ -1291,8 +1347,8 @@ describe('voice PCM worklet', () => {
   it('delivers PCM before a full file segment has accumulated', () => {
     const oneMinute = 60 * 16_000;
 
-    expect(voicePcmDeliverySamples(16_000, oneMinute)).toBe(4_000);
-    expect(voicePcmDeliverySamples(16_000, 2_000)).toBe(2_000);
+    expect(voicePcmDeliverySamples(16_000, oneMinute)).toBe(1_600);
+    expect(voicePcmDeliverySamples(16_000, 1_000)).toBe(1_000);
   });
 
   it('loads and emits bounded downsampled buffers on the rendering thread', () => {

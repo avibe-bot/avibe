@@ -77,6 +77,32 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let listenersBound = false;
 // Bumped when the held token is dropped, so a mint already on its way is not kept.
 let generation = 0;
+const preconnectedLinks = new Map<string, HTMLLinkElement>();
+
+const preconnectCloudOrigin = (baseUrl: string): void => {
+  if (typeof document === 'undefined' || !document.head) return;
+  let origin: string;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+    origin = parsed.origin;
+  } catch {
+    return;
+  }
+  const cached = preconnectedLinks.get(origin);
+  if (cached?.isConnected && cached.parentNode === document.head) return;
+  for (const node of document.head.querySelectorAll<HTMLLinkElement>('link[rel="preconnect"]')) {
+    if (node.getAttribute('href') === origin) {
+      preconnectedLinks.set(origin, node);
+      return;
+    }
+  }
+  const link = document.createElement('link');
+  link.rel = 'preconnect';
+  link.href = origin;
+  document.head.appendChild(link);
+  preconnectedLinks.set(origin, link);
+};
 
 
 const isFresh = (token: CloudToken | null): token is CloudToken =>
@@ -156,6 +182,7 @@ const mint = (): Promise<CloudToken | null> => {
           ? data.capabilities.filter((value): value is string => typeof value === 'string')
           : [],
       };
+      preconnectCloudOrigin(current.baseUrl);
       scheduleRefresh(current);
       bindActivityListeners();
       return current;

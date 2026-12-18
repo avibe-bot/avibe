@@ -260,5 +260,78 @@ describe('avibeFetch', () => {
     expect(opened).toEqual(['avibe-asr-v1.refused', 'avibe-asr-v1.fresh']);
     expect(apiFetch).toHaveBeenCalledTimes(2);
   });
+
+  it('injects a single preconnect link per cloud origin on mint and deduplicates across refreshes', async () => {
+    type FakeLink = {
+      rel: string;
+      href: string;
+      isConnected: boolean;
+      parentNode: unknown;
+      getAttribute: (name: string) => string | null;
+    };
+    const links: FakeLink[] = [];
+    const head = {
+      appendChild: vi.fn((node: FakeLink) => {
+        node.isConnected = true;
+        node.parentNode = head;
+        links.push(node);
+        return node;
+      }),
+      querySelectorAll: vi.fn((selector: string) => (
+        selector === 'link[rel="preconnect"]'
+          ? links.filter((link) => link.isConnected && link.rel === 'preconnect')
+          : []
+      )),
+    };
+    vi.stubGlobal('document', {
+      head,
+      createElement: vi.fn((tag: string): FakeLink => {
+        expect(tag).toBe('link');
+        const el: FakeLink = {
+          rel: '',
+          href: '',
+          isConnected: false,
+          parentNode: null,
+          getAttribute: (name: string) => (name === 'href' ? el.href : name === 'rel' ? el.rel : null),
+        };
+        return el;
+      }),
+    });
+
+    const { apiFetch, avibeFetch, forgetCloudToken } = await loadModules();
+    apiFetch.mockReset();
+    apiFetch
+      .mockResolvedValueOnce(Response.json({
+        token: 'tok-1',
+        base_url: 'https://cloud.example.test/prefix',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      }))
+      .mockResolvedValueOnce(Response.json({
+        token: 'tok-2',
+        base_url: 'https://cloud.example.test/other',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      }))
+      .mockResolvedValueOnce(Response.json({
+        token: 'tok-3',
+        base_url: 'https://cloud.example.test',
+        expires_at: Math.floor(Date.now() / 1000) + 3600,
+      }));
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ text: 'ok' }))
+      .mockResolvedValueOnce(Response.json({ text: 'ok-2' })));
+
+    await avibeFetch('/api/cloud/audio/transcriptions');
+    expect(links).toHaveLength(1);
+    expect(links[0]).toMatchObject({ rel: 'preconnect', href: 'https://cloud.example.test' });
+
+    // If the link is removed from document.head, a subsequent mint cleanly re-adds it.
+    links[0].isConnected = false;
+    links[0].parentNode = null;
+    forgetCloudToken();
+    await avibeFetch('/api/cloud/audio/transcriptions');
+    expect(links.filter((link) => link.isConnected)).toHaveLength(1);
+    expect(head.appendChild).toHaveBeenCalledTimes(2);
+  });
 });
 

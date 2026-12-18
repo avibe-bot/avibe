@@ -1,15 +1,25 @@
 /* @vitest-environment jsdom */
 
+import { useEffect } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
+import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import { UnsavedChangesContext } from '../../../context/unsavedChangesContext';
 import type { Bot } from '../../../lib/bots';
+import { capabilitiesFor } from '../../../lib/testing/instanceRoleCapabilities';
+import { BotHoldProvider } from './BotHold';
+import { useBotHold } from './BotHoldContext';
 import { BotStrip } from './BotStrip';
 
-const api = vi.hoisted(() => ({ removeBot: vi.fn(), listInbox: vi.fn() }));
+const api = vi.hoisted(() => ({
+  removeBot: vi.fn(),
+  listInbox: vi.fn(),
+  listSessionMessages: vi.fn(),
+  sendSessionMessage: vi.fn(),
+}));
 const showToast = vi.hoisted(() => vi.fn());
 
 vi.mock('../../../context/ApiContext', async () => {
@@ -413,5 +423,83 @@ describe('BotStrip', () => {
     expect(screen.getByTestId('path').textContent).toBe('/chat/ses_cso');
     fireEvent.click(screen.getByRole('button', { name: 'bots.addLabel' }));
     expect(value.openProfile).toHaveBeenCalledWith({ kind: 'create' });
+  });
+
+  it('renders PressRing with CSS animation and zero per-frame re-renders across BotHoldProvider and BotStrip during pressing', async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/api/asr/status')) {
+        return new Response(JSON.stringify({ available: true, consent: 'granted' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+    api.listSessionMessages.mockResolvedValue({
+      messages: [
+        { author: 'user', type: 'user', text: 'hello', content: {} },
+        { author: 'agent', type: 'result', text: 'hi there', content: {} },
+      ],
+      next_after_id: null,
+    });
+    let consumerRenders = 0;
+    const StripWithCounter = () => {
+      useBotHold();
+      useEffect(() => {
+        consumerRenders += 1;
+      });
+      return <BotStrip unreadBySession={{}} />;
+    };
+    try {
+      const { container } = render(
+        <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: capabilitiesFor('owner') }}
+          >
+            <BotsContext.Provider value={state()}>
+              <MemoryRouter>
+                <BotHoldProvider>
+                  <StripWithCounter />
+                </BotHoldProvider>
+              </MemoryRouter>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </UnsavedChangesContext.Provider>,
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const csoButton = container.querySelector<HTMLButtonElement>('[data-bot-hold-anchor="cso"]')!;
+      expect(csoButton).toBeTruthy();
+
+      fireEvent.pointerDown(csoButton, { button: 0, pointerId: 1, pointerType: 'mouse', clientX: 20, clientY: 20 });
+      await act(async () => { vi.advanceTimersByTime(50); });
+      expect(container.querySelector('.voice-press-ring-fill')).toBeNull();
+      expect(api.listSessionMessages).not.toHaveBeenCalled();
+
+      // At ringDelayMs (100 ms): CSS-animated PressRing mounts and context prefetch starts once.
+      await act(async () => { vi.advanceTimersByTime(50); });
+      const ringCircle = container.querySelector<SVGCircleElement>('.voice-press-ring-fill');
+      expect(ringCircle).not.toBeNull();
+      expect(ringCircle!.style.getPropertyValue('--voice-press-ring-duration')).toBe('250ms');
+      expect(api.listSessionMessages).toHaveBeenCalledTimes(1);
+      expect(api.listSessionMessages).toHaveBeenCalledWith('ses_cso', expect.objectContaining({ tail: true, cache: false }));
+
+      // Throughout the remaining 240 ms of the 250 ms ring fill: zero BotStrip re-renders.
+      const rendersAtRingStart = consumerRenders;
+      for (let frame = 0; frame < 15; frame += 1) {
+        await act(async () => { vi.advanceTimersByTime(16); });
+      }
+      expect(consumerRenders).toBe(rendersAtRingStart);
+
+      fireEvent.pointerUp(window, { pointerId: 1, clientX: 20, clientY: 20 });
+    } finally {
+      fetchSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

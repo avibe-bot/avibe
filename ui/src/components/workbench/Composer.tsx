@@ -2792,6 +2792,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       phase={hold.phase}
       pointer={holdPointer}
       progress={hold.progress}
+      ringDurationMs={hold.ringDurationMs}
       point={holdPoint}
       over={hold.over}
       seconds={hold.seconds}

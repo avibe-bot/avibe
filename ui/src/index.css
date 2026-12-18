@@ -2189,6 +2189,10 @@ pre,
 @keyframes voice-avatar-breathe {
   50% { box-shadow: 0 0 0 3px var(--mint), var(--shadow-glow-md-mint); }
 }
+@keyframes voice-press-ring {
+  from { stroke-dashoffset: var(--voice-press-ring-circumference); }
+  to { stroke-dashoffset: 0; }
+}
 .voice-edge-live {
   box-shadow:
     inset 0 0 0 2px color-mix(in srgb, var(--mint) 55%, transparent),
@@ -2219,6 +2223,9 @@ pre,
 .voice-avatar-breathe {
   animation: voice-avatar-breathe 2.2s ease-in-out infinite;
 }
+.voice-press-ring-fill {
+  animation: voice-press-ring var(--voice-press-ring-duration, 250ms) linear both;
+}
 @media (prefers-reduced-motion: reduce) {
   .voice-edge-live,
   .voice-edge-warn,
@@ -2228,6 +2235,10 @@ pre,
   .voice-box-breathe,
   .voice-avatar-breathe {
     animation: none !important;
+  }
+  .voice-press-ring-fill {
+    animation: none !important;
+    stroke-dashoffset: 0 !important;
   }
 }
 .bot-strip-scroller {

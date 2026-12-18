@@ -1,4 +1,4 @@
-import { Suspense, useEffect } from 'react';
+import { Suspense, useEffect, type CSSProperties } from 'react';
 import { CloudOff, Loader2, Mic, MicOff, Undo2 } from 'lucide-react';
 import clsx from 'clsx';
 import { Trans, useTranslation } from 'react-i18next';
@@ -19,10 +19,10 @@ import {
 } from './useHoldToTalk';
 import { VoiceClose, VoiceHalo, type VoiceTarget } from './VoicePrimitives';
 
-const LazyComposerHoldActiveCard = preloadableLazy(() =>
+export const LazyComposerHoldActiveCard = preloadableLazy(() =>
   import('./ComposerHoldActiveCard').then((m) => m.ComposerHoldActiveCard),
 );
-const LazyComposerHoldActiveSurface = preloadableLazy(() =>
+export const LazyComposerHoldActiveSurface = preloadableLazy(() =>
   import('./ComposerHoldActiveSurface').then((m) => m.ComposerHoldActiveSurface),
 );
 const LazyPendingVoiceTakes = preloadableLazy(() =>
@@ -39,6 +39,8 @@ export type ComposerHoldView = Pick<
   ReturnType<typeof useHoldToTalk>,
   'phase' | 'interruptReason' | 'text' | 'stash' | 'seconds' | 'progress' | 'outcome' | 'canRetry' | 'sendInterrupted' | 'retry' | 'discard' | 'dismiss'
 > & {
+  /** Remaining ms for the CSS-driven press ring animation, or null when static. */
+  ringDurationMs?: number | null;
   /** Which target the pointer is over while holding. */
   over?: HoldOver;
   /** What a settling take is finishing for (`send` or `edit`). */
@@ -276,6 +278,7 @@ export function ComposerHoldSurface({
   phase,
   pointer,
   progress,
+  ringDurationMs,
   point,
   over = 'home',
   seconds = 0,
@@ -287,6 +290,8 @@ export function ComposerHoldSurface({
   phase: ComposerHoldView['phase'];
   pointer: HoldPointer;
   progress: number;
+  /** Remaining ms for the CSS-driven press ring animation, or null when static. */
+  ringDurationMs?: number | null;
   /** Where the press is, in the box's own coordinates (the ring sits there). */
   point: { x: number; y: number } | null;
   over?: HoldOver;
@@ -310,7 +315,7 @@ export function ComposerHoldSurface({
           <span className="absolute bottom-full mb-4 whitespace-nowrap rounded-full border border-edge bg-popover px-2.5 py-1 text-xs font-semibold text-foreground shadow-elevation-2">
             {t('voice.composer.keepHolding')}
           </span>
-          <PressRing progress={progress} />
+          <PressRing progress={progress} durationMs={ringDurationMs} />
         </span>
       </div>
     );
@@ -346,10 +351,14 @@ export function ComposerHoldSurface({
 }
 
 /** The ring a mouse press fills, from the gesture's ring delay to its hold. */
-export function PressRing({ progress }: { progress: number }) {
+export function PressRing({ progress, durationMs }: { progress: number; durationMs?: number | null }) {
   const circumference = 2 * Math.PI * 15;
+  const animated = durationMs != null && durationMs > 0 && progress < 1;
   return (
-    <span className="relative grid size-9 place-items-center rounded-full bg-surface shadow-glow-sm-mint">
+    <span
+      className="relative grid size-9 place-items-center rounded-full bg-surface shadow-glow-sm-mint"
+      style={{ contain: 'layout style' }}
+    >
       <svg viewBox="0 0 36 36" className="absolute inset-0 size-9 -rotate-90" aria-hidden="true">
         <circle cx="18" cy="18" r="15" fill="none" strokeWidth="3" className="stroke-border-strong" />
         <circle
@@ -359,8 +368,12 @@ export function PressRing({ progress }: { progress: number }) {
           fill="none"
           strokeWidth="3"
           strokeLinecap="round"
-          className="stroke-mint"
-          strokeDasharray={`${circumference * Math.min(1, Math.max(0, progress))} ${circumference}`}
+          className={animated ? 'stroke-mint voice-press-ring-fill' : 'stroke-mint'}
+          strokeDasharray={animated ? circumference : `${circumference * Math.min(1, Math.max(0, progress))} ${circumference}`}
+          style={animated ? ({
+            '--voice-press-ring-circumference': String(circumference),
+            '--voice-press-ring-duration': `${durationMs}ms`,
+          } as CSSProperties) : undefined}
         />
       </svg>
       <Mic className="size-4 text-mint-ink" />

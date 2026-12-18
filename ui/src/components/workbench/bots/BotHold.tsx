@@ -5,8 +5,12 @@ import { useApi } from '../../../context/ApiContext';
 import { useBotOrderHold, useBots } from '../../../context/BotsContext';
 import { useInstanceAuthorization } from '../../../context/InstanceAuthorizationContext';
 import { botSessionPath, type BotAvatar as BotAvatarSpec } from '@/lib/bots';
+import { whenIdle } from '@/lib/chatPrefetch';
+import { hasNativeVoiceCapture } from '@/lib/native';
 import { preloadableLazy } from '@/lib/preloadableLazy';
-import { loadVoiceContext } from '@/lib/voiceContext';
+import { voiceConsentForPress } from '@/lib/voiceConsent';
+import { loadVoiceContext, type VoiceContext } from '@/lib/voiceContext';
+import { getLoadedVoiceRuntime, loadVoiceRuntime } from '@/lib/voiceRuntimeLoader';
 import { ErrorBoundary } from '../../ui/error-boundary';
 import type { HoldPointer } from '../../voice/ComposerHold';
 import { MainBotVoiceToast, type HoldView } from '../../voice/MainBotVoice';
@@ -36,6 +40,7 @@ const sameHeld = (a: HeldBot | null, b: HeldBot | null) =>
     && a.handle === b.handle
     && a.phase === b.phase
     && a.progress === b.progress
+    && a.ringDurationMs === b.ringDurationMs
     && a.pointer === b.pointer
     && a.over === b.over);
 
@@ -100,6 +105,8 @@ function ActiveBotHold({
   const tapRef = useRef<(() => void) | null>(null);
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingFocusRef = useRef(false);
+  const availableRef = useRef<boolean | null>(null);
+  const prefetchedContextRef = useRef<{ sessionId: string; promise: Promise<VoiceContext> } | null>(null);
   const hold = useHoldToTalk({
     send: async (text, metadata) => {
       const bot = botForHandle(targetRef.current?.handle);
@@ -108,6 +115,15 @@ function ActiveBotHold({
       return true;
     },
     onTap: () => tapRef.current?.(),
+    onRingStart: () => {
+      if (availableRef.current === false || voiceConsentForPress() !== 'granted') return;
+      const bot = botForHandle(targetRef.current?.handle);
+      if (!bot) return;
+      if (prefetchedContextRef.current?.sessionId === bot.session_id) return;
+      const promise = loadVoiceContext(api.listSessionMessages, bot.session_id);
+      void promise.catch(() => undefined);
+      prefetchedContextRef.current = { sessionId: bot.session_id, promise };
+    },
     arcAnchor: () => (targetRef.current ? findAnchor(targetRef.current.handle)?.avatar ?? null : null),
     inlineEdit: true,
     onEditStart: () => {
@@ -117,7 +133,11 @@ function ActiveBotHold({
     // The held Bot's own conversation: its last reply and what the user last said to it.
     context: () => {
       const bot = botForHandle(targetRef.current?.handle);
-      return bot ? loadVoiceContext(api.listSessionMessages, bot.session_id) : undefined;
+      if (!bot) return undefined;
+      const prefetched = prefetchedContextRef.current;
+      prefetchedContextRef.current = null;
+      if (prefetched?.sessionId === bot.session_id) return prefetched.promise;
+      return loadVoiceContext(api.listSessionMessages, bot.session_id);
     },
     // Kept on the device until sent; if it cannot be, it waits in that Bot's composer.
     keep: () => {
@@ -145,13 +165,42 @@ function ActiveBotHold({
   }, []);
   // A Bot does not move under the avatar being held (D13), nor while its take waits on the reader.
   useBotOrderHold(hold.phase !== 'idle');
+  useEffect(() => {
+    availableRef.current = hold.available;
+  }, [hold.available]);
+
+  // Idle-prewarm AudioContext/AudioWorklet on desktop/Web (no getUserMedia / mic access) so
+  // holding a Bot avatar on Home/Inbox does not cold-compile the worklet on first press.
+  useEffect(() => {
+    if (hold.available !== true || hasNativeVoiceCapture()) return;
+    let cancelled = false;
+    const cancelIdle = whenIdle(() => {
+      if (cancelled) return;
+      const loaded = getLoadedVoiceRuntime();
+      if (loaded) {
+        void loaded.prewarmVoiceCapture().catch(() => undefined);
+      } else {
+        void loadVoiceRuntime().then((runtime) => {
+          if (!cancelled) void runtime.prewarmVoiceCapture().catch(() => undefined);
+        }).catch(() => undefined);
+      }
+    });
+    return () => {
+      cancelled = true;
+      cancelIdle();
+    };
+  }, [hold.available]);
 
   const { bind: gesture, phase, sendLocked } = hold;
+  useEffect(() => {
+    if (phase === 'idle') prefetchedContextRef.current = null;
+  }, [phase]);
   const bind = useCallback((bot: { handle: string }): BotAvatarHold => ({
     onPointerDown: (event, onTap) => {
       // The press a hold may take decides who the take goes to; a press while a take is pending
       // (or with another button) leaves it as it is.
       if (phase === 'idle' && event.button === 0) {
+        prefetchedContextRef.current = null;
         const next: Target = { handle: bot.handle, pointer: event.pointerType === 'mouse' ? 'mouse' : 'touch' };
         targetRef.current = next;
         tapRef.current = onTap;
@@ -185,9 +234,16 @@ function ActiveBotHold({
 
   const nextHeld = useMemo<HeldBot | null>(
     () => (enabled && target && phase !== 'idle'
-      ? { handle: target.handle, phase, progress: hold.progress, pointer: target.pointer, over: hold.over }
+      ? {
+          handle: target.handle,
+          phase,
+          progress: hold.progress,
+          ringDurationMs: hold.ringDurationMs,
+          pointer: target.pointer,
+          over: hold.over,
+        }
       : null),
-    [enabled, target, phase, hold.progress, hold.over],
+    [enabled, target, phase, hold.progress, hold.ringDurationMs, hold.over],
   );
   useEffect(() => {
     onHeld(nextHeld);

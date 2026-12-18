@@ -14,6 +14,7 @@ const { loadVoiceRuntime } = voiceRuntimeLoader;
 import { VoiceTranscriptionError } from '../../lib/voiceTranscription';
 import { MobileBotCenter } from '../MobileChrome';
 import { MOUSE_HOLD_GESTURE, useHoldToTalk, type HoldToTalkOptions } from './useHoldToTalk';
+import { PressRing } from './ComposerHold';
 
 // The hold's whole path (ui/design: mobile/main-bot-voice/*) against a stand-in for the
 // dictation pipeline: what a press becomes, what is sent, and what is kept when a take
@@ -3498,5 +3499,108 @@ describe('plain release within 500 ms converts to a tap', () => {
     } finally {
       loadSpy.mockRestore();
     }
+  });
+
+  it('drives the pressing ring with CSS (zero per-frame React re-renders) and fires onRingStart once at ringDelayMs', async () => {
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
+    const onRingStart = vi.fn();
+    let renders = 0;
+    function CountingHarness() {
+      const value = useHoldToTalk({
+        send,
+        onTap,
+        onRingStart,
+        gesture: (pointerType) => (pointerType === 'mouse' ? MOUSE_HOLD_GESTURE : {}),
+      });
+      useLayoutEffect(() => {
+        renders += 1;
+        probe.current = value;
+      });
+      const { attachSurface, bind } = value;
+      return <button type="button" data-testid="held" ref={attachSurface} {...bind} />;
+    }
+    render(<CountingHarness />);
+    await act(async () => undefined);
+    const el = screen.getByTestId('held');
+
+    // Fast tap (< ringDelayMs): progress stays 0, ringDurationMs stays null, onRingStart never fires.
+    down(el, 500, 'mouse');
+    expect(hold.phase).toBe('pressing');
+    expect(hold.progress).toBe(0);
+    expect(hold.ringDurationMs).toBeNull();
+    await elapse(50);
+    expect(hold.progress).toBe(0);
+    expect(hold.ringDurationMs).toBeNull();
+    expect(onRingStart).not.toHaveBeenCalled();
+    up(el, 500);
+    expect(onTap).toHaveBeenCalledTimes(1);
+    expect(hold.phase).toBe('idle');
+
+    // Full mouse hold (350 ms, ringDelayMs = 100 ms): zero rAF calls, zero per-frame re-renders during the 250 ms fill.
+    rafSpy.mockClear();
+    down(el, 500, 'mouse');
+    expect(hold.phase).toBe('pressing');
+    expect(hold.progress).toBe(0);
+    expect(hold.ringDurationMs).toBeNull();
+
+    await elapse(100);
+    expect(onRingStart).toHaveBeenCalledTimes(1);
+    expect(hold.progress).toBe(0.01);
+    expect(hold.ringDurationMs).toBe(250);
+    const rendersAtRingStart = renders;
+
+    // Step across the entire 250 ms ring-fill window in 16 ms frames: zero additional React renders.
+    for (let step = 0; step < 15; step += 1) {
+      await elapse(16);
+    }
+    expect(renders).toBe(rendersAtRingStart);
+    expect(rafSpy).not.toHaveBeenCalled();
+    expect(hold.progress).toBe(0.01);
+    expect(hold.ringDurationMs).toBe(250);
+
+    // Reaching holdMs (350 ms total) snaps progress to 1 and clears ringDurationMs seamlessly.
+    await elapse(10);
+    await flush();
+    expect(hold.progress).toBe(1);
+    expect(hold.ringDurationMs).toBeNull();
+    up(el, 500);
+    await flush();
+    rafSpy.mockRestore();
+  });
+
+  it('starts the ring immediately on pointerDown when ringDelayMs <= 0', async () => {
+    const onRingStart = vi.fn();
+    const el = await mount({
+      onRingStart,
+      gesture: { holdMs: 250, ringDelayMs: 0 },
+    });
+    down(el, 500, 'mouse');
+    expect(onRingStart).toHaveBeenCalledTimes(1);
+    expect(hold.progress).toBe(0.01);
+    expect(hold.ringDurationMs).toBe(250);
+    up(el, 500);
+    expect(hold.progress).toBe(0);
+    expect(hold.ringDurationMs).toBeNull();
+  });
+
+  it('renders PressRing with CSS animation while filling and static strokeDasharray for snapshots or full ring', () => {
+    const { container, rerender } = render(<PressRing progress={0.01} durationMs={250} />);
+    const wrapper = container.firstElementChild as HTMLElement;
+    expect(wrapper.style.contain).toBe('layout style');
+    const circles = container.querySelectorAll('circle');
+    const fill = circles[1] as SVGCircleElement;
+    expect(fill.getAttribute('class')).toContain('voice-press-ring-fill');
+    expect(fill.style.getPropertyValue('--voice-press-ring-duration')).toBe('250ms');
+    expect(Number(fill.style.getPropertyValue('--voice-press-ring-circumference'))).toBeCloseTo(2 * Math.PI * 15, 5);
+
+    // At holdReached (progress === 1, durationMs === null) or static design frames: no CSS animation class.
+    rerender(<PressRing progress={1} durationMs={null} />);
+    const full = container.querySelectorAll('circle')[1] as SVGCircleElement;
+    expect(full.getAttribute('class')).not.toContain('voice-press-ring-fill');
+
+    rerender(<PressRing progress={0.55} />);
+    const snapshot = container.querySelectorAll('circle')[1] as SVGCircleElement;
+    expect(snapshot.getAttribute('class')).not.toContain('voice-press-ring-fill');
+    expect(snapshot.getAttribute('stroke-dasharray')).toContain(String(2 * Math.PI * 15 * 0.55));
   });
 });
