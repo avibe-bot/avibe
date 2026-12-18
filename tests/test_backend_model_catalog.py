@@ -11,6 +11,20 @@ import pytest
 from vibe import backend_model_catalog
 
 
+@pytest.mark.parametrize("vendor", ["gemini", "custom"])
+def test_google_image_specs_follow_protocol_not_generation(vendor):
+    """MH-HOSTED-001: a new ID inherits native edits, but not a sibling's usage estimate."""
+    ids = ("gemini-2.5-flash-image", "gemini-3-pro-image-preview", "gemini-3.1-flash-image",
+           "models/gemini-next-image-preview", "relay/gemini-future-image")
+    specs = backend_model_catalog.source_image_models(vendor, "google", (*ids, "imagen-next"))
+    assert [spec.id for spec in specs] == [*ids, "imagen-next"]
+    assert all(spec.params == ("images", "n", "size") and spec.size_forms == ("ratio",) for spec in specs[:-1])
+    assert specs[0].tokens_per_image == 1290 and specs[-2].tokens_per_image is None
+    assert specs[-1].params == ("n", "size")
+    compat = backend_model_catalog.source_image_models(vendor, "openai_chat", ids)
+    assert all(spec.params == ("n", "size") for spec in compat)
+
+
 class _FakeResponse:
     def __init__(self, payload: dict, *, headers: dict[str, str] | None = None):
         self.payload = payload

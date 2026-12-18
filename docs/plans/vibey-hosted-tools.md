@@ -787,9 +787,15 @@ every Agent backend and to Vibey through its shell, and it runs as one standalon
   the executor endpoint `POST {base_url}/hosted-tools/{tool}`, which now serves only the search and fetch tools: a turn's
   frozen tool set never contains `image_generate`, so a call naming it is refused. The answer is `{record, execution, images, generation?}`.
 - **Routing contract** (CPA `d2eeed23`, `tests/e2e/test_model_hub_images.py`):
-  - API keys on OpenAI Chat/Responses use a private, per-key OpenAI-compatible images prefix. Native Google
-    keys use the same mechanism at `/v1beta/openai`. These entries flag every listed ID, not route-only targets;
-    chat entries and credential ownership do not change. The reload barrier checks both sets of names.
+  - On the Google protocol, Gemini image models use the Source's existing `gemini-api-key` registration and
+    CPA's native `generateContent` route for generation and edits. The images handler needs catalog image-output
+    metadata that newer IDs may lack. Use `IMAGE` output, inline references and the model's image config directly,
+    not a second attempt after a refusal. Treat this as one output: reject `n > 1` before dispatch rather than
+    asking for multiple candidates or silently billing more requests. Keep the same download and format bounds,
+    ignore thought images and meter Google usage. A native model's 404 applies only to its own URL.
+  - API keys on OpenAI Chat/Responses use a private, per-key OpenAI-compatible images prefix. Google keys keep
+    this route at `/v1beta/openai` for other listed IDs (including Imagen and explicit aliases), never route-only
+    targets. Chat and credential ownership do not change. The reload barrier checks both sets of names.
   - Codex, Antigravity and xAI subscriptions use their native credential registries. The pinned handler recognizes
     the registered GPT Image and Grok Imagine Image IDs and image-output Gemini generateContent models, not
     Imagen on Antigravity. On subscriptions an upstream release also needs engine support. Local admission

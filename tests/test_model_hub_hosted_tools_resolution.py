@@ -412,6 +412,21 @@ def test_subscription_images_require_native_protocol_and_inventory(tmp_path, mon
     assert {item.model_id for item in choices.models} == set(models[:available])
 
 
+@pytest.mark.parametrize(("kind", "protocol", "edits"), [
+    ("api_key", "google", True), ("subscription", "openai_chat", True), ("api_key", "openai_chat", False),
+])
+def test_gemini_edit_inventory_follows_the_selected_source(tmp_path, monkeypatch, kind, protocol, edits):
+    """MH-HOSTED-001: the same model can be served over three different image transports."""
+    monkeypatch.undo()
+    model = "gemini-3.1-flash-image"
+    source = _source("src_gem00001", "gemini", protocol, "chat", kind=kind, listed=(model,))
+    inventory = hosted_tools_module.live_image_inventory(_config(sources=[source]), evidence=_evidence(tmp_path))
+    assert inventory is not None
+    [choice] = inventory.models
+    assert choice.model_id == model and choice.size_forms == ("ratio",)
+    assert choice.params == (("images", "n", "size") if edits else ("n", "size"))
+
+
 def test_an_explicit_alias_skips_refused_sources_at_freeze(tmp_path, monkeypatch):
     """A refused earlier Source cannot shadow the working route or reappear when evidence clears mid-turn."""
     monkeypatch.undo()

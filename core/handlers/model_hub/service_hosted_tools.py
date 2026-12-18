@@ -18,7 +18,7 @@ from config.v2_config import (
 )
 from core.agent_core.messages import HostedCost
 from core.agent_core.tools.hosted import image_model_names
-from vibe.backend_model_catalog import ImageModelSpec, executor_wire_protocol
+from vibe.backend_model_catalog import ImageModelSpec, executor_wire_protocol, native_google_image
 from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
 
@@ -47,6 +47,7 @@ from .hosted_executor import (
     responses_result,
 )
 from .hosted_images import (
+    google_image_request,
     image_request,
     image_result,
     parse_image_call,
@@ -787,10 +788,14 @@ class _ModelHubHostedToolsMixin:
         source = await admitted()
         if source is None:
             return failed(unavailable)
-        # Its reference images become data URLs: megabytes, built off the controller loop.
-        request = ModelHubRequest(await asyncio.to_thread(
-            image_request, call, choice.spec, api_key=source.kind == "api_key",
-        ), protocol="openai_images")
+        google = native_google_image(source.protocol, call.model)
+        if google:
+            request = ModelHubRequest(google_image_request(call), protocol="google_images")
+        else:
+            # Data URLs can be megabytes; build them off the controller loop.
+            request = ModelHubRequest(await asyncio.to_thread(
+                image_request, call, choice.spec, api_key=source.kind == "api_key",
+            ), protocol="openai_images")
         body = bytearray()
 
         async def feed(chunk: bytes) -> None:
@@ -810,7 +815,9 @@ class _ModelHubHostedToolsMixin:
         failed_reason = _executor_failure(outcome, say, refused=called.refused)
         # The bytearray itself goes to the worker: no copy of the answer on the loop.
         # Every images endpoint offered makes one image when the call names no n.
-        result = await asyncio.to_thread(image_result, body, say, asked=call.n or 1) if failed_reason is None else None
+        result = await asyncio.to_thread(
+            image_result, body, say, asked=call.n or 1, google=google,
+        ) if failed_reason is None else None
         execution: dict[str, Any] = {
             "mode": "direct",
             "executor_origin": {"provider": source.vendor, "api": source.protocol, "model": call.model},
@@ -859,12 +866,13 @@ class _ModelHubHostedToolsMixin:
         feature = EvidenceFeature.hosted(IMAGE_TOOL, "call")
         if outcome.http_status in {400, 404} and machine_codes_name_model(outcome):
             refused = [model_id]
-        elif outcome.http_status == 404 and not advertised:
-            # A listed alias might just be a chat model. Its 404 says nothing about other IDs.
+        elif outcome.http_status == 404 and (not advertised or native_google_image(source.protocol, model_id)):
+            # Explicit aliases and model-specific generateContent URLs say nothing about other IDs.
             refused = [model_id]
         elif outcome.http_status == 404:
             specs = await asyncio.to_thread(image_models_of, source)
-            refused = list(dict.fromkeys([model_id, *(spec.id for spec in specs)]))
+            siblings = (spec.id for spec in specs if not native_google_image(source.protocol, spec.id))
+            refused = list(dict.fromkeys([model_id, *siblings]))
         else:
             return
         await self.record_hosted_refusals(
