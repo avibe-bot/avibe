@@ -6284,13 +6284,15 @@ async def test_a_proxied_search_names_the_source_that_refused_it(refused) -> Non
     assert result.hosted.execution.executor_source_id == "src_relayclaude1"
 
 
-async def test_a_search_its_source_refused_names_that_source_through_the_real_gateway(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("primary_vendor", ["xai", "anthropic"], ids=["xai-key", "claude-subscription"])
+async def test_a_search_its_source_refused_names_that_source_through_the_real_gateway(
+    tmp_path, primary_vendor,
+) -> None:
     """MH-HOSTED-VIBEY-004, closed loop at the seam: the gateway holds a current refusal of web search natively on the
     turn's Source, so the hop it resolves says ``refused``; Vibey's proxied search runs on the executor chain and names
     that Source as where it fell back from (``hosted.fallback_from``), by id."""
     import httpx
 
-    from core.handlers.model_hub import hosted_tools as hosted_tools_module
     from core.handlers.model_hub.capability_evidence import EvidenceFeature
     from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
     from core.agent_core.messages import HostedFallback
@@ -6298,17 +6300,18 @@ async def test_a_search_its_source_refused_names_that_source_through_the_real_ga
     from modules.agents.model_hub import ModelHubRuntimeRouter
     from modules.agents.vibey.models import HubModelRouter, selection_from_hop
     from modules.agents.vibey.tools import hosted_tools
-    from tests.test_model_hub_hosted_executor import OPENAI, XAI, _served_by_openai, _sources
+    from tests.test_model_hub_hosted_executor import OPENAI, _served_by_openai, _sources
     from tests.test_model_hub_vibey_consumer import _vibey_service
 
-    monkeypatch.setattr(
-        hosted_tools_module, "source_executor_models",
-        lambda vendor, protocol: ("gpt-6-astra",) if vendor == "openai" else (),
-    )
-    service = _vibey_service(tmp_path, _sources(), handles=[_served_by_openai()])
+    sources = {source.vendor: source for source in _sources()}
+    primary = sources[primary_vendor]
+    if primary_vendor == "anthropic":
+        primary.kind, primary.billing = "subscription", "monthly"
+    service = _vibey_service(tmp_path, [primary, sources["openai"]], handles=[_served_by_openai()])
     service.store.config.hosted_tools["web_search"] = ModelHubHostedToolConfig(enabled=True, executor_order=(OPENAI,))
-    xai = next(source for source in service.store.config.sources if source.id == XAI)
-    await service.record_hosted_refusals(xai, [("grok-4.6", EvidenceFeature.hosted("web_search", "call"), "refused")])
+    await service.record_hosted_refusals(
+        primary, [(primary.models[0].id, EvidenceFeature.hosted("web_search", "call"), "refused")],
+    )
     gateway = ModelHubTurnGateway(service)
     hub = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
 
@@ -6317,7 +6320,9 @@ async def test_a_search_its_source_refused_names_that_source_through_the_real_ga
 
     try:
         router = HubModelRouter(resolve, lambda protocol: None, first=await resolve())
-        assert router.preflight.endpoint.source_id == XAI and router.preflight.endpoint.hosted_tools["web_search"].refused
+        assert router.preflight.endpoint.source_id == primary.id
+        search_route = router.preflight.endpoint.hosted_tools["web_search"]
+        assert search_route.mode == "proxy" and search_route.refused
         async with httpx.AsyncClient(trust_env=False) as client:
             (search,) = [tool for tool in hosted_tools(router, client) if tool.spec.name == "web_search"]
             result = await search.execute({"query": "q"}, None)  # type: ignore[arg-type]
@@ -6325,7 +6330,7 @@ async def test_a_search_its_source_refused_names_that_source_through_the_real_ga
         await gateway.close()
 
     assert not result.is_error, result.content[0].text
-    assert result.hosted.fallback_from == HostedFallback(XAI)
+    assert result.hosted.fallback_from == HostedFallback(primary.id)
     assert result.hosted.execution.executor_source_id == OPENAI
 
 

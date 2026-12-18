@@ -171,14 +171,17 @@ def _evidence(tmp_path, *refused, sources=ALL) -> HostedEvidence:
         # OpenAI offers no X search: the function, whatever the evidence, and never a fallback.
         (OPENAI, "x_search", (), "unsupported", "unsupported", False),
         (OPENAI, "x_search", ((OPENAI, "gpt-6-astra", "x_search", "call"),), "unsupported", "unsupported", False),
-        (CLAUDE_SUB, "web_search", (), "unsupported", "unsupported", False),
+        (CLAUDE_SUB, "web_search", (), "assumed", "assumed", False),
+        (CLAUDE_SUB, "web_search", ((CLAUDE_SUB, "claude-opus-5-5", "web_search", "call"),),
+         "unsupported", "unsupported", True),
+        (replace(CLAUDE_SUB, supply_channel="native_cli"), "web_search", (), "unsupported", "unsupported", False),
         # Vibey speaks Gemini on a google hop (vibey-gemini-native.md), so the overlay's declaration runs there, and
         # Gemini's server-side parts go back to it verbatim (§4).
         (GEMINI, "web_search", (), "assumed", "assumed", False),
     ],
     ids=[
         "assumed", "replay-refused", "call-refused", "not-offered", "not-offered-refused",
-        "claude-subscription-never", "google-native",
+        "claude-hub", "claude-hub-refused", "claude-native-cli", "google-native",
     ],
 )
 def test_a_hops_facts_come_from_priors_and_refusals(tmp_path, primary, tool, refused, native, replay, fallback):
@@ -371,24 +374,25 @@ def test_search_never_uses_non_chat_or_incompatible_models(monkeypatch, vendor, 
 
 
 def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
-    """MH-HOSTED-001: Sources whose vendor offers the tool, each on its vendor's executor model; a refused pair and
-    a Claude subscription never are candidates."""
+    """MH-HOSTED-001: Hub subscriptions and keys follow the same order, skipping refused pairs."""
     evidence = _evidence(tmp_path)
     chain = executor_candidates(_config(), "web_search", evidence=evidence, spec_for=_spec_for)
     assert [(candidate.source.id, candidate.model_id) for candidate in chain] == [
-        ("src_xai00001", "grok-fast"), ("src_oai00001", "gpt-mini"),
+        (CLAUDE_SUB.id, "claude-opus-5-5"), ("src_xai00001", "grok-fast"), ("src_oai00001", "gpt-mini"),
     ]
     ordered = _config({"web_search": ModelHubHostedToolConfig(executor_order=("src_oai00001", "src_gone00001"))})
     assert [candidate.source.id for candidate in executor_candidates(
         ordered, "web_search", evidence=evidence, spec_for=_spec_for,
-    )] == ["src_oai00001", "src_xai00001"]
-    refused = _evidence(tmp_path / "r", (XAI, "grok-fast", "web_search", "call"))
+    )] == ["src_oai00001", CLAUDE_SUB.id, "src_xai00001"]
+    refused = _evidence(tmp_path / "r", (XAI, "grok-fast", "web_search", "call"),
+                        (CLAUDE_SUB, "claude-opus-5-5", "web_search", "call"))
     assert [(candidate.source.id, candidate.model_id) for candidate in executor_candidates(
         _config(), "web_search", evidence=refused, spec_for=_spec_for,
     )] == [("src_xai00001", "grok-4.6"), ("src_oai00001", "gpt-mini")]
     all_refused = _evidence(tmp_path / "all", *((XAI, model.id, "web_search", "call") for model in XAI.models))
     assert [candidate.source.id for candidate in executor_candidates(
-        _config(), "web_search", evidence=all_refused, spec_for=_spec_for,
+        _config(sources=[replace(CLAUDE_SUB, supply_channel="native_cli"), XAI, OPENAI]),
+        "web_search", evidence=all_refused, spec_for=_spec_for,
     )] == ["src_oai00001"]
 
 
@@ -396,6 +400,7 @@ def test_the_executor_chain_follows_the_users_order_then_vibeys(tmp_path):
     ("openai", "openai_responses", ("gpt-image-1.5", "gpt-image-2.5-flare", "gpt-image-2.6-sunburst"), 3),
     ("xai", "openai_chat", ("grok-imagine-image", "grok-imagine-image-quality", "grok-imagine-image-2.0"), 3),
     ("gemini", "openai_chat", ("gemini-3.1-flash-image", "imagen-next", "gpt-image-2"), 1),
+    ("anthropic", "anthropic", ("claude-opus-5-5", "gpt-image-2"), 0),
     ("gemini", "google", ("gemini-3.1-flash-image",), 0),
     ("openai", "openai_chat", ("gpt-image-2.6",), 0),
 ])
@@ -468,6 +473,7 @@ def test_a_turn_freezes_its_tools_executors_and_image_enum_and_each_hop_states_i
     assert turn.tools == {"web_search", "x_search", "image_generate", "web_fetch"}
     assert turn.executors == {
         "web_search": (
+            ExecutorSlot(CLAUDE_SUB.id, "claude-opus-5-5", identity_digest(CLAUDE_SUB), label=CLAUDE_SUB.id),
             ExecutorSlot("src_xai00001", "grok-fast", identity_digest(XAI), label="src_xai00001"),
             ExecutorSlot("src_oai00001", "gpt-mini", identity_digest(OPENAI), label="src_oai00001"),
         ),
@@ -533,11 +539,12 @@ def test_the_tools_read_states_saved_and_effective_values_and_what_real_use_show
     web = by_name["web_search"]
     assert web["enabled"] is True and by_name["x_search"]["enabled"] is True
     assert web["executor_order"] == ["src_oai00001"]
-    assert web["effective_order"] == ["src_oai00001", "src_xai00001"]
+    assert web["effective_order"] == ["src_oai00001", CLAUDE_SUB.id, "src_xai00001"]
     assert [(c["source_id"], c["model_id"], c["relay"]) for c in web["executor_candidates"]] == [
-        ("src_oai00001", "gpt-mini", True), ("src_xai00001", "grok-fast", False),
+        ("src_oai00001", "gpt-mini", True), (CLAUDE_SUB.id, "claude-opus-5-5", False), ("src_xai00001", "grok-fast", False),
     ]
-    assert web["executor_candidates"][1]["price"]["unit"] == "call"
+    assert web["executor_candidates"][1]["billing"] == "monthly"
+    assert web["executor_candidates"][2]["price"]["unit"] == "call"
     assert web["status"]["latest_ok"]["mode"] == "executor"
     assert [(item["source_id"], item["aspect"]) for item in web["status"]["refused"]] == [("src_oai00001", "call")]
     assert web["status"]["verified"] == [
