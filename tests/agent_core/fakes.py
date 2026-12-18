@@ -190,7 +190,7 @@ class InMemoryTranscriptStore:
         return (await self._append(session_id, [("input", message, {}, message_id)]))[0]
 
     async def append_response(
-        self, session_id, message: AssistantMessage, *, final: bool, request=None, cache=None, replied=None, images=(), superseded=False
+        self, session_id, message: AssistantMessage, *, final: bool, request=None, cache=None, replied=None, superseded=False
     ) -> ContextEntry:
         payload = {"request": dict(request)} if request is not None else {}
         if cache is not None:

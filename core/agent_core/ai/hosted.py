@@ -12,6 +12,7 @@ Two directions, one owner each:
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import Any, Callable, Iterable, Mapping, NamedTuple, Optional, Sequence
 from urllib.parse import urlsplit
@@ -439,17 +440,21 @@ def record_text(
 
 
 def _image_lines(image: HostedImage) -> list[str]:
-    """A generated image as the model sees it: where it is saved and what it is, never the image itself (§7.3). The
-    model opens the file with ``read`` to look at it, unless it is over ``read``'s inline limit."""
+    """A generated image as the model sees it: where it is saved and how to show it, never the bytes (§7.3). The
+    model opens the file with ``read`` to inspect it, and links it in its reply when it wants to send it."""
 
     facts = [f"{image.width}×{image.height}" if image.width and image.height else None, image.mime]
     if image.bytes is not None:
         facts.append(format_size(image.bytes))
     lines = [f"Image saved: {image.path} ({', '.join(fact for fact in facts if fact)})"]
+    path = Path(image.path)
+    if path.is_absolute():
+        lines.append(
+            f"   Not sent automatically; to show it, include ![caption]({path.as_uri()}) in your reply."
+        )
     if image.bytes is not None and image.bytes > MAX_INLINE_IMAGE_BYTES:
         lines.append(
-            f"   It is over the {format_size(MAX_INLINE_IMAGE_BYTES)} inline image limit, so read cannot show it. "
-            "The user sees it."
+            f"   It is over the {format_size(MAX_INLINE_IMAGE_BYTES)} inline image limit, so read cannot show it."
         )
     return lines
 

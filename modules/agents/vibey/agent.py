@@ -74,7 +74,6 @@ from core.agent_core.messages import (
     HOSTED_RENDER_EPOCH,
     HOSTED_RENDER_RULE,
     HOSTED_RESULT_TOOLS,
-    HostedImage,
     IMAGE_MIME_TYPES,
     AssistantMessage,
     TextBlock,
@@ -82,7 +81,6 @@ from core.agent_core.messages import (
     ToolResultMessage,
     UserMessage,
     has_reply,
-    image_deliverable,
     message_from_dict,
     text as text_block,
 )
@@ -108,7 +106,7 @@ from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, r
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import should_retry_silent_reply, turn_owes_direct_reply
-from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
+from core.reply_enhancer import strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
     VibeyContextHost,
@@ -238,10 +236,7 @@ class _Run:
     responses: dict[str, AssistantMessage] = field(default_factory=dict)
     # The loop's decision for each response whether it replies (``has_reply``), committed with its row.
     replied: dict[str, bool] = field(default_factory=dict)
-    # The images each final delivers with its reply, as committed with its row.
-    reply_images: dict[str, tuple[HostedImage, ...]] = field(default_factory=dict)
-    # A rerun's final as its row committed it, undelivered: that display carries the images
-    # the run that died generated, which this run does not have.
+    # A rerun's final as its row committed it, undelivered: preserves pre-upgrade display text.
     committed_display: Optional[str] = None
     # Steer attempts ``Agent.steer`` accepted into this run: reconcile's in-process evidence.
     accepted_steers: set[str] = field(default_factory=set)
@@ -256,8 +251,6 @@ class _Run:
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
-    # Images the run's hosted calls generated, as (path, label), attached to its final reply.
-    hosted_images: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def native_turn_id(self) -> str:
@@ -540,18 +533,16 @@ class VibeyAgent(BaseAgent):
         found = await asyncio.to_thread(self._committed_final, run.session_id, run.turn_id)
         if found is None:
             return False
-        row_id, message_type, message, display, images = found
+        row_id, message_type, message, display = found
         run.final_row, run.reason = row_id, "completed"
         run.responses[row_id] = message
         run.replied[row_id] = message_type != "error"
         run.committed_display = display
-        if images:
-            run.reply_images[row_id] = images
         return True
 
     def _committed_final(
         self, session_id: str, turn_id: str
-    ) -> Optional[tuple[str, str, AssistantMessage, Optional[str], tuple[HostedImage, ...]]]:
+    ) -> Optional[tuple[str, str, AssistantMessage, Optional[str]]]:
         """Read the model response and the display inputs for a final not yet delivered."""
         with self._engine.connect() as conn:
             final = committed_final(conn, session_id, turn_id)
@@ -566,21 +557,14 @@ class VibeyAgent(BaseAgent):
             return None
         try:
             content = json.loads(row.content_json or "{}")
-            model = content["model"]
-            message = message_from_dict(model["message"])
+            message = message_from_dict(content["model"]["message"])
         except (TypeError, ValueError, KeyError):
             logger.warning("Vibey could not read the committed final %s of Turn %s", final.row_id, turn_id)
             return None
         if not isinstance(message, AssistantMessage):
             return None
         display = None if "kind" in content else str(row.content_text or "")
-        images: tuple[HostedImage, ...] = ()
-        if display is not None:
-            try:
-                images = tuple(HostedImage(**image) for image in model.get("reply_images", ()))
-            except (TypeError, ValueError):
-                logger.warning("Vibey could not read the committed final's reply images for Turn %s", turn_id)
-        return final.row_id, final.message_type, message, display, images
+        return final.row_id, final.message_type, message, display
 
     def _cut_by_service_stop(self, run: _Run) -> bool:
         """Whether a run that did not complete ended while the service was stopping."""
@@ -1676,14 +1660,12 @@ class VibeyAgent(BaseAgent):
                 reason = "completed"
             run_failed_after_commit = reason not in _COMPLETED
             # Whether the final replies is the run's decision, committed with its row (``final_outcome``).
-            # Whether the final replies, and the images it delivers, are the run's, committed with its row.
             replied = run.replied.get(run.final_row)
             failed = final_outcome(final, replied=replied) == "failed" or run_failed_after_commit
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
-            images = run.reply_images.get(run.final_row, ())
-            body, citations = self._display_with_citations(final, final=True, replied=bool(replied), images=images)
-            if run.committed_display is not None and citations is None and not images:
+            body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
+            if run.committed_display is not None and citations is None:
                 body = run.committed_display
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
@@ -1722,9 +1704,6 @@ class VibeyAgent(BaseAgent):
                 # its own; any earlier reply in the Turn was already delivered as one.
                 await emit_output(self.controller, context, TurnEnd(output=terminal_output_for(request)))
             return
-        # Generated images are paid for and already announced: they reach the user
-        # whether or not a final reply follows.
-        await self._emit_orphan_images(run)
         if run.stop_requested and reason == "aborted":
             # The stop receipt IM shows, as for the other backends.
             await self._remove_ack_reaction(request, terminal_emoji=STOPPED_REACTION_EMOJI)
@@ -2294,24 +2273,21 @@ class VibeyAgent(BaseAgent):
         return UserMessage(content=tuple(content))
 
     def _display_source(
-        self, message: AssistantMessage, *, final: bool, replied: bool = False, images: Sequence[HostedImage] = ()
+        self, message: AssistantMessage, *, final: bool, replied: bool = False
     ) -> str:
         """The text a surface renders a response from: its text blocks without silent blocks.
 
         Also the row's commit-time display (the store's renderer). A final without
         text of its own (``final_outcome`` failed) is explained by localized copy:
         the refusal or safety explanation, else the empty-reply one, so the row
-        never shows nothing for a failed Turn (loop-control.md section 2). A final
-        carries the images its Turn generated (``images``), so its committed row is
-        the complete reply even if delivery never runs.
+        never shows nothing for a failed Turn (loop-control.md section 2).
         """
         value = render_text(message)
-        # A textless normal stop needs no explanation if the Turn already replied or has images to deliver.
+        # A textless normal stop needs no explanation if the Turn already replied.
         if final and not value.strip() and not replied:
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
-            return self._with_images(error_text(kind, self._language()), images)
-        body = strip_silent_blocks(value)
-        return self._with_images(body, images) if final else body
+            return error_text(kind, self._language())
+        return strip_silent_blocks(value)
 
     async def _avibe_sections(
         self, request: AgentRequest, cwd: str, *, model: str,
@@ -2494,7 +2470,7 @@ class VibeyAgent(BaseAgent):
             logger.exception("Vibey could not show response %s", row_id)
 
     def _display_with_citations(
-        self, message: AssistantMessage, *, final: bool, replied: bool = False, images: Sequence[HostedImage] = ()
+        self, message: AssistantMessage, *, final: bool, replied: bool = False
     ) -> tuple[str, Optional[CitationBundle]]:
         """The display text and citation bundle for provider citations or raw citation markers.
 
@@ -2506,7 +2482,7 @@ class VibeyAgent(BaseAgent):
         """
         blocks = [(separator, block.text, block.citations or ()) for separator, block in text_parts(message)]
         if not any(citations for _, _, citations in blocks):
-            body = self._display_source(message, final=final, replied=replied, images=images)
+            body = self._display_source(message, final=final, replied=replied)
             return register_citations(
                 body,
                 {},
@@ -2518,59 +2494,8 @@ class VibeyAgent(BaseAgent):
             transform=strip_silent_blocks,
         )
         if final and not body.strip():
-            return self._display_source(message, final=True, replied=replied, images=images), None
-        return (self._with_images(body, images) if final else body), bundle
-
-    def _with_images(self, body: str, images: Sequence[HostedImage]) -> str:
-        """A final reply with its Turn's generated images attached, as file links.
-
-        A file link is how every surface delivers a local file: IM uploads it as an
-        attachment, and the Web shows it inline from the same media token its card
-        registered. An image the reply already links is not attached twice.
-        """
-        links = self._image_links([(image.path, Path(image.path).name) for image in images], body)
-        if not links:
-            return body
-        # A reply that is only images still says what it carries, as the Codex backend's does.
-        lead = body.rstrip() or i18n_t("info.generatedImagesFallback", self._language())
-        return add_reply_attachments(lead, links)
-
-    @staticmethod
-    def _image_links(images: Sequence[tuple[str, str]], body: str) -> str:
-        """File links for the ``(path, label)`` images that ``body`` does not already link.
-
-        Only a link counts: the model is given each image's path as text, and a
-        reply that mentions it in prose has still not delivered the file. A path
-        that is not absolute names no file a surface could send, so it is skipped.
-        """
-        links = []
-        for path, label in images:
-            if not os.path.isabs(path):
-                logger.warning("Vibey skipped a hosted image with a relative path: %s", path)
-                continue
-            uri = Path(path).as_uri()
-            if f"]({uri})" in body:
-                continue
-            safe = label.replace("[", "(").replace("]", ")")
-            links.append(f"![{safe}]({uri})")
-        return "\n\n".join(links)
-
-    async def _emit_orphan_images(self, run: _Run) -> None:
-        """A run's generated images when it ends with no final reply to carry them."""
-        links = self._image_links(run.hosted_images, "")
-        if not links:
-            return
-        try:
-            # The released ``output`` type stays until the presentation decision point
-            # (docs/plans/reply-and-turn-end.md, PR 3): not a reply, not a notice.
-            await self.controller.emit_agent_message(
-                run.request.context,
-                "output",
-                f"{i18n_t('info.generatedImagesFallback', self._language())}\n\n{links}",
-                output=MessageOutput(completes_turn=False, completes_run=False, records_run_output=False),
-            )
-        except Exception:
-            logger.exception("Vibey could not deliver %d generated image(s)", len(run.hosted_images))
+            return self._display_source(message, final=True, replied=replied), None
+        return body, bundle
 
     async def _source_display(self, tool: str = "web_search") -> tuple[Mapping[str, str], Optional[Mapping[str, Mapping[str, Any]]]]:
         """Each Model Hub Source's display name and current state by id, as Model Hub holds them now.
@@ -2613,11 +2538,6 @@ class VibeyAgent(BaseAgent):
 
     async def _emit_hosted(self, run: _Run, activity: HostedActivity) -> None:
         """One hosted call: its line for IM and its card for the Web (``core.hosted_activity``)."""
-        # Only a completed call delivers what it produced, as only its image counts as a reply (``has_reply``).
-        if activity.completed:
-            run.hosted_images.extend(
-                (image.path, Path(image.path).name) for image in activity.images if image_deliverable(image)
-            )
         formatter = self._get_formatter(run.request.context)
         line = hosted_line(activity, self._language(), escape=formatter.escape_special_chars)
         try:
@@ -2768,7 +2688,6 @@ class VibeyAgent(BaseAgent):
         row_id: str,
         message: AssistantMessage,
         replied: Optional[bool],
-        images: tuple[HostedImage, ...] = (),
     ) -> None:
         """A response committed for the Session's run: keep what its delivery and tool events need."""
         run = self._run_for(session_id, None)
@@ -2780,8 +2699,6 @@ class VibeyAgent(BaseAgent):
             run.continuation_started_at = None
         if replied is not None:
             run.replied[row_id] = replied
-        if images:
-            run.reply_images[row_id] = images
         self._note_tokens(run, message)
 
     def _note_tokens(self, run: _Run, message: AssistantMessage) -> None:

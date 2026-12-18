@@ -133,7 +133,6 @@ def image_generate_spec(models: ImageModels) -> ToolSpec:
         properties["n"] = {"type": "integer", "minimum": 1, "maximum": MAX_IMAGES, "description": "How many images."}
     return ToolSpec(
         "image_generate",
-        "Generate an image or edit reference images. The user sees each image; the result names the saved file, "
-        "which read can open.",
+        "Generate or edit images, saved locally (open with read). Not sent automatically; show any via ![caption](file://path).",
         {"type": "object", "properties": properties, "required": ["prompt"], "additionalProperties": False},
     )

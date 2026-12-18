@@ -771,14 +771,19 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
 - **The model is not given the image.** The gateway returns the bytes to Vibey's tool runtime over the local hop;
   Vibey saves them through the session media sink, the only writer of session media, and builds the `HostedRecord`
   with `images[]` path records. The bytes are never in a transcript.
-- **The model gets a text path record:** path, model, size, mode and cost, rendered from the record, the result's
-  `generate` action (which now names the `model`) and its `execution`, e.g.
-  `[image saved: /…/image-3f2a.jpeg · 1536×1024 · gpt-image-2 (OpenAI API key) · ≈ $0.04] prompt: "…"`. It opens the
-  file with `read` if it wants to look. A request asks the endpoint for JPEG where the model allows it, so a file
-  fits `read`'s inline image cap; a file still over it gets a record saying it is too large to view inline.
-- **Media registration and the sweep** (#2588) are unchanged: the committed row registers each image it names, and
-  Vibey's first recovery pass removes unregistered content-addressed files older than 24 hours.
-- **The user sees the image.** The Workbench renders it inline from the file, and IM attaches it.
+- **The model gets a text path record and decides what to attach** (amended 2026-12-18, owner decision):
+  the tool result carries the path, model, size, mode, cost, and an explicit `file://` URI, e.g.
+  `Image saved: /…/image-3f2a.jpeg (1536×1024, image/jpeg, …)` followed by
+  `Not sent automatically; to show it, include ![caption](file:///…/image-3f2a.jpeg) in your reply.`
+  It opens the file with `read` if it wants to look. A request asks the endpoint for JPEG where the model allows it,
+  so a file fits `read`'s inline image cap; a file still over it gets a record saying `read` cannot open it.
+- **Media registration and the sweep** (#2588) are unchanged: the committed tool-result row registers each image it
+  names, and Vibey's first recovery pass removes unregistered content-addressed files older than 24 hours.
+- **Explicit reply attachment, not auto-append.** The Workbench tool card still previews each generated image inline
+  from the committed tool row, but Vibey does **not** automatically append generated images to the final reply or emit
+  orphan image messages: the Agent chooses which images (if any, and after any renaming/compositing) to include using
+  standard Send files Markdown (`![caption](file://...)`), which renders inline on Web and uploads as an attachment on
+  IM. A textless stop after `image_generate` follows the ordinary empty-reply path instead of fabricating a reply.
 - **History and replay never contain base64.** An `image_generate` call is an ordinary tool call and result, so it
   replays as one to every target.
 

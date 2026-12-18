@@ -73,7 +73,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
@@ -89,7 +89,6 @@ from core.agent_core.harness.runtime import RunTranscript
 from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.messages import (
     AssistantMessage,
-    HostedImage,
     HostedRecord,
     HostedToolBlock,
     TextBlock,
@@ -163,8 +162,8 @@ _EVENT_TYPE_BY_KIND: dict[str, str] = {
 }
 _KIND_BY_EVENT_TYPE = {event_type: kind for kind, event_type in _EVENT_TYPE_BY_KIND.items()}
 
-# ``render(message, final=..., replied=..., images=...)``: a response row's commit-time display text; ``replied`` is
-# the decision ``final_outcome`` takes, and ``images`` those a final delivers with its reply.
+# ``render(message, final=..., replied=...)``: a response row's commit-time display text; ``replied`` is
+# the decision ``final_outcome`` takes.
 DisplayRenderer = Callable[..., str]
 _T = TypeVar("_T")
 FinalOutcome = Literal["completed", "failed"]
@@ -217,7 +216,7 @@ def text_parts(message: AssistantMessage) -> list[tuple[str, TextBlock]]:
 
 
 def render_text(
-    message: AssistantMessage, *, final: bool = False, replied: bool = True, images: Sequence[HostedImage] = ()
+    message: AssistantMessage, *, final: bool = False, replied: bool = True
 ) -> str:
     """Default display copy of a response: its text blocks, verbatim, in order, joined as ``text_parts`` says."""
     return "".join(separator + block.text for separator, block in text_parts(message))
@@ -464,7 +463,6 @@ class SQLiteTranscriptStore:
         request: Optional[Mapping[str, Any]] = None,
         cache: Optional[Mapping[str, Any]] = None,
         replied: Optional[bool] = None,
-        images: Sequence[HostedImage] = (),
         superseded: bool = False,
         metadata: Optional[Mapping[str, Any]] = None,
         agent_name: Optional[str] = None,
@@ -477,10 +475,6 @@ class SQLiteTranscriptStore:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
         response: dict[str, Any] = {"version": PAYLOAD_VERSION, "message": message_to_dict(stored_message)}
-        if final and images:
-            # Record what this final carries. A Turn can contain multiple runs;
-            # recovering it from every image tool result would change the reply.
-            response["reply_images"] = [asdict(image) for image in images]
         if request is not None:
             facts = dict(request)
             if "carry_projection" in facts:
@@ -491,7 +485,7 @@ class SQLiteTranscriptStore:
         model = _canonical(response, "response")
         if replied is None:
             replied = has_reply(stored_message)
-        display_text = self._render(stored_message, final=final, replied=replied, images=tuple(images))
+        display_text = self._render(stored_message, final=final, replied=replied)
 
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
