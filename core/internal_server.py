@@ -1803,6 +1803,13 @@ def create_app(
             },
         )
 
+    @app.get("/internal/platforms/connected-accounts")
+    async def _connected_accounts() -> dict:
+        return {"platforms": {
+            platform: {"connected_account": account}
+            for platform, account in controller.im_client.connected_accounts().items()
+        }}
+
     @app.post("/internal/reconcile-platforms")
     async def _reconcile_platforms() -> Any:
         """Hot-apply the persisted platform config on the controller loop."""
