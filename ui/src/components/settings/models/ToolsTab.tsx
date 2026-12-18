@@ -7,7 +7,7 @@
 // request. Nothing here checks a Source or decides a route.
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, AtSign, CheckCircle2, ChevronRight, Eraser, FileText, Globe, Image as ImageIcon, Info, LockKeyhole, Plus, RotateCcw } from 'lucide-react';
+import { AlertCircle, AtSign, CheckCircle2, ChevronDown, ChevronRight, ChevronUp, Eraser, FileText, Globe, Image as ImageIcon, Info, LockKeyhole, Plus, RotateCcw } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Select } from '@/components/ui/select';
@@ -646,6 +646,8 @@ const ImageModels = React.memo(function ImageModels({
   onSave: Save;
 }) {
   const { t, i18n } = useTranslation();
+  const [modelsExpanded, setModelsExpanded] = React.useState(false);
+  const listId = React.useId();
   const pairLabel = (pair: HostedModelRef) => t('settings.models.tools.image.pair', { model: pair.model_id, source: lookup.name(pair.source_id) }) as string;
   const saved = tool.default_model;
   const inUse = tool.effective_default;
@@ -660,68 +662,87 @@ const ImageModels = React.memo(function ImageModels({
   // With a current refusal, the list is empty because of it, and the refusal lines with their clears say so; a key
   // is the remedy only when nothing was refused.
   const refused = tool.status.refused.length > 0;
+  const defaultPicker = (
+    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
+      <span className="shrink-0 font-semibold text-foreground">{t('settings.models.tools.image.defaultLabel')}</span>
+      <Select
+        wrapperClassName="sm:w-[300px] shrink-0"
+        className="h-8 text-[12px]"
+        aria-label={t('settings.models.tools.image.defaultPick') as string}
+        disabled={pending}
+        value={saved ? pairValue(saved) : AUTOMATIC}
+        onChange={(event) => {
+          const picked = modelByPairValue.get(event.target.value);
+          onSave(tool.name, { default_model: picked ? { source_id: picked.source_id, model_id: picked.model_id } : null });
+        }}
+      >
+        <option value={AUTOMATIC}>{saved
+          ? t('settings.models.tools.image.automaticRule')
+          : inUse
+            ? t('settings.models.tools.image.automaticNamed', { pair: pairLabel(inUse) })
+            : t('settings.models.tools.image.automatic')}</option>
+        {saved && !saved.available && <option value={pairValue(saved)}>{t('settings.models.tools.image.unavailable', { pair: pairLabel(saved) })}</option>}
+        {tool.models.map((model) => <option key={pairValue(model)} value={pairValue(model)}>{pairLabel(model)}</option>)}
+      </Select>
+      <span className="model-hub-tool-note">
+        {saved && !saved.available
+          ? inUse
+            ? t('settings.models.tools.image.unavailableNote', { pair: pairLabel(inUse) })
+            : t('settings.models.tools.image.unavailableNoteNone')
+          : t('settings.models.tools.image.defaultNote')}
+      </span>
+    </div>
+  );
   return (
     <div className="model-hub-tool-image flex flex-col gap-3 border-t border-border">
       {tool.models.length === 0
         ? (
-            <p className="flex items-start gap-2 text-muted">
-              <Info className="mt-0.5 size-[14px] shrink-0" aria-hidden />
-              <span>{refused
-                ? t('settings.models.tools.image.emptyRefused')
-                : vendors.length === 0
-                  ? t('settings.models.tools.image.emptyNoVendor')
-                  : vendors.length === 1
-                    ? t('settings.models.tools.image.emptyOne', { vendor: vendors[0] })
-                    : t('settings.models.tools.image.emptyMany', { vendors: formatNameList(vendors, i18n.language) })}</span>
-            </p>
+            <>
+              <p className="flex items-start gap-2 text-muted">
+                <Info className="mt-0.5 size-[14px] shrink-0" aria-hidden />
+                <span>{refused
+                  ? t('settings.models.tools.image.emptyRefused')
+                  : vendors.length === 0
+                    ? t('settings.models.tools.image.emptyNoVendor')
+                    : vendors.length === 1
+                      ? t('settings.models.tools.image.emptyOne', { vendor: vendors[0] })
+                      : t('settings.models.tools.image.emptyMany', { vendors: formatNameList(vendors, i18n.language) })}</span>
+              </p>
+              {saved !== null && defaultPicker}
+            </>
           )
         : (
-            <div className="flex flex-col gap-1.5">
-              <h4 className="font-semibold text-foreground">{t('settings.models.tools.image.title')}</h4>
-              <ul className="flex flex-col gap-1.5">
-                {tool.models.map((model) => (
-                  <ImageModelRow
-                    key={pairValue(model)}
-                    model={model}
-                    source={lookup.source(model.source_id)}
-                    sourceName={lookup.name(model.source_id)}
-                    isDefault={samePair(model, inUse)}
-                  />
-                ))}
-              </ul>
-            </div>
+            <>
+              {defaultPicker}
+              <div className="flex flex-col gap-2 border-t border-border pt-2">
+                <button
+                  type="button"
+                  className="-mx-2 flex items-center gap-1.5 rounded-md px-2 py-1 text-left font-medium text-muted transition-colors hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-expanded={modelsExpanded}
+                  aria-controls={listId}
+                  onClick={() => setModelsExpanded((previous) => !previous)}
+                >
+                  {modelsExpanded
+                    ? <ChevronUp className="size-3.5 shrink-0" aria-hidden />
+                    : <ChevronDown className="size-3.5 shrink-0" aria-hidden />}
+                  <span>{t('settings.models.tools.image.titleCount', { count: tool.models.length })}</span>
+                </button>
+                {modelsExpanded && (
+                  <ul id={listId} className="flex flex-col gap-1.5">
+                    {tool.models.map((model) => (
+                      <ImageModelRow
+                        key={pairValue(model)}
+                        model={model}
+                        source={lookup.source(model.source_id)}
+                        sourceName={lookup.name(model.source_id)}
+                        isDefault={samePair(model, inUse)}
+                      />
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </>
           )}
-      {(tool.models.length > 0 || saved !== null) && (
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-3">
-          <span className="shrink-0 font-semibold text-foreground">{t('settings.models.tools.image.defaultLabel')}</span>
-          <Select
-            wrapperClassName="sm:w-[300px] shrink-0"
-            className="h-8 text-[12px]"
-            aria-label={t('settings.models.tools.image.defaultPick') as string}
-            disabled={pending}
-            value={saved ? pairValue(saved) : AUTOMATIC}
-            onChange={(event) => {
-              const picked = modelByPairValue.get(event.target.value);
-              onSave(tool.name, { default_model: picked ? { source_id: picked.source_id, model_id: picked.model_id } : null });
-            }}
-          >
-            <option value={AUTOMATIC}>{saved
-              ? t('settings.models.tools.image.automaticRule')
-              : inUse
-                ? t('settings.models.tools.image.automaticNamed', { pair: pairLabel(inUse) })
-                : t('settings.models.tools.image.automatic')}</option>
-            {saved && !saved.available && <option value={pairValue(saved)}>{t('settings.models.tools.image.unavailable', { pair: pairLabel(saved) })}</option>}
-            {tool.models.map((model) => <option key={pairValue(model)} value={pairValue(model)}>{pairLabel(model)}</option>)}
-          </Select>
-          <span className="model-hub-tool-note">
-            {saved && !saved.available
-              ? inUse
-                ? t('settings.models.tools.image.unavailableNote', { pair: pairLabel(inUse) })
-                : t('settings.models.tools.image.unavailableNoteNone')
-              : t('settings.models.tools.image.defaultNote')}
-          </span>
-        </div>
-      )}
     </div>
   );
 });

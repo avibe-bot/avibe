@@ -3419,6 +3419,7 @@
         },
         "image": {
           "title": "可用的图片模型",
+          "titleCount": "可用的图片模型（{{count}}）",
           "noUnitPrice": "暂无单价",
           "perImage": "${{usd}} / 张",
           "perImageEstimated": "≈ ${{usd}} / 张",

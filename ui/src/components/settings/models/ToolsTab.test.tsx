@@ -495,21 +495,43 @@ describe('ToolsTab image card', () => {
     return onSave;
   };
 
-  it('MH-HOSTED-UI-022: lists each offered model with its Source and per-image price, and marks the default in use', () => {
+  it('MH-HOSTED-UI-022: collapses the available image models list by default below the default picker, and toggles open and closed', async () => {
+    const user = userEvent.setup();
     renderImage({ models, effective_default: { source_id: RELAY.id, model_id: 'gpt-image-2' } }, 'zh');
-    const [gpt, grok, banana] = within(card('图片生成')).getAllByRole('listitem');
+    const imageCard = card('图片生成');
+    const picker = within(imageCard).getByRole('combobox', { name: '默认图片模型' });
+    const toggle = within(imageCard).getByRole('button', { name: '可用的图片模型（3）' });
+
+    // Default model row comes before the collapsible model list.
+    expect(picker.compareDocumentPosition(toggle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(within(imageCard).queryAllByRole('listitem')).toEqual([]);
+
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const listId = toggle.getAttribute('aria-controls');
+    expect(listId).toBeTruthy();
+    expect(within(imageCard).getByRole('list').id).toBe(listId);
+
+    const [gpt, grok, banana] = within(imageCard).getAllByRole('listitem');
     // A shipped model's description is the locale's copy; one without copy shows the overlay's line.
     expect(gpt.textContent).toBe('gpt-image-2默认写实照片、图中文字准确，支持按参考图编辑relay-gptAPI Key暂无单价');
     expect(grok.textContent).toContain('Grok Imagine: fast drafts');
     expect(grok.textContent).toContain('$0.02 / 张API 标价');
     expect(banana.textContent).toContain('≈ $0.067 / 张API 标价');
     expect(within(grok).queryByText('默认')).toBeNull();
+
+    await user.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(within(imageCard).queryAllByRole('listitem')).toEqual([]);
   });
 
   it('MH-HOSTED-UI-022: the default picker names what automatic uses, and saves a pick or automatic', async () => {
     const user = userEvent.setup();
     const onSave = renderImage({ models, effective_default: { source_id: RELAY.id, model_id: 'gpt-image-2' } });
-    const picker = within(card('Image generation')).getByRole('combobox', { name: 'Default image model' }) as HTMLSelectElement;
+    const imageCard = card('Image generation');
+    expect(within(imageCard).getByRole('button', { name: 'Available image models (3)' }).getAttribute('aria-expanded')).toBe('false');
+    const picker = within(imageCard).getByRole('combobox', { name: 'Default image model' }) as HTMLSelectElement;
     expect(picker.selectedOptions[0].textContent).toBe('Automatic (gpt-image-2 · relay-gpt)');
 
     await user.selectOptions(picker, 'grok-imagine-image · Grok');
@@ -518,10 +540,13 @@ describe('ToolsTab image card', () => {
     expect(onSave).toHaveBeenLastCalledWith('image_generate', { default_model: null });
   });
 
-  it('MH-HOSTED-UI-022: shows an image model on a subscription Source as included, whatever its list price', () => {
+  it('MH-HOSTED-UI-022: shows an image model on a subscription Source as included, whatever its list price', async () => {
+    const user = userEvent.setup();
     // The billing is the read's own, so it holds while the Sources read has not landed.
     renderImage({ models: [{ ...models[1], source_id: SUBSCRIPTION.id, billing: 'monthly' }] }, 'zh', []);
-    const [row] = within(card('图片生成')).getAllByRole('listitem');
+    const imageCard = card('图片生成');
+    await user.click(within(imageCard).getByRole('button', { name: '可用的图片模型（1）' }));
+    const [row] = within(imageCard).getAllByRole('listitem');
     expect(row.textContent).toContain('订阅内含不另计费');
     expect(row.textContent).not.toContain('$0.02');
   });
@@ -542,6 +567,7 @@ describe('ToolsTab image card', () => {
     const onSave = renderImage({ models: [], default_model: { source_id: RELAY.id, model_id: 'gpt-image-2', available: false }, effective_default: null });
     const imageCard = card('Image generation');
     expect(within(imageCard).getByText('No image model is available. Connect OpenAI, Google or refresh your providers\' model lists.')).toBeTruthy();
+    expect(within(imageCard).queryByRole('button', { name: /Available image models/ })).toBeNull();
     const picker = within(imageCard).getByRole('combobox', { name: 'Default image model' }) as HTMLSelectElement;
     expect(picker.selectedOptions[0].textContent).toBe('gpt-image-2 · relay-gpt (unavailable)');
     expect(within(imageCard).getByText('The saved default isn\'t available now.')).toBeTruthy();
@@ -572,10 +598,12 @@ describe('ToolsTab image card', () => {
     renderImage({ models: [], image_offered_by: ['openai', 'gemini'] });
     expect(within(card('Image generation')).getByText('No image model is available. Connect OpenAI, Google or refresh your providers\' model lists.')).toBeTruthy();
     expect(within(card('Image generation')).queryByRole('combobox')).toBeNull();
+    expect(within(card('Image generation')).queryByRole('button', { name: /Available image models/ })).toBeNull();
     cleanup();
     // The locale joins the names; no list punctuation runs Latin names into Chinese.
     renderImage({ models: [], image_offered_by: ['openai', 'gemini'] }, 'zh');
     expect(within(card('图片生成')).getByText('目前没有可用的图片模型。请添加 OpenAI、Google，或在供应商里刷新模型列表。')).toBeTruthy();
+    expect(within(card('图片生成')).queryByRole('button', { name: /可用的图片模型/ })).toBeNull();
     cleanup();
     renderImage({ models: [], image_offered_by: ['openai'] }, 'zh');
     expect(within(card('图片生成')).getByText('目前没有可用的图片模型。请添加 OpenAI，或在供应商里刷新模型列表。')).toBeTruthy();
@@ -613,6 +641,10 @@ describe('ToolsTab image card', () => {
       'xai/grok-imagine-image:free · relay-gpt',
       `${longId} · relay-gpt`,
     ]);
+
+    // Collapsed by default: dropdown already lists all models while rows wait for expand.
+    expect(within(imageCard).queryAllByRole('listitem')).toEqual([]);
+    await user.click(within(imageCard).getByRole('button', { name: '可用的图片模型（7）' }));
 
     // Shipped models keep localized copy; discovered models show literal fallback and hide empty, ID, or ID[:80] auto copy.
     const rows = within(imageCard).getAllByRole('listitem');
