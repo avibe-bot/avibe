@@ -1195,12 +1195,11 @@ async def test_the_media_sweep_keeps_every_file_a_row_registers_and_takes_only_s
     names it commits, so an interruption in between leaves a file no row names. A committed ``image_generate`` result
     registers each image its record names, as an input snapshot is registered; the sweep removes only a file nothing
     registers that is older than any Turn holds an uncommitted save, and never a link or a name of someone else's."""
-    import base64
     import os
     import time
     from pathlib import Path
 
-    from core.agent_core.messages import HostedRecord, HostedResult, ProxyExecution
+    from core.agent_core.messages import HostedImage, HostedRecord, HostedResult, ProxyExecution
     from modules.agents.vibey.media import SWEEP_GRACE_S, MediaSnapshots
 
     with engine.begin() as conn:
@@ -1211,12 +1210,13 @@ async def test_the_media_sweep_keeps_every_file_a_row_registers_and_takes_only_s
     root = tmp_path / "media"
     media = MediaSnapshots(engine, root)
 
-    def jpeg(n: int) -> str:
-        return base64.b64encode(b"\xff\xd8\xff\xe0" + bytes([n]) * 512).decode()
+    def historical_image(n: int) -> HostedImage:
+        data = b"\xff\xd8\xff\xe0" + bytes([n]) * 512
+        return HostedImage(str(media._store(data, "image/jpeg")), "image/jpeg", bytes=len(data))
 
     await store.consume_input("ses_main", first, _user("paint two lighthouses"))
     await media.snapshot(b"\x89PNG\r\n\x1a\n" + bytes(64), "image/png", session_id="ses_main")
-    first, second = await media.save_image(jpeg(1)), await media.save_image(jpeg(2))
+    first, second = historical_image(1), historical_image(2)
     execution = ProxyExecution(
         executor_origin=ORIGIN, executor_source_id="src_executor01", executor_billing="metered", mode="direct"
     )
@@ -1230,7 +1230,7 @@ async def test_the_media_sweep_keeps_every_file_a_row_registers_and_takes_only_s
         ),
         details={},
     )
-    fresh, stale, reused = [await media.save_image(jpeg(n)) for n in (3, 4, 5)]
+    fresh, stale, reused = [historical_image(n) for n in (3, 4, 5)]
     temporary = root / f".{'a' * 64}.0123abcd.tmp"
     temporary.write_bytes(b"half written")
     foreign = root / "notes.txt"
@@ -1244,7 +1244,7 @@ async def test_the_media_sweep_keeps_every_file_a_row_registers_and_takes_only_s
         if entry.name != Path(fresh.path).name:
             os.utime(entry, (old, old), follow_symlinks=False)
     # A save that reuses an old file makes it new again, so the sweep never takes it before its row commits.
-    assert await media.save_image(jpeg(5)) == reused
+    assert historical_image(5) == reused
 
     gone = Path(stale.path).stat().st_size + temporary.stat().st_size
 

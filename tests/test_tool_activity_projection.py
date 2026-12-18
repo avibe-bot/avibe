@@ -395,12 +395,12 @@ async def test_projection_updates_do_not_publish_from_a_retired_runtime(engine, 
 @pytest.mark.parametrize("mode", ["proxy", "direct"])
 @pytest.mark.parametrize("invalid", ["revoked", "session", "scope", "missing"])
 async def test_hosted_images_use_the_exact_canonical_registration_without_a_trace(engine, session, tmp_path, mode, invalid):
-    """Trace suppression must not be the operation that used to mint a usable URL.
+    """MH-HOSTED-UI-012: historical image_generate rows still render after tool retirement.
 
     A later registration at the same path (or in another Session) cannot replace
     the canonical capability. Reads never register media or revive revoked URLs.
     """
-    from core.agent_core.messages import HostedImage, HostedRecord, HostedResult, ProxyExecution
+    from core.agent_core.messages import HostedAction, HostedImage, HostedRecord, HostedResult, ProxyExecution
     from storage import media_service
     from storage.models import media_objects
     from tests.agent_core.fakes import ORIGIN
@@ -415,7 +415,8 @@ async def test_hosted_images_use_the_exact_canonical_registration_without_a_trac
     record = HostedRecord(status="completed", images=(image, image))
     response = await store.append_response(SESSION, assistant("", calls=(ToolCallBlock("image", "image_generate", {"prompt": "a square"}),)), final=False, metadata=_mark())
     await store.append_tool_result(SESSION, ToolResultMessage("image", "image_generate", (text("saved"),), hosted=HostedResult(
-        record=record, execution=ProxyExecution(executor_origin=ORIGIN, executor_source_id="src_image0001", executor_billing="metered", mode=mode),
+        record=record, action=HostedAction("generate", prompt="a blue square", model="gpt-image-2"),
+        execution=ProxyExecution(executor_origin=ORIGIN, executor_source_id="src_image0001", executor_billing="metered", mode=mode),
     )), details={})
     with engine.begin() as conn:
         [registered] = conn.execute(select(media_objects)).mappings().all()
@@ -433,7 +434,9 @@ async def test_hosted_images_use_the_exact_canonical_registration_without_a_trac
         with engine.begin() as conn:
             before = conn.connection.driver_connection.total_changes
             [step] = tool_activity_service.response_steps(conn, session_id=SESSION, response_ids=(response.row_id,))
-            shown = step["content"]["hosted"]["images"]
+            card = step["content"]["hosted"]
+            assert (card["tool"], card["status"], card["revised_prompt"]) == ("image_generate", "completed", "a blue square")
+            shown = card["images"]
             assert len(shown) == 2
             assert all(image["media_url"].split("?")[0] == f"/api/media/{registered['token']}" for image in shown)
             assert len(media_reads) == 1  # Repeated tokens are read once per projection.

@@ -3333,7 +3333,7 @@
       },
       "tools": {
         "title": "工具",
-        "subtitle": "Vibey 在对话中可使用的工具。搜索会把查询发给执行它的厂商，失败时可能改由你的其他供应商重试；图片提示词会发给图片模型的厂商。按量付费的供应商每次调用都会计费。",
+        "subtitle": "Vibey 在对话中可使用的搜索与读取工具，以及所有 Agent 可用的图片生成。搜索会把查询发给执行它的厂商，失败时可能改由你的其他供应商重试；图片提示词会发给图片模型的厂商。按量付费的供应商每次调用都会计费。",
         "group": {
           "search": "搜索",
           "generate": "生成"
@@ -3357,7 +3357,7 @@
           "image_generate": {
             "name": "图片生成",
             "inline": "图片生成",
-            "description": "Vibey 按需调用图片模型生成或编辑图片，结果存为文件。"
+            "description": "所有 Agent 可通过模型网关生成或编辑图片，结果存为文件。"
           }
         },
         "state": {
@@ -3425,6 +3425,7 @@
           "perImage": "${{usd}} / 张",
           "perImageEstimated": "≈ ${{usd}} / 张",
           "pair": "{{model}} · {{source}}",
+          "command": "vibe models image",
           "defaultBadge": "默认",
           "defaultLabel": "默认模型",
           "defaultPick": "默认图片模型",
@@ -3432,7 +3433,7 @@
           "automaticNamed": "自动（{{pair}}）",
           "automaticRule": "自动（第一个可用模型）",
           "unavailable": "{{pair}}（不可用）",
-          "defaultNote": "Vibey 没有指定模型时使用。Vibey 也可以按需用精确 ID 调用任意已列出的图片模型。",
+          "defaultNote": "未指定模型时使用。Agent 也可以按需用精确 ID 调用任意已列出的图片模型。",
           "unavailableNote": "已保存的默认模型暂不可用，当前使用 {{pair}}。",
           "unavailableNoteNone": "已保存的默认模型暂不可用。",
           "emptyOne": "目前没有可用的图片模型。请添加 {{vendor}}，或在供应商里刷新模型列表。",
@@ -3533,7 +3534,7 @@
         "tavilyPriceTitle": "5 个网址 1 credit（摊算）· API 标价 · {{date}}"
       },
       "searchServices": {
-        "subtitle": "Vibey 在对话中可使用的工具。搜索会把查询发给执行它的厂商或搜索服务，失败时可能改由顺序中的下一个重试；图片提示词会发给图片模型的厂商。按量付费的供应商和搜索服务按各自的规则计费。",
+        "subtitle": "Vibey 在对话中可使用的搜索与读取工具，以及所有 Agent 可用的图片生成。搜索会把查询发给执行它的厂商或搜索服务，失败时可能改由顺序中的下一个重试；图片提示词会发给图片模型的厂商。按量付费的供应商和搜索服务按各自的规则计费。",
         "preferNative": "优先用模型自带的搜索",
         "nativeOn": "Claude、GPT、Grok 等自己能搜时直接用，结果和引用由模型厂商给出。",
         "nativeOff": "所有模型都按下面的顺序搜索，包括能自带搜索的模型。",

@@ -153,6 +153,17 @@ def test_an_observed_checkpoint_cannot_refresh_changes_from_a_later_warm_turn(tm
     assert fresh_checkpoint.state.snapshot.prefix == candidate
 
 
+def test_restart_drops_retired_image_tool_from_a_warm_prefix(tmp_path):
+    """MH-HOSTED-VIBEY-007: a saved spec must not return through FrozenTool on upgrade."""
+    store = SnapshotStore(tmp_path)
+    current = prefix(Component("hosted-tools", "search"))
+    old = replace(current, tools=(*current.tools, ToolSpec("image_generate", "Draw", {})),
+                  components=(Component("hosted-tools", "search and images"),))
+    assert store.save("session", choose(None, old).state, snapshot=True)
+    decision = choose(SnapshotStore(tmp_path).load("session"), current, now=101)
+    assert decision.state.snapshot.prefix.tools == current.tools
+
+
 def test_restart_drops_retired_builtin_from_a_warm_skill_catalog(tmp_path):
     store = SnapshotStore(tmp_path)
     kept = "- use-avibe: Manage Avibe."

@@ -137,7 +137,7 @@ def test_model_hub_service_inherits_mixins_without_method_collisions() -> None:
         "source_filter_status",
         "source_filter_sessions",
         "set_source_filter",
-        "run_image_tool",
+        "generate_image",
         "freeze_turn_hosted_tools",
         "hosted_tools_for_hop",
         "usage_summary",

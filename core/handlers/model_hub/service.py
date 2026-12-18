@@ -176,7 +176,7 @@ from .hosted_images import (
     parse_image_call,
     unsupported_argument,
 )
-from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
+from .hosted_turn import ExecutorSlot, TurnHostedTools
 from . import hosted_tools as hosted_tools_module
 from .search_services import ServiceCooldowns
 from .source_filter_log import set_sink as set_rewrite_log_sink

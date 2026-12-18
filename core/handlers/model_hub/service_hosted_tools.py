@@ -53,6 +53,8 @@ from .hosted_images import (
     unsupported_argument,
 )
 from .hosted_tools import (
+    IMAGE_TOOL,
+    ImageInventory,
     ExecutorCandidate,
     HostedEvidence,
     HostedToolSettingRefused,
@@ -63,7 +65,7 @@ from .hosted_tools import (
     image_models_of,
     live_image_inventory,
 )
-from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
+from .hosted_turn import ExecutorSlot, TurnHostedTools
 from .request import ModelHubRequest
 from .source_filter import SOURCE_FILTER_TOOLS, SourceFilterHooks, record_for
 from .source_filter_rewrite import RewriteRunner
@@ -740,40 +742,25 @@ class _ModelHubHostedToolsMixin:
     async def generate_image(self, payload: object) -> dict:
         """One standalone, metered call. No turn, gateway token, or chat route is needed."""
 
-        def inventory() -> TurnHostedTools:
+        def inventory() -> ImageInventory | None:
             return live_image_inventory(self.store.load(), evidence=self.hosted_evidence())
 
-        snapshot = await asyncio.to_thread(inventory)
-        return await self._execute_image(payload, snapshot, language="en", live=True)
-
-    async def run_image_tool(self, payload: object, *, turn: TurnHostedTools | None, language: str = "en") -> dict:
-        """Run one ``image_generate`` call directly on the images endpoint of the model it names (§7.4).
-
-        ``turn`` freezes both advertised choices and the inventory for explicit aliases.
-        There is no chain and no fallback: a failed call says
-        which other models the turn offers, and the model may call again with
-        one. The call is metered on its Source and never changes Source health.
-        """
-
-        return await self._execute_image(payload, turn, language=language, live=False)
-
-    async def _execute_image(
-        self, payload: object, turn: TurnHostedTools | None, *, language: str, live: bool,
-    ) -> dict:
         def say(key: str, **params: str) -> str:
-            return i18n_t(key, language, **params)
+            return i18n_t(key, "en", **params)
 
+        snapshot = await asyncio.to_thread(inventory)
         try:
             # Reference images are megabytes of base64: validated off the controller loop.
             call = await asyncio.to_thread(parse_image_call, payload)
         except ExecutorCallRefused as refused:
             raise ModelHubError(refused.code, status=refused.status) from None
-        if turn is None or IMAGE_TOOL not in turn.tools or (not live and not turn.images):
+        if snapshot is None:
             raise ModelHubError("tool_not_enabled", status=409)
-        choice = image_for_call(turn, call.model)
-        if choice is not None:
-            call = replace(call, model=choice.model_id)
-        others = any(item.model_id != call.model for item in turn.images)
+        choice = image_for_call(snapshot, call.model)
+        if choice is None:
+            raise ModelHubError("image_model_unavailable", status=409)
+        call = replace(call, model=choice.model_id)
+        others = any(item.model_id != call.model for item in snapshot.models)
 
         def failed(reason: Failure) -> dict:
             # The pointer to the model list follows the reason in its text; its code stays its own.
@@ -781,13 +768,9 @@ class _ModelHubHostedToolsMixin:
                 reason = reason.also(say("modelHub.hostedTools.imageAlternatives"))
             return {"record": failed_record(reason)}
 
-        if choice is None:
-            if live:
-                raise ModelHubError("image_model_unavailable", status=409)
-            return failed(Failure(say("hostedTools.image.notOffered", model=call.model), "image_model_unavailable"))
         unsupported = unsupported_argument(call, choice.spec)
         if unsupported is not None:
-            takers = image_model_names(item.model_id for item in turn.images if unsupported_argument(call, item.spec) is None)
+            takers = image_model_names(item.model_id for item in snapshot.models if unsupported_argument(call, item.spec) is None)
             text = say("modelHub.hostedTools.imageParamUnsupported", model=call.model, param=unsupported)
             if takers:
                 text = f"{text} {say('modelHub.hostedTools.imageParamTakers', models=takers)}"
@@ -796,7 +779,7 @@ class _ModelHubHostedToolsMixin:
         async def admitted() -> ModelHubSourceConfig | None:
             # The config grows with use: read it off the controller loop.
             config = await asyncio.to_thread(self.store.load)
-            if live and not hosted_tool_setting(config, IMAGE_TOOL).enabled:
+            if not hosted_tool_setting(config, IMAGE_TOOL).enabled:
                 return None
             return admitted_image(config, choice, evidence=self.hosted_evidence())
 
@@ -843,7 +826,7 @@ class _ModelHubHostedToolsMixin:
         if result is None or result.record["status"] != "completed":
             # A rejection may be about a provider-specific option, not the model or endpoint.
             if not call.options and outcome is not None and outcome.kind is not RawOutcomeKind.SUCCESS:
-                await self._learn_image_refusal(source, call.model, outcome, advertised=choice in turn.images)
+                await self._learn_image_refusal(source, call.model, outcome, advertised=choice in snapshot.models)
             if failed_reason is None and result is not None:
                 failed_reason = Failure(result.record["error"], result.record.get("error_code"))
             answer = failed(failed_reason or failure(say, "modelHub.hostedTools.unreadable"))
@@ -851,8 +834,7 @@ class _ModelHubHostedToolsMixin:
         await self.record_hosted_success(
             source, call.model, IMAGE_TOOL, "direct", engine_release=outcome.engine_release if outcome else None,
         )
-        if live:
-            execution["executor_source_name"] = source.display_name
+        execution["executor_source_name"] = source.display_name
         answer: dict[str, Any] = {"record": result.record, "execution": execution, "images": [
             {"data": data} for data in result.images
         ]}

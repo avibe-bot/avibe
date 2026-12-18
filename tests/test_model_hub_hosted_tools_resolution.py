@@ -417,12 +417,12 @@ def test_an_explicit_alias_skips_refused_sources_at_freeze(tmp_path, monkeypatch
     monkeypatch.undo()
     first = _source("src_first001", "openai", "openai_responses", "gpt-image-2.6", listed=("relay/art",))
     second = _source("src_next0001", "custom", "openai_chat", "relay/art")
-    turn = freeze_turn_tools(
+    inventory = hosted_tools_module.live_image_inventory(
         _config(sources=[first, second]),
         evidence=_evidence(tmp_path, (first, "relay/art", "image_generate", "call"), sources=[first, second]),
-        spec_for=hosted_tool_spec,
     )
-    choice = hosted_tools_module.image_for_call(turn, "relay/art")
+    assert inventory is not None
+    choice = hosted_tools_module.image_for_call(inventory, "relay/art")
     assert choice is not None and choice.source_id == second.id
 
 
@@ -467,12 +467,16 @@ def test_the_image_enum_is_deterministic_with_the_default_first(tmp_path):
     assert image_choices(_config(sources=[on_messages]), evidence=evidence).models == ()
 
 
-def test_a_turn_freezes_its_tools_executors_and_image_enum_and_each_hop_states_its_own_facts(tmp_path):
-    """MH-HOSTED-001: every tool is on unless turned off; the turn freezes the set, each search tool's executor order
-    with the identity it was built under, and the image enum; a hop states facts only, the enum's params sorted."""
+def test_a_turn_freezes_only_search_and_fetch_and_each_hop_states_its_own_facts(tmp_path, monkeypatch):
+    """MH-HOSTED-001: an enabled image catalog is not resolved or declared on a chat hop."""
+    def unexpected(*args, **kwargs):
+        pytest.fail("Vibey turn resolution must not scan image inventory")
+
+    monkeypatch.setattr(hosted_tools_module, "image_choices", unexpected)
+    monkeypatch.setattr(hosted_tools_module, "_image_aliases", unexpected)
     evidence = _evidence(tmp_path)
     turn = freeze_turn_tools(_config(), evidence=evidence, spec_for=_spec_for)
-    assert turn.tools == {"web_search", "x_search", "image_generate", "web_fetch"}
+    assert turn.tools == {"web_search", "x_search", "web_fetch"}
     assert turn.executors == {
         "web_search": (
             ExecutorSlot(CLAUDE_SUB.id, "claude-opus-5-5", identity_digest(CLAUDE_SUB), label=CLAUDE_SUB.id),
@@ -489,7 +493,6 @@ def test_a_turn_freezes_its_tools_executors_and_image_enum_and_each_hop_states_i
             )
         ),
     }
-    image = {"description": "Grok Imagine", "params": ["images", "size"], "size_forms": ["pixels"]}
     assert hop_hosted_tools(turn, OPENAI, "gpt-6-astra", evidence=evidence, spec_for=_spec_for) == {
         "web_search": {
             "native": "assumed", "declaration": {"type": "web_search"},
@@ -498,28 +501,19 @@ def test_a_turn_freezes_its_tools_executors_and_image_enum_and_each_hop_states_i
         # OpenAI does not run X search: the hop takes the function.
         "x_search": {"native": "unsupported", "replay": "unsupported"},
         "web_fetch": {"native": "unsupported", "replay": "unsupported"},
-        "image_generate": {
-            "models": [
-                {"source_id": "src_xai00001", "model_id": "grok-imagine-image", **image},
-                {**{"source_id": "src_oai00001", "model_id": "gpt-image-2", **image}, "description": "OpenAI's image model"},
-            ],
-            "default": {"source_id": "src_xai00001", "model_id": "grok-imagine-image"},
-        },
     }
-    # A hop whose Source refused a tool says so; the image enum stays the turn's.
+    # A hop whose Source refused a tool says so.
     refused = _evidence(tmp_path / "r", (XAI, "grok-4.6", "web_search", "call"))
     assert hop_hosted_tools(turn, XAI, "grok-4.6", evidence=refused, spec_for=_spec_for)["web_search"] == {
         "native": "unsupported", "replay": "unsupported", "refused": True,
     }
-    # Off, or with no image model available, a tool is not declared at all.
+    # Disabled tools are not declared.
     off = _config({
         "x_search": ModelHubHostedToolConfig(enabled=False),
         "web_fetch": ModelHubHostedToolConfig(enabled=False),
     }, sources=[CLAUDE_SUB, OPENAI, GEMINI])
-    turn = freeze_turn_tools(
-        off, evidence=_evidence(tmp_path / "o", (OPENAI, "gpt-image-2", "image_generate", "call")), spec_for=_spec_for,
-    )
-    assert (turn.tools, turn.images) == ({"web_search"}, ())
+    turn = freeze_turn_tools(off, evidence=evidence, spec_for=_spec_for)
+    assert turn.tools == {"web_search"}
     assert set(hop_hosted_tools(turn, OPENAI, "gpt-6-astra", evidence=evidence, spec_for=_spec_for)) == {"web_search"}
 
 

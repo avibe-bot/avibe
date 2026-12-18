@@ -627,7 +627,7 @@ const ImageModelRow = React.memo(function ImageModelRow({
 });
 
 /**
- * The image models `image_generate` offers now, with the default Vibey names when
+ * The image models `vibe models image` offers now, with the default an Agent gets when
  * it does not pick one. The saved default is shown as saved, even when it is no
  * longer offered, and can always be reset; the default in use is the server's
  * `effective_default`. Automatic is named only while it is what is in use: with a
@@ -836,7 +836,8 @@ const ToolCard = React.memo(function ToolCard({
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex min-w-0 flex-wrap items-center gap-2">
             <h3 className="model-hub-tool-name font-bold text-foreground">{name}</h3>
-            <code className="model-hub-pill model-hub-fill-0a border border-edge font-mono font-normal text-muted">{tool.name}</code>
+            {/* The image card names the command Agents run, not a Vibey tool. */}
+            <code className="model-hub-pill model-hub-fill-0a border border-edge font-mono font-normal text-muted">{tool.name === 'image_generate' ? t('settings.models.tools.image.command') : tool.name}</code>
           </span>
           <span className="model-hub-tool-description">{t(`settings.models.tools.tool.${tool.name}.description`)}</span>
         </span>

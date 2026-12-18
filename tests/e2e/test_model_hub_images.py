@@ -1,9 +1,9 @@
 """MH-HOSTED-GATEWAY-007, once per release (``vibey-hosted-tools.md`` §7.4): each image path through the real engine.
 
-A Vibey turn's ``image_generate`` call goes through the production gateway and
+The standalone image RPC goes through Model Hub and
 the pinned engine to a loopback upstream that answers as the vendor's images
 endpoint does. Each path the bundled overlay offers must reach that upstream
-with the request the gateway built, and come back as the canonical answer; an
+with the request Model Hub built, and come back as the canonical answer; an
 image model the engine itself refuses must never be learned as the upstream's
 refusal.
 
@@ -16,15 +16,13 @@ from __future__ import annotations
 
 from contextlib import AsyncExitStack, asynccontextmanager
 
-import aiohttp
 import pytest
 from aiohttp import web
 
 from config.v2_config import ModelHubModelConfig
 from core.handlers.model_hub import hosted_tools as hosted_tools_module
 from core.handlers.model_hub.capability_evidence import EvidenceFeature
-from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
-from modules.agents.model_hub import ModelHubRuntimeRouter
+from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 from tests.e2e.test_model_hub_runtime import _isolated_engine_adapter
 from tests.scenario_harness.model_hub import MemoryModelHubStore, service_for
 from tests.test_model_hub_google import _server
@@ -40,8 +38,8 @@ PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAh
 
 
 @asynccontextmanager
-async def _image_turn(tmp_path, monkeypatch, *, vendor, protocol, chat_model, base_path, answer, listed=()):
-    """A Vibey turn on one API-key Source, through the production gateway and the pinned engine."""
+async def _image_rpc(tmp_path, monkeypatch, *, vendor, protocol, chat_model, base_path, answer, listed=()):
+    """A standalone call on one API-key Source through the pinned engine."""
 
     requests: list[dict] = []
 
@@ -63,23 +61,13 @@ async def _image_turn(tmp_path, monkeypatch, *, vendor, protocol, chat_model, ba
             config = _vibey_service(tmp_path / "service", [source]).store.config
             service = service_for(tmp_path / "service", MemoryModelHubStore(config), adapter)
             await service.runtime_start()
-            gateway = ModelHubTurnGateway(service)
-            try:
-                router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
-                hop = await router.resolve_hop("menu-alias", process_scope="vibey:image", turn_id="turn-image-e2e")
+            tools = service.hosted_tools_status()["hosted_tools"]["tools"]
+            models = next(tool["models"] for tool in tools if tool["name"] == "image_generate")
 
-                async def call(arguments):
-                    async with aiohttp.ClientSession() as client:
-                        async with client.post(
-                            f'{hop["base_url"]}/hosted-tools/image_generate',
-                            headers={"Authorization": f'Bearer {hop["token"]}', **hop["request_headers"]},
-                            json={"arguments": arguments},
-                        ) as response:
-                            return response.status, await response.json(content_type=None)
+            async def call(arguments):
+                return await dispatch_model_hub_rpc(service, "generate_image", {"arguments": arguments})
 
-                yield service, source, hop, call, requests
-            finally:
-                await gateway.close()
+            yield service, source, [model["model_id"] for model in models], call, requests
 
 
 SERVED = (200, {"created": 1, "data": [{"b64_json": PNG}], "size": "1536x1024", "quality": "medium",
@@ -126,15 +114,14 @@ SERVED = (200, {"created": 1, "data": [{"b64_json": PNG}], "size": "1536x1024", 
 async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
     tmp_path, monkeypatch, vendor, protocol, chat_model, base_path, arguments, upstream,
 ):
-    """MH-HOSTED-GATEWAY-007: the offered model, the request the gateway built, and the canonical answer."""
+    """MH-HOSTED-GATEWAY-007: the offered model, the request Model Hub built, and the canonical answer."""
 
-    async with _image_turn(
+    async with _image_rpc(
         tmp_path, monkeypatch, vendor=vendor, protocol=protocol, chat_model=chat_model, base_path=base_path,
         answer=SERVED, listed=(arguments["model"],),
-    ) as (service, source, hop, call, requests):
-        assert arguments["model"] in {model["model_id"] for model in hop["hosted_tools"]["image_generate"]["models"]}
-        status, answer = await call(arguments)
-    assert status == 200, answer
+    ) as (service, source, models, call, requests):
+        assert arguments["model"] in models
+        answer = await call(arguments)
     assert requests == [{"path": upstream[0], "body": upstream[1]}]
     assert answer["record"] == {"status": "completed", "sources": []}
     assert answer["images"] == [{"data": PNG}]
@@ -142,6 +129,7 @@ async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
         "mode": "direct",
         "executor_origin": {"provider": vendor, "api": protocol, "model": arguments["model"]},
         "executor_source_id": source.id,
+        "executor_source_name": source.display_name,
         "executor_billing": "metered",
         **({"cost": answer["execution"]["cost"]} if "cost" in answer["execution"] else {}),
     }
@@ -151,13 +139,13 @@ async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
 @pytest.mark.asyncio
 async def test_listed_alias_reaches_the_image_endpoint_without_being_advertised(tmp_path, monkeypatch):
     """MH-HOSTED-GATEWAY-007: never strip a relay's namespace or send it to the chat provider."""
-    async with _image_turn(
+    async with _image_rpc(
         tmp_path, monkeypatch, vendor="custom", protocol="openai_responses", chat_model="chat", base_path="/v1",
         answer=SERVED, listed=("gpt-image-2.6", "relay/art"),
-    ) as (_service, _source, hop, call, requests):
-        assert [m["model_id"] for m in hop["hosted_tools"]["image_generate"]["models"]] == ["gpt-image-2.6"]
-        status, answer = await call({"model": "relay/art", "prompt": "a cat"})
-    assert status == 200 and answer["images"] == [{"data": PNG}]
+    ) as (_service, _source, models, call, requests):
+        assert models == ["gpt-image-2.6"]
+        answer = await call({"model": "relay/art", "prompt": "a cat"})
+    assert answer["images"] == [{"data": PNG}]
     assert requests == [{"path": "/v1/images/generations", "body": {
         "model": "relay/art", "prompt": "a cat", "response_format": "b64_json",
     }}]
@@ -184,11 +172,11 @@ async def test_only_an_upstream_refusal_teaches_that_a_source_lacks_an_image_mod
     else:
         vendor, chat_model, model = "openai", "gpt-6-astra", "gpt-image-2"
     not_served = (404, {"error": {"message": "Not Found", "type": "invalid_request_error"}})
-    async with _image_turn(
+    async with _image_rpc(
         tmp_path, monkeypatch, vendor=vendor, protocol="openai_responses", chat_model=chat_model, base_path="/v1",
         answer=not_served, listed=(model,),
-    ) as (service, source, _hop, call, requests):
-        status, answer = await call({"model": model, "prompt": "a lighthouse"})
+    ) as (service, source, _models, call, requests):
+        answer = await call({"model": model, "prompt": "a lighthouse"})
         refused = service.hosted_evidence().unsupported(source, model, EvidenceFeature.hosted("image_generate", "call"))
-    assert status == 200 and answer["record"]["status"] == "failed", answer
+    assert answer["record"]["status"] == "failed", answer
     assert (len(requests), refused) == ((0, False) if refusal == "engine" else (1, True))
