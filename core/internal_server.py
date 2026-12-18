@@ -1813,6 +1813,16 @@ def create_app(
             logger.exception("internal platform reconcile failed")
             return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)})
 
+    @app.post("/internal/dm-names-cleared")
+    async def _dm_names_cleared(request: Request) -> Any:
+        """Only a lookup hint. The controller rechecks the binding before reading or writing."""
+        data = await _safe_json(request)
+        platform, ids = data.get("platform"), data.get("user_ids")
+        if not isinstance(platform, str) or not isinstance(ids, list) or not all(isinstance(uid, str) for uid in ids):
+            return JSONResponse(status_code=400, content={"ok": False})
+        controller.dm_names.refresh(platform, controller.im_clients.get(platform), ids)
+        return {"ok": True}
+
     @app.post("/internal/scope-session-hint")
     async def _scope_session_hint(request: Request) -> Any:
         """Whether a scope's current session still runs another Agent than its route."""

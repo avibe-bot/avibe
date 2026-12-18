@@ -2866,6 +2866,10 @@ class SlackBot(BaseIMClient):
             except Exception as exc:
                 logger.debug(f"Slack web client close failed: {exc}")
 
+    def retry_user_info(self, user_id: str) -> None:
+        self._user_info_retry_at.pop(user_id, None)
+        self._user_info_cache.pop(user_id, None)
+
     async def get_user_info(self, user_id: str) -> Dict[str, Any]:
         """Get information about a Slack user (cached permanently)"""
         cached = self._user_info_cache.get(user_id)

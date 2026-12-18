@@ -88,7 +88,9 @@ def _merge_settings_changes(
     return merged
 
 
-def _require_preserved_access_policy(current: SettingsState, candidate: SettingsState) -> None:
+def _require_preserved_access_policy(
+    current: SettingsState, candidate: SettingsState, *, baseline: bool = False,
+) -> None:
     """Compare access effects against the snapshot held by the SQLite write lock."""
     from vibe.authorization import InstanceAuthorizationError
 
@@ -124,7 +126,7 @@ def _require_preserved_access_policy(current: SettingsState, candidate: Settings
     def members(state):
         return {
             key: (user.is_admin, user.enabled, user.bound_at, user.dm_chat_id,
-                  user.display_name, user.display_name_custom)
+                  None if baseline else (user.display_name, user.display_name_custom))
             for key, user in state.users.items()
         }
 
@@ -361,7 +363,9 @@ class SQLiteSettingsService:
                     # A protected-field echo may equal the loaded value but no
                     # longer equal the authoritative value. Reject that stale
                     # snapshot before delta merging could silently drop the echo.
-                    _require_preserved_access_policy(current, baseline)
+                    # DM names are different: an unchanged name is explicitly
+                    # merged from current. Check names only on the final state.
+                    _require_preserved_access_policy(current, baseline, baseline=True)
                 state = _merge_settings_changes(current, draft, baseline)
             # IM, bind codes and import have ambient local authority for other
             # settings, but never supply the Web caller's explicit identity.

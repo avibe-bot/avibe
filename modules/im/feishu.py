@@ -1413,6 +1413,10 @@ class FeishuBot(BaseIMClient):
     # ------------------------------------------------------------------
     # User / channel info
     # ------------------------------------------------------------------
+    def retry_user_info(self, user_id: str) -> None:
+        self._user_info_retry_at.pop(user_id, None)
+        self._user_info_cache.pop(user_id, None)
+
     async def get_user_info(self, user_id: str) -> Dict[str, Any]:
         """Get information about a Feishu user by open_id (cached permanently)."""
         cached = self._user_info_cache.get(user_id)

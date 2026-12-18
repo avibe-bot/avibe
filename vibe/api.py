@@ -7954,6 +7954,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
         new_topic_require_mention = bool(getattr(platform_config, "require_mention", True))
     # Keep unvalidated request candidates out of the process-wide cache.
     with contextlib.closing(SettingsStore()) as store:
+        before = store.get_user(native_id, platform) if kind == "user" and "display_name" in changes else None
         try:
             saved = scope_settings.apply_scope_change(
                 store,
@@ -7976,6 +7977,8 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
             raise ScopeSettingsRequestError("user_not_found", "User not found", status=404) from exc
         if kind == "user":
             settings_payload = _user_settings_payload(saved, platform)
+            if before and before.display_name_custom and not saved.display_name and context.can_manage_access_members:
+                _refresh_cleared_dm_names(platform, [native_id])
         else:
             settings_payload = _scope_settings_payload(saved, platform)
         _annotate_scope_bots(store, [settings_payload])
@@ -19167,6 +19170,18 @@ def get_users(platform: Optional[str] = None) -> dict:
     return {"ok": True, "users": users}
 
 
+def _refresh_cleared_dm_names(platform: str, user_ids: list[str]) -> None:
+    if not user_ids or platform not in {"slack", "discord", "lark", "feishu"}:
+        return
+    try:
+        from vibe import internal_client
+
+        internal_client.notify_dm_names_cleared(platform, user_ids)
+    except Exception:
+        # Optional controller hint after commit. A disconnected platform can learn on next DM.
+        logger.debug("Could not schedule DM name refresh on %s", platform)
+
+
 def save_users(payload: dict, *, user_context: Any = None) -> dict:
     """Save user settings (bulk update from UI)."""
     from vibe.authorization import require_instance_role
@@ -19176,6 +19191,7 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
     with contextlib.closing(SettingsStore()) as store:
         platform = payload.get("platform") or _current_platform()
 
+        cleared = []
         users = {}
         for user_id, up in (payload.get("users") or {}).items():
             if not isinstance(up, dict):
@@ -19202,6 +19218,8 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
             )
             if isinstance(up.get("display_name"), str):
                 users[user_id].edit_display_name(user_id, up["display_name"])
+                if existing and existing.display_name_custom and not users[user_id].display_name:
+                    cleared.append(user_id)
 
         # Merge instead of replace: update existing users and add new ones,
         # but preserve users not included in the payload (e.g. concurrently bound)
@@ -19214,7 +19232,10 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
             store.save(user_context=user_context, new_dm_keys=keys)
         else:
             store.save(user_context=user_context)
-        return get_users(platform)
+        result = get_users(platform)
+        if authority.can_manage_access_members:
+            _refresh_cleared_dm_names(platform, cleared)
+        return result
 
 
 def toggle_admin(user_id: str, is_admin: bool, platform: Optional[str] = None) -> dict:

@@ -49,6 +49,30 @@ def test_read_legacy_junk_and_preserve_omitted_name_across_stale_saves(store):
         stale.close()
 
 
+@pytest.mark.parametrize("edit_id", ["changed", "other"])
+def test_member_preferences_survive_concurrent_dm_name_learning(store, monkeypatch, edit_id):
+    """PERMISSIONS-013: a name learned after the Web read is not a Member edit."""
+    from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
+
+    store.set_users_for_platform("slack", {"changed": UserSettings(), "other": UserSettings()})
+    store.save()
+    save = SettingsStore.save
+
+    def learn_before_lock(candidate, **kwargs):
+        with store._service.engine.begin() as conn:
+            fill_dm_display_name(conn, "slack", "changed", "Alice")
+        save(candidate, **kwargs)
+
+    monkeypatch.setattr(SettingsStore, "save", learn_before_lock)
+    member = AuthorizationContext(instance_role="member")
+    payload = {"platform": "slack", "users": {edit_id: {"custom_cwd": "/keep"}}}
+    users = api.save_users(payload, user_context=member)["users"]
+    assert users[edit_id]["custom_cwd"] == "/keep"
+    assert users["changed"]["display_name"] == "Alice" and not users["changed"]["display_name_custom"]
+    with pytest.raises(InstanceAuthorizationError):
+        api.save_users({"platform": "slack", "users": {"changed": {"display_name": ""}}}, user_context=member)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", ["slack", "discord", "lark"])
 async def test_owner_wins_inflight_backfill_then_clear_allows_refill(store, platform):
@@ -113,6 +137,43 @@ async def test_bounded_backfill_backoff_timeout_and_shutdown(store, monkeypatch)
     await asyncio.wait_for(started.wait(), 3)
     await asyncio.wait_for(names.stop(), 1)
     assert all(not u["display_name"] for u in api.get_users("slack")["users"].values())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bulk", [True, False])
+async def test_clear_returns_empty_and_retries_only_that_binding_without_waiting(store, monkeypatch, bulk):
+    from vibe import internal_client
+
+    store.set_users_for_platform("slack", {"U": UserSettings(), "other": UserSettings()})
+    store.save()
+    names = DMNames()
+    client = SimpleNamespace(get_user_info=AsyncMock(side_effect=TimeoutError()))
+    assert not await names.lookup(client, "slack", "U")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fetch(uid):
+        started.set()
+        await release.wait()
+        return {"name": "Alice"}
+
+    client.get_user_info = AsyncMock(side_effect=fetch)
+    monkeypatch.setattr(internal_client, "notify_dm_names_cleared", lambda p, ids: names.refresh(p, client, ids))
+    _edit("slack", "U", display_name="Remark")
+    if bulk:
+        cleared = _edit("slack", "U", display_name="")
+    else:
+        cleared = api.patch_scope_settings({
+            "scope": "user", "id": "U", "platform": "slack", "changes": {"display_name": ""},
+        }, user_context=instance_owner_context())["settings"]
+    assert not cleared["display_name"] and not cleared["display_name_custom"]
+    await asyncio.wait_for(started.wait(), 2)
+    assert not api.get_users("slack")["users"]["U"]["display_name"]
+    release.set()
+    await names._refreshes["slack"]
+    client.get_user_info.assert_awaited_once_with("U")
+    users = api.get_users("slack")["users"]
+    assert users["U"]["display_name"] == "Alice" and not users["U"]["display_name_custom"]
+    assert not users["other"]["display_name"]
 
 
 @pytest.mark.asyncio

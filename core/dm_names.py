@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 _LOOKUP_SECONDS = 3
 _RETRY_SECONDS = 6 * 3600
 _BACKFILL_LIMIT = 20
+_LOOKUP_PLATFORMS = {"slack", "discord", "lark", "feishu"}
+_NATIVE_USER_ID = re.compile(r"[a-zA-Z0-9_~-]{1,256}")
 
 
 def _unnamed(platform: str, deferred: set[str]) -> list[str]:
@@ -25,7 +27,7 @@ def _unnamed(platform: str, deferred: set[str]) -> list[str]:
         if uid in deferred or not user.enabled or user.display_name or user.display_name_custom:
             continue
         # Only pass native identifiers to adapters that interpolate a path segment.
-        if re.fullmatch(r"[a-zA-Z0-9_~-]{1,256}", uid):
+        if _NATIVE_USER_ID.fullmatch(uid):
             result.append(uid)
             if len(result) == _BACKFILL_LIMIT:
                 break
@@ -44,6 +46,8 @@ class DMNames:
     def __init__(self) -> None:
         self._cache: dict[tuple[str, str], tuple[float, str]] = {}
         self._tasks: dict[str, asyncio.Task] = {}
+        self._refreshes: dict[str, asyncio.Task] = {}
+        self._cleared: dict[str, set[str]] = {}
         self._closed = False
 
     async def lookup(self, client: Any, platform: str, uid: str, data: dict | None = None) -> str:
@@ -77,10 +81,39 @@ class DMNames:
         return ""
 
     def start(self, platform: str, client: Any) -> None:
-        if self._closed or platform not in {"slack", "discord", "lark", "feishu"} or client is None:
+        if self._closed or platform not in _LOOKUP_PLATFORMS or client is None:
             return
         if platform not in self._tasks or self._tasks[platform].done():
             self._tasks[platform] = asyncio.create_task(self._backfill(platform, client))
+
+    def refresh(self, platform: str, client: Any, ids: list[str]) -> None:
+        """Owner clears run separately from the startup queue, one at a time."""
+        if self._closed or platform not in _LOOKUP_PLATFORMS or client is None:
+            return
+        pending = self._cleared.setdefault(platform, set())
+        for uid in ids[:_BACKFILL_LIMIT]:
+            if len(pending) < _BACKFILL_LIMIT and _NATIVE_USER_ID.fullmatch(uid):
+                pending.add(uid)
+        if platform not in self._refreshes or self._refreshes[platform].done():
+            self._refreshes[platform] = asyncio.create_task(self._refresh(platform, client, pending))
+
+    async def _refresh(self, platform: str, client: Any, pending: set[str]) -> None:
+        while pending:
+            uid = pending.pop()
+            try:
+                user = await asyncio.to_thread(lambda: SettingsStore.get_instance().get_user(uid, platform))
+                if not user or not user.enabled or user.display_name or user.display_name_custom:
+                    continue
+                if not self._cache.get((platform, uid), (0, ""))[1]:
+                    self._cache.pop((platform, uid), None)
+                    retry = getattr(client, "retry_user_info", None)
+                    if retry:
+                        retry(uid)
+                name = await self.lookup(client, platform, uid)
+                if name:
+                    await asyncio.to_thread(_store, platform, uid, name)
+            except Exception:
+                logger.debug("DM name refresh unavailable on %s", platform)
 
     async def _backfill(self, platform: str, client: Any) -> None:
         try:
@@ -99,7 +132,10 @@ class DMNames:
         if platform is None:
             self._closed = True
         self._cache = {k: v for k, v in self._cache.items() if platform and k[0] != platform}
-        tasks = [self._tasks.pop(p) for p in list(self._tasks) if platform is None or p == platform]
+        tasks = []
+        for group in (self._tasks, self._refreshes):
+            tasks.extend(group.pop(p) for p in list(group) if platform is None or p == platform)
+        self._cleared = {p: ids for p, ids in self._cleared.items() if platform and p != platform}
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
