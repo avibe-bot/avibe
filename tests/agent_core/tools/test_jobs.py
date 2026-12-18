@@ -318,6 +318,44 @@ async def test_a_finished_wrapper_leaves_the_registry(tmp_path):
     assert _wait_until(lambda: job_id not in host._children, timeout_s=5)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX waitpid and process groups")
+@pytest.mark.parametrize("reason", ["aborted", "timeout"])
+async def test_a_stopped_job_is_gone_before_the_reaper_publishes_returncode(tmp_path, monkeypatch, reason):
+    """MESSAGE-DELIVERY-330: Stop and the host deadline both need the very first status after kill."""
+    import threading
+
+    host = LocalJobHost(str(tmp_path / "jobs"))
+    job_id = await _start(host, tmp_path, "sleep 30")
+    child = host._children[job_id]
+    release = threading.Event()
+    publish = child._handle_exitstatus
+
+    def hold_after_waitpid(status):
+        # The real waitpid has reaped the wrapper, but wait() still owns Popen's waitpid lock.
+        release.wait(10)
+        publish(status)
+
+    monkeypatch.setattr(child, "_handle_exitstatus", hold_after_waitpid)
+    try:
+        if reason == "timeout":
+            # Expire the host's deadline only, leaving the wrapper waiting for the command.
+            meta = host.meta(job_id)
+            meta["deadline_at"] = "2000-01-01T00:00:00Z"
+            host._write_meta(job_id, meta)
+            status = await host.wait(job_id, deadline_s=0)
+        else:
+            await host.kill(job_id, reason=reason)
+            status = host.status(job_id)
+
+        assert not jobs_module._group_exists(child.pid)
+        assert child.returncode is None
+        assert host.stop_reason(job_id) == reason
+        assert status.state == "gone"
+    finally:
+        release.set()
+        assert _wait_until(lambda: job_id not in host._children)
+
+
 async def test_the_first_recorded_stop_reason_wins(tmp_path, monkeypatch):
     """Two stoppers that both saw no reason yet: the second must not overwrite the first."""
     host = LocalJobHost(str(tmp_path / "jobs"))
