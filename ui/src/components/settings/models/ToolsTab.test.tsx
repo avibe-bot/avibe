@@ -495,7 +495,7 @@ describe('ToolsTab image card', () => {
     return onSave;
   };
 
-  it('MH-HOSTED-UI-022: collapses the available image models list by default below the default picker, and toggles open and closed', async () => {
+  it('MH-HOSTED-UI-022: lists each offered model with its Source and per-image price, and marks the default in use', async () => {
     const user = userEvent.setup();
     renderImage({ models, effective_default: { source_id: RELAY.id, model_id: 'gpt-image-2' } }, 'zh');
     const imageCard = card('图片生成');
