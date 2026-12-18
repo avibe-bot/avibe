@@ -8301,18 +8301,59 @@ def _lark_credentials(app_id: str, app_secret: str, domain: str) -> tuple[str, s
     return app_id, app_secret, domain
 
 
-def slack_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or _stored_platform_secret("slack", "bot_token")
-    try:
-        from slack_sdk.web import WebClient
-        from vibe.proxy import resolve_proxy
+def _im_failure(exc: Exception) -> dict:
+    """Only fixed codes cross the provider boundary, never transport diagnostics."""
+    import aiohttp
+    from slack_sdk.errors import SlackApiError
+    from vibe.proxy import InvalidVerificationProxy
 
-        proxy = resolve_proxy(proxy_url)
-        client = WebClient(token=bot_token, proxy=proxy)
-        response = client.auth_test()
-        return {"ok": True, "response": response.data}
+    code = "provider_error"
+    if isinstance(exc, InvalidVerificationProxy):
+        code = "invalid_proxy"
+    elif isinstance(exc, SlackApiError):
+        payload = getattr(exc.response, "data", None)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if error in ("invalid_auth", "not_authed", "token_revoked", "token_expired", "missing_scope"):
+            code = error
+    elif isinstance(exc, PermissionError) or getattr(exc, "status", None) in (401, 403):
+        code = "unauthorized"
+    elif isinstance(exc, (ValueError, aiohttp.ContentTypeError)):
+        code = "invalid_response"
+    elif isinstance(exc, (OSError, aiohttp.ClientConnectionError)):
+        code = "network"
+    return {"ok": False, "error": code}
+
+
+def _im_identity(data: Any, fields: tuple[str, ...], token: str) -> dict:
+    # Keep wizard identity fields, not the provider envelope or service URLs.
+    if not isinstance(data, dict):
+        raise ValueError()
+    identity = {key: data[key] for key in fields if type(data.get(key)) in (str, int)}
+    if not identity or any("://" in str(v) or (token and token in str(v)) for v in identity.values()):
+        raise ValueError()
+    return {"ok": True, "response": identity}
+
+
+def _settings_slack_client(token: str, proxy: str | None = None):
+    from slack_sdk.web import WebClient
+
+    # SDK debug and retry records include raw requests and provider bodies.
+    # Scope this to Settings; do not mutate the adapter's shared logger.
+    quiet = logging.Logger("settings.slack")
+    quiet.disabled = True
+    return WebClient(token=token, proxy=proxy, logger=quiet)
+
+
+def slack_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
+    from vibe.proxy import resolve_proxy, verification_proxy_url
+
+    try:
+        proxy = resolve_proxy(verification_proxy_url(proxy_url))
+        bot_token = bot_token or _stored_platform_secret("slack", "bot_token")
+        response = _settings_slack_client(bot_token, proxy).auth_test()
+        return _im_identity(response.data, ("team", "user", "team_id", "user_id", "bot_id"), bot_token)
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def list_channels(
@@ -8323,7 +8364,10 @@ def list_channels(
 ) -> dict:
     from core import chat_discovery
 
-    bot_token = bot_token or _stored_platform_secret("slack", "bot_token")
+    try:
+        bot_token = bot_token or _stored_platform_secret("slack", "bot_token")
+    except Exception as exc:
+        return _im_failure(exc)
     return chat_discovery.channels_response(
         "slack",
         bot_token=bot_token,
@@ -8348,13 +8392,12 @@ def list_channels_live(bot_token: str, browse_all: bool = False) -> dict:
     import time
 
     from slack_sdk.errors import SlackApiError
-    from slack_sdk.web import WebClient
 
-    client = WebClient(token=bot_token)
     channels: list[dict] = []
     cursor = None
 
     try:
+        client = _settings_slack_client(bot_token)
         while True:
             for attempt in range(5):
                 try:
@@ -8407,7 +8450,7 @@ def list_channels_live(bot_token: str, browse_all: bool = False) -> dict:
 
         return {"ok": True, "channels": channels, "is_member_only": not browse_all}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def discord_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
@@ -8417,12 +8460,15 @@ def discord_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
 
 
 async def discord_auth_test_async(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
+    from vibe.proxy import verification_proxy_url
+
     try:
+        proxy_url = verification_proxy_url(proxy_url)
+        bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
         data = await _discord_api_get_async(bot_token, "users/@me", proxy_url=proxy_url)
-        return {"ok": True, "response": data}
+        return _im_identity(data, ("id", "username", "global_name"), bot_token)
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def telegram_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
@@ -8432,14 +8478,15 @@ def telegram_auth_test(bot_token: str, proxy_url: str | None = None) -> dict:
 
 
 async def telegram_auth_test_async(bot_token: str, proxy_url: str | None = None) -> dict:
-    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "telegram", "bot_token")
-    try:
-        from vibe.proxy import resolve_proxy
+    from vibe.proxy import resolve_proxy, verification_proxy_url
 
-        proxy = resolve_proxy(proxy_url)
-        return {"ok": True, "response": await _telegram_get_me(bot_token, proxy)}
+    try:
+        proxy = resolve_proxy(verification_proxy_url(proxy_url))
+        bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "telegram", "bot_token")
+        data = await _telegram_get_me(bot_token, proxy)
+        return _im_identity(data, ("id", "username", "first_name", "last_name"), bot_token)
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def delete_channel_scope(
@@ -8498,12 +8545,14 @@ def discord_list_guilds(bot_token: str) -> dict:
 
 
 async def discord_list_guilds_async(bot_token: str) -> dict:
-    bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
     try:
+        bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "discord", "bot_token")
         data = await _discord_api_get_async(bot_token, "users/@me/guilds")
+        if not isinstance(data, list):
+            raise ValueError()
         return {"ok": True, "guilds": data}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def discord_list_channels(
@@ -8526,7 +8575,10 @@ def discord_list_channels(
 
     from storage.settings_service import make_scope_id
 
-    bot_token = bot_token or _stored_platform_secret("discord", "bot_token")
+    try:
+        bot_token = bot_token or _stored_platform_secret("discord", "bot_token")
+    except Exception as exc:
+        return _im_failure(exc)
     parent_scope_id = make_scope_id("discord", "guild", guild_id)
     return chat_discovery.channels_response(
         "discord",
@@ -8554,7 +8606,7 @@ def discord_list_channels_live(bot_token: str, guild_id: str) -> dict:
             )
         return {"ok": True, "channels": channels}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def opencode_options(cwd: str) -> dict:
@@ -19007,17 +19059,17 @@ def lark_auth_test(
     domain: str = "",
     proxy_url: str | None = None,
 ) -> dict:
-    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
-    from vibe.proxy import resolve_proxy
+    from vibe.proxy import resolve_proxy, verification_proxy_url
 
-    proxy = resolve_proxy(proxy_url)
     try:
+        proxy = resolve_proxy(verification_proxy_url(proxy_url))
+        app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
         token = _lark_tenant_token(app_id, app_secret, domain, proxy_url=proxy)
         if not token:
-            return {"ok": False, "error": "Invalid credentials"}
+            return {"ok": False, "error": "unauthorized"}
         return {"ok": True}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 async def lark_auth_test_async(
@@ -19032,17 +19084,17 @@ async def lark_auth_test_async(
     connects directly and bypasses it — that limitation is surfaced by
     ``modules/im/feishu.py`` once at adapter start.
     """
-    app_id, app_secret, domain = await asyncio.to_thread(_lark_credentials, app_id, app_secret, domain)
-    from vibe.proxy import resolve_proxy
+    from vibe.proxy import resolve_proxy, verification_proxy_url
 
-    proxy = resolve_proxy(proxy_url)
     try:
+        proxy = resolve_proxy(verification_proxy_url(proxy_url))
+        app_id, app_secret, domain = await asyncio.to_thread(_lark_credentials, app_id, app_secret, domain)
         token = await _lark_tenant_token_async(app_id, app_secret, domain, proxy_url=proxy)
         if not token:
-            return {"ok": False, "error": "Invalid credentials"}
+            return {"ok": False, "error": "unauthorized"}
         return {"ok": True}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 def lark_list_chats(
@@ -19054,7 +19106,10 @@ def lark_list_chats(
 ) -> dict:
     from core import chat_discovery
 
-    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
+    try:
+        app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
+    except Exception as exc:
+        return _im_failure(exc)
     return chat_discovery.channels_response(
         "lark",
         app_id=app_id,
@@ -19121,7 +19176,7 @@ def lark_list_chats_live(app_id: str, app_secret: str, domain: str = "feishu") -
             req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
             result = _get_with_retry(req)
             if result.get("code") != 0:
-                return {"ok": False, "error": result.get("msg", "Unknown error")}
+                return {"ok": False, "error": "provider_error"}
             data = result.get("data", {})
             items = data.get("items", [])
             channels.extend(
@@ -19151,7 +19206,7 @@ def lark_list_chats_live(app_id: str, app_secret: str, domain: str = "feishu") -
             page += 1
         return {"ok": True, "channels": channels, "truncated": truncated}
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return _im_failure(exc)
 
 
 # ---------------------------------------------------------------------------

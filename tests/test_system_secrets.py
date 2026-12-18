@@ -393,8 +393,9 @@ async def test_saved_platform_probe_resolves_off_loop(custody, monkeypatch, rout
         return resolve(*args, **kwargs)
 
     monkeypatch.setattr(SystemSecretStore, "resolve", worker_resolve)
-    transport = AsyncMock(return_value="fixture-result")
+    transport = AsyncMock(return_value=[] if route == "discord_guilds" else {"id": 1})
     if platform == "lark":
+        transport.return_value = "fixture-result"
         monkeypatch.setattr(api, "_lark_tenant_token_async", transport)
         result = await api.lark_auth_test_async("", "")
         assert transport.await_args.args == ("fixture-app", value, "lark")

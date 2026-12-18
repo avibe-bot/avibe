@@ -55,6 +55,30 @@ def redact_proxy_url(proxy_url: Optional[str]) -> str:
     return "<configured>"
 
 
+class InvalidVerificationProxy(ValueError):
+    """An explicit Settings proxy must be a supported proxy origin."""
+
+
+def verification_proxy_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidVerificationProxy()
+    value = value.strip()
+    if not value:
+        return None
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme in {"http", "https", "socks5", "socks5h"} and parts.hostname
+                and parts.port != 0 and not parts.netloc.endswith(":")
+                and parts.path in {"", "/"} and not parts.query and not parts.fragment
+                and not any(c.isspace() or not c.isprintable() or c == "\\" for c in value)):
+            return value
+    except ValueError:
+        pass
+    raise InvalidVerificationProxy()
+
+
 def resolve_proxy(config_proxy: Optional[str]) -> Optional[str]:
     """Resolve the effective proxy URL for an IM adapter.
 
@@ -102,7 +126,7 @@ def get_system_socks_proxy() -> Optional[str]:
                 host = lines.get("server", "127.0.0.1")
                 port = lines.get("port", "1080")
                 url = f"socks5://{host}:{port}"
-                logger.debug("Detected macOS SOCKS proxy: %s", url)
+                logger.debug("Detected macOS SOCKS proxy")
                 return url
     except Exception:
         pass

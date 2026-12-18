@@ -197,8 +197,39 @@ def test_is_socks_proxy_false_for_non_socks(url) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Discord auth_test SOCKS path: non-2xx must raise (regression for P1 review)
+# Settings verification and provider responses
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("url", ["http://localhost:8080", "https://user:pass@10.0.0.1", "socks5://[::1]:1080", "socks5h://proxy:1080"])
+def test_verification_accepts_local_and_authenticated_proxies(url):
+    assert proxy_module.verification_proxy_url(url) == url
+
+
+@pytest.mark.asyncio
+async def test_telegram_client_reports_stable_failures(caplog):
+    from unittest.mock import AsyncMock, MagicMock
+    import aiohttp
+    from modules.im import telegram_api
+    from modules.im.base import SendRejected
+
+    marker = "fixture-credential"
+    response = MagicMock(status=200)
+    with patch.object(aiohttp, "ClientSession") as session:
+        session.return_value.__aenter__.return_value.post = MagicMock()
+        session.return_value.__aenter__.return_value.post.return_value.__aenter__.return_value = response
+        info = aiohttp.RequestInfo(url="https://example.invalid/", method="POST", headers={}, real_url="https://example.invalid/")
+        response.json = AsyncMock(side_effect=aiohttp.ContentTypeError(info, (), message=marker))
+        with pytest.raises(ValueError, match="^Invalid Telegram response$"):
+            await telegram_api.get_me(marker)
+        response.status = 502
+        with pytest.raises(ConnectionError, match="^Telegram request failed$"):
+            await telegram_api.get_me(marker)
+        response.status = 400
+        response.json = AsyncMock(return_value={"ok": False, "description": marker})
+        with pytest.raises(SendRejected, match="^Telegram API call failed$"):
+            await telegram_api.get_me(marker)
+    assert marker not in caplog.text
 
 
 def test_discord_auth_test_socks_rejects_401() -> None:
@@ -224,7 +255,7 @@ def test_discord_auth_test_socks_rejects_401() -> None:
         result = vibe_api.discord_auth_test("invalid", proxy_url="socks5://127.0.0.1:1080")
 
     assert result["ok"] is False
-    assert "401" in result["error"] or "Unauthorized" in result["error"]
+    assert result["error"] == "unauthorized"
 
 
 def test_discord_api_get_via_aiohttp_raises_for_status() -> None:
