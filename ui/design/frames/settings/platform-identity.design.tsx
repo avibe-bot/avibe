@@ -177,7 +177,7 @@ const designFrames: FrameSpec[] = frames([
       },
       '/api/lark/temp_ws/stop': { ok: true },
     }),
-    click: ['button:has-text("飞书")'],
+    click: ['role=button[name="{t:platform.lark.title}"]'],
   },
   // 5. Member (non-Owner): never fetches or displays connected-account names; cards read as shipped.
   {
