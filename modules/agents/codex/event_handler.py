@@ -27,7 +27,7 @@ from core.citations import (
     unresolved_refs,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import add_reply_attachments, strip_silent_blocks
 from modules.agents.codex.search_history import (
     SAFE_THREAD_ID_RE,
     HistoryFingerprint,
@@ -792,10 +792,8 @@ class CodexEventHandler:
         )
         if not links:
             return rendered_text
-        if rendered_text.strip():
-            return f"{rendered_text.rstrip()}\n\n{links}"
-        heading = self._t("info.generatedImagesFallback", request)
-        return f"{heading}\n\n{links}"
+        body = rendered_text if rendered_text.strip() else self._t("info.generatedImagesFallback", request)
+        return add_reply_attachments(body, links)
 
     def _persist_generated_image(self, params: dict[str, Any], item: dict[str, Any]) -> None:
         if item.get("status") != "completed":

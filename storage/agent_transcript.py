@@ -73,7 +73,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
@@ -477,6 +477,10 @@ class SQLiteTranscriptStore:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
         response: dict[str, Any] = {"version": PAYLOAD_VERSION, "message": message_to_dict(stored_message)}
+        if final and images:
+            # Record what this final carries. A Turn can contain multiple runs;
+            # recovering it from every image tool result would change the reply.
+            response["reply_images"] = [asdict(image) for image in images]
         if request is not None:
             facts = dict(request)
             if "carry_projection" in facts:
