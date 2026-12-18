@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from textwrap import dedent, indent
 
 from alembic.migration import MigrationContext
@@ -106,6 +107,27 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
     assert decision.declared == "additive"
     assert decision.permitted == "breaking"
     assert decision.reason
+
+
+def test_job_watch_owner_only_allows_the_frozen_index():
+    path = Path(__file__).resolve().parents[1] / "storage/alembic/versions/20261218_0123_job_watch_owner_index.py"
+    source = path.read_text(encoding="utf-8")
+    assert classify_migration(path).permitted == "additive"
+    for original, replacement in (
+        ("$.watch_target.job_id", "$.other"),
+        ("json_valid(metadata_json) = 1", "1"),
+        ("$.watch_target.kind", "$.kind"),
+        ("= 'job'", "= 'job' OR 1"),
+        ('"run_definitions"', '"agent_runs"'),
+        ("ix_run_definitions_job_owner", "ix_other"),
+        ('"created_at"', '"updated_at"'),
+        ('"created_at"', 'sa.text("created_at")'),
+        ("unique=False", "unique=True"),
+        ("sqlite_where=sa.text(", "sqlite_where=("),
+    ):
+        mutated = source.replace(original, replacement, 1)
+        assert mutated != source
+        assert classify_migration_source(mutated).permitted == "breaking", replacement
 
 
 def test_job_watch_partial_index_exception_rejects_other_operations():

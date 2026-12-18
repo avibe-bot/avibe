@@ -427,10 +427,12 @@ def upgrade() -> None:
 
 The finite allowlist is non-unique indexes on plain columns, independent new
 column-only tables, and nullable or non-null literal-server-default columns.
-The only allowed partial predicate is 0121's exact unreleased-job filter on
-`run_definitions(created_at, id)`. Both JSON extracts sit behind `CASE` and
-`json_valid` so an old writer can still store malformed metadata.
-Existing-table uniqueness, foreign keys, checks, generated columns, expression
+The only partial indexes allowed are the frozen job Watch shapes on
+`run_definitions`: 0121 streams unreleased jobs in `(created_at, id)` order;
+0123 seeks by job ID, then `(created_at, id)`, including released and removed
+owners. Only 0123 allows an expression key. Every JSON extract is guarded by
+`CASE` and `json_valid` so old writers can still store malformed metadata.
+Existing-table uniqueness, foreign keys, checks, generated columns, other expression
 indexes, rowid-alias-shadowing columns, general triggers, raw SQL, helpers,
 conditionals, rebuild/drop/rename, unknown constructors/options and module-level
 work are not proven. The sole trigger exception is the mechanically matched

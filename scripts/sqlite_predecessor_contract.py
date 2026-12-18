@@ -66,6 +66,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261214_0117',  # Browser handovers belong to the optional browser connection.
     '20261216_0120',  # Covering index on agent_runs for recall sessions parent_session_id lookup; no required schema.
     '20261217_0121',  # Job-watch reads retry unpinned via try_read_index on pre-upgrade homes.
+    '20261218_0123',  # Historical job owner lookup does not require its expression index.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

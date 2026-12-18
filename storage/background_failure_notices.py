@@ -12,8 +12,9 @@ from contextlib import nullcontext
 from datetime import timedelta, timezone
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import Integer, Text, and_, case, cast, exists, func, literal, literal_column, or_, select, tuple_, update
+from sqlalchemy import Integer, Text, and_, case, cast, exists, func, literal, literal_column, or_, select, text, tuple_, update
 
+from storage.job_watch_index import JOB_WATCH_OWNER_KEY, JOB_WATCH_OWNER_PREDICATE
 from storage.models import agent_runs, message_deliveries, run_definitions
 from storage.sqlite_semantics import sqlite_cast_integer
 
@@ -603,13 +604,14 @@ def _job_watch_id(conn: Any, job_id: Any) -> Optional[str]:
 
     if not isinstance(job_id, str) or not job_id:
         return None
+    # SQLite matches 0123 only with literal JSON paths and predicate. Leave
+    # the index optional so the same lookup works on a pre-upgrade home.
     existing = conn.execute(
-        select(run_definitions.c.id)
-        .where(run_definitions.c.definition_type == "watch")
-        .where(_watch_target_sql("kind") == WATCH_TARGET_KIND_JOB)
-        .where(_watch_target_sql("job_id") == job_id)
-        .order_by(run_definitions.c.created_at, run_definitions.c.id)
-        .limit(1)
+        text(
+            f"SELECT id FROM run_definitions WHERE {JOB_WATCH_OWNER_PREDICATE} "
+            f"AND {JOB_WATCH_OWNER_KEY} = :job_id ORDER BY created_at, id LIMIT 1"
+        ),
+        {"job_id": job_id},
     ).scalar_one_or_none()
     return str(existing) if existing is not None else None
 

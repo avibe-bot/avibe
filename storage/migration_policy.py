@@ -17,7 +17,13 @@ from typing import Literal
 from alembic.operations import ops
 import sqlalchemy as sa
 
-from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
+from storage.job_watch_index import (
+    JOB_WATCH_OWNER_INDEX,
+    JOB_WATCH_OWNER_KEY,
+    JOB_WATCH_OWNER_PREDICATE,
+    UNRELEASED_JOB_WATCH_INDEX,
+    UNRELEASED_JOB_WATCH_PREDICATE,
+)
 
 CompatibilityClass = Literal["additive", "breaking"]
 _CLASS_FIELD = "MIGRATION_COMPATIBILITY"
@@ -296,7 +302,17 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             {keyword.arg for keyword in call.keywords}
         ) != len(call.keywords):
             raise UnprovenMigration("unclassified operation option/expression")
-        args = [_value(arg) for arg in call.args]
+        # Only 0123 may embed a constructor in the index key list.
+        # Decode its three keys; _operation_safe checks the entire operation.
+        if (
+            fn.attr == "create_index" and len(call.args) == 3
+            and isinstance(call.args[0], ast.Constant) and call.args[0].value == JOB_WATCH_OWNER_INDEX
+            and isinstance(call.args[2], ast.List) and len(call.args[2].elts) == 3
+        ):
+            keys = [_value(key) for key in call.args[2].elts]
+            args = [JOB_WATCH_OWNER_INDEX, _value(call.args[1]), keys]
+        else:
+            args = [_value(arg) for arg in call.args]
         kwargs = {keyword.arg: _value(keyword.value) for keyword in call.keywords}
         if (
             "if_not_exists" in kwargs
@@ -420,26 +436,36 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
     if operation.schema is not None or type(operation.table_name) is not str or not operation.table_name:
         return False
     if isinstance(operation, ops.CreateIndexOp):
-        # SQLite evaluates partial predicates on old writers' INSERT/UPDATE.
-        # Admit only 0121's exact, CASE-guarded JSON, never general SQL.
+        # Predicates and expression keys run on old writers' INSERT/UPDATE.
+        # Only the two frozen, CASE-guarded job Watch shapes are proven safe.
+        if operation.unique is not False or type(operation.index_name) is not str:
+            return False
+        columns = operation.columns
+        if not isinstance(columns, (list, tuple)) or not columns:
+            return False
+        if operation.index_name == JOB_WATCH_OWNER_INDEX:
+            predicate = operation.kw.get("sqlite_where")
+            return (
+                operation.table_name == "run_definitions"
+                and isinstance(predicate, sa.sql.elements.TextClause)
+                and predicate.text == JOB_WATCH_OWNER_PREDICATE
+                and isinstance(columns[0], sa.sql.elements.TextClause)
+                and columns[0].text == JOB_WATCH_OWNER_KEY
+                and all(type(column) is str for column in columns[1:])
+                and columns[1:] == ["created_at", "id"]
+            )
+        if not all(type(column) is str and column for column in columns):
+            return False
         if "sqlite_where" in operation.kw:
             predicate = operation.kw["sqlite_where"]
-            if not (
+            return (
                 operation.table_name == "run_definitions"
                 and operation.index_name == UNRELEASED_JOB_WATCH_INDEX
-                and operation.columns == ["created_at", "id"]
+                and columns == ["created_at", "id"]
                 and isinstance(predicate, sa.sql.elements.TextClause)
                 and predicate.text == UNRELEASED_JOB_WATCH_PREDICATE
-            ):
-                return False
-        return (
-            type(operation.index_name) is str
-            and bool(operation.index_name)
-            and operation.unique is False
-            and isinstance(operation.columns, (list, tuple))
-            and bool(operation.columns)
-            and all(type(column) is str and column for column in operation.columns)
-        )
+            )
+        return bool(operation.index_name)
     if isinstance(operation, ops.AddColumnOp):
         return _column_safe(operation.column, independent=False) and operation.column.name.lower() not in {
             "rowid",
