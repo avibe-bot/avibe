@@ -2,6 +2,9 @@
 
 SHIPS_V1 = True
 
+# Enable only after the coordinated native app upgrade and credential migration.
+REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL = False
+
 # The browser connection stays off until the extension channel is ready.
 SHIPS_BROWSER_CONNECTION = False
 
