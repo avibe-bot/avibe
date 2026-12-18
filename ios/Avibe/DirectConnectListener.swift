@@ -370,11 +370,9 @@ typealias DirectConnectPlanner = @Sendable (DirectAuthority) async -> DirectConn
 /// across any fenced/rewrite replans of that same accepted connection.
 typealias DirectConnectIdentifiedPlanner = @Sendable (DirectAuthority, UUID) async -> DirectConnectPlan?
 
-/// The App's loopback HTTP CONNECT proxy. There is one per App process, and
-/// every route the App writes points at its port. WebKit reaches it through
-/// the account data stores' `proxyConfigurations`. For each CONNECT it relays
-/// opaque bytes to a direct stream or to the host's public origin; it never
-/// reads or terminates TLS.
+/// A loopback HTTP CONNECT proxy. The Web store and the secure device channel
+/// have separate listeners and planners. Each CONNECT relays opaque bytes to a
+/// backend allowed by its planner; the listener never reads or terminates TLS.
 actor DirectConnectListener {
     private struct Relay {
         /// Which came first: the relay ending on its own, or a close.
