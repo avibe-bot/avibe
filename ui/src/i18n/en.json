@@ -3333,7 +3333,7 @@
       },
       "tools": {
         "title": "Tools",
-        "subtitle": "Tools Vibey can use in a conversation. Searches send the query to the vendor that runs them; if one fails, the query may be retried with another of your providers. Image prompts go to the image model's vendor. On metered providers each call is billed.",
+        "subtitle": "Search and fetch tools Vibey can use in a conversation, and image generation for every Agent. Searches send the query to the vendor that runs them; if one fails, the query may be retried with another of your providers. Image prompts go to the image model's vendor. On metered providers each call is billed.",
         "group": {
           "search": "Search",
           "generate": "Generate"
@@ -3357,7 +3357,7 @@
           "image_generate": {
             "name": "Image generation",
             "inline": "image generation",
-            "description": "Vibey calls an image model to generate or edit images, saved as files."
+            "description": "Agents generate or edit images through Model Hub, saved as files."
           }
         },
         "state": {
@@ -3425,6 +3425,7 @@
           "perImage": "${{usd}} / image",
           "perImageEstimated": "≈ ${{usd}} / image",
           "pair": "{{model}} · {{source}}",
+          "command": "vibe models image",
           "defaultBadge": "Default",
           "defaultLabel": "Default model",
           "defaultPick": "Default image model",
@@ -3432,7 +3433,7 @@
           "automaticNamed": "Automatic ({{pair}})",
           "automaticRule": "Automatic (first available model)",
           "unavailable": "{{pair}} (unavailable)",
-          "defaultNote": "Used when Vibey doesn't name a model. Vibey can also use any listed image model by its exact ID.",
+          "defaultNote": "Used when no model is named. Agents can also call any listed image model by its exact ID.",
           "unavailableNote": "The saved default isn't available now, so {{pair}} is used.",
           "unavailableNoteNone": "The saved default isn't available now.",
           "emptyOne": "No image model is available. Connect {{vendor}} or refresh your provider's model list.",
@@ -3533,7 +3534,7 @@
         "tavilyPriceTitle": "1 credit per 5 URLs (amortized) · API list price · {{date}}"
       },
       "searchServices": {
-        "subtitle": "Tools Vibey can use in a conversation. Searches send the query to the vendor or search service that runs them; a failure may retry with the next one in the search order. Image prompts go to the image model's vendor. Metered providers and search services bill under their own rules.",
+        "subtitle": "Search and fetch tools Vibey can use in a conversation, and image generation for every Agent. Searches send the query to the vendor or search service that runs them; a failure may retry with the next one in the search order. Image prompts go to the image model's vendor. Metered providers and search services bill under their own rules.",
         "preferNative": "Prefer the model's own search",
         "nativeOn": "When Claude, GPT or Grok can search natively, use it directly. The model vendor supplies the results and citations.",
         "nativeOff": "Every model uses the search order below, including models that can search natively.",

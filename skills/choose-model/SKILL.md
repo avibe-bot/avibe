@@ -2,7 +2,7 @@
 name: choose-model
 slug: choose-model
 description: Choose the model, reasoning effort, and speed for work you hand out or continue. Match them to the work and how fast it is needed. See and switch an existing Session's settings rather than start over, and pass the choice explicitly.
-version: 0.3.6
+version: 0.3.7
 ---
 
 # Choose a Model
@@ -13,7 +13,7 @@ Before you dispatch or continue work, pick the model, reasoning effort, and spee
 - `vibe agent list` shows each enabled Agent with its backend, default model, and effort.
 - `vibe agent models <agent>` lists the models and efforts an Agent can use, and which of them have a fast tier.
 - `vibe models list` lists the Model Hub's chat models with their reasoning efforts; add `--agent <name>` or `--backend <backend>` to see what one Agent or backend can use.
-- `vibe models list --type image` lists the Model Hub's image-generation models, with `example_options` hints for provider options. Pass one of its IDs as `--model` of `vibe models image`, or as the `model` of the Vibey `image_generate` tool; leave it out to use the default.
+- `vibe models list --type image` lists the Model Hub's image-generation models, with `example_options` hints for provider options. Pass one of its IDs as `--model` of `vibe models image`; leave it out to use the default.
 - `vibe models image --prompt <text>` generates or edits images through the Model Hub from any backend and prints the saved file paths. Add `--image <path>` (repeatable) to edit or build on reference images, `--size`, `--n`, `--out`, and `--option KEY=VALUE` for provider options such as `background=transparent`. See `vibe models image --help`.
 - `vibe models sources`, `vibe models routes`, and `vibe models quota` show live source health, routing chains, and subscription quota, for when a listed model is unavailable or cooling down. They are read-only.
 - `vibe session models --session-id <id>` shows a Session's current model, effort, and speed, and exactly what it can switch to. This is the menu the user sees in the Web.

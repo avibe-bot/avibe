@@ -94,10 +94,10 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
        - `refused: true`, present exactly when the tool runs on the hop but current negative `call` evidence for the
          hop's (Source, model) makes `native` `unsupported`: that Source refused the tool, so a proxied call is a
          fallback from it. It is absent when the tool does not run on the hop;
-     - **`image_generate`** gives `{models: [{source_id, model_id, description, params, size_forms}], default:
-       {source_id, model_id}}`: the image models the user's Sources make available, default first. It is absent when
-       the tool is off or no image model is available, so `models` is never empty.
-     - The turn's first resolution freezes the tool set, each search tool's executor order and the image models on
+     - **`image_generate` has no entry** (amended 2026-12-19): image generation is no longer a Vibey turn tool. Its
+       models, `params`, `size_forms` and default are read live by each standalone `generate_image` call
+       (`vibey-hosted-tools.md` §7.2), and `hop-resolution.schema.json` no longer defines the key.
+     - The turn's first resolution freezes the tool set and each search tool's executor order on
        the turn trace; later hops of the turn change only `native`, `replay` and `refused`. A settings change applies from the
        next turn.
    - **The gateway never rewrites hosted content.** Vibey pins every request that carries a native declaration, a
@@ -163,8 +163,8 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
    - **The executor endpoint.** `POST {base_url}/hosted-tools/{tool}` with the turn's Bearer token, its
      `request_headers` (item 3) and the body `{"arguments": <canonical arguments>}`.
      - The call belongs to the live turn the request names (`x-avibe-turn-id`). Without one, or from a turn that no
-       longer admits work, it is 409 `turn_not_live`; a tool outside the turn's frozen tool set, or for
-       `image_generate` a model outside the turn's frozen models, is 409 `tool_not_enabled`. Nothing runs. Stopping
+       longer admits work, it is 409 `turn_not_live`; a tool outside the turn's frozen tool set, which never
+       contains `image_generate`, is 409 `tool_not_enabled`. Nothing runs. Stopping
        the turn cancels an admitted call, which is still metered.
      - **A search call runs on a chain** built from the turn's frozen candidate list. For `web_search`, a candidate
        is a search-service Source (including a qualifying official DeepSeek API-key Source) or a model executor;
@@ -185,17 +185,19 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
        failure mid-stream. Only the narrow rule writes negative `call` evidence; a model refusal is not a refusal of
        the tool. A completed response that never ran the tool ends the chain. One deadline covers the whole chain
        (180 s), with at most 30 s per service attempt; model executors retain the remaining chain budget.
-     - **An `image_generate` call** runs directly on the image endpoint of the (Source, model) the turn's frozen
-       models name (`vibey-hosted-tools.md` §7.4), admitted on the final snapshot; there is no chain and no
-       fallback. Its arguments are `{model, prompt, size?, images?, n?}`, `images` being at most 4 base64 strings,
-       each a supported image within `read`'s inline limit. An argument the model does not take, or a `size` in a
-       form it does not accept, is a `failed` record with `error_code: "image_param_unsupported"` naming the models
-       that take it; a model the snapshot no longer admits is one with `"image_model_unavailable"`. Nothing runs in
-       either case. The answer is `{"record", "execution"?, "images"?, "generation"?}`: `execution.mode` is
-       `direct`, with no `failed_attempts`; `images` is `[{"data": <base64>}]`, in order, only on a completed call,
-       and Vibey saves each one through its media sink and fills `record.images`; `generation` holds the
-       endpoint's own `size`, `quality` and `revised_prompt` when it reported them. A failed record names the
-       turn's other models. An endpoint that answers with URLs only is `failed`: the gateway never fetches one.
+     - **An image call is not a turn call** (amended 2026-12-19). It is the standalone Model Hub RPC `generate_image`
+       (`vibe models image`), with no turn, token or frozen set, run directly on the image endpoint of the (Source,
+       model) the live inventory names (`vibey-hosted-tools.md` §7.4), with no chain and no fallback. Its arguments are
+       `{model?, prompt, size?, images?, n?, options?}`, `images` being at most 8 base64 strings, each a supported
+       image within the inline limit. An argument the model does not take, or a `size` in a form it does not accept, is
+       a `failed` record with `error_code: "image_param_unsupported"` naming the models that take it; a model outside
+       the live inventory is a 409 `image_model_unavailable`, and a disabled setting a 409 `tool_not_enabled`. Nothing
+       runs in any of these cases. The answer is `{"record", "execution", "images"?, "generation"?}`: `execution.mode`
+       is `direct`, with no `failed_attempts`; `images` is `[{"data": <base64>}]`, in order, only on a completed call,
+       and the CLI saves each one to a file; `generation` holds the endpoint's own `size`, `quality` and
+       `revised_prompt` when it reported them. A failed record names the other available models. An endpoint that
+       answers with URLs only is `failed`: the gateway never fetches one. A stored `image_generate` result from an
+       earlier version keeps its `ToolResultMessage.hosted` encoding and replays as an ordinary tool result.
      - Every outcome of a well-formed call is a 200 with `{"record", "execution"?}` in the
        `ToolResultMessage.hosted` encoding. `execution` names the attempt whose response the record came from (the
        last one tried when all failed), with its billing and cost; earlier billable attempts are listed in
