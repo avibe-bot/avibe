@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 
 from config import paths
 from vibe.binding_admission import OperationBusy, admitted
+from vibe.i18n import notice_language
 from config.atomic_io import write_atomic
 
 logger = logging.getLogger(__name__)
@@ -1289,13 +1290,14 @@ def preview(prefix: Any, actor: tuple[str, ...]) -> dict[str, Any]:
     }
 
 
-def _admit_change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[Binding, str]:
+def _admit_change(confirmation_id: Any, actor: tuple[str, ...], ui_language: str | None) -> tuple[Binding, str]:
     binding = current_binding()
     reason = _eligibility(binding)
     if reason is not None or binding is None:
         raise AddressError(409, "rename_ineligible", reason=reason)
     if not _state_ever_read(binding):
         raise AddressError(409, "rename_ineligible", reason=STATE_UNKNOWN_REASON)
+    language = notice_language(ui_language, _load_config().language)
     with _LOCK:
         entry = _confirmations.pop(confirmation_id, None) if isinstance(confirmation_id, str) else None
         if entry is None or entry["actor"] != actor or entry["expires_monotonic"] <= _monotonic():
@@ -1325,6 +1327,7 @@ def _admit_change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[Binding
             "target_hostname": entry["target"],
             "is_return": any(item.get("hostname") == entry["target"] for item in state.get("cleanup", [])),
             "confirmed_by": actor[0],
+            "notice_language": language,
             "created_at": int(_wall()),
             "steps": {},
         }
@@ -1334,10 +1337,12 @@ def _admit_change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[Binding
     return binding, operation_id
 
 
-def change(confirmation_id: Any, actor: tuple[str, ...]) -> tuple[int, dict[str, Any]]:
+def change(
+    confirmation_id: Any, actor: tuple[str, ...], *, ui_language: str | None = None
+) -> tuple[int, dict[str, Any]]:
     try:
         with admitted('address'):
-            binding, operation_id = _admit_change(confirmation_id, actor)
+            binding, operation_id = _admit_change(confirmation_id, actor, ui_language)
     except OperationBusy:
         raise AddressError(409, 'operation_in_progress') from None
     # The durable journal now owns admission. Release the OS lock before waking
@@ -1645,7 +1650,11 @@ def _request_change(binding: Binding, journal: dict[str, Any]) -> float:
         journal = {**journal, "may_have_landed": True}
         _set_journal(binding, journal)
     try:
-        reply = remote_access._device_json_request(_load_config(), "POST", "hostname-renames", body, timeout=20.0)
+        # Retries use the original choice, never the worker's current settings.
+        reply = remote_access._device_json_request(
+            _load_config(), "POST", "hostname-renames", body, timeout=20.0,
+            notice_language=journal.get("notice_language"),
+        )
     except remote_access.BackendRequestError as exc:
         status, payload = exc.status, exc.payload if isinstance(exc.payload, dict) else {}
         if status == 429 or status >= 500:

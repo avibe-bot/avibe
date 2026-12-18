@@ -127,6 +127,19 @@ def get_supported_languages() -> list[str]:
     return sorted(languages)
 
 
+def notice_language(ui_language: str | None, configured: str) -> str:
+    """Choose the language of an avibe.bot notice when the person asks for it."""
+    for language in (ui_language, configured):
+        if language in ("zh", "en"):
+            return language
+    return "en"
+
+
+def notice_headers(language: str | None) -> dict[str, str]:
+    """Never forward raw input or guess the language of a pre-upgrade operation."""
+    return {"Accept-Language": language} if language in ("zh", "en") else {}
+
+
 def normalize_language(lang: Optional[str], default: str = "en") -> str:
     """Normalize language to a supported value with fallback."""
     if not lang:

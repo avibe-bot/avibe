@@ -53,7 +53,7 @@ class ControlPlane:
         self.refuse = None
         self.pending_answers = 0
 
-    def __call__(self, _config, method, suffix, payload=None, *, timeout=8.0):
+    def __call__(self, _config, method, suffix, payload=None, *, timeout=8.0, notice_language=None):
         self.calls.append((method, suffix, payload))
         if self.fail is not None:
             raise self.fail
@@ -555,6 +555,72 @@ def test_a1_only_the_owner_or_this_computer_may_use_the_routes(address):
     assert missing_csrf.status_code == 403
     assert instance_address._journal(binding()) is None
     assert not [call for call in plane.calls if call[1] == "hostname-renames"]
+
+
+@pytest.mark.parametrize(("language", "configured", "expected"), [
+    ("zh-Hant, en;q=0.5", "en", "zh"),
+    ("EN-US", "zh", "en"),
+    ("fr", "zh", "zh"),
+    ("fr", "unknown", "en"),
+    (None, "zh", "zh"),  # direct/headless caller
+])
+def test_rename_records_notice_language_at_confirmation(address, language, configured, expected):
+    config = settings_service.load_config()
+    config.language = configured
+    config.save()
+    if language is None:
+        rename_to("new")
+    else:
+        client = ui_server.app.test_client()
+        confirmation = instance_address.preview("new", ("loopback",))["confirmation_id"]
+        response = client.post(
+            "/api/instance-address/change", base_url=LOCAL, json={"confirmation_id": confirmation},
+            headers={**csrf_headers(client, LOCAL), "Accept-Language": language},
+        )
+        assert response.status_code == 202
+    assert instance_address._journal(binding())["notice_language"] == expected
+
+
+@pytest.mark.parametrize(("stored", "expected"), [("zh", "zh"), ("en", "en"), (None, None), ("zh, en", None)])
+def test_rename_replays_only_the_recorded_notice_language(address, monkeypatch, stored, expected):
+    plane, _ = address
+    config = settings_service.load_config()
+    config.language = stored if expected else "zh"
+    config.save()
+    rename_to("new")
+    if expected is None:
+        journal = instance_address._journal(binding())
+        if stored is None:
+            journal.pop("notice_language", None)  # older build
+        else:
+            journal["notice_language"] = stored
+        instance_address._set_journal(binding(), journal)
+
+    sent = []
+
+    def send(method, url, *, headers, json, **kwargs):
+        assert method == "POST" and url.endswith("/hostname-renames")
+        sent.append(headers)
+        if len(sent) == 2:
+            raise KeyboardInterrupt("process stopped with the retry in flight")
+        return SimpleNamespace(status_code=202, json=lambda: plane.rename(json))
+
+    monkeypatch.setattr(remote_access, "_device_json_request", REAL_DEVICE_REQUEST)
+    monkeypatch.setattr(remote_access.requests, "request", send)
+    plane.pending_answers = 2
+    # The first worker already sees changed settings. The second dies retrying
+    # after pending; the next worker must recover the same choice from disk.
+    config.language = "en" if config.language == "zh" else "zh"
+    config.save()
+    assert instance_address._advance_operation() > 0
+    with pytest.raises(KeyboardInterrupt):
+        instance_address._advance_operation()
+    assert instance_address._advance_operation() > 0
+    assert len(sent) == 3
+    for headers in sent:
+        assert [v for k, v in headers.items() if k.lower() == "accept-language"] == (
+            [] if expected is None else [expected]
+        )
 
 
 def test_a2_change_takes_only_a_fresh_confirmation_of_its_own_actor(address):

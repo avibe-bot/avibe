@@ -2368,7 +2368,7 @@ def test_permissions_same_origin_routes_reject_non_contract_entry_fields(monkeyp
     headers = csrf_headers(client)
     called = False
 
-    def replace(_payload):
+    def replace(_payload, *, ui_language):
         nonlocal called
         called = True
         return {"ok": True}
@@ -2441,7 +2441,7 @@ def test_permissions_same_origin_route_surfaces_a_changed_pairing(monkeypatch) -
     client = app.test_client()
     headers = csrf_headers(client)
 
-    def replace(_payload):
+    def replace(_payload, *, ui_language):
         raise permissions.PermissionsPairingChangedError("permissions_pairing_changed")
 
     monkeypatch.setattr(permissions, "replace_authorized_users", replace)
@@ -2478,7 +2478,7 @@ def test_member_cannot_write_either_access_control_list(
     authorized_users_called = False
     project_access_called = False
 
-    def replace(_payload):
+    def replace(_payload, *, ui_language):
         nonlocal authorized_users_called
         authorized_users_called = True
         return {"ok": True, "instance_id": "inst-123", "entries": [], "authorization_revision": 4}
@@ -2573,7 +2573,7 @@ def test_owner_can_mutate_authorized_users(monkeypatch, tmp_path) -> None:
     config = save_config(tmp_path)
     called = False
 
-    def replace(payload):
+    def replace(payload, *, ui_language):
         nonlocal called
         called = True
         assert payload["entries"] == [

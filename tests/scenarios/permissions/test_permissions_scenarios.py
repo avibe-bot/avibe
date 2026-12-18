@@ -30,6 +30,7 @@ def test_permissions_001_002_existing_sessions_enter_without_management_oauth(ha
     assert remote.status_code == 200
     assert local.get_json()["projection"]["instance"]["id"] == "inst-current"
     assert remote.get_json()["projection"]["instance"]["id"] == "inst-current"
+    assert all("Accept-Language" not in r["headers"] for r in harness.backend_requests)
     assert all("oauth" not in request["url"] for request in harness.backend_requests)
 
 
@@ -65,10 +66,11 @@ def test_permissions_004_instance_managed_write_advances_revision(harness) -> No
             "if_match_revision": 0,
             "if_match_instance_id": "inst-current",
         },
-        headers=harness.csrf(client),
+        headers={**harness.csrf(client), "Accept-Language": "zh-CN, en;q=0.8"},
     )
 
     assert response.status_code == 200
+    assert harness.backend_requests[-1]["headers"]["Accept-Language"] == "zh"
     assert response.get_json()["instance_id"] == "inst-current"
     assert response.get_json()["authorization_revision"] == 1
     assert harness.projection["access"]["entries"][0]["role"] == "editor"
