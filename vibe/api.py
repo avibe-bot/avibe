@@ -7954,6 +7954,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
         new_topic_require_mention = bool(getattr(platform_config, "require_mention", True))
     # Keep unvalidated request candidates out of the process-wide cache.
     with contextlib.closing(SettingsStore()) as store:
+        before = store.get_user(native_id, platform) if kind == "user" and "display_name" in changes else None
         try:
             saved = scope_settings.apply_scope_change(
                 store,
@@ -7976,6 +7977,8 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
             raise ScopeSettingsRequestError("user_not_found", "User not found", status=404) from exc
         if kind == "user":
             settings_payload = _user_settings_payload(saved, platform)
+            if before and before.display_name_custom and not saved.display_name and context.can_manage_access_members:
+                _refresh_cleared_dm_names(platform, [native_id])
         else:
             settings_payload = _scope_settings_payload(saved, platform)
         _annotate_scope_bots(store, [settings_payload])
@@ -9072,6 +9075,7 @@ def _scope_settings_payload(settings: ChannelSettings, platform: str) -> dict:
 def _user_settings_payload(settings: UserSettings, platform: str) -> dict:
     return {
         "display_name": settings.display_name,
+        "display_name_custom": settings.display_name_custom,
         "is_admin": settings.is_admin,
         "bound_at": settings.bound_at,
         "enabled": settings.enabled,
@@ -19166,6 +19170,18 @@ def get_users(platform: Optional[str] = None) -> dict:
     return {"ok": True, "users": users}
 
 
+def _refresh_cleared_dm_names(platform: str, user_ids: list[str]) -> None:
+    if not user_ids or platform not in {"slack", "discord", "lark", "feishu"}:
+        return
+    try:
+        from vibe import internal_client
+
+        internal_client.notify_dm_names_cleared(platform, user_ids)
+    except Exception:
+        # Optional controller hint after commit. A disconnected platform can learn on next DM.
+        logger.debug("Could not schedule DM name refresh on %s", platform)
+
+
 def save_users(payload: dict, *, user_context: Any = None) -> dict:
     """Save user settings (bulk update from UI)."""
     from vibe.authorization import require_instance_role
@@ -19175,6 +19191,7 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
     with contextlib.closing(SettingsStore()) as store:
         platform = payload.get("platform") or _current_platform()
 
+        cleared = []
         users = {}
         for user_id, up in (payload.get("users") or {}).items():
             if not isinstance(up, dict):
@@ -19182,11 +19199,14 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
             # Preserve dm_chat_id from existing user (not editable via UI)
             existing = store.get_user(user_id, platform=platform)
             users[user_id] = UserSettings(
-                display_name=up.get("display_name", ""),
+                display_name=existing.display_name if existing else "",
+                display_name_custom=existing.display_name_custom if existing else False,
                 is_admin=up.get("is_admin", existing.is_admin if existing else False),
                 bound_at=up.get("bound_at", existing.bound_at if existing else ""),
                 enabled=up.get("enabled", existing.enabled if existing else True),
-                show_message_types=scope_settings.normalize_scope_message_types(up.get("show_message_types"), platform),
+                show_message_types=scope_settings.normalize_scope_message_types(
+                    up.get("show_message_types", existing.show_message_types if existing else None), platform,
+                ),
                 custom_cwd=up.get("custom_cwd", existing.custom_cwd if existing else None),
                 routing=(
                     existing.routing if existing and "routing" not in up
@@ -19196,6 +19216,10 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
                 pending_bind_menu_hint=existing.pending_bind_menu_hint if existing else False,
                 _agent_name_at_load=up.get("expected_agent_name", _UNSET_AGENT_BINDING),
             )
+            if isinstance(up.get("display_name"), str):
+                users[user_id].edit_display_name(user_id, up["display_name"])
+                if existing and existing.display_name_custom and not users[user_id].display_name:
+                    cleared.append(user_id)
 
         # Merge instead of replace: update existing users and add new ones,
         # but preserve users not included in the payload (e.g. concurrently bound)
@@ -19208,7 +19232,10 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
             store.save(user_context=user_context, new_dm_keys=keys)
         else:
             store.save(user_context=user_context)
-        return get_users(platform)
+        result = get_users(platform)
+        if authority.can_manage_access_members:
+            _refresh_cleared_dm_names(platform, cleared)
+        return result
 
 
 def toggle_admin(user_id: str, is_admin: bool, platform: Optional[str] = None) -> dict:
@@ -19322,7 +19349,7 @@ def auto_bind_wechat_user(user_id: str) -> dict:
         already_bound = user is not None
         if user is None:
             user = state.users[key] = UserSettings(
-                display_name=user_id, is_admin=not state.has_enabled_admin("wechat"),
+                is_admin=not state.has_enabled_admin("wechat"),
                 bound_at=_now_iso(), custom_cwd=default_cwd,
             )
         is_admin = user.is_admin

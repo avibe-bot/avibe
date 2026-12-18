@@ -394,14 +394,12 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("verify_code=1234", captured["url"])
         self.assertEqual(captured["headers"], {"iLink-App-Id": "bot", "iLink-App-ClientVersion": "132099"})
 
-    async def test_get_user_info_uses_short_fixed_display_name(self):
+    async def test_get_user_info_does_not_invent_a_name(self):
         bot = self._make_bot()
 
         result = await bot.get_user_info("o9cq80wPgvrwjnEYWkG_55au4v8Q@im.wechat")
 
-        self.assertEqual(result["display_name"], "WeChat User")
-        self.assertEqual(result["real_name"], "WeChat User")
-        self.assertEqual(result["name"], "WeChat User")
+        self.assertEqual(result, {"id": "o9cq80wPgvrwjnEYWkG_55au4v8Q@im.wechat", "platform": "wechat"})
 
     async def test_send_typing_indicator_fetches_typing_ticket(self):
         bot = self._make_bot()

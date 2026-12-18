@@ -194,6 +194,12 @@ class CommandHandlerUserNameTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_bind_keeps_missing_name_empty(self):
+        for profile in ({}, {"name": "u123"}, {"display_name": "WeChat User"}, {"real_name": " \t "}):
+            controller = _StubController(profile)
+            await CommandHandlers(controller).handle_bind(MessageContext(user_id="U123", channel_id="D123"), "code")
+            self.assertEqual(controller.settings_manager.bind_calls, [("U123", "", "code", "D123", "slack")])
+
     async def test_bind_rate_limit_blocks_before_code_validation(self):
         controller = _StubController({"display_name": "Alex"})
         handler = CommandHandlers(controller)

@@ -126,6 +126,7 @@ class SlackBot(BaseIMClient):
         self._event_tasks: set[asyncio.Task] = set()
         self._event_task_shutdown_drain_timeout = _EVENT_TASK_SHUTDOWN_DRAIN_TIMEOUT_SECONDS
         self._user_info_cache: Dict[str, Dict[str, Any]] = {}
+        self._user_info_retry_at: dict[str, float] = {}
         self._channel_info_cache: Dict[str, Dict[str, Any]] = {}
         self._bot_user_id: Optional[str] = None
         self._bot_id: Optional[str] = None
@@ -2865,11 +2866,17 @@ class SlackBot(BaseIMClient):
             except Exception as exc:
                 logger.debug(f"Slack web client close failed: {exc}")
 
+    def retry_user_info(self, user_id: str) -> None:
+        self._user_info_retry_at.pop(user_id, None)
+        self._user_info_cache.pop(user_id, None)
+
     async def get_user_info(self, user_id: str) -> Dict[str, Any]:
         """Get information about a Slack user (cached permanently)"""
         cached = self._user_info_cache.get(user_id)
         if cached is not None:
             return cached
+        if self._user_info_retry_at.get(user_id, 0) > time.monotonic():
+            return {"id": user_id}
         self._ensure_clients()
         try:
             response = await self.web_client.users_info(user=user_id)
@@ -2885,9 +2892,10 @@ class SlackBot(BaseIMClient):
                 "email": profile.get("email"),
                 "is_bot": user.get("is_bot", False),
             }
-        except SlackApiError as e:
-            logger.error(f"Error getting user info: {e}")
-            info = {"id": user_id}
+        except SlackApiError:
+            logger.debug("Slack user info unavailable")
+            self._user_info_retry_at[user_id] = time.monotonic() + 6 * 3600
+            return {"id": user_id}
         self._user_info_cache[user_id] = info
         return info
 

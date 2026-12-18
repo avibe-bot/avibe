@@ -252,6 +252,9 @@ def apply_scope_change(
             # A second tab's platform seeds must not reopen the room.
             if seed_room and not first_enable and name in {"require_bind", "require_mention"}:
                 continue
+            if name == "display_name" and isinstance(updated, UserSettings):
+                updated.edit_display_name(native_id, value)
+                continue
             if name == "show_message_types":
                 value = normalize_scope_message_types(value, platform)
             setattr(updated, name, value)

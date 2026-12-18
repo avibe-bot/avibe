@@ -717,9 +717,6 @@ class WeChatBot(BaseIMClient):
         """Return basic user info. WeChat doesn't expose rich user profiles."""
         return {
             "id": user_id,
-            "name": "WeChat User",
-            "display_name": "WeChat User",
-            "real_name": "WeChat User",
             "platform": "wechat",
         }
 
