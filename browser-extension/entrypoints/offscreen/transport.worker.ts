@@ -2,7 +2,8 @@ import init, { Handshake, type Transport } from '../../noise/generated/noise.js'
 import wasmUrl from '../../noise/generated/noise_bg.wasm?url';
 import type { ChannelCommand, ChannelEvent } from '../../lib/channel-messages';
 import { decodeBase64url } from '../../lib/encoding';
-import { HttpStream } from '../../lib/http-stream';
+import { HttpStream, TransportUnavailable } from '../../lib/http-stream';
+import { browserRelease } from '../../config';
 import { encodeProtectedFrame, frameChunks, readProtectedFrame } from '../../lib/protected-frame';
 import { loopbackBudgetMs, selectBrowserRoute } from '../../lib/select-browser-route';
 import type { Frame } from '../../lib/secure-frame';
@@ -66,6 +67,7 @@ async function open({ pin }: Extract<ChannelCommand, { type: 'open' }>) {
   try {
     await init({ module_or_path: wasmUrl });
     const selected = await selectBrowserRoute(pin.localCandidate, async (port, signal) => {
+      if (port === undefined && browserRelease) throw new TransportUnavailable('No local browser route');
       const opened = port === undefined
         ? await HttpStream.open(pin.origin)
         : await HttpStream.openLoopback(port, signal!);

@@ -83,7 +83,10 @@ function fixture(staged = false) {
       alarms: { create: vi.fn(), onAlarm: { addListener: onAlarm } },
     });
     const config = { origin, clientId: 'fixture', keyId: 'fixture', root: 'fixture', roots: { fixture: 'fixture' } };
-    new LinkController(config, 'https://page.fixture.test').start();
+    new LinkController(config, {
+      allowsInstanceOrigin: (candidate) => candidate === origin,
+      localOnly: false, pageOrigin: 'https://page.fixture.test',
+    }).start();
     const send = (message: PopupCommand) => new Promise<unknown>((respond) => {
       onMessage.mock.calls[0]![0](message, { id: 'fixture', url: 'chrome-extension://fixture/popup.html' }, respond);
     });

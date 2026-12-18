@@ -1,5 +1,5 @@
 import { type ChannelEvent, type LiveTransport, type OffscreenEvent, type OffscreenRequest } from '../../lib/channel-messages';
-import { encryptedFixture } from '../../config';
+import { browserRelease, encryptedFixture } from '../../config';
 import { credentialGeneration } from '../../lib/encoding';
 
 interface Transport extends Omit<LiveTransport, 'generation'> {
@@ -15,7 +15,7 @@ function remove(id: string) {
   transports.delete(id);
 }
 
-if (encryptedFixture) chrome.runtime.onMessage.addListener((message: OffscreenRequest, sender, respond) => {
+if (browserRelease || encryptedFixture) chrome.runtime.onMessage.addListener((message: OffscreenRequest, sender, respond) => {
   if (message?.to !== 'avibe-offscreen' || sender.id !== chrome.runtime.id ||
       sender.url !== chrome.runtime.getURL('background.js')) return;
   const { command } = message;

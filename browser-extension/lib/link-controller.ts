@@ -25,6 +25,11 @@ interface Handover extends Consent { active: Active; waiting: boolean }
 interface Pending extends Consent { offer: Offer; clickedAt: number }
 interface Attachment { handover: Handover; channel: BrowserChannel }
 interface StoredConsent { handover?: Handover; pending?: Pending; takeBacks?: Record<string, Handover | Pending> }
+interface LinkPolicy {
+  allowsInstanceOrigin(origin: string): boolean;
+  localOnly: boolean;
+  pageOrigin?: string;
+}
 // This comparison is only for consent after manifest verification. Live
 // transports and key confirmations still require the exact versioned pin.
 const keepsConsent = (previous: InstancePin, current: InstancePin) =>
@@ -35,7 +40,6 @@ const empty: Snapshot = { instances: [], confirmedSetup: false, offers: [], tabs
 const now = () => Date.now() / 1000;
 const refreshAlarm = 'avibe-browser-directory';
 const offerKey = (id: string, request: string) => JSON.stringify([id, request]);
-const canDial = (row: DirectoryEntry, pin?: InstancePin) => Boolean(pin && (row.available || currentLocalCandidate(pin)));
 
 export class LinkController {
   private readonly account: AccountClient;
@@ -61,9 +65,13 @@ export class LinkController {
   private queue: Promise<unknown> = Promise.resolve();
   private offerTimer?: ReturnType<typeof setTimeout>;
 
-  constructor(config: AccountConfig, pageOrigin: string) {
+  constructor(config: AccountConfig, private readonly policy: LinkPolicy) {
     this.account = new AccountClient(config);
-    this.group = new BrowserGroup(pageOrigin);
+    this.group = new BrowserGroup(policy.pageOrigin, new URL(config.origin).hostname);
+  }
+
+  private canDial(row: DirectoryEntry, pin?: InstancePin) {
+    return Boolean(pin && (currentLocalCandidate(pin) || (!this.policy.localOnly && row.available)));
   }
 
   start() {
@@ -219,13 +227,14 @@ export class LinkController {
       staged: this.pending?.offer, paused: !!consent && !this.attachment, waiting: this.handover?.waiting,
       instances: await Promise.all(this.directory.map(async (row): Promise<InstanceRow> => {
         const confirmation = this.confirmations.get(row.id);
+        const pin = this.pins.get(row.id);
         const secret = this.live.has(row.id) ? this.saved.links[row.id] : undefined;
         return { id: row.id, origin: row.origin, name: row.name,
-          kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: this.pins.get(row.id),
-          confirmation: confirmation && canDial(row, confirmation.pin) ? confirmation.token : undefined,
+          kind: row.relationship === 'owner' ? 'personal' : 'organization', pin,
+          confirmation: confirmation && this.canDial(row, confirmation.pin) ? confirmation.token : undefined,
           disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
-            this.failed.has(row.id) ? 'identity-failed' : canDial(row, this.pins.get(row.id)) ? 'available' : 'unavailable' };
+            this.failed.has(row.id) ? 'identity-failed' : this.canDial(row, pin) ? 'available' : 'unavailable' };
       })),
     };
   }
@@ -305,7 +314,7 @@ export class LinkController {
       const confirmations = new Map<string, { pin: InstancePin; token: string }>();
       for (const row of directory) {
         const pin = manifest.instances.get(row.id);
-        if (!row.linkable || !pin || pin.origin !== row.origin || new URL(pin.origin).hostname !== 'instance.fixture.test') continue;
+        if (!row.linkable || !pin || pin.origin !== row.origin || !this.policy.allowsInstanceOrigin(pin.origin)) continue;
         try {
           const previous = Object.hasOwn(this.saved.pins, row.id) ? this.saved.pins[row.id] : undefined;
           const known = updateKnownPin(previous, pin, manifest.issued);
@@ -342,7 +351,7 @@ export class LinkController {
       await this.flushRevokes(session);
       if (reconnect) for (const row of directory) {
         const pin = next.get(row.id);
-        if (pin && canDial(row, pin) && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
+        if (pin && this.canDial(row, pin) && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
       }
     } catch (error) {
       if (error instanceof ExpiredAccountError) { await this.signOut(); return; }
@@ -360,7 +369,7 @@ export class LinkController {
     await this.persist();
     for (const entry of confirmed) {
       const pin = this.pins.get(entry.id);
-      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && canDial(row, pin))) {
+      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && this.canDial(row, pin))) {
         await this.dial(pin, session, true);
       } else this.failed.add(entry.id);
     }
@@ -384,7 +393,7 @@ export class LinkController {
     const known = Object.hasOwn(this.saved.pins, id) ? this.saved.pins[id] : undefined;
     if (!this.authorityReady || !confirmation || confirmation.token !== token || !session || !known?.pending ||
         !matchesPin(known.pending, confirmation.pin) ||
-        !this.directory.some((row) => row.id === id && canDial(row, confirmation.pin))) return;
+        !this.directory.some((row) => row.id === id && this.canDial(row, confirmation.pin))) return;
 
     const { pending, ...previous } = known;
     this.saved.pins = { ...this.saved.pins, [id]: { ...previous, pin: pending } };
@@ -475,7 +484,7 @@ export class LinkController {
     for (const [key, { pin, accountId, secret }] of Object.entries(this.saved.pendingRevokes ?? {})) {
       const current = this.pins.get(pin.id);
       if (accountId !== session.account.id || !this.authorityReady || !current || !keepsConsent(pin, current) ||
-          secret.bindingId !== current.bindingId || !this.directory.some((row) => row.id === pin.id && canDial(row, current))) continue;
+          secret.bindingId !== current.bindingId || !this.directory.some((row) => row.id === pin.id && this.canDial(row, current))) continue;
       let channel: BrowserChannel | undefined;
       try {
         channel = await BrowserChannel.open(current, true);

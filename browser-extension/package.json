@@ -10,6 +10,7 @@
     "postinstall": "wxt prepare",
     "build": "node scripts/build-noise.mjs && wxt build && tsc --noEmit",
     "build:staging": "node scripts/build-noise.mjs && wxt build --mode staging && tsc --noEmit",
+    "build:store-draft": "node scripts/build-noise.mjs && wxt build --mode store-draft && tsc --noEmit",
     "test": "vitest run tests --exclude '**/*.e2e.*'",
     "test:e2e": "playwright test"
   },
