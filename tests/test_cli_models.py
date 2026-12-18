@@ -226,6 +226,27 @@ def test_image_output_naming_and_actual_metadata(tmp_path, monkeypatch, capsys, 
             assert path.parent == tmp_path / "media/generated-images" and path.suffix == ".png"
 
 
+def test_image_truncated_pixels_are_not_saved_as_success(tmp_path, monkeypatch, capsys):
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "keep.png").write_bytes(b"previous")
+    raw = base64.b64decode(PNG)
+    # The header and IHDR survive and Image.open succeeds; the pixel data is cut, so only decoding fails.
+    truncated = base64.b64encode(raw[:45]).decode()
+
+    async def rpc(*_):
+        return {"record": {"status": "completed"}, "generation": {}, "images": [{"data": truncated}], "execution": {
+            "executor_origin": {"model": "ink"}, "executor_source_id": "live", "executor_source_name": "Live",
+            "executor_billing": "metered", "cost": {},
+        }}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "edit", "--out", "keep.png", code=1)
+    assert result["code"] == "provider_image_unusable"
+    assert (tmp_path / "keep.png").read_bytes() == b"previous"
+
+
 @pytest.mark.parametrize("flags", [
     [], ["--prompt", "a", "--prompt-file", "p"], ["--prompt-file", "missing"], ["--prompt", "  "],
     *[["--prompt", "a", *extra] for extra in (

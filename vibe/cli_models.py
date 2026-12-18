@@ -225,6 +225,7 @@ def _save_images(images: list, *, count: int, out: str | None) -> list[dict]:
         try:
             data = base64.b64decode(item["data"], validate=True)
             with Image.open(BytesIO(data), formats=list(extensions)) as image:
+                image.load()  # headers alone pass a truncated file: decode the pixels before publishing
                 width, height = image.size
                 ext = extensions[image.format]
                 mime = Image.MIME[image.format]
