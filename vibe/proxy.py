@@ -59,7 +59,7 @@ class InvalidVerificationProxy(ValueError):
     """An explicit Settings proxy must be a supported proxy origin."""
 
 
-def verification_proxy_url(value: str | None) -> str | None:
+def verification_proxy_url(value: str | None, *, telegram: bool = False) -> str | None:
     if value is None:
         return None
     if not isinstance(value, str):
@@ -69,7 +69,12 @@ def verification_proxy_url(value: str | None) -> str | None:
         return None
     try:
         parts = urlsplit(value)
-        if (parts.scheme in {"http", "https", "socks5", "socks5h"} and parts.hostname
+        # Telegram always uses ProxyConnector; Discord and Lark use it for
+        # SOCKS. It requires an explicit port and accepts http or socks5.
+        connector = telegram or parts.scheme == "socks5"
+        schemes = {"http", "socks5"} if connector else {"http", "https"}
+        if (parts.scheme in schemes and parts.hostname
+                and (not connector or parts.port is not None)
                 and parts.port != 0 and not parts.netloc.endswith(":")
                 and parts.path in {"", "/"} and not parts.query and not parts.fragment
                 and not any(c.isspace() or not c.isprintable() or c == "\\" for c in value)):

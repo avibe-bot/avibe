@@ -187,6 +187,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/discord/auth_test"),
     ("POST", "/api/telegram/auth_test"),
     ("POST", "/api/lark/auth_test"),
+    ("POST", "/api/lark/temp_ws/start"),
+    ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -1154,6 +1156,19 @@ def test_im_verification_requires_instance_owner(management_http, monkeypatch, r
             assert response.status_code == 403
             assert response.get_json()["required_role"] == "owner"
 
+    for action in ("start", "stop"):
+        monkeypatch.setattr(api, f"lark_temp_ws_{action}", lambda *a: pytest.fail("unexpected dispatch"))
+        assert request("POST", f"/api/lark/temp_ws/{action}", payload={}).status_code == 403
+
+
+def test_lark_setup_connection_handles_unavailable_credentials(management_http, monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError("fixture detail")
+
+    monkeypatch.setattr(api, "_lark_credentials", unavailable)
+    response = management_http("owner")("POST", "/api/lark/temp_ws/start", payload={})
+    assert response.get_json() == {"ok": False, "error": "provider_error"}
+
 
 @pytest.mark.parametrize("platform", ["slack", "discord", "telegram", "lark"])
 def test_im_verification_owner_settings(management_http, monkeypatch, platform, caplog):
@@ -1197,7 +1212,11 @@ def test_im_verification_owner_settings(management_http, monkeypatch, platform, 
     caplog.set_level("DEBUG")
     assert request("POST", path, payload={}).get_json() == success
     assert request("POST", path, payload={**credential, "proxy_url": proxy}).get_json() == success
-    for invalid in ("file:///tmp", "http://", "ftp://fixture:proxy-password@localhost", "http://localhost:99999", 1):
+    invalid_proxies = ["file:///tmp", "http://", "ftp://fixture:proxy-password@localhost", "http://localhost:99999",
+                       "socks5h://localhost:1080", "socks5://localhost", 1]
+    if platform == "telegram":
+        invalid_proxies.extend(["https://localhost:8443", "http://localhost"])
+    for invalid in invalid_proxies:
         assert request("POST", path, payload={"proxy_url": invalid}).get_json() == {"ok": False, "error": "invalid_proxy"}
     assert observed == [saved, draft]
     detail = f"{saved} {proxy}"

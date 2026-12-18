@@ -654,8 +654,6 @@ _MEMBER_HTTP_RULES = tuple(
         ("POST", r"^/api/channels/delete$"),
         ("POST", r"^/api/telegram/chats$"),
         ("POST", r"^/api/lark/chats$"),
-        ("POST", r"^/api/lark/temp_ws/start$"),
-        ("POST", r"^/api/lark/temp_ws/stop$"),
         ("POST", r"^/api/doctor$"),
         ("POST", r"^/api/logs$"),
         ("POST", r"^/api/opencode/options$"),
@@ -811,7 +809,10 @@ def http_authorization_policy(
         # Host process facts (resident avault PID, verified digest, socket match):
         # local or signed-in Owner only, never remote Member or Viewer callers.
         return HttpAuthorizationPolicy("owner")
-    if normalized_method == "POST" and re.fullmatch(r"/api/(slack|discord|telegram|lark)/auth_test", path):
+    if normalized_method == "POST" and (
+        re.fullmatch(r"/api/(slack|discord|telegram|lark)/auth_test", path)
+        or path in {"/api/lark/temp_ws/start", "/api/lark/temp_ws/stop"}
+    ):
         return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _MEMBER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("member")

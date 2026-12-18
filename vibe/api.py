@@ -8481,7 +8481,7 @@ async def telegram_auth_test_async(bot_token: str, proxy_url: str | None = None)
     from vibe.proxy import resolve_proxy, verification_proxy_url
 
     try:
-        proxy = resolve_proxy(verification_proxy_url(proxy_url))
+        proxy = resolve_proxy(verification_proxy_url(proxy_url, telegram=True))
         bot_token = bot_token or await asyncio.to_thread(_stored_platform_secret, "telegram", "bot_token")
         data = await _telegram_get_me(bot_token, proxy)
         return _im_identity(data, ("id", "username", "first_name", "last_name"), bot_token)
@@ -8559,7 +8559,7 @@ def discord_list_channels(
     bot_token: str, guild_id: str, force: bool = False, include_not_returned: bool = False
 ) -> dict:
     guild_id = str(guild_id or "").strip()
-    if not guild_id:
+    if not re.fullmatch(r"[0-9]+", guild_id):
         return {
             "ok": False,
             "channels": [],
@@ -8567,7 +8567,7 @@ def discord_list_channels(
             "refreshing": False,
             "last_attempt_at": None,
             "last_success_at": None,
-            "error": "Discord guild_id is required",
+            "error": "invalid_guild_id" if guild_id else "Discord guild_id is required",
             "summary": {"discovered_count": 0, "visible_count": 0, "hidden_private_count": 0, "forum_count": 0},
         }
 
@@ -19439,7 +19439,10 @@ def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "") -> dict:
     """Start a temporary WebSocket connection so the Feishu console shows the long-connection option."""
     global _temp_ws_connection
 
-    app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
+    try:
+        app_id, app_secret, domain = _lark_credentials(app_id, app_secret, domain)
+    except Exception as exc:
+        return _im_failure(exc)
     with _temp_ws_lock:
         # Stop any existing temp connection first
         if not _stop_temp_ws_internal():
@@ -19459,7 +19462,7 @@ def lark_temp_ws_start(app_id: str, app_secret: str, domain: str = "") -> dict:
 
             return {"ok": True, "message": "Temporary WebSocket connection started"}
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            return _im_failure(exc)
 
 
 def lark_temp_ws_stop() -> dict:

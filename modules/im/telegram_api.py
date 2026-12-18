@@ -38,6 +38,7 @@ async def call_api(
 ) -> dict[str, Any]:
     # Transport exceptions can include the full request URL. Keep both the
     # message and rendered traceback independent of request/response text.
+    failure = None
     try:
         timeout = aiohttp.ClientTimeout(total=timeout_seconds)
         connector = ProxyConnector.from_url(proxy_url) if proxy_url else None
@@ -48,11 +49,14 @@ async def call_api(
                     raise ConnectionError()
                 data = await resp.json()
     except (aiohttp.ContentTypeError, ValueError):
-        raise ValueError("Invalid Telegram response") from None
+        failure = ValueError("Invalid Telegram response")
     except TimeoutError:
-        raise TimeoutError("Telegram request timed out") from None
+        failure = TimeoutError("Telegram request timed out")
     except Exception:
-        raise ConnectionError("Telegram request failed") from None
+        failure = ConnectionError("Telegram request failed")
+    # Raise outside the handler so the transport error is not retained as context.
+    if failure is not None:
+        raise failure from None
     if not isinstance(data, dict) or type(data.get("ok")) is not bool:
         raise ValueError("Invalid Telegram response")
     if not data["ok"]:

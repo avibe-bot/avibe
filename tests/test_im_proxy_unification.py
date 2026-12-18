@@ -201,13 +201,15 @@ def test_is_socks_proxy_false_for_non_socks(url) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("url", ["http://localhost:8080", "https://user:pass@10.0.0.1", "socks5://[::1]:1080", "socks5h://proxy:1080"])
+@pytest.mark.parametrize("url", ["http://localhost:8080", "https://user:pass@10.0.0.1", "socks5://[::1]:1080"])
 def test_verification_accepts_local_and_authenticated_proxies(url):
     assert proxy_module.verification_proxy_url(url) == url
 
 
 @pytest.mark.asyncio
 async def test_telegram_client_reports_stable_failures(caplog):
+    import logging
+    import traceback
     from unittest.mock import AsyncMock, MagicMock
     import aiohttp
     from modules.im import telegram_api
@@ -219,9 +221,18 @@ async def test_telegram_client_reports_stable_failures(caplog):
         session.return_value.__aenter__.return_value.post = MagicMock()
         session.return_value.__aenter__.return_value.post.return_value.__aenter__.return_value = response
         info = aiohttp.RequestInfo(url="https://example.invalid/", method="POST", headers={}, real_url="https://example.invalid/")
-        response.json = AsyncMock(side_effect=aiohttp.ContentTypeError(info, (), message=marker))
-        with pytest.raises(ValueError, match="^Invalid Telegram response$"):
-            await telegram_api.get_me(marker)
+        for original, expected in (
+            (aiohttp.ContentTypeError(info, (), message=marker), ValueError),
+            (TimeoutError(marker), TimeoutError),
+            (aiohttp.ClientError(marker), ConnectionError),
+        ):
+            response.json = AsyncMock(side_effect=original)
+            with pytest.raises(expected) as caught:
+                await telegram_api.get_me(marker)
+            error = caught.value
+            assert error.__cause__ is error.__context__ is None
+            assert marker not in repr(error) + "".join(traceback.format_exception(error))
+            logging.getLogger(__name__).warning("Settings request failed", exc_info=error)
         response.status = 502
         with pytest.raises(ConnectionError, match="^Telegram request failed$"):
             await telegram_api.get_me(marker)
