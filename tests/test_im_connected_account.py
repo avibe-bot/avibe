@@ -119,6 +119,43 @@ async def test_telegram_poll_continues_on_timeout_and_refreshes_after_recovery(m
     assert bot.connected_account is None
 
 
+async def test_telegram_recovers_routing_after_timeout_while_poll_stays_healthy(monkeypatch):
+    bot = TelegramBot(TelegramConfig(bot_token="fake"))
+    monkeypatch.setattr(bot, "_sync_command_menu", AsyncMock())
+    monkeypatch.setattr(connected_account, "_LOOKUP_SECONDS", 0.01)
+    monkeypatch.setattr(connected_account, "_IDENTITY_RETRY_SECONDS", 0.01)
+    polling, recovered = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def identity(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        await asyncio.sleep(0.03)  # A valid routing lookup can outlive the optional status budget.
+        recovered.set()
+        return {"result": {"username": "helper", "id": 11}}
+
+    async def poll(*args, **kwargs):
+        polling.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(telegram_api, "get_me", identity)
+    monkeypatch.setattr(telegram_api, "get_updates", poll)
+    run = asyncio.create_task(bot._run())
+    try:
+        await asyncio.wait_for(polling.wait(), 1)
+        await asyncio.wait_for(recovered.wait(), 1)
+        assert not bot._is_command_for_other_bot("/start@helper")
+        assert bot._is_command_for_other_bot("/start@other")
+        assert bot._is_explicitly_addressed({"reply_to_message": {"from": {"id": 11}}}, "hello", [])
+        assert bot.connected_account is None
+        assert calls == 2
+    finally:
+        bot.stop()
+        await run
+
+
 async def test_discord_ready_resume_and_stop_and_no_inferred_wechat_name(monkeypatch):
     client = SimpleNamespace(user=SimpleNamespace(name="First", id=13), add_view=Mock())
     monkeypatch.setattr("modules.im.discord.discord.Client", lambda **kw: client)

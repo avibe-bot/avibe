@@ -359,17 +359,22 @@ class FeishuBot(BaseIMClient):
             return
         try:
             if connected:
-                loop.call_soon_threadsafe(self._account.refresh, "lark", self._fetch_bot_info)
+                loop.call_soon_threadsafe(self._refresh_identity)
             else:
                 loop.call_soon_threadsafe(self._account.clear)
         except RuntimeError:
             # Shutdown can close the adapter loop while the socket is closing.
             logger.debug("Feishu account status loop stopped")
 
+    def _refresh_identity(self) -> None:
+        self._account.refresh(
+            "lark", self._fetch_bot_info, missing_identity=lambda: not self._bot_open_id,
+        )
+
     async def _fetch_bot_info(self) -> dict[str, str] | None:
         token = await self._tenant_token()
         url = f"{self.config.api_base_url}/open-apis/bot/v3/info"
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             async with session.get(url, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False) as resp:
                 resp.raise_for_status()
                 result = await resp.json()

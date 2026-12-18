@@ -247,6 +247,11 @@ class TelegramBot(BaseIMClient):
     def connected_account(self) -> dict[str, str] | None:
         return None if self._stop_event.is_set() else self._account.value
 
+    def _refresh_identity(self) -> None:
+        self._account.refresh(
+            "telegram", self._fetch_bot_identity, missing_identity=lambda: not self._bot_user,
+        )
+
     async def _fetch_bot_identity(self) -> dict[str, str] | None:
         response = await telegram_api.get_me(self.config.bot_token, proxy_url=self._proxy_url)
         user = response.get("result")
@@ -260,7 +265,7 @@ class TelegramBot(BaseIMClient):
     async def _run(self) -> None:
         self._loop = asyncio.get_running_loop()
         try:
-            self._account.refresh("telegram", self._fetch_bot_identity)
+            self._refresh_identity()
             reconnecting = False
             self._command_menu_task = asyncio.create_task(self._sync_command_menu())
             if self._on_ready:
@@ -282,7 +287,7 @@ class TelegramBot(BaseIMClient):
                     finally:
                         self._poll_task = None
                     if reconnecting:
-                        self._account.refresh("telegram", self._fetch_bot_identity)
+                        self._refresh_identity()
                         reconnecting = False
                     for update in updates.get("result", []):
                         await self._account.wait_for_identity()
