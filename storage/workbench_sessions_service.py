@@ -1590,14 +1590,22 @@ def update_session(
         existing_metadata.pop("fork_source_backend", None)
     pending = pending_backend_handoff(existing_metadata) if backend_changes and agent_backend == "vibey" else None
     returning_to_native = pending is not None and pending["from_native"] == session_id
-    if not bound_native and returning_to_native and pending["from_backend"] == "vibey" and not pending["accepted"]:
+    # A claimed or queued Turn can precede both agent_status and a native-start receipt.
+    cancel_handoff = (
+        not bound_native
+        and returning_to_native
+        and pending["from_backend"] == "vibey"
+        and not pending["accepted"]
+        and conn.execute(_open_turn_for_session(session_id)).first() is None
+    )
+    if cancel_handoff:
         # No other backend took over. Restore Vibey's unchanged binding so a late bind cannot claim the row
         # and another switch before the next turn still starts from Vibey.
         values["native_session_id"] = session_id
         existing_metadata.pop(BACKEND_HANDOFF_METADATA_KEY)
         values["metadata_json"] = _dumps_metadata(existing_metadata)
     elif bound_switch or returning_to_native:
-        # An accepted turn can precede the bind. Refresh its handoff: the old marker rejects Vibey's own id.
+        # An open or accepted turn can precede the bind. The old marker rejects Vibey's own id.
         existing_metadata[BACKEND_HANDOFF_METADATA_KEY] = {
             "id": uuid.uuid4().hex,
             "from_backend": current_backend,
@@ -1740,6 +1748,8 @@ def update_session(
             )
         )
     elif backend_changes:
+        if cancel_handoff:
+            stmt = stmt.where(~_open_turn_for_session(session_id).exists())
         # Re-assert the lock INSIDE the UPDATE: the guard above is read-then-
         # write, and a turn start / native bind can commit in between (the
         # SELECT runs before this statement takes the write lock). The predicate

@@ -3274,6 +3274,11 @@ def test_bind_agent_session_by_id_holds_a_switched_session_for_the_new_backend(t
         service.bind_agent_session_by_id(session_id=vibey, native_session_id="late", vibe_agent_backend="claude")
         assert state(vibey) == ("vibey", vibey, None)
 
+        # Picking a third backend without a turn still returns to the same Vibey conversation.
+        for backend in ("claude", "codex", "vibey"):
+            switch(vibey, backend)
+        assert state(vibey) == ("vibey", vibey, None)
+
         # Claude can accept a turn before binding. Returning then still owes a fresh handoff.
         switch(vibey, "claude")
         accept(vibey)
@@ -3300,6 +3305,43 @@ def test_bind_agent_session_by_id_holds_a_switched_session_for_the_new_backend(t
         assert state(claude)[2]["accepted"] is True
         service.bind_agent_session_by_id(session_id=claude, native_session_id="claude-new", vibe_agent_backend="claude")
         assert state(claude) == ("claude", "claude-new", None)
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("turn_state", ["starting", "active", "waiting"])
+def test_return_to_vibey_keeps_a_handoff_for_an_open_turn(tmp_path: Path, turn_state: str) -> None:
+    """A durable Turn can own the intermediate route while status is idle, before a bind or handoff receipt."""
+    from storage import message_deliveries, workbench_sessions_service
+
+    service = SQLiteSessionsService(tmp_path / "vibe.sqlite")
+    try:
+        sid = service.reserve_agent_session(
+            scope_key="slack::channel::C123", agent_backend="vibey", session_anchor="slack_open", agent_name="vibey"
+        )
+        assert sid is not None
+        service.bind_agent_session_by_id(session_id=sid, native_session_id=sid, vibe_agent_backend="vibey")
+        with service.engine.begin() as conn:
+            outbound = workbench_sessions_service.update_session(
+                conn, sid, agent_backend="claude", agent_name="claude", runtime_idle_through_turn=""
+            )
+            delivery = message_deliveries.insert_delivery(
+                conn, delivery_id="d1", session_id=sid, priority="p3", state="reserved", snapshot={}, dispatch_text="next"
+            )
+            if turn_state == "starting":
+                message_deliveries.claim_start_batch(
+                    conn, turn_id="t1", session_id=sid, backend="claude", deliveries=[delivery], dispatch_text="next"
+                )
+            else:
+                message_deliveries.insert_turn(
+                    conn, turn_id="t1", session_id=sid, initial_delivery_id="d1", state=turn_state, backend="claude"
+                )
+        with service.engine.begin() as conn:
+            returned = workbench_sessions_service.update_session(conn, sid, agent_backend="vibey", agent_name="vibey")
+        marker = returned["metadata"]["backend_handoff"]
+        assert marker["id"] != outbound["metadata"]["backend_handoff"]["id"]
+        assert (marker["from_backend"], marker["to_backend"]) == ("claude", "vibey")
+        assert not returned["native_session_id"]
     finally:
         service.close()
 
