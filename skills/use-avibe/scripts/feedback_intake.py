@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-OFFICIAL_SHARE_BASE_URL = "https://avibe-feedback-app.avibe.bot/p/132vCvND49U"
+OFFICIAL_SHARE_BASE_URL = "https://avibe.bot"
 OFFICIAL_POSTING_ACTOR = "avibe-feedback-bot[bot]"
 OFFICIAL_POSTING_ACTOR_ID = 370348021
 OFFICIAL_REPOSITORY = "avibe-bot/avibe"

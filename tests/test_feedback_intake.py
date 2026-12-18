@@ -742,11 +742,15 @@ def test_use_avibe_feedback_disclosure_contract():
     feedback_md = (skill_dir / "references/feedback.md").read_text(encoding="utf-8")
     client = load_client()
 
-    assert client.OFFICIAL_SHARE_BASE_URL == "https://avibe-feedback-app.avibe.bot/p/132vCvND49U"
+    assert client.OFFICIAL_SHARE_BASE_URL == "https://avibe.bot"
     assert client.OFFICIAL_POSTING_ACTOR == "avibe-feedback-bot[bot]"
     assert client.OFFICIAL_POSTING_ACTOR_ID == 370348021
     assert "`avibe-feedback-bot[bot]`" in skill_md
-    assert "https://avibe-feedback-app.avibe.bot/p/132vCvND49U/" in feedback_md
+    assert "`https://avibe.bot/api/feedback`" in feedback_md
+    assert "`https://avibe.bot/api/feedback-status?request_id=<UUIDv4>`" in feedback_md
+    for text in (skill_md, feedback_md):
+        assert "avibe-feedback-app" not in text
+        assert "132vCvND49U" not in text
     assert "`avibe-feedback-bot[bot]`" in feedback_md
     assert "(user ID `370348021`)" in feedback_md
     for text in (skill_md, feedback_md):
