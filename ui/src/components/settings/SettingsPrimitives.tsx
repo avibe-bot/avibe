@@ -2,6 +2,7 @@ import React from 'react';
 import clsx from 'clsx';
 import { Input } from '../ui/input';
 import { Select } from '../ui/select';
+import { Switch } from '../ui/switch';
 
 type SettingsPanelProps = {
   title?: React.ReactNode;
@@ -148,16 +149,15 @@ export const CompactSelect: React.FC<React.SelectHTMLAttributes<HTMLSelectElemen
   ...props
 }) => <Select className="text-[12px]" wrapperClassName={className} {...props} />;
 
-// ui/design: settings/messaging/default. On: cornerRadius 9999,
-// fill --mint, blur 8 #5BFFA055 glow, 38×22 with knob inset 3.
-// Off: fill + stroke = --border-strong
-// (14% white dark / 14% black light) for sufficient contrast against bg-background.
+// ui/design: settings/messaging/default & system/choices/all.
+// `settings` delegates directly to the shared `Switch` primitive at `size="md"`
+// (36×20 rail, 16×16 thumb, `--primary` mint on / `--border-strong` off).
 interface ToggleSwitchProps {
   enabled: boolean;
   onClick: () => void;
   disabled?: boolean;
   label?: string;
-  /** `settings` is the dense mint switch the settings rows use; `onboarding` is
+  /** `settings` is the shared `md` switch the settings rows use; `onboarding` is
       the larger themed switch the setup cards draw in the identity header's
       trailing slot — same role, ARIA state, thumb motion and disabled behaviour,
       different geometry and palette, owned by `onboarding.css` through the
@@ -171,33 +171,33 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
   disabled,
   label,
   variant = 'settings',
-}) => (
-  <button
-    type="button"
-    role="switch"
-    aria-checked={enabled}
-    aria-label={label}
-    disabled={disabled}
-    onClick={onClick}
-    className={variant === 'onboarding'
-      ? 'onboarding-enable-switch'
-      : clsx(
-          'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50',
-          enabled
-            ? 'border-mint/50 bg-mint'
-            : 'border-border-strong bg-border-strong'
-        )}
-  >
-    <span
-      className={variant === 'onboarding'
-        ? undefined
-        : clsx(
-            'inline-block size-3.5 rounded-full bg-background shadow-elevation-1 transition-transform',
-            enabled ? 'translate-x-[18px]' : 'translate-x-1'
-          )}
+}) => {
+  if (variant === 'onboarding') {
+    return (
+      <button
+        type="button"
+        role="switch"
+        aria-checked={enabled}
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+        className="onboarding-enable-switch"
+      >
+        <span />
+      </button>
+    );
+  }
+
+  return (
+    <Switch
+      size="md"
+      checked={enabled}
+      onCheckedChange={() => onClick()}
+      disabled={disabled}
+      label={label}
     />
-  </button>
-);
+  );
+};
 
 type SettingsResourceRowProps = {
   icon: React.ComponentType<{ size?: number; className?: string }>;

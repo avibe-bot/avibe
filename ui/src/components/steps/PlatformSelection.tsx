@@ -17,6 +17,7 @@ import { EyebrowBadge, PlatformIcon, WizardCard } from '../visual';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Select } from '../ui/select';
+import { SwitchTrack } from '../ui/switch';
 
 // Per-platform brand-tinted tile container colors (Slack purple-soft,
 // Discord indigo-soft, etc.).
@@ -668,17 +669,12 @@ const CredentialToggle: React.FC<{
 }> = ({ label, checked, onChange }) => (
   <button
     type="button"
+    role="switch"
+    aria-checked={checked}
     onClick={() => onChange(!checked)}
-    className="flex h-10 items-center justify-between gap-3 rounded-md border border-edge px-3 text-left bg-field hover:bg-field-hover active:bg-field-hover"
+    className="flex h-10 items-center justify-between gap-3 rounded-md border border-edge px-3 text-left bg-field hover:bg-field-hover active:bg-field-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
   >
     <span className="text-[11px] font-medium text-foreground">{label}</span>
-    <span className={clsx('relative h-5 w-9 rounded-full transition-colors', checked ? 'bg-mint' : 'bg-surface-3')}>
-      <span
-        className={clsx(
-          'absolute top-0.5 size-4 rounded-full bg-background transition-transform',
-          checked ? 'translate-x-4' : 'translate-x-0.5'
-        )}
-      />
-    </span>
+    <SwitchTrack size="md" checked={checked} />
   </button>
 );

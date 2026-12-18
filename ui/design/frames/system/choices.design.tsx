@@ -44,13 +44,19 @@ const choicesSheet = () => (
         </div>
       </Specimen>
     </Section>
-    <Section title="Switch" note="components/ui/switch：44×24 与 sm 28×16">
+    <Section title="Switch" note="components/ui/switch：44×24、md 36×20 与 sm 28×16">
       <Specimen name="on" className="w-24"><Switch checked onCheckedChange={noop} label="开" /></Specimen>
       <Specimen name="off" className="w-24"><Switch checked={false} onCheckedChange={noop} label="关" /></Specimen>
       <Specimen name="disabled" className="w-28">
         <div className="flex gap-2">
           <Switch checked disabled onCheckedChange={noop} label="开" />
           <Switch checked={false} disabled onCheckedChange={noop} label="关" />
+        </div>
+      </Specimen>
+      <Specimen name='size="md"' className="w-28">
+        <div className="flex gap-2">
+          <Switch size="md" checked onCheckedChange={noop} label="开" />
+          <Switch size="md" checked={false} onCheckedChange={noop} label="关" />
         </div>
       </Specimen>
       <Specimen name='size="sm"' className="w-24">
@@ -76,7 +82,7 @@ const choicesSheet = () => (
       </Specimen>
       <Specimen name="disabled" className="w-72"><Slider value={40} min={12} max={128} label="长度" disabled onValueChange={noop} /></Specimen>
     </Section>
-    <Section title="ToggleSwitch" note="设置页的行内开关：36×20，开启时 mint 轨道带 xs 光晕">
+    <Section title="ToggleSwitch" note="设置页的行内开关：复用 Switch size=&quot;md&quot;（36×20）">
       <Specimen name="enabled" className="w-24"><ToggleSwitch enabled onClick={noop} label="开" /></Specimen>
       <Specimen name="off" className="w-24"><ToggleSwitch enabled={false} onClick={noop} label="关" /></Specimen>
       <Specimen name="disabled" className="w-28">
