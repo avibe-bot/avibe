@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Final, Mapping
 
@@ -36,6 +37,8 @@ _SIZE_FIELDS: Final = {"pixels": "size", "ratio": "aspect_ratio"}
 
 _RESERVED_OPTIONS = IMAGE_CALL_FIELDS | {"image", "response_format", "user"}
 _URL_PREFIXES = ("http://", "https://", "file://", "data:")
+# What a URL parser skips: leading C0 controls and spaces, and tabs or newlines anywhere.
+_URL_NOISE = re.compile(r"^[\x00-\x20\s]+|[\t\n\r]")
 
 
 def validate_image_options(options: object) -> dict[str, Any]:
@@ -52,7 +55,7 @@ def validate_image_options(options: object) -> dict[str, Any]:
         for item in items:
             if item is not None and not isinstance(item, (str, bool, int, float)):
                 raise ValueError("Image options accept only JSON scalars or lists of scalars.")
-            if isinstance(item, str) and item.lstrip().lower().startswith(_URL_PREFIXES):
+            if isinstance(item, str) and _URL_NOISE.sub("", item).lower().startswith(_URL_PREFIXES):
                 raise ValueError("Image options cannot contain URLs or data URIs.")
     encoded = json.dumps(options, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(encoded) > 4096:

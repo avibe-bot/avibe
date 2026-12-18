@@ -968,7 +968,7 @@ Model Hub settings, the command fails with `tool_not_enabled`.
 | `--image PATH` | A local reference image (JPEG, PNG, GIF or WebP) to edit or build on. Repeat for up to 8 |
 | `--size SIZE` | Pixels (`1024x1024`) or an aspect ratio (`16:9`), for models that take a size |
 | `--n COUNT` | How many images, 1 to 4 (default 1) |
-| `--out PATH` | A file path for one image, or a directory (for `--n` above 1 or when the path is an existing directory; files are named `image-1`, `image-2` and so on). Default: `state/media/generated-images/` under the Avibe home, with generated names |
+| `--out PATH` | A file path for one image, or a directory: an existing directory, a path ending in `/`, or any path with `--n` above 1 (files are named `image-1`, `image-2` and so on). Default: `state/media/generated-images/` under the Avibe home, with generated names. A file path whose suffix names a different image format than the one delivered (`.png` for JPEG bytes) is saved with the right suffix (`hero.jpg`); `.jpg` and `.jpeg` are the same format. Read the real path from `files[].path` |
 | `--option KEY=VALUE` | A provider-specific option, repeatable. `VALUE` is read as JSON when it parses (`true`, `3`, `["a","b"]`), else as text |
 | `--options-json JSON` | Provider options as one JSON object, repeatable; merged with `--option` |
 
@@ -982,8 +982,8 @@ the request switches to PNG so transparency survives.
 
 ```bash
 vibe models image --prompt 'a lighthouse at dusk, watercolor'
-vibe models image --prompt-file brief.txt --model gpt-image-2 --size 16:9 --out hero.png
-vibe models image --prompt 'make the sky pink' --image photo.png --out edited.png
+vibe models image --prompt-file brief.txt --model gpt-image-2 --size 1536x1024 --option output_format=png --out hero.png
+vibe models image --prompt 'make the sky pink' --image photo.png --option output_format=png --out edited.png
 vibe models image --prompt 'a flat app icon' --option background=transparent --out icon.png
 vibe models image --prompt 'three logo ideas' --n 3 --option quality=high --out logos/
 ```
@@ -991,10 +991,10 @@ vibe models image --prompt 'three logo ideas' --n 3 --option quality=high --out 
 The command prints `kind: "generated_images"` with `model_id`, `source_id`,
 `source_name`, `revised_prompt` (or `null`), `cost` (`usd`, `basis`, `billing`)
 and `files`: one object per image with the absolute `path`, `mime_type`, `width`,
-`height` and `bytes`. Files are written atomically, and the CLI reads each
-returned image before saving it, so a provider reply that is not a valid
-JPEG, PNG, GIF or WebP fails with `provider_image_unusable` instead of leaving
-a broken file. Failures print a stable `code` such as `invalid_arguments`,
+`height` and `bytes`. Files are written atomically. The CLI decodes every
+returned image before it writes any file, so a provider reply that is not a valid
+JPEG, PNG, GIF or WebP fails with `provider_image_unusable` and leaves no
+partial or broken files. Failures print a stable `code` such as `invalid_arguments`,
 `image_reference_unreadable`, `image_model_unavailable`, `image_param_unsupported`
 or `model_hub_unavailable`.
 

@@ -110,6 +110,7 @@ async def test_discovered_and_explicit_only_images_use_exact_inventory(tmp_path,
     None, [], "png", {"nested": {"x": 1}}, {"nested": [[1]]}, {"nested": [{}]}, {"x": [1] * 17},
     {"x": "字" * 1364}, {str(i): 1 for i in range(17)}, {"x": float("inf")}, {"x": float("nan")},
     {"x": "http://host"}, {"x": [1, "  HTTPS://host"]}, {"x": "File://path"}, {"x": ["data:abc"]},
+    {"x": "\x01https://host"}, {"x": "\x00\x1f \u00a0data:abc"}, {"x": "ht\ttps://host"}, {"x": "\nfile://path"},
     *[{key: 1} for key in ("model", "prompt", "images", "image", "n", "size", "aspect_ratio", "stream",
                            "response_format", "user", " N", "MODEL", "")],
 ])

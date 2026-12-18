@@ -13,6 +13,8 @@ from typing import Any
 _LIST_HELP = "vibe models list --help"
 _IMAGE_HELP = "vibe models image --help"
 _PROMPT_MAX_BYTES = 64 * 1024
+# File suffix to the extension of the real format; .jpeg and .jpg are one format.
+_IMAGE_SUFFIXES = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "webp": "webp", "gif": "gif"}
 _EXAMPLE_OPTIONS = {
     "openai": ["quality", "background", "output_format", "input_fidelity"],
     "gemini": ["image_size"],
@@ -148,6 +150,12 @@ def _image_options(args: Namespace) -> dict:
         ) from None
 
 
+def _out_names_directory(out: str) -> bool:
+    """A trailing separator says directory, which ``Path`` would drop."""
+
+    return out.endswith(("/", os.sep))
+
+
 def _image_arguments(args: Namespace) -> dict[str, Any]:
     from core.agent_core.tools.hosted import MAX_IMAGES, MAX_IMAGE_OUTPUTS, size_form
     from core.agent_core.tools.paths import open_regular
@@ -166,8 +174,10 @@ def _image_arguments(args: Namespace) -> dict[str, Any]:
         if not args.out:
             raise cli.TaskCliError("--out requires a path.", code="invalid_arguments")
         destination = Path(args.out).expanduser()
-        if int(args.n) > 1 and destination.exists() and not destination.is_dir():
-            raise cli.TaskCliError("--out must be a directory for multiple images.", code="invalid_arguments")
+        if (int(args.n) > 1 or _out_names_directory(args.out)) and (
+            destination.exists() or destination.is_symlink()
+        ) and not destination.is_dir():
+            raise cli.TaskCliError("--out must be a directory here.", code="invalid_arguments")
     prompt = args.prompt
     if args.prompt_file is not None:
         try:
@@ -220,23 +230,29 @@ def _save_images(images: list, *, count: int, out: str | None) -> list[dict]:
     if not isinstance(images, list) or not 1 <= len(images) <= count:
         raise cli.TaskCliError("Invalid image response.", code="provider_image_unusable")
     destination = (Path(out).expanduser() if out else paths.get_state_dir() / "media" / "generated-images").absolute()
-    files = []
-    for index, item in enumerate(images, 1):
+    # Decode every image before any file is written: a bad later image must not leave earlier ones behind.
+    decoded = []
+    for item in images:
         try:
             data = base64.b64decode(item["data"], validate=True)
             with Image.open(BytesIO(data), formats=list(extensions)) as image:
                 image.load()  # headers alone pass a truncated file: decode the pixels before publishing
-                width, height = image.size
-                ext = extensions[image.format]
-                mime = Image.MIME[image.format]
+                decoded.append((data, *image.size, extensions[image.format], Image.MIME[image.format]))
         except (ValueError, KeyError, TypeError, OSError, Image.DecompressionBombError):
             raise cli.TaskCliError("Invalid image response.", code="provider_image_unusable") from None
+    as_directory = out is not None and (count > 1 or _out_names_directory(out) or destination.is_dir())
+    files = []
+    for index, (data, width, height, ext, mime) in enumerate(decoded, 1):
         if out is None:
             path = destination / f"{uuid4().hex}.{ext}"
-        elif count > 1 or destination.is_dir():
+        elif as_directory:
             path = destination / f"image-{index}.{ext}"
         else:
             path = destination
+            known = destination.suffix.lower().lstrip(".")
+            if known in _IMAGE_SUFFIXES and _IMAGE_SUFFIXES[known] != ext:
+                # The bytes decide the name: a JPEG is never saved as .png.
+                path = destination.with_suffix(f".{ext}")
         try:
             write_atomic(path, data)
         except OSError:

@@ -247,6 +247,71 @@ def test_image_truncated_pixels_are_not_saved_as_success(tmp_path, monkeypatch, 
     assert (tmp_path / "keep.png").read_bytes() == b"previous"
 
 
+def _image_rpc(monkeypatch, *images):
+    async def rpc(*_):
+        return {"record": {"status": "completed"}, "generation": {}, "images": [{"data": item} for item in images],
+                "execution": {"executor_origin": {"model": "ink"}, "executor_source_id": "live",
+                              "executor_source_name": "Live", "executor_billing": "metered", "cost": {}}}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+
+
+def _jpeg() -> str:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (2, 3)).save(buffer, "JPEG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_image_one_corrupt_image_writes_none_of_them(tmp_path, monkeypatch, capsys):
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "image-1.png").write_bytes(b"previous")
+    _image_rpc(monkeypatch, PNG, base64.b64encode(base64.b64decode(PNG)[:45]).decode())
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", "--n", "2", "--out", "out", code=1)
+    assert result["code"] == "provider_image_unusable"
+    assert [item.name for item in (tmp_path / "out").iterdir()] == ["image-1.png"]
+    assert (tmp_path / "out" / "image-1.png").read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("out,expected", [
+    ("hero.png", "hero.jpg"), ("hero.PNG", "hero.jpg"), ("hero.jpg", "hero.jpg"), ("hero.jpeg", "hero.jpeg"),
+    ("hero.JPEG", "hero.JPEG"), ("hero.webp", "hero.jpg"), ("hero.v2", "hero.v2"), ("hero", "hero"),
+])
+def test_image_single_file_suffix_follows_the_delivered_format(tmp_path, monkeypatch, capsys, out, expected):
+    monkeypatch.chdir(tmp_path)
+    _image_rpc(monkeypatch, _jpeg())
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", "--out", out)
+    assert [item["path"] for item in result["files"]] == [str(tmp_path / expected)]
+    assert result["files"][0]["mime_type"] == "image/jpeg" and (tmp_path / expected).is_file()
+
+
+def test_image_trailing_slash_means_a_directory(tmp_path, monkeypatch, capsys):
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    _image_rpc(monkeypatch, PNG)
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", "--out", "logos/")
+    assert [item["path"] for item in result["files"]] == [str(tmp_path / "logos" / "image-1.png")]
+    assert (tmp_path / "logos" / "image-1.png").is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("flags", [["--n", "2", "--out", "dangling"], ["--out", "dangling/"], ["--out", "afile/"]])
+def test_image_unusable_out_fails_before_spending_quota(tmp_path, monkeypatch, capsys, flags):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "dangling").symlink_to(tmp_path / "missing")
+    (tmp_path / "afile").write_text("x")
+    monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", *flags, code=1)
+    assert result["code"] == "invalid_arguments"
+
+
 @pytest.mark.parametrize("flags", [
     [], ["--prompt", "a", "--prompt-file", "p"], ["--prompt-file", "missing"], ["--prompt", "  "],
     *[["--prompt", "a", *extra] for extra in (

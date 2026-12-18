@@ -16846,7 +16846,7 @@ def build_parser():
         epilog=(
             "examples:\n"
             "  vibe models image --prompt 'a lighthouse at dusk'\n"
-            "  vibe models image --prompt 'make the sky pink' --image photo.png --out edited.png\n"
+            "  vibe models image --prompt 'make the sky pink' --image photo.png --option output_format=png --out edited.png\n"
             "  vibe models image --prompt 'a logo' --option background=transparent --out logo.png"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -16864,7 +16864,7 @@ def build_parser():
     image.add_argument("--n", metavar="COUNT", default=1, help="How many images to make, 1 to 4 (default: 1)")
     image.add_argument(
         "--out", metavar="PATH",
-        help="Save here instead of state/media/generated-images/: a file, or a directory (use a directory when --n is above 1)",
+        help="Save here instead of state/media/generated-images/: a file, or a directory (a trailing / or --n above 1 means directory)",
     )
     image.add_argument(
         "--option", action="append", metavar="KEY=VALUE",
