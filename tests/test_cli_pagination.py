@@ -86,6 +86,7 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
         ("data", "query"),
         ("task", "list"),
         ("watch", "list"),
+        ("models", "list"),
         ("model-requests", "list"),
         ("device", "alarm", "list"),
         ("device", "reminder", "list"),

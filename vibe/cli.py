@@ -1134,12 +1134,12 @@ def cmd_debug_prompt(args) -> int:
 SESSION_SPEED_CHOICES = ("fast", "standard")
 
 
-def _add_pagination_args(parser, *, help_command: str) -> None:
+def _add_pagination_args(parser, *, help_command: str, limit_default: str = str(DEFAULT_PAGE_LIMIT)) -> None:
     parser.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
     parser.add_argument(
         "--limit",
         type=int,
-        help=f"Rows per page. Defaults to {DEFAULT_PAGE_LIMIT}; values above {MAX_PAGE_LIMIT} read {MAX_PAGE_LIMIT}.",
+        help=f"Rows per page. Defaults to {limit_default}; values above {MAX_PAGE_LIMIT} read {MAX_PAGE_LIMIT}.",
     )
     parser.error_help_command = help_command
 
@@ -1213,7 +1213,7 @@ def _grant_unavailable_error(
     )
 
 
-def _page_request_from_args(args, *, help_command: str) -> PageRequest:
+def _page_request_from_args(args, *, help_command: str, default_limit: int = DEFAULT_PAGE_LIMIT) -> PageRequest:
     """One page of a CLI list. A ``--limit`` above the maximum reads the maximum.
 
     Asking for more rows than one page holds is not a different decision, so it is
@@ -1225,7 +1225,7 @@ def _page_request_from_args(args, *, help_command: str) -> PageRequest:
     if limit is not None:
         limit = min(limit, MAX_PAGE_LIMIT)
     try:
-        return make_page_request(page=getattr(args, "page", None), limit=limit)
+        return make_page_request(page=getattr(args, "page", None), limit=limit, default_limit=default_limit)
     except ValueError as exc:
         raise TaskCliError(str(exc), code="invalid_pagination", help_command=help_command) from exc
 
@@ -5728,6 +5728,12 @@ async def _wait_for_run_result(
         wait_timeout=wait_timeout,
         on_terminal_read=on_terminal_read,
     )
+
+
+def cmd_models_list(args):
+    from vibe.cli_models import cmd_models_list as _impl
+
+    return _impl(args)
 
 
 def cmd_model_requests_list(args):
@@ -16779,6 +16785,27 @@ def build_parser():
     runs_cancel_parser.add_argument("run_id")
     _add_json_noop(runs_cancel_parser)
 
+    models_parser = subparsers.add_parser(
+        "models",
+        help="Inspect Model Hub models, sources, routes, tools, quota, usage, and status",
+        error_help_command="vibe models --help",
+    )
+    models_subparsers = models_parser.add_subparsers(dest="models_command", metavar="{list}", required=True)
+    models_list_parser = models_subparsers.add_parser(
+        "list", help="List available chat or image-generation models", error_help_command="vibe models list --help",
+    )
+    models_list_parser.add_argument("--type", choices=("chat", "image"), default="chat", help="Model type (default: chat)")
+    models_target = models_list_parser.add_mutually_exclusive_group()
+    models_target.add_argument("--agent", metavar="NAME", help="Agent name (chat only)")
+    models_target.add_argument("--backend", choices=AGENT_BACKENDS, help="Chat backend (default: vibey)")
+    models_list_parser.add_argument("--provider", help="Filter to one OpenCode provider id (chat only)")
+    models_list_parser.add_argument("--model", help="Filter by exact model id")
+    _add_pagination_args(
+        models_list_parser, help_command="vibe models list --help",
+        limit_default=f"{DEFAULT_PAGE_LIMIT} for chat and {MAX_PAGE_LIMIT} for image",
+    )
+    _add_json_noop(models_list_parser)
+
     model_requests_parser = subparsers.add_parser(
         "model-requests",
         help="Inspect model requests Vibey kept because they did not succeed",
@@ -18564,6 +18591,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "list"): "member",
     ("agent", "show"): "member",
     ("agent", "models"): "member",
+    ("models", "list"): "member",
     ("agent", "run"): "member",
     ("agent", "create"): "member",
     ("agent", "update"): "member",
@@ -19059,6 +19087,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         if args.runs_command == "cancel":
             sys.exit(cmd_runs_cancel(args))
         parser.error("runs command is required")
+    if args.command == "models":
+        if args.models_command == "list":
+            sys.exit(cmd_models_list(args))
+        parser.error("models command is required")
     if args.command == "model-requests":
         if args.model_requests_command == "list":
             sys.exit(cmd_model_requests_list(args))

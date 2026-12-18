@@ -715,6 +715,8 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("member", ["who", "set", "--clear"], ("who", "set"), True),
         ("editor", ["who", "set", "working"], ("who", "set"), True),
         ("viewer", ["who", "set", "--clear"], ("who", "set"), False),
+        ("viewer", ["models", "list", "--type", "image"], ("models", "list"), False),
+        ("member", ["models", "list"], ("models", "list"), True),
         ("viewer", ["agent", "list"], ("agent", "list"), False),
         ("member", ["agent", "list"], ("agent", "list"), True),
         ("editor", ["agent", "list"], ("agent", "list"), True),
