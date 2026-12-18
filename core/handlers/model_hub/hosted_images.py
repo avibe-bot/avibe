@@ -207,7 +207,11 @@ def _google_images(answer: object, asked: int) -> list[dict[str, Any]]:
         return []
     data = []
     for candidate in candidates:
-        if not isinstance(candidate, dict) or candidate.get("finishReason") not in (None, "STOP"):
+        if (
+            not isinstance(candidate, dict)
+            or candidate.get("finishReason") not in (None, "STOP")
+            or candidate.get("finish_reason") not in (None, "STOP")
+        ):
             return []
         content = candidate.get("content")
         parts = content.get("parts") if isinstance(content, dict) else None

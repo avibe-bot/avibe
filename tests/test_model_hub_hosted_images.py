@@ -338,6 +338,9 @@ async def test_only_an_upstream_refusal_of_the_model_or_endpoint_is_learned(tmp_
 @pytest.mark.parametrize("candidate", [
     {"content": {"parts": [{"thought": True, "inlineData": {"data": PNG}}]}},
     {"content": {"parts": [{"inlineData": {"data": PNG}}]}, "finishReason": "IMAGE_SAFETY"},
+    {"content": {"parts": [{"inline_data": {"data": PNG}}]}, "finish_reason": "IMAGE_SAFETY"},
+    {"content": {"parts": [{"inlineData": {"data": PNG}}]}, "finishReason": "STOP", "finish_reason": "IMAGE_SAFETY"},
+    {"content": {"parts": [{"inline_data": {"data": PNG}}]}, "finishReason": "IMAGE_SAFETY", "finish_reason": "STOP"},
     {"content": {"parts": [{"fileData": {"fileUri": "https://example.invalid/image"}}]}},
     {"content": {"parts": [{"inlineData": {"data": PNG}}, {"inlineData": {"data": PNG}}]}},
     {"content": {"parts": [{"inlineData": {"data": "not base64"}}]}},
