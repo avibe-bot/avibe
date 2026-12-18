@@ -1,11 +1,25 @@
-"""Read-only Model Hub CLI commands. Load the controller client only on execution."""
+"""Model Hub CLI commands. Load the controller client only on execution."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
+import os
 from argparse import Namespace
+from pathlib import Path
+from typing import Any
 
 _LIST_HELP = "vibe models list --help"
+_IMAGE_HELP = "vibe models image --help"
+_PROMPT_MAX_BYTES = 64 * 1024
+# File suffix to the extension of the real format; .jpeg and .jpg are one format.
+_IMAGE_SUFFIXES = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "webp": "webp", "gif": "gif"}
+_EXAMPLE_OPTIONS = {
+    "openai": ["quality", "background", "output_format", "input_fidelity"],
+    "gemini": ["image_size"],
+    "xai": ["resolution"],
+}
 
 
 def cmd_models_list(args: Namespace) -> int:
@@ -43,7 +57,7 @@ def _list_images(args: Namespace, command: list[str]) -> int:
         raise cli.TaskCliError("--agent, --backend and --provider require --type chat", code="invalid_arguments")
     page = cli._page_request_from_args(args, help_command=_LIST_HELP, default_limit=cli.MAX_PAGE_LIMIT)
 
-    from vibe.backend_model_catalog import IMAGE_MODEL_DESCRIPTION_MAX_CHARS
+    from vibe.backend_model_catalog import IMAGE_MODEL_DESCRIPTION_MAX_CHARS, image_model_family
     from vibe.model_hub_client import ModelHubRemoteService
 
     status = asyncio.run(ModelHubRemoteService().hosted_tools_status())
@@ -74,6 +88,8 @@ def _list_images(args: Namespace, command: list[str]) -> int:
             "price": {"usd": price["usd"], "basis": price["basis"]} if price is not None else None,
             "billing": row["billing"],
         }
+        if examples := _EXAMPLE_OPTIONS.get(image_model_family(model_id)):
+            model["example_options"] = examples
         if description and description.casefold() not in {
             model_id.casefold(), model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS].casefold(),
         }:
@@ -94,6 +110,210 @@ def _list_images(args: Namespace, command: list[str]) -> int:
         **cli._paginated_fields(result, command=command),
     )
     return 0
+
+
+def _image_options(args: Namespace) -> dict:
+    from core.handlers.model_hub.hosted_images import validate_image_options
+    from vibe import cli
+
+    def merge(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result and json.dumps(result[key]) != json.dumps(value):
+                raise cli.TaskCliError("Conflicting image options.", code="invalid_arguments")
+            result[key] = value
+        return result
+
+    try:
+        pairs = []
+        for raw in args.options_json or ():
+            options = json.loads(raw, object_pairs_hook=merge)
+            if not isinstance(options, dict):
+                raise ValueError
+            pairs.extend(options.items())
+        for option in args.option or ():
+            key, sep, raw = option.partition("=")
+            if not sep or not raw:
+                raise cli.TaskCliError("Use --option KEY=VALUE.", code="invalid_arguments")
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                value = raw
+            pairs.append((key, value))
+        return validate_image_options(merge(pairs))
+    except cli.TaskCliError:
+        raise
+    except (ValueError, RecursionError):
+        raise cli.TaskCliError(
+            "Invalid image options. Use up to 16 non-reserved keys and scalar or short-list values "
+            "(4096 bytes total, no URLs).", code="invalid_arguments",
+        ) from None
+
+
+def _out_names_directory(out: str) -> bool:
+    """A trailing separator says directory, which ``Path`` would drop."""
+
+    return out.endswith(("/", os.sep))
+
+
+def _image_arguments(args: Namespace) -> dict[str, Any]:
+    from core.agent_core.tools.hosted import MAX_IMAGES, MAX_IMAGE_OUTPUTS, size_form
+    from core.agent_core.tools.paths import open_regular
+    from core.agent_core.tools.read import ImageUnreadable, read_image
+    from vibe import cli
+
+    if str(args.n) not in {str(n) for n in range(1, MAX_IMAGE_OUTPUTS + 1)}:
+        raise cli.TaskCliError("--n must be an integer from 1 to 4.", code="invalid_arguments")
+    if args.size is not None and not size_form(args.size):
+        raise cli.TaskCliError("Use --size WIDTHxHEIGHT or W:H.", code="invalid_arguments")
+    if args.model is not None and not args.model.strip():
+        raise cli.TaskCliError("--model requires an ID.", code="invalid_arguments")
+    if len(args.image or ()) > MAX_IMAGES:
+        raise cli.TaskCliError(f"Specify at most {MAX_IMAGES} reference images.", code="invalid_arguments")
+    if args.out is not None:
+        if not args.out:
+            raise cli.TaskCliError("--out requires a path.", code="invalid_arguments")
+        destination = Path(args.out).expanduser()
+        if (int(args.n) > 1 or _out_names_directory(args.out)) and (
+            destination.exists() or destination.is_symlink()
+        ) and not destination.is_dir():
+            raise cli.TaskCliError("--out must be a directory here.", code="invalid_arguments")
+    prompt = args.prompt
+    if args.prompt_file is not None:
+        try:
+            with os.fdopen(open_regular(os.path.expanduser(args.prompt_file)), "rb") as handle:
+                raw = handle.read(_PROMPT_MAX_BYTES + 1)
+                if len(raw) > _PROMPT_MAX_BYTES:
+                    raise cli.TaskCliError("--prompt-file exceeds 64 KiB.", code="invalid_arguments")
+                prompt = raw.decode("utf-8-sig")
+        except cli.TaskCliError:
+            raise
+        except (OSError, ValueError):
+            raise cli.TaskCliError("Cannot read --prompt-file as UTF-8.", code="invalid_arguments") from None
+    if not prompt.strip() or len(prompt.encode()) > _PROMPT_MAX_BYTES:
+        raise cli.TaskCliError("Provide a non-blank prompt of at most 64 KiB.", code="invalid_arguments")
+    arguments = {"prompt": prompt, "n": int(args.n)}
+    if args.model:
+        arguments["model"] = args.model
+    if args.size:
+        arguments["size"] = args.size
+    if options := _image_options(args):
+        arguments["options"] = options
+    if args.image:
+        images = []
+        for index, path in enumerate(args.image, 1):
+            try:
+                _, data = read_image(path, os.getcwd())
+            except ImageUnreadable as exc:
+                reason = {
+                    "too_large": "exceeds the inline image size limit",
+                    "not_image": "is not a supported image (JPEG, PNG, GIF, WebP)",
+                    "unsupported": "has an unsupported image format",
+                }.get(exc.kind, "is missing or unreadable")
+                raise cli.TaskCliError(f"Reference image {index} {reason}.", code="image_reference_unreadable") from None
+            images.append(base64.b64encode(data).decode("ascii"))
+        arguments["images"] = images
+    return arguments
+
+
+def _save_images(images: list, *, count: int, out: str | None) -> list[dict]:
+    from io import BytesIO
+    from uuid import uuid4
+
+    from PIL import Image
+
+    from config import paths
+    from config.atomic_io import write_atomic
+    from vibe import cli
+
+    extensions = {"PNG": "png", "JPEG": "jpg", "GIF": "gif", "WEBP": "webp"}
+    if not isinstance(images, list) or not 1 <= len(images) <= count:
+        raise cli.TaskCliError("Invalid image response.", code="provider_image_unusable")
+    destination = (Path(out).expanduser() if out else paths.get_state_dir() / "media" / "generated-images").absolute()
+    # Decode every image before any file is written: a bad later image must not leave earlier ones behind.
+    decoded = []
+    for item in images:
+        try:
+            data = base64.b64decode(item["data"], validate=True)
+            with Image.open(BytesIO(data), formats=list(extensions)) as image:
+                image.load()  # headers alone pass a truncated file: decode the pixels before publishing
+                decoded.append((data, *image.size, extensions[image.format], Image.MIME[image.format]))
+        except (ValueError, KeyError, TypeError, OSError, Image.DecompressionBombError):
+            raise cli.TaskCliError("Invalid image response.", code="provider_image_unusable") from None
+    as_directory = out is not None and (count > 1 or _out_names_directory(out) or destination.is_dir())
+    files = []
+    for index, (data, width, height, ext, mime) in enumerate(decoded, 1):
+        if out is None:
+            path = destination / f"{uuid4().hex}.{ext}"
+        elif as_directory:
+            path = destination / f"image-{index}.{ext}"
+        else:
+            path = destination
+            known = destination.suffix.lower().lstrip(".")
+            if known in _IMAGE_SUFFIXES and _IMAGE_SUFFIXES[known] != ext:
+                # The bytes decide the name: a JPEG is never saved as .png.
+                path = destination.with_suffix(f".{ext}")
+        try:
+            write_atomic(path, data)
+        except OSError:
+            raise cli.TaskCliError("Cannot save generated image.", code="image_write_failed") from None
+        files.append({"path": str(path), "mime_type": mime, "width": width, "height": height, "bytes": len(data)})
+    return files
+
+
+def cmd_models_image(args: Namespace) -> int:
+    from core.agent_core.messages import COST_BASES, SOURCE_BILLINGS
+    from core.handlers.model_hub import ModelHubError
+    from core.handlers.model_hub.events import bounded_diagnostic_detail, redact_untrusted_text
+    from core.handlers.model_hub.hosted_executor import FAILURE_CODES
+    from vibe import cli
+    from vibe.model_hub_client import ModelHubRemoteService
+
+    try:
+        arguments = _image_arguments(args)
+        answer = asyncio.run(ModelHubRemoteService().generate_image(arguments))
+        record = answer["record"]
+        if record["status"] != "completed":
+            code = record.get("error_code")
+            if code not in (*FAILURE_CODES.values(), "image_param_unsupported", "image_model_unavailable"):
+                raise ValueError
+            message = bounded_diagnostic_detail(record["error"])
+            raise cli.TaskCliError(message or "Image generation failed.", code=code)
+        execution = answer["execution"]
+        cost = execution.get("cost") or {}
+        usd, basis, billing = cost.get("usd"), cost.get("basis"), execution["executor_billing"]
+        if billing not in SOURCE_BILLINGS or (basis is not None and basis not in COST_BASES):
+            raise ValueError
+        if usd is not None and type(usd) not in (int, float):
+            raise ValueError
+        revised = (answer.get("generation") or {}).get("revised_prompt")
+        cli._print_cli_payload(
+            "generated_images",
+            model_id=redact_untrusted_text(execution["executor_origin"]["model"]),
+            source_id=redact_untrusted_text(execution["executor_source_id"]),
+            source_name=redact_untrusted_text(execution["executor_source_name"]),
+            revised_prompt=redact_untrusted_text(revised) if revised else None,
+            cost={"usd": usd, "basis": basis, "billing": billing},
+            files=_save_images(answer["images"], count=arguments["n"], out=args.out),
+        )
+        return 0
+    except cli.TaskCliError as exc:
+        cli._print_task_error(exc, help_command=_IMAGE_HELP)
+    except ModelHubError as exc:
+        messages = {
+            "tool_not_enabled": "Image generation is disabled.",
+            "feature_disabled": "Model Hub is disabled.",
+            "image_model_unavailable": "No matching image model. Run 'vibe models list --type image'.",
+            "invalid_request_error": "Invalid image arguments.",
+        }
+        code = exc.code if exc.code in messages else "model_hub_unavailable"
+        cli._print_task_error(cli.TaskCliError(messages.get(code, "Model Hub is unavailable."), code=code),
+                              help_command=_IMAGE_HELP)
+    except Exception:
+        cli._print_task_error(
+            cli.TaskCliError("Model Hub is unavailable.", code="model_hub_unavailable"), help_command=_IMAGE_HELP,
+        )
+    return 1
 
 
 def cmd_models_read(args: Namespace) -> int:

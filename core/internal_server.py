@@ -2136,9 +2136,14 @@ def create_app(
             ensure_runtime_dependency,
             runtime_dependency_payload,
         )
+        from core.handlers.model_hub.hosted_images import IMAGE_CALL_MAX_BYTES
         from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 
-        body = await _safe_json(request)
+        # Image RPCs carry base64 in both directions. Decode and encode off the controller loop.
+        try:
+            body = await _bounded_json_object(request, limit=IMAGE_CALL_MAX_BYTES + 1024)
+        except _RequestBodyTooLarge:
+            return JSONResponse(status_code=413, content={"ok": False, "error": "invalid_request_error"})
         operation = body.get("operation") if isinstance(body, dict) else None
         payload = body.get("payload") if isinstance(body, dict) else None
         dependency_operation = operation in {
@@ -2183,6 +2188,8 @@ def create_app(
                 response["detail"] = exc.detail
             response.update(exc.data)
             return JSONResponse(status_code=exc.status, content=response)
+        if operation == "generate_image":
+            return await asyncio.to_thread(JSONResponse, content={"ok": True, "result": result})
         return {"ok": True, "result": result}
 
     @app.post("/internal/mcp")

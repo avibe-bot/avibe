@@ -61,6 +61,7 @@ from .hosted_tools import (
     freeze_turn_tools,
     image_for_call,
     image_models_of,
+    live_image_inventory,
 )
 from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
 from .request import ModelHubRequest
@@ -736,6 +737,15 @@ class _ModelHubHostedToolsMixin:
             execution["failed_attempts"] = failed_attempts
         return {"record": record, "execution": execution}
 
+    async def generate_image(self, payload: object) -> dict:
+        """One standalone, metered call. No turn, gateway token, or chat route is needed."""
+
+        def inventory() -> TurnHostedTools:
+            return live_image_inventory(self.store.load(), evidence=self.hosted_evidence())
+
+        snapshot = await asyncio.to_thread(inventory)
+        return await self._execute_image(payload, snapshot, language="en", live=True)
+
     async def run_image_tool(self, payload: object, *, turn: TurnHostedTools | None, language: str = "en") -> dict:
         """Run one ``image_generate`` call directly on the images endpoint of the model it names (§7.4).
 
@@ -745,6 +755,11 @@ class _ModelHubHostedToolsMixin:
         one. The call is metered on its Source and never changes Source health.
         """
 
+        return await self._execute_image(payload, turn, language=language, live=False)
+
+    async def _execute_image(
+        self, payload: object, turn: TurnHostedTools | None, *, language: str, live: bool,
+    ) -> dict:
         def say(key: str, **params: str) -> str:
             return i18n_t(key, language, **params)
 
@@ -753,7 +768,7 @@ class _ModelHubHostedToolsMixin:
             call = await asyncio.to_thread(parse_image_call, payload)
         except ExecutorCallRefused as refused:
             raise ModelHubError(refused.code, status=refused.status) from None
-        if turn is None or IMAGE_TOOL not in turn.tools or not turn.images:
+        if turn is None or IMAGE_TOOL not in turn.tools or (not live and not turn.images):
             raise ModelHubError("tool_not_enabled", status=409)
         choice = image_for_call(turn, call.model)
         if choice is not None:
@@ -767,6 +782,8 @@ class _ModelHubHostedToolsMixin:
             return {"record": failed_record(reason)}
 
         if choice is None:
+            if live:
+                raise ModelHubError("image_model_unavailable", status=409)
             return failed(Failure(say("hostedTools.image.notOffered", model=call.model), "image_model_unavailable"))
         unsupported = unsupported_argument(call, choice.spec)
         if unsupported is not None:
@@ -779,6 +796,8 @@ class _ModelHubHostedToolsMixin:
         async def admitted() -> ModelHubSourceConfig | None:
             # The config grows with use: read it off the controller loop.
             config = await asyncio.to_thread(self.store.load)
+            if live and not hosted_tool_setting(config, IMAGE_TOOL).enabled:
+                return None
             return admitted_image(config, choice, evidence=self.hosted_evidence())
 
         unavailable = Failure(say("modelHub.hostedTools.imageModelUnavailable", model=call.model), "image_model_unavailable")
@@ -822,7 +841,8 @@ class _ModelHubHostedToolsMixin:
         if cost is not None:
             execution["cost"] = _cost_payload(cost)
         if result is None or result.record["status"] != "completed":
-            if outcome is not None and outcome.kind is not RawOutcomeKind.SUCCESS:
+            # A rejection may be about a provider-specific option, not the model or endpoint.
+            if not call.options and outcome is not None and outcome.kind is not RawOutcomeKind.SUCCESS:
                 await self._learn_image_refusal(source, call.model, outcome, advertised=choice in turn.images)
             if failed_reason is None and result is not None:
                 failed_reason = Failure(result.record["error"], result.record.get("error_code"))
@@ -831,6 +851,8 @@ class _ModelHubHostedToolsMixin:
         await self.record_hosted_success(
             source, call.model, IMAGE_TOOL, "direct", engine_release=outcome.engine_release if outcome else None,
         )
+        if live:
+            execution["executor_source_name"] = source.display_name
         answer: dict[str, Any] = {"record": result.record, "execution": execution, "images": [
             {"data": data} for data in result.images
         ]}

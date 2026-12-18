@@ -16,8 +16,9 @@ from typing import Any, Optional
 from core.agent_core.ai.provider import ImageModel, ImageModels
 from core.agent_core.tools.base import ToolSpec
 
-#: The reference images and outputs one ``image_generate`` call takes (§7.2).
-MAX_IMAGES = 4
+#: Input and output have separate memory budgets.
+MAX_IMAGES = 8
+MAX_IMAGE_OUTPUTS = 4
 #: The forms an ``image_generate`` size takes (``size_forms``), as the image endpoint accepts them.
 SIZE_FORMS = {"pixels": re.compile(r"[1-9][0-9]{1,4}x[1-9][0-9]{1,4}"), "ratio": re.compile(r"[1-9][0-9]?:[1-9][0-9]?")}
 _SIZE_FORMS = {"pixels": "a size such as 1024x1024 or 1536x1024", "ratio": "an aspect ratio such as 16:9"}
@@ -130,7 +131,7 @@ def image_generate_spec(models: ImageModels) -> ToolSpec:
             "description": "Paths of reference images to edit.",
         }
     if any("n" in model.params for model in entries):
-        properties["n"] = {"type": "integer", "minimum": 1, "maximum": MAX_IMAGES, "description": "How many images."}
+        properties["n"] = {"type": "integer", "minimum": 1, "maximum": MAX_IMAGE_OUTPUTS, "description": "How many images."}
     return ToolSpec(
         "image_generate",
         "Generate or edit images, saved locally (open with read). Not sent automatically; show any via ![caption](file://path).",

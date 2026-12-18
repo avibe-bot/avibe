@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
+from pathlib import Path
 import shlex
 import sys
 from types import SimpleNamespace
@@ -133,6 +136,237 @@ def test_image_inventory_keeps_saved_and_effective_defaults_distinct(monkeypatch
     filtered = _run(monkeypatch, capsys, *IMAGE, "--model", "paint")
     assert not filtered["enabled"] and filtered["models"] == listed["models"][1:]
     assert filtered["default"] == listed["default"] and filtered["pagination"]["returned"] == 1
+
+
+def test_image_model_options_are_family_examples_only(monkeypatch, capsys, image_tool):
+    image_tool["models"] = [dict(image_tool["models"][0], model_id=name) for name in (
+        "relay/gpt-image-2", "gemini-3-pro-image-preview", "grok-imagine-image",
+    )]
+    rows = _run(monkeypatch, capsys, *IMAGE)["models"]
+    assert [row["example_options"] for row in rows] == [
+        ["quality", "background", "output_format", "input_fidelity"], ["image_size"], ["resolution"],
+    ]
+
+
+def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path, monkeypatch, capsys):
+    """MH-HOSTED-GATEWAY-007: real CLI, HTTP RPC, live resolution and metering, no turn or network."""
+    import httpx
+    from core import internal_server
+    from tests.test_internal_server import _build_controller_double
+    from tests.test_model_hub_hosted_images import OPENAI, PNG, _served, _sources
+    from tests.test_model_hub_l3 import _service, _usage_of
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "1")
+    source = _sources()[0]
+    source.display_name = "Live token=private-marker"
+    service = _service(tmp_path, sources=[source], live_handles=[_served(PNG)])
+    controller = _build_controller_double()
+    controller.model_hub_service = service
+    app = internal_server.create_app(controller)
+
+    async def endpoint(_):
+        return SimpleNamespace(headers={}, base_url="http://testserver", descriptor=None)
+
+    monkeypatch.setattr(model_hub_client.internal_client, "_resolve_endpoint_async", endpoint)
+    monkeypatch.setattr(model_hub_client.internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
+    (tmp_path / "in.png").write_bytes(base64.b64decode(PNG))
+    (tmp_path / "prompt").write_text("A café", encoding="utf-8")
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", "prompt", "--image", "in.png",
+                  "--image", "in.png", "--size", "1024x1024", "--option", "quality=high", "--option", "seed=43",
+                  "--options-json", '{"background":"transparent","extra":[1,null]}', "--option", "future=true",
+                  "--out", "art/one.png", "--json")
+    assert result["kind"] == "generated_images" and result["model_id"] == "gpt-image-2"
+    assert result["source_id"] == OPENAI and result["source_name"] == "Live token=[redacted]"
+    assert result["cost"] == {"usd": None, "basis": None, "billing": "metered"}
+    assert result["revised_prompt"] is None
+    path = tmp_path / "art/one.png"
+    assert result["files"] == [{"path": str(path), "mime_type": "image/png", "width": 1, "height": 1,
+                                "bytes": len(base64.b64decode(PNG))}]
+    assert path.read_bytes() == base64.b64decode(PNG)
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert _usage_of(service, OPENAI)
+    assert dict(service.adapter.requests[0]) == {
+        "prompt": "A café", "size": "1024x1024", "n": 1, "images": [{"image_url": f"data:image/png;base64,{PNG}"}] * 2,
+        "background": "transparent", "output_format": "png", "quality": "high", "seed": 43, "extra": [1, None], "future": True,
+    }
+
+
+@pytest.mark.parametrize("out,count", [(None, 2), ("existing", 1), ("new", 2)])
+def test_image_output_naming_and_actual_metadata(tmp_path, monkeypatch, capsys, out, count):
+    from tests.test_model_hub_hosted_images import PNG
+    from config import paths
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(paths, "get_state_dir", lambda: tmp_path)
+    (tmp_path / "existing").mkdir()
+
+    async def rpc(operation, payload):
+        assert (operation, payload) == ("generate_image", {"arguments": {"model": "ink", "prompt": "edit", "n": count}})
+        return {"record": {"status": "completed"}, "generation": {"revised_prompt": "edited", "size": "512x512"},
+                "images": [{"data": PNG}] * count, "execution": {
+                    "executor_origin": {"model": "ink"}, "executor_source_id": "live", "executor_source_name": "Live",
+                    "executor_billing": "metered", "cost": {"basis": "list", "usd": 0.12, "key": "private-marker"},
+                }}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+    args = ["--out", out] if out else []
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "edit", "--model", "ink", "--n", str(count), *args)
+    assert result["revised_prompt"] == "edited" and result["cost"] == {"basis": "list", "usd": 0.12, "billing": "metered"}
+    files = [Path(item["path"]) for item in result["files"]]
+    assert len(set(files)) == count
+    for index, path in enumerate(files, 1):
+        assert path.read_bytes() == base64.b64decode(PNG)
+        if os.name != "nt":
+            assert path.stat().st_mode & 0o777 == 0o600
+        if out:
+            assert path == tmp_path / out / f"image-{index}.png"
+        else:
+            assert path.parent == tmp_path / "media/generated-images" and path.suffix == ".png"
+
+
+def test_image_truncated_pixels_are_not_saved_as_success(tmp_path, monkeypatch, capsys):
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "keep.png").write_bytes(b"previous")
+    raw = base64.b64decode(PNG)
+    # The header and IHDR survive and Image.open succeeds; the pixel data is cut, so only decoding fails.
+    truncated = base64.b64encode(raw[:45]).decode()
+
+    async def rpc(*_):
+        return {"record": {"status": "completed"}, "generation": {}, "images": [{"data": truncated}], "execution": {
+            "executor_origin": {"model": "ink"}, "executor_source_id": "live", "executor_source_name": "Live",
+            "executor_billing": "metered", "cost": {},
+        }}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "edit", "--out", "keep.png", code=1)
+    assert result["code"] == "provider_image_unusable"
+    assert (tmp_path / "keep.png").read_bytes() == b"previous"
+
+
+def _image_rpc(monkeypatch, *images):
+    async def rpc(*_):
+        return {"record": {"status": "completed"}, "generation": {}, "images": [{"data": item} for item in images],
+                "execution": {"executor_origin": {"model": "ink"}, "executor_source_id": "live",
+                              "executor_source_name": "Live", "executor_billing": "metered", "cost": {}}}
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+
+
+def _jpeg() -> str:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (2, 3)).save(buffer, "JPEG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_image_one_corrupt_image_writes_none_of_them(tmp_path, monkeypatch, capsys):
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "image-1.png").write_bytes(b"previous")
+    _image_rpc(monkeypatch, PNG, base64.b64encode(base64.b64decode(PNG)[:45]).decode())
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", "--n", "2", "--out", "out", code=1)
+    assert result["code"] == "provider_image_unusable"
+    assert [item.name for item in (tmp_path / "out").iterdir()] == ["image-1.png"]
+    assert (tmp_path / "out" / "image-1.png").read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("out,expected", [
+    ("hero.png", "hero.jpg"), ("hero.PNG", "hero.jpg"), ("hero.jpg", "hero.jpg"), ("hero.jpeg", "hero.jpeg"),
+    ("hero.JPEG", "hero.JPEG"), ("hero.webp", "hero.jpg"), ("hero.v2", "hero.v2"), ("hero", "hero"),
+])
+def test_image_single_file_suffix_follows_the_delivered_format(tmp_path, monkeypatch, capsys, out, expected):
+    monkeypatch.chdir(tmp_path)
+    _image_rpc(monkeypatch, _jpeg())
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", "--out", out)
+    assert [item["path"] for item in result["files"]] == [str(tmp_path / expected)]
+    assert result["files"][0]["mime_type"] == "image/jpeg" and (tmp_path / expected).is_file()
+
+
+def test_image_trailing_slash_means_a_directory(tmp_path, monkeypatch, capsys):
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    _image_rpc(monkeypatch, PNG)
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", "--out", "logos/")
+    assert [item["path"] for item in result["files"]] == [str(tmp_path / "logos" / "image-1.png")]
+    assert (tmp_path / "logos" / "image-1.png").is_file()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("flags", [["--n", "2", "--out", "dangling"], ["--out", "dangling/"], ["--out", "afile/"]])
+def test_image_unusable_out_fails_before_spending_quota(tmp_path, monkeypatch, capsys, flags):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "dangling").symlink_to(tmp_path / "missing")
+    (tmp_path / "afile").write_text("x")
+    monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "x", *flags, code=1)
+    assert result["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("flags", [
+    [], ["--prompt", "a", "--prompt-file", "p"], ["--prompt-file", "missing"], ["--prompt", "  "],
+    *[["--prompt", "a", *extra] for extra in (
+        ["--n", "0"], ["--n", "5"], ["--n", "private-marker"], ["--size", "big"], ["--image", "x"] * 9,
+        ["--option", "x"], ["--option", "n=2"], ["--options-json", "{"], ["--options-json", "[]"],
+        ["--option", "x=true", "--options-json", '{"x":1}'], ["--options-json", '{"a":1,"a":2}'],
+        ["--options-json", '{"x":1}', "--options-json", '{"x":2}'], ["--out", ""],
+        ["--option", 'x=["data:private-marker"]'], ["--option", "source=https://private-marker"],
+    )],
+])
+def test_image_bad_arguments_never_reach_the_controller(tmp_path, monkeypatch, capsys, flags):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
+    exit_code = 2 if not flags or ("--prompt" in flags and "--prompt-file" in flags) else 1
+    result = _run(monkeypatch, capsys, "models", "image", *flags, code=exit_code)
+    assert result["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("content", [b"\xff", b"x" * 65537], ids=["not-utf8", "over-limit"])
+def test_image_rejects_invalid_prompt_file(tmp_path, monkeypatch, capsys, content):
+    path = tmp_path / "prompt"
+    path.write_bytes(content)
+    monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt-file", str(path), code=1)
+    assert result["code"] == "invalid_arguments"
+
+
+@pytest.mark.parametrize("reason", ["missing", "supported", "limit"])
+def test_image_missing_unsupported_and_oversized_references(tmp_path, monkeypatch, capsys, reason):
+    from core.agent_core.tools import read
+    from tests.test_model_hub_hosted_images import PNG
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(read, "MAX_INLINE_IMAGE_BYTES", 32)
+    if reason != "missing":
+        (tmp_path / "ref").write_bytes(base64.b64decode(PNG) if reason == "limit" else b"text")
+    monkeypatch.setattr(model_hub_client, "_rpc", lambda *_: pytest.fail("unexpected RPC"))
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "edit", "--image", "ref", code=1)
+    assert result["code"] == "image_reference_unreadable" and reason in result["error"]
+
+
+@pytest.mark.parametrize("reason", ["tool_not_enabled", "image_model_unavailable", "model_hub_unavailable", "provider_refused"])
+def test_image_errors_are_structured_and_sanitized(monkeypatch, capsys, reason):
+    async def rpc(*_):
+        if reason == "provider_refused":
+            return {"record": {"status": "failed", "error_code": reason, "error": "Invalid quality token=private-marker"}}
+        if reason == "model_hub_unavailable":
+            raise RuntimeError("private-marker")
+        raise model_hub_client.ModelHubError(reason, detail="private-marker")
+
+    monkeypatch.setattr(model_hub_client, "_rpc", rpc)
+    result = _run(monkeypatch, capsys, "models", "image", "--prompt", "edit", code=1)
+    assert result["code"] == reason
+    if reason == "provider_refused":
+        assert "Invalid quality" in result["error"]
 
 
 def test_image_continuation_keeps_the_type_and_global_default(monkeypatch, capsys, image_tool):

@@ -43,7 +43,9 @@ from core.agent_core.messages import (
     message_from_dict,
 )
 from core.agent_core.tools.base import CallInstance, JobHost, JobStatus, Tool, ToolContext, ToolResult, ToolSpec
-from core.agent_core.tools.hosted import MAX_IMAGES, hosted_tool_spec, image_generate_spec, image_model_names, size_form
+from core.agent_core.tools.hosted import (
+    MAX_IMAGES, MAX_IMAGE_OUTPUTS, hosted_tool_spec, image_generate_spec, image_model_names, size_form,
+)
 from core.agent_core.tools.jobs import PrunePass
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES, ImageUnreadable, read_image
 from core.agent_core.tools.truncate import format_size
@@ -299,8 +301,8 @@ def _image_refusal(models: ImageModels, arguments: dict[str, Any], say: Say) -> 
     ):
         return say("hostedTools.image.badImages", max=str(MAX_IMAGES)), "image_argument_invalid"
     n = arguments.get("n", 1)
-    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_IMAGES:
-        return say("hostedTools.image.badCount", max=str(MAX_IMAGES)), "image_argument_invalid"
+    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_IMAGE_OUTPUTS:
+        return say("hostedTools.image.badCount", max=str(MAX_IMAGE_OUTPUTS)), "image_argument_invalid"
     # The gateway checks explicit-only IDs against the turn's Source inventory.
     if chosen is None:
         return None

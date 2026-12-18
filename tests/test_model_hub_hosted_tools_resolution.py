@@ -440,6 +440,8 @@ def test_an_exact_image_output_signal_adds_only_listed_models(tmp_path, monkeypa
     source = _source("src_rly00001", "custom", "openai_chat", "vision", listed=("canvas", "canvas-fast"))
     choices = image_choices(_config(sources=[source]), evidence=_evidence(tmp_path))
     assert [item.model_id for item in choices.models] == ["canvas"]
+    assert choices.models[0].params == ("images", "n", "size")
+    assert choices.models[0].size_forms == ("pixels", "ratio")
 
 
 def test_the_image_enum_is_deterministic_with_the_default_first(tmp_path):

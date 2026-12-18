@@ -537,6 +537,17 @@ def _image_aliases(config: ModelHubConfig, evidence: HostedEvidence) -> tuple[tu
     return tuple(aliases)
 
 
+def live_image_inventory(config: ModelHubConfig, *, evidence: HostedEvidence) -> TurnHostedTools:
+    """An image-only snapshot for one standalone call, even with only explicit aliases."""
+
+    if not hosted_tool_setting(config, IMAGE_TOOL).enabled:
+        return TurnHostedTools(tools=frozenset(), executors={})
+    return TurnHostedTools(
+        tools=frozenset({IMAGE_TOOL}), executors={}, images=image_choices(config, evidence=evidence).models,
+        image_aliases=_image_aliases(config, evidence),
+    )
+
+
 def image_for_call(turn: TurnHostedTools, model_id: str) -> ImageChoice | None:
     if not model_id:
         return turn.images[0] if turn.images else None
