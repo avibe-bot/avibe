@@ -95,20 +95,33 @@ class CarryProjection:
         from storage.carry_members import host_only_input, surviving_input
 
         mid = row.row_id
-        members = tuple(self.conn.execute(select(message_deliveries.c.id).where(message_deliveries.c.message_id == mid)
-                        .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)).scalars())
+        owners = {
+            delivery_id: turn_id
+            for delivery_id, turn_id in self.conn.execute(
+                select(message_deliveries.c.id, message_deliveries.c.turn_id)
+                .where(message_deliveries.c.message_id == mid)
+                .order_by(message_deliveries.c.turn_position, message_deliveries.c.id)
+            )
+        }
         hidden = set(self.occurrences[mid][1])
-        if hidden == set(members):
+        if hidden == owners.keys():
             legacy_dispatch = None
-            if not row.payload.get("carry_render"):
-                # The initial Turn persisted its entire dispatch, including every merged member.
-                # On text-only inputs that exact suffix isolates the host header from member prose.
-                legacy_dispatch = self.conn.execute(select(session_turns.c.dispatch_text)
+            if not row.payload.get("carry_render") and mid in owners:
+                # Seek the materialized leader's Turn, not an earlier unwritten attempt.
+                # Only its initial (possibly merged) text can isolate a host header, never a steer.
+                legacy_dispatch = self.conn.execute(
+                    select(session_turns.c.dispatch_text)
                     .join(messages, messages.c.id == session_turns.c.initial_delivery_id)
-                    .where(messages.c.id == mid, session_turns.c.session_id == row.session_id,
-                           text("coalesce(json_array_length(messages.content_json,'$.attachments'),0)=0"))).scalar()
+                    .where(
+                        session_turns.c.id == owners[mid],
+                        session_turns.c.session_id == row.session_id,
+                        text("session_turns.start_receipt_outcome = 'accepted'"),
+                        messages.c.id == mid,
+                        text("coalesce(json_array_length(messages.content_json,'$.attachments'),0)=0"),
+                    )
+                ).scalar()
             return host_only_input(row.message, row.payload, legacy_dispatch=legacy_dispatch)
-        replacement = surviving_input(self.conn, mid, members, hidden, row.message)
+        replacement = surviving_input(self.conn, mid, tuple(owners), hidden, row.message)
         if replacement is None:
             _opaque(mid)
             return row.message

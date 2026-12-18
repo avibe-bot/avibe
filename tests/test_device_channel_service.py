@@ -267,3 +267,42 @@ def test_unknown_bootstrap_neither_prepares_proof_nor_opens_private_store(enroll
         devices.redeem_link({'code':secrets.token_urlsafe(32),'credential':token},None)
     with pytest.raises(MobileError,match='unknown_credential'):
         devices.report_manifest(token,{})
+
+
+@pytest.mark.asyncio
+async def test_guarded_credential_rotation_preserves_the_link(enrollment, monkeypatch):
+    import httpx
+    from core import device_channel_release
+    from vibe.direct_ingress import DirectIngressGuard
+    from vibe.ui_compat import CompatApp
+
+    async def ticket():
+        return 'fixture'
+
+    monkeypatch.setattr(ui_server, 'device_listener_ticket', ticket)
+    app = CompatApp()
+    routes.register_device_channel_routes(app)
+    guard = DirectIngressGuard(app, hostname='instance.example.invalid')
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://instance.example.invalid') as ordinary,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=guard), base_url='https://instance.example.invalid') as direct,
+    ):
+        old, challenge = candidate()
+        code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
+        legacy = await ordinary.post(routes.REDEEM_PATH, json={'code': code, 'credential': old})
+        assert legacy.status_code == 200, legacy.text
+        linked = legacy.json()
+
+        new, challenge = candidate()
+        code = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+        monkeypatch.setattr(device_channel_release, 'REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL', True)
+        rotated = await direct.post(routes.REDEEM_PATH, headers={'Authorization': 'Bearer ' + old},
+                                    json={'code': code, 'credential': new})
+        assert rotated.status_code == 200, rotated.text
+        assert rotated.json() == linked
+
+        registry = devices.registry
+        with get_cached_sqlite_engine().connect() as db:
+            with pytest.raises(MobileError, match='link_revoked'):
+                registry.known_device(db, old, int(time.time()))
+            assert registry.known_device(db, new, int(time.time()))['epoch'] == linked['link_epoch']

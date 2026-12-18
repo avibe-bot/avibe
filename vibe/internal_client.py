@@ -722,6 +722,16 @@ async def connected_accounts() -> dict[str, Any]:
         return response.json()
 
 
+def notify_dm_names_cleared(platform: str, user_ids: list[str]) -> None:
+    """Ask the transport owner to schedule lookups, never wait for the IM service."""
+    endpoint = _resolve_endpoint(None)
+    with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                      headers=endpoint.headers, timeout=0.5) as client:
+        response = client.post("/internal/dm-names-cleared", json={"platform": platform, "user_ids": user_ids})
+        _validate_response(response, endpoint)
+        response.raise_for_status()
+
+
 async def reconcile_platforms(
     *,
     socket_path: Optional[Path] = None,

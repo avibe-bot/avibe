@@ -3,6 +3,9 @@
 import secrets
 from sqlite3 import OperationalError
 
+import httpx
+import pytest
+
 from vibe import ui_server
 from vibe import ui_device_channel_routes as routes
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
@@ -14,6 +17,7 @@ def test_shipping_release_registers_native_routes_and_signed_self_routes():
     from vibe.authorization import required_instance_role
 
     assert device_channel_release.SHIPS_V1 is True
+    assert device_channel_release.REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL is False
     # The HTTP floor is any signed role; the handler checks the exact live SID and installation.
     for path in (routes.SIGNED_LINK_PATH, routes.SIGNED_APPROVAL_PATH):
         assert required_instance_role('POST', path) == 'viewer'
@@ -73,3 +77,41 @@ def test_candidate_withdrawal_has_no_oracle_and_fails_closed_on_io_error(monkeyp
     monkeypatch.setattr(routes, "_close", uncertain)
     retry = withdraw()
     assert retry.status_code == 503 and retry.json() == {'ok': False, 'code': 'registry_unavailable', 'device_channel': 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_direct", [False, True])
+async def test_native_admission_uses_trusted_ingress_before_device_processing(monkeypatch, require_direct):
+    from core import device_channel_release
+    from vibe.direct_ingress import DirectIngressGuard
+    from vibe.ui_compat import CompatApp
+
+    monkeypatch.setattr(device_channel_release, 'REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL', require_direct)
+    ticket_calls = []
+
+    async def ticket():
+        ticket_calls.append(True)
+        return None
+
+    monkeypatch.setattr(ui_server, 'device_listener_ticket', ticket)
+    app = CompatApp()
+    routes.register_device_channel_routes(app)
+    guarded = DirectIngressGuard(app, hostname='instance.example.invalid')
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://instance.example.invalid') as ordinary,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=guarded), base_url='https://instance.example.invalid') as direct,
+    ):
+        for method, path in sorted(routes.CHANNEL_NATIVE_ROUTES):
+            ticket_calls.clear()
+            response = await ordinary.request(method, path)
+            assert response.status_code == 503
+            assert response.json()['code'] == ('secure_connection_required' if require_direct else 'device_channel_not_ready')
+            assert response.headers['cache-control'] == 'no-store'
+            assert int(response.headers['retry-after']) > 0
+            assert len(ticket_calls) == (0 if require_direct else 1)
+
+            ticket_calls.clear()
+            response = await direct.request(method, path)
+            assert response.status_code == 503
+            assert response.json()['code'] == 'device_channel_not_ready'
+            assert len(ticket_calls) == 1

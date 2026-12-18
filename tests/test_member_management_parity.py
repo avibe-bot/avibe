@@ -1050,10 +1050,18 @@ def test_member_channel_and_dm_preferences_preserve_access_state(management_http
     assert response.status_code == 200, response.get_json()
     assert not store.find_channel("chat", platform="telegram").enabled
     assert store.find_channel("chat", platform="telegram").require_bind
+    name_edit = {"platform": "telegram", "users": {"bound": {"display_name": "成员"}}}
+    assert request("POST", "/api/users", payload=name_edit).status_code == 403
+    owner = management_http("owner")
+    saved = owner("POST", "/api/users", payload=name_edit).get_json()["users"]["bound"]
+    assert saved["display_name"] == "成员" and saved["display_name_custom"] is True
+    assert request("POST", "/api/users", payload={
+        "platform": "telegram", "users": {"bound": {"display_name": "", "display_name_custom": False}},
+    }).status_code == 403
     response = request(
         "POST",
         "/api/users",
-        payload={"platform": "telegram", "users": {"bound": {"display_name": "成员", "custom_cwd": "/tmp/dm"}}},
+        payload={"platform": "telegram", "users": {"bound": {"custom_cwd": "/tmp/dm"}}},
     )
     assert response.status_code == 200, response.get_json()
     user = store.get_user("bound", platform="telegram")
@@ -1104,6 +1112,11 @@ def test_member_scope_patch_preserves_access_state(management_http):
         })
 
     assert patch("channel", "chat", {"custom_cwd": "/tmp/ordinary"}).status_code == 200
+    assert patch("user", "bound", {"display_name": "成员"}).status_code == 403
+    saved = management_http("owner")("PATCH", "/api/settings/scope", payload={
+        "platform": "telegram", "scope": "user", "id": "bound", "changes": {"display_name": "成员"},
+    }).get_json()["settings"]
+    assert saved["display_name_custom"] is True
     assert patch("user", "bound", {"display_name": "成员", "custom_cwd": "/tmp/dm"}).status_code == 200
     assert patch("channel", "chat", {"require_bind": False}).status_code == 403
     assert patch("user", "bound", {"enabled": True}).status_code == 403

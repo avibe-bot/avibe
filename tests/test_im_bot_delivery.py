@@ -68,7 +68,7 @@ async def send(app, *, user="pat", dm=False, mention=True, text="hello", number=
     client = app.im_client
     await client._handle_message({
         "chat": {"id": "chat", "type": "private" if dm else "supergroup", "is_forum": not dm, "title": "Forum"},
-        "message_id": number, "from": {"id": user}, "text": f"@helper {text}" if mention else text,
+        "message_id": number, "from": {"id": user, "first_name": "Pat Jones"}, "text": f"@helper {text}" if mention else text,
         "entities": [{"offset": 0, "length": 7, "type": "mention"}] if mention else [],
     })
     await asyncio.gather(*client._message_callback_tasks)
@@ -138,7 +138,9 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     assert "channel=" not in manager._steer.await_args.args[1].input_metadata.harness_source
     client.get_channel_info.assert_not_called()
     assert manager._run.await_count == 1
-    assert client.get_user_info.await_count == 3  # already accepted retry stopped before name/media lookup
+    # Only the forum requests a profile: retries stop early and DMs use Telegram's sender.
+    client.get_user_info.assert_awaited_once_with("pat")
+    assert 'sender="Pat Jones"<pat>' in manager._steer.await_args.args[1].input_metadata.harness_source
     assert [(c.args[1], c.args[2]) for c in client.add_reaction.await_args_list] == [("7", "👀"), ("8", "✍️"), ("9", "👌")]
     assert client.remove_reaction.await_args.args[1:] == ("7", "👀")
     await manager.terminalize_turn(turn)

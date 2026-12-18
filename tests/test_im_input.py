@@ -6,6 +6,7 @@ from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 
 from core.agent_core.messages import TextBlock, UserMessage
 from core.agent_input import VOICE_INPUT_LINE, recovered_steer_text
@@ -17,7 +18,7 @@ from modules.agents.vibey.agent import VibeyAgent
 from modules.im import MessageContext
 from storage import message_deliveries as store
 from storage.carry_members import surviving_input
-from storage.models import scope_settings, session_turns
+from storage.models import scope_settings, scopes, session_turns
 from storage.settings_service import upsert_scope
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate,
@@ -62,6 +63,7 @@ def _prepare(manager):
      "telegram::channel::C::thread::43", ""),
     ("discord", "T", {"message": SimpleNamespace(reference=SimpleNamespace(message_id=9))},
      "discord::channel::C::thread::T", " in_reply=true"),
+    ("discord", None, {"is_dm": True}, "discord::user::U3", ""),
     ("wechat", None, {"is_dm": True}, "wechat::user::U3", ""),
 ])
 async def test_start_restores_exact_address_and_stored_role(managers, platform, thread, data, room, reply):
@@ -72,6 +74,8 @@ async def test_start_restores_exact_address_and_stored_role(managers, platform, 
     with engine.begin() as conn:
         _bind(conn, platform, "U3", "member")
         row = admit_bot_im_input(conn, inbound, session_id="ses_fsm", sender_name="Alice", text="hello").delivery
+        name = conn.scalar(select(scopes.c.display_name).where(scopes.c.id == f"{platform}::user::U3"))
+        assert name == ("Alice" if data.get("is_dm") else None)
         conn.execute(scope_settings.update().values(role="admin"))
     assert row["priority"] == "p1"
     started = await manager.deliver(manager._request_from_delivery(row), context=_context())
@@ -255,7 +259,7 @@ async def test_single_steer_replays_quote_and_safe_channel(managers, channel, ex
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("platform,dm", [("slack", False), ("discord", False), ("lark", False), ("wechat", True)])
+@pytest.mark.parametrize("platform,dm", [("slack", False), ("discord", False), ("lark", False), ("slack", True), ("wechat", True)])
 async def test_native_agent_header_uses_admission_not_later_settings(managers, monkeypatch, platform, dm):
     from modules.agents.claude_agent import ClaudeAgent
     from modules.agents.codex.agent import CodexAgent
@@ -280,6 +284,9 @@ async def test_native_agent_header_uses_admission_not_later_settings(managers, m
         explicit_subagent=None, downloaded_attachment_paths=[], admission_context={},
     )
     with engine.begin() as conn:
+        name = conn.scalar(select(scopes.c.display_name).where(scopes.c.id == f"{platform}::user::U"))
+        assert name == ("Pat" if dm else None)
+        client.get_user_info.assert_awaited_once_with("U")
         conn.execute(scope_settings.update().values(enabled=False))
         row = store.get_delivery(conn, ctx.platform_specific["delivery_id"])
         turn = store.get_turn(conn, row["turn_id"])

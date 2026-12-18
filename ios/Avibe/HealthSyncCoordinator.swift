@@ -406,7 +406,7 @@ final class HealthSyncCoordinator: ObservableObject {
 
     init(credentials: HealthCredentialStoring = HealthCredentialStore(),
          reader: HealthDataReading? = nil,
-         client: HealthDeviceRequesting = HealthDeviceClient(),
+         client: HealthDeviceRequesting = HealthDeviceClient(transport: DeviceChannelClient()),
          uploader: HealthUploading = HealthBackgroundUploader(),
          directory: URL = URL.applicationSupportDirectory.appendingPathComponent("HealthSync", isDirectory: true),
           connectionTimeout: Duration = .seconds(90),
@@ -813,6 +813,8 @@ final class HealthSyncCoordinator: ObservableObject {
             guard connectionAttempt === attempt else { return "failed" }
             if Self.safeCode(error) == "connection_timed_out" {
                 notice = "health.connection_timed_out"
+            } else if Self.safeCode(error) == "secure_connection_required" {
+                notice = "health.waiting_secure_connection"
             } else {
                 notice = Self.safeCode(error) == "contract_unsupported" || Self.httpStatus(error) == 426
                     ? "health.update_required" : "health.connection_failed"
@@ -858,7 +860,9 @@ final class HealthSyncCoordinator: ObservableObject {
             // Persisted approval already has a convergence owner: keep its retry
             // timing and any terminal update-required notice.
             guard epoch == attempt.epoch, connectionAttempt === attempt else { return "failed" }
-            if store?.state.suspended != true { notice = "health.connection_failed" }
+            if store?.state.suspended != true, notice != "health.waiting_secure_connection" {
+                notice = "health.connection_failed"
+            }
             return "failed"
         }
     }
@@ -1444,6 +1448,7 @@ final class HealthSyncCoordinator: ObservableObject {
             // frontier; the next manifest reply carries it.
             if data["stream"] as? String == "recent", completedStore.state.history?.from == nil,
                (data["failures"] as? [[String: Any]])?.isEmpty == true { markManifestDue() }
+            if notice == "health.waiting_secure_connection" { notice = nil }
             finishWaiters(id, result: .success(()))
         } catch {
             // Decided now, before this completion returns: until then the entry
@@ -1644,6 +1649,11 @@ final class HealthSyncCoordinator: ObservableObject {
             // A refused payload: that one is dropped where it was refused, and
             // the phone keeps observing; the next wake or refresh reads again.
             notice = "health.connection_failed"
+        } else if error.code == "secure_connection_required" {
+            if foreground { notice = "health.waiting_secure_connection" }
+            if case .http(_, _, let delay) = error, let delay {
+                retryAfter = now().addingTimeInterval(max(1, delay))
+            }
         } else if case .http(let status, _, let delay) = error, [429, 503].contains(status) {
             retryAfter = now().addingTimeInterval(max(1, delay ?? 30))
         }
@@ -1894,12 +1904,12 @@ final class HealthSyncCoordinator: ObservableObject {
     /// recent window alone, sent on the foreground connection when it is next
     /// in order, returning once its ACK is processed so the caller can submit
     /// the connect result at once. Without it: the shipped enqueue for the
-    /// background session. Throws HealthSyncError unchanged; checks the epoch
+    /// durable outbox. Throws HealthSyncError unchanged; checks the epoch
     /// across every await.
     func startRecentFirstSync(requestID: String) async throws {
         let token = epoch
         guard historyAdvertisement != nil else {
-            // An instance without history gets the shipped background upload.
+            // An instance without history gets the queued upload.
             _ = try await synchronize(requestID: requestID, waitForUpload: false)
             return
         }
@@ -1930,8 +1940,8 @@ final class HealthSyncCoordinator: ObservableObject {
                 throw error
             }
             uploadingIDs.remove(id)
-            // A transient failure hands the queued file to the background
-            // session, after the error policy has recorded any Retry-After.
+            // A transient failure leaves the file for the outbox retry, after
+            // the error policy has recorded any Retry-After.
             await handle(error, expectedEpoch: token)
             try requireCurrent(token)
             try await drainUploads()
@@ -2260,11 +2270,14 @@ final class HealthSyncCoordinator: ObservableObject {
         }
     }
 
-    /// The App's handling of an instance's typed refusal of a link
-    /// credential a background upload carried.
-    var onLinkRefused: (@MainActor (_ bearer: String, _ updateRequired: Bool) -> Void)? {
-        get { (uploader as? HealthBackgroundUploader)?.onLinkRefused }
-        set { (uploader as? HealthBackgroundUploader)?.onLinkRefused = newValue }
+    /// The same foreground transport policy also covers an older Health link.
+    var secureDeviceRoute: ((String) -> DeviceChannelRoute)? {
+        get { (client as? HealthDeviceClient)?.secureRoute }
+        set {
+            let provider = newValue ?? { _ in .unavailable }
+            (client as? HealthDeviceClient)?.secureRoute = provider
+            (uploader as? HealthBackgroundUploader)?.secureRoute = provider
+        }
     }
 
     /// The committed device on a link, for the App's transport: its account,

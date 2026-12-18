@@ -1311,6 +1311,10 @@ class MessageHandler(BaseHandler):
                         raise RuntimeError(
                             "native Delivery appeared after writer reservation"
                         )
+                    if platform in IM_PLATFORMS and (context.platform_specific or {}).get("is_dm"):
+                        from storage.settings_service import fill_dm_display_name
+
+                        fill_dm_display_name(conn, im_address(context).platform, context.user_id, author_name)
                     request = DeliveryRequest(
                         session_id=session_id,
                         priority=admitted.decision.priority,
@@ -1693,6 +1697,9 @@ class MessageHandler(BaseHandler):
         payload = context.platform_specific or {}
         if payload.get("author_name") and payload.get("author_id") == context.user_id:
             return str(payload["author_name"])
+        platform = resolve_context_platform(context)
+        if payload.get("is_dm") and platform in IM_PLATFORMS:
+            return await self._dm_sender_name(context, platform) or context.user_id
         try:
             user_info = await self._get_im_client(context).get_user_info(context.user_id)
             return self._resolve_user_display_name(user_info, context.user_id)

@@ -169,6 +169,7 @@ class FeishuBot(BaseIMClient):
         self._token: Optional[Tuple[str, float]] = None
         self._token_fetches: Dict[asyncio.AbstractEventLoop, "asyncio.Task[str]"] = {}
         self._user_info_cache: Dict[str, Dict[str, Any]] = {}
+        self._user_info_retry_at: dict[str, float] = {}
         self._dm_chat_ids: set = set()
         self._message_text_cache: Dict[str, str] = {}
         # Concise-status footer (subtext) per message, so removing quick-reply
@@ -1433,29 +1434,27 @@ class FeishuBot(BaseIMClient):
     # ------------------------------------------------------------------
     # User / channel info
     # ------------------------------------------------------------------
+    def retry_user_info(self, user_id: str) -> None:
+        self._user_info_retry_at.pop(user_id, None)
+        self._user_info_cache.pop(user_id, None)
+
     async def get_user_info(self, user_id: str) -> Dict[str, Any]:
         """Get information about a Feishu user by open_id (cached permanently)."""
         cached = self._user_info_cache.get(user_id)
         if cached is not None:
             return cached
+        if self._user_info_retry_at.get(user_id, 0) > time.monotonic():
+            return {"id": user_id}
         try:
-            token = await self._get_tenant_token()
-            if not token:
-                return {"id": user_id}
+            token = await self._tenant_token()
             url = f"{self.config.api_base_url}/open-apis/contact/v3/users/{user_id}?user_id_type=open_id"
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, headers={"Authorization": f"Bearer {token}"}) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        logger.warning(
-                            "Feishu get_user_info failed for %s: code=%s msg=%s",
-                            user_id,
-                            result.get("code"),
-                            result.get("msg"),
-                        )
-                        info = {"id": user_id}
-                        self._user_info_cache[user_id] = info
-                        return info
+                        self._user_info_retry_at[user_id] = time.monotonic() + 6 * 3600
+                        logger.debug("Feishu user info unavailable: code=%s", result.get("code"))
+                        return {"id": user_id}
                     user = result.get("data", {}).get("user", {})
                     info = {
                         "id": user_id,
@@ -1465,11 +1464,10 @@ class FeishuBot(BaseIMClient):
                     }
                     self._user_info_cache[user_id] = info
                     return info
-        except Exception as exc:
-            logger.error("Error getting Feishu user info: %s", exc)
-            info = {"id": user_id}
-            self._user_info_cache[user_id] = info
-            return info
+        except Exception:
+            self._user_info_retry_at[user_id] = time.monotonic() + 6 * 3600
+            logger.debug("Feishu user info unavailable")
+            return {"id": user_id}
 
     async def get_channel_info(self, channel_id: str) -> Dict[str, Any]:
         """Get information about a Feishu chat."""

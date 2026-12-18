@@ -1041,14 +1041,7 @@ class CommandHandlers(BaseHandler):
                 )
                 return
 
-            # Fetch user info for display name
-            try:
-                user_info = await im_client.get_user_info(context.user_id)
-            except Exception as e:
-                logger.warning(f"Failed to get user info during bind: {e}")
-                user_info = {"id": context.user_id}
-
-            display_name = self._resolve_user_display_name(user_info, context.user_id)
+            display_name = await self._dm_sender_name(context, platform)
 
             # Atomic bind: validate code + create user + consume code in one operation
             success, is_admin = await asyncio.to_thread(_bind_user, display_name)
@@ -1085,7 +1078,7 @@ class CommandHandlers(BaseHandler):
                 channel_id=context.channel_id,
             )
             msg = self._build_bind_success_message(
-                name=display_name,
+                name=self._escape_im_text(context, display_name or context.user_id),
                 is_admin=is_admin,
                 platform=platform,
             )
