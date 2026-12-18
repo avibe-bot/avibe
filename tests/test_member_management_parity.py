@@ -183,6 +183,12 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/wechat/qr_login/poll"),
     ("POST", "/api/users/{user_id}/admin"),
     ("DELETE", "/api/users/{user_id}"),
+    ("POST", "/api/slack/auth_test"),
+    ("POST", "/api/discord/auth_test"),
+    ("POST", "/api/telegram/auth_test"),
+    ("POST", "/api/lark/auth_test"),
+    ("POST", "/api/lark/temp_ws/start"),
+    ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
@@ -986,11 +992,12 @@ def test_saved_im_verification_only_returns_identity_to_owner(management_http, m
         monkeypatch.setattr(api, f"{platform}_auth_test_async", verify)
     path = f"/api/{platform}/auth_test"
     member = management_http("member")
-    assert member("POST", path, payload={}).get_json() == {"ok": True}
-    assert member("POST", path, payload={"bot_token": "supplied"}).get_json() == result
-    assert management_http("owner")("POST", path, payload={"bot_token": ""}).get_json() == result
-    result = {"ok": False, "error": "verification failed"}
-    assert member("POST", path, payload={}).get_json() == result
+    assert member("POST", path, payload={}).status_code == 403
+    assert member("POST", path, payload={"bot_token": "supplied"}).status_code == 403
+    owner = management_http("owner")
+    assert owner("POST", path, payload={"bot_token": ""}).get_json() == result
+    result = {"ok": False, "error": "provider_error"}
+    assert owner("POST", path, payload={}).get_json() == result
 
 
 @pytest.mark.parametrize("role", ["member", "owner"])
@@ -1193,6 +1200,90 @@ def test_member_workbench_preferences_round_trip(management_http):
     assert request("GET", "/api/workbench/prefs").get_json()["background_work_banner_enabled"] is False
 
 
+@pytest.mark.parametrize("role", ["member", "editor", "viewer"])
+def test_im_verification_requires_instance_owner(management_http, monkeypatch, role):
+    request = management_http(role, organization_role="owner")
+    for platform in ("slack", "discord", "telegram", "lark"):
+        suffix = "" if platform == "slack" else "_async"
+        monkeypatch.setattr(api, f"{platform}_auth_test{suffix}", lambda *a, **kw: pytest.fail("unexpected dispatch"))
+        draft = {"app_id": "app", "app_secret": "draft"} if platform == "lark" else {"bot_token": "draft"}
+        proxy = {"proxy_url": "http://localhost:8080"}
+        for payload in ({}, draft, proxy, {**draft, **proxy}):
+            response = request("POST", f"/api/{platform}/auth_test", payload=payload)
+            assert response.status_code == 403
+            assert response.get_json()["required_role"] == "owner"
+
+    for action in ("start", "stop"):
+        monkeypatch.setattr(api, f"lark_temp_ws_{action}", lambda *a: pytest.fail("unexpected dispatch"))
+        assert request("POST", f"/api/lark/temp_ws/{action}", payload={}).status_code == 403
+
+
+def test_lark_setup_connection_handles_unavailable_credentials(management_http, monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError("fixture detail")
+
+    monkeypatch.setattr(api, "_lark_credentials", unavailable)
+    response = management_http("owner")("POST", "/api/lark/temp_ws/start", payload={})
+    assert response.get_json() == {"ok": False, "error": "provider_error"}
+
+
+@pytest.mark.parametrize("platform", ["slack", "discord", "telegram", "lark"])
+def test_im_verification_owner_settings(management_http, monkeypatch, platform, caplog):
+    from types import SimpleNamespace
+    from slack_sdk.web import WebClient
+
+    saved, draft = "saved-fixture", "draft-fixture"
+    proxy = "http://fixture:proxy-password@localhost:8080"
+    observed = []
+    monkeypatch.setattr(api, "_stored_platform_secret", lambda *args: saved)
+    monkeypatch.setattr(api, "_lark_credentials", lambda app, secret, domain: ("app", secret or saved, "lark"))
+    monkeypatch.setattr("vibe.proxy.get_system_socks_proxy", lambda: None)
+    path = f"/api/{platform}/auth_test"
+    request = management_http("owner")
+    credential = {"app_id": "app", "app_secret": draft} if platform == "lark" else {"bot_token": draft}
+    identity = {"team": "Example", "user": "Bot"} if platform == "slack" else {"id": 12, "username": "Bot"}
+    success = {"ok": True} if platform == "lark" else {"ok": True, "response": identity}
+    failure = None
+
+    def verify(value):
+        observed.append(value)
+        if failure:
+            raise failure
+        return identity
+
+    def slack_call(self, *args, **kwargs):
+        self._logger.debug("Settings request %s", self.token)
+        return SimpleNamespace(data=verify(self.token))
+
+    async def discord_call(token, *args, **kwargs):
+        return verify(token)
+
+    async def lark_call(app, secret, *args, **kwargs):
+        verify(secret)
+        return "tenant-fixture"
+
+    monkeypatch.setattr(WebClient, "auth_test", slack_call)
+    monkeypatch.setattr(api, "_discord_api_get_async", discord_call)
+    monkeypatch.setattr(api, "_lark_tenant_token_async", lark_call)
+    monkeypatch.setattr(api, "_telegram_get_me", discord_call)
+    caplog.set_level("DEBUG")
+    assert request("POST", path, payload={}).get_json() == success
+    assert request("POST", path, payload={**credential, "proxy_url": proxy}).get_json() == success
+    invalid_proxies = ["file:///tmp", "http://", "ftp://fixture:proxy-password@localhost", "http://localhost:99999",
+                       "socks5h://localhost:1080", "socks5://localhost", 1]
+    if platform == "telegram":
+        invalid_proxies.extend(["https://localhost:8443", "http://localhost"])
+    for invalid in invalid_proxies:
+        assert request("POST", path, payload={"proxy_url": invalid}).get_json() == {"ok": False, "error": "invalid_proxy"}
+    assert observed == [saved, draft]
+    detail = f"{saved} {proxy}"
+    for failure, code in ((ValueError(detail), "invalid_response"), (TimeoutError(detail), "network"),
+                          (RuntimeError(detail), "provider_error")):
+        assert request("POST", path, payload={"proxy_url": proxy}).get_json() == {"ok": False, "error": code}
+    assert observed[2:] == [saved] * 3
+    assert all(text not in caplog.text for text in (saved, draft, "proxy-password", proxy))
+
+
 @pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer"])
 def test_remote_management_handlers_reach_only_stubbed_host_effects(management_http, monkeypatch, role):
     from vibe import cli
@@ -1210,7 +1301,6 @@ def test_remote_management_handlers_reach_only_stubbed_host_effects(management_h
         return effect("runtime")(*args, **kwargs)
     monkeypatch.setattr(api, "get_backend_runtime_async", runtime_effect)
     monkeypatch.setattr(api, "start_dependency_install_job", effect("dependency"))
-    monkeypatch.setattr(api, "slack_auth_test", effect("platform"))
     monkeypatch.setattr(cli, "_doctor", effect("doctor"))
     monkeypatch.setattr(remote_access, "apply_settings", effect("transport"))
     request = management_http(role)
@@ -1218,7 +1308,6 @@ def test_remote_management_handlers_reach_only_stubbed_host_effects(management_h
     for method, path, payload in (
         ("GET", "/api/backend/claude/runtime", None),
         ("POST", "/api/dependencies/avault/install", {}),
-        ("POST", "/api/slack/auth_test", {"bot_token": "test-token"}),
         ("POST", "/api/doctor", {"deep": True}),
         ("POST", "/api/remote-access/settings", {"connector_mode": "manual"}),
     ):
@@ -1227,13 +1316,12 @@ def test_remote_management_handlers_reach_only_stubbed_host_effects(management_h
         if admitted:
             assert response.get_json()["ok"]
     assert [call[0] for call in calls] == (
-        ["runtime", "dependency", "platform", "doctor", "transport"] if admitted else []
+        ["runtime", "dependency", "doctor", "transport"] if admitted else []
     )
     if calls:
         assert calls[0][1] == ("claude", None)
         assert calls[1][1] == ("avault",)
-        assert calls[2][1][0] == "test-token"
-        assert calls[3][2]["deep"] is True
+        assert calls[2][2]["deep"] is True
 
 
 @pytest.mark.parametrize("child_requires_bind", [True, False])

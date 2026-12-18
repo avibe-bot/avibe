@@ -25,7 +25,7 @@ import { StepHeader, StepShell } from '../shared/WizardStep';
 import { ToggleSwitch } from '../settings/SettingsPrimitives';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { errorMessage } from '@/lib/errorMessage';
+import { authTestCatchErrorCode, platformAuthTestErrorMessage } from '@/lib/platformAuthTestError';
 
 interface TelegramConfigProps {
   data: any;
@@ -81,7 +81,7 @@ export const TelegramConfig: React.FC<TelegramConfigProps> = ({ data, onNext, on
       const result = await api.telegramAuthTest(botToken, proxyUrl);
       setAuthResult(result);
     } catch (err) {
-      setAuthResult({ ok: false, error: errorMessage(err) || 'Request failed' });
+      setAuthResult({ ok: false, error: authTestCatchErrorCode(err) });
     } finally {
       setChecking(false);
     }
@@ -255,7 +255,7 @@ export const TelegramConfig: React.FC<TelegramConfigProps> = ({ data, onNext, on
                       {authResult.ok ? <Check size={14} /> : null}
                       {authResult.ok
                         ? t('telegramConfig.tokenValidated')
-                        : `${t('telegramConfig.authFailed')}: ${authResult.error}`}
+                        : platformAuthTestErrorMessage(t, authResult.error)}
                     </span>
                   )}
                 </div>

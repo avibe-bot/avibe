@@ -36,21 +36,39 @@ async def call_api(
     form: Optional[aiohttp.FormData] = None,
     proxy_url: Optional[str] = None,
 ) -> dict[str, Any]:
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    connector = None
-    if proxy_url:
-        connector = ProxyConnector.from_url(proxy_url)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        if form is not None:
-            async with session.post(_api_url(bot_token, method), data=form) as resp:
+    # Transport exceptions can include the full request URL. Keep both the
+    # message and rendered traceback independent of request/response text.
+    failure = None
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        connector = ProxyConnector.from_url(proxy_url) if proxy_url else None
+        async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+            body = {"data": form} if form is not None else {"json": payload or {}}
+            async with session.post(_api_url(bot_token, method), **body) as resp:
+                if isinstance(resp.status, int) and resp.status >= 500:
+                    raise ConnectionError()
                 data = await resp.json()
-        else:
-            async with session.post(_api_url(bot_token, method), json=payload or {}) as resp:
-                data = await resp.json()
-        if method == "sendMessage" and isinstance(resp.status, int) and resp.status >= 500:
-            raise ConnectionError("Telegram gateway failure")
-    if not data.get("ok"):
-        raise SendRejected(data.get("description") or f"Telegram API call failed: {method}")
+    except (aiohttp.ContentTypeError, ValueError):
+        failure = ValueError("Invalid Telegram response")
+    except TimeoutError:
+        failure = TimeoutError("Telegram request timed out")
+    except Exception:
+        failure = ConnectionError("Telegram request failed")
+    # Raise outside the handler so the transport error is not retained as context.
+    if failure is not None:
+        raise failure from None
+    if not isinstance(data, dict) or type(data.get("ok")) is not bool:
+        raise ValueError("Invalid Telegram response")
+    if not data["ok"]:
+        # The rich-message fallback recognizes these two provider conditions.
+        description = str(data.get("description") or "")
+        if "method not found" in description.lower():
+            raise SendRejected("method not found")
+        if "RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND" in description:
+            raise SendRejected("RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND")
+        if method == "getMe" and data.get("error_code") in (401, 403):
+            raise PermissionError("Telegram authorization failed")
+        raise SendRejected("Telegram API call failed")
     return data
 
 

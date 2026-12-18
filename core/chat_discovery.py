@@ -282,7 +282,8 @@ def refresh_state(platform: str, *, refresh_scope: str | None = None, db_path: P
     return RefreshState(
         last_attempt_at=payload.get("last_attempt_at"),
         last_success_at=payload.get("last_success_at"),
-        last_error=payload.get("last_error"),
+        # Older installations stored free-form provider diagnostics here.
+        last_error="provider_error" if payload.get("last_error") else None,
     )
 
 
@@ -625,9 +626,9 @@ def refresh_platform(
             rows, refreshed_parent, fetch_complete = _fetch_platform_channels(
                 platform, db_path=db_path, **kwargs
             )
-        except Exception as exc:
-            error = str(exc)
-            logger.warning("Failed to refresh %s channel inventory: %s", platform, error, exc_info=True)
+        except Exception:
+            error = "provider_error"
+            logger.warning("Failed to refresh %s channel inventory", platform)
             failed = RefreshState(
                 last_attempt_at=now,
                 last_success_at=existing_state.last_success_at,

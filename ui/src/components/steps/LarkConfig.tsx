@@ -33,7 +33,7 @@ import { ProxyUrlField } from '../shared/ProxyUrlField';
 import { StepHeader, StepShell } from '../shared/WizardStep';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { errorMessage } from '@/lib/errorMessage';
+import { authTestCatchErrorCode, platformAuthTestErrorMessage } from '@/lib/platformAuthTestError';
 
 const LinkButton: React.FC<{ url: string; label: string }> = ({ url, label }) => (
   <Button variant="brand" size="sm" onClick={() => openLinkInNewContext(url)} disabled={!url}>
@@ -153,7 +153,7 @@ export const LarkConfig: React.FC<LarkConfigProps> = ({ data, onNext, onBack, em
         }
       }
     } catch (err) {
-      setAuthResult({ ok: false, error: errorMessage(err) || 'Request failed' });
+      setAuthResult({ ok: false, error: authTestCatchErrorCode(err) });
     } finally {
       setChecking(false);
     }
@@ -348,7 +348,7 @@ export const LarkConfig: React.FC<LarkConfigProps> = ({ data, onNext, onBack, em
                       {authResult.ok ? <Check size={14} /> : null}
                       {authResult.ok
                         ? t('larkConfig.credentialsValidated')
-                        : `${t('larkConfig.authFailed')}: ${authResult.error}`}
+                        : platformAuthTestErrorMessage(t, authResult.error)}
                     </span>
                   )}
                 </div>

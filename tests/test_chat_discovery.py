@@ -309,12 +309,12 @@ def test_refresh_failure_keeps_stale_cache_and_records_error(db_path: Path, monk
     response = chat_discovery.channels_response("slack", bot_token="x", db_path=db_path)
 
     assert result.ok is False
-    assert result.refresh_state.last_error == "boom"
+    assert result.refresh_state.last_error == "provider_error"
     assert chats[0].chat_id == "C_KEEP"
-    assert state.last_error == "boom"
+    assert state.last_error == "provider_error"
     assert response["ok"] is True
     assert response["channels"][0]["id"] == "C_KEEP"
-    assert response["error"] == "boom"
+    assert response["error"] == "provider_error"
 
 
 def test_empty_cache_channel_response_respects_refresh_backoff(db_path: Path, monkeypatch) -> None:
@@ -334,9 +334,9 @@ def test_empty_cache_channel_response_respects_refresh_backoff(db_path: Path, mo
 
     assert calls == 1
     assert first["ok"] is False
-    assert first["error"] == "bad token"
+    assert first["error"] == "provider_error"
     assert second["ok"] is False
-    assert second["error"] == "bad token"
+    assert second["error"] == "provider_error"
 
 
 def test_stale_cache_schedules_only_one_background_refresh(db_path: Path, monkeypatch) -> None:
