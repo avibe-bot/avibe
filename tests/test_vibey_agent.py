@@ -20,7 +20,6 @@ dispatcher), with a scripted provider and test-owned tools:
 from __future__ import annotations
 
 import asyncio
-import base64
 import itertools
 import json
 import logging
@@ -68,14 +67,13 @@ from core.agent_core.messages import (
     message_from_dict,
     message_to_dict,
 )
-from core.agent_core.tools.base import CallInstance, JobStatus, ToolResult, ToolSpec
+from core.agent_core.tools.base import CallInstance, JobStatus, ToolResult
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.prompt_registry import prompt_text
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
 from modules.agents.vibey import VibeyAgent
 from modules.agents.vibey.errors import _KIND_KEYS, error_key
-from modules.agents.vibey.media import MediaSnapshots
 from modules.agents.vibey.tools import ToolSuite, local_tool_suite
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubLaunch
@@ -5641,404 +5639,78 @@ async def test_web_fetch_survives_the_real_agent_commit_delivery_and_next_turn_r
 
 
 _JPEG = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 8
-_DIRECT = {
-    "mode": "direct",
-    "executor_origin": {"provider": "openai", "api": "openai_responses", "model": "gpt-image-2"},
-    "executor_source_id": "src_executor01",
-    "executor_billing": "metered",
-    "cost": {"basis": "list", "usd": 0.04},
-}
-# The turn's image models as HopResolution freezes them (§3.4): the default first, then by id.
-_IMAGE_MODELS = (
-    ("gpt-image-2", "OpenAI's image model", ("images", "n", "size"), ("pixels",)),
-    ("gemini-3.1-flash-image", "Google's fast image model", ("size",), ("ratio",)),
-)
 
 
-def _image_tool(client, *, media=None, language="en"):
-    from core.agent_core.ai.provider import ImageModel, ImageModels, ModelEndpoint
-    from core.agent_core.tools.hosted import image_generate_spec
-    from modules.agents.vibey.tools import ImageGenerateTool
+async def _historical_image(harness):
+    """Write a pre-retirement call/result pair without registering an image tool."""
+    store = SQLiteTranscriptStore(harness.engine)
+    with harness.engine.begin() as conn:
+        row = messages_service.append(conn, session_id=SESSION, scope_id=_SCOPES[harness.platform],
+                                      platform=harness.platform, author="user", message_type="user", text="Draw a square")
+    await store.consume_input(SESSION, row["id"], UserMessage((text("Draw a square"),)))
+    origin = Origin("openai", "openai_responses", "gpt-6-astra")
+    call = ToolCallBlock("call_img", "image_generate", {"prompt": "Draw a square"}, native_id="fc_old_image")
+    await store.append_response(SESSION, AssistantMessage((call,), origin, "tool_use"), final=False)
+    path = harness.tmp_path / "square.jpg"
+    path.write_bytes(_JPEG)
+    image = HostedImage(str(path), "image/jpeg", width=1024, height=1024, bytes=len(_JPEG))
+    hosted = HostedResult(
+        record=HostedRecord(status="completed", images=(image,)),
+        action=HostedAction("generate", prompt="Draw a square", model="gpt-image-2"),
+        execution=ProxyExecution(Origin("openai", "openai_responses", "gpt-image-2"), "src_executor01", "metered", mode="direct"),
+    )
+    result = ToolResultMessage(call.id, call.name, (text(f"Image saved: {path}"),), hosted=hosted)
+    await store.append_tool_result(SESSION, result, details={})
+    await store.append_response(SESSION, AssistantMessage((text("Saved."),), origin, "stop"), final=True)
+    return result
 
-    models = ImageModels(tuple(ImageModel("src_executor01", *entry) for entry in _IMAGE_MODELS))
-    endpoint = ModelEndpoint("anthropic", "http://hub.invalid/vibey/v1", "claude-opus-5-5", "hub-token")
-    return ImageGenerateTool(image_generate_spec(models), models, lambda: endpoint, client, media, lambda: language)
 
-
-def _tool_context(cwd: Path):
-    from core.agent_core.cancel import CancelToken
-    from core.agent_core.tools.base import ToolContext
-
-    return ToolContext("session", "call_1", None, str(cwd), {}, CancelToken())
-
-
-@pytest.mark.parametrize(
-    ("images", "stored", "error", "code"),
-    [
-        ([{"data": base64.b64encode(_JPEG).decode()}], True, None, None),
-        ([], True, "the endpoint returned no image", "executor_no_image"),
-        ([{"data": "@@@ not base64 @@@"}], True, "the image could not be saved: ", "image_not_saved"),
-        ([{"data": "/9j/4AAQ"}], False, "nothing here can keep a generated image", "image_no_store"),
-    ],
-    ids=["saved", "no-image", "unreadable", "no-store"],
-)
-async def test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and_its_record_names_the_file(
-    tmp_path, images, stored, error, code
-):
-    """MH-HOSTED-VIBEY-007 (vibey-hosted-tools.md §7.3, §7.4): Vibey calls the gateway's image endpoint with the call's
-    arguments alone, and the gateway answers the images' bytes beside the record. Vibey saves them through the session
-    media sink and the record lists the files. The result keeps the model the call ran on and what the endpoint
-    reported, and the model reads the path, the model and the cost, never the bytes. A completed call that saved no
-    file is a failed record whose reason carries its code (#2589), never a completed one listing nothing."""
+async def test_historical_image_replays_and_compacts_without_a_live_tool(engine, session, tmp_path, published):
+    """MH-HOSTED-UI-012: a different provider sees portable history, not a live declaration or orphan result."""
     import httpx
 
-    answer = {
-        "record": {"status": "completed", "sources": []},
-        "execution": _DIRECT,
-        "generation": {"revised_prompt": "A lighthouse at dusk", "size": "1536x1024", "quality": "high"},
-        "images": images,
-    }
-    sent: list[httpx.Request] = []
+    from core.agent_core.harness.context import compaction_payload
+    from core.agent_core.harness.projection import context_view
+    from modules.agents.vibey.models import registry_providers
 
-    def gateway(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return httpx.Response(200, json=answer)
+    requests = []
 
-    media = MediaSnapshots(None, tmp_path / "media") if stored else None  # type: ignore[arg-type]
-    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        result = await _image_tool(client, media=media).execute(
-            {"prompt": "a lighthouse"}, _tool_context(tmp_path)
+    def gateway(request):
+        requests.append(json.loads(request.content))
+        served = {"provider": "test-provider", "api": "anthropic", "model": "test-model", "source": "src_served00001"}
+        reply = _anthropic_reply('{"type":"text","text":"I remember the square."}', stop_reason="end_turn")
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream", "x-avibe-served-hop": json.dumps(served)}, text=reply,
         )
 
-    (request,) = sent
-    assert request.url.path == "/vibey/v1/hosted-tools/image_generate"
-    assert json.loads(request.content) == {"arguments": {"model": "gpt-image-2", "prompt": "a lighthouse"}}
-    record = result.hosted.record
-    if error is None:
-        (image,) = record.images
-        assert not result.is_error and record.status == "completed"
-        assert Path(image.path).read_bytes() == _JPEG
-        assert (image.mime, image.width, image.height, image.bytes) == ("image/jpeg", 1536, 1024, len(_JPEG))
-        assert result.hosted.execution.mode == "direct"
-        assert result.hosted.action == HostedAction(
-            "generate", prompt="A lighthouse at dusk", size="1536x1024", quality="high", model="gpt-image-2"
-        )
-        text = result.content[0].text
-        assert text.startswith('[image_generate: "a lighthouse"]\nModel: gpt-image-2 via openai · cost: ≈ $0.04\n')
-        assert f"Image saved: {image.path}" in text
-        assert f"Not sent automatically; to show it, include ![caption]({Path(image.path).as_uri()}) in your reply." in text
-        assert images[0]["data"] not in json.dumps(message_to_dict(
-            ToolResultMessage("call_1", "image_generate", result.content, hosted=result.hosted)
-        ))
-    else:
-        assert result.is_error and record.status == "failed" and record.images == ()
-        assert record.error.startswith(error) and record.error_code == code
-        assert result.hosted.action == HostedAction("generate", model="gpt-image-2")
-        assert not (tmp_path / "media").exists() or not any((tmp_path / "media").iterdir())
-
-
-@pytest.mark.parametrize(
-    ("arguments", "error", "code", "language"),
-    [
-        # A non-advertised ID might be a listed alias; only the gateway can decide.
-        ({"model": "relay/art", "prompt": "a cat"}, None, None, "en"),
-        # A non-canonical ID (trailing space) is refused here, and the reason points to the command that lists the model IDs.
-        ({"model": "gpt-image-2 ", "prompt": "a cat"},
-         "gpt-image-2 is not an image model of this turn. Run `vibe models list --type image` to list the available "
-         "image model IDs.", "image_model_unavailable", "en"),
-        ({"model": "gpt-image-2 ", "prompt": "a cat"},
-         "gpt-image-2 不是本轮可用的图片模型。 运行 `vibe models list --type image` 查看可用的图片模型 ID。",
-         "image_model_unavailable", "zh"),
-        ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "images": ["cat.jpg"]},
-         "gemini-3.1-flash-image does not take images. Models that take it: gpt-image-2.", "image_param_unsupported",
-         "en"),
-        ({"model": "gpt-image-2", "prompt": "a cat", "size": "16:9"},
-         "gpt-image-2 does not take size 16:9: it takes WIDTHxHEIGHT, such as 1024x1024. Models that take it: "
-         "gemini-3.1-flash-image.", "image_param_unsupported", "en"),
-        # No model takes both: no alternative is named.
-        ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "size": "16:9", "n": 2},
-         "gemini-3.1-flash-image does not take n.", "image_param_unsupported", "en"),
-        # The forms the image endpoint accepts, no wider.
-        ({"model": "gpt-image-2", "prompt": "a cat", "size": "8x8"}, "size must be WIDTHxHEIGHT",
-         "image_argument_invalid", "en"),
-        ({"model": "gpt-image-2", "prompt": "a cat", "quality": "high"},
-         "image_generate takes only model, prompt, size, images and n; it was given quality.", "image_argument_invalid",
-         "en"),
-        ({"model": "gpt-image-2", "prompt": "a cat", "images": ["missing.jpg"]},
-         "Cannot read the reference image missing.jpg: ", "image_reference_unreadable", "en"),
-        ({"model": "gpt-image-2", "prompt": "a cat", "images": ["notes.txt"]},
-         "The reference image notes.txt is not an image (jpg, png, gif, webp).", "image_reference_unreadable", "en"),
-        # Every reason is worded in the user's language, the ones the gateway also writes as the gateway does.
-        ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "images": ["cat.jpg"]},
-         "gemini-3.1-flash-image 不支持 images。 支持它的模型：gpt-image-2。", "image_param_unsupported", "zh"),
-        ({"model": "gpt-image-2", "prompt": "a cat", "size": "8x8"},
-         "size 必须是宽x高，例如 1024x1024，或宽高比，例如 16:9。", "image_argument_invalid", "zh"),
-        ({"model": "gpt-image-2", "prompt": "a cat", "images": ["notes.txt"]},
-         "参考图片 notes.txt 不是图片（jpg、png、gif、webp）。", "image_reference_unreadable", "zh"),
-        ({"model": "gpt-image-2", "prompt": "make it blue", "images": ["cat.jpg"], "n": 2}, None, None, "en"),
-        # An empty list is no reference image: the call goes out without it.
-        ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "images": [], "size": "16:9"}, None, None, "en"),
-    ],
-    ids=["model-outside-the-turn", "malformed-model", "zh-malformed-model", "param-the-model-does-not-take", "size-form-the-model-does-not-take",
-         "no-model-takes-the-call", "size-in-no-form", "unknown-argument", "reference-missing",
-         "reference-not-an-image", "zh-param", "zh-size-in-no-form", "zh-reference-not-an-image", "reference-sent",
-         "no-reference"],
-)
-async def test_an_image_call_is_checked_against_the_turns_models_and_its_references_read_before_it_runs(
-    tmp_path, arguments, error, code, language
-):
-    """§7.2, §7.4: Vibey refuses an argument the turn's frozen models do not take before anything runs, and names
-    what does take it; a reference image is read as ``read`` reads it, relative to the session's directory, and sent
-    as base64. A path the agent could not read fails the call before it is sent. Every reason carries its code, the
-    display key the card and the IM line render in the viewer's language (#2589), and its text is in the user's."""
-    import httpx
-
-    (tmp_path / "cat.jpg").write_bytes(_JPEG)
-    (tmp_path / "notes.txt").write_text("not an image")
-    sent: list[httpx.Request] = []
-
-    def gateway(request: httpx.Request) -> httpx.Response:
-        sent.append(request)
-        return httpx.Response(200, json={"record": {"status": "failed", "error": "upstream refused"}})
-
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        result = await _image_tool(client, language=language).execute(arguments, _tool_context(tmp_path))
-
-    if error is None:
-        (request,) = sent
-        expected = {key: value for key, value in arguments.items() if value != []}
-        if "images" in expected:
-            expected["images"] = [base64.b64encode(_JPEG).decode()]
-        assert json.loads(request.content) == {"arguments": expected}
-    else:
-        assert sent == [] and result.is_error
-        record = result.hosted.record
-        assert record.error.startswith(error) and record.error_code == code and result.hosted.execution is None
-
-
-async def test_vibeys_image_tool_runs_on_the_gateways_image_endpoint_from_the_hop_it_resolves(tmp_path, monkeypatch):
-    """MH-HOSTED-VIBEY-007, closed loop at the seam: Vibey builds ``image_generate`` from the hop the real gateway
-    resolves, reads a reference image from the session's directory, and calls the gateway's real image endpoint,
-    whose recording engine answers as the images endpoint does. What Vibey sends is what the endpoint accepts, and
-    what it answers is what Vibey saves. Each result reaches the user through the hosted-activity reader the card and
-    the IM line render (``core/hosted_activity``): direct, the model, its Source, the files and the cost, and a call
-    refused before it ran in the user's language."""
-    from dataclasses import replace as replaced
-
-    import httpx
-
-    from core.agent_core.messages import ToolCallBlock
-    from core.handlers.model_hub import hosted_tools as hosted_tools_module
-    from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
-    from core.hosted_activity import hosted_line, proxy_activity
-    from modules.agents.model_hub import ModelHubRuntimeRouter
-    from modules.agents.vibey.models import HubModelRouter, selection_from_hop
-    from modules.agents.vibey.tools import hosted_tools
-    from tests.test_model_hub_hosted_images import GEMINI, OPENAI, PNG, PRICED, _served, _sources
-    from tests.test_model_hub_vibey_consumer import _vibey_service
-
-    # GPT Image at a list price per delivered size, taking reference images.
-    bundled = hosted_tools_module.source_image_models
-    priced = replaced(PRICED, params=("images", "n", "size"))
-    monkeypatch.setattr(
-        hosted_tools_module, "source_image_models",
-        lambda vendor, protocol, listed: (priced,) if vendor == "openai" else bundled(vendor, protocol, listed),
+        harness = _Harness(engine, tmp_path, "avibe", [], suite=local_tool_suite(str(tmp_path / "jobs")),
+                           providers=registry_providers(media_loader=None, client=client))
+        expected = await _historical_image(harness)
+        route = {"native": "unsupported", "replay": "unsupported"}
+        harness.controller.hub_hosted_tools = dict.fromkeys(("web_search", "x_search", "web_fetch"), route)
+        await harness.new_agent().handle_message(harness.request("What did you draw?"))
+    sent = requests[0]
+    assert {tool["name"] for tool in sent["tools"]} == {"web_search", "x_search", "web_fetch", "read", "write", "edit", "bash"}
+    blocks = [block for message in sent["messages"] if isinstance(message["content"], list) for block in message["content"]]
+    [call] = [block for block in blocks if block["type"] == "tool_use"]
+    [result] = [block for block in blocks if block["type"] == "tool_result"]
+    assert "fc_old_image" not in json.dumps(sent)
+    assert call["name"] == "image_generate" and call["id"] == result["tool_use_id"]
+    assert result["content"] == [{"type": "text", "text": expected.content[0].text}]
+    assert harness.controller.terminal_texts[-1] == "I remember the square."
+    rows = await harness.context_rows()
+    assert [row.message for row in rows if isinstance(row.message, ToolResultMessage)] == [expected]
+    view = context_view(rows)
+    cut = next(i for i, unit in enumerate(view.units) if i and unit.lead.kind == "input")
+    payload = compaction_payload(
+        view, cut, mode="normal", reason="threshold", checkpoint="Saved a square", state=(),
+        earlier_record=None, tokens_before=1000, threshold=900, window=32000, summarizer=None, usage=None,
     )
-    (tmp_path / "cat.png").write_bytes(base64.b64decode(PNG))
-    service = _vibey_service(tmp_path, _sources(), handles=[_served(PNG, source_id=GEMINI), _served(PNG, size="1536x1024")])
-    gateway = ModelHubTurnGateway(service)
-    router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
-    names = {GEMINI: "Gemini key", OPENAI: "OpenAI key"}
-
-    async def resolve():
-        return selection_from_hop(await router.resolve_hop("menu-alias", process_scope="vibey:image", turn_id="turn-image"))
-
-    calls = (
-        {"model": "gemini-2.5-flash-image", "prompt": "a cat", "size": "16:9"},
-        {"model": "gpt-image-2", "prompt": "make it blue", "images": ["cat.png"]},
-        # Refused before it ran: Gemini takes no reference images.
-        {"model": "gemini-2.5-flash-image", "prompt": "make it red", "images": ["cat.png"]},
-    )
-    try:
-        turn = HubModelRouter(resolve, lambda protocol: None, first=await resolve())
-        async with httpx.AsyncClient(trust_env=False) as client:
-            tools = hosted_tools(turn, client, MediaSnapshots(None, tmp_path / "media"), language=lambda: "zh")
-            (tool,) = [tool for tool in tools if tool.spec.name == "image_generate"]
-            results = [await tool.execute(arguments, _tool_context(tmp_path)) for arguments in calls]
-    finally:
-        await gateway.close()
-
-    assert service.adapter.invocations == [(GEMINI, "gemini-2.5-flash-image", "vibey"), (OPENAI, "gpt-image-2", "vibey")]
-    assert service.adapter.requests[1]["images"] == [{"image_url": f"data:image/png;base64,{PNG}"}]
-    drawn, edited, refused = (
-        proxy_activity(ToolCallBlock(f"call_{n}", "image_generate", arguments), result.hosted, source_names=names.get)
-        for n, (arguments, result) in enumerate(zip(calls, results))
-    )
-    for activity, result, (source, model) in (
-        (drawn, results[0], (GEMINI, "gemini-2.5-flash-image")),
-        (edited, results[1], (OPENAI, "gpt-image-2")),
-    ):
-        assert not result.is_error, result.content[0].text
-        (image,) = result.hosted.record.images
-        assert Path(image.path).read_bytes() == base64.b64decode(PNG) and image.mime == "image/png"
-        card = activity.to_payload()
-        assert (card["mode"], card["status"], card["model"]) == ("direct", "completed", model)
-        assert (card["source_id"], card["source_name"]) == (source, names[source])
-        assert [item["path"] for item in card["images"]] == [image.path]
-    assert edited.to_payload()["images"][0]["width"] == 1536 and edited.to_payload()["cost"] == {
-        "basis": "list", "calls": 1, "usd": 0.07,
-    }
-    assert "cost" not in drawn.to_payload()  # unpriced, never zero
-    assert hosted_line(edited, "en") == '🖼 Image generation “make it blue” · gpt-image-2 · 1536×1024 · ≈ $0.07'
-    # Refused before it ran: still direct, naming the model it was refused for, and why in the user's language.
-    card = refused.to_payload()
-    assert (card["mode"], card["status"], card["model"], card["error_code"]) == (
-        "direct", "failed", "gemini-2.5-flash-image", "image_param_unsupported",
-    )
-    assert card["error"] == "gemini-2.5-flash-image 不支持 images。 支持它的模型：gpt-image-2。"
-    assert hosted_line(refused, "zh") == "🖼 图片生成 “make it red” · 失败：所选图片模型不支持其中一个参数"
-
-
-def _image_entry(*model_ids: str) -> dict:
-    """``HopResolution.hosted_tools.image_generate`` for ``model_ids``, the first the default."""
-    entries = {model_id: (description, list(params), list(forms)) for model_id, description, params, forms in _IMAGE_MODELS}
-    models = [
-        {"source_id": "src_executor01", "model_id": model_id, "description": entries[model_id][0],
-         "params": sorted(entries[model_id][1]), "size_forms": entries[model_id][2]}
-        for model_id in model_ids
-    ]
-    return {"models": models, "default": {"source_id": "src_executor01", "model_id": model_ids[0]}}
-
-
-@pytest.mark.parametrize(
-    ("case", "stop", "status", "replied"),
-    [
-        ("agent-links-image", "stop", "completed", True),
-        ("agent-omits-image", "stop", "completed", True),
-        ("textless-stop-after-image", "stop", "completed", False),
-        ("refusal-after-image", "refusal", "completed", False),
-        ("after-failed-call", "stop", "failed", False),
-    ],
-    ids=["agent-links-image", "agent-omits-image", "textless-stop-after-image", "refusal-after-image", "after-failed-call"],
-)
-async def test_generated_images_are_attached_only_when_the_agent_links_them(
-    engine, session, tmp_path, published, case, stop, status, replied
-) -> None:
-    """MH-HOSTED-UI-012 (vibey-hosted-tools.md §3.4, §7.3): the turn declares ``image_generate`` with the image models
-    its first hop offers and keeps that schema for the whole turn even when a later hop offers others. Completed images
-    are saved and registered on the tool row (for the tool card), and the tool result gives the saved path and exact
-    ``file://`` URI. Vibey never auto-appends unlinked generated images to the final reply or emits orphan image
-    messages: images are delivered in the reply only when the Agent explicitly links them via Send files Markdown, and
-    a textless stop after ``image_generate`` is treated as an empty reply."""
-    import httpx
-
-    from modules.agents.vibey.store import AdapterTranscriptStore
-
-    completed = {
-        "record": {"status": "completed", "sources": []},
-        "execution": _DIRECT,
-        "generation": {"size": "1024x1024"},
-        "images": [{"data": base64.b64encode(_JPEG).decode()}],
-    }
-    answer = completed if status == "completed" else {"record": {"status": "failed", "error": "upstream refused"}}
-    harness: Optional[_Harness] = None
-
-    def gateway(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/vibey/v1/hosted-tools/image_generate"
-        # An image refusal recorded mid-turn changes later hops' image models, never this turn's tools.
-        harness.controller.hub_hosted_tools = {"image_generate": _image_entry("gemini-3.1-flash-image")}
-        return httpx.Response(200, json=answer)
-
-    call = ToolCallBlock(id="call_img", name="image_generate", arguments={"model": "gpt-image-2", "prompt": "a lighthouse"})
-    saved_uris: list[str] = []
-
-    async def reply_after_tool(request, cancel):
-        # Read the tool result the model received to extract the exact file:// URI when the Agent chooses to link it.
-        tool_results = [m for m in request.messages if isinstance(m, ToolResultMessage)]
-        assert len(tool_results) == 1
-        tool_text = tool_results[0].content[0].text
-        if status == "completed":
-            match = re.search(r"!\[caption\]\((file://[^)]+)\)", tool_text)
-            assert match is not None, tool_text
-            saved_uris.append(match.group(1))
-        if case == "agent-links-image":
-            reply_text = f"Here is your lighthouse.\n\n![Lighthouse]({saved_uris[0]})"
-            yield Done(AssistantMessage((TextBlock(text=reply_text),), ORIGIN, stop))
-        elif case == "agent-omits-image":
-            yield Done(AssistantMessage((TextBlock(text="Draft discarded; trying a new angle instead."),), ORIGIN, stop))
-        else:
-            yield Done(AssistantMessage((), ORIGIN, stop))
-
-    scripts = [[Done(AssistantMessage((call,), ORIGIN, "tool_use"))], reply_after_tool]
-    if not replied:
-        scripts.append(reply_after_tool)
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        harness = _Harness(engine, tmp_path, "telegram", scripts, gateway_client=client)
-        harness.controller.hub_hosted_tools = {"image_generate": _image_entry("gpt-image-2", "gemini-3.1-flash-image")}
-        committed: list[dict] = []
-        append = AdapterTranscriptStore.append_response
-
-        async def append_response(self, session_id, message, **kwargs):
-            entry = await append(self, session_id, message, **kwargs)
-            if kwargs.get("final"):
-                with engine.connect() as conn:
-                    row = conn.execute(select(messages).where(messages.c.id == entry.row_id)).mappings().one()
-                committed.append({"type": row["type"], "text": row["content_text"]})
-            return entry
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(AdapterTranscriptStore, "append_response", append_response)
-            await harness.agent.handle_message(harness.request("draw a lighthouse"))
-
-    image_tools = [
-        next(tool for tool in request.tools if tool.name == "image_generate") for request in harness.provider.requests
-    ]
-    assert all(tool == image_tools[0] for tool in image_tools)
-    assert len(image_tools) == (3 if not replied else 2)
-    first = image_tools[0]
-    assert first.input_schema["required"] == ["prompt"]
-    assert "Not sent automatically" in first.description
-    model = first.input_schema["properties"]["model"]
-    assert "enum" not in model and model["type"] == "string"
-    assert "(gpt-image-2)" in model["description"] and "gemini-3.1-flash-image" not in model["description"]
-    assert "vibe models list --type image" in model["description"]
-    assert harness.controller.terminals[-1]["is_error"] is not replied
-
-    result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
-    images = result.hosted.record.images
-    assert len(images) == (1 if status == "completed" else 0)
-    if images:
-        # The committed tool row still registers the generated image for the Web tool card and sweep protection.
-        with engine.connect() as conn:
-            registered = conn.execute(
-                select(media_objects.c.local_path).where(media_objects.c.local_path == str(Path(images[0].path).resolve()))
-            ).scalar_one_or_none()
-        assert registered == str(Path(images[0].path).resolve())
-
-    # No orphan image output messages are ever emitted on error/refusal/empty stops.
-    assert harness.rows("output") == []
-    empty = i18n_t("vibeyAgent.error.emptyResponse", "en")
-    (as_committed,) = committed
-    if case == "agent-links-image":
-        assert harness.controller.im_client.uploads == [str(Path(images[0].path).resolve())]
-        [row] = harness.rows("result")
-        assert row["content_text"].startswith("Here is your lighthouse.")
-        assert as_committed["type"] == "result"
-        assert Path(images[0].path).as_uri() in as_committed["text"]
-    elif case == "agent-omits-image":
-        assert harness.controller.im_client.uploads == []
-        [row] = harness.rows("result")
-        assert row["content_text"] == "Draft discarded; trying a new angle instead."
-        assert as_committed["type"] == "result"
-        assert "file://" not in as_committed["text"]
-    else:
-        assert harness.controller.im_client.uploads == []
-        assert as_committed["type"] == "error"
-        [row] = harness.rows("error")
-        assert harness.rows("result") == []
-        assert "file://" not in as_committed["text"]
-        assert (empty in row["content_text"]) is (stop == "stop")
+    await harness.agent.store.append_payload(SESSION, "compaction", payload)
+    after = context_view(await harness.context_rows())
+    assert after.compaction and after.units[0].seq == view.units[cut].seq
+    assert not any(isinstance(message, ToolResultMessage) for message in after.messages)
 
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
@@ -6048,7 +5720,6 @@ async def test_generated_image_and_quick_replies_survive_settlement(
 ) -> None:
     """MH-HOSTED-UI-012 / MESSAGE-DELIVERY-333: an Agent's authored image, citations, and quick replies are delivered
     once without auto-appending unlinked raw generated images."""
-    import httpx
     from dataclasses import replace
 
     from core.reply_enhancer import process_reply
@@ -6060,70 +5731,54 @@ async def test_generated_image_and_quick_replies_survive_settlement(
     body = f"{answer}\n\n![Comparison]({comparison.as_uri()})\n\n---\n[Keep] | [Revise]"
     citation = Citation(url="https://example.test/reference", start=0, end=len(answer))
     final = AssistantMessage((TextBlock(text=body, citations=(citation,)),), ORIGIN, "stop")
-    call = ToolCallBlock(id="call_img", name="image_generate", arguments={"model": "gpt-image-2", "prompt": "Draw a square"})
+    harness = _Harness(engine, tmp_path, platform, [[Done(final)]])
+    await _historical_image(harness)
+    request = harness.request("Draw a square")
+    turn_id = _turn(request.context)
+    readback = []
+    settle = harness.agent._settle
 
-    def gateway(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/vibey/v1/hosted-tools/image_generate"
-        return httpx.Response(200, json={
-            "record": {"status": "completed", "sources": []},
-            "execution": _DIRECT,
-            "generation": {"size": "1024x1024"},
-            "images": [{"data": base64.b64encode(_JPEG).decode()}],
-        })
+    async def capture_committed_final(run):
+        row = harness.rows("result")[-1]
+        readback.append(row)
+        if mode != "recovered-final":
+            await settle(run)
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
-        harness = _Harness(
-            engine, tmp_path, platform,
-            [[Done(AssistantMessage((call,), ORIGIN, "tool_use"))], [Done(final)]],
-            gateway_client=client,
-        )
-        harness.controller.hub_hosted_tools = {"image_generate": _image_entry("gpt-image-2")}
-        request = harness.request("Draw a square")
-        turn_id = _turn(request.context)
-        readback = []
-        settle = harness.agent._settle
+    with monkeypatch.context() as cut:
+        cut.setattr(harness.agent, "_settle", capture_committed_final)
+        await harness.agent.handle_message(request)
+    [committed] = readback
+    model = json.loads(committed["content_json"])["model"]
+    assert model["message"]["content"][0]["text"] == body
+    assert "reply_images" not in model
+    parsed_commit = process_reply(committed["content_text"], keep_file_links=True)
+    assert [button.text for button in parsed_commit.buttons] == choice_labels
+    # Only the Agent-authored comparison image is attached; the unlinked raw generated file is not appended.
+    [authored] = parsed_commit.files
+    assert authored.path == str(comparison)
 
-        async def capture_committed_final(run):
-            [row] = harness.rows("result")
-            readback.append(row)
-            if mode != "recovered-final":
-                await settle(run)
+    # The raw generated image is still persisted and registered on the tool row for the Web tool card.
+    tool_result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
+    [generated_image] = tool_result.hosted.record.images
+    assert Path(generated_image.path).read_bytes() == _JPEG
 
-        with monkeypatch.context() as cut:
-            cut.setattr(harness.agent, "_settle", capture_committed_final)
-            await harness.agent.handle_message(request)
-        [committed] = readback
-        model = json.loads(committed["content_json"])["model"]
-        assert model["message"]["content"][0]["text"] == body
-        assert "reply_images" not in model
-        parsed_commit = process_reply(committed["content_text"], keep_file_links=True)
-        assert [button.text for button in parsed_commit.buttons] == choice_labels
-        # Only the Agent-authored comparison image is attached; the unlinked raw generated file is not appended.
-        [authored] = parsed_commit.files
-        assert authored.path == str(comparison)
+    if mode != "live":
+        assert bool(harness.controller.terminals) is (mode == "replayed-delivery")
+        with engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, turn_id)
+            assert message_deliveries.rotate_restart_generation(
+                conn, turn_id, expected_version=int(turn["version"]), streak=1,
+                response_seq=committed["context_seq"],
+            )
+        harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
+        harness.new_agent()
+        context = _context(platform, SESSION, turn_id=turn_id, delivery_id=request.context.platform_specific["delivery_id"])
+        context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+        calls_before_restart = len(harness.provider.requests)
+        await harness.agent.handle_message(replace(request, context=context, message="", user_message=""))
+        assert len(harness.provider.requests) == calls_before_restart
 
-        # The raw generated image is still persisted and registered on the tool row for the Web tool card.
-        tool_result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
-        [generated_image] = tool_result.hosted.record.images
-        assert Path(generated_image.path).read_bytes() == _JPEG
-
-        if mode != "live":
-            assert bool(harness.controller.terminals) is (mode == "replayed-delivery")
-            with engine.begin() as conn:
-                turn = message_deliveries.get_turn(conn, turn_id)
-                assert message_deliveries.rotate_restart_generation(
-                    conn, turn_id, expected_version=int(turn["version"]), streak=1,
-                    response_seq=committed["context_seq"],
-                )
-            harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
-            harness.new_agent()
-            context = _context(platform, SESSION, turn_id=turn_id, delivery_id=request.context.platform_specific["delivery_id"])
-            context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
-            calls_before_restart = len(harness.provider.requests)
-            await harness.agent.handle_message(replace(request, context=context, message="", user_message=""))
-            assert len(harness.provider.requests) == calls_before_restart
-
-    [result] = harness.rows("result")
+    result = harness.rows("result")[-1]
     assert result["id"] == committed["id"]
     assert harness.controller.terminals[-1]["is_error"] is False
     assert "[Keep]" not in result["content_text"]
@@ -6193,15 +5848,6 @@ async def test_a_proxied_call_after_the_turn_moved_to_another_source_runs_on_the
 
 _NATIVE_SEARCH = {"native": "assumed", "declaration": {"type": "web_search"}, "include": [], "replay": "assumed"}
 _PROXY_SEARCH = {"native": "unsupported", "replay": "unsupported"}
-_IMAGES = {
-    "models": [
-        {"source_id": "src_executor01", "model_id": "gpt-image-2", "description": "OpenAI", "params": ["size"],
-         "size_forms": ["pixels"]},
-    ],
-    "default": {"source_id": "src_executor01", "model_id": "gpt-image-2"},
-}
-
-
 def _without(entry: dict, key: str) -> dict:
     return {name: value for name, value in entry.items() if name != key}
 
@@ -6223,16 +5869,12 @@ def _without(entry: dict, key: str) -> dict:
         {"web_search": {**_PROXY_SEARCH, "executor": None}},
         {"web_search": {**_PROXY_SEARCH, "refused": False}},
         {"web_search": {**_NATIVE_SEARCH, "refused": True}},
-        {"image_generate": {**_IMAGES, "models": []}},
-        {"image_generate": {**_IMAGES, "default": {"source_id": "src_executor01", "model_id": "grok-imagine"}}},
-        {"image_generate": {**_IMAGES, "models": [{**_IMAGES["models"][0], "params": ["quality"]}]}},
-        {"image_generate": {**_IMAGES, "models": [{**_IMAGES["models"][0], "source_id": "openai-main"}]}},
+        {"image_generate": {"models": [], "default": {}}},
     ],
     ids=[
         "absent", "unknown-tool", "native-fetch", "refused-fetch", "assumed-without-declaration", "unsupported-with-include", "extra-field",
         "no-replay", "unknown-fact", "unhashable-fact", "include-not-a-list", "v1-executor", "refused-not-true",
-        "refused-on-a-native-tool", "no-image-models",
-        "default-not-first", "unknown-image-param", "image-source-not-a-source-id",
+        "refused-on-a-native-tool", "retired-image-tool",
     ],
 )
 def test_a_hop_with_an_invalid_hosted_tool_entry_is_refused(hosted_tools) -> None:
@@ -6685,34 +6327,26 @@ async def test_images_read_together_reach_the_model_with_their_own_calls_in_call
         assert (await harness.agent.media.load(image.media_token))[0] == pictures[name]
 
 
-async def test_a_generated_image_is_kept_as_an_immutable_file_its_bytes_name_and_type(tmp_path):
-    """MH-HOSTED-VIBEY-007, §7.3: the media sink keeps a generated image as a content-addressed file, typed by what its
-    bytes are, reused only while it still holds them, and refuses anything that is not a supported image."""
+async def test_snapshot_reuses_only_an_unchanged_regular_file(engine, session, tmp_path):
+    """A read can reuse the content address of an old generated image, never a replacement symlink."""
+    from modules.agents.vibey.media import MediaSnapshots
 
-    media = MediaSnapshots(None, tmp_path / "media")  # type: ignore[arg-type]
-    jpeg = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 8
-
-    image = await media.save_image(base64.b64encode(jpeg).decode())
-    again = await media.save_image(base64.b64encode(jpeg).decode())
-
-    assert image == again and image.mime == "image/jpeg" and image.bytes == len(jpeg)
-    path = Path(image.path)
-    assert path.is_absolute() and path.parent == tmp_path / "media" and path.read_bytes() == jpeg
-    # Its owner can change it: a changed file is written again, never reused.
+    media = MediaSnapshots(engine, tmp_path / "media")
+    token = await media.snapshot(_JPEG, "image/jpeg", session_id=SESSION)
+    with engine.connect() as conn:
+        path = Path(conn.execute(select(media_objects.c.local_path).where(media_objects.c.token == token)).scalar_one())
+    assert path.read_bytes() == _JPEG
     path.write_bytes(b"changed by an agent's shell")
-    assert await media.save_image(base64.b64encode(jpeg).decode()) == image and path.read_bytes() == jpeg
-    # A link put in its place is replaced by one rename, never followed: its target keeps its bytes and its mode.
+    await media.snapshot(_JPEG, "image/jpeg", session_id=SESSION)
+    assert path.read_bytes() == _JPEG
     secret = tmp_path / "secret.key"
     secret.write_bytes(b"key")
     os.chmod(secret, 0o600)
     path.unlink()
     path.symlink_to(secret)
-    assert await media.save_image(base64.b64encode(jpeg).decode()) == image
-    assert not path.is_symlink() and path.read_bytes() == jpeg
+    await media.snapshot(_JPEG, "image/jpeg", session_id=SESSION)
+    assert not path.is_symlink() and path.read_bytes() == _JPEG
     assert secret.read_bytes() == b"key" and secret.stat().st_mode & 0o777 == 0o600
-    for encoded in ("@@@ not base64 @@@", base64.b64encode(b"plain text, not an image").decode()):
-        with pytest.raises(ValueError):
-            await media.save_image(encoded)
 
 
 @pytest.mark.parametrize("state", ["exited", "running"])

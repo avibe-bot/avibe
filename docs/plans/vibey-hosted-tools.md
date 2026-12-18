@@ -2,7 +2,14 @@
 
 Status: **design v2**, 2026-10-15, owner-approved direction (passive, default-on, simpler). It replaces design v1
 (2026-10-13), whose active-check model the owner rejected after looking at rc4's Tools tab.
-- Scope: Vibey only. Claude Code, Codex and OpenCode are unchanged, and there is no CLI.
+- Scope: the search and fetch tools are Vibey only. Claude Code, Codex and OpenCode are unchanged by them.
+- **Amendment 2026-12-19: image generation is no longer a Vibey tool.** Vibey does not declare `image_generate` on a
+  turn, freeze image models into the turn, or run image calls through the executor endpoint. Any Agent, Vibey included,
+  generates and edits images with `vibe models image` (Model Hub RPC `generate_image`, `docs/CLI.md`), which runs one
+  direct image request outside any turn (§7). The `image_generate` name survives only as the Model Hub's setting and
+  evidence key (§3.3, Settings › Models › Tools) and in stored history: rows written by earlier versions still
+  decode, replay and render as ordinary tool calls and results. Where the sections below describe the tool, the turn
+  enum, `HopResolution.hosted_tools.image_generate` or the executor-endpoint image call, §7 holds.
 - Foundation: [`model-hub-capability-model.md`](model-hub-capability-model.md), which covers priors, evidence and
   pricing.
 - Evidence: the runtime spike of 2026-10-13 (40 + 10 upstream calls through the local engine on API-key relay
@@ -28,8 +35,8 @@ Status: **design v2**, 2026-10-15, owner-approved direction (passive, default-on
 - **The agent decides what to declare; Model Hub supplies facts.** Model Hub states per hop and tool what the
   priors and evidence say. Vibey decides each request's declarations, and re-renders when the gateway reports a
   refusal (§3.5).
-- **Image generation is one direct tool.** `image_generate` names its model explicitly and runs on the provider's
-  image endpoint, never as a hosted declaration on a chat request (§7).
+- **Image generation is one direct call, not a turn tool.** `vibe models image` names its model explicitly (or takes
+  the default) and runs on the provider's image endpoint, never as a hosted declaration on a chat request (§7).
 - **Pre-release state is not migrated.** 3.2.0 stable has no hosted tools. rc-era probe evidence is pruned,
   and an rc-era `hosted_tools` section's unknown keys and fields are ignored, with no compatibility code (owner
   directive).
@@ -47,9 +54,9 @@ The user has an Anthropic API key, an xAI API key and an OpenAI API key, and has
    posts with links and excerpts.
 3. The tool card shows the query, "via xAI API key" with xAI's lightweight model, and the cost xAI reported. Models → Tools now
    says "X 搜索 · 最近一次由 xAI API key 执行 · 正常 · 10-15 14:02".
-4. Claude then asks for a picture. It calls `image_generate({"model": "gpt-image-2", "prompt": "…"})`. The gateway
-   sends the prompt to the OpenAI key's image endpoint, Vibey saves the image as a file, and the model receives the
-   text path record (§7.3). The card shows the image and "gpt-image-2 · OpenAI API key".
+4. Claude then asks for a picture. It runs `vibe models image --model gpt-image-2 --prompt "…"` in its shell. The
+   gateway sends the prompt to the OpenAI key's image endpoint, the command saves the image as a file and prints its
+   path, and Claude shows it with a `file://` link (§7.3). Models → Tools records "gpt-image-2 · OpenAI API key" as the last image run.
 5. Next turn the user switches Vibey to a relay Source that declares itself `openai` but refuses web search with
    `400 Unsupported tool type: web_search`. The gateway records that refusal for the relay (§3.2) and answers the
    pinned request `pin_unavailable` with the reason. Vibey's loop re-resolves the hop, which now says the relay does
@@ -58,13 +65,14 @@ The user has an Anthropic API key, an xAI API key and an OpenAI API key, and has
 
 ## 2. Concepts
 
-- **One user-facing tool per capability.** `web_search`, `x_search` and `image_generate`.
+- **One user-facing tool per capability.** `web_search`, `x_search` and `web_fetch` for Vibey; image generation is
+  the `vibe models image` command for every Agent, switched by the `image_generate` setting (§7).
 - **Two execution modes for the search tools, one name and schema.**
   - **Native:** the provider's hosted declaration on the wire. The provider runs the search inside the model call.
   - **Proxy:** a function with the canonical schema. Vibey's tool runtime asks the gateway's executor to run it on
     another Source (§6).
-- **`image_generate` has one mode: direct.** It is always a function, and the gateway calls an image endpoint. The
-  model chooses the image model through the `model` argument (§7).
+- **Image generation has one mode: direct.** The gateway calls an image endpoint for one standalone request. The
+  caller chooses the image model with `--model` (§7).
 - **The canonical search schemas are the providers' trained interface.**
   - `web_search` is `{"query": string}`, and only that. Anthropic's `server_tool_use.input` is exactly `{query}`.
     OpenAI's and xAI's `web_search_call.action` carries `query` for `type: "search"`.
@@ -139,7 +147,7 @@ The evidence store, its record and its owner are the capability model's §3. v2 
   `web_search_tool_result` whose `content` is a result list, not the error object
   (`web_search_tool_result_error`), which arrives under the same block type. The block type is web search's own,
   so the `server_tool_use` that precedes it is not read. A proxy executor call is itself a native call on the executor Source, so it writes the
-  same record for the executor's (Source, model). A successful `image_generate` writes it for (Source, image model).
+  same record for the executor's (Source, model). A successful `generate_image` call writes it for (Source, image model).
   - **Where the gateway sees it.** The served-stream observer (`ProtocolSSEState` / `ProtocolFactProjector`) keeps
     only bounded scalar projections today, and no item types. It gains projection paths: Responses
     `response.output_item.done` → `item.type`, `item.name`, `item.status`, and the buffered `output[*].type` and
@@ -310,13 +318,13 @@ The evidence store, its record and its owner are the capability model's §3. v2 
 
   `replay` is `assumed` when `native` is, the protocol replays natively (`anthropic`, `openai_responses`), and no
   current negative `replay` evidence exists.
-- **`image_generate`** gets `{models: [{source_id, model_id, description, params, size_forms}], default: {source_id,
-  model_id}}` (the endpoint kind and price stay gateway-side): every image model the user's Sources make available (§7.2), in the order the enum uses. The entry is
-  absent when the tool is off or no image model is available, so `models` is never empty and `default` never null.
+- **`image_generate` has no entry** (amended 2026-12-19). A hop's `hosted_tools` carries only the search and fetch
+  tools; the image inventory (models, `params`, `size_forms`, default) is read live by each standalone
+  `generate_image` call (§7.2) and is never frozen into a turn.
 - **What goes away:** `mode` (Vibey decides), `executor` (the gateway resolves the chain per call), and every
   dependence on positive evidence.
 - **The turn freezes the tool list.** A turn's first resolution fixes which tools the turn declares, one name per
-  tool whatever the mode, and the `image_generate` enum. Later hops of the turn change only `native` and `replay`.
+  tool whatever the mode. Later hops of the turn change only `native` and `replay`.
   A mid-turn tool-list change would break the cached prompt prefix and the model's view of its tools.
 
 ### 3.5 Pinning, refusal and re-render
@@ -449,7 +457,7 @@ example, “Native search was interrupted; switched to Exa (free).” /
 
 ### 4.1 Request building
 
-| Protocol | Native declaration (`native: assumed`) | Function (otherwise, and always for `image_generate`) |
+| Protocol | Native declaration (`native: assumed`) | Function (otherwise) |
 | --- | --- | --- |
 | `openai_responses` (OpenAI, xAI) | `{"type": "web_search"}`, `{"type": "x_search"}`, plus the overlay entry's `include` values. OpenAI's web search requires `include: ["web_search_call.action.sources"]`, merged with Vibey's existing `reasoning.encrypted_content`. | `{"type": "function", "name": <tool>, "parameters": <canonical>}` |
 | `anthropic` | `{"type": "web_search_20250305", "name": "web_search", "max_uses": 5}` | `{"name": <tool>, "input_schema": <canonical>}` |
@@ -460,7 +468,7 @@ example, “Native search was interrupted; switched to Exa (free).” /
   the same-named function. It never declares a hosted image tool.
 - Nothing forces a tool: `ModelRequest.tool_choice` and `forced_tool` existed only for probes and go (§11).
 - Its four local tools are unchanged (C-7).
-- Proxied search and fetch calls from one response run concurrently in the tool runtime; `image_generate` remains exclusive because it writes media.
+- Proxied search and fetch calls from one response run concurrently in the tool runtime.
 
 ### 4.2 Parsing: the C-1 blocks
 
@@ -486,8 +494,8 @@ never dropped.
   never empty. No replay authorization is stored; replay is decided at every request (§5).
 - **`HostedRecord`** (per call): `status` (`completed` / `failed` / `incomplete` / `pending`); `error` exactly when
   `failed` or `incomplete`, bounded and redacted, with a stable `error_code` when Avibe wrote it (#2589);
-  `sources[]` (`url` required; `title`, `snippet`, `page_age` optional); `images[]` only on an `image_generate`
-  result (§7.3).
+  `sources[]` (`url` required; `title`, `snippet`, `page_age` optional); `images[]` only on a historical
+  `image_generate` result (§7.3).
 - **`AssistantMessage.hosted_summary`** (per response, present exactly when the message has hosted blocks):
   `cost` (`{basis, usd}` with `basis` `reported` or `list`, or `included` with no `usd`; absent when unknown),
   `counts` (provider counters by name, each at most 2^53 - 1), `cited_sources[]` (the xAI X-search `url_citation`s).
@@ -497,7 +505,7 @@ never dropped.
 - **`TextBlock.citations`** (optional): `[{url, title?, cited_text?, start?, end?}]`, presentation only, never
   replayed, materialized at delivery by `core/citations.py`.
 - **`ToolResultMessage.hosted`** (optional): `{record, execution?, action?}` for a proxied search call and for every
-  `image_generate` call.
+  historical `image_generate` call (new turns write none; rows already stored still decode and render).
   - `execution` (`executor_origin`, `executor_source_id`, `executor_billing`, `cost?`) is present exactly when an
     executor or image endpoint ran. Its `mode` is `proxy` for a search executor and `direct` for an image endpoint.
     `executor_source_id`, `executor_billing` and `cost` are the attempt whose response the record came from;
@@ -641,7 +649,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
   `tool_not_enabled`. Nothing runs. The gateway answers `turn_not_live` before it validates the body, and
   `tool_not_enabled` after. v1's `executor_not_bound` is retired with the binding.
 - **The frozen tool set lives on the turn.** The turn's first resolution writes its tool set, each search tool's
-  effective executor order, and the `image_generate` enum, once to the turn trace (`hosted_tools`, replacing the
+  effective executor order, once to the turn trace (`hosted_tools`, replacing the
   write-once `hosted_executors`). The endpoint authorizes every call against it, and a settings or Source-order change
   applies from the next turn, as every runtime config change does.
 - **The turn still owns the call.** The endpoint stays authorized by the live named turn (#2586's `x-avibe-turn-id`
@@ -720,7 +728,7 @@ These rules are C-1 rows in `cross-provider.md` and per-protocol rows in `conver
 - **Cost.** One lightweight-model call plus the tool fee (xAI about $0.01 per call; Anthropic $0.01 per search plus
   tokens), valued by the one pricing owner and shown on the card.
 
-## 7. Image generation: `image_generate`
+## 7. Image generation: `vibe models image`
 
 ### 7.1 No caller gets an image tool it did not declare
 
@@ -728,82 +736,56 @@ Unchanged from v1 §7.1: the engine runs with `disable-image-generation: passthr
 back for any caller (Codex CLI included), and the gateway regression (MH-HOSTED-GATEWAY-001) and the once-per-release
 E2E stay.
 
-### 7.2 The tool
+### 7.2 The command (amended 2026-12-19)
 
-- **One function tool**, declared on every protocol when enabled:
+Vibey's native `image_generate` tool is retired. Image generation is `vibe models image` (`docs/CLI.md`), available to
+every Agent backend and to Vibey through its shell, and it runs as one standalone, metered Model Hub RPC,
+`generate_image`: no turn, gateway token or chat route is needed, and nothing is frozen into a turn.
 
-  ```json
-  {"name": "image_generate",
-   "parameters": {"type": "object", "required": ["prompt"], "properties": {
-     "model": {"type": "string", "description": "Optional. Omit to use the default (gpt-image-2). Run `vibe models list --type image` to list available image model IDs."},
-     "prompt": {"type": "string"},
-     "size": {"type": "string", "description": "e.g. 1024x1024, 1536x1024; or an aspect ratio such as 16:9"},
-     "images": {"type": "array", "items": {"type": "string"}, "maxItems": 4, "description": "paths of reference images to edit"},
-     "n": {"type": "integer", "minimum": 1, "maximum": 4}}}}
-  ```
+- **The settings stay.** `model_hub.hosted_tools.image_generate` (§3.3) is the on/off switch and the saved default of
+  Settings › Models › Tools; the card there names the `vibe models image` command. When it is off, the RPC answers
+  409 `tool_not_enabled`.
+- **The inventory is live.** Each call reads the current choices: Settings → Models → Tools, `vibe models list --type
+  image` and the call use the same list. A Source must actually list the non-retired ID. Refresh its inventory if an
+  expected model is absent. Match GPT Image, Gemini Image, Imagen and Grok Imagine Image families, or an exact cached
+  models.dev match declaring image **output**. Known models keep their metadata. Siblings inherit wire parameters but
+  not pricing. Current refusals remove a pair. The saved Source/model wins, otherwise the same model on another
+  Source, then the first available model in Vibey's Source order (catalog entries first). The rest follow by ID.
+  Omission, null or an empty model uses the default. An explicit ID never falls back to a different model. An exact
+  API-key inventory ID, including a relay alias, is also accepted when it is not in the advertised list.
+- **Common parameters only.** `prompt`, `size` (a size or an aspect ratio, mapped per endpoint), `images` (reference
+  images for an edit, up to 8) and `n` (1 to 4), plus provider options (CLI.md). The overlay's `params` say which of
+  `size`, `images` and `n` each model takes, and `size_forms` which forms of `size` it accepts (`pixels`, `ratio`, or
+  both); the gateway maps the given form to the endpoint's parameter. A call that passes an argument the chosen model
+  does not take returns a `failed` record naming the argument and the models that take it, before anything runs:
+  silently dropping `images` would turn an edit into an unrelated generation.
+- **Avibe-written failures carry stable codes** (#2589, `HOSTED_ERROR_CODES`): `image_param_unsupported` for an
+  argument the model does not take, and `image_model_unavailable` when the named model is not available (a 409 for a
+  model outside the live inventory). The CLI prints the code.
+- **No model, no call.** With no image model available, the RPC answers `image_model_unavailable` and the Tools card
+  says what to add (§8).
 
-  - **The default and the full list** (2026-12-17). Settings → Models → Tools and the gateway use the same
-    choices. A Source must actually list the non-retired ID. Refresh its inventory if an expected model is absent.
-    Match GPT Image, Gemini Image, Imagen and Grok Imagine Image families, or an exact cached models.dev match
-    declaring image **output**. Known models keep their metadata. Siblings inherit wire parameters but not pricing.
-    Current refusals remove a pair. The saved Source/model wins, otherwise the same model on another Source,
-    then the first available model in Vibey's Source order (catalog entries first). The rest follow by ID.
-    A turn freezes these choices; the prompt names only the default, and `vibe models list --type image` lists the rest. Omission, null or an empty model
-    uses the default. An explicit ID never falls back to a different model.
-  - **Common parameters only.** `prompt`, `size` (a size or an aspect ratio, mapped per endpoint), `images`
-    (reference images for an edit) and `n`. The overlay's `params` say which of `size`, `images` and `n` each model
-    takes, and `size_forms` which forms of `size` it accepts (`pixels`, `ratio`, or both); the gateway maps the given
-    form to the endpoint's parameter. A `size` in a form the model does not accept is an unsupported argument. A call that passes one the chosen model does not take returns a `failed` record naming the argument and
-    the models that take it, before anything runs: silently dropping `images` would turn an edit into an unrelated
-    generation. Vibey's tool runtime refuses it before the call, from the turn's frozen `params`, so a bad call costs
-    nothing; the gateway validates again as the execution boundary.
-  - **Avibe-written failures carry stable codes** (#2589, `HOSTED_ERROR_CODES`): `image_param_unsupported` for an
-    argument the model does not take, and `image_model_unavailable` when the named model is no longer available
-    mid-turn. The UI adds copy for each.
-  - **No tool without a model.** With no image model available, `image_generate` is not declared at all, and the
-    Tools card says what to add (§8).
-- **The default** is `model_hub.hosted_tools.image_generate.default_model` (§3.3), else the first available model in
-  catalog order.
+### 7.3 Files
 
-### 7.3 Files and a text path record
-
-Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer now the direct call:
-- **The model is not given the image.** The gateway returns the bytes to Vibey's tool runtime over the local hop;
-  Vibey saves them through the session media sink, the only writer of session media, and builds the `HostedRecord`
-  with `images[]` path records. The bytes are never in a transcript.
-- **The model gets a text path record and decides what to attach** (amended 2026-12-18, owner decision):
-  the tool result carries the path, model, size, mode, cost, and an explicit `file://` URI, e.g.
-  `Image saved: /…/image-3f2a.jpeg (1536×1024, image/jpeg, …)` followed by
-  `Not sent automatically; to show it, include ![caption](file:///…/image-3f2a.jpeg) in your reply.`
-  It opens the file with `read` if it wants to look. A request asks the endpoint for JPEG where the model allows it,
-  so a file fits `read`'s inline image cap; a file still over it gets a record saying `read` cannot open it.
-- **Media registration and the sweep** (#2588) are unchanged: the committed tool-result row registers each image it
-  names, and Vibey's first recovery pass removes unregistered content-addressed files older than 24 hours.
-- **Explicit reply attachment, not auto-append.** The Workbench tool card still previews each generated image inline
-  from the committed tool row, but Vibey does **not** automatically append generated images to the final reply or emit
-  orphan image messages: the Agent chooses which images (if any, and after any renaming/compositing) to include using
-  standard Send files Markdown (`![caption](file://...)`), which renders inline on Web and uploads as an attachment on
-  IM. A textless stop after `image_generate` follows the ordinary empty-reply path instead of fabricating a reply.
-- **History and replay never contain base64.** An `image_generate` call is an ordinary tool call and result, so it
-  replays as one to every target.
+- **The command writes the files, not Vibey.** The gateway returns the bytes to the CLI over the local hop; the CLI
+  decodes every image before it writes any, saves them atomically (default: `state/media/generated-images/` under the
+  Avibe home, or `--out`), and prints each absolute path with its type and size. The bytes are never in a transcript.
+- **The Agent decides what to show.** Nothing is sent automatically: the Agent opens a file with its own file tools
+  if it wants to look, and shows an image with standard Send files Markdown (`![caption](file://...)`), which renders
+  inline on Web and uploads as an attachment on IM.
+- **History stays readable.** A turn written by an earlier version holds an ordinary `image_generate` tool call and a
+  result with its `images[]` path records. Those rows still decode, replay to every target as ordinary tool calls and
+  results, and render as image cards in the Workbench; their images stay registered as session media and the
+  media sweep (#2588) is unchanged. History and replay never contain base64.
 
 ### 7.4 Direct execution
 
 - **Never through a chat model.** Vibey never declares a hosted image tool on a chat request; v1's native
   `image_generation` declaration, its partial images and its 32 MiB line cap are removed (§11).
-- **Endpoint:** the same executor endpoint, `POST {base_url}/hosted-tools/image_generate`, with `{"arguments":
-  {model?, prompt, size?, images?, n?}}`. Vibey reads each reference image itself, exactly as `read` resolves a path
-  (relative to the session's cwd, under the same file permissions) and with its checks (a supported image type,
-  within `read`'s inline limit), and sends the bytes base64 in `images`. A path the agent could not `read` is
-  refused before any call, with a `failed` record whose error names the path.
-- **One bounded engine call.** The engine normally serves `/v1/images/generations`, or
-  `/v1/images/edits` when the call carries reference images, as a buffered JSON call (`EngineClient`'s
-  `openai_images` request protocol, with its own `stream_wire` taxonomy for the outcome and usage). The overlay
-  entry's `request` holds the fixed fields the model needs (JPEG at quality 90 for GPT Image, so a file fits `read`'s
-  inline cap; base64 results for Gemini), and the call adds `prompt`, `n`, `size` in pixels or `aspect_ratio` for a
-  ratio, and each reference image as a `data:` URL. An API-key Source's engine entry registers its vendor's image
-  models, and an OpenAI-compatible entry flags each with the engine's per-model `image: true`, without which the
-  engine's images handler refuses a non-GPT-Image name.
+- **Entry point:** the internal Model Hub RPC `generate_image` with `{"arguments": {model?, prompt, size?, images?, n?,
+  options?}}`, called by `vibe models image`; `images` are base64 strings the CLI read from the paths given. It is not
+  the executor endpoint `POST {base_url}/hosted-tools/{tool}`, which now serves only the search and fetch tools: a turn's
+  frozen tool set never contains `image_generate`, so a call naming it is refused. The answer is `{record, execution, images, generation?}`.
 - **Routing contract** (CPA `d2eeed23`, `tests/e2e/test_model_hub_images.py`):
   - On the Google protocol, Gemini image models use the Source's existing `gemini-api-key` registration and
     CPA's native `generateContent` route for generation and edits. The images handler needs catalog image-output
@@ -826,24 +808,22 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
     tokens, and no refusal. Its cost reads as `included`, as for every monthly Source. The subscription path
     ignored `output_format`, `output_compression` and `size`: it answered with a PNG at 1254×1254 and `quality: low`.
     The result reader takes any supported image type, and the size an answer reports is the size recorded.
-- **Authorization.** A disabled or absent tool returns 409. For an enabled tool the gateway accepts an advertised
-  choice or an exact API-key inventory ID, including a relay alias (prompt only for unknown capabilities).
-  It checks the frozen inventory, then the current Source identity, listing, and refusal evidence again at dispatch.
-  An unlisted or unavailable ID returns `image_model_unavailable` with alternatives. A 404 for an unknown alias
-  is not evidence against other models.
-- **Bounds.** The endpoint's 1 MiB request bound becomes per tool: `image_generate` allows its reference images,
-  at most 4, each within `read`'s inline limit, plus 1 MiB; the size check stays before parsing and the JSON parse
+- **Authorization.** A disabled setting returns 409 `tool_not_enabled`. When it is on, the gateway accepts an
+  advertised choice or an exact API-key inventory ID, including a relay alias (prompt only for unknown capabilities).
+  It reads the live inventory, then checks the current Source identity, listing, and refusal evidence again at
+  dispatch. An unlisted or unavailable ID returns `image_model_unavailable` with alternatives. A 404 for an unknown
+  alias is not evidence against other models.
+- **Bounds.** The request bound is the reference images, at most 8, each within the inline image limit, plus 1 MiB; the size check stays before parsing and the JSON parse
   stays off the loop. `n` is at most 4, and decoded bytes are capped per image and per call as the executor caps
   them today; a buffered response with several base64 images is parsed and size-checked off the loop.
 - **No idle cut for a buffered call.** The engine client's 120 s socket-read bound applies only to streamed calls on
-  the measured Sources, so a buffered images call longer than 120 s is not cut; the tool's call deadline bounds it.
+  the measured Sources, so a buffered images call longer than 120 s is not cut; the call's deadline bounds it.
   If an images path ever streams partial images, those partials must keep feeding the idle bound.
 - **No silent fallback.** A failed call returns a `failed` record whose error points to the list of alternatives
-  ("<reason>. Run `vibe models list --type image` to list the available image model IDs."). The model may call
-  again with another model; the gateway never switches on its own. The schema never enumerates models, whatever
-  the inventory: its `model` description is constant-size, so a large or relay-discovered inventory costs no
-  prompt tokens.
-- **The result names the model used**, in `ProxyExecution` and in the path record.
+  ("<reason>. Run `vibe models list --type image` to list the available image model IDs."). The caller may run the
+  command again with another model; the gateway never switches on its own. Nothing enumerates models in a prompt, so
+  a large or relay-discovered inventory costs no prompt tokens.
+- **The result names the model used**, in `execution` and in the CLI's `model_id`.
 
 ## 8. User interface
 
@@ -887,7 +867,7 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
   automatic" (a `null` PUT). The price shows per row because it depends on who runs the search. A move
   rearranges the shown executors within the saved order: an id the saved order names but the read does not show (a
   refused or absent Source) keeps its place, and a shown executor the order lacks follows it.
-- **The image card** lists the available image models with their one-line descriptions and a per-image price
+- **The image card** (its badge reads `vibe models image`, the command every Agent uses, not a tool name; amended 2026-12-19) lists the available image models with their one-line descriptions and a per-image price
   (owner-approved mockup): the vendor's unqualified list price where it has one (Grok Imagine "$0.02"; a price for
   one size or quality is not shown as every image's); an estimate from token
   pricing, marked "≈", where the image's tokens are known: the pricing module values the overlay's
@@ -932,8 +912,9 @@ detail (time, basis, HTTP status and code) is content, not only a place for an a
 
 Unchanged: the tool card (query, mode "native · xAI API key" or "via Anthropic API key · claude-haiku-5-5", cost
 when metered, sources, failure reason); citations through the existing citation contract; the IM one-liner
-`🔎 Web search "query" · native (xAI) · 6 sources · $0.01`. The image card shows the prompt, the image, the model
-used and the cost; IM attaches the file.
+`🔎 Web search "query" · native (xAI) · 6 sources · $0.01`. The Workbench still renders a stored `image_generate`
+result as an image card (the prompt, the image, the model used and the cost); new images come from `vibe models image` and
+appear as the Agent's shell output and any `file://` link it sends.
 
 Delivery suppression does not degrade these records: a background Session's tool trace retains the same
 `content.hosted` payload as a foreground Session. Native cards retain `response_id` and the mirror's
@@ -990,26 +971,25 @@ under the freeze protocol (`model-hub-contracts/README.md`).
 - A new `HostedToolBlock` has `tool` `web_search` | `x_search`, and known-tool rows are read strictly. Stored
   unrecognized tools, including rc-era `image_generation`, load as portable text rather than native blocks (§4.2, §15).
 - `ToolResultMessage.hosted` keeps `{record, execution?, action?}`. `record.images[]` and `action: generate` occur
-  only for `image_generate`; `generate` gains the `model` used, with `prompt` required for a `completed` record.
+  only for historical `image_generate` rows (amended 2026-12-19: new turns write none); `generate` gains the `model` used, with `prompt` required for a `completed` record.
 - `ProxyExecution` becomes the result's `execution` with `mode: "proxy" | "direct"` (direct for an image endpoint)
   and `failed_attempts[]` (`{source_id, billing, cost?}`) for the earlier billable attempts of a search chain. `core/hosted_activity` maps `direct` beside `proxy` for the
   tool card and the IM line.
 - `HOSTED_ERROR_CODES` gains `image_param_unsupported` and `image_model_unavailable` (§7.2), with UI copy for each.
-- The conversion rows drop native image replay; an `image_generate` call is an ordinary tool call everywhere.
+- The conversion rows drop native image replay; a stored `image_generate` call is an ordinary tool call everywhere.
 
 ### 10.2 C-6 (`agent-core-contracts/model-hub-consumer.md`, both `hop-resolution.schema.json` copies)
 
 - `HopResolution.hosted_tools` entries become `{native: "assumed" | "unsupported", declaration?, include?, replay:
-  "assumed" | "unsupported"}` for search tools (§3.4), and `image_generate: {models[{source_id, model_id,
-  description, params, size_forms}], default}`; `mode` and
+  "assumed" | "unsupported"}` for search tools (§3.4), and, until 2026-12-19, `image_generate: {models[{source_id,
+  model_id, description, params, size_forms}], default}` (retired: image calls are standalone, §7); `mode` and
   `executor` are removed. `declaration` and `include` are present exactly when `native` is `assumed`.
 - Admission of a pinned request reads negative evidence only, through the hop's own facts (`hosted_tool_facts`): a
   declared native tool needs `native` assumed and the overlay's declaration type; a replayed item needs `replay`
   assumed, which a current `call` refusal withdraws as well as a `replay` one.
 - The `pin_unavailable` envelope gains `reason` (§3.5).
 - The executor body is `{"arguments"}` only; the gateway resolves the chain from the live turn (§6). The endpoint
-  keeps turn ownership; it authorizes each call against the turn's frozen tool set and, for `image_generate`, its
-  enum. Errors are 409 `turn_not_live` and `tool_not_enabled`; `executor_not_bound` is retired.
+  keeps turn ownership; it authorizes each call against the turn's frozen tool set. Errors are 409 `turn_not_live` and `tool_not_enabled`; `executor_not_bound` is retired.
 
 ### 10.3 Model Hub contracts
 
@@ -1064,7 +1044,7 @@ phase D's display work; that PR adds the codes' en and zh copy in `vibe/i18n` an
 | **B1** Signal, refusal, executor chain | gateway | the observer's projection paths and the positive write at settlement (§3.2); `pin_unavailable.reason` and admission on negative evidence only; `HopResolution.hosted_tools` v2 from A1's facts, frozen in the turn trace with the executor order and the image enum; the executor chain (§6) with `{arguments}` bodies, `turn_not_live` / `tool_not_enabled`, failover, one deadline, `failed_attempts`, and the executor-model refusal; the C-6 text (§10.2); gateway removals (§11) | A1 |
 | **C1** Declarations and re-render | Vibey | declarations from facts and the turn freeze; the 409 matched on `type` and `code`; `pin_unavailable` surfaced to the loop and re-resolve with its bounds; the decrypt refusal; the in-flight rule; the C-1 changes of §10.1 (`execution.mode`, `failed_attempts`, `generate.model`, the two image error codes with en and zh copy); the localized context-load error for a row that no longer validates; Vibey removals (§11) | B1's HopResolution and executor body: developed on B1's branch and merged together with it |
 | **B2** Image endpoints | gateway | the engine images invoke path, `stream_wire`'s images taxonomy, the per-model `image` flag, the image narrow rule (upstream refusals only), request and response bounds, enum authorization; one hermetic engine E2E per image path; the overlay `image_models` entries for the paths that pass | A1, B1 |
-| **C2** `image_generate` | Vibey | the tool with the enum and `params` / `size_forms` validation before the call, reference images read as `read` reads them, the path record from record, action and execution | C1, B2 |
+| **C2** `image_generate` | Vibey | the tool with the enum and `params` / `size_forms` validation before the call, reference images read as `read` reads them, the path record from record, action and execution. **Retired 2026-12-19:** replaced by `vibe models image` (§7) | C1, B2 |
 | **D1** Tools tab and chips | UI | the grouped Tools tab, status lines per aspect with their clears, Advanced (executor order, clears), the per-field PUT, Source chips with clears and precedence, the picker's refused-effort note; removals (§11 UI, i18n); the Tools-tab and chip frames in `avibe-docs/design.pen` through Pencil (the Pencil MCP must be connected on that host) | A1's read and endpoints; B1 for live positive records |
 | **D2** Image card and direct calls | UI | the image card (models, prices, default, Advanced clears), `core/hosted_activity`'s cost total and the `direct` mode on the card and the IM line | C2, B2 |
 | **E** Public docs | foundation | what each tool does, default-on, where content goes, cost (§9) | D1, D2 |
@@ -1085,7 +1065,7 @@ phase D's display work; that PR adds the codes' en and zh copy in `vibe/i18n` an
    origin, with `replay` assumed now.
 7. A proxied search tries executors in the user's order, then Vibey's Source order, each on its vendor's
    lightweight model, and fails over on failover-class failures and narrow refusals only.
-8. `image_generate` runs on exactly the model the call names; a failure names the alternatives and never switches
+8. `vibe models image` runs on exactly the model the call names; a failure names the alternatives and never switches
    model. The result names the model, and no image byte enters model context or history.
 9. Every hosted call, native or proxy, yields exactly one canonical record, rendered the same way on the card, in
    citations and on IM.
@@ -1106,10 +1086,10 @@ and no real credentials.
 | Gateway refusal | real gateway + loopback fake engine | a pinned native request refused with `Unsupported tool type` answers 409 with `reason`, and the evidence is written first; admission refuses a declared tool with current negative evidence; a refusal whose evidence write fails still refuses the next native declaration; an Anthropic `web_search_tool_result_error` writes no positive record |
 | Re-render | Vibey loop with a stub gateway | re-resolve after `hosted_unsupported` resends with the function, other native content still pinned; the per-key and per-turn bounds; same facts go portable; an in-flight continuation whose tool turned proxy uses the in-place form; a decrypt 400 on an unpinned request re-renders once without that identity's opaque payloads; a `pause_turn` continuation's `pin_unavailable` still ends `interrupted` |
 | Executor chain | gateway endpoint, stub providers | order from `executor_order` then Source order; failover on 5xx and on a narrow refusal; a mid-stream failure moves on and is metered; a response that never ran the tool ends the chain; a candidate removed during the chain is skipped; `model_not_found` moves on; no candidate gives a `failed` record naming the fix; metering on the executor Source; a hub-connected Claude subscription is a candidate like any hub subscription, a `native_cli` one never is |
-| Images | gateway endpoint + Vibey tool runtime, stub endpoints | a model outside the turn's enum is refused; generations and edits per kind; a buffered call over 120 s is not cut; reference images within the per-tool request bound; JPEG requested where allowed; a failure names the alternatives and no other model is called; bytes saved once through the media sink; the path record; no base64 in history |
+| Images | gateway `generate_image` RPC + CLI, stub endpoints | a model outside the live inventory is refused; generations and edits per kind; a buffered call over 120 s is not cut; reference images within the per-tool request bound; JPEG requested where allowed; a failure names the alternatives and no other model is called; bytes saved once through the media sink; the path record; no base64 in history |
 | Parsing and replay | adapters and transforms | v1's mapping and replay cases minus native images; an injected `image_generation_call` is ignored like any undeclared item, without decoding |
 | UI | Tools tab, Source chips, tool card | default on; status lines appear only after use; "清除" and "全部清除" on refusals call the clear endpoint; executor order up/down and reset; image models and default; chips without actions; no probe UI |
-| E2E, once per release | real engine + stub upstream | a native web search, a proxied X search, and one `image_generate` per shipped image kind through the shipped engine |
+| E2E, once per release | real engine + stub upstream | a native web search, a proxied X search, and one `generate_image` call per shipped image kind through the shipped engine |
 
 ## 15. Known by design
 

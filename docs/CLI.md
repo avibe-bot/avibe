@@ -919,7 +919,7 @@ and engine status, plus `image` to generate and edit images. Everything except
 | `vibe models image` | Generates or edits images and saves them locally |
 | `vibe models sources` | Sources, their health, and per-model issues |
 | `vibe models routes` | A backend's source order and routing chains |
-| `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` settings and status |
+| `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` (the setting behind `vibe models image`) settings and status |
 | `vibe models quota` | Subscription quota windows |
 | `vibe models usage` | Token usage and API-equivalent USD cost |
 | `vibe models status` | Engine and runtime status, and recent events |
@@ -927,7 +927,7 @@ and engine status, plus `image` to generate and edit images. Everything except
 ```bash
 vibe models list                       # chat models and their reasoning efforts, for the default (vibey) backend
 vibe models list --agent my-agent      # what one Agent can use (or --backend codex)
-vibe models list --type image          # image-generation models, for `vibe models image --model` and the image_generate tool
+vibe models list --type image          # image-generation models, for `vibe models image --model`
 vibe models list --type image --model gpt-image-2
 ```
 
@@ -935,7 +935,7 @@ vibe models list --type image --model gpt-image-2
 (`--agent`, `--backend`, `--provider`, `--model`, and the same pagination). It is
 the menu the Web model picker shows, not a list of every model a provider has.
 
-`--type image` lists the image models `vibe models image` and the `image_generate` tool can use. Each
+`--type image` lists the image models `vibe models image` can use. Each
 row has its `model_id`, `source_id` and `source_name`, `is_default`, the optional
 `params` (`size`, `images`, `n`) and `size_forms` (`pixels`, `ratio`) it takes
 (`null` when an older Model Hub does not report them), `price` (a unit price and
@@ -944,22 +944,22 @@ more than the ID. A row for a model family with well-known provider options also
 has `example_options`, the option names worth trying with `vibe models image
 --option` (for example `quality` and `background` for OpenAI models). It is a
 hint, not a validated list: it never blocks a call, and other options may work.
-The top level adds `enabled` (whether the tool is on),
+The top level adds `enabled` (whether image generation is on),
 `default` (the model a call without `model` uses now), and `configured_default`
 (the saved choice, with `available: false` when it no longer resolves). The
 filters are `--model` and pagination: `--agent`, `--backend`, and `--provider`
 are chat-only and refused with `--type image`. An image page defaults to 100
-rows instead of 20. Pass a listed `model_id` as `--model` (or as
-`image_generate`'s optional `model`); the tool's own description does not list
-models.
+rows instead of 20. Pass a listed `model_id` as `--model` of `vibe models image`.
 
 #### `vibe models image`
 
 Generates an image from a prompt, or edits reference images, through a Model Hub
 image model. It runs one image request directly, without an Agent turn, and
-saves the result on this machine. It uses the same model inventory, metering and
-`image_generate` on/off setting as the Vibey tool: when the tool is disabled in
-Model Hub settings, the command fails with `tool_not_enabled`.
+saves the result on this machine. Every Agent reaches image generation through
+this command; Vibey no longer has a separate image tool. It uses the Model Hub's
+image model inventory, metering and the `image_generate` on/off setting (Settings
+› Models › Tools): when image generation is turned off there, the command fails
+with `tool_not_enabled`.
 
 | Flag | Meaning |
 | --- | --- |

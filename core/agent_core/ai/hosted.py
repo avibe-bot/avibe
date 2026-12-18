@@ -135,29 +135,6 @@ def responses_hosted_block(
     )
 
 
-def generate_action(item: Mapping[str, Any]) -> HostedAction:
-    """An ``image_generate`` call as it ran: the image model, the prompt the endpoint rendered (its revision of the
-    model's), and the output's resolved size and quality, which pricing reads (§7.3). ``item`` is the executor's
-    ``generation`` facts."""
-
-    return HostedAction(
-        "generate",
-        prompt=_text(item.get("revised_prompt")),
-        size=_text(item.get("size")),
-        quality=_text(item.get("quality")),
-        model=_text(item.get("model")),
-    )
-
-
-def image_dimensions(size: Any) -> tuple[int | None, int | None]:
-    """An output's ``WIDTHxHEIGHT`` size as two numbers, or nothing for ``auto`` or a size that is not one."""
-
-    width, separator, height = str(size or "").partition("x")
-    if separator and width.isdigit() and height.isdigit() and int(width) > 0 and int(height) > 0:
-        return int(width), int(height)
-    return None, None
-
-
 def _web_search_action(item: Mapping[str, Any]) -> tuple[HostedAction, tuple[HostedSource, ...]]:
     action = item.get("action")
     action = action if isinstance(action, Mapping) else {}

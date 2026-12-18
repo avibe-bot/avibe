@@ -306,7 +306,7 @@ def candidate_prefix(
     context = instructions.project_context(files, components=rendered)
     names = [tool.spec.name for tool in tools]
     system = system_prompt(names, join_prompt_blocks(blocks), builtin_agent=builtin_agent, rg=rg, project_context=context)
-    hosted_names = {*endpoint.hosted_tools, "image_generate"}
+    hosted_names = endpoint.hosted_tools
     specs = tuple(tool.spec for tool in tools)
     hosted = hosted_declarations(endpoint)
     components = [
@@ -414,6 +414,10 @@ class SnapshotStore:
                 _text(tool.description)
                 if not isinstance(tool.input_schema, dict):
                     raise ValueError("invalid tool schema")
+                # An old warm prefix would otherwise keep advertising this retired
+                # function until the tier-2 deadline, even without an executor.
+                if tool.name == "image_generate":
+                    return None
                 tools.append(tool)
             if len({item.name for item in tools}) != len(tools):
                 raise ValueError("duplicate tool")

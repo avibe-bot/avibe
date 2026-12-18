@@ -495,6 +495,23 @@ describe('ToolsTab image card', () => {
     return onSave;
   };
 
+  it('MH-HOSTED-UI-012: the image card names the `vibe models image` command, not a Vibey tool, and every Agent', () => {
+    renderImage({ models, effective_default: { source_id: RELAY.id, model_id: 'gpt-image-2' } });
+
+    const imageCard = card('Image generation');
+    expect(within(imageCard).getByText('vibe models image').tagName).toBe('CODE');
+    expect(within(imageCard).queryByText('image_generate')).toBeNull();
+    within(imageCard).getByText('Agents generate or edit images through Model Hub, saved as files.');
+    within(imageCard).getByText('Used when no model is named. Agents can also call any listed image model by its exact ID.');
+  });
+
+  it('MH-HOSTED-UI-012: the other tools keep their own names on the badge', () => {
+    renderTab({ tools: [search('web_search'), search('x_search')] });
+
+    expect(within(card('Web search')).getByText('web_search').tagName).toBe('CODE');
+    expect(within(card('X search')).getByText('x_search').tagName).toBe('CODE');
+  });
+
   it('MH-HOSTED-UI-022: lists each offered model with its Source and per-image price, and marks the default in use', async () => {
     const user = userEvent.setup();
     renderImage({ models, effective_default: { source_id: RELAY.id, model_id: 'gpt-image-2' } }, 'zh');

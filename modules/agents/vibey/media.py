@@ -7,8 +7,8 @@ content-addressed file ``<state>/agent_core/media/<sha256>.<ext>`` and registere
 there, so a later edit or deletion of the original file cannot change what a
 transcript replays. Loading re-checks the digest.
 
-A generated image is saved to the same root before the row that names it
-commits, and that row registers it (``storage.agent_transcript``). A file no row
+Historical generated images share this root. The row that names each image
+registers it (``storage.agent_transcript``). A file no row
 registers is left by an interruption in between; ``sweep`` removes it once it is
 older than any Turn holds a save it has not committed (``vibey-hosted-tools.md``
 §7.3).
@@ -17,8 +17,6 @@ older than any Turn holds a save it has not committed (``vibey-hosted-tools.md``
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import hashlib
 import os
 import re
@@ -33,8 +31,7 @@ from sqlalchemy.engine import Engine
 
 from config.atomic_io import write_atomic
 from core.live_database_files import read_non_database_bytes, require_non_database_file
-from core.agent_core.messages import IMAGE_MIME_TYPES, HostedImage, ImageBlock
-from core.agent_core.tools.read import detect_supported_image_mime_type
+from core.agent_core.messages import IMAGE_MIME_TYPES, ImageBlock
 from storage import media_service
 from storage.models import agent_sessions, media_objects
 
@@ -56,7 +53,7 @@ class MediaUnavailable(RuntimeError):
 
 
 class MediaSnapshots:
-    """``MediaLoader`` and ``MediaSink`` for the provider adapters, plus the snapshot writer."""
+    """``MediaLoader`` for the provider adapters, plus the snapshot writer."""
 
     def __init__(self, engine: Engine, root: Path) -> None:
         self._engine = engine
@@ -101,23 +98,6 @@ class MediaSnapshots:
             return await self.snapshot(data, mime_type, session_id=session_id, name=name)
 
         return sink
-
-    # --- MediaSink -------------------------------------------------------------
-
-    async def save_image(self, encoded: str) -> HostedImage:
-        """A generated image (``vibey-hosted-tools.md`` §7.3), kept as an immutable file the agent's ``read`` opens.
-        The surfaces register it for display when the row that names it commits."""
-        return await asyncio.to_thread(self._save_image, encoded)
-
-    def _save_image(self, encoded: str) -> HostedImage:
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            raise ValueError("the image is not valid base64") from None
-        mime_type = detect_supported_image_mime_type(data)
-        if mime_type not in _EXTENSIONS:
-            raise ValueError("the image is not a PNG, JPEG, GIF or WebP")
-        return HostedImage(path=str(self._store(data, mime_type)), mime=mime_type, bytes=len(data))
 
     def _store(self, data: bytes, mime_type: str) -> Path:
         """The content-addressed file holding ``data``. An entry already at that name is reused only while it is a

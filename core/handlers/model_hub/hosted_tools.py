@@ -68,7 +68,7 @@ from .capability_evidence import (
     utc_text,
     wire_stamp,
 )
-from .hosted_turn import IMAGE_TOOL, ExecutorSlot, TurnHostedTools
+from .hosted_turn import ExecutorSlot, TurnHostedTools
 from .pricing import model_price
 
 if TYPE_CHECKING:
@@ -79,6 +79,8 @@ SpecLookup = Callable[[str, str, str, str], Optional[HostedToolSpec]]
 # never matches a real one.
 UNKNOWN_ENGINE_RELEASE = "unknown-engine"
 NATIVE_REPLAY_PROTOCOLS: frozenset[str] = frozenset({"anthropic", "openai_responses", "google"})
+
+IMAGE_TOOL: Final = "image_generate"
 
 # S2b-2 activates the read and chain together; release with S6 disclosure. Not a user toggle.
 SEARCH_SERVICES_ACTIVE: Final = True
@@ -537,24 +539,27 @@ def _image_aliases(config: ModelHubConfig, evidence: HostedEvidence) -> tuple[tu
     return tuple(aliases)
 
 
-def live_image_inventory(config: ModelHubConfig, *, evidence: HostedEvidence) -> TurnHostedTools:
-    """An image-only snapshot for one standalone call, even with only explicit aliases."""
+@dataclass(frozen=True)
+class ImageInventory:
+    """One standalone RPC's advertised models (default first) and explicit-only aliases."""
 
+    models: tuple[ImageChoice, ...]
+    aliases: tuple[tuple[str, str, frozenset[str]], ...]
+
+
+def live_image_inventory(config: ModelHubConfig, *, evidence: HostedEvidence) -> ImageInventory | None:
     if not hosted_tool_setting(config, IMAGE_TOOL).enabled:
-        return TurnHostedTools(tools=frozenset(), executors={})
-    return TurnHostedTools(
-        tools=frozenset({IMAGE_TOOL}), executors={}, images=image_choices(config, evidence=evidence).models,
-        image_aliases=_image_aliases(config, evidence),
-    )
+        return None
+    return ImageInventory(image_choices(config, evidence=evidence).models, _image_aliases(config, evidence))
 
 
-def image_for_call(turn: TurnHostedTools, model_id: str) -> ImageChoice | None:
+def image_for_call(inventory: ImageInventory, model_id: str) -> ImageChoice | None:
     if not model_id:
-        return turn.images[0] if turn.images else None
-    for choice in turn.images:
+        return inventory.models[0] if inventory.models else None
+    for choice in inventory.models:
         if choice.model_id == model_id:
             return choice
-    for source_id, identity, ids in turn.image_aliases:
+    for source_id, identity, ids in inventory.aliases:
         if model_id in ids:
             spec = listed_image_spec(model_id)
             return ImageChoice(source_id, model_id, spec.description, spec.params, spec.size_forms, spec, identity)
@@ -660,18 +665,14 @@ def freeze_turn_tools(
     rewrite: RewriteRunner | None = None, primary_source_id: str | None = None,
     primary_model_id: str | None = None,
 ) -> TurnHostedTools:
-    """What a Vibey turn's first resolution freezes (§3.4). With no image model, ``image_generate`` is not declared."""
+    """Freeze only Vibey's search and fetch tools. Image inventory belongs to standalone calls."""
 
-    enabled = enabled_tools(config)
-    images = image_choices(config, evidence=evidence).models if IMAGE_TOOL in enabled else ()
-    tools = frozenset(tool for tool in enabled if tool != IMAGE_TOOL or images)
+    tools = frozenset(enabled_tools(config)) - {IMAGE_TOOL}
     search = hosted_tool_setting(config, "web_search")
     filter_web = source_filter if rewrite is None else "web_search" in rewrite.config.tools
     prefer_native = False if filter_web else search.prefer_native if SEARCH_SERVICES_ACTIVE else None
     executors: dict[str, tuple[ExecutorSlot, ...]] = {}
     for tool in tools:
-        if tool == IMAGE_TOOL:
-            continue
         candidates = executor_candidates(config, tool, evidence=evidence, spec_for=spec_for)
         preferred = (
             _own_source_google_executor(candidates, primary_source_id, primary_model_id)
@@ -692,11 +693,10 @@ def freeze_turn_tools(
             for candidate in candidates
         )
     return TurnHostedTools(
-        tools, executors, images,
+        tools, executors,
         # Never disable native web search just because a different tool was selected.
         prefer_native=prefer_native,
         source_filter=source_filter or rewrite is not None, rewrite=rewrite,
-        image_aliases=_image_aliases(config, evidence) if images else (),
     )
 
 
@@ -708,15 +708,10 @@ def hop_hosted_tools(
     evidence: HostedEvidence,
     spec_for: SpecLookup,
 ) -> dict[str, dict[str, Any]]:
-    """``HopResolution.hosted_tools`` for one hop of a turn (C-6 item 7).
-
-    A search tool's entry is the hop's own facts; the image entry is the
-    turn's frozen enum, with ``params`` and ``size_forms`` as sorted lists so
-    the tool schema Vibey renders from them is stable across turns.
-    """
+    """``HopResolution.hosted_tools`` for one hop of a turn (C-6 item 7)."""
 
     entries: dict[str, dict[str, Any]] = {}
-    for tool in sorted(turn.tools - {IMAGE_TOOL}):
+    for tool in sorted(turn.tools):
         facts = (
             HostedToolFacts(native="unsupported", replay="unsupported")
             if (tool == "web_search" and turn.prefer_native is False)
@@ -730,20 +725,6 @@ def hop_hosted_tools(
         if facts.refused:
             entry["refused"] = True
         entries[tool] = entry
-    if turn.images:
-        entries[IMAGE_TOOL] = {
-            "models": [
-                {
-                    "source_id": choice.source_id,
-                    "model_id": choice.model_id,
-                    "description": choice.description,
-                    "params": sorted(choice.params),
-                    "size_forms": sorted(choice.size_forms),
-                }
-                for choice in turn.images
-            ],
-            "default": {"source_id": turn.images[0].source_id, "model_id": turn.images[0].model_id},
-        }
     return entries
 
 

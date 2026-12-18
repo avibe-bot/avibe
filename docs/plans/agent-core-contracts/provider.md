@@ -27,7 +27,6 @@ class ModelEndpoint:            # built by the adapter layer from C-6 HopResolut
     hosted_tools: Mapping[str, HostedToolRoute]   # HopResolution.hosted_tools, in Model Hub's order: per enabled
                                 # search tool its mode and replay, and for native its declaration and Responses
                                 # include values (vibey-hosted-tools.md §3.4)
-    image_models: ImageModels | None   # the models image_generate may call; None when the tool is off
 
 
 @dataclass(frozen=True)

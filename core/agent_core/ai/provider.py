@@ -12,7 +12,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Literal, Mapping, Op
 
 from core.handlers.model_hub.native_refusal import NativeRefusal
 from core.agent_core.cancel import CancelToken
-from core.agent_core.messages import AssistantMessage, HostedImage, Message, ProtocolName
+from core.agent_core.messages import AssistantMessage, Message, ProtocolName
 from core.agent_core.tools.base import ToolSpec
 
 ErrorKind = Literal[
@@ -83,29 +83,6 @@ class HostedToolRoute:
 
 
 @dataclass(frozen=True)
-class ImageModel:
-    """One image model ``image_generate`` may call (C-6 ``HopResolution.hosted_tools.image_generate``, §7.2): its
-    Source, its id, one short description line, and the optional arguments it takes."""
-
-    source_id: str
-    model_id: str
-    description: str
-    params: tuple[str, ...]
-    size_forms: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class ImageModels:
-    """The turn's image models, default first, as the ``image_generate`` enum lists them."""
-
-    models: tuple[ImageModel, ...]
-
-    def __post_init__(self) -> None:
-        if not self.models or not all(isinstance(model, ImageModel) for model in self.models):
-            raise ValueError("image models are a non-empty tuple of ImageModel")
-
-
-@dataclass(frozen=True)
 class ModelEndpoint:
     protocol: ProtocolName
     base_url: str
@@ -137,8 +114,6 @@ class ModelEndpoint:
     opaque_refused: frozenset[tuple[str | None, str]] = frozenset()
     #: Each enabled search tool's route on this hop, in Model Hub's order; empty when none is enabled.
     hosted_tools: Mapping[str, HostedToolRoute] = field(default_factory=dict)
-    #: The models ``image_generate`` may call; None when the tool is off or no model is available.
-    image_models: Optional[ImageModels] = None
     #: A Model Hub launch (including a read-only description); its gateway URL is not a provider route identity.
     via_hub: bool = False
     # Live controller admission only. Never project into ordinary headers, previews or artifacts.
@@ -167,19 +142,6 @@ class MediaLoader(Protocol):
 
     async def load(self, media_token: str) -> tuple[bytes, str]:
         """Return the bytes and their mime type."""
-        ...
-
-
-class MediaSink(Protocol):
-    """Supplied by the adapter layer; keeps a generated image as a local file (``vibey-hosted-tools.md`` §7.3).
-
-    The image never enters a message or the model's context: only its path, in the call's record.
-    """
-
-    async def save_image(self, encoded: str) -> HostedImage:
-        """Decode base64 ``encoded``, store it, and return its record: the file's absolute path, its type as its
-        bytes show it, and its size. Raises ``ValueError`` when ``encoded`` is not a supported image in base64, and
-        ``OSError`` when it cannot be stored."""
         ...
 
 

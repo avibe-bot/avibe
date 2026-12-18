@@ -1,9 +1,6 @@
-"""MH-HOSTED-GATEWAY-007: ``image_generate`` direct execution at the gateway (``vibey-hosted-tools.md`` §7.2, §7.4).
+"""MH-HOSTED-GATEWAY-007: standalone image RPC through a recording engine adapter.
 
-Each case posts an ``image_generate`` call to the real gateway endpoint for a
-Vibey turn, with a recording engine adapter answering as the images endpoint
-does; ``tests/e2e/test_model_hub_images.py`` runs the same paths through the
-real engine. The turn's enum comes from the bundled overlay.
+The same paths run through the pinned engine in tests/e2e/test_model_hub_images.py.
 """
 
 from __future__ import annotations
@@ -58,28 +55,33 @@ def _served(*images, size="1024x1024", quality="medium", usage=None, source_id=O
     )
 
 
-async def _call(service, arguments, *, after_launch=None, raw=None, turns=1):
-    """Post one call in the first of ``turns`` turns; return its answer and each turn's offered models."""
+def _offered(service):
+    card = next(tool for tool in service.hosted_tools_status()["hosted_tools"]["tools"] if tool["name"] == IMAGE)
+    return [row["model_id"] for row in card["models"]]
 
+
+async def _call(service, arguments):
+    return await dispatch_model_hub_rpc(service, "generate_image", {"arguments": arguments})
+
+
+async def test_a_live_vibey_turn_cannot_generate_images_even_when_enabled(tmp_path):
+    """MH-HOSTED-VIBEY-007: neither the hop nor its gateway token grants image execution."""
+    service = _vibey_service(tmp_path, _sources())
+    assert "gpt-image-2" in _offered(service)
     gateway = ModelHubTurnGateway(service)
     router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
-    offered = []
     try:
         hop = await router.resolve_hop("menu-alias", process_scope="vibey:image", turn_id="turn-image")
-        offered.append([model["model_id"] for model in hop["hosted_tools"].get(IMAGE, {}).get("models", [])])
-        if after_launch is not None:
-            after_launch()
+        assert IMAGE not in hop["hosted_tools"]
         async with aiohttp.ClientSession() as client:
             async with client.post(
                 f'{hop["base_url"]}/hosted-tools/{IMAGE}',
                 headers={"Authorization": f'Bearer {hop["token"]}', **hop["request_headers"]},
-                data=raw if raw is not None else json.dumps({"arguments": arguments}),
+                json={"arguments": {"prompt": "a lighthouse", "model": "gpt-image-2"}},
             ) as response:
-                answer = response.status, await response.json(content_type=None)
-        for number in range(1, turns):
-            nxt = await router.resolve_hop("menu-alias", process_scope="vibey:image", turn_id=f"turn-image-{number}")
-            offered.append([model["model_id"] for model in nxt["hosted_tools"].get(IMAGE, {}).get("models", [])])
-        return answer, offered
+                assert response.status == 404
+                assert (await response.json())["error"]["code"] == "not_found_error"
+        assert service.adapter.invocations == []
     finally:
         await gateway.close()
 
@@ -89,7 +91,7 @@ async def _call(service, arguments, *, after_launch=None, raw=None, turns=1):
     ({"model": "gpt-image-2.6"}, "gpt-image-2.6"), ({"model": "relay/art"}, "relay/art"),
 ])
 async def test_discovered_and_explicit_only_images_use_exact_inventory(tmp_path, arguments, expected):
-    """MH-HOSTED-GATEWAY-007: Settings and the turn agree; an explicit-only alias isn't advertised."""
+    """MH-HOSTED-GATEWAY-007: Settings and RPC agree; an explicit-only alias isn't advertised."""
     source = _sources()[0]
     source.models.extend(ModelHubModelConfig(id=name, provenance="discovered") for name in (
         "gpt-image-2.6", "gpt-image-2.7", "relay/art",
@@ -99,10 +101,9 @@ async def test_discovered_and_explicit_only_images_use_exact_inventory(tmp_path,
     service.store.config.hosted_tools[IMAGE] = ModelHubHostedToolConfig(
         enabled=True, default_image=ModelHubImageModelChoice(OPENAI, "gpt-image-2.7"),
     )
-    card = next(tool for tool in service.hosted_tools_status()["hosted_tools"]["tools"] if tool["name"] == IMAGE)
-    (status, answer), [offered] = await _call(service, {**arguments, "prompt": "a lighthouse"})
-    assert offered == [row["model_id"] for row in card["models"]] == ["gpt-image-2.7", "gpt-image-2", "gpt-image-2.6"]
-    assert status == 200 and answer["execution"]["executor_origin"]["model"] == expected
+    answer = await _call(service, {**arguments, "prompt": "a lighthouse"})
+    assert _offered(service) == ["gpt-image-2.7", "gpt-image-2", "gpt-image-2.6"]
+    assert answer["execution"]["executor_origin"]["model"] == expected
     assert service.adapter.invocations == [(OPENAI, expected, "vibey")]
 
 
@@ -162,7 +163,7 @@ async def test_option_refusal_does_not_disable_the_model_or_its_siblings(tmp_pat
     service = _vibey_service(tmp_path, [_sources()[1]], handles=[InvokeHandle(outcome), _served(PNG, source_id=GEMINI)])
     result = await service.generate_image({"arguments": {"prompt": "test", "options": {"image_size": "2K"}}})
     assert f"HTTP {status}" in result["record"]["error"]
-    assert len(service.freeze_turn_hosted_tools(service.store.config).images) == 2
+    assert len(_offered(service)) == 2
     assert (await service.generate_image({"arguments": {"prompt": "test"}}))["record"]["status"] == "completed"
     assert service.adapter.invocations[0] == service.adapter.invocations[1]
 
@@ -171,12 +172,11 @@ async def test_an_image_call_runs_directly_on_the_named_models_source(tmp_path):
     """MH-HOSTED-GATEWAY-007: the model's fixed fields and the call's own, one buffered call, the agreed answer."""
 
     service = _vibey_service(tmp_path, _sources(), handles=[_served(PNG, PNG, size="1536x1024")])
-    (status, answer), (offered,) = await _call(
+    answer = await _call(
         service, {"model": "gpt-image-2", "prompt": "a lighthouse", "size": "1536x1024", "n": 2},
     )
-    assert status == 200, answer
     # The default first, then the rest by id.
-    assert offered == ["gpt-image-2", "gemini-2.5-flash-image", "gemini-3-pro-image-preview"]
+    assert _offered(service) == ["gpt-image-2", "gemini-2.5-flash-image", "gemini-3-pro-image-preview"]
     assert service.adapter.invocations == [(OPENAI, "gpt-image-2", "vibey")]
     sent = service.adapter.requests[0]
     assert sent.protocol == "openai_images"
@@ -189,6 +189,7 @@ async def test_an_image_call_runs_directly_on_the_named_models_source(tmp_path):
             "mode": "direct",
             "executor_origin": {"provider": "openai", "api": "openai_responses", "model": "gpt-image-2"},
             "executor_source_id": OPENAI,
+            "executor_source_name": "OpenAI key",
             "executor_billing": "metered",
         },
         "images": [{"data": PNG}, {"data": PNG}],
@@ -202,33 +203,19 @@ async def test_a_ratio_and_reference_images_map_to_the_endpoints_fields(tmp_path
     """MH-HOSTED-GATEWAY-007: a ratio goes as aspect_ratio; reference images go as data URLs and make an edit."""
 
     service = _vibey_service(tmp_path, _sources(), handles=[_served(PNG, source_id=GEMINI), _served(PNG)])
-    (status, _answer), _ = await _call(service, {"model": "gemini-2.5-flash-image", "prompt": "a cat", "size": "16:9"})
-    assert status == 200
+    answer = await _call(service, {"model": "gemini-2.5-flash-image", "prompt": "a cat", "size": "16:9"})
+    assert answer["images"] == [{"data": PNG}]
     assert dict(service.adapter.requests[0]) == {"prompt": "a cat", "aspect_ratio": "16:9", "response_format": "b64_json"}
-    (status, _answer), _ = await _call(service, {"model": "gpt-image-2", "prompt": "make it blue", "images": [PNG]})
-    assert status == 200
+    answer = await _call(service, {"model": "gpt-image-2", "prompt": "make it blue", "images": [PNG]})
+    assert answer["images"] == [{"data": PNG}]
     assert service.adapter.requests[1]["images"] == [{"image_url": f"data:image/png;base64,{PNG}"}]
 
 
-@pytest.mark.parametrize("case", ["model_outside_the_enum", "tool_turned_off", "turned_on_mid_turn"])
-async def test_an_image_call_its_turn_cannot_make_is_refused_unrun(tmp_path, case):
-    """MH-HOSTED-GATEWAY-007: the frozen enum authorizes every call; nothing outside it runs or is billed."""
-
+async def test_an_unlisted_image_model_is_refused_unrun(tmp_path):
+    """MH-HOSTED-GATEWAY-007: no fallback to the configured default."""
     service = _vibey_service(tmp_path, _sources())
-    if case != "model_outside_the_enum":
-        service.store.config.hosted_tools[IMAGE] = ModelHubHostedToolConfig(enabled=False)
-
-    def turned_on():
-        if case == "turned_on_mid_turn":
-            service.store.config.hosted_tools[IMAGE] = ModelHubHostedToolConfig(enabled=True)
-
-    model = "dall-e-3" if case == "model_outside_the_enum" else "gpt-image-2"
-    (status, answer), _ = await _call(service, {"model": model, "prompt": "a cat"}, after_launch=turned_on)
-    if case == "model_outside_the_enum":
-        assert status == 200 and answer["record"]["error_code"] == "image_model_unavailable"
-        assert answer["record"]["error"].endswith("Run `vibe models list --type image` to list the available image model IDs.")
-    else:
-        assert (status, answer["error"]["code"]) == (409, "tool_not_enabled")
+    with pytest.raises(ModelHubError, match="image_model_unavailable"):
+        await _call(service, {"model": "dall-e-3", "prompt": "a cat"})
     assert service.adapter.invocations == []
 
 
@@ -244,31 +231,27 @@ async def test_an_argument_the_model_does_not_take_fails_before_anything_runs(tm
     """MH-HOSTED-GATEWAY-007: never silently dropped, so an edit never becomes an unrelated generation."""
 
     service = _vibey_service(tmp_path, _sources())
-    (status, answer), _ = await _call(service, arguments)
-    assert status == 200
+    answer = await _call(service, arguments)
     assert answer == {"record": {"status": "failed", "error": error, "sources": [], "error_code": "image_param_unsupported"}}
     assert service.adapter.invocations == []
 
 
-async def test_a_model_gone_mid_turn_is_unavailable_and_the_record_names_the_others(tmp_path):
-    """MH-HOSTED-GATEWAY-007: admitted on the final snapshot; no fallback, but the record points to the model list."""
-
+async def test_a_model_gone_before_admission_is_unavailable_and_the_record_names_the_others(tmp_path, monkeypatch):
+    """MH-HOSTED-GATEWAY-007: admission rechecks the Source after taking the inventory."""
     service = _vibey_service(tmp_path, _sources())
-
-    def removed():
-        service.store.config.sources = [item for item in service.store.config.sources if item.id != GEMINI]
-
-    (status, answer), _ = await _call(
-        service, {"model": "gemini-3-pro-image-preview", "prompt": "a cat"}, after_launch=removed,
-    )
-    assert status == 200
+    load = service.store.load
+    initial = replace(load())
+    service.store.config.sources = [item for item in service.store.config.sources if item.id != GEMINI]
+    snapshots = [initial]
+    monkeypatch.setattr(service.store, "load", lambda: snapshots.pop() if snapshots else load())
+    answer = await _call(service, {"model": "gemini-3-pro-image-preview", "prompt": "a cat"})
     assert answer["record"]["error_code"] == "image_model_unavailable"
     assert answer["record"]["error"].endswith("Run `vibe models list --type image` to list the available image model IDs.")
     assert "execution" not in answer and service.adapter.invocations == []
 
 
 NOT_AN_IMAGE = base64.b64encode(b"plain text, not an image").decode()
-# Images read and the media sink do not take: a BMP, and an animated PNG whose acTL sits past any sniffed prefix.
+# Images the RPC and read do not take: a BMP, and an animated PNG whose acTL sits past any sniffed prefix.
 BMP = base64.b64encode(struct.pack("<2sIHHIIiiHH", b"BM", 58, 0, 0, 54, 40, 1, 1, 1, 24) + bytes(28)).decode()
 LATE_APNG = base64.b64encode(_png(animated=True, padding=10_000)).decode()
 
@@ -295,8 +278,7 @@ async def test_only_usable_images_complete_the_call(tmp_path, monkeypatch, answe
         input_tokens=20, cached_input_tokens=0, output_tokens=10,
     )), (json.dumps(answer_body).encode(),))
     service = _vibey_service(tmp_path, _sources(), handles=[handle])
-    (status, answer), _ = await _call(service, {"model": "gpt-image-2", "prompt": "a cat", **asked})
-    assert status == 200
+    answer = await _call(service, {"model": "gpt-image-2", "prompt": "a cat", **asked})
     assert answer["record"]["status"] == "failed" and error in answer["record"]["error"]
     # The gateway's own reason carries the code each surface shows it by (#2589); the other models follow in its text.
     assert answer["record"]["error_code"] == {
@@ -321,18 +303,19 @@ async def test_only_usable_images_complete_the_call(tmp_path, monkeypatch, answe
     (_outcome(RawOutcomeKind.NETWORK_ERROR, code="engine_down", source_id=GEMINI), set()),
 ], ids=["endpoint-not-served", "model-refused", "request-error", "server-error", "engine-refused"])
 async def test_only_an_upstream_refusal_of_the_model_or_endpoint_is_learned(tmp_path, outcome, refused):
-    """MH-HOSTED-GATEWAY-007: the image narrow rule (§3.2); the next turn's enum drops what was refused."""
+    """MH-HOSTED-GATEWAY-007: the image narrow rule (§3.2); the next inventory drops what was refused."""
 
     service = _vibey_service(tmp_path, _sources(), handles=[InvokeHandle(outcome)])
-    (status, answer), offered = await _call(service, {"model": "gemini-3-pro-image-preview", "prompt": "a cat"}, turns=2)
-    assert status == 200 and answer["record"]["status"] == "failed"
+    offered = _offered(service)
+    answer = await _call(service, {"model": "gemini-3-pro-image-preview", "prompt": "a cat"})
+    assert answer["record"]["status"] == "failed"
     gemini = next(item for item in service.store.config.sources if item.id == GEMINI)
     learned = {
         model for model in ("gemini-2.5-flash-image", "gemini-3-pro-image-preview")
         if service.hosted_evidence().unsupported(gemini, model, FEATURE)
     }
     assert learned == refused
-    assert offered[1] == [model for model in offered[0] if model not in refused]
+    assert _offered(service) == [model for model in offered if model not in refused]
 
 
 @pytest.mark.parametrize("candidate", [
@@ -351,7 +334,7 @@ async def test_google_does_not_deliver_drafts_blocked_or_invalid_images(tmp_path
     handle = LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=GEMINI),
                               (json.dumps({"candidates": [candidate]}).encode(),))
     service = _vibey_service(tmp_path, [source], handles=[handle])
-    answer = await service.generate_image({"arguments": {"prompt": "sky"}})
+    answer = await _call(service, {"prompt": "sky"})
     assert answer["record"]["status"] == "failed" and "images" not in answer
     assert len(service.adapter.invocations) == 1 and latest_ok(service, IMAGE) is None
 
@@ -366,9 +349,10 @@ async def test_google_404_is_scoped_to_the_endpoint(tmp_path, model, refused):
     source.models.extend(ModelHubModelConfig(id=name, provenance="discovered") for name in ("imagen-next", "imagen-later"))
     outcome = _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=GEMINI)
     service = _vibey_service(tmp_path, [source], handles=[InvokeHandle(outcome)])
-    (_, answer), offered = await _call(service, {"model": model, "prompt": "sky"}, turns=2)
+    offered = _offered(service)
+    answer = await _call(service, {"model": model, "prompt": "sky"})
     assert answer["record"]["status"] == "failed"
-    assert set(offered[0]) - set(offered[1]) == refused
+    assert set(offered) - set(_offered(service)) == refused
 
 
 async def test_explicit_alias_refusal_does_not_disable_siblings_or_retry_the_alias(tmp_path):
@@ -377,26 +361,26 @@ async def test_explicit_alias_refusal_does_not_disable_siblings_or_retry_the_ali
     outcome = _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=OPENAI)
     service = _vibey_service(tmp_path, [source], handles=[InvokeHandle(outcome)])
     args = {"model": "gpt-6-astra", "prompt": "a cat"}
-    (_, answer), offered = await _call(service, args, turns=2)
-    assert answer["record"]["status"] == "failed" and offered == [["gpt-image-2"], ["gpt-image-2"]]
-    turn = service.freeze_turn_hosted_tools(service.store.config)
-    retry = await service.run_image_tool({"arguments": args}, turn=turn)
-    assert retry["record"]["error_code"] == "image_model_unavailable"
+    answer = await _call(service, args)
+    assert answer["record"]["status"] == "failed" and _offered(service) == ["gpt-image-2"]
+    with pytest.raises(ModelHubError, match="image_model_unavailable"):
+        await _call(service, args)
     assert service.adapter.invocations == [(OPENAI, "gpt-6-astra", "vibey")]
 
 
 async def test_a_custom_relay_offers_the_image_models_it_lists_until_its_endpoint_refuses_them(tmp_path):
     """MH-HOSTED-GATEWAY-007: a custom relay that lists an image model of the vendor whose protocol it speaks offers
-    it (#2873); a relay without the images endpoint refuses once, and the next turn no longer offers it."""
+    it (#2873); a relay without the images endpoint refuses once, and the next inventory omits it."""
 
     relay = _source("src_relayimg1", "OpenAI relay", vendor="custom", protocol="openai_responses", model_id="gpt-6-luna")
     relay.models.append(ModelHubModelConfig(id="gpt-image-2", provenance="discovered"))
     not_served = _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=relay.id)
     service = _vibey_service(tmp_path, [relay], handles=[InvokeHandle(not_served)])
-    (status, answer), offered = await _call(service, {"model": "gpt-image-2", "prompt": "a cat"}, turns=2)
-    assert offered == [["gpt-image-2"], []]
+    offered = _offered(service)
+    answer = await _call(service, {"model": "gpt-image-2", "prompt": "a cat"})
+    assert offered == ["gpt-image-2"] and _offered(service) == []
     assert service.adapter.invocations == [(relay.id, "gpt-image-2", "vibey")]
-    assert status == 200 and answer["record"]["status"] == "failed"
+    assert answer["record"]["status"] == "failed"
     live = next(item for item in service.store.config.sources if item.id == relay.id)
     assert service.hosted_evidence().unsupported(live, "gpt-image-2", FEATURE)
 
@@ -412,22 +396,31 @@ async def test_a_custom_relay_offers_the_image_models_it_lists_until_its_endpoin
     {"model": "gpt-image-2", "prompt": "a cat", "images": [BMP]},
 ])
 async def test_a_malformed_image_call_is_refused_before_anything_runs(tmp_path, arguments):
-    """MH-HOSTED-GATEWAY-007: Vibey checks the same before calling; the gateway is the execution boundary."""
-
+    """MH-HOSTED-GATEWAY-007: the RPC is the execution boundary."""
     service = _vibey_service(tmp_path, _sources())
-    (status, answer), _ = await _call(service, arguments)
-    assert (status, answer["error"]["code"]) == (400, "invalid_request_error")
-    assert service.adapter.invocations == []
+    with pytest.raises(ModelHubError, match="invalid_request_error") as error:
+        await _call(service, arguments)
+    assert error.value.status == 400 and service.adapter.invocations == []
 
 
 async def test_an_image_call_body_is_bounded_by_its_reference_images(tmp_path, monkeypatch):
-    """MH-HOSTED-GATEWAY-007: eight reference images at read's inline limit fit; more is refused before parsing."""
+    """MH-HOSTED-GATEWAY-007: enforce the image payload bound at the internal RPC transport."""
+    import httpx
 
-    service = _vibey_service(tmp_path, _sources())
-    padded = json.dumps({"arguments": {"model": "gpt-image-2", "prompt": "x" * images_module.IMAGE_CALL_MAX_BYTES}})
-    (status, answer), _ = await _call(service, None, raw=padded.encode())
-    assert (status, answer["error"]["code"]) == (400, "invalid_request_error")
+    from core import internal_server
+    from tests.test_internal_server import _build_controller_double
+
     assert images_module.IMAGE_CALL_MAX_BYTES > 8 * (images_module.MAX_INLINE_IMAGE_BYTES * 4 // 3)
+    monkeypatch.setattr(images_module, "IMAGE_CALL_MAX_BYTES", 1024)
+    controller = _build_controller_double()
+    controller.model_hub_service = _vibey_service(tmp_path, _sources())
+    transport = httpx.ASGITransport(app=internal_server.create_app(controller))
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/internal/model-hub", json={
+            "operation": "generate_image", "payload": {"arguments": {"prompt": "x" * 2048}},
+        })
+    assert response.status_code == 413 and response.json()["error"] == "invalid_request_error"
+    assert controller.model_hub_service.adapter.invocations == []
 
 
 PRICED = ImageModelSpec(
@@ -451,8 +444,8 @@ async def test_an_image_call_costs_its_delivered_images_at_their_list_price(tmp_
         hosted_tools_module, "source_image_models", lambda vendor, protocol, listed: (PRICED,) if vendor == "openai" else (),
     )
     service = _vibey_service(tmp_path, [replace(_sources()[0])], handles=[_served(PNG, PNG, size=size)])
-    (status, answer), _ = await _call(service, {"model": "gpt-image-2", "prompt": "a cat", "n": 2})
-    assert status == 200 and answer["record"]["status"] == "completed"
+    answer = await _call(service, {"model": "gpt-image-2", "prompt": "a cat", "n": 2})
+    assert answer["record"]["status"] == "completed"
     assert answer["execution"].get("cost") == cost
 
 
