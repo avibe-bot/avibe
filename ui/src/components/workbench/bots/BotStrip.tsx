@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Loader2, MessageCircle, Mic, Pencil, Plus, Send, UserMinus, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useApi } from '../../../context/ApiContext';
-import { useBotOrderHold, useBots, type BotRuntimeStatus } from '../../../context/BotsContext';
+import { useBots, type BotProfileRequest, type BotRuntimeStatus } from '../../../context/BotsContext';
 import { useUnsavedChangesActionGuard } from '../../../context/useUnsavedChangesActionGuard';
 import { botRole, botSessionPath, type Bot } from '@/lib/bots';
 import { messageExcerpt } from '@/lib/messageExcerpt';
@@ -80,15 +80,18 @@ function useSlideOnReorder(scroller: RefObject<HTMLDivElement | null>, order: st
 // every place for a custom Bot taken there is no "Add" at all (D12; ui/design:
 // sidebar/bots/at-limit): the strip's room goes to the Bots, and the Agents page
 // says why adding waits.
-export const BotStrip: React.FC<{
+export const BotStrip = memo(function BotStrip({
+  unreadBySession,
+  placement = 'sidebar',
+}: {
   /** The Inbox's per-session unread map: a Bot's count is its Session's (D5). */
   unreadBySession: Record<string, number>;
   /** `sidebar`: the desktop sidebar's small section label. `page`: a section of a
    *  phone's tab page (the Workbench tab), titled like the sections beside it. */
   placement?: 'sidebar' | 'page';
-}> = ({ unreadBySession, placement = 'sidebar' }) => {
+}) {
   const { t } = useTranslation();
-  const { enabled, canManage, bots, mainBotUnavailable, atLimit, statusBySession, displayName, openProfile } = useBots();
+  const { enabled, canManage, bots, mainBotUnavailable, atLimit, statusBySession, displayName, openProfile, holdOrder } = useBots();
   const visible = enabled && (canManage || bots.length > 0);
   const navigate = useNavigate();
   const location = useLocation();
@@ -128,7 +131,7 @@ export const BotStrip: React.FC<{
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   // The pointer on the strip holds the order (D13): nothing moves under it.
   const [pointerInside, setPointerInside] = useState(false);
-  useBotOrderHold(pointerInside);
+  useEffect(() => (pointerInside ? holdOrder() : undefined), [pointerInside, holdOrder]);
   // Once a hold is reached (its ring full, the microphone opening or open), the finger moving is
   // the hold's (slide up to cancel), not a scroll of the strip or the page. Before that, a move is
   // the page's: it scrolls, and the hold gives the press back. React's touch listeners are
@@ -214,6 +217,9 @@ export const BotStrip: React.FC<{
       unavailable,
       unread: unavailable ? 0 : (unreadBySession[bot.session_id] ?? 0),
       status: unavailable ? undefined : statusBySession[bot.session_id],
+      canManage,
+      openProfile,
+      holdOrder,
       scrollEpoch,
       admitsHover,
       onRemove: setRemoving,
@@ -291,7 +297,7 @@ export const BotStrip: React.FC<{
       )}
     </section>
   );
-};
+});
 
 /** The avatar while it is held, as the tab bar's center is: pressed (a finger, from the gesture's
  *  ring delay, so a tap does not flash), recording, about to cancel, or sending (ui/design:
@@ -390,6 +396,9 @@ type BotSlotProps = {
   unavailable?: boolean;
   unread: number;
   status: BotRuntimeStatus | undefined;
+  canManage: boolean;
+  openProfile: (request: BotProfileRequest) => void;
+  holdOrder: () => () => void;
   /** Bumped when the strip starts to scroll: an open or pending card closes at once. */
   scrollEpoch: number;
   /** False for an enter that only a scroll caused, with the pointer still where it was. */
@@ -398,19 +407,22 @@ type BotSlotProps = {
   onRemove: (bot: Bot) => void;
 };
 
-const BotSlot: React.FC<BotSlotProps> = ({
+const BotSlot = memo(function BotSlot({
   bot,
   index,
   name,
   unavailable = false,
   unread,
   status,
+  canManage,
+  openProfile,
+  holdOrder,
   scrollEpoch,
   admitsHover,
   onRemove,
   shortcut,
   showNumber,
-}) => {
+}: BotSlotProps) {
   const { t } = useTranslation();
   const unavailableNoteId = useId();
   const { held, bind } = useBotHold();
@@ -418,7 +430,6 @@ const BotSlot: React.FC<BotSlotProps> = ({
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
-  const { canManage, openProfile } = useBots();
   const authorizeRouteAction = useUnsavedChangesActionGuard();
   const path = botSessionPath(bot);
   const selected = location.pathname === path;
@@ -506,7 +517,8 @@ const BotSlot: React.FC<BotSlotProps> = ({
   const hold = unavailable ? undefined : bind?.(bot);
   const voice = heldHere !== null && heldHere.phase !== 'pressing' && heldHere.phase !== 'interrupted';
   // A card or menu open over the strip holds the order, also once the pointer is on it (D13).
-  useBotOrderHold(showCard || showMenu);
+  const holdStripOrder = showCard || showMenu;
+  useEffect(() => (holdStripOrder ? holdOrder() : undefined), [holdStripOrder, holdOrder]);
   return (
     <Popover
       open={showCard || showMenu}
@@ -698,4 +710,5 @@ const BotSlot: React.FC<BotSlotProps> = ({
       )}
     </Popover>
   );
-};
+});
+BotSlot.displayName = 'BotSlot';

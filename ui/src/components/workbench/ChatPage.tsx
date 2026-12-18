@@ -1,7 +1,7 @@
 import { useLiveActivityObservation } from '../../lib/useLiveActivityObservation';
 import { useWindowManager } from '../../context/WindowManagerContext';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, UploadCloud } from 'lucide-react';
@@ -10,7 +10,7 @@ import { useApi } from '../../context/ApiContext';
 import { parseServerLocalizedRejection, selectApiErrorFields } from '../../context/apiErrorParse';
 import { useToast } from '../../context/ToastContext';
 import { useWorkbenchInbox } from '../../context/WorkbenchInboxContext';
-import { WorkbenchProjectsContext } from '../../context/WorkbenchProjectsContext';
+import { useWorkbenchProjectsSnapshotGetter } from '../../context/WorkbenchProjectsContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useBots } from '../../context/BotsContext';
 import { conversationDetails, isBotSessionId, isSelectableAgent, liveBotAgentNames, resolveSessionDisplayTitle } from '../../lib/bots';
@@ -136,6 +136,8 @@ const backgroundActivitySignature = (
     .join(',');
   return `${state.pending_activity_output_count ?? 0}|${items}`;
 };
+
+const EMPTY_QUEUE_ROWS: WorkbenchMessage[] = [];
 
 // Client-side marker for the last successful (or in-flight) idle activity
 // summary read. ``GET /api/sessions/<id>/turn-state`` carries no server-side
@@ -296,10 +298,13 @@ export const ChatPage: React.FC = () => {
     canCreateShowPage,
     showPageAccess,
   );
-  // This session's own unread state, plus the mark-read write. Neither needs the
-  // feed page, so this component never asks for one; whether the document loads
-  // one at all is decided by the sidebar, which mounts on desktop only.
-  const { unreadBySession, markRead: markInboxRead, inboxSessions } = useWorkbenchInbox({ feed: false });
+  // This session's own unread state, plus the mark-read write. Scoped to
+  // `sessionId` so unread churn on unrelated sessions never re-renders this
+  // page, and `inboxSessions` is read post-commit via `inboxRef` only during
+  // route-switch snapshot seeding. Neither needs the feed page.
+  const inbox = useWorkbenchInbox({ feed: false, unreadSessionId: sessionId ?? null });
+  const markInboxRead = inbox.markRead;
+  const inboxRef = useLatestRef(inbox);
   const { focusedId: foregroundAppWindowId, focusCanvas } = useWindowManager();
   const isDesktop = useIsDesktop();
   const routeSurfaceActive = useRouteSurfaceActive();
@@ -1112,7 +1117,10 @@ export const ChatPage: React.FC = () => {
   // after their Turn ended. They hold nothing back, so nothing below treats them as queued. (Rows still
   // being steered in, with no receipt yet, stay in the queue for its controls, but are drawn in the same
   // place as those.)
-  const heldQueue = useMemo(() => queue.filter((row) => !isUnconfirmedRow(row)), [queue]);
+  const heldQueue = useMemo(
+    () => (queue.length === 0 ? EMPTY_QUEUE_ROWS : queue.filter((row) => !isUnconfirmedRow(row))),
+    [queue],
+  );
   const [resendingIds, setResendingIds] = useState<ReadonlySet<string>>(() => new Set());
   const resendingRef = useRef(new Set<string>());
   const unconfirmedRows = useMemo(
@@ -1178,9 +1186,10 @@ export const ChatPage: React.FC = () => {
   const rowFromSnapshotRef = useRef(false);
   const liveRowRouteRef = useRef<string | null>(null);
   const bootstrapAnsweredRef = useRef(false);
-  // The Session list's live rows (the pulsing status dot), read without
-  // activating the tree: whatever the sidebar or Projects page already loaded.
-  const projectsTree = useContext(WorkbenchProjectsContext);
+  // The Session list's live rows (the pulsing status dot), read imperatively
+  // without subscribing to tree updates or activating the tree: whatever the
+  // sidebar or Projects page already loaded.
+  const getProjectsTree = useWorkbenchProjectsSnapshotGetter();
   const paintChatSnapshot = useCallback((snapshot: ChatSnapshot, partial: boolean) => {
     // A chat remembered on its Show Page reopens there: no transcript flash first.
     if (!showChatSignal && !openedFromNotification && readChatViewMode(snapshot.session.id) === 'show-page') return false;
@@ -1196,6 +1205,7 @@ export const ChatPage: React.FC = () => {
     // A run the list already shows opens as running: the dots and Stop are in
     // place at once, and the bootstrap's turn state corrects them. The list's
     // live row wins over the snapshot's; a Session it shows idle opens idle.
+    const projectsTree = getProjectsTree();
     const projectId = snapshot.session.project_id;
     const listed = projectId
       ? projectsTree?.sessionsOf(projectId).sessions?.find((row) => row.id === snapshot.session.id)
@@ -1213,18 +1223,18 @@ export const ChatPage: React.FC = () => {
       setMessageFontSize(normalizeChatMessageFontSize(snapshot.chat_message_font_size ?? undefined));
     }
     return true;
-  }, [showChatSignal, openedFromNotification, installServerSession, projectsTree, capabilities.can_chat]);
+  }, [showChatSignal, openedFromNotification, installServerSession, getProjectsTree, capabilities.can_chat]);
   // What the lists say about a chat (chatListSeed), for a chat opened with no
   // cached copy as recent: its row from the Projects tree, else from its Inbox
   // row and its Bot, and from the Inbox row its newest message.
   const knownFromLists = useCallback((id: string): ChatListSeed | null => {
-    const inboxRow = inboxSessions?.find((row) => row.session_id === id) ?? null;
+    const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
     const bot = isBotSessionId(id) ? botForSession(id) : undefined;
-    const session = listedSession(projectsTree, id, inboxRow?.project_id ?? null)
+    const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)
       ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null) : null);
     if (!session) return null;
     return { session, latest: inboxRow ? latestFromInboxRow(inboxRow) : null };
-  }, [inboxSessions, projectsTree, botForSession]);
+  }, [inboxRef, getProjectsTree, botForSession]);
   const unpaintChatSnapshot = useCallback((rows: ReadonlySet<WorkbenchMessage>) => {
     setMessages((prev) => prev.filter((row) => !rows.has(row)));
     setOlderCursor(null);
@@ -3801,7 +3811,7 @@ export const ChatPage: React.FC = () => {
   // happens to bring the same count back is new. The refusal is recorded after
   // the Inbox has put the count back, so its own clear is never seen after it.
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
-  const currentSessionInboxUnread = sessionId ? unreadBySession[sessionId] ?? 0 : 0;
+  const currentSessionInboxUnread = sessionId ? inbox.unreadBySession[sessionId] ?? 0 : 0;
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
@@ -3960,6 +3970,26 @@ export const ChatPage: React.FC = () => {
   // unauthorized session yields no actions and an inert requestArchive, so the
   // header withdraws the menu rather than offering guaranteed failures.
   const titleFieldRef = useRef<TitleFieldHandle | null>(null);
+  const navigateRef = useLatestRef(navigate);
+  const refreshSessionRowRef = useLatestRef(refreshSessionRow);
+  const handleSessionRenameStart = useCallback(() => {
+    titleFieldRef.current?.startEditing();
+  }, []);
+  const handleSessionOpen = useCallback((id: string) => {
+    navigateRef.current(`/chat/${encodeURIComponent(id)}`);
+  }, [navigateRef]);
+  const handleSessionArchived = useCallback(() => {
+    navigateRef.current('/inbox');
+  }, [navigateRef]);
+  const handleSessionPatched = useCallback((changes: Partial<WorkbenchSession>, patchedSessionId: string) => {
+    if (patchedSessionId !== sessionIdRef.current) return;
+    sessionRowRefreshGateRef.current.invalidate();
+    installServerSession((prev) => (prev && prev.id === patchedSessionId ? { ...prev, ...changes } : prev));
+    // Pin updates only carry the changed sidebar field. A successful PATCH can
+    // race a turn-end row read, so re-read the complete durable projection to
+    // keep any newly materialized route in the header.
+    void refreshSessionRowRef.current();
+  }, [installServerSession, refreshSessionRowRef]);
   const {
     actions: sessionActions,
     archiveDialog: sessionArchiveDialog,
@@ -3972,20 +4002,12 @@ export const ChatPage: React.FC = () => {
     botSession: botConversation,
     // Rename focuses the header's existing click-to-edit title instead of adding
     // a second editor for the same field.
-    onRenameStart: () => titleFieldRef.current?.startEditing(),
-    onOpenSession: (id) => navigate(`/chat/${encodeURIComponent(id)}`),
-    onArchived: () => navigate('/inbox'),
+    onRenameStart: handleSessionRenameStart,
+    onOpenSession: handleSessionOpen,
+    onArchived: handleSessionArchived,
     // The provider cache feeds the sidebar, not this page's own session copy. The
     // write resolves after an await, so only patch if we're still on that session.
-    onSessionPatched: (changes, sessionId) => {
-      if (sessionId !== sessionIdRef.current) return;
-      sessionRowRefreshGateRef.current.invalidate();
-      installServerSession((prev) => (prev && prev.id === sessionId ? { ...prev, ...changes } : prev));
-      // Pin updates only carry the changed sidebar field. A successful PATCH can
-      // race a turn-end row read, so re-read the complete durable projection to
-      // keep any newly materialized route in the header.
-      void refreshSessionRow();
-    },
+    onSessionPatched: handleSessionPatched,
     archiveHint: ARCHIVE_SHORTCUT_LABEL,
   });
 
@@ -4185,6 +4207,28 @@ export const ChatPage: React.FC = () => {
     setResetError(null);
     setResetDialogSessionId(loadedSessionId);
   }, [loadedSessionId]);
+  const openContextRewrite = useCallback(() => {
+    if (!loadedSessionId) return;
+    void navigateRef.current(`/settings/experimental/source-filter/context/${encodeURIComponent(loadedSessionId)}`);
+  }, [loadedSessionId, navigateRef]);
+  const openRestorePoints = useCallback(() => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set('panel', 'restore-points');
+      return next;
+    });
+  }, [setSearchParams]);
+  // Harness input waiting for its Turn is hidden with the delivered Harness rows;
+  // what the user sent, and anything else, stays in the strip. Only the rows drawn
+  // change: Send now still acts on the real queue head.
+  const shownQueueRows = useMemo(() => {
+    if (stripRows.length === 0) return EMPTY_QUEUE_ROWS;
+    const strip = stripRows.filter((row) => !isSendingRow(row));
+    const visible = details.harnessMessages
+      ? strip
+      : strip.filter((row) => chatRowKind(row).kind !== 'harness');
+    return visible.length === 0 ? EMPTY_QUEUE_ROWS : visible;
+  }, [stripRows, details.harnessMessages]);
 
   const handleJumpToLatest = useCallback(() => {
     chatFind.clearSavedReadingPosition();
@@ -4469,18 +4513,7 @@ export const ChatPage: React.FC = () => {
     && writable
     && session,
   );
-  const openContextRewrite = () => {
-    if (!session) return;
-    void navigate(`/settings/experimental/source-filter/context/${encodeURIComponent(session.id)}`);
-  };
   const restorePointsOpen = canUseRestorePoints && searchParams.get('panel') === 'restore-points';
-  const openRestorePoints = () => {
-    setSearchParams((prev) => {
-      const next = new URLSearchParams(prev);
-      next.set('panel', 'restore-points');
-      return next;
-    });
-  };
   const closeRestorePoints = () => {
     setSearchParams((prev) => {
       if (prev.get('panel') !== 'restore-points') return prev;
@@ -4511,13 +4544,6 @@ export const ChatPage: React.FC = () => {
     botDisplayName,
     fallback: t('chat.untitled'),
   });
-  // Harness input waiting for its Turn is hidden with the delivered Harness rows;
-  // what the user sent, and anything else, stays in the strip. Only the rows drawn
-  // change: Send now still acts on the real queue head.
-  const strip = stripRows.filter((row) => !isSendingRow(row));
-  const shownQueueRows = details.harnessMessages
-    ? strip
-    : strip.filter((row) => chatRowKind(row).kind !== 'harness');
 
   return (
     // Fill the viewport so the transcript is the only scrolling region and
