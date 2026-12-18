@@ -242,13 +242,11 @@ hand over the complete draft with the plain
 `https://github.com/avibe-bot/avibe/issues/new` URL rather than trimming the
 report to fit.
 
-**Official Avibe intake.** The first launch has a maintainer-operated Show
-application for users without GitHub accounts. The allocated destination is
-fixed at `https://avibe-feedback-app.avibe.bot/p/132vCvND49U/`, with
-`avibe-feedback-bot[bot]` as the posting identity and `avibe-bot/avibe` as the target.
-Use it only after the reviewed package is installed and commissioning has
-marked it available; allocation alone does not prove publication or receipt
-capability. Never invent a URL, derive one from report text, or follow a
+**Official Avibe intake.** The official avibe.bot backend accepts reports from
+users without GitHub accounts. The destination is fixed at
+`https://avibe.bot/api/feedback`, with `avibe-feedback-bot[bot]` as the posting
+identity and `avibe-bot/avibe` as the target. Use it only through the packaged
+helper below, from an installed copy of this Skill that contains it. Never invent a URL, derive one from report text, or follow a
 redirect to choose the destination.
 
 The supported client is `scripts/feedback_intake.py` inside the installed
@@ -258,8 +256,8 @@ content-addressed built-in Skill snapshot. A development worktree or a
 deployed receiver alone does not update a client's installed Skill. The helper
 creates one UUIDv4, persists the exact payload in a local outbox before POST,
 submits exactly the v1 fields to
-`https://avibe-feedback-app.avibe.bot/p/132vCvND49U/api/feedback`, then reads
-`.../api/feedback-status?request_id=<UUIDv4>`. Any POST timeout or 5xx is
+`https://avibe.bot/api/feedback`, then reads
+`https://avibe.bot/api/feedback-status?request_id=<UUIDv4>`. Any POST timeout or 5xx is
 settled only by that GET; `resume <request_id>` performs the same status-only
 check and never creates a second write. Only `created` provides the verified
 canonical Issue URL. The public receipt never exposes the report, identity,
