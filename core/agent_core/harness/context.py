@@ -1121,9 +1121,10 @@ def checkpoint_block(reply: str, window: int) -> tuple[str, Optional[str]]:
     if not closing.group(1) or closing.group(2).strip():
         return "", malformed
     if _BLOCK_TAG.search(reply, closing.end()):
-        # Check for extra visible tags with the body left out, retaining any surrounding Markdown fence.
-        outside = reply[: opening.end()] + "\n" + reply[closing.start() :]
-        if len(_BLOCK_TAG.findall(strip_silent_blocks(outside))) != 2:
+        # Neither delimiter should start a Markdown HTML block in the surrounding text. Leave a plain
+        # character in place of the checkpoint so the two sides cannot join into a new control.
+        outside = reply[: opening.start()] + "x" + reply[closing.end() :]
+        if _BLOCK_TAG.search(strip_silent_blocks(outside)):
             return "", malformed
     checkpoint = reply[opening.end() : closing.start()].strip()
     if not checkpoint:

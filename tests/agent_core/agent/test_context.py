@@ -1137,6 +1137,23 @@ def test_dense_checkpoint_keeps_silent_examples_verbatim(literal):
     assert checkpoint_block(_block(body), 32_000) == (body, None)
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _block(_PLAIN + "\n\nMore.") + "\nNote: `<silent>`\n" + _block(_PLAIN),
+        _block(_PLAIN + "\n\nMore.") + "\nNote: `<silent>`\n</checkpoint>",
+        f"<checkpoint>{_PLAIN}</checkpoint>\nNote: `<silent>`\n{_block(_PLAIN)}",
+        f"    <checkpoint>{_PLAIN}</checkpoint>\n    <silent><checkpoint>hidden</checkpoint></silent>",
+    ],
+    ids=["duplicate", "stray-close", "single-line", "indented-code"],
+)
+def test_silent_examples_after_the_checkpoint_cannot_hide_extra_tags(reply, newline):
+    assert checkpoint_block(reply.replace("\n", newline), 32_000) == (
+        "", "its <checkpoint> and </checkpoint> tags do not form exactly one block"
+    )
+
+
 @pytest.mark.parametrize(
     "reply,problem",
     [
