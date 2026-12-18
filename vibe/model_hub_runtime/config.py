@@ -17,7 +17,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     openai_compatible_endpoint,
     validate_api_key_auth_scheme,
 )
-from vibe.backend_model_catalog import image_key_route
+from vibe.backend_model_catalog import image_key_route, native_google_image
 from vibe.model_hub_runtime.native_responses_projection import eligible_source
 from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore, RuntimeSecrets, SourceRecord
 
@@ -376,9 +376,11 @@ def image_prefix(source: SourceRecord) -> str:
 
 
 def image_model_ids(source: SourceRecord) -> tuple[str, ...]:
-    """Register active inventory, including explicit-only aliases, never route-only ids."""
+    """Only IDs needing a compatibility alias. Gemini already has its native Google route."""
 
-    return source.model_ids if image_key_route(source.vendor, source.protocol) else ()
+    if not image_key_route(source.vendor, source.protocol):
+        return ()
+    return tuple(model for model in source.model_ids if not native_google_image(source.protocol, model))
 
 
 def _engine_model_name(model: str) -> str:

@@ -14,11 +14,14 @@ offline manifest of the engine under test.
 
 from __future__ import annotations
 
+import base64
 from contextlib import AsyncExitStack, asynccontextmanager
+from io import BytesIO
 
 import aiohttp
 import pytest
 from aiohttp import web
+from PIL import Image
 
 from config.v2_config import ModelHubModelConfig
 from core.handlers.model_hub import hosted_tools as hosted_tools_module
@@ -36,7 +39,7 @@ from vibe import backend_model_catalog
 pytestmark = pytest.mark.e2e_model_hub
 
 # A 1x1 PNG, as an images endpoint returns it in b64_json.
-PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgZGIGAAAOAAfXb+R4AAAAAElFTkSuQmCC"
 
 
 @asynccontextmanager
@@ -46,6 +49,13 @@ async def _image_turn(tmp_path, monkeypatch, *, vendor, protocol, chat_model, ba
     requests: list[dict] = []
 
     async def respond(request):
+        if request.path.endswith(":generateContent"):
+            assert request.headers.get("x-goog-api-key") == "sk-synthetic-image-e2e"
+            assert "Authorization" not in request.headers and not request.query
+        else:
+            assert request.headers.get("Authorization") == "Bearer sk-synthetic-image-e2e"
+            assert "x-goog-api-key" not in request.headers
+        assert "X-Session-Id" not in request.headers
         requests.append({"path": request.path, "body": await request.json()})
         status, payload = answer
         return web.json_response(payload, status=status)
@@ -146,6 +156,45 @@ async def test_each_offered_image_path_reaches_the_vendors_images_endpoint(
         **({"cost": answer["execution"]["cost"]} if "cost" in answer["execution"] else {}),
     }
     assert latest_ok(service, "image_generate") == (source.id, arguments["model"], "direct")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("vendor", "base_path", "model", "edit"), [
+    ("gemini", "", "gemini-2.5-flash-image", False),
+    ("gemini", "/v1beta", "gemini-3-pro-image-preview", True),
+    ("custom", "/relay/v1beta", "gemini-3.1-flash-image", True),
+    ("custom", "/relay", "gemini-future-image-preview", True),
+    ("custom", "/relay", "namespace/gemini-next-image", False),
+    ("gemini", "", "models/gemini-next-image", True),
+])
+async def test_native_gemini_image(tmp_path, monkeypatch, vendor, base_path, model, edit):
+    """MH-HOSTED-GATEWAY-007: no intermediate compatibility request, including beyond CPA's catalog."""
+    inline = {"inlineData": {"mimeType": "image/png", "data": PNG}}
+    reply = (200, {
+        "candidates": [{"content": {"role": "model", "parts": [{"thought": True, **inline}, inline]},
+                        "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 40, "totalTokenCount": 52},
+    })
+    async with _image_turn(
+        tmp_path, monkeypatch, vendor=vendor, protocol="google", chat_model="gemini-3-flash",
+        base_path=base_path, answer=reply, listed=(model, "imagen-next"),
+    ) as (service, source, _hop, call, requests):
+        args = {"prompt": "a blue sky", "model": model, "size": "16:9", "options": {"image_size": "2K"}}
+        if edit:
+            args["images"] = [PNG]
+        status, answer = await call(args)
+    assert status == 200 and answer["record"]["status"] == "completed", answer
+    [request] = requests
+    bare = model.removeprefix("models/")
+    assert request["path"] == f"{base_path.removesuffix('/v1beta')}/v1beta/models/{bare}:generateContent"
+    assert request["body"]["contents"] == [{"role": "user", "parts": [{"text": "a blue sky"}] + ([inline] if edit else [])}]
+    assert request["body"]["generationConfig"] == {
+        "responseModalities": ["IMAGE"], "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
+    }
+    assert answer["images"] == [{"data": PNG}]
+    with Image.open(BytesIO(base64.b64decode(answer["images"][0]["data"], validate=True))) as image:
+        assert image.getpixel((0, 0)) == (1, 2, 3)
+    assert latest_ok(service, "image_generate") == (source.id, model, "direct")
 
 
 @pytest.mark.asyncio

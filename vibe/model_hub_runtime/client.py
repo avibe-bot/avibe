@@ -93,7 +93,9 @@ _PRELUDE_MEMORY_BYTES = 256 * 1024
 # A buffered answer is spooled whole before it is read. An image answer, served or refused, is bounded while it
 # downloads, so a relay that never stops cannot fill the disk before the image call rejects it
 # (vibey-hosted-tools.md §7.4).
-_BUFFERED_RESPONSE_MAX_BYTES: Mapping[str, int] = {"openai_images": IMAGE_RESPONSE_MAX_BYTES}
+_BUFFERED_RESPONSE_MAX_BYTES: Mapping[str, int] = {
+    "openai_images": IMAGE_RESPONSE_MAX_BYTES, "google_images": IMAGE_RESPONSE_MAX_BYTES,
+}
 # The machine code of an answer cut at that bound; L1's own, never an upstream's.
 RESPONSE_TOO_LARGE = "response_too_large"
 # Only a complete registry can be negative evidence; an oversized one is unknown.
@@ -678,6 +680,10 @@ class EngineClient:
 
         buffer_responses = getattr(request, "buffer_responses", False)
         request_protocol = request_protocol or source.protocol
+        bound = _BUFFERED_RESPONSE_MAX_BYTES.get(request_protocol)
+        if request_protocol == "google_images":
+            # Same native path, error envelope and usage as Google chat; only the download bound differs.
+            request_protocol = "google"
         body = dict(request)
         routed_model = f"{source.prefix}/{model_id}"
         if request_protocol == "google":
@@ -757,7 +763,6 @@ class EngineClient:
         # bound, and one that runs out closes the engine connection, which
         # cancels the upstream request. A buffered response sends nothing until
         # it is complete, so it has none.
-        bound = _BUFFERED_RESPONSE_MAX_BYTES.get(request_protocol)
         # A body can carry megabytes of images: encoded off the controller loop.
         encoded = await run_owned_in_thread(lambda: json.dumps(body).encode("utf-8"))
         trace_configs: list[aiohttp.TraceConfig] = []

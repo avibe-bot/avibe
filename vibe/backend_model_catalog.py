@@ -1100,6 +1100,11 @@ def image_model_family(model_id: str) -> str | None:
     return None
 
 
+def native_google_image(protocol: str, model_id: str) -> bool:
+    """Gemini image IDs on the Google wire use the Source's generateContent route, including relays."""
+    return protocol == "google" and image_model_family(model_id) == "gemini"
+
+
 @functools.lru_cache(maxsize=32)
 def _image_outputs(stamp: tuple[str, int, int], ids: tuple[str, ...]) -> frozenset[str]:
     # The optional cache is read on the resolution worker, never fetched. Exact
@@ -1146,6 +1151,9 @@ def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tu
         if model_id not in known and not family and model_id not in outputs:
             continue
         spec = known.get(model_id) or listed_image_spec(model_id, family)
+        if native_google_image(protocol, model_id):
+            # The bundled templates describe the OpenAI-compatible route, not generateContent.
+            spec = replace(spec, params=IMAGE_MODEL_PARAMS, request_json="{}")
         # Antigravity's native generateContent bridge accepts image-output
         # Gemini models (including edits), never Imagen. No generic OAuth alias.
         if family == vendor and _SUBSCRIPTION_IMAGES.get(vendor) == protocol and "/" not in model_id:

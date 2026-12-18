@@ -2048,13 +2048,15 @@ def test_an_api_key_engine_entry_registers_its_vendors_image_models(tmp_path: Pa
     }
     gemini_images = by_prefix[gemini["prefix"] + "-images"]
     assert gemini_images["base-url"].endswith("/v1beta/openai")
-    assert models(gemini_images) == {"gemini-3-flash": True, "gemini-2.5-flash-image": True}
+    assert gemini["base-url"] == "https://generativelanguage.googleapis.com"
+    assert models(gemini_images) == {"gemini-3-flash": True}
     custom = by_prefix[sources["src_custom0001"].prefix]
     assert models(custom) == {"model-a": None, "gemini-2.5-flash-image": None, "gpt-image-2": None}
     assert models(by_prefix[custom["prefix"] + "-images"]) == dict.fromkeys(models(custom), True)
     expected = expected_model_names(store.list_sources(), store, "0")
     assert f'{openai["prefix"]}-images/gpt-6-astra' in expected
-    assert f'{gemini["prefix"]}-images/models/gemini-2.5-flash-image' in expected
+    assert f'{gemini["prefix"]}/models/gemini-2.5-flash-image' in expected
+    assert f'{gemini["prefix"]}-images/models/gemini-2.5-flash-image' not in expected
 
 
 def test_only_an_xai_responses_entry_marks_its_models_is_compat(tmp_path: Path) -> None:

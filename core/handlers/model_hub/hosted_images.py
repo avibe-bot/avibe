@@ -139,6 +139,25 @@ def unsupported_argument(call: ImageCall, spec: ImageModelSpec) -> str | None:
     return None
 
 
+def google_image_request(call: ImageCall) -> dict[str, Any]:
+    """Use CPA's native Google wire: its images handler requires a catalog hit even for listed IDs."""
+
+    parts: list[dict[str, Any]] = [{"text": call.prompt}]
+    parts.extend({"inlineData": {"mimeType": mime, "data": data}} for mime, data in call.images)
+    config: dict[str, Any] = {"responseModalities": ["IMAGE"]}
+    if call.n and call.n > 1:
+        config["candidateCount"] = call.n
+    # Options belong to imageConfig only, never contents or the generation envelope.
+    image_config = dict(call.options)
+    if "image_size" in image_config:
+        image_config["imageSize"] = image_config.pop("image_size")
+    if call.size:
+        image_config["aspectRatio"] = call.size
+    if image_config:
+        config["imageConfig"] = image_config
+    return {"contents": [{"role": "user", "parts": parts}], "generationConfig": config}
+
+
 def image_request(call: ImageCall, spec: ImageModelSpec, *, api_key: bool) -> dict[str, Any]:
     """The images-endpoint body: the model's fixed fields, then what the call names.
 
@@ -179,7 +198,38 @@ class ImageResult:
     usage: Mapping[str, Any] | None = None
 
 
-def image_result(body: bytes | bytearray, say: Say, *, asked: int) -> ImageResult:
+def _google_images(answer: object, asked: int) -> list[dict[str, Any]]:
+    """Project final inline parts only; never expose reasoning images, URLs or a partial malformed answer."""
+    if not isinstance(answer, dict) or answer.get("error"):
+        return []
+    candidates = answer.get("candidates")
+    if not isinstance(candidates, list):
+        return []
+    data = []
+    for candidate in candidates:
+        if not isinstance(candidate, dict) or candidate.get("finishReason") not in (None, "STOP"):
+            return []
+        content = candidate.get("content")
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            return []
+        for part in parts:
+            if not isinstance(part, dict):
+                return []
+            if part.get("thought"):
+                continue
+            if "inlineData" not in part and "inline_data" not in part:
+                continue
+            inline = part.get("inlineData", part.get("inline_data"))
+            if not isinstance(inline, dict):
+                return []
+            data.append({"b64_json": inline.get("data")})
+            if len(data) > asked:
+                return data
+    return data
+
+
+def image_result(body: bytes | bytearray, say: Say, *, asked: int, google: bool = False) -> ImageResult:
     """The canonical record of one images-endpoint answer to a call that asked for ``asked`` images; parse it off
     the loop.
 
@@ -193,6 +243,8 @@ def image_result(body: bytes | bytearray, say: Say, *, asked: int) -> ImageResul
         answer = json.loads(body)
     except (ValueError, RecursionError):
         return ImageResult(failed_record(failure(say, "modelHub.hostedTools.unreadable")))
+    if google:
+        answer = {"data": _google_images(answer, asked)}
     data = answer.get("data") if isinstance(answer, dict) else None
     if not isinstance(data, list) or not data or not all(isinstance(item, dict) for item in data):
         return ImageResult(failed_record(failure(say, "modelHub.hostedTools.imageMissing")))

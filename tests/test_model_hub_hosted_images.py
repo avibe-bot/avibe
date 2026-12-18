@@ -335,6 +335,39 @@ async def test_only_an_upstream_refusal_of_the_model_or_endpoint_is_learned(tmp_
     assert offered[1] == [model for model in offered[0] if model not in refused]
 
 
+@pytest.mark.parametrize("candidate", [
+    {"content": {"parts": [{"thought": True, "inlineData": {"data": PNG}}]}},
+    {"content": {"parts": [{"inlineData": {"data": PNG}}]}, "finishReason": "IMAGE_SAFETY"},
+    {"content": {"parts": [{"fileData": {"fileUri": "https://example.invalid/image"}}]}},
+    {"content": {"parts": [{"inlineData": {"data": PNG}}, {"inlineData": {"data": PNG}}]}},
+    {"content": {"parts": [{"inlineData": {"data": "not base64"}}]}},
+])
+async def test_google_does_not_deliver_drafts_blocked_or_invalid_images(tmp_path, candidate):
+    """MH-HOSTED-GATEWAY-007: a native success envelope alone cannot authorize an image result."""
+    source = replace(_sources()[1], protocol="google")
+    handle = LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=GEMINI),
+                              (json.dumps({"candidates": [candidate]}).encode(),))
+    service = _vibey_service(tmp_path, [source], handles=[handle])
+    answer = await service.generate_image({"arguments": {"prompt": "sky"}})
+    assert answer["record"]["status"] == "failed" and "images" not in answer
+    assert len(service.adapter.invocations) == 1 and latest_ok(service, IMAGE) is None
+
+
+@pytest.mark.parametrize(("model", "refused"), [
+    ("gemini-2.5-flash-image", {"gemini-2.5-flash-image"}),
+    ("imagen-next", {"imagen-next", "imagen-later"}),
+])
+async def test_google_404_is_scoped_to_the_endpoint(tmp_path, model, refused):
+    """MH-HOSTED-GATEWAY-007: a missing model URL is not a missing shared images endpoint, or vice versa."""
+    source = replace(_sources()[1], protocol="google")
+    source.models.extend(ModelHubModelConfig(id=name, provenance="discovered") for name in ("imagen-next", "imagen-later"))
+    outcome = _outcome(RawOutcomeKind.HTTP_ERROR, status=404, code="not_found_error", source_id=GEMINI)
+    service = _vibey_service(tmp_path, [source], handles=[InvokeHandle(outcome)])
+    (_, answer), offered = await _call(service, {"model": model, "prompt": "sky"}, turns=2)
+    assert answer["record"]["status"] == "failed"
+    assert set(offered[0]) - set(offered[1]) == refused
+
+
 async def test_explicit_alias_refusal_does_not_disable_siblings_or_retry_the_alias(tmp_path):
     """A listed chat ID can return an ambiguous 404. It is not an endpoint probe."""
     source = _sources()[0]
@@ -420,8 +453,12 @@ async def test_an_image_call_costs_its_delivered_images_at_their_list_price(tmp_
     assert answer["execution"].get("cost") == cost
 
 
+@pytest.mark.parametrize(("protocol", "endpoint"), [
+    ("openai_images", "/v1/images/generations"),
+    ("google_images", "/v1beta/models/retry-advice/model-a:generateContent"),
+])
 @pytest.mark.parametrize("status", [200, 502], ids=["served", "refused"])
-async def test_an_image_answer_is_bounded_while_it_downloads(monkeypatch, status):
+async def test_an_image_answer_is_bounded_while_it_downloads(monkeypatch, status, protocol, endpoint):
     """MH-HOSTED-GATEWAY-007: a relay that never stops is cut at the bound, before it reaches the disk spool."""
 
     from aiohttp import web
@@ -429,7 +466,8 @@ async def test_an_image_answer_is_bounded_while_it_downloads(monkeypatch, status
     from tests.test_model_hub_retry_advice import _engine, _source as _engine_source
     from vibe.model_hub_runtime import client as client_module
 
-    monkeypatch.setitem(client_module._BUFFERED_RESPONSE_MAX_BYTES, "openai_images", 256 * 1024)
+    assert client_module._BUFFERED_RESPONSE_MAX_BYTES[protocol] == images_module.IMAGE_RESPONSE_MAX_BYTES
+    monkeypatch.setitem(client_module._BUFFERED_RESPONSE_MAX_BYTES, protocol, 256 * 1024)
     sent = []
 
     async def respond(request):
@@ -446,12 +484,12 @@ async def test_an_image_answer_is_bounded_while_it_downloads(monkeypatch, status
 
     async with _engine(respond) as (client, requests):
         handle = await client.invoke(
-            _engine_source("openai_responses"), "model-a", {"prompt": "a cat"}, stream=False,
-            request_protocol="openai_images",
+            _engine_source("google" if protocol == "google_images" else "openai_responses"),
+            "model-a", {"prompt": "a cat"}, stream=False, request_protocol=protocol,
         )
         outcome = await handle.outcome()
         await handle.close_stream()
-    assert requests[0][0] == "/v1/images/generations"
+    assert requests[0][0] == endpoint
     assert (outcome.kind, outcome.error_code, outcome.http_status) == (
         RawOutcomeKind.NETWORK_ERROR, "response_too_large", status,
     )

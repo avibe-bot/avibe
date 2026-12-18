@@ -513,7 +513,7 @@ def image_models_of(source: ModelHubSourceConfig) -> tuple[ImageModelSpec, ...]:
               and (source.kind == "api_key" or model.provenance == "discovered"))
     specs = source_image_models(source.vendor, source.protocol, listed)
     if source.kind == "subscription" and source.vendor == "gemini":
-        # Unlike Google's API-key compatibility root, Antigravity accepts reference images.
+        # Only Antigravity, not an OpenAI-compatible Gemini key, has this native edit route.
         specs = tuple(replace(spec, params=("images", "n", "size")) for spec in specs)
     return tuple(spec for spec in specs if source.kind in spec.kinds)
 

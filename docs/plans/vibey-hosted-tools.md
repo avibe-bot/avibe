@@ -796,7 +796,7 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
   (relative to the session's cwd, under the same file permissions) and with its checks (a supported image type,
   within `read`'s inline limit), and sends the bytes base64 in `images`. A path the agent could not `read` is
   refused before any call, with a `failed` record whose error names the path.
-- **One path: the engine's images endpoints.** Every image model runs through `/v1/images/generations`, or
+- **One bounded engine call.** The engine normally serves `/v1/images/generations`, or
   `/v1/images/edits` when the call carries reference images, as a buffered JSON call (`EngineClient`'s
   `openai_images` request protocol, with its own `stream_wire` taxonomy for the outcome and usage). The overlay
   entry's `request` holds the fixed fields the model needs (JPEG at quality 90 for GPT Image, so a file fits `read`'s
@@ -805,9 +805,14 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
   models, and an OpenAI-compatible entry flags each with the engine's per-model `image: true`, without which the
   engine's images handler refuses a non-GPT-Image name.
 - **Routing contract** (CPA `d2eeed23`, `tests/e2e/test_model_hub_images.py`):
-  - API keys on OpenAI Chat/Responses use a private, per-key OpenAI-compatible images prefix. Native Google
-    keys use the same mechanism at `/v1beta/openai`. These entries flag every listed ID, not route-only targets;
-    chat entries and credential ownership do not change. The reload barrier checks both sets of names.
+  - On the Google protocol, Gemini image models use the Source's existing `gemini-api-key` registration and
+    CPA's native `generateContent` route for generation and edits. The images handler needs catalog image-output
+    metadata that newer IDs may lack. Use `IMAGE` output, inline references and the model's image config directly,
+    not a second attempt after a refusal. Keep the same download, count and format bounds, ignore thought
+    images and meter Google usage. A native model's 404 applies only to its own URL.
+  - API keys on OpenAI Chat/Responses use a private, per-key OpenAI-compatible images prefix. Google keys keep
+    this route at `/v1beta/openai` for other listed IDs (including Imagen and explicit aliases), never route-only
+    targets. Chat and credential ownership do not change. The reload barrier checks both sets of names.
   - Codex, Antigravity and xAI subscriptions use their native credential registries. The pinned handler recognizes
     the registered GPT Image and Grok Imagine Image IDs and image-output Gemini generateContent models, not
     Imagen on Antigravity. On subscriptions an upstream release also needs engine support. Local admission
