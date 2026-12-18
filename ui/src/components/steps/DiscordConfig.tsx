@@ -26,7 +26,7 @@ import { ProxyUrlField } from '../shared/ProxyUrlField';
 import { StepHeader, StepShell } from '../shared/WizardStep';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { errorMessage } from '@/lib/errorMessage';
+import { authTestCatchErrorCode, platformAuthTestErrorMessage } from '@/lib/platformAuthTestError';
 
 interface DiscordConfigProps {
   data: any;
@@ -91,7 +91,7 @@ export const DiscordConfig: React.FC<DiscordConfigProps> = ({ data, onNext, onBa
       const result = await api.discordAuthTest(botToken, proxyUrl);
       setAuthResult(result);
     } catch (err) {
-      setAuthResult({ ok: false, error: errorMessage(err) || 'Request failed' });
+      setAuthResult({ ok: false, error: authTestCatchErrorCode(err) });
     } finally {
       setChecking(false);
     }
@@ -360,7 +360,7 @@ export const DiscordConfig: React.FC<DiscordConfigProps> = ({ data, onNext, onBa
                       {authResult.ok ? <Check size={14} /> : null}
                       {authResult.ok
                         ? t('discordConfig.tokenValidated')
-                        : `${t('discordConfig.authFailed')}: ${authResult.error}`}
+                        : platformAuthTestErrorMessage(t, authResult.error)}
                     </span>
                   )}
                 </div>

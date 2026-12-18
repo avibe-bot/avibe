@@ -14,7 +14,7 @@ import { ProxyUrlField } from '../shared/ProxyUrlField';
 import { StepHeader, StepShell } from '../shared/WizardStep';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
-import { errorMessage } from '@/lib/errorMessage';
+import { authTestCatchErrorCode, platformAuthTestErrorMessage } from '@/lib/platformAuthTestError';
 
 interface SlackConfigProps {
   data: any;
@@ -125,7 +125,7 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
       setValidatedKey(result?.ok ? requestKey : null);
     } catch (err) {
       if (seq !== authTestSeqRef.current) return;
-      setAuthResult({ ok: false, error: errorMessage(err) || 'Request failed' });
+      setAuthResult({ ok: false, error: authTestCatchErrorCode(err) });
       setValidatedKey(null);
     } finally {
       if (seq === authTestSeqRef.current) setChecking(false);
@@ -369,7 +369,7 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
                           {slackValidationLabel}
                         </span>
                       ) : (
-                        `${t('slackConfig.authFailed')}: ${authResult.error}`
+                        platformAuthTestErrorMessage(t, authResult.error)
                       )}
                     </span>
                   )}

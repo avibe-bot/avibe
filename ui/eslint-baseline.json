@@ -218,7 +218,7 @@
     },
     "src/components/steps/DiscordConfig.tsx": {
       "@typescript-eslint/no-explicit-any": 6,
-      "avibe/localized-user-text": 3,
+      "avibe/localized-user-text": 2,
       "react-hooks/set-state-in-effect": 3
     },
     "src/components/steps/DoctorPanel.tsx": {
@@ -228,7 +228,7 @@
     },
     "src/components/steps/LarkConfig.tsx": {
       "@typescript-eslint/no-explicit-any": 6,
-      "avibe/localized-user-text": 6,
+      "avibe/localized-user-text": 5,
       "react-hooks/set-state-in-effect": 3
     },
     "src/components/steps/LogsPanel.tsx": {
@@ -242,7 +242,7 @@
     },
     "src/components/steps/SlackConfig.tsx": {
       "@typescript-eslint/no-explicit-any": 4,
-      "avibe/localized-user-text": 9,
+      "avibe/localized-user-text": 8,
       "react-hooks/immutability": 1,
       "react-hooks/set-state-in-effect": 2
     },
@@ -252,7 +252,7 @@
     },
     "src/components/steps/TelegramConfig.tsx": {
       "@typescript-eslint/no-explicit-any": 4,
-      "avibe/localized-user-text": 5,
+      "avibe/localized-user-text": 4,
       "react-hooks/set-state-in-effect": 2
     },
     "src/components/steps/UserList.tsx": {
