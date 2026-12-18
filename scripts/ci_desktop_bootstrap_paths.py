@@ -66,6 +66,7 @@ DESKTOP_BOOTSTRAP_BUILD_FILES = frozenset({
     "ui/src/components/ui/label.tsx",
     "ui/src/components/ui/select.tsx",
     "ui/src/components/ui/skeleton.tsx",
+    "ui/src/components/ui/switch.tsx",
     "ui/src/components/update/UpdatePanel.tsx",
     "ui/src/components/update/types.ts",
     "ui/src/components/update/updatePanelModel.ts",
