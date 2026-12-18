@@ -609,14 +609,11 @@ class _BackgroundDefinitionsMixin:
             unsettled = conn.execute(
                 select(agent_runs.c.id)
                 .where(agent_runs.c.definition_id == values["id"])
-                .where(agent_runs.c.run_type == "watch")
+                .where(bg._UNSETTLED_TYPE == "watch")
                 .where(bg._not_a_retrying_notice())
-                .where(
-                    agent_runs.c.status.in_(
-                        bg._status_query_values("queued")
-                        + bg._status_query_values("running")
-                    )
-                )
+                .where(func.unlikely(agent_runs.c.status.in_(
+                    bg._status_query_values("queued") + bg._status_query_values("running")
+                )))
                 .limit(1)
             ).first()
             if unsettled is not None:

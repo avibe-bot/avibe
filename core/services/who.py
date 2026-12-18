@@ -251,6 +251,28 @@ class Roster:
             for sid in chunk:
                 activity.setdefault(sid, None)
 
+    def _live_peer_ids(self, sids: list[str]) -> set[str]:
+        """Rank old peers by membership only; hydrate state for the winners."""
+        live = set()
+        for chunk in _chunks(sids, _IN_BATCH_SIZE):
+            keys = _placeholders(len(chunk))
+            for predicate in ("state in ('starting', 'active')", "state = 'waiting'"):
+                live.update(row["session_id"] for row in self.query(
+                    f"SELECT session_id FROM session_turns WHERE session_id IN ({keys}) AND {predicate}",
+                    *chunk,
+                ))
+            # Seek the live statuses once per batch, not the incoming index
+            # for every historical peer. Unary + excludes the competing text
+            # keys (session_id and the leading run_type in _TURN_RUN).
+            # Use + in DISTINCT too: otherwise analyzed, low-cardinality
+            # histories invite a session-ordered skip-scan to avoid sorting.
+            live.update(row["session_id"] for row in self.query(
+                f"SELECT DISTINCT +session_id AS session_id FROM agent_runs WHERE unlikely(status IN ({_LIVE_STATUSES_SQL})) "
+                f"AND +session_id IN ({keys}) AND +{_TURN_RUN}",
+                *chunk,
+            ))
+        return live
+
     def _prefetch_live_states(self, sids, batch: _DetailBatch) -> None:
         wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.live_states]
         if not wanted:
@@ -1115,11 +1137,7 @@ class Roster:
             # A global live sample can be full of unrelated work. Recent peers
             # already qualify; older peers need a keyed check, never a history read.
             old_yours = [sid for sid in yours - live if (at := activity.get(sid)) and at < cutoff]
-            if old_yours:
-                self._prefetch_live_states(old_yours, batch)
-                for sid in old_yours:
-                    if batch.live_states.get(sid):
-                        live.add(sid)
+            live.update(self._live_peer_ids(old_yours))
         excluded = set(self.bots) | {sid for sid in recent | live | yours if self.hidden(sid)}
         excluded.add(self.caller)
         section_ids = {"yours": [], "live": [], "recent": []}

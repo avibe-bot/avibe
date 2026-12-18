@@ -1658,16 +1658,20 @@ class ManagedWatchService:
             return result(True)
 
         try:
-            watches = self.store.list_watches_for_recovery()
-            if not isinstance(watches, list) or any(not isinstance(watch, ManagedWatch) for watch in watches):
-                raise ValueError("managed watch store returned an invalid watch list")
+            backend = self.store.sqlite_backend
+            if backend is not None:
+                watch_ids = backend.existing_live_watch_ids(runtime_watches)
+            else:
+                watches = self.store.list_watches_for_recovery()
+                if not isinstance(watches, list) or any(not isinstance(watch, ManagedWatch) for watch in watches):
+                    raise ValueError("managed watch store returned an invalid watch list")
+                watch_ids = {watch.id for watch in watches}
         except Exception:
             logger.warning(
                 "Unable to read managed watch definitions; deferring watch reconciliation",
                 exc_info=True,
             )
             return result(False)
-        watch_ids = {watch.id for watch in watches}
 
         for watch_id, entry in runtime_watches.items():
             if not entry.get("running"):

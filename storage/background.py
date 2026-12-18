@@ -2070,6 +2070,24 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 )
             return record
 
+    def existing_live_watch_ids(self, watch_ids: Iterable[str]) -> set[str]:
+        """Check only runtime keys, including retired but not deleted watches."""
+        ids = list(watch_ids)
+        found: set[str] = set()
+        # Larger IN lists can tip analyzed databases into a table scan.
+        batch_size = 64
+        with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
+            for start in range(0, len(ids), batch_size):
+                # Keep the type index from competing with the primary key.
+                stmt = (
+                    select(run_definitions.c.id)
+                    .where(run_definitions.c.id.in_(ids[start:start + batch_size]))
+                    .where(literal_column("+run_definitions.definition_type") == "watch")
+                    .where(run_definitions.c.deleted_at.is_(None))
+                )
+                found.update(conn.execute(stmt).scalars().all())
+        return found
+
     def _list_definitions(
         self,
         definition_type: str,
@@ -2761,7 +2779,13 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 unstarted_stmt = (
                     select(agent_runs.c.id)
                     .where(agent_runs.c.definition_id == definition_id)
-                    .where(agent_runs.c.source_kind == "scheduler")
+                    # Under the writer lock, seek (definition_id, status). The OR
+                    # alone hides the common status key; a bare source_kind
+                    # lets SQLite probe every scheduler Run instead.
+                    .where(literal_column("+agent_runs.source_kind") == "scheduler")
+                    .where(func.unlikely(agent_runs.c.status.in_(
+                        _status_query_values("queued") + _status_query_values("running")
+                    )))
                     .where(
                         or_(
                             agent_runs.c.status.in_(_status_query_values("queued")),
