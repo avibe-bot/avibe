@@ -320,8 +320,11 @@
             "additionalProperties": false,
             "properties": {
               "source_id": { "$ref": "#/definitions/SourceId" },
+              "source_name": { "type": "string", "minLength": 1 },
               "model_id": { "type": "string", "minLength": 1 },
               "description": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "params": { "type": "array", "uniqueItems": true, "items": { "enum": ["images", "n", "size"] } },
+              "size_forms": { "type": "array", "uniqueItems": true, "items": { "enum": ["pixels", "ratio"] } },
               "billing": { "enum": ["monthly", "metered"], "description": "The serving Source's billing, as executor candidates carry it: a monthly Source's images are included in its subscription, whatever the list price." },
               "price": {
                 "description": "One image: the vendor's list price, or an estimate from the image's tokens at the model's output rate; null when neither is known (shown as no unit price), never zero.",

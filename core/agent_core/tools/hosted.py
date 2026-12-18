@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import copy
 import re
-import unicodedata
 from collections.abc import Iterable
 from typing import Any, Optional
 
@@ -71,13 +70,11 @@ def hosted_tool_spec(tool: str) -> ToolSpec:
     return ToolSpec(tool, description, copy.deepcopy(schema))
 
 
-# Safe literal model IDs (<65 chars) and description bounds for ``image_generate_spec`` and error
-# hints so large or untrusted relay inventories stay concise and cannot inject prompt instructions.
+# Safe literal model IDs (<65 chars): untrusted relay inventories cannot inject prompt text through error hints or
+# the default named in the ``image_generate`` schema.
 _SAFE_IMAGE_MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,63}$")
-_UNSAFE_IMAGE_DESC = re.compile(r"[\x00-\x1f\x7f<>`{}\[\]\"\\]")
 _MAX_IMAGE_MODEL_NAMES = 8
-_MAX_IMAGE_MODEL_DESC_ITEM_CHARS = 80
-_MAX_IMAGE_MODEL_DESC_CHARS = 450
+_IMAGE_MODELS_COMMAND = "vibe models list --type image"
 
 
 def _is_safe_image_model_id(model_id: Any) -> bool:
@@ -101,77 +98,21 @@ def image_model_names(ids: Iterable[str]) -> str:
     return f"{joined} (+{extra} more)" if extra else joined
 
 
-def _clean_image_description(description: str, model_id: str) -> str:
-    """One short, single-line safe description, or ``""`` when empty, redundant (id / id[:80]), or unsafe."""
-
-    if not isinstance(description, str):
-        return ""
-    text = " ".join(description.split())
-    if (
-        not text
-        or text.lower() in {model_id.lower(), model_id[:80].lower()}
-        or _UNSAFE_IMAGE_DESC.search(description)
-        or any(unicodedata.category(ch) in {"Cc", "Cf", "Zl", "Zp"} for ch in description)
-    ):
-        return ""
-    return (
-        text[: _MAX_IMAGE_MODEL_DESC_ITEM_CHARS - 1].rstrip() + "…"
-        if len(text) > _MAX_IMAGE_MODEL_DESC_ITEM_CHARS
-        else text
-    )
-
-
-def _render_other_image_models(items: list[tuple[str, str]], omitted: int) -> str:
-    if not items:
-        return f" (+{omitted} more; any exact listed ID works)." if omitted else ""
-    sep = "; " if any(desc for _, desc in items) else ", "
-    joined = sep.join(f"{model_id} — {desc}" if desc else model_id for model_id, desc in items)
-    suffix = f" (+{omitted} more; any exact listed ID works)" if omitted else ""
-    return f" Other IDs: {joined}{suffix}."
-
-
 def _image_model_description(entries: tuple[ImageModel, ...]) -> str:
-    """Concise, bounded ``model`` field copy: names the default and top safe IDs without enum bloat."""
+    """Constant-size ``model`` field copy: the default (when its ID is safe) and where the full list is."""
 
-    default = entries[0]
-    seen: set[str] = set()
-    if _is_safe_image_model_id(default.model_id):
-        seen.add(default.model_id)
-        default_desc = _clean_image_description(default.description, default.model_id)
-        lead = (
-            f"Optional. Default: {default.model_id} — {default_desc}."
-            if default_desc
-            else f"Optional. Default: {default.model_id}."
-        )
-    else:
-        lead = "Optional. Omit to use the configured default."
-
-    others = [
-        model
-        for model in entries[1:]
-        if _is_safe_image_model_id(model.model_id) and not (model.model_id in seen or seen.add(model.model_id))
-    ]
-    if not others:
-        return lead
-
-    shown = others[: _MAX_IMAGE_MODEL_NAMES - 1]
-    extra = len(others) - len(shown)
-    items = [(model.model_id, _clean_image_description(model.description, model.model_id)) for model in shown]
-    while len(lead) + len(_render_other_image_models(items, extra)) > _MAX_IMAGE_MODEL_DESC_CHARS:
-        desc_index = next((i for i in range(len(items) - 1, -1, -1) if items[i][1]), None)
-        if desc_index is not None:
-            items[desc_index] = (items[desc_index][0], "")
-        elif items:
-            items.pop()
-            extra += 1
-        else:
-            break
-    return lead + _render_other_image_models(items, extra)
+    default = entries[0].model_id
+    lead = (
+        f"Optional. Omit to use the default ({default})."
+        if _is_safe_image_model_id(default)
+        else "Optional. Omit to use the configured default."
+    )
+    return f"{lead} Run `{_IMAGE_MODELS_COMMAND}` to list available image model IDs."
 
 
 def image_generate_spec(models: ImageModels) -> ToolSpec:
     """The ``image_generate`` spec of a turn (§7.2): ``prompt`` is required and ``model`` is an optional string naming
-    the default and a bounded set of top IDs; ``size``, ``images`` and ``n`` are offered when one of them takes it."""
+    the default and where to list the rest; ``size``, ``images`` and ``n`` are offered when one of them takes it."""
 
     entries = models.models
     properties: dict[str, Any] = {
