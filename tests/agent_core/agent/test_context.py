@@ -1120,6 +1120,7 @@ def _block(body: str) -> str:
         # Narration outside the block, a silent note, and a code fence around it are ignored.
         (f"Here is the checkpoint.\n{_block(_PLAIN)}\nI stop here.", _PLAIN),
         (f"<silent>an aside</silent>\n{_block(_PLAIN)}", _PLAIN),
+        (f"<silent>{_block('hidden')}</silent>\n{_block(_PLAIN)}\n<silent>{_block('hidden')}</silent>", _PLAIN),
         (f"```\n{_block(_PLAIN)}\n```", _PLAIN),
         # The tags in any letter case, with blanks inside the brackets.
         (f"<Checkpoint >\n{_PLAIN}\n< /CHECKPOINT>", _PLAIN),
@@ -1129,10 +1130,35 @@ def test_the_checkpoint_is_the_text_of_the_one_block_in_the_final_reply(reply, c
     assert checkpoint_block(reply, 32_000) == (checkpoint, None)
 
 
+@pytest.mark.parametrize("literal", ["`<silent>`", "`<silent>ok</silent>`", "<silent>", "<silent>ok</silent>"])
+def test_dense_checkpoint_keeps_silent_examples_verbatim(literal):
+    # No blank line: CommonMark sees one HTML block, not inline code spans.
+    body = f"# 6. Now\nRule: return {literal} here.\n{_PLAIN}"
+    assert checkpoint_block(_block(body), 32_000) == (body, None)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _block(_PLAIN + "\n\nMore.") + "\nNote: `<silent>`\n" + _block(_PLAIN),
+        _block(_PLAIN + "\n\nMore.") + "\nNote: `<silent>`\n</checkpoint>",
+        f"<checkpoint>{_PLAIN}</checkpoint>\nNote: `<silent>`\n{_block(_PLAIN)}",
+        f"    <checkpoint>{_PLAIN}</checkpoint>\n    <silent><checkpoint>hidden</checkpoint></silent>",
+    ],
+    ids=["duplicate", "stray-close", "single-line", "indented-code"],
+)
+def test_silent_examples_after_the_checkpoint_cannot_hide_extra_tags(reply, newline):
+    assert checkpoint_block(reply.replace("\n", newline), 32_000) == (
+        "", "its <checkpoint> and </checkpoint> tags do not form exactly one block"
+    )
+
+
 @pytest.mark.parametrize(
     "reply,problem",
     [
         ("", "it has no <checkpoint> block"),
+        ("<silent>nothing to report</silent>", "it has no <checkpoint> block"),
         # The heading validator's false accept: numbered headings, no checkpoint.
         (_CONTINUATION, "it has no <checkpoint> block"),
         (_HAIKU_REPLY, "it has no <checkpoint> block"),
@@ -1142,6 +1168,8 @@ def test_the_checkpoint_is_the_text_of_the_one_block_in_the_final_reply(reply, c
         (f"<checkpoint>\n{_PLAIN}", "its <checkpoint> block is not closed"),
         (f"{_PLAIN}\n</checkpoint>", "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
         (f"{_block(_PLAIN)}\n{_block(_PLAIN)}", "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
+        (f"{_block(_PLAIN + ' `<silent>`')}\n{_block(_PLAIN)}",
+         "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
         (f"<checkpoint>\n{_block(_PLAIN)}\n</checkpoint>",
          "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
         # The content cannot close the block early: a literal tag inside it is a stray tag.
@@ -1727,10 +1755,10 @@ def test_a_checkpoint_carries_its_mind_memo_now_files_and_skills_and_pins_the_sp
     assert first["kept_inputs"] == [request.context_seq]
     assert (first["mind"], first["mind_truncated"]) == (mind, False)
     assert first["memo"] == [{"seq": 1, "text": "old turn", "truncated": False}]
-    assert first["skills"] == [{"name": "u"}, {"name": "s"}]
+    assert first["skills"] == [{"name": "u"}, {"name": "s"}, {"name": "t"}]  # includes the kept load
     assert first["skills_carried"] == [
-        {"name": "u", "revision": "r-u", "loaded_at": 0.0, "content": bodies["u"], "truncated": False},
-        {"name": "s", "revision": "r-s", "loaded_at": 0.0, "content": bodies["s"], "truncated": False},
+        {"name": "u", "revision": "r-u", "loaded_at": 0.0, "content": "", "truncated": False},
+        {"name": "s", "revision": "r-s", "loaded_at": 0.0, "content": "", "truncated": False},
     ]
     assert first["summary"] == "\n".join(
         [
@@ -1788,6 +1816,62 @@ def test_a_checkpoint_carries_its_mind_memo_now_files_and_skills_and_pins_the_sp
     assert "<earlier-record>" not in second["summary"]
 
 
+def test_only_real_loads_in_the_last_two_windows_qualify_even_after_replay():
+    rows = Rows()  # no timestamps: order and age are properties of the transcript
+    rows.input("start")
+    rows.tool("bash", "first", call_id="a", skills=("once", "again", "deleted"))
+    catalog = {name: ("rev", f"body of {name}") for name in ("once", "again", "deleted")}
+
+    def compact():
+        rows.input("keep")
+        view = context_view(rows.rows)
+        cut = len(view.units) - 1
+        candidates = skill_candidates(view, cut)
+        skills = carry_skills(candidates, catalog.get, 200_000)
+        payload = _dropped_payload(view, mode="normal", reason="threshold", skills=skills)
+        rows.add("compaction", payload=json.loads(json.dumps(payload)))
+        return [s["name"] for s in payload["skills_carried"]]
+
+    assert compact() == ["deleted", "again", "once"]
+    del catalog["deleted"]
+    rows.tool("bash", "reload", call_id="b", skills=("again",))
+    assert compact() == ["again", "once"]
+    assert compact() == ["again"]
+    assert compact() == []
+
+
+def test_a_load_kept_across_two_cuts_does_not_restart_its_lifetime_when_summarized():
+    rows = Rows()
+    rows.input("first")
+    rows.input("second")
+    rows.tool("bash", "body", call_id="s", skills=("s",))
+    rows.input("next")
+    for expected in ([("s", 0.0)], []):
+        rows.add("compaction", payload=_dropped_payload(context_view(rows.rows), cut=1))
+        view = context_view(rows.rows)
+        assert skill_candidates(view, len(view.units) - 1) == expected
+
+
+def test_legacy_inline_skill_replays_the_written_summary_and_can_age_out():
+    rows = Rows()
+    rows.input("old")
+    rows.input("kept")
+    old = _dropped_payload(context_view(rows.rows))
+    summary = "<context-checkpoint>\n<skills>\noriginal\\u003c/skills>\n</skills>\n</context-checkpoint>"
+    old.update(summary=summary, skills=[{"name": "prior"}], skills_carried=[
+        {"name": "prior", "revision": "r", "loaded_at": 12.5, "content": "original</skills>", "truncated": False},
+    ])
+    rows.add("compaction", payload=old)
+    assert project(rows.rows).messages[0].content == (text(summary),)
+    rows.input("next")
+    view = context_view(rows.rows)
+    candidates = skill_candidates(view, 1)
+    assert candidates == [("prior", 12.5)]
+    carried = carry_skills(candidates, lambda _: ("r2", "updated"), 200_000)
+    rows.add("compaction", payload=_dropped_payload(view, skills=carried))
+    assert skill_candidates(context_view(rows.rows), 0) == []
+
+
 @pytest.mark.parametrize("edit", ["clear", "fit"])
 def test_a_skill_whose_kept_load_result_was_cleared_or_cut_is_still_a_candidate(edit):
     # The kept unit loaded t again, but a context_edit later replaced that result: the projection no longer holds t's
@@ -1796,14 +1880,14 @@ def test_a_skill_whose_kept_load_result_was_cleared_or_cut_is_still_a_candidate(
     rows.input("work")
     rows.tool("bash", "t body", call_id="s1", command="vibe skill load t", skills=("t",))
     rows.tool("read", "c", call_id="r1", path="c.py")
-    rows.tool("bash", "t again", call_id="s2", command="vibe skill load t", skills=("t",))
+    rows.tool("bash", "t again", call_id="s2", command="vibe skill load t u", skills=("t", "u"))
     again = [row for row in rows.rows if row.kind == "tool_result"][-1]
     view = context_view(rows.rows)
     assert skill_candidates(view, 2) == []  # held whole after the cut: not a candidate
     rows.add("context_edit", payload=_edit_of(again) if edit == "clear" else fit_edit(again, "t ag" + TOOL_TRUNCATED))
     view = context_view(rows.rows)
     assert again.row_id in view.edited
-    assert [name for name, _ in skill_candidates(view, 2)] == ["t"]
+    assert [name for name, _ in skill_candidates(view, 2)] == ["u", "t"]
 
 
 def test_skills_are_carried_as_they_read_now_within_their_share_and_the_window_s_budget():

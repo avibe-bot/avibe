@@ -238,7 +238,7 @@
         },
         "skills": {
           "type": "array",
-          "description": "Names of the skills the row carries back (`skills_carried`), the most recently loaded first, at most 20. A `checkpoint-v4` row: the skills the summarized rows loaded, cumulative, minus those whose load result was still in the context, listed by name only in `<skills-loaded>`.",
+          "description": "Real loads in this window: fresh carries first, then recent kept loads, at most 20 (section 7). Earlier v5 rows list every carry; v4 rows list cumulative names excluding whole kept loads.",
           "items": {
             "type": "object",
             "required": [
@@ -320,7 +320,7 @@
               },
               "content": {
                 "type": "string",
-                "description": "Its text as its load prints it, cut to 5,000 tokens."
+                "description": "Empty string: the body is stored once in summary. Earlier rows also contain the inline text here, cut to 5,000 tokens."
               },
               "truncated": {
                 "type": "boolean"

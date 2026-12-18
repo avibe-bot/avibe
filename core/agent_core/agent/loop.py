@@ -2215,9 +2215,9 @@ class Agent:
         return (*self._rehydrated(), *view.messages)
 
     async def _dropped(self, view: ContextView, cut: int, *, carry: bool, window: int) -> dict[str, Any]:
-        """A dropped row's fields (section 8 c): no model call. When ``carry``, the previous checkpoint as it was (its
-        now, mind, and skills) and a memo that keeps every message, the new ones included, no one choosing among
-        them; otherwise all of it left out, and said so."""
+        """A dropped row's fields (section 8 c): no model call. When ``carry``, the previous now and mind,
+        still-recent skills resolved as for a normal checkpoint, and a memo that keeps every message, the new ones
+        included, no one choosing among them; otherwise all of it left out, and said so."""
         previous = view.compaction.payload if view.compaction is not None else {}
         text = previous.get("checkpoint", "")
         fields: dict[str, Any] = {
@@ -2234,24 +2234,9 @@ class Agent:
                 mind=mind,
                 mind_shown=self._mind_shown(mind, window),
                 memo=fit_memo(self._memo_list(view, cut).select(None), memo_budget(window)),
-                skills=await self._kept_skills(view, window),
+                skills=await self._carried_skills(view, cut, window, previous_only=True),
             )
         return fields
-
-    async def _kept_skills(self, view: ContextView, window: int) -> tuple[CarriedSkill, ...]:
-        """The skills a drop keeps (section 8 c): the latest checkpoint's, as it carried them. A ``checkpoint-v4`` row
-        names them only, so the host renders them now, as a checkpoint would carry them (section 7)."""
-        row = view.compaction
-        previous = row.payload if row is not None else {}
-        if "skills_carried" in previous:
-            return tuple(CarriedSkill(**skill) for skill in previous["skills_carried"])
-        host = self.context.host if self.context is not None else None
-        names = [skill["name"] for skill in previous.get("skills", ())]
-        if host is None or not names:
-            return ()
-        written = (row.created_at or 0.0) if row is not None else 0.0
-        rendered = await self._scope.call(lambda: asyncio.to_thread(host.skill_contents, self.session_id, names))
-        return carry_skills([(name, written) for name in names], rendered.get, window)
 
     @staticmethod
     def _carryable(view: ContextView) -> bool:
@@ -2773,12 +2758,21 @@ class Agent:
         await self._scope.call(lambda: asyncio.to_thread(write), interruptible=False)
         return MIND_CUT.format(path=path)
 
-    async def _carried_skills(self, view: ContextView, cut: int, window: int) -> tuple[CarriedSkill, ...]:
+    async def _carried_skills(
+        self, view: ContextView, cut: int, window: int, *, previous_only: bool = False
+    ) -> tuple[CarriedSkill, ...]:
         """The skills a checkpoint at ``cut`` carries back (section 7), rendered by the host as they read now: every
         candidate in one call, off the event loop (resolving skills reads the filesystem)."""
         host = self.context.host if self.context is not None else None
+        if host is None:
+            return ()
         candidates = skill_candidates(view, cut)
-        if host is None or not candidates:
+        if previous_only:
+            # A mechanical drop must not add new bodies at the expense of the previous mind and memo.
+            previous = view.compaction.payload if view.compaction is not None else {}
+            prior = {skill["name"] for skill in previous.get("skills_carried", previous.get("skills", ()))}
+            candidates = [pair for pair in candidates if pair[0] in prior]
+        if not candidates:
             return ()
         names = [name for name, _ in candidates]
         rendered = await self._scope.call(lambda: asyncio.to_thread(host.skill_contents, self.session_id, names))

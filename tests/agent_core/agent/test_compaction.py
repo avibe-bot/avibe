@@ -2455,23 +2455,29 @@ async def test_a_host_that_cannot_say_who_typed_what_still_lets_the_ladder_drop(
     assert drops and all(row.payload["mode"] == "dropped" and row.payload["memo"] == [] for row in drops)
 
 
-async def test_a_drop_after_a_v4_row_carries_its_skills_rendered_now(tmp_path):
-    # A checkpoint-v4 row names its skills only. A drop that keeps it carries them as a checkpoint would: rendered by
-    # the host now (section 8 c), not lost with the summary the drop replaces.
+@pytest.mark.parametrize("legacy", [True, False], ids=["v4-names", "v5-inline"])
+async def test_a_drop_rechecks_the_previous_skills_against_the_current_catalog(tmp_path, legacy):
+    # A drop cannot blindly reuse stored bodies: a skill can disappear, and new checkpoints store only metadata.
     store = InMemoryTranscriptStore()
     body = '<skill_content name="review">\nRead the whole diff first.\n</skill_content>'
     host = Host(skills={"review": body})
     context = _v5(tmp_path, host)
     await _history_on_a_large_window(store, [5_000] * 4)
     view = context_view(await store.load("session"))
-    v4 = compaction_payload(
+    prior = compaction_payload(
         view, len(view.units) - 1, mode="normal", reason="threshold", checkpoint=CHECKPOINT_BODY, state=(),
         earlier_record=None, tokens_before=1, threshold=2, window=1_000_000, summarizer=None, usage=None,
     )
-    for key in ("mind", "mind_truncated", "memo", "skills_carried"):
-        del v4[key]
-    v4["skills"] = [{"name": "review"}]
-    await store.append_payloads("session", [("compaction", v4)])
+    prior["skills"] = [{"name": "review"}, {"name": "deleted"}]
+    if legacy:
+        for key in ("mind", "mind_truncated", "memo", "skills_carried"):
+            del prior[key]
+    else:
+        prior["skills_carried"] = [
+            {**item, "revision": "r", "loaded_at": 1.0, "content": "obsolete", "truncated": False}
+            for item in prior["skills"]
+        ]
+    await store.append_payloads("session", [("compaction", prior)])
     await _history_on_a_large_window(store, [5_000] * 12, row="more")
     model = Model([[Done(assistant("done"))]], [[ProviderError("server", "down", False)]])
     events = await run(make_agent(model, store=store, context=context))
@@ -2479,7 +2485,8 @@ async def test_a_drop_after_a_v4_row_carries_its_skills_rendered_now(tmp_path):
     _, first, *_ = [row for row in await store.load("session") if row.kind == "compaction"]
     assert first.payload["mode"] == "dropped" and first.payload["checkpoint"] == CHECKPOINT_BODY
     (carried,) = first.payload["skills_carried"]
-    assert (carried["name"], carried["content"]) == ("review", body) and ["review"] in host.rendered
+    assert carried["name"] == "review" and ["review", "deleted"] in host.rendered
+    assert json.dumps(first.payload).count("Read the whole diff first.") == 1
     assert f"<skills>\n{SKILLS_LEAD_CARRIED}\n{body}\n</skills>" in first.payload["summary"]
 
 
@@ -2496,7 +2503,8 @@ async def test_the_skills_a_checkpoint_takes_out_come_back_as_they_read_now(tmp_
     (row,) = [row for row in await store.load("session") if row.kind == "compaction"]
     assert row.payload["skills"] == [{"name": "review"}] and host.rendered == [["review"]]  # one call per checkpoint
     (carried,) = row.payload["skills_carried"]
-    assert (carried["name"], carried["revision"], carried["content"]) == ("review", "rev-review", body)
+    assert (carried["name"], carried["revision"]) == ("review", "rev-review")
+    assert json.dumps(row.payload).count("Read the whole diff first.") == 1
     assert f"<skills>\n{SKILLS_LEAD_CARRIED}\n{body}\n</skills>" in row.payload["summary"]
 
 

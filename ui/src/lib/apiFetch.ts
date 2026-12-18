@@ -1,5 +1,5 @@
 import i18n from 'i18next';
-import { appLanguageFor, LANGUAGE_CHOICE_KEY } from '../i18n/options';
+import { appLanguageFor, LANGUAGE_CHOICE_KEY, type AppLanguage } from '../i18n/options';
 import { isRetiredAddressResponse, noteRetiredAddressResponse } from './addressRetired';
 import { buildInFlightGetKey, invalidateInFlightGets, runSingleFlightGet } from './inFlightGets';
 import { reportRemoteAuthorizationState } from './remoteAuth';
@@ -258,18 +258,28 @@ async function attachOwnSessionPageReport(
   }
 }
 
-function activeAppLanguage(): string | null {
+function activeAppLanguage(): AppLanguage | null {
   const live = i18n.resolvedLanguage || i18n.language;
   if (typeof live === 'string' && live.trim()) {
-    return appLanguageFor(live);
+    return appLanguageFor(live.trim());
   }
   try {
     const stored = typeof window !== 'undefined' ? window.localStorage?.getItem(LANGUAGE_CHOICE_KEY) : null;
-    if (stored && stored.trim()) return appLanguageFor(stored);
+    if (stored && stored.trim()) return appLanguageFor(stored.trim());
   } catch {
     // Restricted storage or minimal test stub: keep the browser default Accept-Language.
   }
   return null;
+}
+
+function forwardsAppLanguage(method: string, requestPath: string): boolean {
+  if (method === 'POST') {
+    return (
+      /^\/api\/sessions(?:\/[^/]+\/messages|\/[^/]+\/queue\/[^/]+\/send-now)?$/.test(requestPath)
+      || requestPath === '/api/instance-address/change'
+    );
+  }
+  return method === 'PUT' && requestPath === '/api/permissions/authorized-users';
 }
 
 export async function apiFetch(
@@ -284,11 +294,7 @@ export async function apiFetch(
   if (method === 'POST' && /^\/api\/sessions\/[^/]+\/messages$/.test(requestPath)) {
     headers.set('X-Avibe-Input-Source', inputTerminalHint());
   }
-  if (
-    method === 'POST'
-    && !headers.has('Accept-Language')
-    && (/^\/api\/sessions(?:\/[^/]+\/messages|\/[^/]+\/queue\/[^/]+\/send-now)?$/.test(requestPath))
-  ) {
+  if (!headers.has('Accept-Language') && forwardsAppLanguage(method, requestPath)) {
     const language = activeAppLanguage();
     if (language) headers.set('Accept-Language', language);
   }
