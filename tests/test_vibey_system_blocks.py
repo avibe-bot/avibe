@@ -89,7 +89,10 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
     blocks = split_system(snapshots.load("s").snapshot.prefix, "zh")
     assert "".join(i.text for i in blocks) == system
     assert len({i.id for i in blocks}) == len(blocks)
-    assert all(i.chars == len(i.text) and i.estimated_tokens == (len(i.text.encode()) + 3) // 4 for i in blocks)
+    # The editor's route-neutral estimate charges an extra half byte per UTF-8 continuation byte.
+    for item in blocks:
+        assert item.chars == len(item.text)
+        assert item.estimated_tokens == (3 * len(item.text.encode()) - item.chars + 7) // 8
     assert all(i.label and i.hint and "systemBlocks." not in i.label + i.hint for i in blocks)
     assert all(i.source_kind is None and i.source_path for i in blocks if i.origin == "builtin")
     person = {i.id: i for i in blocks if i.origin == "person"}
@@ -147,6 +150,9 @@ async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session,
             settings = SettingsStore()
             assert settings.bind_user_with_code("U", "Pat", settings.create_bind_code().code, platform="slack")[0]
         h = _Harness(engine, tmp_path, "avibe", [], tools=tools, session_id=session)
+        if case == "truncated":
+            # Keep the full CJK fixture below admission pressure without changing the pinned wire or output cap.
+            h.controller.hub_limits["context_window"] = 64_000
         launch = await h.controller._resolve("vibey", "test-model")
         h.controller.model_hub_runtime.describe_vibey_request = AsyncMock(return_value=launch)
         monkeypatch.setattr(h.agent, "_avibe_sections", AsyncMock(return_value=(sections, None)))
