@@ -58,6 +58,7 @@ from storage import messages_service
 from storage import workbench_sessions_service
 from storage.db import create_sqlite_engine
 from storage.models import (
+    agent_events,
     agent_runs,
     agent_sessions,
     media_objects,
@@ -5671,7 +5672,9 @@ def test_scheduled_submit_preserves_trigger_provenance_after_prewrite_failure(
     assert ("queue.updated", {"session_id": "ses_fsm"}) in published
 
 
-def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(managers) -> None:
+@pytest.mark.parametrize("status", ["running", "canceled", "failed"])
+def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(managers, status) -> None:
+    """MESSAGE-DELIVERY-344: an unwritten cancellation releases only its own batch input."""
     manager, _other, engine, _engine_b, starts = managers
     delivery_id = delivery_store.new_delivery_id()
     surviving_delivery_id = delivery_store.new_delivery_id()
@@ -5679,17 +5682,16 @@ def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(manage
     attempt_id = delivery_store.new_attempt_id()
     run_id = "run-canceled-after-start-claim"
     now = "2026-08-01T00:00:00Z"
-    with engine.begin() as conn:
+    with manager._runtime_start_owner("ses_fsm", "codex") as owner, engine.begin() as conn:
         conn.execute(
             agent_runs.insert().values(
                 id=run_id,
                 definition_id=None,
                 run_type="agent",
-                status="running",
-                cancel_requested=1,
+                status="queued",
+                delivery_id=delivery_id,
                 session_id="ses_fsm",
                 created_at=now,
-                completed_at=now,
                 updated_at=now,
                 metadata_json="{}",
             )
@@ -5729,8 +5731,9 @@ def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(manage
             ),
             dispatch_text="surviving batch input",
         )
-        delivery_store.claim_start_batch(
+        assert manager._claim_start_batch(
             conn,
+            owner=owner,
             turn_id=turn_id,
             session_id="ses_fsm",
             backend="codex",
@@ -5738,11 +5741,10 @@ def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(manage
             dispatch_text="must not run\n\nsurviving batch input",
             attempt_id=attempt_id,
         )
-        conn.execute(
-            update(agent_runs)
-            .where(agent_runs.c.id == run_id)
-            .values(delivery_id=delivery_id)
-        )
+        assert conn.execute(select(agent_runs.c.started_at).where(agent_runs.c.id == run_id)).scalar_one()
+        conn.execute(update(agent_runs).where(agent_runs.c.id == run_id).values(
+            status=status, cancel_requested=int(status == "running"),
+        ))
 
     assert asyncio.run(manager._start_persisted_turn(turn_id, context=_context())) is False
     assert [text for _turn_id, text in starts] == ["surviving batch input"]
@@ -5753,14 +5755,248 @@ def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(manage
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
     assert turn is not None and turn["terminal_outcome"] == "not_written"
+    assert turn["terminal_evidence_kind"] == "agent_run_terminal_before_native_dispatch"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize(("status", "proof", "expected"), [
+    ("succeeded", "tool_call", "completed"),
+    ("failed", "tool_call", "failed"),
+    ("failed", "tool_result", "failed"),
+    ("failed", "assistant", "failed"),
+    ("canceled", "silent_terminal", "canceled"),
+    ("canceled", "reply", "canceled"),
+    ("succeeded", "run_only", "completed"),
+    ("failed", "output", "failed"),
+    ("failed", "other_turn", None),
+])
+async def test_terminal_run_recovery_after_busy_native_bind(managers, monkeypatch, status, proof, expected, restart):
+    """MESSAGE-DELIVERY-344: terminal Run recovery cannot undo a native execution."""
+    manager, recovery, engine, _engine_b, starts = managers
+    now = "2026-08-01T00:00:01Z"
+    delivery_id = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(
+        engine, delivery_id=delivery_id, text="do this once", now=now, run_id="run", trigger="agent_run",
+    )
+    backend = "vibey" if proof in {"tool_result", "silent_terminal", "assistant"} else "codex"
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).values(agent_backend=backend))
+    await _run_with_busy_bind(manager, monkeypatch, starts, backend=backend)
+    [(turn_id, _)] = starts
+    with engine.begin() as conn:
+        turn = delivery_store.get_turn(conn, turn_id)
+        assert turn["state"] == "starting" and turn["start_receipt_outcome"] != "accepted"
+        if proof in {"tool_call", "tool_result", "silent_terminal", "other_turn"}:
+            conn.execute(agent_events.insert().values(
+                id="tool", session_id="ses_fsm", turn_id=turn_id if proof != "other_turn" else "other",
+                platform="avibe", event_type="tool_call" if proof == "other_turn" else proof,
+                visibility="context" if proof == "tool_result" else "trace", content_json="{}", metadata_json="{}",
+                created_at=now, updated_at=now,
+            ))
+        if proof == "assistant":
+            response = messages_service.append(
+                conn, scope_id=None, session_id="ses_fsm", platform="avibe", author="agent", source="agent",
+                message_type="assistant", text="response", metadata={"turn_id": turn_id},
+            )
+            conn.execute(update(messages).where(messages.c.id == response["id"]).values(context_seq=1))
+        if proof == "reply":
+            assert delivery_store.record_turn_reply(conn, turn_id, "done")
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "run").values(
+            status=status, completed_at=now, result_text="response" if proof == "output" else None,
+        ))
+
+    if restart:
+        await recovery.recover_durable_delivery_state("ses_fsm", service_restart=True)
+    for _ in range(2):
+        await recovery._resume_durable_session("ses_fsm")
+    assert starts == [(turn_id, "do this once")]
+    with engine.connect() as conn:
+        recovered = delivery_store.get_turn(conn, turn_id)
+        delivery = delivery_store.get_delivery(conn, delivery_id)
+        if expected is None and restart:
+            assert recovered["terminal_outcome"] == "failed" and recovered["start_receipt_outcome"] == "unknown"
+            assert delivery["state"] == "retired" and delivery["message_id"] is None
+            return
+        assert recovered["terminal_outcome"] == expected
+        assert delivery["turn_id"] == turn_id
+        if expected is None:
+            assert recovered["state"] == "starting" and delivery["state"] == "claimed"
+            assert delivery["message_id"] is None
+        else:
+            assert recovered["terminal_evidence_kind"] == "agent_run_terminal_after_native_dispatch"
+            assert recovered["start_receipt_outcome"] == "accepted"
+            assert delivery["state"] == "accepted" and delivery["message_id"] == delivery_id
+            assert delivery_store.message_for_delivery(conn, delivery) is not None
+
+
+async def _run_with_busy_bind(manager, monkeypatch, starts, *, backend="codex", cancel_run=None):
+    busy = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+
+    async def dispatch(_controller, context, text, **kwargs):
+        set_dispatch_phase(context, DISPATCH_PHASE_ATTEMPTING)
+        starts.append((context.platform_specific["turn_token"], text))
+        with monkeypatch.context() as patch:
+            patch.setattr("core.session_turns.reserve_write_lock", busy)
+            await manager.schedule_native_start(context, backend=backend, runtime_key="key", runtime_turn_id="runtime")
+        if cancel_run:
+            await manager.cancel("ses_fsm", agent_run_id=cancel_run)
+        return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT, backend_dispatch_attempted=True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+        patch.setattr(manager, "_run", SessionTurnManager._run.__get__(manager))
+        assert await manager.drain_delivery_queue("ses_fsm")
+        await manager.in_flight["ses_fsm"].task
+    busy.assert_called_once()
+
+
+@pytest.fixture
+def linked_batch(managers):
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+    from storage.background import SQLiteBackgroundTaskStore
+
+    manager, recovery, engine, _engine_b, starts = managers
+    path = Path(str(engine.url.database))
+    store = SQLiteBackgroundTaskStore(path)
+    requests = TaskExecutionStore(root=path.parent / "unused")
+    definitions = ScheduledTaskStore(path=path.parent / "unused.json")
+    requests._sqlite = definitions._sqlite = store
+    service = ScheduledTaskService(controller=manager.controller, store=definitions, request_store=requests)
+    manager.controller.scheduled_task_service = recovery.controller.scheduled_task_service = service
+    for index, name in enumerate(("first", "second")):
+        _insert_queued_delivery_with_run(
+            engine, delivery_id=delivery_store.new_delivery_id(), text=name, now=f"2026-08-01T00:00:0{index}Z",
+            run_id=name, trigger="agent_run",
+        )
+    yield manager, recovery, engine, starts
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_busy_run_dispatch_fence_preserves_batch(linked_batch, monkeypatch, persistent):
+    """MESSAGE-DELIVERY-344: a rolled-back guard is not a failed native launch."""
+    manager, _, engine, starts = linked_batch
+    original = delivery_store.mark_start_unknown
+    attempts = []
+    loop_thread = threading.get_ident()
+
+    def busy(conn, turn_id, **kwargs):
+        marked = original(conn, turn_id, **kwargs)
+        if kwargs["receipt"].get("reason") == "run_dispatch_attempted":
+            attempts.append(threading.get_ident())
+            if persistent or len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")  # roll back even the receipt
+        return marked
+
+    async def dispatch(_controller, context, text, **kwargs):
+        starts.append((context.platform_specific["turn_token"], text))
+        await manager.schedule_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+        return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT, backend_dispatch_attempted=True)
+
+    monkeypatch.setattr(manager, "_run", SessionTurnManager._run.__get__(manager))
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery_store, "mark_start_unknown", busy)
+        assert await manager.drain_delivery_queue("ses_fsm")
+        await manager.in_flight["ses_fsm"].task
+    with engine.connect() as conn:
+        assert conn.execute(select(agent_runs.c.status)).scalars().all() == ["running", "running"]
+    assert loop_thread not in attempts and len(attempts) == (3 if persistent else 2)
+    if persistent:
+        assert not starts and not manager.in_flight
+        with engine.connect() as conn:
+            turn = delivery_store.active_turn(conn, "ses_fsm")
+            assert turn["state"] == "starting" and turn["start_receipt_outcome"] is None
+            assert turn["settled_by"] is None
+        assert [row["state"] for row in _rows(engine)] == ["claimed", "claimed"]
+        observations, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+        [owner] = observations
+        assert owner.turn_id == turn["id"] and await manager.recover_runtime_delivery_observation(owner)
+        await manager.in_flight["ses_fsm"].task
+    [(turn_id, text)] = starts
+    assert "first" in text and "second" in text
+    assert [(row["turn_id"], row["state"]) for row in _rows(engine)] == [(turn_id, "accepted")] * 2
+
+
+@pytest.mark.asyncio
+async def test_busy_run_refusal_keeps_unlaunched_sibling(linked_batch, monkeypatch):
+    """MESSAGE-DELIVERY-344: the guard's refusal transaction can also lose the writer."""
+    manager, recovery, engine, starts = linked_batch
+    dispatch = AsyncMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_run", SessionTurnManager._run.__get__(manager))
+        patch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+        busy = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+        patch.setattr(manager, "_terminal_run_start_outcome", busy)
+        assert await manager.drain_delivery_queue("ses_fsm")
+        with engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == "first").values(status="canceled"))
+        await manager.in_flight["ses_fsm"].task
+    busy.assert_called_once()
+    dispatch.assert_not_awaited()
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm")["start_receipt_outcome"] is None
+        assert conn.scalar(select(agent_runs.c.status).where(agent_runs.c.id == "second")) == "running"
+    await recovery._resume_durable_session("ses_fsm")
+    assert [text for _, text in starts] == ["second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["stop", "mixed", "running"])
+async def test_restart_with_proven_batch_after_busy_bind(linked_batch, monkeypatch, case):
+    """MESSAGE-DELIVERY-344: a missing unanimous result does not negate acceptance."""
+    manager, recovery, engine, starts = linked_batch
+    await _run_with_busy_bind(manager, monkeypatch, starts, cancel_run="first" if case == "stop" else None)
+    [(turn_id, _)] = starts
+    with engine.begin() as conn:
+        assert delivery_store.record_turn_reply(conn, turn_id, "native output")
+        if case == "stop":
+            conn.execute(update(agent_runs).values(cancel_requested=1))
+        if case == "mixed":
+            conn.execute(update(agent_runs).where(agent_runs.c.id == "first").values(status="succeeded"))
+    await recovery.recover_durable_delivery_state("ses_fsm", service_restart=True)
+    await recovery._resume_durable_session("ses_fsm")
+    assert len(starts) == 1 and len(_rows(engine)) == 2
+    with engine.connect() as conn:
+        turn = delivery_store.get_turn(conn, turn_id)
+        assert turn["start_receipt_outcome"] == "accepted"
+        assert turn["terminal_outcome"] == ("canceled" if case == "stop" else "failed")
+        rows = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+        assert len(rows) == 2
+        assert {row["message_id"] for row in rows} == {turn["initial_delivery_id"]}
+        assert all(row["state"] == "accepted" for row in rows)
+        assert delivery_store.message_for_delivery(conn, rows[0])["content_text"] == "first\nsecond"
+        statuses = conn.execute(select(agent_runs.c.status).order_by(agent_runs.c.id)).scalars().all()
+        assert statuses == {"stop": ["canceled"] * 2, "mixed": ["succeeded", "failed"], "running": ["failed"] * 2}[case]
+
+
+@pytest.mark.asyncio
+async def test_pending_stop_after_busy_native_bind_cannot_replay_batch(managers, monkeypatch):
+    manager, recovery, engine, _engine_b, starts = managers
+    for name in ("first", "second"):
+        _insert_queued_delivery_with_run(
+            engine, delivery_id=delivery_store.new_delivery_id(), text=name, now="2026-08-01T00:00:01Z", run_id=name,
+        )
+    await _run_with_busy_bind(manager, monkeypatch, starts, cancel_run="first")
+    [(turn_id, _)] = starts
+    with engine.connect() as conn:
+        assert delivery_store.get_turn(conn, turn_id)["control_state"] == "pending"
+        assert len(delivery_store.initial_deliveries_for_turn(conn, turn_id)) == 2
+    await recovery._resume_durable_session("ses_fsm")
+    assert len(starts) == 1
+    assert [row["state"] for row in _rows(engine)] == ["claimed", "claimed"]
+
+
+@pytest.mark.parametrize("claimed", [False, True])
 def test_terminal_run_wins_after_turn_launch_before_runner_dispatch(
     managers,
     monkeypatch,
+    claimed,
 ) -> None:
-    manager, _other, engine, _engine_b, _starts = managers
-    manager._run = SessionTurnManager._run.__get__(manager, SessionTurnManager)
+    manager, _other, engine, _engine_b, starts = managers
+    run = SessionTurnManager._run.__get__(manager)
     native_dispatch = AsyncMock()
     monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", native_dispatch)
     delivery_id = delivery_store.new_delivery_id()
@@ -5798,6 +6034,7 @@ def test_terminal_run_wins_after_turn_launch_before_runner_dispatch(
                 id=run_id,
                 run_type="task_run",
                 status="failed",
+                started_at=now if claimed else None,
                 session_id="ses_fsm",
                 delivery_id=delivery_id,
                 cancel_requested=0,
@@ -5809,8 +6046,12 @@ def test_terminal_run_wins_after_turn_launch_before_runner_dispatch(
             )
         )
 
-    async def run() -> None:
-        await manager._run(
+    _insert_queued_delivery_with_run(
+        engine, delivery_id=delivery_store.new_delivery_id(), text="next", now=now,
+    )
+
+    async def launch() -> None:
+        await run(
             "ses_fsm",
             _context(),
             "must still not run",
@@ -5821,13 +6062,14 @@ def test_terminal_run_wins_after_turn_launch_before_runner_dispatch(
         )
         await manager.in_flight["ses_fsm"].task
 
-    asyncio.run(run())
+    asyncio.run(launch())
 
     native_dispatch.assert_not_awaited()
-    assert _row(engine, delivery_id)["state"] == "retired"
     with engine.connect() as conn:
         turn = delivery_store.get_turn(conn, turn_id)
     assert turn is not None
+    assert _row(engine, delivery_id)["state"] == "retired"
+    assert [text for _, text in starts] == ["next"]
     assert turn["terminal_outcome"] == "not_written"
     assert turn["settled_by"] == "terminal_run"
 
@@ -7144,6 +7386,7 @@ def _insert_queued_delivery_with_run(
                 platform="avibe",
                 author="harness" if trigger else "user",
                 source="harness" if trigger else "user",
+                message_type="harness" if trigger else "user",
                 metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
                     "task_trigger_kind": trigger, "task_execution_id": run_id,
                 }}} if trigger else {},
@@ -10467,6 +10710,16 @@ def test_startup_recovery_reads_growing_tables_only_through_index_seeks(tmp_path
     _seed_session(engine)
     manager = SessionTurnManager(_Controller(), build_context=_context)
     manager._engine = engine
+    # Include the terminal-Run proof probes, not just discovery on an empty queue.
+    delivery_id = delivery_store.new_delivery_id()
+    _insert_queued_delivery_with_run(
+        engine, delivery_id=delivery_id, text="recover", now="2026-08-01T00:00:01Z", run_id="run", run_status="failed",
+    )
+    with engine.begin() as conn:
+        delivery_store.claim_start_batch(
+            conn, turn_id=delivery_store.new_turn_id(), session_id="ses_fsm", backend="codex",
+            deliveries=[delivery_store.get_delivery(conn, delivery_id)], dispatch_text="recover",
+        )
     statements: list[tuple[str, object]] = []
 
     def capture(_conn, _cursor, statement, parameters, _context, _executemany):
@@ -10480,7 +10733,7 @@ def test_startup_recovery_reads_growing_tables_only_through_index_seeks(tmp_path
         event.remove(engine, "before_cursor_execute", capture)
         engine.dispose()
 
-    growing = ("agent_runs", "session_turns", "message_deliveries", "agent_sessions")
+    growing = ("agent_runs", "session_turns", "message_deliveries", "agent_sessions", "agent_events", "session_turn_replies", "messages")
     live_only_indexes = {
         "uq_session_turns_live_session",
         "uq_session_turns_waiting_successor",
@@ -10494,7 +10747,7 @@ def test_startup_recovery_reads_growing_tables_only_through_index_seeks(tmp_path
                 words = detail.split()
                 if detail.startswith("SCAN ") and words[1] in growing and words[-1] not in live_only_indexes:
                     scans.append(f"{detail}  <-  {' '.join(statement.split())}")
-    assert statements, "recovery issued no statements, so this test proves nothing"
+    assert any("FROM agent_events" in statement for statement, _ in statements), "missing execution evidence probe"
     assert not scans, "startup recovery scans a growing table:\n" + "\n".join(scans)
 
 

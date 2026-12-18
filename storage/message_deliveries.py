@@ -41,6 +41,7 @@ from storage.delivery_states import (
 )
 from storage.models import (
     DELIVERY_SESSION_ORDER_PREDICATE,
+    MESSAGE_TURN_ID_SQL,
     agent_events,
     agent_runs,
     agent_sessions,
@@ -1238,6 +1239,21 @@ def turn_last_reply(conn: Connection, turn_id: str) -> str | None:
     return conn.execute(
         select(session_turn_replies.c.reply_text).where(session_turn_replies.c.turn_id == turn_id)
     ).scalar_one_or_none()
+
+
+def turn_has_native_output(conn: Connection, turn_id: str) -> bool:
+    """A Vibey tool can leave only a context result, not a mirrored tool trace."""
+    return turn_last_reply(conn, turn_id) is not None or conn.execute(
+        select(agent_events.c.id).where(
+            agent_events.c.turn_id == turn_id,
+            agent_events.c.event_type.in_(("tool_call", "tool_result", "silent_terminal")),
+        ).limit(1)
+    ).first() is not None or conn.execute(
+        select(messages.c.id).where(
+            literal_column(MESSAGE_TURN_ID_SQL) == turn_id,
+            messages.c.context_seq.is_not(None), messages.c.author == "agent",
+        ).limit(1)
+    ).first() is not None
 
 
 def cas_delivery(
@@ -2964,6 +2980,10 @@ def carry_accepted_inputs(
         eligible = provider_failed or (
             (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
         )
+        # A late-bound initial batch already ran as one prompt. A missing
+        # terminal result must not dispatch its other members a second time.
+        if row["turn_role"] == "initial" and turn.get("terminal_evidence_kind") == "agent_run_terminal_after_native_dispatch":
+            eligible = False
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
