@@ -123,8 +123,10 @@ usage(R) = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
 `transcript` is what the rows put in this request (rehydrated messages aside); `R's transcript` is what they put
 before `R` when its request was built. The anchor holds while (a) the origin is unchanged, or only the model changes
 with a matching nonempty Source identity and recognized model IDs on the family's native provider/API. These are
-Claude 5 on `anthropic/anthropic`, GPT-6 on `openai/openai_responses`, and Gemini 3 or 4 within one major on
-`gemini/google`. Custom providers, unknown aliases and missing identities cannot extend usage across models.
+Claude on `anthropic/anthropic`, GPT on `openai/openai_responses`, and Gemini on `gemini/google`, always within
+the same numeric major. A tier is one lowercase ASCII word of 2–12 letters, not a list of generations or codenames.
+Known routing, fine-tune and modality labels are excluded. A new tier and a same-shaped alias cannot be distinguished
+by spelling alone; custom providers and changed or missing Source identities cannot extend usage across models.
 Condition (b) is that the transcript up to `R` is the
 one `R`'s request carried, the content of tool results aside: the messages the rows put before `R` now are the ones
 they put there then, but a tool result's content may differ (its call id, tool name, and error flag the same), and

@@ -606,24 +606,25 @@ def _valid_usage(message: Optional[Message]) -> bool:
 
 
 def _tokenizer_family(origin: Origin) -> Optional[str]:
-    """Closed model shapes on their native provider/API only. Unknown aliases must re-estimate."""
+    """Only native provider/API pairs and whole versioned IDs; never bridge major generations."""
     pair = origin.provider, origin.api
     if pair == ("anthropic", "anthropic"):
-        if re.fullmatch(r"claude-(?:fable|opus|sonnet|haiku)-5(?:[.-][0-9]{1,2})?(?:-[0-9]{8})?", origin.model):
-            return "claude-5"
+        pattern = r"claude-(?P<tier>[a-z]{2,12})-(?P<major>[0-9]+)(?:[.-][0-9]{1,2})?(?:-[0-9]{8})?"
     elif pair == ("openai", "openai_responses"):
-        if re.fullmatch(
-            r"gpt-6(?:\.[0-9]{1,2})?(?:-(?:astra|sol|luna|terra))?(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?", origin.model
-        ):
-            return "gpt-6"
+        pattern = r"gpt-(?P<major>[0-9]+)(?:\.[0-9]{1,2})?(?:-(?P<tier>[a-z]{2,12}))?(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?"
     elif pair == ("gemini", "google"):
-        match = re.fullmatch(
-            r"(gemini-[34])(?:\.[0-9]{1,2})?-(?:flash(?:-lite)?|pro|argon|neon|carbon|hydrogen)(?:-preview)?",
-            origin.model,
-        )
-        if match:
-            return match[1]
-    return None
+        pattern = r"gemini-(?P<major>[0-9]+)(?:\.[0-9]{1,2})?-(?P<tier>[a-z]{2,12})(?:-lite)?(?:-preview)?"
+    else:
+        return None
+    # A new tier and an arbitrary single-word alias can have the same shape. Exclude known routing,
+    # fine-tune and modality labels; _shares_usage also requires the same nonempty Source identity.
+    match = re.fullmatch(pattern, origin.model)
+    if not match or match["tier"] in {
+        "custom", "auto", "latest", "oss", "proxy", "relay", "alias", "ft", "finetune",
+        "image", "audio", "realtime", "preview", "lite",
+    }:
+        return None
+    return f"{origin.provider}-{match['major']}"
 
 
 def _shares_usage(response: AssistantMessage, endpoint: ModelEndpoint) -> bool:
