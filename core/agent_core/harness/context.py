@@ -1460,7 +1460,9 @@ class MindReview:
             found.append(f"mind.md lost its structure: {self.structure}; {self.advice}")
         # A waived Goals asks nothing: what the checkpoint shows leaves its finished entries out first (``fit_mind``).
         over = [(title, size, limit) for title, size, limit in self.over if title != "Goals" or not self.waived]
-        if over:
+        # Allow up to 10% extra before spending a full-context repair. The summary still fits the original
+        # limits, and the next checkpoint sees the full excess in ``mind_sizes``.
+        if any(size > limit + limit // 10 for _, size, limit in over):
             # The amount asked for aims a twentieth of the limit under it: a model that takes out just the excess, by
             # its own count, lands a few tokens past the limit again.
             sections = ", ".join(

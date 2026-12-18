@@ -1484,6 +1484,28 @@ def test_a_goals_section_past_its_limit_is_shown_without_its_finished_entries_fi
     assert "- [x] verified: the cache key" in shown and "- lesson 39" not in shown
 
 
+@pytest.mark.parametrize(
+    "heading, title, overhead, limit, edge",
+    [
+        ("## Agreements", "Where I stand", 17, 1_000, 1_100),
+        ("## Mission", "Goals", 10, 2_000, 2_200),
+        ("# 3. Key decisions", "Key decisions", 5, 1_500, 1_650),
+        ("# 4. Lessons", "Lessons", 4, 1_500, 1_650),
+    ],
+)
+def test_mind_repair_allows_ten_percent_without_raising_the_next_checkpoint_target(heading, title, overhead, limit, edge):
+    # The headings and separators take `overhead` tokens; four ASCII bytes add one token.
+    body = "x" * (4 * (edge - overhead))
+    mind = _mind(**{heading: body})
+    review = review_mind(mind, MIND_TEMPLATE)
+    assert review.over == ((title, edge, limit),)
+    assert review.problems() == []
+    request = checkpoint_request(mind=mind).content[0].text
+    assert f"{title} about {edge:,} (over its limit by about {edge - limit:,})" in request
+    (repair,) = review_mind(_mind(**{heading: body + "xxxx"}), MIND_TEMPLATE).problems()
+    assert f"{title} is about {edge + 1:,} tokens, at most {limit:,}" in repair
+
+
 def test_goals_past_its_limit_only_by_entries_the_turn_marked_asks_no_repair():
     # Entries a turn marks as finished have to stay that once (section 10). What the repair says of Goals counts only
     # what may be folded: the finished entries the mind already held.
@@ -1502,16 +1524,18 @@ def test_goals_past_its_limit_only_by_entries_the_turn_marked_asks_no_repair():
     fresh = review_mind(marked.replace(old, ""), started.replace(old, ""), 8_000)
     assert [title for title, _, _ in fresh.over] == ["Goals"] and fresh.problems() == []
     assert review_mind(marked, marked, 8_000).problems() != []  # at the next consolidation it may be folded, and is asked
-    # The remainder is measured as a section is, on both sides of its limit: 83 of 83 asks nothing, 84 does.
+    # Keep the total beyond the repair threshold so only the waiver can excuse it: 83 left fits, 84 does not.
     carry = {"## Workstreams": "- carry"}
-    exact = _mind(**{"## Mission": "- [ ] QA\n- [ ] " + "l" * 280, **carry})
-    assert review_mind(exact.replace("- [ ] QA", "- [x] QA"), exact, 8_000).problems() == []
+    exact = _mind(**{"## Mission": "- [ ] ship the importer's new UI\n- [ ] " + "l" * 280, **carry})
+    marked = exact.replace("- [ ] ship", "- [x] ship")
+    assert review_mind(marked, exact, 8_000).problems() == []
     # A waived Goals is shown with every live entry whole, its marker past the limit: 83 tokens of it plus the line.
-    assert _goals(fit_mind(exact.replace("- [ ] QA", "- [x] QA"), MIND_CUT_UNSTORED, 8_000)[0]) == [
+    assert _goals(fit_mind(marked, MIND_CUT_UNSTORED, 8_000)[0]) == [
         "# 2. Goals", "## Mission", "- [ ] " + "l" * 280, "## Workstreams", "- carry", MIND_CUT_UNSTORED,
     ]
-    past = _mind(**{"## Mission": "- [ ] ship\n- [ ] " + "l" * 281, **carry})
-    assert "Goals is about 86 tokens, at most 83" in review_mind(past.replace("- [ ] ship", "- [x] ship"), past, 8_000).problems()[0]
+    past = exact.replace("l" * 280, "l" * 281)
+    (repair,) = review_mind(past.replace("- [ ] ship", "- [x] ship"), past, 8_000).problems()
+    assert "Goals is about 92 tokens, at most 83" in repair
     # An entry is the one already held only under its own heading: the same words finished under Workstreams do not
     # stand for the Mission entry this turn marked.
     twin = _mind(**{"## Mission": "- [ ] audit\n  " + "q" * 180, "## Workstreams": "- [x] audit\n- [ ] next " + "r" * 210})

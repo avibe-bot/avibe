@@ -336,8 +336,8 @@ applies them:
 - **One repair.** A final response the validator rejects gets exactly one corrective follow-up in the same side turn
   (C-10 §7 step 4): the user message in §11 naming every problem found, joined by "; " (no block, a block that is not
   closed, tags that do not form exactly one block, an empty block, a checkpoint under the floor; a mind that lost its
-  structure or a live Mission entry, or is past a section's limit; a memo changed beyond its checkboxes or past its
-  budget). Its request takes
+  structure or a live Mission entry, or exceeds a section's limit by more than 10% (§10); a memo changed beyond its
+  checkboxes or past its budget). Its request takes
   the turn's pipeline, budget, policy, and admission like every other request of the turn, and its final response is
   validated again, now only for its block: a second reply without a valid block fails the turn, and files still
   rejected take their fallbacks (§10). Nothing else of the files ever fails the turn.
@@ -678,7 +678,9 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   396 consolidations of the pre-merge replay (§11) pass it, 44 of them folds. Before `checkpoint-v5.2` the Mission's entries could never become fewer, so finished ones
   could not be folded and only piled up (§11).
 
-  The repair names each section past its limit with its size, its limit, how much to take out (the excess and a
+  A section's size triggers a repair only when it exceeds its route's limit by more than 10%, subject to the Goals
+  waiver below. The summary still uses the original limits, and the next request reports the full excess (§11).
+  A length repair names each section past its limit with its size, its limit, how much to take out (the excess and a
   twentieth of the limit more: a model that takes out just the excess, by its own count, lands a few tokens past the
   limit again), and its own way to condense
   (`CONDENSE_ADVICE`): overlapping agreements merged; the Goals entries that already were finished when the turn began
