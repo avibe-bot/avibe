@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import threading
 from typing import Any
 
+from core.read_attribution import track_read_op
 from vibe.ui_compat import jsonify, request
 
 
@@ -339,6 +340,7 @@ def harness_watch_delete(watch_id: str):
     return jsonify({"ok": True, "id": watch_id})
 
 
+@track_read_op("ui_runs_list")
 def harness_runs_list():
     try:
         page_request = _harness_page_request()
@@ -429,7 +431,8 @@ def harness_bootstrap():
     except ValueError as exc:
         return jsonify({"ok": False, "code": "invalid_pagination", "message": str(exc)}), 400
 
-    with _ui_server()._harness_store() as store:
+    measure = track_read_op("ui_runs_list") if tab == "runs" else nullcontext()
+    with measure, _ui_server()._harness_store() as store:
         counts_payload = {
             "tasks": store.count_scheduled_tasks(),
             "watches": store.count_watches(),

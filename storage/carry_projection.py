@@ -19,6 +19,7 @@ from sqlalchemy.engine import Connection
 from core.agent_core.harness.projection import is_reset_payload
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import UserMessage
+from core.read_attribution import track_read_op
 from storage.context_boundary import Boundary, base_rows, latest
 from storage.models import agent_sessions, message_deliveries, messages, session_turns
 
@@ -151,6 +152,7 @@ def fork_mask(conn: Connection, member: str, bound: int) -> list[str]:
     return sorted(conn.execute(_CARRY_EDGES, {"member": member, "bound": bound}).scalars())
 
 
+@track_read_op("carry_projection")
 def read_projection(conn: Connection, chain) -> CarryProjection:
     chain = tuple(chain)
     projection = CarryProjection(conn, boundary=latest(conn, chain), chain=chain)

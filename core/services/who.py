@@ -13,6 +13,7 @@ from pathlib import Path
 
 from sqlalchemy.engine import Connection
 
+from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id
@@ -1045,6 +1046,7 @@ class Roster:
             )
         return out
 
+    @track_read_op("who_snapshot")
     def snapshot(self, *, session_id=None, handle=None, all_rows=False):
         if session_id is not None:
             return {"session": self.detail(session_id)}

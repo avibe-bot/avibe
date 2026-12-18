@@ -19,6 +19,88 @@ def _set_mtime(path, timestamp: str) -> None:
     os.utime(path, (value, value))
 
 
+def test_log_tail_matches_text_reader_across_generations(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from vibe import log_tail
+
+    monkeypatch.setattr(log_tail, "_cache", OrderedDict())
+    monkeypatch.setattr(log_tail, "_MAX_FILES", 2)
+    monkeypatch.setattr(log_tail, "_TAIL", 128)
+    path = tmp_path / "example.log"
+
+    def check():
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            expected = [line.rstrip("\n") for line in stream]
+        for n in (0, 1, 3, 100):
+            tail, count, sort_ns = log_tail.read_log_tail(path, n)
+            assert tail == (expected[-n:] if n else [])
+            assert count == len(expected) and sort_ns == path.stat().st_mtime_ns
+
+    path.touch()
+    check()
+    for data in (b"first\r", b"\nline\r\r\n\npart", b"ial \xe2", b"\x82\xac\n", b"abc\n" * 45, b"x" * 500):
+        with path.open("ab") as stream:
+            stream.write(data)
+        check()
+    path.write_bytes(b"new\n")  # Truncate in place.
+    check()
+    mtime = path.stat().st_mtime_ns + 2_000_000_000
+    path.write_bytes(b"abcd")
+    os.utime(path, ns=(mtime, mtime))
+    check()
+    path.write_bytes(b"a\nb\nc\nd\n")  # Same inode, regrown past the previous EOF.
+    os.utime(path, ns=(mtime + 2_000_000_000,) * 2)
+    check()
+    for i in range(3):
+        path.rename(tmp_path / f"example.log.{i}")
+        path.write_text(f"rotation {i}\n", encoding="utf-8")
+        check()
+    assert len(log_tail._cache) == 2
+
+
+def test_logs_selected_source_skips_warm_unrelated_files_and_only_scans_append(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    paths.ensure_data_dirs()
+    service = paths.get_logs_dir() / "vibe_remote.log"
+    other = paths.get_logs_dir() / "vibe_ui.log"
+    service.write_bytes(b"previous\n" * 2000 + b"unfinished")
+    other.write_bytes(b"unrelated\n")
+    client = app.test_client()
+    headers = csrf_headers(client)
+
+    def fetch(source):
+        return client.post("/api/logs", json={"source": source, "lines": 2}, headers=headers).get_json()
+
+    assert fetch("service")["total"] == 2001
+    with service.open("ab") as stream:
+        stream.write(b" tail\nlatest\n")
+    original = Path.open
+    reads = []
+
+    def counted(path, *args, **kwargs):
+        assert path != other
+        stream = original(path, *args, **kwargs)
+        if path == service:
+            read = stream.read
+
+            def spy(*args):
+                data = read(*args)
+                reads.append(len(data))
+                return data
+
+            stream.read = spy
+        return stream
+
+    monkeypatch.setattr(Path, "open", counted)
+    result = fetch("service")
+    assert result["total"] == 2002 and result["sources"][0]["total"] == 2003
+    assert [line["message"] for line in result["logs"]] == ["unfinished tail", "latest"]
+    assert 0 < sum(reads) <= 128 + len(b" tail\nlatest\n")
+    reads.clear()
+    assert fetch("all")["total"] == 2003
+    assert not reads
+
+
 def test_logs_endpoint_returns_multiple_sources(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     paths.ensure_data_dirs()

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 from sqlalchemy import bindparam, case, func, insert, select, text, update
 from sqlalchemy.engine import Connection, CursorResult
 
+from core.read_attribution import track_read_op
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import try_read_index
 from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
@@ -450,7 +451,8 @@ class _BackgroundDefinitionsMixin:
         values = self._watch_values(payload)
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
-            existing = bg._job_watch_id(conn, target["job_id"])
+            with track_read_op("job_watch_locked_check"):
+                existing = bg._job_watch_id(conn, target["job_id"])
             if existing is not None:
                 return existing
             session_status = conn.execute(
@@ -471,7 +473,7 @@ class _BackgroundDefinitionsMixin:
         """The id of the Watch that owns or owned ``job_id``, removed rows included."""
         bg = _background()
 
-        with self.engine.connect() as conn:
+        with self.engine.connect() as conn, track_read_op("job_watch_precheck"):
             return bg._job_watch_id(conn, job_id)
 
     def list_job_watch_targets(self) -> list[dict[str, Any]]:

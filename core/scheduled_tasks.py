@@ -31,6 +31,7 @@ from config.v2_config import (
     DEFAULT_HARNESS_RUN_QUEUED_TTL_SECONDS,
     DEFAULT_HARNESS_RUN_SWEEP_INTERVAL_SECONDS,
 )
+from core.read_attribution import track_read_op
 from core.agent_session_context import session_model_settings
 from core.message_context import build_thread_session_anchor
 from core.origin_links import origin_link
@@ -2750,7 +2751,8 @@ class ScheduledTaskService:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
             return
-        task = await self._run_runtime_sync(self.store.refresh_task, task_id)
+        with track_read_op("scheduler_tick"):
+            task = await self._run_runtime_sync(self.store.refresh_task, task_id)
         if not task or not task.enabled:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)

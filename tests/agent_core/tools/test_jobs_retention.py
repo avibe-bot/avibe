@@ -68,7 +68,7 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
     host = LocalJobHost(str(root))
     # Avoid starting a process: pin the otherwise real status/decision check's live-wrapper branch.
     real_alive = LocalJobHost._alive
-    monkeypatch.setattr(LocalJobHost, "_alive", lambda host, name: name == running or real_alive(host, name))
+    monkeypatch.setattr(LocalJobHost, "_alive", lambda host, name, inspection: name == running or real_alive(host, name, inspection))
     scan_steps = []
     for _ in range(20):
         before = sum(counts)
@@ -102,6 +102,40 @@ def test_prune_advances_a_bounded_worklist_across_a_restart(tmp_path, monkeypatc
     present = {name for name in os.listdir(root) if (root / name).is_dir()}
     assert present == {running, young, unsettled, watched, malformed}
     assert len(counts) == 1  # Reads after discovery (including the restarted pass) used only the worklist.
+
+
+def test_prune_reads_meta_once_per_inspection_and_rejects_changed_evidence(tmp_path, monkeypatch):
+    old = time.time() - 8 * 86400
+    jobs = ("job_remove", "job_recent", "job_changed", "job_pending", "job_owned", "job_live")
+    for name in jobs:
+        _job(tmp_path, name, old)
+    host = LocalJobHost(str(tmp_path))
+    calls = []
+    original = host.meta
+
+    def read(name):
+        calls.append(name)
+        return original(name)
+
+    def owners(names):
+        assert set(names) == set(jobs) - {"job_pending"}
+        (tmp_path / "job_recent" / "output.log").write_bytes(b"more")
+        # A replaced, even backdated job cannot inherit the old one's result.
+        changed = tmp_path / "job_changed" / "meta.json"
+        changed.write_text('{"job_id":"job_changed", "response_seq": 99}', encoding="utf-8")
+        os.utime(changed, (old, old))
+        live = tmp_path / "job_live"
+        (live / "exit").unlink()
+        (live / "pid").write_text(str(os.getpid()), encoding="ascii")
+        os.utime(live / "pid", (old, old))
+        return {"job_owned"}
+
+    monkeypatch.setattr(host, "meta", read)
+    removed = host.prune(lambda meta: meta["job_id"] != "job_pending", unsettled_watches=owners)
+    assert removed == ["job_remove"]
+    assert all((tmp_path / name).is_dir() for name in jobs[1:])
+    assert calls.count("job_remove") == 2  # One fresh read, not a cache across the destructive boundary.
+    assert calls.count("job_pending") == calls.count("job_owned") == 1
 
 
 def test_prune_rechecks_only_the_unfinished_suffix_after_a_deadline_and_restart(tmp_path, monkeypatch):

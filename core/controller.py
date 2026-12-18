@@ -44,6 +44,7 @@ from core.message_context import build_context_session_key
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.message_output import MessageOutput
 from core.processing_indicator import ProcessingIndicatorService
+from core.read_attribution import track_read_op
 from core.run_settlement import SETTLED_BY_NO_TERMINAL_RESULT
 from core.runtime_commands import RuntimeCommandWatcher
 from core.runtime_activation import RuntimeActivationRegistry
@@ -270,11 +271,12 @@ def _run_agent_core_disk_retention_pass(*, in_flight_sessions: AbstractSet[str] 
                 with engine.connect() as conn:
                     return call_instance_result(conn, call.session_id, call.response_seq, call.tool_call_id) is not None
 
-            job_stats = prune_finished_jobs(
-                jobs_dir,
-                settled=_settled,
-                unsettled_watches=watches.unsettled_job_watches,
-            )
+            with track_read_op("controller_job_pruning"):
+                job_stats = prune_finished_jobs(
+                    jobs_dir,
+                    settled=_settled,
+                    unsettled_watches=watches.unsettled_job_watches,
+                )
             has_more = has_more or job_stats.has_more
             if job_stats.deleted or job_stats.has_more:
                 logger.info(

@@ -59,6 +59,7 @@ from vibe.ui_compat import (
 from config import paths
 from config.atomic_io import read_snapshot
 from config.v2_config import CONFIG_LOCK, V2Config
+from core.read_attribution import requested_read_stats, track_read_op
 from core.live_database_files import require_non_database_file
 from core.computer_use import (
     ComputerUseStatus,
@@ -133,6 +134,7 @@ from vibe.ui_web_push_routes import (
     register_web_push_routes,
 )
 from vibe.i18n import get_supported_languages, t
+from vibe.log_tail import read_log_tail
 from vibe.logging_config import (
     APPLICATION_LOG_BACKUP_COUNT,
     APPLICATION_LOG_FORMAT,
@@ -818,7 +820,7 @@ def _is_mutation_guard_exempt() -> bool:
         or _is_cli_session_activity_request()
     ):
         return True
-    if _is_cli_direct_suspend_request():
+    if _is_cli_direct_suspend_request() or _is_cli_read_stats_request():
         return True
     return (
         request.path == "/e2e/simulate-interaction"
@@ -831,6 +833,14 @@ def _is_cli_direct_suspend_request() -> bool:
         request.path in ("/api/remote-access/direct/suspend", "/api/remote-access/direct/release")
         and _is_direct_loopback_connection()
         and not _is_direct_ingress_request()
+        and _cli_local_event_token_ok()
+    )
+
+
+def _is_cli_read_stats_request() -> bool:
+    return (
+        request.path == "/api/internal/read-stats"
+        and _is_direct_loopback_connection()
         and _cli_local_event_token_ok()
     )
 
@@ -4262,25 +4272,20 @@ def renew_remote_access_cookie(response: Response) -> Response:
 
 def _read_log_entries(log_path: Path, source_key: str, lines: int) -> tuple[list[dict[str, Any]], int]:
     log_paths = application_log_paths(log_path) if source_key in _ROTATED_LOG_SOURCES else [log_path]
-    existing_paths = [path for path in log_paths if path.exists()]
-    if not existing_paths:
-        return [], 0
-
-    recent_lines: deque[tuple[str, int, int]] = deque(maxlen=lines)
+    recent_lines: deque[tuple[str, int]] = deque()
     total_lines = 0
-    for path in existing_paths:
+    # Newest first: once the requested window is full older rotations
+    # contribute counts only, even for tails larger than the cache.
+    for path in reversed(log_paths):
         try:
-            file_sort_ns = path.stat().st_mtime_ns
-            with path.open("r", encoding="utf-8", errors="replace") as log_file:
-                for raw_line in log_file:
-                    recent_lines.append((raw_line, file_sort_ns, total_lines))
-                    total_lines += 1
+            tail, count, file_sort_ns = read_log_tail(path, lines - len(recent_lines))
         except OSError:
             continue
+        total_lines += count
+        recent_lines.extendleft((line, file_sort_ns) for line in reversed(tail))
 
     logs_list: list[dict[str, Any]] = []
-    for raw_line, file_sort_ns, line_index in recent_lines:
-        line = raw_line.rstrip("\n")
+    for line_index, (line, file_sort_ns) in enumerate(recent_lines, total_lines - len(recent_lines)):
         match = STRUCTURED_LOG_PATTERN.match(line)
         if match:
             parsed_timestamp = match.group(1)
@@ -11484,7 +11489,15 @@ def doctor_post():
     return jsonify(_filter_doctor_report_for_caller(result, allow_vault_agent=_can_read_vault_agent_status()))
 
 
+@app.route("/api/internal/read-stats", methods=["POST"])
+def ui_read_stats():
+    if not _is_cli_read_stats_request():
+        return jsonify({"ok": False}), 403
+    return jsonify(requested_read_stats())
+
+
 @app.route("/api/logs", methods=["POST"])
+@track_read_op("ui_logs_read")
 def logs():
     payload = request.json or {}
     try:
@@ -11502,7 +11515,10 @@ def logs():
         for source in sources:
             if source["key"] == "all":
                 continue
-            source_logs, total = _read_log_entries(Path(source["path"]), source["key"], lines)
+            # LogsPanel displays exact badges for all sources. Only count
+            # unselected generations; never parse or format their entries.
+            requested = active_source["key"] in ("all", source["key"])
+            source_logs, total = _read_log_entries(Path(source["path"]), source["key"], lines if requested else 0)
             source["total"] = total
             aggregated_logs.extend(source_logs)
             aggregated_total += total
@@ -11860,7 +11876,7 @@ def sessions_list():
     title_query = request.args.get("q") or None
 
     engine = _projects_engine()
-    with engine.connect() as conn:
+    with track_read_op("ui_sessions_list") as span, engine.connect() as conn:
         result = workbench_sessions_service.list_sessions(
             conn,
             scope_id=scope_id,
@@ -11870,10 +11886,12 @@ def sessions_list():
             title_query=title_query,
             authorization_context=getattr(g, "authorization_context", None),
         )
+        span.rows = len(result.get("sessions") or ())
     return jsonify(result)
 
 
 @app.route("/api/workbench/projects-bootstrap", methods=["GET"])
+@track_read_op("ui_sessions_list")
 def workbench_projects_bootstrap():
     """Projects tree payload with optional first/restored session pages.
 
@@ -12404,6 +12422,7 @@ async def sessions_bootstrap(session_id: str):
     return jsonify(payload)
 
 
+@track_read_op("ui_messages_tail")
 def _read_session_bootstrap(session_id, authorization_context):
     from core.services import sessions as workbench_sessions_service
     from core.services import settings as settings_service
@@ -13231,6 +13250,7 @@ async def sessions_archive(session_id: str):
 
 
 @app.route("/api/sessions/<session_id>/messages", methods=["GET"])
+@track_read_op("ui_messages_tail")
 def sessions_messages_list(session_id: str):
     from core.services import sessions as workbench_sessions_service
     from storage import messages_service
@@ -13386,7 +13406,9 @@ def sessions_activity(session_id: str):
                     # from the Bot's private memory/work and background runtime.
                     group = {**group, "rows": []}
             return jsonify(group)
-        result = agent_activity_service.list_turn_groups(conn, session_id=session_id)
+        with track_read_op("ui_turn_summaries") as span:
+            result = agent_activity_service.list_turn_groups(conn, session_id=session_id)
+            span.rows = len(result.get("groups") or ())
     return jsonify(result)
 
 
@@ -15551,6 +15573,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str)
     )
 
 
+@track_read_op("ui_sse_enrichment")
 def _workbench_payload_for_delivery(context, event_type, payload):
     # Per-event disclosure is independent of a socket's stable admission. Both
     # operations can block on SQLite; keep them on one worker, in this order.
@@ -15819,7 +15842,7 @@ def inbox_list():
         return jsonify({"ok": False, "error": "invalid_category", "message": str(exc)}), 400
 
     engine = _projects_engine()
-    with engine.connect() as conn:
+    with track_read_op("ui_inbox_list") as span, engine.connect() as conn:
         # Keep card admission and pagination-independent badges on one SQLite
         # read snapshot. sqlite3 legacy mode doesn't start one for SELECT.
         conn.exec_driver_sql("BEGIN")
@@ -15846,6 +15869,7 @@ def inbox_list():
             authorization_context=getattr(g, "authorization_context", None),
             resolve_mentions=True,
         )
+        span.rows = len(result.get("sessions") or ())
         result["unread_by_session"] = per_session
         result["unread_total"] = sum(per_session.values())
         result["unread_sessions"] = len(per_session)
