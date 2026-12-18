@@ -1133,10 +1133,15 @@ class LocalJobHost:
         )
 
     def _alive(self, job_id: str) -> bool:
-        """Whether the job's wrapper still runs: our unreaped child, or the process whose argv names this job."""
+        """Whether the job's wrapper still runs: our child, or the process whose argv names this job."""
         child = self._children.get(job_id)
         if child is not None:
-            return child.returncode is None
+            if _WINDOWS:
+                return child.poll() is None  # checks the process handle directly
+            # waitpid can reap the wrapper before the reaper publishes returncode. POSIX poll()
+            # also returns None while wait() owns its lock. Check the session leader first;
+            # any surviving children still need the separate orphaned-group marker check.
+            return _heads_its_tree(job_id, child.pid) is True and child.returncode is None
         identity = self._identity(job_id)
         if identity is None:
             return False
