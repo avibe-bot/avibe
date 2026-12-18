@@ -484,9 +484,6 @@ final class AppModel: ObservableObject {
     let deviceChannelEnabled: Bool
     private let deviceLinkStore: DeviceLinkStoring
     private let deviceChannelClient: DeviceChannelRequesting
-    #if DEBUG
-    private let testDeviceProxy: DeviceSecureProxyRoute?
-    #endif
     private let deviceResultStore: DeviceResultStoring
     /// The device channel's links (#4510).
     private lazy var deviceLink = DeviceLinkCoordinator(
@@ -563,9 +560,6 @@ final class AppModel: ObservableObject {
 
     private func secureNativeDeviceRoute(origin: String) -> DeviceChannelRoute {
         guard UIApplication.shared.applicationState != .background, let url = URL(string: origin) else { return .unavailable }
-        #if DEBUG
-        if let testDeviceProxy, testDeviceProxy.available { return .secureListener(testDeviceProxy) }
-        #endif
         return directPathController?.secureDeviceRoute(forInstanceURL: url) ?? .unavailable
     }
 
@@ -925,7 +919,6 @@ final class AppModel: ObservableObject {
         networkPath: NetworkPathReading? = nil,
         deviceLinkStore: DeviceLinkStoring? = nil,
         deviceChannelClient: DeviceChannelRequesting? = nil,
-        testDeviceProxy: DeviceSecureProxyRoute? = nil,
         deviceResultStore: DeviceResultStoring? = nil,
         // Mirrors `DeviceChannelRelease.shipsV1`; tests inject `false`.
         deviceChannelEnabled: Bool = DeviceChannelRelease.shipsV1,
@@ -934,9 +927,6 @@ final class AppModel: ObservableObject {
         self.deviceChannelEnabled = deviceChannelEnabled
         self.deviceLinkStore = deviceLinkStore ?? DeviceLinkKeychainStore()
         self.deviceChannelClient = deviceChannelClient ?? DeviceChannelClient()
-        #if DEBUG
-        self.testDeviceProxy = deviceChannelClient == nil ? nil : testDeviceProxy
-        #endif
         self.deviceResultStore = deviceResultStore
             ?? DeviceResultFileStore.standard().map { $0 as DeviceResultStoring } ?? DeviceResultUnavailableStore()
         self.defaults = defaults
@@ -1245,7 +1235,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// How long a tap waits for its instance to open before it claims.
+    /// How long a tap waits for its instance and secure device route before it claims.
     var deviceRequestTapOpenWait: Duration = .seconds(15)
 
     /// A tap on a request notification: it opens the request's instance, then
@@ -1268,20 +1258,22 @@ final class AppModel: ObservableObject {
         handlePushTap(PushNotificationTap(accountID: notice.accountID, instanceOrigin: notice.instanceOrigin, url: "/"))
         let deadline = ContinuousClock.now.advanced(by: deviceRequestTapOpenWait)
         Task { @MainActor [weak self] in
-            // Health's decision needs its instance open; a schedule's does not,
-            // but the person asked to go there, so it is waited for (a while).
-            while let self, self.openDeviceInstanceID != notice.instanceID, ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(200))
-            }
             // This tap's own open is one request; a second one is newer.
             let current: @MainActor () -> Bool = { [weak self] in
                 self?.openDeviceInstanceID == notice.instanceID && (self?.instanceOpenRequest ?? Int.max) <= before + 1
             }
-            guard let self, current() else { return }
+            while let self, self.instanceOpenRequest <= before + 1, ContinuousClock.now < deadline {
+                if current(), self.secureNativeDeviceRoute(origin: notice.instanceOrigin).secureProxy != nil,
+                   self.deviceLink.use(accountID: notice.accountID, instanceID: notice.instanceID) != nil { break }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            guard let self, current(),
+                  self.secureNativeDeviceRoute(origin: notice.instanceOrigin).secureProxy != nil,
+                  self.deviceLink.use(accountID: notice.accountID, instanceID: notice.instanceID) != nil else { return }
             // Asked again when the claim is back, right before the handler gets it.
             _ = await self.deviceRequests.claimExact(
                 requestID: notice.requestID, instanceID: notice.instanceID, operation: notice.operation,
-                target: (notice.accountID, notice.instanceOrigin), stillWanted: current
+                target: (notice.accountID, notice.instanceOrigin), stillWanted: current, userInitiated: true
             )
         }
     }

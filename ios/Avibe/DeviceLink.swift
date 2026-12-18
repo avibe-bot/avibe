@@ -706,7 +706,10 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
         return base.appendingPathComponent(String(path.rawValue.dropFirst()))
     }
 
-    static func ephemeralConfiguration(timeout: TimeInterval) -> URLSessionConfiguration {
+    static func configuration(proxy: DeviceSecureProxyRoute, timeout: TimeInterval) throws -> URLSessionConfiguration {
+        guard let port = NWEndpoint.Port(rawValue: proxy.port), proxy.port != 0 else {
+            throw HealthSyncError.code("secure_connection_required")
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -717,14 +720,6 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
         configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
-        return configuration
-    }
-
-    static func configuration(proxy: DeviceSecureProxyRoute, timeout: TimeInterval) throws -> URLSessionConfiguration {
-        guard let port = NWEndpoint.Port(rawValue: proxy.port), proxy.port != 0 else {
-            throw HealthSyncError.code("secure_connection_required")
-        }
-        let configuration = ephemeralConfiguration(timeout: timeout)
         var connectProxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: port))
         connectProxy.allowFailover = false
         configuration.proxyConfigurations = [connectProxy]
@@ -762,11 +757,28 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = data
         }
+        let (data, response) = try await exchange(request, proxy: proxy, timeout: timeout, maxBytes: Self.maxBodyBytes)
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return DeviceChannelResponse(
+            status: http.statusCode,
+            body: object,
+            retryAfter: HealthDeviceClient.retryDelay(http.value(forHTTPHeaderField: "Retry-After"))
+        )
+    }
+
+    /// Shared by the v1 link and the older Health API: the same session policy,
+    /// route reservation, redirect refusal and task cancellation.
+    @MainActor
+    func exchange(_ request: URLRequest, proxy: DeviceSecureProxyRoute,
+                  timeout: TimeInterval, maxBytes: Int) async throws -> (Data, URLResponse?) {
+        try Task.checkCancellation()
+        guard request.url?.scheme == "https" else { throw URLError(.cannotConnectToHost) }
         let configuration = try Self.configuration(proxy: proxy, timeout: timeout)
         if !protocolClasses.isEmpty {
             configuration.protocolClasses = protocolClasses + (configuration.protocolClasses ?? [])
         }
-        let delegate = RequestDelegate(maxBytes: Self.maxBodyBytes)
+        let delegate = RequestDelegate(maxBytes: maxBytes)
         let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         guard let reservation = proxy.attach(session) else {
             session.invalidateAndCancel()
@@ -778,20 +790,14 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
             proxy.detach(reservation)
             session.finishTasksAndInvalidate()
         }
-        let (data, response) = try await withTaskCancellationHandler {
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 delegate.attach(continuation)
             }
         } onCancel: {
             task.cancel()
+            session.invalidateAndCancel()
         }
-        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        return DeviceChannelResponse(
-            status: http.statusCode,
-            body: object,
-            retryAfter: HealthDeviceClient.retryDelay(http.value(forHTTPHeaderField: "Retry-After"))
-        )
     }
 }
 

@@ -192,7 +192,7 @@ final class HealthSyncTests: XCTestCase {
 
     @MainActor
     func testLegacyHealthPairAndBearerRequestsWaitForTheSecureRoute() async throws {
-        let client = HealthDeviceClient()
+        let client = HealthDeviceClient(transport: DeviceChannelClient())
         for (method, path, credential) in [("POST", "pair", nil), ("PUT", "health/days", "fixture"),
                                            ("PUT", "manifest", "fixture")] as [(String, String, String?)] {
             do {
@@ -205,35 +205,16 @@ final class HealthSyncTests: XCTestCase {
         }
     }
 
-    // Real URLSession/loopback round trip: a protocol fake cannot detect cookie
-    // persistence or automatic redirect forwarding of a bearer credential.
+    // Exercise the actual Health request encoder and the shared secure session
+    // with a synthetic HTTP peer. Routing itself is covered at the controller.
+    @MainActor
     func testDeviceClientUsesJSONBearerWithoutCookiesAndDoesNotFollowRedirects() async throws {
-        let forwarded = HealthHTTPRequestRecorder()
-        let destination = try LocalHTTPServer { request in
-            forwarded.append(request)
-            return .json("{}")
-        }
-        let destinationURL = try await destination.start()
-        addTeardownBlock { destination.stop() }
-        let recorded = HealthHTTPRequestRecorder()
-        let redirectURL = destinationURL.appendingPathComponent("api/mobile/device/v1/manifest").absoluteString
-        let server = try LocalHTTPServer { request in
-            recorded.append(request)
-            if request.path.hasSuffix("/redirect") {
-                return LocalHTTPResponse(status: 307, headers: [("Location", redirectURL)], body: Data())
-            }
-            if request.path.hasSuffix("/pair") {
-                return .json(
-                    #"{"device_id":"device-1","credential":"memory-only","instance":{"id":"instance-1"}}"#,
-                    headers: [("Set-Cookie", "browser_session=fixture; Path=/; HttpOnly")]
-                )
-            }
-            return .json("{}")
-        }
-        let baseURL = try await server.start()
-        addTeardownBlock { server.stop() }
-        let client = HealthDeviceClient()
-        let pair = try await client.requestOnLoopbackFixture(
+        HealthHTTPPeer.reset()
+        let baseURL = URL(string: "https://health-fixture.invalid")!
+        let client = HealthDeviceClient(transport: DeviceChannelClient(protocolClasses: [HealthHTTPPeer.self]))
+        let route = DeviceSecureProxyRoute(port: 4711) { true }
+        client.secureRoute = { _ in .secureListener(route) }
+        let pair = try await client.request(
             origin: baseURL.absoluteString, credential: nil, method: "POST",
             path: "/api/mobile/device/v1/pair",
             body: ["pairing_code": "one-use", "installation_id": "installation-1",
@@ -241,7 +222,7 @@ final class HealthSyncTests: XCTestCase {
                    "metrics": ["steps", "activity", "workouts", "sleep"]]
         )
         XCTAssertEqual(pair["device_id"] as? String, "device-1")
-        _ = try await client.requestOnLoopbackFixture(
+        _ = try await client.request(
             origin: baseURL.absoluteString, credential: "memory-only", method: "PUT",
             path: "/api/mobile/device/v1/manifest",
             body: ["contract": 1, "app_version": "1", "os_version": "fixture",
@@ -249,7 +230,7 @@ final class HealthSyncTests: XCTestCase {
                    "background_delivery": true, "push_wake": false]
         )
         do {
-            _ = try await client.requestOnLoopbackFixture(
+            _ = try await client.request(
                 origin: baseURL.absoluteString, credential: "memory-only", method: "PUT",
                 path: "/api/mobile/device/v1/redirect", body: [:]
             )
@@ -257,7 +238,7 @@ final class HealthSyncTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? HealthSyncError, .http(307, "internal", nil))
         }
-        let requests = recorded.snapshot()
+        let requests = HealthHTTPPeer.snapshot()
         XCTAssertEqual(requests.map(\.method), ["POST", "PUT", "PUT"])
         XCTAssertEqual(requests.map(\.path), [
             "/api/mobile/device/v1/pair", "/api/mobile/device/v1/manifest", "/api/mobile/device/v1/redirect",
@@ -274,7 +255,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(manifest["contract"] as? Int, 1)
         XCTAssertEqual(manifest["metrics"] as? [String], ["steps", "activity", "workouts", "sleep"])
         XCTAssertEqual(manifest["push_wake"] as? Bool, false)
-        XCTAssertTrue(forwarded.snapshot().isEmpty)
+        XCTAssertTrue(requests.allSatisfy { $0.host == "health-fixture.invalid" })
     }
 
     // Contract: every instance document, including Show Pages, only gets state.
@@ -2259,8 +2240,8 @@ final class HealthSyncTests: XCTestCase {
         task.taskDescription = "old-upload"
         task.resume()
         await fulfillment(of: [started.expectation], timeout: 5)
-        let uploader = HealthBackgroundUploader(legacySession: legacy)
-        uploader.reconnect()
+        let found = await HealthBackgroundUploader.retireLegacyTasks(in: legacy)
+        XCTAssertTrue(found)
         try await eventually { task.state == .canceling || task.state == .completed }
     }
 
@@ -2269,9 +2250,7 @@ final class HealthSyncTests: XCTestCase {
         let fixture = try coordinatorFixture(savedIdentity: true)
         let upload = try pendingUpload(in: fixture.directory)
         let identity = try XCTUnwrap(fixture.credentials.identity)
-        let legacy = URLSession(configuration: .ephemeral)
-        defer { legacy.invalidateAndCancel() }
-        let uploader = HealthBackgroundUploader(legacySession: legacy)
+        let uploader = HealthBackgroundUploader()
         var available = false
         var sent: [[String: Any]] = []
         var completions: [(String, Result<[String: Any], Error>)] = []
@@ -2296,8 +2275,6 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(try completions[1].1.get()["accepted_seq"] as? Int, 1)
         XCTAssertEqual(completions.map { $0.0 }, [upload.id, upload.id])
         XCTAssertEqual(sent.count, 1)
-        let tasks = await legacy.allTasks
-        XCTAssertTrue(tasks.isEmpty)
     }
 
     @MainActor
@@ -5170,7 +5147,7 @@ final class HealthSyncTests: XCTestCase {
     /// link provider says.
     @MainActor
     func testTheClientRefusesALinkOnlyMarkerOnTheLegacyPaths() async throws {
-        let client = HealthDeviceClient()
+        let client = HealthDeviceClient(transport: DeviceChannelClient())
         client.link = { _, _ in .legacy }
         do {
             _ = try await client.request(
@@ -5644,7 +5621,7 @@ final class HealthSyncTests: XCTestCase {
     /// legacy paths with the adopted bearer.
     @MainActor
     func testOnALinkNotUsableYetNothingIsSent() async throws {
-        let client = HealthDeviceClient()
+        let client = HealthDeviceClient(transport: DeviceChannelClient())
         client.link = { _, _ in .unavailable }
         for path in ["/api/mobile/device/v1/health/days", "/api/mobile/device/v1/manifest"] {
             do {
@@ -5814,11 +5791,57 @@ final class HealthSyncTests: XCTestCase {
 
 private enum HealthSyncTestFailure: Error { case timeout }
 
-private final class HealthHTTPRequestRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var requests: [LocalHTTPRequest] = []
-    func append(_ request: LocalHTTPRequest) { lock.withLock { requests.append(request) } }
-    func snapshot() -> [LocalHTTPRequest] { lock.withLock { requests } }
+private final class HealthHTTPPeer: URLProtocol {
+    struct Received {
+        let method: String
+        let host: String
+        let path: String
+        let headers: [String: String]
+        let body: Data
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var received: [Received] = []
+    static func reset() { lock.withLock { received.removeAll() } }
+    static func snapshot() -> [Received] { lock.withLock { received } }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        var body = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 1024)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+        }
+        Self.lock.withLock {
+            Self.received.append(Received(method: request.httpMethod ?? "", host: url.host ?? "",
+                path: url.path, headers: Dictionary(uniqueKeysWithValues: (request.allHTTPHeaderFields ?? [:]).map { ($0.key.lowercased(), $0.value) }), body: body))
+        }
+        if url.path.hasSuffix("/redirect") {
+            let redirected = URL(string: "https://other-fixture.invalid/api/mobile/device/v1/manifest")!
+            let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: "HTTP/1.1",
+                headerFields: ["Location": redirected.absoluteString])!
+            var next = request
+            next.url = redirected
+            client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let pair = url.path.hasSuffix("/pair")
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+            headerFields: pair ? ["Set-Cookie": "browser_session=fixture; Path=/; HttpOnly"] : nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data((pair
+            ? #"{"device_id":"device-1","credential":"memory-only","instance":{"id":"instance-1"}}"# : "{}").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }
 
 final class HealthMemoryCredentials: HealthCredentialStoring {

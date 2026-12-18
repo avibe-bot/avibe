@@ -1155,6 +1155,40 @@ final class DirectPathControllerTests: XCTestCase {
     }
 
     @MainActor
+    func testRetiringHealthAuthorityCancelsInFlightLegacyUpload() async throws {
+        let harness = try Harness(test: self)
+        let controller = harness.controller
+        let url = try XCTUnwrap(URL(string: "https://\(one)"))
+        try await harness.signIn()
+        try await harness.select("instance-1")
+        let target = try XCTUnwrap(harness.transport.selections.last)
+        harness.transport.currentPath = .relay
+        harness.transport.report(.usable(generation: "g1"), for: target)
+        try await eventually { controller.secureDeviceRoute(forInstanceURL: url).securePort != nil }
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(#"{"device_seq":1}"#.utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let uploader = HealthBackgroundUploader()
+        uploader.secureRoute = { _ in controller.secureDeviceRoute(forInstanceURL: url) }
+        let identity = HealthDeviceIdentity(installationID: "fixture", accountID: "account-1",
+            instanceID: "instance-1", instanceName: "One", origin: url.absoluteString,
+            deviceID: "device-1", credential: "fixture")
+        uploader.onComplete = { _, _ in XCTFail("Retired authority cannot acknowledge an upload") }
+        try await uploader.upload(id: "upload-1", file: file, identity: identity)
+        let stream = try await harness.transport.streams.waitForStream()
+        stream.instanceSends(Data(established.utf8))
+        try await eventually { stream.deliveredBytes >= self.established.utf8.count }
+        uploader.invalidate()
+        try await eventually(timeout: .seconds(5)) { stream.isWriteClosed || stream.isCancelled }
+        XCTAssertNotNil(controller.secureDeviceRoute(forInstanceURL: url).secureProxy,
+                        "The authority, rather than the connection, was retired")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertEqual(harness.publicOrigin.streams.attempts, 0)
+        await uploader.cancelAll()
+    }
+
+    @MainActor
     func testAHostTheListenerCannotCarryLeavesTheRouteOnce() async throws {
         let baseline = try listeningSockets()
         let harness = try Harness(timing: DirectPathTiming(listenerWaitSeconds: 30, rebindSeconds: 10), test: self)

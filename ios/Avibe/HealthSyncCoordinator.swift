@@ -406,7 +406,7 @@ final class HealthSyncCoordinator: ObservableObject {
 
     init(credentials: HealthCredentialStoring = HealthCredentialStore(),
          reader: HealthDataReading? = nil,
-         client: HealthDeviceRequesting = HealthDeviceClient(),
+         client: HealthDeviceRequesting = HealthDeviceClient(transport: DeviceChannelClient()),
          uploader: HealthUploading = HealthBackgroundUploader(),
          directory: URL = URL.applicationSupportDirectory.appendingPathComponent("HealthSync", isDirectory: true),
           connectionTimeout: Duration = .seconds(90),

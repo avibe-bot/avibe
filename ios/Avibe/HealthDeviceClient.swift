@@ -28,8 +28,12 @@ protocol HealthDeviceRequesting {
                  path: String, body: [String: Any]?) async throws -> [String: Any]
 }
 
-/// Dedicated session: cookies, URL cache, redirects and browser auth are disabled.
-final class HealthDeviceClient: NSObject, HealthDeviceRequesting, URLSessionTaskDelegate {
+/// Health uses the same secure session transport as the native device link.
+final class HealthDeviceClient: HealthDeviceRequesting {
+    private let transport: DeviceChannelClient
+
+    init(transport: DeviceChannelClient) { self.transport = transport }
+
     /// Set by the App: once the device is on a link, its uploads go there
     /// and nothing goes to the legacy paths.
     @MainActor var link: HealthLinkProvider?
@@ -70,18 +74,13 @@ final class HealthDeviceClient: NSObject, HealthDeviceRequesting, URLSessionTask
     @MainActor
     private func sendLegacy(origin: String, credential: String?, method: String,
                             path: String, body: [String: Any]?) async throws -> [String: Any] {
+        try Task.checkCancellation()
         let route = secureRoute(origin)
         guard let proxy = route.secureProxy else { throw HealthSyncError.code("secure_connection_required") }
         let request = try Self.legacyRequest(origin: origin, credential: credential, method: method, path: path, body: body)
         guard request.url?.scheme == "https" else { throw HealthSyncError.code("invalid_target") }
-        let session = URLSession(configuration: try DeviceChannelClient.configuration(proxy: proxy, timeout: 35),
-                                 delegate: self, delegateQueue: nil)
-        guard let reservation = proxy.attach(session) else {
-            session.invalidateAndCancel()
-            throw HealthSyncError.code("secure_connection_required")
-        }
-        defer { proxy.detach(reservation) }
-        return try await Self.perform(request, session: session)
+        let (data, response) = try await transport.exchange(request, proxy: proxy, timeout: 35, maxBytes: Int.max)
+        return try Self.response(data: data, response: response)
     }
 
     private static func legacyRequest(origin: String, credential: String?, method: String,
@@ -97,26 +96,6 @@ final class HealthDeviceClient: NSObject, HealthDeviceRequesting, URLSessionTask
         }
         return request
     }
-
-    private static func perform(_ request: URLRequest, session: URLSession) async throws -> [String: Any] {
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
-        return try Self.response(data: data, response: response)
-    }
-
-    #if DEBUG
-    /// The local HTTP fixture exercises the shared request, response and
-    /// session policy without installing a simulator TLS identity.
-    func requestOnLoopbackFixture(origin: String, credential: String?, method: String,
-                                  path: String, body: [String: Any]?) async throws -> [String: Any] {
-        let request = try Self.legacyRequest(origin: origin, credential: credential, method: method, path: path, body: body)
-        guard request.url?.scheme == "http", let host = request.url?.host,
-              ["127.0.0.1", "::1"].contains(host) else { throw HealthSyncError.code("invalid_target") }
-        let session = URLSession(configuration: DeviceChannelClient.ephemeralConfiguration(timeout: 35),
-                                 delegate: self, delegateQueue: nil)
-        return try await Self.perform(request, session: session)
-    }
-    #endif
 
     /// Health's days over its link; every other legacy path is closed there.
     @MainActor
@@ -163,13 +142,6 @@ final class HealthDeviceClient: NSObject, HealthDeviceRequesting, URLSessionTask
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         return formatter.date(from: value).map { max(0, $0.timeIntervalSince(now)) }
     }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
 }
 
 /// Files remain in the durable outbox until the secure foreground request is acknowledged.
@@ -184,13 +156,7 @@ protocol HealthUploading: AnyObject {
 
 final class HealthBackgroundUploader: NSObject, HealthUploading, URLSessionDataDelegate, URLSessionTaskDelegate {
     static let identifier = "bot.avibe.ios.health.upload"
-    private let foregroundClient = HealthDeviceClient()
-    private let legacySession: URLSession?
-
-    init(legacySession: URLSession? = nil) {
-        self.legacySession = legacySession
-        super.init()
-    }
+    private let foregroundClient = HealthDeviceClient(transport: DeviceChannelClient())
     @MainActor var link: HealthLinkProvider? {
         get { foregroundClient.link }
         set { foregroundClient.link = newValue }
@@ -204,10 +170,10 @@ final class HealthBackgroundUploader: NSObject, HealthUploading, URLSessionDataD
     @MainActor private var frontTask: Task<Void, Never>?
     private let generationLock = NSLock()
     private var generation = UUID()
+    private var activeUploads: [UUID: Task<Void, Never>] = [:]
     // The old identifier is reopened only to cancel and drain callbacks from
     // jobs submitted by older builds. None of its responses are trusted ACKs.
     private lazy var session: URLSession = {
-        if let legacySession { return legacySession }
         let config = URLSessionConfiguration.background(withIdentifier: Self.identifier)
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -218,16 +184,22 @@ final class HealthBackgroundUploader: NSObject, HealthUploading, URLSessionDataD
 
     func reconnect() {
         let legacy = session
-        Task { for task in await legacy.allTasks { task.cancel() } }
+        Task { _ = await Self.retireLegacyTasks(in: legacy) }
+    }
+
+    /// Return whether old jobs are still present when cancellation begins.
+    /// A foreground retry waits until none are left.
+    static func retireLegacyTasks(in session: URLSession) async -> Bool {
+        let tasks = await session.allTasks
+        for task in tasks { task.cancel() }
+        return !tasks.isEmpty
     }
 
     func upload(id: String, file: URL, identity: HealthDeviceIdentity) async throws {
         let token = generationLock.withLock { generation }
         // A previous build may have submitted the same file. Do not process
         // that task's result, and wait to retry until its cancellation settles.
-        let legacy = await session.allTasks
-        for task in legacy { task.cancel() }
-        guard legacy.isEmpty else { throw HealthSyncError.code("secure_connection_required") }
+        guard !(await Self.retireLegacyTasks(in: session)) else { throw HealthSyncError.code("secure_connection_required") }
         let prepared = Result { () throws -> [String: Any] in
             let data: Data
             do {
@@ -242,32 +214,45 @@ final class HealthBackgroundUploader: NSObject, HealthUploading, URLSessionDataD
             }
             return body
         }
-        await MainActor.run {
+        try await MainActor.run {
             let previous = frontTask
-            frontTask = Task { @MainActor in
-                await previous?.value
-                guard self.generationLock.withLock({ token == self.generation }) else { return }
-                let result: Result<[String: Any], Error>
-                do {
-                    let body = try prepared.get()
-                    result = .success(try await self.foregroundClient.request(
-                        origin: identity.origin, credential: identity.credential,
-                        method: "PUT", path: "/api/mobile/device/v1/health/days", body: body
-                    ))
-                } catch {
-                    result = .failure(error)
+            let idOfTask = UUID()
+            try generationLock.withLock {
+                guard token == generation else { throw HealthSyncError.code("connection_changed") }
+                let task = Task { @MainActor in
+                    defer { _ = self.generationLock.withLock { self.activeUploads.removeValue(forKey: idOfTask) } }
+                    await previous?.value
+                    guard !Task.isCancelled, self.generationLock.withLock({ token == self.generation }) else { return }
+                    let result: Result<[String: Any], Error>
+                    do {
+                        let body = try prepared.get()
+                        result = .success(try await self.foregroundClient.request(
+                            origin: identity.origin, credential: identity.credential,
+                            method: "PUT", path: "/api/mobile/device/v1/health/days", body: body
+                        ))
+                    } catch {
+                        result = .failure(error)
+                    }
+                    guard self.generationLock.withLock({ token == self.generation }) else { return }
+                    await self.onComplete?(id, result)
                 }
-                guard self.generationLock.withLock({ token == self.generation }) else { return }
-                await self.onComplete?(id, result)
+                activeUploads[idOfTask] = task
+                frontTask = task
             }
         }
     }
 
-    func invalidate() { generationLock.withLock { generation = UUID() } }
+    func invalidate() {
+        let retired = generationLock.withLock {
+            generation = UUID()
+            return Array(activeUploads.values)
+        }
+        for task in retired { task.cancel() }
+    }
 
     func cancelAll() async {
         invalidate()
-        for task in await session.allTasks { task.cancel() }
+        _ = await Self.retireLegacyTasks(in: session)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
