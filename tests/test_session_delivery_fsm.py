@@ -5673,6 +5673,7 @@ def test_scheduled_submit_preserves_trigger_provenance_after_prewrite_failure(
 
 
 def test_terminal_agent_run_wins_after_start_claim_before_native_dispatch(managers) -> None:
+    """MESSAGE-DELIVERY-344: an unwritten cancellation releases only its own batch input."""
     manager, _other, engine, _engine_b, starts = managers
     delivery_id = delivery_store.new_delivery_id()
     surviving_delivery_id = delivery_store.new_delivery_id()

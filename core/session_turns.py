@@ -8485,7 +8485,13 @@ class SessionTurnManager:
             if len(statuses) == 1:
                 return {"succeeded": "completed", "failed": "failed", "canceled": "canceled"}.get(statuses.pop())
             return None
-        if turn.get("start_receipt_outcome") is not None or any(run.started_at for run in runs):
+        if turn.get("start_receipt_outcome") is not None:
+            return None
+        # A pending Stop before launch fences a live batch, even though claiming
+        # the Runs stamped started_at. It is not a terminal result from a runner.
+        if statuses <= {"queued", "running"} and turn.get("control_state") == "pending":
+            return "not_written"
+        if any(run.started_at for run in runs):
             return None
         if statuses <= {"queued", "running", "failed", "canceled"}:
             return "not_written"
