@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/postcss';
 import { defineConfig } from 'wxt';
 import { manifestRootsAsset } from './lib/manifest-trust';
-import { manifestRootsForBuild } from './scripts/manifest-roots';
+import { releaseConfigForBuild } from './scripts/release-config';
 
 const fixtureOrigin = process.env.AVIBE_POPUP_FIXTURE_ORIGIN ?? null;
 if (fixtureOrigin && !/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(fixtureOrigin)) {
@@ -19,6 +19,7 @@ if ((accountOrigin || manifestRoot || pageOrigin) && (fixtureOrigin || !accountO
 const encryptedFixture = accountOrigin && manifestRoot && pageOrigin ? {
   origin: accountOrigin, roots: { 'avibe-browser-fixture': manifestRoot }, pageOrigin, clientId: 'avibe-browser-fixture',
 } : null;
+let release: ReturnType<typeof releaseConfigForBuild> | undefined;
 const icons = {
   16: 'icons/avibe-16.png',
   32: 'icons/avibe-32.png',
@@ -31,9 +32,27 @@ export default defineConfig({
   browser: 'chrome',
   hooks: {
     'config:resolved': (wxt) => { wxt.config.alias['@'] = fileURLToPath(new URL('../ui/src/', import.meta.url)); },
-    'build:publicAssets': (wxt, files) => {
-      if (fixtureOrigin || encryptedFixture || wxt.config.command === 'serve') return;
-      files.push({ relativeDest: manifestRootsAsset, contents: JSON.stringify(manifestRootsForBuild(process.env, wxt.config.mode)) });
+    'build:before': (wxt) => {
+      if (fixtureOrigin || encryptedFixture) {
+        if (wxt.config.mode === 'staging' || wxt.config.mode === 'store-draft') {
+          throw new Error('Browser release modes do not accept fixture settings');
+        }
+        return;
+      }
+      release = releaseConfigForBuild(process.env, wxt.config.mode);
+      const { origin } = release.account;
+      Object.assign(wxt.config.manifest, {
+        ...(release.key && { key: release.key }),
+        minimum_chrome_version: '137',
+        permissions: ['identity', 'storage', 'tabGroups', 'offscreen', 'scripting', 'alarms', 'activeTab'],
+        host_permissions: [`https://${new URL(origin).hostname}/*`],
+        content_security_policy: {
+          extension_pages: `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' ${origin} http://127.0.0.1:*`,
+        },
+      });
+    },
+    'build:publicAssets': (_wxt, files) => {
+      if (release) files.push({ relativeDest: manifestRootsAsset, contents: JSON.stringify(release.roots) });
     },
   },
   manifestVersion: 3,
@@ -55,7 +74,11 @@ export default defineConfig({
     ...(fixtureOrigin && { permissions: ['storage', 'tabs', 'tabGroups'] }),
   },
   vite: () => ({
-    define: { __AVIBE_POPUP_FIXTURE_ORIGIN__: JSON.stringify(fixtureOrigin), __AVIBE_ENCRYPTED_FIXTURE__: JSON.stringify(encryptedFixture) },
+    define: {
+      __AVIBE_POPUP_FIXTURE_ORIGIN__: JSON.stringify(fixtureOrigin),
+      __AVIBE_ENCRYPTED_FIXTURE__: JSON.stringify(encryptedFixture),
+      __AVIBE_BROWSER_RELEASE__: JSON.stringify(release ? { account: release.account, instanceDomain: release.instanceDomain } : null),
+    },
     resolve: { dedupe: ['react', 'react-dom'] },
     css: { postcss: { plugins: [tailwindcss()] } },
   }),

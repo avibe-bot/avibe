@@ -111,14 +111,17 @@ struct DeviceLinkCredential: Codable, Equatable {
     /// The App version that made it. The first open after an update links
     /// again, with this bearer, and the instance rotates it.
     let shellVersion: String
+    /// Older records have no proof that this credential was redeemed over the secure route.
+    let secureTransport: Bool
 
-    private enum CodingKeys: String, CodingKey { case bearer, deviceID, linkEpoch, shellVersion }
+    private enum CodingKeys: String, CodingKey { case bearer, deviceID, linkEpoch, shellVersion, secureTransport }
 
-    init(bearer: String, deviceID: String, linkEpoch: String, shellVersion: String) {
+    init(bearer: String, deviceID: String, linkEpoch: String, shellVersion: String, secureTransport: Bool = true) {
         self.bearer = bearer
         self.deviceID = deviceID
         self.linkEpoch = linkEpoch
         self.shellVersion = shellVersion
+        self.secureTransport = secureTransport
     }
 
     init(from decoder: Decoder) throws {
@@ -127,6 +130,7 @@ struct DeviceLinkCredential: Codable, Equatable {
         deviceID = try c.decode(String.self, forKey: .deviceID)
         linkEpoch = try LinkEpoch.decode(c, .linkEpoch)
         shellVersion = try c.decode(String.self, forKey: .shellVersion)
+        secureTransport = try c.decodeIfPresent(Bool.self, forKey: .secureTransport) ?? false
     }
 }
 
@@ -147,6 +151,8 @@ struct DeviceLinkCandidate: Codable, Equatable {
     /// For a rotation: the device and management epoch of the link it
     /// replaces. Its outcome must keep both (#4517 L9).
     var rotates: DeviceLinkIdentity? = nil
+    /// Missing on an admission journal from an older app.
+    var secureTransport: Bool? = nil
 }
 
 struct DeviceLinkIdentity: Codable, Equatable {
@@ -480,14 +486,65 @@ enum DeviceChannelLog {
 
 // MARK: - Requests to the instance
 
-/// How a native request reaches an instance: as the page's own requests do.
+/// A reservation for the dedicated proxy. Its controller invalidates all
+/// submitted sessions before retiring the listening socket.
+final class DeviceSecureProxyRoute: Equatable, @unchecked Sendable {
+    let port: UInt16
+    private let isServing: @Sendable () -> Bool
+    private let lock = NSLock()
+    private var retired = false
+    private var sessions: [UUID: URLSession] = [:]
+
+    init(port: UInt16, isServing: @escaping @Sendable () -> Bool) {
+        self.port = port
+        self.isServing = isServing
+    }
+
+    static func == (lhs: DeviceSecureProxyRoute, rhs: DeviceSecureProxyRoute) -> Bool { lhs === rhs }
+
+    var available: Bool { lock.withLock { !retired && port != 0 && isServing() } }
+
+    func attach(_ session: URLSession) -> UUID? {
+        lock.withLock {
+            guard !retired, port != 0, isServing() else { return nil }
+            let id = UUID()
+            sessions[id] = session
+            return id
+        }
+    }
+
+    func detach(_ id: UUID) {
+        _ = lock.withLock { sessions.removeValue(forKey: id) }
+    }
+
+    func invalidate() {
+        let active = lock.withLock {
+            retired = true
+            let active = Array(sessions.values)
+            sessions.removeAll()
+            return active
+        }
+        for session in active { session.invalidateAndCancel() }
+    }
+}
+
+/// The ordinary page route or the dedicated iroh-only native route.
 enum DeviceChannelRoute: Equatable {
     /// No route of the App's for that host: the ordinary path (the tunnel).
     case normal
     /// Through the App's local listener, as the page's store routes the host.
     case listener(port: UInt16, allowsFailover: Bool)
+    /// A dedicated listener whose planner has no public opener.
+    case secureListener(DeviceSecureProxyRoute)
     /// The host's route is held or its port may be foreign: no request now.
     case unavailable
+
+    var secureProxy: DeviceSecureProxyRoute? {
+        if case .secureListener(let proxy) = self, proxy.available { return proxy }
+        return nil
+    }
+
+    var securePort: UInt16? { secureProxy?.port }
 }
 
 enum DeviceChannelPath: String {
@@ -649,7 +706,10 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
         return base.appendingPathComponent(String(path.rawValue.dropFirst()))
     }
 
-    static func configuration(route: DeviceChannelRoute, timeout: TimeInterval) -> URLSessionConfiguration {
+    static func configuration(proxy: DeviceSecureProxyRoute, timeout: TimeInterval) throws -> URLSessionConfiguration {
+        guard let port = NWEndpoint.Port(rawValue: proxy.port), proxy.port != 0 else {
+            throw HealthSyncError.code("secure_connection_required")
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -660,15 +720,9 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
         configuration.waitsForConnectivity = false
         configuration.timeoutIntervalForRequest = timeout
         configuration.timeoutIntervalForResource = timeout
-        if case .listener(let port, let allowsFailover) = route,
-           let endpointPort = NWEndpoint.Port(rawValue: port)
-        {
-            var proxy = ProxyConfiguration(
-                httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: endpointPort)
-            )
-            proxy.allowFailover = allowsFailover
-            configuration.proxyConfigurations = [proxy]
-        }
+        var connectProxy = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: "127.0.0.1", port: port))
+        connectProxy.allowFailover = false
+        configuration.proxyConfigurations = [connectProxy]
         return configuration
     }
 
@@ -687,7 +741,8 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
         // check through URLSession task submission, suspending only after
         // `task.resume()`.
         try Task.checkCancellation()
-        guard route != .unavailable, let url = Self.url(origin: origin, path: path) else {
+        guard let proxy = route.secureProxy else { throw HealthSyncError.code("secure_connection_required") }
+        guard let url = Self.url(origin: origin, path: path), url.scheme == "https" else {
             throw URLError(.cannotConnectToHost)
         }
         var request = URLRequest(url: url)
@@ -702,22 +757,7 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = data
         }
-        let configuration = Self.configuration(route: route, timeout: timeout)
-        if !protocolClasses.isEmpty {
-            configuration.protocolClasses = protocolClasses + (configuration.protocolClasses ?? [])
-        }
-        let delegate = RequestDelegate(maxBytes: Self.maxBodyBytes)
-        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: request)
-        task.resume()
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                delegate.attach(continuation)
-            }
-        } onCancel: {
-            task.cancel()
-        }
+        let (data, response) = try await exchange(request, proxy: proxy, timeout: timeout, maxBytes: Self.maxBodyBytes)
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         return DeviceChannelResponse(
@@ -725,6 +765,39 @@ final class DeviceChannelClient: NSObject, DeviceChannelRequesting {
             body: object,
             retryAfter: HealthDeviceClient.retryDelay(http.value(forHTTPHeaderField: "Retry-After"))
         )
+    }
+
+    /// Shared by the v1 link and the older Health API: the same session policy,
+    /// route reservation, redirect refusal and task cancellation.
+    @MainActor
+    func exchange(_ request: URLRequest, proxy: DeviceSecureProxyRoute,
+                  timeout: TimeInterval, maxBytes: Int) async throws -> (Data, URLResponse?) {
+        try Task.checkCancellation()
+        guard request.url?.scheme == "https" else { throw URLError(.cannotConnectToHost) }
+        let configuration = try Self.configuration(proxy: proxy, timeout: timeout)
+        if !protocolClasses.isEmpty {
+            configuration.protocolClasses = protocolClasses + (configuration.protocolClasses ?? [])
+        }
+        let delegate = RequestDelegate(maxBytes: maxBytes)
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        guard let reservation = proxy.attach(session) else {
+            session.invalidateAndCancel()
+            throw HealthSyncError.code("secure_connection_required")
+        }
+        let task = session.dataTask(with: request)
+        task.resume()
+        defer {
+            proxy.detach(reservation)
+            session.finishTasksAndInvalidate()
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.attach(continuation)
+            }
+        } onCancel: {
+            task.cancel()
+            session.invalidateAndCancel()
+        }
     }
 }
 
@@ -1102,6 +1175,8 @@ final class DeviceLinkCoordinator {
         )
         record = nil
 
+        guard route(context.origin) != .unavailable else { return Self.unavailable("secure_connection_required") }
+
         if let candidate = next.candidate, candidate.sent {
             // A redeem whose answer was lost: the instance may hold this
             // bearer now. Ask with it before anything replaces it.
@@ -1116,7 +1191,7 @@ final class DeviceLinkCoordinator {
                 where candidate.rotates.map({ $0.deviceID == deviceID && $0.linkEpoch == epoch }) ?? true:
                 next.current = DeviceLinkCredential(
                     bearer: candidate.bearer, deviceID: deviceID, linkEpoch: epoch,
-                    shellVersion: shellVersion
+                    shellVersion: shellVersion, secureTransport: candidate.secureTransport == true
                 )
                 next.candidate = nil
                 marks.insert(accountID: context.accountID, instanceID: context.instanceID)
@@ -1198,7 +1273,7 @@ final class DeviceLinkCoordinator {
             }
         }
 
-        if let current = next.current, current.shellVersion == shellVersion {
+        if let current = next.current, current.shellVersion == shellVersion, current.secureTransport {
             return isCurrent()
                 ? .answer(["state": "linked", "device_id": current.deviceID]) : .forbidden
         }
@@ -1208,7 +1283,8 @@ final class DeviceLinkCoordinator {
         }
         next.candidate = DeviceLinkCandidate(
             bearer: bearer, attempt: attempt, sent: false, issuedAt: now(),
-            rotates: next.current.map { DeviceLinkIdentity(deviceID: $0.deviceID, linkEpoch: $0.linkEpoch) }
+            rotates: next.current.map { DeviceLinkIdentity(deviceID: $0.deviceID, linkEpoch: $0.linkEpoch) },
+            secureTransport: true
         )
         guard write(next, replacing: context) else {
             return Self.unavailable("local_state_unavailable")
@@ -1341,7 +1417,7 @@ final class DeviceLinkCoordinator {
             return Self.failed("unavailable")
         }
         let route = route(context.origin)
-        guard route != .unavailable else { return Self.failed("unavailable") }
+        guard route != .unavailable else { return Self.failed("secure_connection_required") }
         // Re-check listed origin right before journaling and sending.
         guard isOriginListed(accountID: context.accountID, instanceID: context.instanceID, origin: context.origin) else {
             return Self.failed("unavailable")
@@ -1391,7 +1467,7 @@ final class DeviceLinkCoordinator {
             }
             record.current = DeviceLinkCredential(
                 bearer: candidate.bearer, deviceID: linked.deviceID, linkEpoch: linked.epoch,
-                shellVersion: shellVersion
+                shellVersion: shellVersion, secureTransport: true
             )
             record.candidate = nil
             marks.insert(accountID: context.accountID, instanceID: context.instanceID)

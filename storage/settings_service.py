@@ -24,6 +24,7 @@ from config.v2_settings import (
     _UNSET_AGENT_BINDING,
     _make_scoped_key,
     _split_scoped_key,
+    dm_display_name,
     make_thread_native_id,
     LEGACY_ROUTING_ALIASES,
     normalize_routing_settings,
@@ -63,6 +64,13 @@ def _merge_settings_changes(
             if item != previous or getattr(item, "_agent_name_at_load", None) != getattr(
                 previous, "_agent_name_at_load", None
             ):
+                # A stale preference edit is not a rename. Keep a name learned
+                # (or cleared by the Owner) since this form's snapshot.
+                latest = fresh.get(key)
+                if isinstance(item, UserSettings) and latest and previous and (
+                    item.display_name, item.display_name_custom
+                ) == (previous.display_name, previous.display_name_custom):
+                    item = replace(item, display_name=latest.display_name, display_name_custom=latest.display_name_custom)
                 merged[key] = item
         return merged
 
@@ -80,7 +88,9 @@ def _merge_settings_changes(
     return merged
 
 
-def _require_preserved_access_policy(current: SettingsState, candidate: SettingsState) -> None:
+def _require_preserved_access_policy(
+    current: SettingsState, candidate: SettingsState, *, baseline: bool = False,
+) -> None:
     """Compare access effects against the snapshot held by the SQLite write lock."""
     from vibe.authorization import InstanceAuthorizationError
 
@@ -115,7 +125,8 @@ def _require_preserved_access_policy(current: SettingsState, candidate: Settings
 
     def members(state):
         return {
-            key: (user.is_admin, user.enabled, user.bound_at, user.dm_chat_id)
+            key: (user.is_admin, user.enabled, user.bound_at, user.dm_chat_id,
+                  None if baseline else (user.display_name, user.display_name_custom))
             for key, user in state.users.items()
         }
 
@@ -303,14 +314,14 @@ class SQLiteSettingsService:
         with self.engine.connect() as conn:
             return self._load_state(conn)
 
-    def _load_state(self, conn: Connection) -> SettingsState:
+    def _load_state(self, conn: Connection, *, user_payloads: dict | None = None) -> SettingsState:
         return SettingsState(
             channels=self._load_channels(conn),
             threads=self._load_threads(conn),
             guilds=self._load_guilds(conn),
             guild_scope_platforms=self._load_guild_scope_platforms(conn),
             guild_default_enabled=self._load_guild_policies(conn),
-            users=self._load_users(conn),
+            users=self._load_users(conn, user_payloads),
             bind_codes=self._load_bind_codes(conn),
         )
 
@@ -340,7 +351,9 @@ class SQLiteSettingsService:
         saved_bindings: list[tuple[ChannelSettings | UserSettings, RoutingSettings]] = []
         with self.engine.begin() as conn:
             reserve_write_lock(conn)
-            current = self._load_state(conn)
+            # Keep unknown user settings from the locked snapshot on a partial save.
+            user_payloads = {}
+            current = self._load_state(conn, user_payloads=user_payloads)
             default_room = None
             if mutate is not None:
                 state = copy.deepcopy(current)
@@ -350,7 +363,9 @@ class SQLiteSettingsService:
                     # A protected-field echo may equal the loaded value but no
                     # longer equal the authoritative value. Reject that stale
                     # snapshot before delta merging could silently drop the echo.
-                    _require_preserved_access_policy(current, baseline)
+                    # DM names are different: an unchanged name is explicitly
+                    # merged from current. Check names only on the final state.
+                    _require_preserved_access_policy(current, baseline, baseline=True)
                 state = _merge_settings_changes(current, draft, baseline)
             # IM, bind codes and import have ambient local authority for other
             # settings, but never supply the Web caller's explicit identity.
@@ -502,15 +517,27 @@ class SQLiteSettingsService:
 
             for scoped_key, item in state.users.items():
                 platform, user_id = _split_scoped_key(scoped_key)
+                old = current.users.get(scoped_key)
+                item.display_name = dm_display_name(user_id, item.display_name)
+                if old and not item._clear_display_name and not item.display_name:
+                    item.display_name = old.display_name
+                    item.display_name_custom = old.display_name_custom
+                if not item.display_name:
+                    item.display_name_custom = False
                 scope_id = upsert_scope(
                     conn,
                     platform or "unknown",
                     "user",
                     user_id,
-                    display_name=item.display_name,
+                    display_name=item.display_name or None,
                     is_private=True,
                     now=now,
                 )
+                # Generic upserts deliberately ignore blank labels. An Owner
+                # clearing an existing DM name must explicitly remove it.
+                if item._clear_display_name and not item.display_name:
+                    conn.execute(scopes.update().where(scopes.c.id == scope_id).values(display_name=None))
+                    item._clear_display_name = False
                 routed = self._reconcile_agent_binding(conn, scope_id, item)
                 routing = asdict(routed)
                 self._upsert_scope_settings(
@@ -523,6 +550,8 @@ class SQLiteSettingsService:
                     settings_version=SETTINGS_VERSION,
                     settings_json=_json_dumps(
                         {
+                            **user_payloads.get(scoped_key, {}),
+                            "display_name_custom": item.display_name_custom,
                             "bound_at": item.bound_at or "",
                             "dm_chat_id": item.dm_chat_id or "",
                             "pending_bind_menu_hint": bool(item.pending_bind_menu_hint),
@@ -718,14 +747,18 @@ class SQLiteSettingsService:
                 result[str(row["platform"])] = bool(row["enabled"])
         return result
 
-    def _load_users(self, conn: Connection) -> dict[str, UserSettings]:
+    def _load_users(self, conn: Connection, user_payloads: dict | None = None) -> dict[str, UserSettings]:
         rows = _settings_rows(conn, "user")
         result: dict[str, UserSettings] = {}
         for row in rows:
             payload = _json_loads(row["settings_json"], {})
             key = _make_scoped_key(str(row["platform"]), str(row["native_id"]))
+            if user_payloads is not None:
+                user_payloads[key] = payload
+            name = dm_display_name(str(row["native_id"]), row["display_name"])
             result[key] = UserSettings(
-                display_name=row["display_name"] or "",
+                display_name=name,
+                display_name_custom=bool(name and payload.get("display_name_custom")),
                 is_admin=str(row["role"] or "").lower() in {"admin", "owner"},
                 bound_at=str(payload.get("bound_at") or ""),
                 enabled=bool(row["enabled"]),
@@ -751,6 +784,23 @@ class SQLiteSettingsService:
             )
             for row in rows
         ]
+
+
+def fill_dm_display_name(conn: Connection, platform: str, user_id: str, value: str) -> None:
+    """Learn one enabled binding's name under the caller's write lock. Never create a scope."""
+    name = dm_display_name(user_id, value)
+    if not name:
+        return
+    scope_id = make_scope_id(platform, "user", user_id)
+    row = conn.execute(
+        select(scopes.c.display_name, scope_settings.c.settings_json)
+        .join(scope_settings, scope_settings.c.scope_id == scopes.c.id)
+        .where(scopes.c.id == scope_id, scope_settings.c.enabled == 1)
+    ).first()
+    if not row or dm_display_name(user_id, row.display_name) or _json_loads(row.settings_json, {}).get("display_name_custom"):
+        return
+    conn.execute(scopes.update().where(scopes.c.id == scope_id).values(display_name=name, updated_at=_utc_now_iso()))
+    mark_runtime_settings_changed(conn)
 
 
 def upsert_scope(

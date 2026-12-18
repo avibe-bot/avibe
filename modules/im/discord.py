@@ -22,6 +22,7 @@ from .base import (
     InlineButton,
     FileAttachment,
 )
+from .connected_account import account_fact
 from .message_facts import (
     discord_message_kind,
     is_original_human_discord_attachment,
@@ -87,6 +88,8 @@ class DiscordBot(BaseIMClient):
         # relays can ping a user it names, but never @everyone, @here or a role, whoever wrote it (#2673).
         client = discord.Client(intents=self._intents, allowed_mentions=USERS_ONLY_MENTIONS)
         client.on_ready = self._on_ready_event
+        client.on_resumed = self._on_resumed_event
+        client.on_disconnect = self._on_disconnect_event
         client.on_message = self._on_message_event
         return client
 
@@ -372,6 +375,7 @@ class DiscordBot(BaseIMClient):
                         return
                     await self.client.start(self.config.bot_token)
             finally:
+                self._account.clear()
                 callback = getattr(self, "on_transport_unready_callback", None)
                 if callback is not None:
                     try:
@@ -959,7 +963,22 @@ class DiscordBot(BaseIMClient):
     # ---------------------------------------------------------------------
     # Discord-specific interaction helpers
     # ---------------------------------------------------------------------
+    @property
+    def connected_account(self) -> dict[str, str] | None:
+        return None if self._stop_event.is_set() else self._account.value
+
+    async def _on_disconnect_event(self):
+        self._account.clear()
+
+    async def _on_resumed_event(self):
+        # Discord can resume a gateway session without another READY.
+        user = self.client.user
+        self._account.value = account_fact(
+            "discord", bot_username=getattr(user, "name", None), bot_id=getattr(user, "id", None),
+        )
+
     async def _on_ready_event(self):
+        await self._on_resumed_event()
         logger.info("Discord client ready")
         # Register persistent view so /start menu buttons survive restarts.
         try:

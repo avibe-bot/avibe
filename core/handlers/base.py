@@ -186,6 +186,12 @@ class BaseHandler:
     def _flat_scope_needs_new_session_hint(self, context: MessageContext, *, log_context: str = "session hint") -> bool:
         return bool(self._current_flat_scope_session_row_for_hint(context, log_context=log_context))
 
+    async def _dm_sender_name(self, context: MessageContext, platform: str) -> str:
+        from core.dm_names import DMNames
+
+        names = getattr(self.controller, "dm_names", None) or DMNames()
+        return await names.lookup(self._get_im_client(context), platform, context.user_id, context.platform_specific)
+
     @staticmethod
     def _resolve_user_display_name(user_info: dict, fallback: str) -> str:
         return (

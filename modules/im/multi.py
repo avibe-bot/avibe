@@ -84,6 +84,15 @@ class MultiIMClient(BaseIMClient):
         with self._ready_lock:
             return platform in self._ready_platforms
 
+    def connected_accounts(self) -> dict[str, dict[str, str]]:
+        """Only active transports; never resolve a removed platform to the primary client."""
+        return {
+            platform: account
+            for platform, client in self._client_snapshot().items()
+            if self.is_transport_ready(platform) and self._client_should_run(platform, client)
+            and (account := client.connected_account) is not None
+        }
+
     def _primary_client(self) -> BaseIMClient:
         with self._clients_lock:
             client = self.clients.get(self.primary_platform)

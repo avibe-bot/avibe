@@ -17,7 +17,6 @@ Two contracts:
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import json
 import threading
@@ -295,17 +294,48 @@ def test_stopping_leaves_no_thread_and_reports_no_error(fake: FakeFeishu, caplog
     assert [record.getMessage() for record in caplog.records] == []
 
 
+def test_connected_account_follows_verified_lark_bot_info(fake: FakeFeishu):
+    fake.app_name = "First"
+    with running_adapter(fake) as adapter:
+        bot = adapter.bot
+        first = fake.wait_until(lambda: bot.connected_account)
+        assert first["bot_name"] == "First" and first["bot_id"] == "ou_bot"
+        fake.app_name = None
+        fake.bot_open_id = "ou_2"
+        fake.drop_connection()
+        fake.wait_until(lambda: bot._bot_open_id == "ou_2")
+        assert bot.connected_account is None
+        fake.app_name = "Second"
+        fake.drop_connection()
+        assert fake.wait_until(lambda: bot.connected_account)["bot_name"] == "Second"
+    assert bot.connected_account is None
+
+
+def test_failed_bot_info_does_not_block_lark_socket(fake: FakeFeishu, monkeypatch):
+    lookup = threading.Event()
+
+    async def failed_info(self):
+        lookup.set()
+        raise TimeoutError
+
+    monkeypatch.setattr(FeishuBot, "_fetch_bot_info", failed_info)
+    with running_adapter(fake) as adapter:
+        assert lookup.wait(2)
+        fake.wait_acknowledged(fake.push_event(message_event()))
+        assert adapter.bot.connected_account is None
+
+
 def test_an_adapter_stopped_before_its_connection_exists_never_connects(fake: FakeFeishu):
-    """A stop during a slow start (here: the bot-info lookup) finds no connection to stop; none may follow."""
+    """A stop during a slow start (loading DM chats) finds no connection to stop; none may follow."""
     reached, release = threading.Event(), threading.Event()
 
-    async def slow_bot_info() -> None:
+    def slow_dm_load() -> None:
         reached.set()
-        await asyncio.to_thread(release.wait, 5)
+        release.wait(5)
 
     with patch.object(LarkConfig, "api_base_url", property(lambda _self: fake.url)):
         bot = FeishuBot(LarkConfig(app_id="cli_app", app_secret="socket-secret"))
-        bot._fetch_bot_info = slow_bot_info  # type: ignore[method-assign]
+        bot._populate_dm_chat_ids = slow_dm_load  # type: ignore[method-assign]
         thread = threading.Thread(target=bot.run, daemon=True)
         thread.start()
         assert reached.wait(5)

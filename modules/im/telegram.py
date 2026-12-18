@@ -28,6 +28,7 @@ from .base import (
     InlineButton,
     InlineKeyboard,
 )
+from .connected_account import account_fact
 from .formatters import TelegramFormatter
 from .message_facts import (
     is_original_human_telegram_attachment,
@@ -242,11 +243,30 @@ class TelegramBot(BaseIMClient):
     async def shutdown(self) -> None:
         self.stop()
 
+    @property
+    def connected_account(self) -> dict[str, str] | None:
+        return None if self._stop_event.is_set() else self._account.value
+
+    def _refresh_identity(self) -> None:
+        self._account.refresh(
+            "telegram", self._fetch_bot_identity, missing_identity=lambda: not self._bot_user,
+        )
+
+    async def _fetch_bot_identity(self) -> dict[str, str] | None:
+        response = await telegram_api.get_me(self.config.bot_token, proxy_url=self._proxy_url)
+        user = response.get("result")
+        if response.get("ok") is False or not isinstance(user, dict):
+            raise ValueError("Telegram getMe failed")
+        self._bot_user = user
+        return account_fact(
+            "telegram", bot_username=user.get("username"), bot_name=user.get("first_name"), bot_id=user.get("id"),
+        )
+
     async def _run(self) -> None:
         self._loop = asyncio.get_running_loop()
         try:
-            self._bot_user = (await telegram_api.get_me(self.config.bot_token, proxy_url=self._proxy_url)).get("result")
-            logger.info("Telegram bot connected as @%s", self._bot_user.get("username") if self._bot_user else "unknown")
+            self._refresh_identity()
+            reconnecting = False
             self._command_menu_task = asyncio.create_task(self._sync_command_menu())
             if self._on_ready:
                 await self._on_ready()
@@ -266,16 +286,23 @@ class TelegramBot(BaseIMClient):
                         raise
                     finally:
                         self._poll_task = None
+                    if reconnecting:
+                        self._refresh_identity()
+                        reconnecting = False
                     for update in updates.get("result", []):
+                        await self._account.wait_for_identity()
                         await self._wait_for_update_capacity()
                         self._offset = int(update["update_id"]) + 1
                         self._spawn_update_task(update)
                 except Exception as err:
                     if self._stop_event.is_set():
                         break
+                    self._account.clear()
+                    reconnecting = True
                     logger.warning("Telegram poll loop error: %s", err, exc_info=True)
                     await asyncio.sleep(2)
         finally:
+            self._account.clear()
             self._poll_task = None
             command_menu_task = self._command_menu_task
             self._command_menu_task = None
@@ -888,7 +915,8 @@ class TelegramBot(BaseIMClient):
         if not username:
             return False
         bot_username = str((self._bot_user or {}).get("username") or "")
-        return bool(bot_username) and username.lower() != bot_username.lower()
+        # A failed getMe must not let a command targeting another bot through.
+        return username.lower() != bot_username.lower()
 
     @staticmethod
     def _text_and_entities(message: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:

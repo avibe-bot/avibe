@@ -11,10 +11,10 @@ const production = {
 };
 
 describe('packaged manifest roots', () => {
-  it('requires both production roots and does not source roots from the encrypted fixture', () => {
-    expect(() => manifestRootsForBuild({
+  it('requires a complete production override and does not source roots from the encrypted fixture', () => {
+    expect(manifestRootsForBuild({
       AVIBE_LINK_FIXTURE_MANIFEST_ROOT: active,
-    }, 'production')).toThrow('AVIBE_PRODUCTION_MANIFEST_ACTIVE');
+    }, 'production')).toEqual(manifestRootsForBuild({}, 'production'));
     expect(() => manifestRootsForBuild({
       ...production, AVIBE_PRODUCTION_MANIFEST_STANDBY_PUBLIC_KEY: undefined,
     }, 'production')).toThrow('AVIBE_PRODUCTION_MANIFEST_STANDBY');

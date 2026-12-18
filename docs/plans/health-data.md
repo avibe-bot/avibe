@@ -273,7 +273,7 @@ subject to their separate authorizations.
   - Register observer and background delivery at startup.
 - Device client:
   - Pair; store credential in device-only Keychain.
-  - Outbox and background `URLSession` uploads.
+  - Durable outbox and foreground iroh uploads; retain queued data while the secure connection is unavailable (#5199).
   - Claim requests and return results.
 - Completion:
   - Handle taps on health-request notifications.

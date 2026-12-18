@@ -249,6 +249,16 @@ class GuildSettings:
     enabled: bool = True
 
 
+def dm_display_name(user_id: str, value: object) -> str:
+    """Normalize platform names, Owner remarks and legacy scope labels alike."""
+    from core.agent_input import im_name
+
+    if not isinstance(value, str) or value.strip().casefold() == user_id.casefold():
+        return ""
+    name = im_name(value.encode("utf-8", "ignore").decode())
+    return "" if name == "WeChat User" or name.casefold() == user_id.casefold() else name
+
+
 @dataclass
 class UserSettings:
     """Settings for a bound DM user."""
@@ -262,7 +272,17 @@ class UserSettings:
     routing: RoutingSettings = field(default_factory=RoutingSettings)
     dm_chat_id: str = ""
     pending_bind_menu_hint: bool = False
+    display_name_custom: bool = False
+    _clear_display_name: bool = field(default=False, repr=False, compare=False)
     _agent_name_at_load: object = field(default=_UNSET_AGENT_BINDING, repr=False, compare=False)
+
+    def edit_display_name(self, user_id: str, value: str) -> None:
+        # Echoing an automatic name in a full form save is not an edit.
+        name = dm_display_name(user_id, value)
+        if name != self.display_name:
+            self.display_name = name
+            self.display_name_custom = bool(name)
+            self._clear_display_name = not name
 
 
 @dataclass
@@ -413,7 +433,7 @@ def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
                         continue
                     key = _make_scoped_key(str(platform), str(user_id))
                     users[key] = UserSettings(
-                        display_name=up.get("display_name", ""),
+                        display_name=dm_display_name(str(user_id), up.get("display_name")),
                         is_admin=up.get("is_admin", False),
                         bound_at=up.get("bound_at", ""),
                         enabled=up.get("enabled", True),
@@ -451,7 +471,7 @@ def parse_settings_payload(payload: dict) -> tuple[SettingsState, bool]:
                 platform = _infer_user_platform(str(user_id))
                 scoped_key = _make_scoped_key(platform, str(user_id))
                 users[scoped_key] = UserSettings(
-                    display_name=up.get("display_name", ""),
+                    display_name=dm_display_name(str(user_id), up.get("display_name")),
                     is_admin=up.get("is_admin", False),
                     bound_at=up.get("bound_at", ""),
                     enabled=up.get("enabled", True),

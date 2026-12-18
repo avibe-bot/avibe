@@ -971,8 +971,11 @@ def hosted_tools_status(
             entry["models"] = [
                 {
                     "source_id": choice.source_id,
+                    "source_name": sources[choice.source_id].display_name,
                     "model_id": choice.model_id,
                     "description": choice.description,
+                    "params": sorted(choice.params),
+                    "size_forms": sorted(choice.size_forms),
                     "billing": sources[choice.source_id].billing,
                     "price": image_price(sources[choice.source_id], choice.spec),
                 }

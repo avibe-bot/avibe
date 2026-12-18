@@ -758,12 +758,12 @@ class _ModelHubHostedToolsMixin:
         choice = image_for_call(turn, call.model)
         if choice is not None:
             call = replace(call, model=choice.model_id)
-        others = image_model_names(item.model_id for item in turn.images if item.model_id != call.model)
+        others = any(item.model_id != call.model for item in turn.images)
 
         def failed(reason: Failure) -> dict:
-            # The other models follow the reason in its text; its code stays its own.
+            # The pointer to the model list follows the reason in its text; its code stays its own.
             if others:
-                reason = reason.also(say("modelHub.hostedTools.imageAlternatives", models=others))
+                reason = reason.also(say("modelHub.hostedTools.imageAlternatives"))
             return {"record": failed_record(reason)}
 
         if choice is None:

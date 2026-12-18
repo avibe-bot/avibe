@@ -139,95 +139,84 @@ def _agent_models_current(agent, options: dict) -> dict:
 
 
 def cmd_agent_models(args):
-    from core.vibe_agents import VibeAgentAccessError, validate_agent_backend
     from vibe import cli
 
+    help_command = "vibe agent models --help"
     try:
         name = getattr(args, "name", None)
-        backend_arg = getattr(args, "backend", None)
-        provider = getattr(args, "provider", None)
-        model = getattr(args, "model", None)
-        if bool(name) == bool(backend_arg):
+        backend = getattr(args, "backend", None)
+        if bool(name) == bool(backend):
             raise cli.TaskCliError(
                 "provide exactly one of <name> or --backend",
                 code="invalid_agent_models_target",
                 hint="Pass an Agent name to use its backend, or --backend to query a backend directly.",
-                help_command="vibe agent models --help",
             )
-        agent = None
-        if name:
-            # Naming an Agent here reads that Agent's own model and effort, so it
-            # follows the same use access as selecting it. The catalog options
-            # below stay open: they describe a backend, not an Agent.
-            try:
-                agent = cli._agent_store(read_only=True).require_accessible(name)
-            except VibeAgentAccessError as exc:
-                raise cli.TaskCliError(
-                    str(exc), code="agent_access_forbidden", details={"agent": name}
-                ) from exc
-            except Exception as exc:
-                raise cli.TaskCliError(str(exc), code="agent_not_found", details={"agent": name}) from exc
-            backend = agent.backend
-        else:
-            backend = validate_agent_backend(backend_arg)
-        if provider and backend != "opencode":
-            raise cli.TaskCliError(
-                f"--provider is only supported for the opencode backend, not '{backend}'",
-                code="provider_not_supported",
-                hint="Providers are an OpenCode concept; drop --provider for claude/codex.",
-                help_command="vibe agent models --help",
-            )
-        # The Web route picker's menu (Model Hub's live answer, with each model's fast tier) when the service
-        # answers; otherwise the configured or bundled catalog.
-        options = cli._route_menu(
-            backend,
-            hub_agent_reader=cli._remote_hub_agent_reader(),
-            provider=provider,
-            help_command="vibe agent models --help",
-        )
-        # `current` validity is checked against the full set; --model only narrows
-        # the displayed list, so an Agent's real model is never hidden from it.
-        current = cli._agent_models_current(agent, options) if agent else None
-        models = options.get("models", [])
-        providers = options.get("providers")
-        provider_rows = providers if isinstance(providers, list) else []
-        if model:
-            models = [entry for entry in models if entry.get("value") == model]
-            matching_provider_ids = {
-                entry.get("provider") for entry in models if entry.get("provider")
-            }
-            provider_rows = [
-                entry for entry in provider_rows if entry.get("id") in matching_provider_ids
-            ]
-        catalog_rows = [("provider", entry) for entry in provider_rows]
-        catalog_rows.extend(("model", entry) for entry in models)
-        page_request = cli._page_request_from_args(args, help_command="vibe agent models --help")
-        result = cli.page_sequence(catalog_rows, page_request)
-        page_providers = [entry for kind, entry in result.items if kind == "provider"]
-        page_models = [entry for kind, entry in result.items if kind == "model"]
-        command = ["vibe", "agent", "models"]
-        if name:
-            command.append(name)
-        else:
-            cli._add_optional_arg(command, "--backend", backend_arg)
-        cli._add_optional_arg(command, "--provider", provider)
-        cli._add_optional_arg(command, "--model", model)
-        cli._print_cli_payload(
-            "agent_models",
-            agent=agent.name if agent else None,
-            backend=backend,
-            current=current,
-            providers=page_providers if providers is not None else None,
-            models=page_models,
-            source=options.get("source"),
-            live=options.get("live", False),
-            notes=options.get("notes"),
-            **cli._paginated_fields(result, command=command),
-        )
-        return 0
+        command = ["vibe", "agent", "models", *([name] if name else ["--backend", backend])]
+        return list_agent_models(args, name=name, backend=backend, command=command, help_command=help_command)
     except Exception as exc:
-        cli._print_task_error(exc, help_command="vibe agent models --help")
+        cli._print_task_error(exc, help_command=help_command)
         return 1
+
+
+def list_agent_models(args, *, name: str | None, backend: str | None, command: list[str], help_command: str) -> int:
+    """One catalog and access check for both CLI spellings. ``command`` includes the caller's target."""
+    from core.vibe_agents import VibeAgentAccessError, validate_agent_backend
+    from vibe import cli
+
+    provider = getattr(args, "provider", None)
+    model = getattr(args, "model", None)
+    agent = None
+    if name:
+        # Naming an Agent reads its current model and effort and requires use access.
+        try:
+            agent = cli._agent_store(read_only=True).require_accessible(name)
+        except VibeAgentAccessError as exc:
+            raise cli.TaskCliError(str(exc), code="agent_access_forbidden", details={"agent": name}) from exc
+        except Exception as exc:
+            raise cli.TaskCliError(str(exc), code="agent_not_found", details={"agent": name}) from exc
+        backend = agent.backend
+    else:
+        backend = validate_agent_backend(backend)
+    if provider and backend != "opencode":
+        raise cli.TaskCliError(
+            f"--provider is only supported for the opencode backend, not '{backend}'",
+            code="provider_not_supported",
+            hint="Providers are an OpenCode concept; drop --provider for claude/codex.",
+        )
+    # The Web route picker's live menu (including fast tiers), else the configured or bundled catalog.
+    options = cli._route_menu(
+        backend, hub_agent_reader=cli._remote_hub_agent_reader(), provider=provider, help_command=help_command,
+    )
+    # Check current validity against the full menu, not the filtered page.
+    current = cli._agent_models_current(agent, options) if agent else None
+    models = options.get("models", [])
+    providers = options.get("providers")
+    provider_rows = providers if isinstance(providers, list) else []
+    if model:
+        models = [entry for entry in models if entry.get("value") == model]
+        matching_provider_ids = {entry.get("provider") for entry in models if entry.get("provider")}
+        provider_rows = [entry for entry in provider_rows if entry.get("id") in matching_provider_ids]
+    catalog_rows = [("provider", entry) for entry in provider_rows]
+    catalog_rows.extend(("model", entry) for entry in models)
+    page_request = cli._page_request_from_args(args, help_command=help_command)
+    result = cli.page_sequence(catalog_rows, page_request)
+    page_providers = [entry for kind, entry in result.items if kind == "provider"]
+    page_models = [entry for kind, entry in result.items if kind == "model"]
+    cli._add_optional_arg(command, "--provider", provider)
+    cli._add_optional_arg(command, "--model", model)
+    cli._print_cli_payload(
+        "agent_models",
+        agent=agent.name if agent else None,
+        backend=backend,
+        current=current,
+        providers=page_providers if providers is not None else None,
+        models=page_models,
+        source=options.get("source"),
+        live=options.get("live", False),
+        notes=options.get("notes"),
+        **cli._paginated_fields(result, command=command),
+    )
+    return 0
 
 
 def _catalog_mismatches(

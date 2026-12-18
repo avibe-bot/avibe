@@ -66,10 +66,10 @@ and one output rule.
 ### Bounded list output
 
 Agent-facing collection commands share one pagination contract: `vibe agent list`,
-`vibe agent models`, `vibe runs list`, `vibe session list`,
+`vibe agent models`, `vibe models list`, `vibe runs list`, `vibe session list`,
 `vibe session queue list`, Vault list/find/tags, Show Page list/marks,
 `vibe data query`, `vibe task list`, and `vibe watch list`. They return 20 rows
-by default and accept `--page` and `--limit`. A page holds at most 100 rows: a
+by default (`vibe models list --type image` returns 100) and accept `--page` and `--limit`. A page holds at most 100 rows: a
 larger `--limit` reads 100, and `pagination.limit` reports the limit used. A
 `--limit` or `--page` below 1 is an `invalid_pagination` error. There is no
 unpaginated `--all` bypass. Follow `pagination.next_command` for the next page
@@ -903,6 +903,34 @@ came from (Agent, Session, `source_kind`, `source_session_id`,
 message sent mid-turn, is `other_outputs`; delivery bookkeeping, turn and
 process ids, and copies of other fields are not printed. `--brief` prints the
 same compact row as `vibe runs list`, for status checks.
+
+### `vibe models`
+
+The CLI entry point for what Model Hub offers. Today it lists models.
+
+```bash
+vibe models list                       # chat models and their reasoning efforts, for the default (vibey) backend
+vibe models list --agent my-agent      # what one Agent can use (or --backend codex)
+vibe models list --type image          # image-generation models, for the image_generate tool's model parameter
+vibe models list --type image --model gpt-image-2
+```
+
+`--type chat` (the default) prints the same live menu as `vibe agent models`
+(`--agent`, `--backend`, `--provider`, `--model`, and the same pagination). It is
+the menu the Web model picker shows, not a list of every model a provider has.
+
+`--type image` lists the image models the `image_generate` tool can use. Each
+row has its `model_id`, `source_id` and `source_name`, `is_default`, the optional
+`params` (`size`, `images`, `n`) and `size_forms` (`pixels`, `ratio`) it takes
+(`null` when an older Model Hub does not report them), `price` (a unit price and
+its basis, or `null` when unknown), `billing`, and a `description` when it says
+more than the ID. The top level adds `enabled` (whether the tool is on),
+`default` (the model a call without `model` uses now), and `configured_default`
+(the saved choice, with `available: false` when it no longer resolves). The
+filters are `--model` and pagination: `--agent`, `--backend`, and `--provider`
+are chat-only and refused with `--type image`. An image page defaults to 100
+rows instead of 20. Pass a listed `model_id` as `image_generate`'s optional
+`model`; the tool's own description does not list models.
 
 ### `vibe model-requests`
 

@@ -183,6 +183,7 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/wechat/qr_login/poll"),
     ("POST", "/api/users/{user_id}/admin"),
     ("DELETE", "/api/users/{user_id}"),
+    ("GET", "/api/platforms/connected-accounts"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -348,7 +349,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 Owner-only Vault Passkey reset.
     # + 2 session handover methods with linked-account and chat access checks.
     # + 5 Owner-only Vault Passkey change routes.
-    assert len(endpoints) == 477
+    # + 1 Owner-only live IM account status method.
+    assert len(endpoints) == 478
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
@@ -937,6 +939,60 @@ def test_unauthenticated_remote_management_is_denied(management_http):
     assert response.status_code in {401, 403}
 
 
+def test_connected_accounts_require_instance_owner_before_ipc(management_http, monkeypatch):
+    from types import SimpleNamespace
+
+    import httpx
+    from core import internal_server
+
+    account = {"platform": "slack", "workspace_name": "Team", "bot_name": "Helper", "verified_at": "2026-01-01T00:00:00Z"}
+    accounts = {"slack": account}
+    transport = SimpleNamespace(connected_accounts=lambda: accounts)
+    app = internal_server.create_app(SimpleNamespace(im_client=transport))
+    calls = []
+
+    def endpoint(_path):
+        calls.append(True)
+        return SimpleNamespace(base_url="http://controller", headers={}, descriptor=None)
+
+    monkeypatch.setattr(internal_client, "_resolve_endpoint", endpoint)
+    monkeypatch.setattr(internal_client, "_async_transport", lambda _: httpx.ASGITransport(app=app))
+    path = "/api/platforms/connected-accounts"
+    for role in ("viewer", "member", None):
+        request = management_http(role, authenticated=role is not None)
+        assert request("GET", path).status_code in {401, 403}
+        if role:
+            catalog = request("GET", "/api/platforms")
+            assert catalog.status_code == 200 and b"connected_account" not in catalog.content
+    assert calls == []
+    owner = management_http("owner")
+    response = owner("GET", path)
+    assert response.get_json() == {"platforms": {"slack": {"connected_account": account}}}
+    assert "no-store" in response.headers["Cache-Control"]
+    accounts.clear()
+    assert owner("GET", path).get_json() == {"platforms": {}}
+
+
+@pytest.mark.parametrize("platform", ["slack", "telegram", "discord"])
+def test_saved_im_verification_only_returns_identity_to_owner(management_http, monkeypatch, platform):
+    result = {"ok": True, "response": {"team": "Team", "username": "Helper"}}
+
+    async def verify(*args, **kwargs):
+        return result
+
+    if platform == "slack":
+        monkeypatch.setattr(api, "slack_auth_test", lambda *a, **kw: result)
+    else:
+        monkeypatch.setattr(api, f"{platform}_auth_test_async", verify)
+    path = f"/api/{platform}/auth_test"
+    member = management_http("member")
+    assert member("POST", path, payload={}).get_json() == {"ok": True}
+    assert member("POST", path, payload={"bot_token": "supplied"}).get_json() == result
+    assert management_http("owner")("POST", path, payload={"bot_token": ""}).get_json() == result
+    result = {"ok": False, "error": "verification failed"}
+    assert member("POST", path, payload={}).get_json() == result
+
+
 @pytest.mark.parametrize("role", ["member", "owner"])
 def test_settings_bind_codes_require_instance_owner(management_http, role):
     """PERMISSIONS-013: read and save replies keep the same access-administration boundary."""
@@ -994,10 +1050,18 @@ def test_member_channel_and_dm_preferences_preserve_access_state(management_http
     assert response.status_code == 200, response.get_json()
     assert not store.find_channel("chat", platform="telegram").enabled
     assert store.find_channel("chat", platform="telegram").require_bind
+    name_edit = {"platform": "telegram", "users": {"bound": {"display_name": "成员"}}}
+    assert request("POST", "/api/users", payload=name_edit).status_code == 403
+    owner = management_http("owner")
+    saved = owner("POST", "/api/users", payload=name_edit).get_json()["users"]["bound"]
+    assert saved["display_name"] == "成员" and saved["display_name_custom"] is True
+    assert request("POST", "/api/users", payload={
+        "platform": "telegram", "users": {"bound": {"display_name": "", "display_name_custom": False}},
+    }).status_code == 403
     response = request(
         "POST",
         "/api/users",
-        payload={"platform": "telegram", "users": {"bound": {"display_name": "成员", "custom_cwd": "/tmp/dm"}}},
+        payload={"platform": "telegram", "users": {"bound": {"custom_cwd": "/tmp/dm"}}},
     )
     assert response.status_code == 200, response.get_json()
     user = store.get_user("bound", platform="telegram")
@@ -1048,6 +1112,11 @@ def test_member_scope_patch_preserves_access_state(management_http):
         })
 
     assert patch("channel", "chat", {"custom_cwd": "/tmp/ordinary"}).status_code == 200
+    assert patch("user", "bound", {"display_name": "成员"}).status_code == 403
+    saved = management_http("owner")("PATCH", "/api/settings/scope", payload={
+        "platform": "telegram", "scope": "user", "id": "bound", "changes": {"display_name": "成员"},
+    }).get_json()["settings"]
+    assert saved["display_name_custom"] is True
     assert patch("user", "bound", {"display_name": "成员", "custom_cwd": "/tmp/dm"}).status_code == 200
     assert patch("channel", "chat", {"require_bind": False}).status_code == 403
     assert patch("user", "bound", {"enabled": True}).status_code == 403

@@ -3483,6 +3483,8 @@ final class SystemScheduleTests: XCTestCase {
             )
         ]
         let channel = FakeDeviceChannel()
+        // A held claim supplies a suspension point while the instance is open.
+        channel.latency = .milliseconds(100)
         channel.respond = { request in
             switch request.path {
             case .manifest:
@@ -3501,9 +3503,13 @@ final class SystemScheduleTests: XCTestCase {
         }
 
         let platform = SystemSchedulePlatformSpy()
+        let transport = StandInDirectTransport()
+        transport.currentPath = .relay
+        transport.onSelect = { _, report in report(.usable(generation: "fixture")) }
         let appModel = AppModel(
             defaults: defaults,
             controlPlane: MobileControlPlaneConfiguration(testBaseURL: baseURL),
+            directTransport: transport,
             pushKeychain: InMemoryPushKeychainStore(),
             pushGenerationStore: InMemoryPushGenerationStore(),
             pushInstallationMarker: InMemoryPushInstallationMarkerStore(),
@@ -3527,7 +3533,8 @@ final class SystemScheduleTests: XCTestCase {
             budget: WebKitReadiness.launchedTransportOperation
         )
 
-        // Wait for startup activation to confirm the seeded link via manifest -> catch-up claim.
+        // The selected instance establishes the secure route before confirming the link.
+        _ = try appModel.mobileSessionCoordinator.selectInstance(id: "instance-1")
         let confirmDeadline = ContinuousClock().now.advanced(by: .seconds(10))
         while !channel.requests.contains(where: { $0.path == .claim }) {
             guard ContinuousClock().now < confirmDeadline else {

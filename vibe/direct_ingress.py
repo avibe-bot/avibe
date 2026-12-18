@@ -34,7 +34,8 @@ import h11
 
 logger = logging.getLogger(__name__)
 
-# ASGI scope key set on every request that entered through the direct ingress.
+# Trusted ASGI scope key set by DirectIngressGuard on requests accepted over
+# the instance-terminated TLS connection. Never populated from HTTP headers.
 DIRECT_INGRESS_SCOPE_KEY = "vibe_direct_ingress"
 # The client host such a request carries. It is deliberately not an IP address:
 # every trust decision keyed on a loopback, private, or proxy peer parses the

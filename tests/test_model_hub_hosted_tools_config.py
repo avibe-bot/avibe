@@ -354,7 +354,9 @@ def test_an_image_models_card_price_is_only_an_unqualified_list_price(tmp_path, 
     status = service.hosted_tools_status()["hosted_tools"]
     _validate_status(status)
     image = next(tool for tool in status["tools"] if tool["name"] == "image_generate")
-    assert [model["price"] for model in image["models"]] == [expected]
+    (model,) = image["models"]
+    assert model["price"] == expected
+    assert (model["source_name"], model["params"], model["size_forms"]) == (SOURCE["display_name"], ["images", "size"], ["pixels"])
 
 
 @pytest.mark.parametrize("valued,expected", [(0.0, None), (0.067, {"usd": 0.067, "basis": "estimated"})])

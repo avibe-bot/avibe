@@ -9,7 +9,8 @@ const { AVIBE_LINK_FIXTURE_ACCOUNT_ORIGIN: account, AVIBE_LINK_FIXTURE_INSTANCE_
   AVIBE_LINK_FIXTURE_PAGE_ORIGIN: site, AVIBE_LINK_FIXTURE_TLS_CERT: pem,
   AVIBE_LINK_FIXTURE_CONTROL: controlKey, AVIBE_LINK_FIXTURE_TMP: scratch,
   AVIBE_LINK_FIXTURE_DIALOG_CHECK: dialogCheck, AVIBE_LINK_FIXTURE_EVIDENCE: evidence,
-  AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: snapshotMode } = process.env;
+  AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: snapshotMode, AVIBE_LINK_FIXTURE_BUILD_MODE: buildMode } = process.env;
+const staging = buildMode === 'staging';
 assert.ok(account && instance && site && pem && controlKey && scratch);
 if (process.platform === 'darwin') assert.ok(dialogCheck, 'Set a macOS system dialog check before starting Chromium');
 const checkDialogs = () => {
@@ -23,21 +24,23 @@ const cert = readFileSync(pem);
 const publicKey = new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' });
 const trust = createHash('sha256').update(publicKey).digest('base64');
 const extension = join(scratch, 'unpacked-extension');
-cpSync(join(import.meta.dirname, '../.output/encrypted-fixture/chrome-mv3'), extension, { recursive: true });
+const output = staging ? 'chrome-mv3-staging' : 'encrypted-fixture/chrome-mv3';
+cpSync(join(import.meta.dirname, '../.output', output), extension, { recursive: true });
 const profile = join(scratch, 'chromium-profile');
 const flags = ['--use-mock-keychain', '--password-store=basic'];
 const browser = await chromium.launchPersistentContext(profile, {
   channel: 'chromium', headless: true, locale: 'en-US',
   args: [...flags, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
     `--ignore-certificate-errors-spki-list=${trust}`, '--disable-background-networking', '--disable-sync', '--no-proxy-server',
-    '--host-resolver-rules=MAP *.fixture.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
+    staging ? '--host-resolver-rules=MAP page.example.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'
+      : '--host-resolver-rules=MAP *.fixture.test 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1'],
 });
 let dialogFailure;
 const dialogTimer = setInterval(() => {
   try { checkDialogs(); }
   catch (error) { dialogFailure = error; void browser.close(); }
 }, 500);
-try {
+async function verifyLink() {
   if (process.platform === 'darwin') {
     const processes = execFileSync('/bin/ps', ['-axww', '-o', 'command='], { encoding: 'utf8' });
     const browserProcess = processes.split('\n').find((line) => line.includes(`--user-data-dir=${profile}`) && line.includes(`--load-extension=${extension}`));
@@ -47,6 +50,15 @@ try {
   checkDialogs();
   const worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
   const extensionOrigin = `chrome-extension://${new URL(worker.url()).host}`;
+  if (staging) {
+    const manifest = JSON.parse(readFileSync(join(extension, 'manifest.json'), 'utf8'));
+    const expectedId = [...createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32)]
+      .map((n) => String.fromCharCode(97 + Number.parseInt(n, 16))).join('');
+    assert.equal(extensionOrigin, `chrome-extension://${expectedId}`);
+    assert.deepEqual(manifest.host_permissions, ['https://127.0.0.1/*']);
+    assert.ok(manifest.permissions.includes('activeTab') && !manifest.permissions.includes('tabs'));
+    assert.equal(Object.keys(JSON.parse(readFileSync(join(extension, 'manifest-roots.json'), 'utf8'))).length, 2);
+  }
   const api = await (await import('playwright')).request.newContext({ ignoreHTTPSErrors: true });
   async function control(body = {}) {
     const response = await api.post(account + '/fixture/control', { headers: { 'X-Fixture-Control': controlKey }, data: body });
@@ -65,8 +77,10 @@ try {
   }
   assert.equal((await api.get(loopback + '/api/session')).status(), 404);
   const page = browser.pages()[0] ?? await browser.newPage();
-  await page.goto(instance + '/fixture/seed');
-  assert.deepEqual((await browser.cookies(instance)).map(({ name }) => name).sort(), ['__Host-vibe_remote_session', 'fixture_cross_site']);
+  if (!staging) {
+    await page.goto(instance + '/fixture/seed');
+    assert.deepEqual((await browser.cookies(instance)).map(({ name }) => name).sort(), ['__Host-vibe_remote_session', 'fixture_cross_site']);
+  }
   await page.goto(site + '/fixture/page');
   await page.bringToFront();
   const popupUrl = extensionOrigin + '/popup.html';
@@ -122,13 +136,14 @@ try {
     return hold;
   }
   const actionFailed = () => popup.getByText('Avibe couldn’t finish that action. Try again.');
-  async function takeBack({ clearsFailure = false } = {}) {
+  async function takeBack({ clearsFailure = false, capture } = {}) {
     const before = (await control()).ended.length;
     await popup.getByRole('button', { name: 'Take back', exact: true }).click();
     await expect.poll(async () => (await control()).ended.length).toBe(before + 1);
     assert.equal((await control()).ended.at(-1), 'taken_back');
     assert.equal((await control()).active.length, 0);
     if (clearsFailure) await expect(actionFailed()).toHaveCount(0);
+    await capture?.();
     const closed = popup.waitForEvent('close');
     await popup.getByRole('button', { name: 'Done', exact: true }).click();
     await closed;
@@ -136,6 +151,61 @@ try {
   }
   async function snapshot(hold) {
     return control({ snapshot: hold });
+  }
+  async function verifyStaging() {
+    const photo = async (name) => {
+      if (evidence) await popup.screenshot({ path: join(evidence, `staging-${name}.png`) });
+    };
+    await photo('connected');
+    const tabUrl = () => worker.evaluate(async () => {
+      const [active] = await chrome.tabs.query({ active: true, windowType: 'normal' });
+      return active?.url;
+    });
+    await page.bringToFront();
+    assert.equal(await tabUrl(), undefined, 'No arbitrary website grant on installation');
+    const devtools = await browser.browser().newBrowserCDPSession();
+    try {
+      const filter = [{ type: 'tab', exclude: false }, { exclude: true }];
+      const { targetInfos } = await devtools.send('Target.getTargets', { filter });
+      const target = targetInfos.find(({ url }) => url === page.url());
+      assert.ok(target, 'Chrome tab target not found');
+      await devtools.send('Extensions.triggerAction', { id: new URL(worker.url()).host, targetId: target.targetId });
+      await expect.poll(tabUrl).toBe(page.url());
+    } finally {
+      await devtools.detach();
+    }
+    // Chrome grants activeTab via the toolbar action. The separate popup window
+    // lets Playwright interact without focus dismissing the toolbar widget.
+    await popup.bringToFront();
+    const hold = await accept();
+    await photo('handed-over');
+    const original = await snapshot(hold);
+    assert.equal(original.code, 'ok');
+    assert.match(original.snapshot, /Example invoice café/);
+    const before = await control();
+    await control({ route_offline: true, replace_connection: true });
+    await expect.poll(async () => (await control()).attached).toEqual([]);
+    assert.deepEqual((await control()).active, [hold]);
+    await photo('paused');
+    await control({ route_offline: false });
+    await expect.poll(async () => (await control()).attached, { timeout: 20_000 }).toEqual([hold]);
+    const recovered = await snapshot(hold);
+    assert.equal(recovered.code, 'ok');
+    assert.equal(recovered.snapshot, original.snapshot);
+    await photo('recovered');
+    const after = await control();
+    assert.ok(after.local_gets > before.local_gets, 'A different loopback stream recovered the same hold');
+    assert.equal(after.gets, 0, 'Staging never opened the managed HTTPS channel');
+    const local = after.requests.filter(({ loopback, status }) => loopback && (status === 200 || status === 204));
+    assert.ok(local.some(({ preamble }) => preamble));
+    assert.ok(local.every((row) => row.origin === extensionOrigin && !row.cookie && !row.authorization && !row.query));
+    await takeBack({ capture: () => photo('taken-back') });
+    assert.deepEqual(await snapshot(hold), { code: 'hold_inactive' });
+    const log = { build: 'staging', chrome: browser.browser().version(), oauth: true, signedManifest: true, local: true,
+      activeTab: true, paused: true, sameHoldRecovered: true, takenBack: true, tunnelGets: after.gets,
+      localGets: after.local_gets };
+    console.log(JSON.stringify(log));
+    if (evidence) writeFileSync(join(evidence, 'staging-link.json'), JSON.stringify(log, null, 2) + '\n');
   }
   async function checkDisconnectFailure() {
     const background = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker');
@@ -188,6 +258,11 @@ try {
       await background.evaluate(() => globalThis.restoreFixtureStorage());
       await control({ route_offline: false });
     }
+  }
+  if (staging) {
+    await verifyStaging();
+    await api.dispose();
+    return;
   }
   const startupStream = (await control()).local_gets;
   await duringRestore({ create: true });
@@ -443,6 +518,9 @@ try {
   console.log(JSON.stringify(result));
   if (evidence) writeFileSync(join(evidence, 'instance-link.json'), JSON.stringify({ result, requests: final.requests, archiveFrames: frames }, null, 2) + '\n');
   await api.dispose();
+}
+try {
+  await verifyLink();
 } catch (error) {
   throw dialogFailure ?? error;
 } finally {

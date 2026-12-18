@@ -45,6 +45,13 @@ export function httpsOrigin(value: unknown): string {
   return text;
 }
 
+export function isManagedInstanceOrigin(origin: string, domain: string): boolean {
+  const url = URL.parse(origin);
+  const suffix = `-app.${domain}`;
+  return Boolean(url && url.protocol === 'https:' && url.origin === origin && !url.port &&
+    url.hostname.endsWith(suffix) && /^[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?$/.test(url.hostname.slice(0, -suffix.length)));
+}
+
 export type ManifestRoots = Readonly<Record<string, string>>;
 export const manifestRootsAsset = 'manifest-roots.json';
 

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { ChannelCommand } from '../lib/channel-messages';
 import { credentialGeneration } from '../lib/encoding';
 
-vi.mock('../config', () => ({ encryptedFixture: true }));
+vi.mock('../config', () => ({ browserRelease: null, encryptedFixture: true }));
 afterEach(() => vi.unstubAllGlobals());
 
 it('reaps a ready revocation transport when the next background worker lists its channels', async () => {

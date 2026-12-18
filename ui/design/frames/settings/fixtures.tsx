@@ -106,6 +106,7 @@ export const platformChannelsApi = {
 
 const user = (displayName: string, agentName: string | null, extra: Record<string, unknown> = {}) => ({
   display_name: displayName,
+  display_name_custom: false,
   is_admin: false,
   bound_at: at(60 * 24 * 12),
   ...routing(agentName),

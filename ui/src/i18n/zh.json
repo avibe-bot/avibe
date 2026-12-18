@@ -5945,7 +5945,25 @@
     "adminToggled": "管理员状态已更新",
     "userRemoved": "用户已移除",
     "noUsersForSearch": "没有匹配的用户。",
-    "inheritsGlobal": "— 继承全局 —"
+    "inheritsGlobal": "— 继承全局 —",
+    "dmFallback": {
+      "slack": "Slack 私聊",
+      "wechat": "微信私聊",
+      "discord": "Discord 私聊",
+      "lark": "飞书私聊",
+      "feishu": "飞书私聊",
+      "telegram": "Telegram 私聊",
+      "other": "{{platform}} 私聊",
+      "indexed": "{{label}} · {{index}}"
+    },
+    "dmSubjectUnnamed": "这位用户",
+    "remarkLabel": "备注名",
+    "remarkHintPlatform": "当前使用平台名称",
+    "remarkHintFallback": "平台没有提供名称",
+    "remarkHintCustom": "已自定义",
+    "remarkReset": "清除备注",
+    "remarkClear": "清空备注名",
+    "remarkSaveFailed": "保存备注名失败"
   },
   "bindCode": {
     "title": "绑定码",

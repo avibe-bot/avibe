@@ -8,7 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { encryptedFixture, fixtureOrigin } from '../../config';
+import { browserRelease, encryptedFixture, fixtureOrigin } from '../../config';
 import { needsReconnectHeading, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from '../../lib/popup-state';
 import { popupLanguage, t } from './copy';
 import './style.css';
@@ -96,7 +96,6 @@ function Popup() {
   }
 
   useEffect(() => {
-    if (!fixtureOrigin && !encryptedFixture) return;
     let closed = false;
     let serial = 0;
     let normalId: number | undefined;
@@ -289,7 +288,7 @@ function Label({ children }: { children: ReactNode }) {
   return <div className="text-2xs font-medium uppercase tracking-wide text-muted">{children}</div>;
 }
 
-if (fixtureOrigin || encryptedFixture) {
+if (browserRelease || fixtureOrigin || encryptedFixture) {
   document.documentElement.lang = popupLanguage;
   createRoot(document.getElementById('root')!).render(<Popup />);
 }
