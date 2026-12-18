@@ -1774,33 +1774,61 @@ class CarriedSkill:
     truncated: bool = False
 
 
+def _window_skills(view: ContextView, cut: int, carried: Sequence[CarriedSkill]) -> list[dict[str, str]]:
+    """Real loads since the last checkpoint, including results still in the tail.
+
+    The v1 row already has a name index; keep the carry metadata in ``skills_carried`` and use the index for
+    this window only. A result kept across several cuts must not start a fresh lifetime when finally summarized.
+    """
+    boundary = view.compaction.context_seq if view.compaction else 0
+    fresh: set[str] = set()
+    tail: dict[str, None] = {}
+    for index, unit in enumerate(view.units):
+        for entry, _ in unit.entries[1:]:
+            if entry is None or entry.context_seq <= boundary:
+                continue
+            for name in _skills(entry):
+                fresh.add(name)
+                if index >= cut:
+                    tail.pop(name, None)
+                    tail[name] = None
+    # A busy tail must not displace a carry that still has a window left.
+    names = dict.fromkeys(skill.name for skill in carried if skill.name in fresh)
+    names.update(dict.fromkeys(reversed(tail)))
+    return [{"name": name} for name in list(names)[:SKILLS_LISTED]]
+
+
 def skill_candidates(view: ContextView, cut: int) -> list[tuple[str, float]]:
-    """The skills a checkpoint at ``cut`` would take out of the context, the most recently loaded first, with the time
-    of each one's latest real load: those the previous checkpoint carried, and those the summarized rows loaded,
-    minus those whose load result the kept rows still hold whole (one a ``context_edit`` cleared or cut to fit no longer
-    holds it). A carry is not a load, so a skill not loaded again sinks.
-    A ``checkpoint-v4`` row lists names only, most recent first, loaded before it was written."""
+    """The most recent loads this cut takes out of context, in this or the immediately preceding window.
+
+    Earlier v5 checkpoints indexed every carry, and v4 recorded names only: give those a final window on upgrade.
+    A load still whole in the tail needs no carry; an edited result no longer holds the full instructions.
+    """
     row = view.compaction
     previous = row.payload if row is not None else {}
     order = 0
     loaded: dict[str, tuple[float, int]] = {}
+    recent = {skill["name"] for skill in previous.get("skills", ())}
     if "skills_carried" in previous:
         for skill in reversed(previous["skills_carried"]):  # stored most recent first
-            loaded[skill["name"]] = (skill["loaded_at"], order := order + 1)
+            if skill["name"] in recent:
+                loaded[skill["name"]] = (skill["loaded_at"], order := order + 1)
     else:
         written = (row.created_at or 0.0) if row is not None else 0.0
         for skill in reversed(previous.get("skills", ())):
             loaded[skill["name"]] = (written, order := order + 1)
-    for unit in view.units[:cut]:
+    whole: set[str] = set()
+    for index, unit in enumerate(view.units):
         for entry, _ in unit.entries[1:]:
-            for name in _skills(entry) if entry is not None else ():
-                loaded[name] = (entry.created_at or 0.0, order := order + 1)
-    for unit in view.units[cut:]:
-        for entry, _ in unit.entries[1:]:
-            if entry is None or entry.row_id in view.edited:
+            if entry is None:
                 continue
             for name in _skills(entry):
-                loaded.pop(name, None)
+                if index >= cut and entry.row_id not in view.edited:
+                    whole.add(name)
+                elif row is None or entry.context_seq > row.context_seq or name in recent:
+                    loaded[name] = (entry.created_at or 0.0, order := order + 1)
+    for name in whole:
+        loaded.pop(name, None)
     ranked = sorted(loaded.items(), key=lambda item: item[1], reverse=True)
     return [(name, at) for name, (at, _) in ranked]
 
@@ -2010,12 +2038,13 @@ def compaction_payload(
         "files_read_omitted": files.read_omitted,
         "files_modified": files.modified,
         "files_modified_omitted": files.modified_omitted,
-        "skills": [{"name": skill.name} for skill in skills],
+        "skills": [] if reset else _window_skills(view, cut, skills),
         "skills_omitted": False,
         "mind": mind,
         "mind_truncated": shown_mind != mind,
         "memo": [asdict(item) for item in memo],
-        "skills_carried": [asdict(skill) for skill in skills],
+        # Only summary needs the body. Keep the required string for strict v1 readers, including on rollback.
+        "skills_carried": [dict(asdict(skill), content="") for skill in skills],
         "tokens_before": tokens_before,
         "tokens_after_estimate": 0,
         "threshold": threshold,
