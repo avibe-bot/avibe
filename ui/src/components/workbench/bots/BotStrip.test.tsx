@@ -11,7 +11,7 @@ import { UnsavedChangesContext } from '../../../context/unsavedChangesContext';
 import type { Bot } from '../../../lib/bots';
 import { capabilitiesFor } from '../../../lib/testing/instanceRoleCapabilities';
 import { BotHoldProvider } from './BotHold';
-import { useBotHold } from './BotHoldContext';
+import { BotHoldContext, useBotHold, type HeldBot } from './BotHoldContext';
 import { BotStrip } from './BotStrip';
 
 const api = vi.hoisted(() => ({
@@ -501,5 +501,40 @@ describe('BotStrip', () => {
       fetchSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it('renders the locked breathing halo as a sibling outside BotAvatar overflow-hidden, and omits it when interrupted', () => {
+    const renderWithHeld = (held: HeldBot) => render(
+      <UnsavedChangesContext.Provider value={{ setRegistration: () => {}, authorizeRouteAction: () => null }}>
+        <BotsContext.Provider value={state()}>
+          <BotHoldContext.Provider value={{ held }}>
+            <MemoryRouter>
+              <BotStrip unreadBySession={{}} />
+            </MemoryRouter>
+          </BotHoldContext.Provider>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    const lockedView = renderWithHeld({ handle: 'cso', phase: 'locked', progress: 1, pointer: 'mouse' });
+    const csoButton = lockedView.container.querySelector<HTMLButtonElement>('[data-bot-hold-anchor="cso"]')!;
+    expect(csoButton.className).toContain('isolate');
+
+    const avatar = csoButton.querySelector<HTMLElement>('.bot-avatar')!;
+    expect(avatar.className).toContain('overflow-hidden');
+    expect(avatar.className).toContain('shadow-glow-sm-mint');
+    expect(avatar.className).not.toContain('voice-avatar-breathe');
+
+    const halo = csoButton.querySelector<HTMLElement>('.voice-avatar-breathe-halo');
+    expect(halo).not.toBeNull();
+    expect(halo!.parentElement).toBe(csoButton);
+    expect(avatar.contains(halo)).toBe(false);
+    expect(halo!.closest('.overflow-hidden')).toBeNull();
+
+    lockedView.unmount();
+
+    const interruptedView = renderWithHeld({ handle: 'cso', phase: 'interrupted', progress: 1, pointer: 'mouse' });
+    const interruptedButton = interruptedView.container.querySelector<HTMLButtonElement>('[data-bot-hold-anchor="cso"]')!;
+    expect(interruptedButton.querySelector('.voice-avatar-breathe-halo')).toBeNull();
   });
 });

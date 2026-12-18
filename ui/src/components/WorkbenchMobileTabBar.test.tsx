@@ -258,6 +258,10 @@ describe('WorkbenchMobileTabBar', () => {
     const nav = document.querySelector('[data-mobile-tab-bar]')!;
     const avatarSend = nav.querySelector<HTMLButtonElement>('button[aria-label="voice.send"]')!;
     expect(avatarSend).toBeTruthy();
+    const breathingAvatar = avatarSend.querySelector<HTMLElement>('.voice-avatar-breathe');
+    expect(breathingAvatar).not.toBeNull();
+    expect(breathingAvatar!.className).toContain('shadow-glow-md-mint');
+    expect(breathingAvatar!.className).not.toContain('shadow-glow-xl-mint');
     fireEvent.click(avatarSend, { detail: 0 });
     expect(hold.sendLocked).toHaveBeenCalledTimes(2);
     // Sibling nav tabs are inerted/dimmed while locked so taps and keyboard focus cannot navigate away over the overlay.

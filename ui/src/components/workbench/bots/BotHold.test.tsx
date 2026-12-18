@@ -349,4 +349,18 @@ describe('the hold every Bot avatar shares', () => {
     rerender(tree());
     expect(observed.held).toMatchObject({ handle: 'pm', phase: 'pressing', progress: 0.01, ringDurationMs: 250 });
   });
+
+  it('paints the static trough glow on the locked floating Send avatar so ::after breathes opacity', async () => {
+    const { getByText, rerender } = render(view([pm, cso]));
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    hold.phase = 'locked';
+    rerender(view([pm, cso]));
+
+    await waitFor(() => {
+      const sendAvatar = document.querySelector<HTMLButtonElement>('button[aria-label="voice.send"].voice-avatar-breathe');
+      expect(sendAvatar).not.toBeNull();
+      expect(sendAvatar!.className).toContain('shadow-glow-md-mint');
+      expect(sendAvatar!.className).not.toContain('shadow-glow-xl-mint');
+    });
+  });
 });

@@ -2183,11 +2183,8 @@ pre,
   0% { transform: scale(0.92); opacity: 0.9; }
   75%, 100% { transform: scale(1.35); opacity: 0; }
 }
-@keyframes voice-box-breathe {
-  50% { box-shadow: var(--shadow-glow-sm-mint); }
-}
-@keyframes voice-avatar-breathe {
-  50% { box-shadow: 0 0 0 3px var(--mint), var(--shadow-glow-md-mint); }
+@keyframes voice-glow-breathe {
+  50% { opacity: 0; }
 }
 @keyframes voice-press-ring {
   from { stroke-dashoffset: var(--voice-press-ring-circumference); }
@@ -2218,10 +2215,37 @@ pre,
   animation: voice-ring-ping 1.5s cubic-bezier(0, 0, 0.2, 1) infinite;
 }
 .voice-box-breathe {
-  animation: voice-box-breathe 2.2s ease-in-out infinite;
+  isolation: isolate;
+}
+.voice-box-breathe::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  box-shadow: var(--shadow-glow-md-mint);
+  animation: voice-glow-breathe 2.2s ease-in-out infinite;
+  will-change: opacity;
 }
 .voice-avatar-breathe {
-  animation: voice-avatar-breathe 2.2s ease-in-out infinite;
+  isolation: isolate;
+}
+.voice-avatar-breathe::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+  box-shadow: var(--shadow-glow-xl-mint);
+  animation: voice-glow-breathe 2.2s ease-in-out infinite;
+  will-change: opacity;
+}
+.voice-avatar-breathe-halo {
+  box-shadow: var(--shadow-glow-md-mint);
+  animation: voice-glow-breathe 2.2s ease-in-out infinite;
+  will-change: opacity;
 }
 .voice-press-ring-fill {
   animation: voice-press-ring var(--voice-press-ring-duration, 250ms) linear both;
@@ -2231,10 +2255,14 @@ pre,
   .voice-edge-warn,
   .voice-rec-dot,
   .voice-target-snap,
-  .voice-ring-ping,
-  .voice-box-breathe,
-  .voice-avatar-breathe {
+  .voice-ring-ping {
     animation: none !important;
+  }
+  .voice-box-breathe::after,
+  .voice-avatar-breathe::after,
+  .voice-avatar-breathe-halo {
+    animation: none !important;
+    opacity: 1 !important;
   }
   .voice-press-ring-fill {
     animation: none !important;
@@ -2306,11 +2334,6 @@ pre,
    surface, painted inside the border so the hairline shows around it. The shadow
    is the caller's: `shadow-composer`, and `shadow-composer-focus` while focused
    or working. */
-@property --composer-sweep {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
 @utility composer-edge {
   border-color: transparent;
   background:
@@ -2325,28 +2348,58 @@ pre,
   &[data-working] {
     background:
       linear-gradient(var(--surface-2), var(--surface-2)) padding-box,
-      conic-gradient(
-          from var(--composer-sweep),
-          transparent 0deg,
-          color-mix(in srgb, var(--mint) 85%, transparent) 60deg,
-          color-mix(in srgb, var(--cyan) 70%, transparent) 110deg,
-          transparent 170deg,
-          transparent 360deg
+      linear-gradient(
+          color-mix(in srgb, var(--mint) 25%, transparent),
+          color-mix(in srgb, var(--mint) 25%, transparent)
         )
-        border-box,
-      linear-gradient(color-mix(in srgb, var(--mint) 25%, transparent), color-mix(in srgb, var(--mint) 25%, transparent)) border-box;
-    animation: composer-sweep 2.8s linear infinite;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    &[data-working] {
-      animation: none;
-      --composer-sweep: 200deg;
-    }
+        border-box;
   }
 }
-@keyframes composer-sweep {
+.composer-edge-sweep {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 0;
+  contain: layout style paint;
+  -webkit-mask-image: linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+  -webkit-mask-clip: content-box, border-box;
+  -webkit-mask-composite: xor;
+  mask-image: linear-gradient(#000 0 0), linear-gradient(#000 0 0);
+  mask-clip: content-box, border-box;
+  mask-composite: exclude;
+}
+.composer-edge-sweep-beam {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 200px;
+  height: 200px;
+  background: conic-gradient(
+    transparent 0deg,
+    color-mix(in srgb, var(--mint) 85%, transparent) 60deg,
+    color-mix(in srgb, var(--cyan) 70%, transparent) 110deg,
+    transparent 170deg,
+    transparent 360deg
+  );
+  transform: translate(-50%, -50%) rotate(0deg) scale(7);
+  animation: composer-sweep-rotate 2.8s linear infinite;
+  will-change: transform;
+}
+@keyframes composer-sweep-rotate {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg) scale(7);
+  }
   to {
-    --composer-sweep: 360deg;
+    transform: translate(-50%, -50%) rotate(360deg) scale(7);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-edge-sweep-beam {
+    animation: none !important;
+    transform: translate(-50%, -50%) rotate(200deg) scale(7);
   }
 }
 

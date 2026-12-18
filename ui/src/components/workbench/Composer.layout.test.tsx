@@ -90,4 +90,32 @@ describe('Composer stacked layout', () => {
     expect(before(mic, textbox)).toBe(true);
     expect(screen.queryByRole('button', { name: 'route' })).toBeNull();
   });
+
+  it.each(['stacked', 'inline'] as const)(
+    'mounts the GPU sweep overlay only while busy in %s layout without clipping composer popups',
+    (layout) => {
+      const { container, rerender } = renderComposer({ layout, busy: false });
+      const edge = container.querySelector<HTMLElement>('.composer-edge')!;
+      expect(edge).toBeTruthy();
+      expect(edge.hasAttribute('data-working')).toBe(false);
+      expect(edge.className).not.toContain('overflow-hidden');
+      expect(edge.querySelector('.composer-edge-sweep')).toBeNull();
+
+      rerender(
+        <I18nextProvider i18n={i18n}>
+          <ToastProvider>
+            <Composer sessionId="ses-layout" onSend={vi.fn()} layout={layout} busy />
+          </ToastProvider>
+        </I18nextProvider>,
+      );
+
+      const workingEdge = container.querySelector<HTMLElement>('.composer-edge')!;
+      expect(workingEdge.hasAttribute('data-working')).toBe(true);
+      expect(workingEdge.className).not.toContain('overflow-hidden');
+      const sweep = workingEdge.querySelector<HTMLElement>('.composer-edge-sweep');
+      expect(sweep).not.toBeNull();
+      expect(sweep!.getAttribute('aria-hidden')).toBe('true');
+      expect(sweep!.querySelector('.composer-edge-sweep-beam')).not.toBeNull();
+    },
+  );
 });

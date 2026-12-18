@@ -36,7 +36,7 @@ export function ComposerHoldActiveSurface({
             ? 'border-gold text-gold-ink'
             : nearCap
               ? 'border-gold text-gold-ink shadow-glow-md-gold'
-              : 'voice-box-breathe border-mint text-mint-ink shadow-glow-md-mint',
+              : 'voice-box-breathe border-mint text-mint-ink shadow-glow-sm-mint',
         )}
       >
         <span

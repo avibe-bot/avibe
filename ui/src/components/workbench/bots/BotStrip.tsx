@@ -306,7 +306,7 @@ const holdFaceClass = (held: HeldBot) => {
     case 'armed':
       return held.over === 'away' ? 'opacity-70 ring-2 ring-destructive/70' : 'opacity-70 ring-2 ring-border-strong';
     case 'locked':
-      return 'voice-avatar-breathe shadow-glow-md-mint ring-2 ring-mint';
+      return 'shadow-glow-sm-mint ring-2 ring-mint';
     case 'interrupted':
       return 'ring-2 ring-gold';
     case 'settling':
@@ -336,9 +336,17 @@ function HoldMark({ held }: { held: HeldBot }) {
   }
   if (held.phase === 'locked' || held.phase === 'interrupted') {
     return (
-      <span className="absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-mint text-primary-foreground" aria-hidden="true">
-        <Send className="size-2.5" />
-      </span>
+      <>
+        {held.phase === 'locked' && (
+          <span
+            className="voice-avatar-breathe-halo pointer-events-none absolute inset-[2px] -z-10 rounded-full"
+            aria-hidden="true"
+          />
+        )}
+        <span className="absolute -bottom-0.5 -right-0.5 grid size-4 place-items-center rounded-full bg-mint text-primary-foreground" aria-hidden="true">
+          <Send className="size-2.5" />
+        </span>
+      </>
     );
   }
   if (!holdIsLive(held.phase)) return null;
@@ -557,7 +565,7 @@ const BotSlot: React.FC<BotSlotProps> = ({
             aria-keyshortcuts={shortcut ? `${shortcut.startsWith('⌘') ? 'Meta' : 'Control'}+${index + 1}` : undefined}
             aria-current={selected && !unavailable ? 'page' : undefined}
             className={clsx(
-              'relative rounded-full p-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              'relative isolate rounded-full p-[2px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               unavailable ? 'cursor-not-allowed opacity-45' : 'bot-avatar-hover',
             )}
           >
