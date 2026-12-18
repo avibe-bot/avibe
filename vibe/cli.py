@@ -16803,12 +16803,13 @@ def build_parser():
 
     models_parser = subparsers.add_parser(
         "models",
-        help="Inspect Model Hub or generate and edit images",
+        help="Model Hub: inspect models, sources and quota; generate or edit images",
         description=(
-            "'image' generates or edits images. 'list' shows available models; 'sources', 'routes', 'tools', "
-            "'quota', 'usage' and 'status' show where they come from, how requests are routed, hosted tool "
-            "settings, subscription quota, token usage and engine status. Nothing here changes settings; "
-            "use the Web UI to change them."
+            "Inspect Model Hub, or generate and edit images through it. 'list' shows the models you can use; "
+            "'sources', 'routes', 'tools', 'quota', 'usage' and 'status' show where they come from, how "
+            "requests are routed, hosted tool settings, subscription quota, token usage and engine status, "
+            "and change nothing (use the Web UI to change settings). 'image' creates or edits images with an "
+            "image model from 'vibe models list --type image' and saves them to disk."
         ),
         error_help_command="vibe models --help",
     )
@@ -16833,18 +16834,46 @@ def build_parser():
     _add_json_noop(models_list_parser)
 
     image = models_subparsers.add_parser(
-        "image", help="Generate or edit images", error_help_command="vibe models image --help",
+        "image",
+        help="Generate or edit images",
+        description=(
+            "Generate an image from a prompt, or edit reference images, with a Model Hub image model,\n"
+            "and save the result locally. Prints JSON with the saved files (path, mime_type, width,\n"
+            "height, bytes), the model and source used, and the cost. Images go to\n"
+            "state/media/generated-images/ under the Avibe home unless --out is given. Choose a model\n"
+            "from 'vibe models list --type image'."
+        ),
+        epilog=(
+            "examples:\n"
+            "  vibe models image --prompt 'a lighthouse at dusk'\n"
+            "  vibe models image --prompt 'make the sky pink' --image photo.png --out edited.png\n"
+            "  vibe models image --prompt 'a logo' --option background=transparent --out logo.png"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        error_help_command="vibe models image --help",
     )
     prompt = image.add_mutually_exclusive_group(required=True)
-    prompt.add_argument("--prompt", metavar="TEXT", help="Generation or editing prompt")
-    prompt.add_argument("--prompt-file", metavar="PATH", help="UTF-8 prompt file (up to 64 KiB)")
-    image.add_argument("--model", metavar="ID", help="Image model (default: Model Hub's effective default)")
-    image.add_argument("--image", metavar="PATH", action="append", help="Local reference image (repeat up to 8 times)")
-    image.add_argument("--size", help="Pixels (1024x1024) or ratio (16:9)")
-    image.add_argument("--n", metavar="COUNT", default=1, help="Number of images (1–4, default: 1)")
-    image.add_argument("--out", metavar="PATH", help="Output file or directory (directory for multiple images)")
-    image.add_argument("--option", action="append", metavar="KEY=VALUE", help="Provider option (repeatable)")
-    image.add_argument("--options-json", action="append", metavar="JSON", help="Provider options as a JSON object")
+    prompt.add_argument("--prompt", metavar="TEXT", help="Prompt describing the image or the edit")
+    prompt.add_argument("--prompt-file", metavar="PATH", help="Read the prompt from a UTF-8 file (up to 64 KiB)")
+    image.add_argument("--model", metavar="ID", help="Image model ID (default: the Model Hub's current default)")
+    image.add_argument(
+        "--image", metavar="PATH", action="append",
+        help="Reference image to edit or build on (JPEG, PNG, GIF or WebP); repeat for up to 8",
+    )
+    image.add_argument("--size", help="Output size as pixels (1024x1024) or aspect ratio (16:9), if the model supports it")
+    image.add_argument("--n", metavar="COUNT", default=1, help="How many images to make, 1 to 4 (default: 1)")
+    image.add_argument(
+        "--out", metavar="PATH",
+        help="Save here instead of state/media/generated-images/: a file, or a directory (use a directory when --n is above 1)",
+    )
+    image.add_argument(
+        "--option", action="append", metavar="KEY=VALUE",
+        help="Provider-specific option, such as quality=high or background=transparent (repeatable)",
+    )
+    image.add_argument(
+        "--options-json", action="append", metavar="JSON",
+        help="Provider-specific options as one JSON object (repeatable; merged with --option)",
+    )
     _add_json_noop(image)
 
     def models_read_parser(name, help_text):

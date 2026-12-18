@@ -906,16 +906,17 @@ same compact row as `vibe runs list`, for status checks.
 
 ### `vibe models`
 
-The read-only CLI view of Model Hub: which models you can use and where they
-come from, how requests are routed, hosted tool settings, subscription quota,
-token usage and engine status. Nothing under `vibe models` changes a setting;
-change settings in the Web UI. Every subcommand needs the `member` role, like
-the matching Web pages, and prints JSON without secrets (credentials, keys and
-raw provider messages are never included).
+The CLI view of Model Hub: which models you can use and where they come from,
+how requests are routed, hosted tool settings, subscription quota, token usage
+and engine status, plus `image` to generate and edit images. Everything except
+`image` is read-only; change settings in the Web UI. Every subcommand needs the
+`member` role, like the matching Web pages, and prints JSON without secrets
+(credentials, keys and raw provider messages are never included).
 
 | Command | Shows |
 | --- | --- |
 | `vibe models list` | The models you can use (chat or image) |
+| `vibe models image` | Generates or edits images and saves them locally |
 | `vibe models sources` | Sources, their health, and per-model issues |
 | `vibe models routes` | A backend's source order and routing chains |
 | `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` settings and status |
@@ -926,7 +927,7 @@ raw provider messages are never included).
 ```bash
 vibe models list                       # chat models and their reasoning efforts, for the default (vibey) backend
 vibe models list --agent my-agent      # what one Agent can use (or --backend codex)
-vibe models list --type image          # image-generation models, for the image_generate tool's model parameter
+vibe models list --type image          # image-generation models, for `vibe models image --model` and the image_generate tool
 vibe models list --type image --model gpt-image-2
 ```
 
@@ -934,18 +935,68 @@ vibe models list --type image --model gpt-image-2
 (`--agent`, `--backend`, `--provider`, `--model`, and the same pagination). It is
 the menu the Web model picker shows, not a list of every model a provider has.
 
-`--type image` lists the image models the `image_generate` tool can use. Each
+`--type image` lists the image models `vibe models image` and the `image_generate` tool can use. Each
 row has its `model_id`, `source_id` and `source_name`, `is_default`, the optional
 `params` (`size`, `images`, `n`) and `size_forms` (`pixels`, `ratio`) it takes
 (`null` when an older Model Hub does not report them), `price` (a unit price and
 its basis, or `null` when unknown), `billing`, and a `description` when it says
-more than the ID. The top level adds `enabled` (whether the tool is on),
+more than the ID. A row for a model family with well-known provider options also
+has `example_options`, the option names worth trying with `vibe models image
+--option` (for example `quality` and `background` for OpenAI models). It is a
+hint, not a validated list: it never blocks a call, and other options may work.
+The top level adds `enabled` (whether the tool is on),
 `default` (the model a call without `model` uses now), and `configured_default`
 (the saved choice, with `available: false` when it no longer resolves). The
 filters are `--model` and pagination: `--agent`, `--backend`, and `--provider`
 are chat-only and refused with `--type image`. An image page defaults to 100
-rows instead of 20. Pass a listed `model_id` as `image_generate`'s optional
-`model`; the tool's own description does not list models.
+rows instead of 20. Pass a listed `model_id` as `--model` (or as
+`image_generate`'s optional `model`); the tool's own description does not list
+models.
+
+#### `vibe models image`
+
+Generates an image from a prompt, or edits reference images, through a Model Hub
+image model. It runs one image request directly, without an Agent turn, and
+saves the result on this machine. It uses the same model inventory, metering and
+`image_generate` on/off setting as the Vibey tool: when the tool is disabled in
+Model Hub settings, the command fails with `tool_not_enabled`.
+
+| Flag | Meaning |
+| --- | --- |
+| `--prompt TEXT` or `--prompt-file PATH` | The prompt (exactly one is required). A file is UTF-8, up to 64 KiB |
+| `--model ID` | A `model_id` from `vibe models list --type image`; omitted: the Model Hub's current default |
+| `--image PATH` | A local reference image (JPEG, PNG, GIF or WebP) to edit or build on. Repeat for up to 8 |
+| `--size SIZE` | Pixels (`1024x1024`) or an aspect ratio (`16:9`), for models that take a size |
+| `--n COUNT` | How many images, 1 to 4 (default 1) |
+| `--out PATH` | A file path for one image, or a directory (for `--n` above 1 or when the path is an existing directory; files are named `image-1`, `image-2` and so on). Default: `state/media/generated-images/` under the Avibe home, with generated names |
+| `--option KEY=VALUE` | A provider-specific option, repeatable. `VALUE` is read as JSON when it parses (`true`, `3`, `["a","b"]`), else as text |
+| `--options-json JSON` | Provider options as one JSON object, repeatable; merged with `--option` |
+
+Provider options pass through to the image provider and are separate from the
+fields above. They accept up to 16 keys with scalar values or short lists (4096
+bytes in all), cannot repeat a key with a different value, cannot reuse a
+reserved key (the flags above, plus `aspect_ratio`, `image`, `images`, `stream`, `response_format` and `user`) and cannot
+carry URLs or data URIs. A rejected option is an immediate error, and a failed image call never changes
+Source health, so the model is not put into cooldown. With `background=transparent` and no `output_format`,
+the request switches to PNG so transparency survives.
+
+```bash
+vibe models image --prompt 'a lighthouse at dusk, watercolor'
+vibe models image --prompt-file brief.txt --model gpt-image-2 --size 16:9 --out hero.png
+vibe models image --prompt 'make the sky pink' --image photo.png --out edited.png
+vibe models image --prompt 'a flat app icon' --option background=transparent --out icon.png
+vibe models image --prompt 'three logo ideas' --n 3 --option quality=high --out logos/
+```
+
+The command prints `kind: "generated_images"` with `model_id`, `source_id`,
+`source_name`, `revised_prompt` (or `null`), `cost` (`usd`, `basis`, `billing`)
+and `files`: one object per image with the absolute `path`, `mime_type`, `width`,
+`height` and `bytes`. Files are written atomically, and the CLI reads each
+returned image before saving it, so a provider reply that is not a valid
+JPEG, PNG, GIF or WebP fails with `provider_image_unusable` instead of leaving
+a broken file. Failures print a stable `code` such as `invalid_arguments`,
+`image_reference_unreadable`, `image_model_unavailable`, `image_param_unsupported`
+or `model_hub_unavailable`.
 
 ```bash
 vibe models sources                    # every source: state, retry_at, model_count, model_issues
