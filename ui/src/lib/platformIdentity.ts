@@ -58,15 +58,17 @@ export function formatPlatformIdentity(
     second = botName;
   } else if (platform === 'lark' || platform === 'feishu') {
     first = workspace;
-    second = botName && botName !== workspace ? botName : '';
+    second = botName;
   } else if (platform === 'wechat') {
     first = botName || botUsername || workspace;
   } else {
     first = workspace;
-    const candidate = botName || botUsername;
-    second = candidate && candidate !== workspace ? candidate : '';
+    second = botName || botUsername;
   }
 
+  if (first && second && first.toLowerCase() === second.toLowerCase()) {
+    return { first };
+  }
   if (first && second) return { first, second };
   if (first) return { first };
   if (second) return { first: second };

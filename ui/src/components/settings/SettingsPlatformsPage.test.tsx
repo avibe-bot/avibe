@@ -521,6 +521,14 @@ describe('platform connected-account identity sub-line', () => {
       }),
     ).toEqual({ first: 'Acme App' });
     expect(
+      formatPlatformIdentity('slack', {
+        platform: 'slack',
+        workspace_name: 'Avibe',
+        bot_name: 'avibe',
+        verified_at: verifiedAt,
+      }),
+    ).toEqual({ first: 'Avibe' });
+    expect(
       formatPlatformIdentity('telegram', {
         platform: 'telegram',
         bot_username: '@@demo_bot',

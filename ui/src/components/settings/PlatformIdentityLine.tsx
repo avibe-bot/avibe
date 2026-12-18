@@ -49,7 +49,7 @@ export function PlatformIdentityLine({
       <span data-testid="platform-identity-first" className="min-w-0 shrink truncate">
         {primary}
       </span>
-      <span aria-hidden="true" className="shrink-0 px-1">
+      <span aria-hidden="true" className="shrink-0 px-0.5">
         {t('devices.dot')}
       </span>
       <span

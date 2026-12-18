@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { createInstance } from 'i18next';
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -124,5 +124,45 @@ describe('SlackConfig Step 4 validation pill', () => {
     const pill = await screen.findByTestId('slack-validation-pill');
     expect(pill.textContent).toBe(`${en.slackConfig.tokenValidated} · <b>Acme Labs</b> · ${'B'.repeat(80)}`);
     expect(container.querySelector('b')).toBeNull();
+  });
+
+  it('drops validated workspace and bot names when bot token is edited after or during validation', async () => {
+    api.slackManifest.mockResolvedValue({ ok: true, manifest: '{}', manifest_compact: '{}' });
+    api.slackAuthTest.mockResolvedValueOnce({
+      ok: true,
+      response: { ok: true, team: 'Workspace A', user: 'Bot A' },
+    });
+
+    renderSlackConfig();
+
+    await userEvent.click(await screen.findByRole('button', { name: en.slackConfig.validateTokens }));
+    expect((await screen.findByTestId('slack-validation-pill')).textContent).toBe(
+      `${en.slackConfig.tokenValidated} · Workspace A · Bot A`,
+    );
+
+    // Open Step 2 and edit bot token: pill reverts to plain validated copy without stale Workspace A names.
+    await userEvent.click(screen.getByText(en.slackConfig.step2Title));
+    await userEvent.type(screen.getByPlaceholderText(en.slackConfig.botTokenPlaceholder), 'xoxb-second-workspace');
+    expect(screen.getByTestId('slack-validation-pill').textContent).toBe(en.slackConfig.tokenValidated);
+
+    // Start an in-flight test for the edited token, then edit again before it resolves.
+    let resolveInFlight: ((value: unknown) => void) | null = null;
+    api.slackAuthTest.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveInFlight = resolve; }),
+    );
+    await userEvent.click(screen.getByRole('button', { name: en.slackConfig.validateTokens }));
+    await userEvent.click(screen.getByText(en.slackConfig.step2Title));
+    await userEvent.type(screen.getByPlaceholderText(en.slackConfig.botTokenPlaceholder), '-edited');
+    await act(async () => {
+      resolveInFlight?.({
+        ok: true,
+        response: { ok: true, team: 'Workspace B', user: 'Bot B' },
+      });
+      await Promise.resolve();
+    });
+
+    const pill = await screen.findByTestId('slack-validation-pill');
+    expect(pill.textContent).toBe(en.slackConfig.tokenValidated);
+    expect(pill.textContent).not.toContain('Workspace B');
   });
 });
