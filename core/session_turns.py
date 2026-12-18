@@ -77,7 +77,7 @@ from storage.delivery_states import ENQUEUED_SUBMISSION_STATES
 from storage.agent_transcript import last_response, recovered_watch_ids
 from storage.agent_session_rows import accept_backend_handoff, decode_session_value, reserve_write_lock
 from storage.agent_session_rows import try_reserve_write_lock as _try_reserve_write_lock
-from storage.db import get_cached_sqlite_engine
+from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, retry_sqlite_write
 from storage.background import (
     OWED_FAILURE_NOTICE_KEY,
     SQLiteBackgroundTaskStore,
@@ -8464,8 +8464,8 @@ class SessionTurnManager:
     def _terminal_run_start_outcome(
         conn: Connection, turn: dict[str, Any], initial_batch: list[dict[str, Any]],
         *, restart: bool,
-    ) -> str | None:
-        """Recheck under the terminal writer. A claim starts a Run, not necessarily native work."""
+    ) -> tuple[str, str | None] | None:
+        """Recheck under the writer. Acceptance and a terminal Run result are separate facts."""
         runs = conn.execute(
             select(
                 agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.started_at,
@@ -8473,9 +8473,9 @@ class SessionTurnManager:
             ).where(agent_runs.c.delivery_id.in_([row["id"] for row in initial_batch]))
         ).all()
         statuses = {normalize_run_status(run.status) for run in runs}
-        if statuses <= {"queued", "running"} and not any(run.cancel_requested for run in runs):
-            # Ordinary restart recovery owns live Runs and inputs without a Run.
-            return "restart_unknown_start" if restart else None
+        live = statuses <= {"queued", "running"} and not any(run.cancel_requested for run in runs)
+        if not runs or (live and not restart):
+            return ("restart_unknown_start", None) if restart else None
         executed = delivery_store.turn_has_native_output(conn, turn["id"]) or any(
             run.has_output or (run.started_at and normalize_run_status(run.status) == "succeeded") for run in runs
         )
@@ -8485,14 +8485,19 @@ class SessionTurnManager:
             if len(statuses) == 1:
                 outcome = {"succeeded": "completed", "failed": "failed", "canceled": "canceled"}.get(next(iter(statuses)))
                 if outcome:
-                    return outcome
-        elif turn.get("start_receipt_outcome") is None and statuses <= {"queued", "running", "failed", "canceled"}:
+                    return outcome, "agent_run_terminal"
+            if restart:
+                # No runtime can still finish this accepted batch. Settle only
+                # outstanding Runs; a pending Stop is not a successful result.
+                if statuses == {"running"} and all(run.cancel_requested for run in runs):
+                    return "canceled", SETTLED_BY_STOPPED
+                return "failed", SETTLED_BY_NO_TERMINAL_RESULT
+        elif not live and turn.get("start_receipt_outcome") is None and statuses <= {"queued", "running", "failed", "canceled"}:
             # Only the absence of the dispatch fence proves prewrite here.
             # started_at is set at claim and a Stop can be pending on either side.
-            return "not_written"
-        # Restart without an adapter is the verification boundary. The existing
-        # unknown-start path cannot replay a terminal or cancel-requested Run.
-        return "restart_unknown_start" if restart else None
+            return "not_written", None
+        # Without execution proof keep the existing bounded restart policy.
+        return ("restart_unknown_start", None) if restart else None
 
     def _run_terminalize_transaction(
         self,
@@ -8571,7 +8576,8 @@ class SessionTurnManager:
                     )
                     if resolved is None:
                         return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
-                    if resolved not in {"not_written", "restart_unknown_start"}:
+                    resolved_outcome, resolved_by = resolved
+                    if resolved_by is not None:
                         # Native acceptance may have lost its write lock. Bind in
                         # this transaction so terminal_proof materializes exactly once.
                         bound = delivery_store.bind_native_start(
@@ -8580,8 +8586,8 @@ class SessionTurnManager:
                         )
                         if bound is None:
                             return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
-                        turn, outcome = bound, resolved
-                        evidence_kind, settled_by, evidence = "agent_run_terminal_after_native_dispatch", "agent_run_terminal", None
+                        turn, outcome, settled_by = bound, resolved_outcome, resolved_by
+                        evidence_kind, evidence = "agent_run_terminal_after_native_dispatch", None
                 unknown_start_reconciliation = bool(
                     replay_unknown_start
                     and outcome == "failed"
@@ -9206,7 +9212,7 @@ class SessionTurnManager:
         run_settled_by = (
             SETTLED_BY_NO_TERMINAL_RESULT
             if result.get("unknown_start_exhausted")
-            else settled_by
+            else (tx.terminal_turn_snapshot or {}).get("settled_by", settled_by)
         )
 
         def settle_runs(*, retire_job: bool = True) -> list[str]:
@@ -9638,7 +9644,7 @@ class SessionTurnManager:
                 run_settled_by = (
                     SETTLED_BY_NO_TERMINAL_RESULT
                     if result.get("unknown_start_exhausted")
-                    else settled_by
+                    else (tx.terminal_turn_snapshot or {}).get("settled_by", settled_by)
                 )
 
                 def settle_runs(*, retire_job: bool = True) -> list[str]:
@@ -13000,7 +13006,7 @@ class SessionTurnManager:
                     conn, turn_id, expected_version=int(turn["version"]), receipt={"reason": "run_dispatch_attempted"},
                 ) is not None
 
-        return await self._run_off_loop(fence)
+        return await self._run_off_loop(partial(retry_sqlite_write, fence))
 
     async def submit(
         self,
@@ -13177,19 +13183,26 @@ class SessionTurnManager:
             settled_by: Optional[str] = None
             try:
                 attempt_id = context.platform_specific.get("delivery_start_attempt_id")
-                if durable_turn_registered and logical_turn_id and not await self._run_dispatch_allowed(
-                    logical_turn_id, attempt_id,
-                ):
-                    # Do not let generic prewrite cleanup override an inconclusive
-                    # Run check: a previous launch may already have executed.
-                    durable_terminal_result = await self._terminalize_durable_turn_async(
-                        logical_turn_id,
-                        "not_written",
-                        settled_by="terminal_run",
-                        evidence_kind="terminal_run_before_native_dispatch",
-                        expected_start_attempt_id=attempt_id,
-                    )
-                    return
+                if durable_turn_registered and logical_turn_id:
+                    try:
+                        if not await self._run_dispatch_allowed(logical_turn_id, attempt_id):
+                            durable_terminal_result = await self._terminalize_durable_turn_async(
+                                logical_turn_id,
+                                "not_written",
+                                settled_by="terminal_run",
+                                evidence_kind="terminal_run_before_native_dispatch",
+                                expected_start_attempt_id=attempt_id,
+                            )
+                            return
+                    except Exception as exc:
+                        if not _is_sqlite_busy(exc):
+                            raise
+                        # Neither the guard nor its refusal dispatches. Leave the
+                        # durable claim for normal recovery, not a hot resume or
+                        # generic dispatch-failure settlement in finally.
+                        logger.warning("Run dispatch guard still busy for Turn=%s", logical_turn_id)
+                        durable_terminal_result = {"changed": False, "defer_queue_resume": True}
+                        return
                 snapshot_options = (
                     {"lifecycle_snapshot": lifecycle_snapshot}
                     if lifecycle_snapshot is not None

@@ -605,6 +605,9 @@ scenarios:
     layer: contract
     test:
       - tests/test_session_delivery_fsm.py::test_terminal_run_recovery_after_busy_native_bind
+      - tests/test_session_delivery_fsm.py::test_busy_run_dispatch_fence_preserves_batch
+      - tests/test_session_delivery_fsm.py::test_busy_run_refusal_keeps_unlaunched_sibling
+      - tests/test_session_delivery_fsm.py::test_restart_with_proven_batch_after_busy_bind
       - tests/test_session_delivery_fsm.py::test_terminal_agent_run_wins_after_start_claim_before_native_dispatch
 next_priority:
   - MESSAGE-DELIVERY-342

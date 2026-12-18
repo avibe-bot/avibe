@@ -5851,6 +5851,127 @@ async def _run_with_busy_bind(manager, monkeypatch, starts, *, backend="codex", 
     busy.assert_called_once()
 
 
+@pytest.fixture
+def linked_batch(managers):
+    from core.scheduled_tasks import ScheduledTaskService, ScheduledTaskStore, TaskExecutionStore
+    from storage.background import SQLiteBackgroundTaskStore
+
+    manager, recovery, engine, _engine_b, starts = managers
+    path = Path(str(engine.url.database))
+    store = SQLiteBackgroundTaskStore(path)
+    requests = TaskExecutionStore(root=path.parent / "unused")
+    definitions = ScheduledTaskStore(path=path.parent / "unused.json")
+    requests._sqlite = definitions._sqlite = store
+    service = ScheduledTaskService(controller=manager.controller, store=definitions, request_store=requests)
+    manager.controller.scheduled_task_service = recovery.controller.scheduled_task_service = service
+    for index, name in enumerate(("first", "second")):
+        _insert_queued_delivery_with_run(
+            engine, delivery_id=delivery_store.new_delivery_id(), text=name, now=f"2026-08-01T00:00:0{index}Z",
+            run_id=name, trigger="agent_run",
+        )
+    yield manager, recovery, engine, starts
+    store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_busy_run_dispatch_fence_preserves_batch(linked_batch, monkeypatch, persistent):
+    """MESSAGE-DELIVERY-344: a rolled-back guard is not a failed native launch."""
+    manager, _, engine, starts = linked_batch
+    original = delivery_store.mark_start_unknown
+    attempts = []
+    loop_thread = threading.get_ident()
+
+    def busy(conn, turn_id, **kwargs):
+        marked = original(conn, turn_id, **kwargs)
+        if kwargs["receipt"].get("reason") == "run_dispatch_attempted":
+            attempts.append(threading.get_ident())
+            if persistent or len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")  # roll back even the receipt
+        return marked
+
+    async def dispatch(_controller, context, text, **kwargs):
+        starts.append((context.platform_specific["turn_token"], text))
+        await manager.schedule_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+        return TurnDispatchOutcome(error=None, settled_by=SETTLED_BY_TERMINAL_RESULT, backend_dispatch_attempted=True)
+
+    monkeypatch.setattr(manager, "_run", SessionTurnManager._run.__get__(manager))
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery_store, "mark_start_unknown", busy)
+        assert await manager.drain_delivery_queue("ses_fsm")
+        await manager.in_flight["ses_fsm"].task
+    with engine.connect() as conn:
+        assert conn.execute(select(agent_runs.c.status)).scalars().all() == ["running", "running"]
+    assert loop_thread not in attempts and len(attempts) == (3 if persistent else 2)
+    if persistent:
+        assert not starts and not manager.in_flight
+        with engine.connect() as conn:
+            turn = delivery_store.active_turn(conn, "ses_fsm")
+            assert turn["state"] == "starting" and turn["start_receipt_outcome"] is None
+            assert turn["settled_by"] is None
+        assert [row["state"] for row in _rows(engine)] == ["claimed", "claimed"]
+        observations, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+        [owner] = observations
+        assert owner.turn_id == turn["id"] and await manager.recover_runtime_delivery_observation(owner)
+        await manager.in_flight["ses_fsm"].task
+    [(turn_id, text)] = starts
+    assert "first" in text and "second" in text
+    assert [(row["turn_id"], row["state"]) for row in _rows(engine)] == [(turn_id, "accepted")] * 2
+
+
+@pytest.mark.asyncio
+async def test_busy_run_refusal_keeps_unlaunched_sibling(linked_batch, monkeypatch):
+    """MESSAGE-DELIVERY-344: the guard's refusal transaction can also lose the writer."""
+    manager, recovery, engine, starts = linked_batch
+    dispatch = AsyncMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "_run", SessionTurnManager._run.__get__(manager))
+        patch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+        busy = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+        patch.setattr(manager, "_terminal_run_start_outcome", busy)
+        assert await manager.drain_delivery_queue("ses_fsm")
+        with engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == "first").values(status="canceled"))
+        await manager.in_flight["ses_fsm"].task
+    busy.assert_called_once()
+    dispatch.assert_not_awaited()
+    with engine.connect() as conn:
+        assert delivery_store.active_turn(conn, "ses_fsm")["start_receipt_outcome"] is None
+        assert conn.scalar(select(agent_runs.c.status).where(agent_runs.c.id == "second")) == "running"
+    await recovery._resume_durable_session("ses_fsm")
+    assert [text for _, text in starts] == ["second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["stop", "mixed", "running"])
+async def test_restart_with_proven_batch_after_busy_bind(linked_batch, monkeypatch, case):
+    """MESSAGE-DELIVERY-344: a missing unanimous result does not negate acceptance."""
+    manager, recovery, engine, starts = linked_batch
+    await _run_with_busy_bind(manager, monkeypatch, starts, cancel_run="first" if case == "stop" else None)
+    [(turn_id, _)] = starts
+    with engine.begin() as conn:
+        assert delivery_store.record_turn_reply(conn, turn_id, "native output")
+        if case == "stop":
+            conn.execute(update(agent_runs).values(cancel_requested=1))
+        if case == "mixed":
+            conn.execute(update(agent_runs).where(agent_runs.c.id == "first").values(status="succeeded"))
+    await recovery.recover_durable_delivery_state("ses_fsm", service_restart=True)
+    await recovery._resume_durable_session("ses_fsm")
+    assert len(starts) == 1 and len(_rows(engine)) == 2
+    with engine.connect() as conn:
+        turn = delivery_store.get_turn(conn, turn_id)
+        assert turn["start_receipt_outcome"] == "accepted"
+        assert turn["terminal_outcome"] == ("canceled" if case == "stop" else "failed")
+        rows = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+        assert len(rows) == 2
+        assert {row["message_id"] for row in rows} == {turn["initial_delivery_id"]}
+        assert all(row["state"] == "accepted" for row in rows)
+        assert delivery_store.message_for_delivery(conn, rows[0])["content_text"] == "first\nsecond"
+        statuses = conn.execute(select(agent_runs.c.status).order_by(agent_runs.c.id)).scalars().all()
+        assert statuses == {"stop": ["canceled"] * 2, "mixed": ["succeeded", "failed"], "running": ["failed"] * 2}[case]
+
+
 @pytest.mark.asyncio
 async def test_pending_stop_after_busy_native_bind_cannot_replay_batch(managers, monkeypatch):
     manager, recovery, engine, _engine_b, starts = managers
@@ -7265,6 +7386,7 @@ def _insert_queued_delivery_with_run(
                 platform="avibe",
                 author="harness" if trigger else "user",
                 source="harness" if trigger else "user",
+                message_type="harness" if trigger else "user",
                 metadata={SCHEDULED_PROVENANCE_KEY: {"platform_specific": {
                     "task_trigger_kind": trigger, "task_execution_id": run_id,
                 }}} if trigger else {},

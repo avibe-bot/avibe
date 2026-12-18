@@ -2980,6 +2980,10 @@ def carry_accepted_inputs(
         eligible = provider_failed or (
             (not owns_outage_failure or reason == "stopped") and row["id"] != turn["initial_delivery_id"] and not prior
         )
+        # A late-bound initial batch already ran as one prompt. A missing
+        # terminal result must not dispatch its other members a second time.
+        if row["turn_role"] == "initial" and turn.get("terminal_evidence_kind") == "agent_run_terminal_after_native_dispatch":
+            eligible = False
         if not late and _vibey_empty_reply_consumed_input(conn, turn, row, provenance):
             eligible = False
         if envelope is not None and owns_outage_failure and not eligible and reason in {"failed", "failed_user"}:
