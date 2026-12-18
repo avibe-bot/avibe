@@ -606,6 +606,17 @@ enum DeviceChannelErrorCode {
     static let linkChanged = "link_changed"
 }
 
+enum HealthSyncError: Error, Equatable {
+    case code(String)
+    case http(Int, String, TimeInterval?)
+
+    var code: String {
+        switch self {
+        case .code(let code), .http(_, let code, _): return code
+        }
+    }
+}
+
 protocol DeviceChannelRequesting {
     @MainActor
     func send(
