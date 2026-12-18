@@ -41,6 +41,7 @@ from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
 from vibe.authorization import normalize_instance_role
 from vibe.binding_admission import pairing_operation, publication_operation, run_pairing_operation
+from vibe.i18n import notice_headers
 from vibe.shutdown_diagnostics import register_shutdown_hook
 
 logger = logging.getLogger(__name__)
@@ -2446,6 +2447,7 @@ def _device_json_request(
     payload: dict[str, Any] | None = None,
     *,
     timeout: float = 8.0,
+    notice_language: str | None = None,
 ) -> dict[str, Any]:
     """Make a paired-instance device request without exposing its secret.
 
@@ -2459,6 +2461,7 @@ def _device_json_request(
         "Accept": "application/json",
         "User-Agent": "avibe/dev",
         "X-Vibe-Device-Secret": str(cloud.instance_secret),
+        **notice_headers(notice_language),
     }
     try:
         response = requests.request(

@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
+from tests.ui_server_test_helpers import NOTICE_LANGUAGE_CASES
 from vibe.ui_server import app
 
 
@@ -30,6 +31,7 @@ def test_permissions_001_002_existing_sessions_enter_without_management_oauth(ha
     assert remote.status_code == 200
     assert local.get_json()["projection"]["instance"]["id"] == "inst-current"
     assert remote.get_json()["projection"]["instance"]["id"] == "inst-current"
+    assert all("Accept-Language" not in r["headers"] for r in harness.backend_requests)
     assert all("oauth" not in request["url"] for request in harness.backend_requests)
 
 
@@ -55,9 +57,13 @@ def test_permissions_003_viewer_mutation_fails_before_backend_contact(harness) -
     assert len(harness.backend_requests) == before
 
 
-def test_permissions_004_instance_managed_write_advances_revision(harness) -> None:
+@pytest.mark.parametrize(("language_headers", "configured", "expected"), NOTICE_LANGUAGE_CASES)
+def test_permissions_004_instance_managed_write_advances_revision(harness, language_headers, configured, expected) -> None:
     """Scenario: PERMISSIONS-004."""
+    harness.config.language = configured
+    harness.config.save()
     client = harness.local_client()
+    headers = {**harness.csrf(client), **language_headers}
     response = client.put(
         "/api/permissions/authorized-users",
         json={
@@ -65,10 +71,11 @@ def test_permissions_004_instance_managed_write_advances_revision(harness) -> No
             "if_match_revision": 0,
             "if_match_instance_id": "inst-current",
         },
-        headers=harness.csrf(client),
+        headers=headers,
     )
 
     assert response.status_code == 200
+    assert harness.backend_requests[-1]["headers"]["Accept-Language"] == expected
     assert response.get_json()["instance_id"] == "inst-current"
     assert response.get_json()["authorization_revision"] == 1
     assert harness.projection["access"]["entries"][0]["role"] == "editor"

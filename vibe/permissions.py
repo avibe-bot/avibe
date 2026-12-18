@@ -23,6 +23,7 @@ from sqlalchemy.engine import Connection
 
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
+from vibe.i18n import notice_headers, notice_language
 
 
 CACHE_SCHEMA_VERSION = 1
@@ -1051,6 +1052,7 @@ def _backend_request(
     *,
     expected_instance_id: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    notice_language: str | None = None,
     credentials: tuple[str, str, str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     credentials = credentials or _runtime_credentials(config)
@@ -1073,6 +1075,7 @@ def _backend_request(
                 "Content-Type": "application/json",
                 "User-Agent": "avibe/dev",
                 "X-Vibe-Device-Secret": instance_secret,
+                **notice_headers(notice_language),
             },
             timeout=timeout,
             allow_redirects=False,
@@ -1175,6 +1178,8 @@ def _get_current_permissions(config: V2Config | None = None) -> PermissionsProje
 def replace_authorized_users(
     payload: Mapping[str, Any],
     config: V2Config | None = None,
+    *,
+    ui_language: str | None = None,
 ) -> dict[str, Any]:
     config, load_current_config = _request_config(config)
     expected_instance_id, backend_payload = _mutation_payload(payload)
@@ -1188,6 +1193,7 @@ def replace_authorized_users(
         "PUT",
         "authorized-users",
         backend_payload,
+        notice_language=notice_language(ui_language, config.language),
         expected_instance_id=expected_instance_id,
     )
     result = _validated_authorized_users_result(payload_result)

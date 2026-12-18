@@ -8,6 +8,29 @@ from urllib.parse import urlparse
 from vibe import remote_access
 
 
+# Both notice-producing routes must make the same choice. Different casing
+# preserves two field lines through the test client's dict of request headers.
+NOTICE_LANGUAGE_CASES = [
+    ({"Accept-Language": "zh"}, "en", "zh"),
+    ({"Accept-Language": "en"}, "zh", "en"),
+    ({"Accept-Language": "en;q=0.5,zh;q=0.9"}, "en", "zh"),
+    ({"Accept-Language": "en-US;q=0.8, zh-Hans;q=0.9"}, "en", "zh"),
+    ({"Accept-Language": "zh;q=0"}, "en", "en"),
+    ({"Accept-Language": "zh;q=0, en"}, "zh", "en"),
+    ({"Accept-Language": "zh;q=0.000, en;q=0.5"}, "zh", "en"),
+    ({"Accept-Language": "fr;q=0.9, zh;q=0.0"}, "en", "en"),
+    ({"Accept-Language": "zh-Hant-TW,en;q=0.9"}, "en", "zh"),
+    ({"Accept-Language": "EN-US;q=0.8, zh;q=0.8"}, "zh", "en"),
+    ({"Accept-Language": "en;q=0.3", "accept-language": "zh"}, "en", "zh"),
+    ({"Accept-Language": "zh;q=1.1, en;q=0.3"}, "zh", "en"),
+    ({"Accept-Language": "zh;q=0.9999, en;q=0.9"}, "zh", "en"),
+    ({"Accept-Language": "*"}, "zh", "zh"),
+    ({"Accept-Language": "fr"}, "zh", "zh"),
+    ({"Accept-Language": "junk"}, "unknown", "en"),
+    ({}, "zh", "zh"),
+]
+
+
 _FakeSnicaddr = namedtuple("snicaddr", ["family", "address", "netmask", "broadcast", "ptp"])
 
 

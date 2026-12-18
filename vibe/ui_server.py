@@ -2285,6 +2285,29 @@ def _oauth_exchange_error_diagnostics(exc: BaseException) -> tuple[str, dict[str
     return error, {"reason": exc.__class__.__name__}
 
 
+def _request_notice_language() -> str | None:
+    """Choose one supported language across all field lines; leave fallback to admission."""
+    headers = request.headers
+    lines = (headers.getlist("Accept-Language") if hasattr(headers, "getlist")
+             else [headers.get("Accept-Language", "")])
+    best, best_quality = None, 0.0
+    for line in lines:
+        for item in line.lower().split(","):
+            tag, separator, weight = item.partition(";")
+            language = tag.strip().partition("-")[0]
+            if language not in ("zh", "en"):
+                continue
+            quality = 1.0
+            if separator:
+                match = re.fullmatch(r"q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)", weight.strip())
+                if not match:
+                    continue
+                quality = float(match[1])
+            if quality > best_quality:  # skip q=0 and keep the first equal preference
+                best, best_quality = language, quality
+    return best
+
+
 def _request_ui_language() -> str:
     """Best-effort UI language for a pre-auth page, from the Accept-Language header.
 
@@ -3168,7 +3191,9 @@ async def current_instance_permissions_authorized_users_put(
         if payload is None:
             return jsonify({"ok": False, "error": "invalid_request"}), 422
         try:
-            result = await asyncio.to_thread(permissions.replace_authorized_users, payload)
+            result = await asyncio.to_thread(
+                permissions.replace_authorized_users, payload, ui_language=_request_notice_language()
+            )
             return jsonify(result)
         except Exception as error:
             return _permissions_error_response(error)
@@ -10723,7 +10748,8 @@ def instance_address_change():
     payload = request.json
     try:
         status, body = instance_address.change(
-            payload.get("confirmation_id") if isinstance(payload, dict) else None, actor
+            payload.get("confirmation_id") if isinstance(payload, dict) else None, actor,
+            ui_language=_request_notice_language(),
         )
     except instance_address.AddressError as error:
         return _instance_address_error(error)
