@@ -344,8 +344,8 @@ async def test_queued_tool_events_keep_their_response_when_the_producer_reuses_i
     committed = asyncio.Event()
     response_ids = []
     observe = harness.agent.store._on_response
-    def on_response(session_id, row_id, message, replied, images):
-        observe(session_id, row_id, message, replied, images)
+    def on_response(session_id, row_id, message, replied):
+        observe(session_id, row_id, message, replied)
         if message.tool_calls:
             response_ids.append(row_id)
             if len(response_ids) == 2:
