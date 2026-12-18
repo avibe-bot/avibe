@@ -28,7 +28,7 @@ from storage.models import (
     web_push_subscriptions,
 )
 from tests.test_remote_access_vibe_cloud import _config, _session_claims
-from tests.ui_server_test_helpers import csrf_headers
+from tests.ui_server_test_helpers import NOTICE_LANGUAGE_CASES, csrf_headers
 from vibe import direct_lifecycle, instance_address, instance_address_responses, remote_access, ui_server
 
 OLD = "old-app.avibe.bot"
@@ -557,24 +557,14 @@ def test_a1_only_the_owner_or_this_computer_may_use_the_routes(address):
     assert not [call for call in plane.calls if call[1] == "hostname-renames"]
 
 
-@pytest.mark.parametrize(("language", "configured", "expected"), [
-    ("zh", "en", "zh"),
-    ("en", "zh", "en"),
-    ("zh-Hant, en;q=0.5", "en", "zh"),
-    ("EN-US", "zh", "en"),
-    ("fr", "zh", "zh"),
-    ("junk", "unknown", "en"),
-    (None, "zh", "zh"),
-])
-def test_rename_records_notice_language_at_confirmation(address, language, configured, expected):
+@pytest.mark.parametrize(("language_headers", "configured", "expected"), NOTICE_LANGUAGE_CASES)
+def test_rename_records_notice_language_at_confirmation(address, language_headers, configured, expected):
     config = settings_service.load_config()
     config.language = configured
     config.save()
     client = ui_server.app.test_client()
     confirmation = instance_address.preview("new", ("loopback",))["confirmation_id"]
-    headers = csrf_headers(client, LOCAL)
-    if language is not None:
-        headers["Accept-Language"] = language
+    headers = {**csrf_headers(client, LOCAL), **language_headers}
     response = client.post(
         "/api/instance-address/change", base_url=LOCAL, json={"confirmation_id": confirmation}, headers=headers,
     )

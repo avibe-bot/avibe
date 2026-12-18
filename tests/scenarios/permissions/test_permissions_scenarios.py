@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from tests.scenario_harness.permissions import PermissionsScenarioHarness, REMOTE_ORIGIN
+from tests.ui_server_test_helpers import NOTICE_LANGUAGE_CASES
 from vibe.ui_server import app
 
 
@@ -56,21 +57,13 @@ def test_permissions_003_viewer_mutation_fails_before_backend_contact(harness) -
     assert len(harness.backend_requests) == before
 
 
-@pytest.mark.parametrize(("language", "configured", "expected"), [
-    ("zh", "en", "zh"),
-    ("en", "zh", "en"),
-    ("zh-CN, en;q=0.8", "en", "zh"),
-    (None, "zh", "zh"),
-    ("junk", "en", "en"),
-])
-def test_permissions_004_instance_managed_write_advances_revision(harness, language, configured, expected) -> None:
+@pytest.mark.parametrize(("language_headers", "configured", "expected"), NOTICE_LANGUAGE_CASES)
+def test_permissions_004_instance_managed_write_advances_revision(harness, language_headers, configured, expected) -> None:
     """Scenario: PERMISSIONS-004."""
     harness.config.language = configured
     harness.config.save()
     client = harness.local_client()
-    headers = harness.csrf(client)
-    if language is not None:
-        headers["Accept-Language"] = language
+    headers = {**harness.csrf(client), **language_headers}
     response = client.put(
         "/api/permissions/authorized-users",
         json={
