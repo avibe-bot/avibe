@@ -7,6 +7,10 @@ on:
       - '.github/workflows/android-release.yml'
       - 'android/scripts/sign_release_apk.sh'
 
+concurrency:
+  group: android-release-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
