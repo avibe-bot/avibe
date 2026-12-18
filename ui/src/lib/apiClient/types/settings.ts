@@ -456,3 +456,21 @@ export type WebPushTestResult = {
   error?: string;
   normal_delivery?: WebPushNormalDelivery;
 };
+
+export interface PlatformConnectedAccount {
+  platform: string;
+  workspace_name?: string;
+  workspace_id?: string;
+  bot_name?: string;
+  bot_username?: string;
+  bot_id?: string;
+  verified_at: string;
+}
+
+export interface PlatformConnectedAccountEntry {
+  connected_account?: PlatformConnectedAccount;
+}
+
+export interface PlatformConnectedAccountsResponse {
+  platforms?: Record<string, PlatformConnectedAccountEntry>;
+}

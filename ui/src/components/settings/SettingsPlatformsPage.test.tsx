@@ -10,11 +10,21 @@ const api = vi.hoisted(() => ({
   getConfig: vi.fn(),
   mutateConfig: vi.fn(),
   getSystemCredentialsHealth: vi.fn(),
+  getPlatformConnectedAccounts: vi.fn(),
   getAvaultAuthorization: vi.fn(),
   authorizeAvault: vi.fn(),
 }));
 const authzState = vi.hoisted(() => ({
-  capabilities: { can_manage_access_members: true, can_manage_instance: true },
+  remote: false,
+  instanceKind: null as string | null,
+  instanceRole: 'owner' as string | null,
+  readerPrincipal: 'local' as string | null,
+  provisional: false,
+  capabilities: {
+    is_instance_owner: true,
+    can_manage_access_members: true,
+    can_manage_instance: true,
+  },
 }));
 
 vi.mock('../../context/ApiContext', () => ({ useApi: () => api }));
@@ -31,6 +41,7 @@ vi.mock('./PlatformConfigEmbed', () => ({
 import { ToastProvider } from '../../context/ToastProvider';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
+import { formatPlatformIdentity, sanitizeAccountLabel } from '../../lib/platformIdentity';
 import { SettingsPlatformsPage } from './SettingsPlatformsPage';
 
 const renderPage = () => {
@@ -52,7 +63,16 @@ const renderPage = () => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
-  authzState.capabilities = { can_manage_access_members: true, can_manage_instance: true };
+  authzState.remote = false;
+  authzState.instanceKind = null;
+  authzState.instanceRole = 'owner';
+  authzState.readerPrincipal = 'local';
+  authzState.provisional = false;
+  authzState.capabilities = {
+    is_instance_owner: true,
+    can_manage_access_members: true,
+    can_manage_instance: true,
+  };
 });
 
 describe('config save whose restart the server refused', () => {
@@ -230,7 +250,11 @@ describe('per-platform credential health cards', () => {
   });
 
   it('shows admin hint instead of Approve button for non-admin viewers', async () => {
-    authzState.capabilities = { can_manage_access_members: false, can_manage_instance: false };
+    authzState.capabilities = {
+      is_instance_owner: false,
+      can_manage_access_members: false,
+      can_manage_instance: false,
+    };
     api.getConfig.mockResolvedValue(twoPlatformConfig);
     api.getSystemCredentialsHealth.mockResolvedValue({
       state: 'needs_mac_approval',
@@ -272,5 +296,245 @@ describe('per-platform credential health cards', () => {
         expect(value).not.toMatch(banned);
       }
     }
+  });
+});
+
+describe('platform connected-account identity sub-line', () => {
+  const verifiedAt = '2026-12-18T07:43:00+00:00';
+  const allFiveConfig = {
+    platforms: { enabled: ['slack', 'discord', 'telegram', 'lark', 'wechat'] },
+    slack: { has_bot_token: true },
+    discord: { has_bot_token: true },
+    telegram: { has_bot_token: true },
+    lark: { has_app_id: true, has_app_secret: true },
+    wechat: { has_bot_token: true },
+  };
+
+  it('replaces each connected platform description with its runtime account name for Owner', async () => {
+    api.getConfig.mockResolvedValue(allFiveConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({ state: 'ok', affected_platforms: [] });
+    api.getPlatformConnectedAccounts.mockResolvedValue({
+      slack: { platform: 'slack', workspace_name: 'Acme Labs', bot_name: 'Avibe', verified_at: verifiedAt },
+      discord: { platform: 'discord', bot_username: 'AvibeDiscord', verified_at: verifiedAt },
+      telegram: { platform: 'telegram', bot_username: 'avibe_demo_bot', bot_name: 'AvibeTG', verified_at: verifiedAt },
+      lark: { platform: 'lark', bot_name: 'Acme Feishu App', verified_at: verifiedAt },
+      wechat: { platform: 'wechat', bot_name: 'Alex Liu', verified_at: verifiedAt },
+    });
+
+    renderPage();
+
+    expect(await screen.findByText('Acme Labs')).toBeTruthy();
+    expect(screen.getByText('Avibe')).toBeTruthy();
+    expect(screen.getByText('AvibeDiscord')).toBeTruthy();
+    expect(screen.getByText('@avibe_demo_bot')).toBeTruthy();
+    expect(screen.getByText('AvibeTG')).toBeTruthy();
+    expect(screen.getByText('Acme Feishu App')).toBeTruthy();
+    expect(screen.getByText('Alex Liu')).toBeTruthy();
+
+    // Descriptions are replaced on the same sub-line (not stacked alongside them).
+    expect(screen.queryByText(en.platform.slack.desc)).toBeNull();
+    expect(screen.queryByText(en.platform.discord.desc)).toBeNull();
+    expect(screen.queryByText(en.platform.telegram.desc)).toBeNull();
+    expect(screen.queryByText(en.platform.lark.desc)).toBeNull();
+    expect(screen.queryByText(en.platform.wechat.desc)).toBeNull();
+  });
+
+  it('keeps static descriptions when names are absent, paused, or viewer is a Member', async () => {
+    api.getConfig.mockResolvedValue(allFiveConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({
+      state: 'needs_reentry',
+      affected_platforms: ['discord'],
+    });
+    api.getPlatformConnectedAccounts.mockResolvedValue({
+      slack: { platform: 'slack', workspace_name: 'Acme Labs', bot_name: 'Avibe', verified_at: verifiedAt },
+      discord: { platform: 'discord', bot_username: 'StaleDiscordBot', verified_at: verifiedAt },
+    });
+
+    const { unmount } = renderPage();
+
+    expect(await screen.findByText('Acme Labs')).toBeTruthy();
+    // Discord is paused (needs_reentry), so its stale name is suppressed and its description stays.
+    expect(screen.queryByText('StaleDiscordBot')).toBeNull();
+    expect(screen.getByText(en.platform.discord.desc)).toBeTruthy();
+    // Platforms without entries keep their static descriptions.
+    expect(screen.getByText(en.platform.telegram.desc)).toBeTruthy();
+    expect(screen.getByText(en.platform.lark.desc)).toBeTruthy();
+    expect(screen.getByText(en.platform.wechat.desc)).toBeTruthy();
+    unmount();
+
+    // Non-Owner (Member) never fetches and always sees shipped static descriptions.
+    vi.clearAllMocks();
+    authzState.instanceRole = 'member';
+    authzState.capabilities = {
+      is_instance_owner: false,
+      can_manage_access_members: false,
+      can_manage_instance: false,
+    };
+    api.getConfig.mockResolvedValue(allFiveConfig);
+    api.getSystemCredentialsHealth.mockResolvedValue({ state: 'ok', affected_platforms: [] });
+    api.getPlatformConnectedAccounts.mockResolvedValue({
+      slack: { platform: 'slack', workspace_name: 'Secret Workspace', bot_name: 'Avibe', verified_at: verifiedAt },
+    });
+
+    renderPage();
+
+    expect(await screen.findByText(en.platform.slack.desc)).toBeTruthy();
+    expect(api.getPlatformConnectedAccounts).not.toHaveBeenCalled();
+    expect(screen.queryByText('Secret Workspace')).toBeNull();
+  });
+
+  it('replaces all entries on refresh and clears names on fetch error or identity switch', async () => {
+    vi.useFakeTimers();
+    try {
+      api.getConfig.mockResolvedValue({
+        platforms: { enabled: ['slack', 'discord'] },
+        slack: { has_bot_token: true },
+        discord: { has_bot_token: true },
+      });
+      api.getSystemCredentialsHealth.mockResolvedValue({ state: 'ok', affected_platforms: [] });
+      api.getPlatformConnectedAccounts.mockResolvedValueOnce({
+        slack: { platform: 'slack', workspace_name: 'Acme Labs', bot_name: 'Avibe', verified_at: verifiedAt },
+        discord: { platform: 'discord', bot_username: 'DiscordBot', verified_at: verifiedAt },
+      });
+
+      const view = renderPage();
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByText('Acme Labs')).toBeTruthy();
+      expect(screen.getByText('DiscordBot')).toBeTruthy();
+
+      // Next poll omits Discord (disconnected): Discord reverts to static description.
+      api.getPlatformConnectedAccounts.mockResolvedValueOnce({
+        slack: { platform: 'slack', workspace_name: 'Acme Labs', bot_name: 'Avibe', verified_at: verifiedAt },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.getByText('Acme Labs')).toBeTruthy();
+      expect(screen.queryByText('DiscordBot')).toBeNull();
+      expect(screen.getByText(en.platform.discord.desc)).toBeTruthy();
+
+      // Next poll rejects: clears state rather than retaining stale names.
+      api.getPlatformConnectedAccounts.mockRejectedValueOnce(new Error('network down'));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.queryByText('Acme Labs')).toBeNull();
+      expect(screen.getByText(en.platform.slack.desc)).toBeTruthy();
+
+      // Reload a name, then switch to another principal: clears synchronously on rerender.
+      api.getPlatformConnectedAccounts.mockResolvedValueOnce({
+        slack: { platform: 'slack', workspace_name: 'Workspace A', bot_name: 'Bot A', verified_at: verifiedAt },
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(screen.getByText('Workspace A')).toBeTruthy();
+
+      let resolveSecond: ((value: Record<string, unknown>) => void) | null = null;
+      api.getPlatformConnectedAccounts.mockImplementationOnce(
+        () => new Promise((resolve) => { resolveSecond = resolve; }),
+      );
+      authzState.readerPrincipal = 'remote:other-owner';
+      const i18n = createInstance();
+      void i18n.use(initReactI18next).init({
+        lng: 'en',
+        resources: { en: { translation: en } },
+        interpolation: { escapeValue: false },
+      });
+      view.rerender(
+        <I18nextProvider i18n={i18n}>
+          <ToastProvider>
+            <SettingsPlatformsPage />
+          </ToastProvider>
+        </I18nextProvider>,
+      );
+
+      expect(screen.queryByText('Workspace A')).toBeNull();
+      expect(screen.getByText(en.platform.slack.desc)).toBeTruthy();
+      resolveSecond?.({});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('applies snug first-shrink truncation classes, nowrap status badges, and bounded plain-text sanitization', async () => {
+    const longWorkspace = `${'A'.repeat(120)}\n<img src=x onerror=alert(1)>\u202E`;
+    api.getConfig.mockResolvedValue({
+      platforms: { enabled: ['slack'] },
+      slack: { has_bot_token: true },
+    });
+    api.getSystemCredentialsHealth.mockResolvedValue({ state: 'ok', affected_platforms: [] });
+    api.getPlatformConnectedAccounts.mockResolvedValue({
+      slack: {
+        platform: 'slack',
+        workspace_name: longWorkspace,
+        bot_name: 'Avibe 助手',
+        verified_at: verifiedAt,
+      },
+    });
+
+    const { container } = renderPage();
+
+    const first = await screen.findByTestId('platform-identity-first');
+    const second = screen.getByTestId('platform-identity-second');
+
+    // First segment shrinks first without a min-w-24 trailing gap; second keeps ~6rem floor bound.
+    expect(first.className).toContain('min-w-0');
+    expect(first.className).toContain('shrink');
+    expect(first.className).toContain('truncate');
+    expect(first.className).not.toContain('min-w-24');
+    expect(second.className).toContain('min-w-0');
+    expect(second.className).toContain('shrink-0');
+    expect(second.className).toContain('truncate');
+    expect(second.className).toContain('6rem');
+
+    // Untrusted text is bounded to 80 chars and never injected as HTML.
+    expect(Array.from(first.textContent || '')).toHaveLength(80);
+    expect(container.querySelector('img')).toBeNull();
+
+    // Validation badge stays single-line while its row allows wrapping on phone.
+    const validationBadge = screen.getByText(en.platform.validationSuccess);
+    expect(validationBadge.className).toContain('whitespace-nowrap');
+    expect(validationBadge.parentElement?.className).toContain('flex-wrap');
+  });
+
+  it('formats platform identities and strips control/bidi characters', () => {
+    expect(sanitizeAccountLabel('Acme\n\tLabs\u200B\u202E')).toBe('Acme Labs');
+    expect(
+      formatPlatformIdentity('lark', {
+        platform: 'lark',
+        workspace_name: 'Acme App',
+        bot_name: 'Avibe',
+        verified_at: verifiedAt,
+      }),
+    ).toEqual({ first: 'Acme App', second: 'Avibe' });
+    expect(
+      formatPlatformIdentity('lark', {
+        platform: 'lark',
+        workspace_name: 'Acme App',
+        bot_name: 'Acme App',
+        verified_at: verifiedAt,
+      }),
+    ).toEqual({ first: 'Acme App' });
+    expect(
+      formatPlatformIdentity('slack', {
+        platform: 'slack',
+        workspace_name: 'Avibe',
+        bot_name: 'avibe',
+        verified_at: verifiedAt,
+      }),
+    ).toEqual({ first: 'Avibe' });
+    expect(
+      formatPlatformIdentity('telegram', {
+        platform: 'telegram',
+        bot_username: '@@demo_bot',
+        bot_name: 'Avibe',
+        verified_at: verifiedAt,
+      }),
+    ).toEqual({ first: '@demo_bot', second: 'Avibe' });
   });
 });
