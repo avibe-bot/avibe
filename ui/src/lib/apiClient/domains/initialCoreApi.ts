@@ -11,6 +11,11 @@ import {
   type MainBotUnavailableCode,
 } from '../../bots';
 import type { ConfigMutation } from '../../configMutations';
+import {
+  beginBrowserVersionRead,
+  observeBrowserVersionRestartHint,
+  registerBrowserVersionCacheDropper,
+} from '../../deviceLinkState';
 import { parseHomePreferences, type HomePreferences } from '../../homePreferences';
 import { forgetLocalSnapshots } from '../../localSnapshots';
 import { parseNotificationPreferences, type NotificationPreferences } from '../../notificationPreferences';
@@ -140,19 +145,28 @@ export function createInitialSystemApi({
   readAuthSession: (opts?: { quiet?: boolean }) => Promise<SessionInfo>;
 }) {
   const { getJson, getCachedJson, postJson } = transport;
+  registerBrowserVersionCacheDropper(() => transport.deleteReadCacheKey('/api/version'));
   return {
     getVersion: (
       options?: { cache?: boolean; background?: boolean; signal?: AbortSignal },
-    ): Promise<VersionInfo> => (options?.background
-      ? withApiDeadline(10_000, options.signal, async (signal) => {
-        const response = await apiFetch('/api/version', { signal });
-        // Reconnect failures belong to the update status, not repeated toasts.
-        if (!response.ok) throw new ApiError('Version read unavailable', response.status, null);
-        const payload = await response.json();
-        if (typeof payload?.current !== 'string') throw new Error('Invalid version response');
-        return payload as VersionInfo;
-      })
-      : getCachedJson<VersionInfo>('/api/version', 10_000, options)),
+    ): Promise<VersionInfo> => {
+      const seq = beginBrowserVersionRead();
+      const uncached = Boolean(options?.background || options?.cache === false);
+      const request = options?.background
+        ? withApiDeadline(10_000, options.signal, async (signal) => {
+          const response = await apiFetch('/api/version', { signal });
+          // Reconnect failures belong to the update status, not repeated toasts.
+          if (!response.ok) throw new ApiError('Version read unavailable', response.status, null);
+          const payload = await response.json();
+          if (typeof payload?.current !== 'string') throw new Error('Invalid version response');
+          return payload as VersionInfo;
+        })
+        : getCachedJson<VersionInfo>('/api/version', 10_000, options);
+      return request.then((payload) => {
+        observeBrowserVersionRestartHint(payload, seq, { dropCache: uncached });
+        return payload;
+      });
+    },
     remoteAccessStatus: (): Promise<RemoteAccessStatus> =>
       getJson<RemoteAccessStatus>('/api/remote-access/status'),
     getAuthSession: (): Promise<SessionInfo> => readAuthSession(),

@@ -1,3 +1,9 @@
+import { apiFetch, withApiDeadline } from './apiFetch';
+import { hasNativeDeviceLinkV1 } from './native';
+
+export const BACKOFF_DELAYS_MS = [2_000, 5_000, 15_000] as const;
+const BROWSER_VERSION_DEADLINE_MS = 10_000;
+
 export type DeviceLinkRequestFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type DeviceChannelVersionStatus = 'pending' | 'v1' | 'legacy' | 'indeterminate';
@@ -34,6 +40,24 @@ export type VersionProbeStore = {
   listeners: Set<() => void>;
   /** Active link-session owners notified when `v1Pinned` transitions from false to true. */
   v1Listeners: Set<() => void>;
+  /** Monotonic sequence for browser-tab `/api/version` reads so stale slow answers cannot overwrite newer ones. */
+  browserVersionSeq: number;
+  /** Highest browser-tab `/api/version` sequence applied so far. */
+  browserVersionAppliedSeq: number;
+  /** Bounded automatic re-reads consumed after a hint-less `device_channel: 0` answer in a browser tab. */
+  browserRetryCount: number;
+  /** Scheduled re-read timer for the browser-tab `device_channel: 0` (no hint) backoff sequence. */
+  browserRetryTimer: ReturnType<typeof setTimeout> | null;
+  /** Whether a browser-tab backoff re-read is paused until the document becomes visible. */
+  browserRetryPendingWhenVisible: boolean;
+  /** Active `visibilitychange` listener pausing/resuming browser-tab backoff re-reads. */
+  browserRetryVisibilityCleanup: (() => void) | null;
+  /** Abort controller for an active browser-tab backoff re-read. */
+  browserRetryController: AbortController | null;
+  /** Payload object identities already applied to the browser-tab observer (ignores cached re-deliveries). */
+  appliedBrowserVersionPayloads: WeakSet<object>;
+  /** Drops the API client's `/api/version` read cache after an uncached network read is applied. */
+  browserVersionCacheDropper: (() => void) | null;
 };
 
 export type DocumentLinkState = {
@@ -87,6 +111,15 @@ export function probeStoreFor(key: object): VersionProbeStore {
       hintListeners: new Set(),
       listeners: new Set(),
       v1Listeners: new Set(),
+      browserVersionSeq: 0,
+      browserVersionAppliedSeq: 0,
+      browserRetryCount: 0,
+      browserRetryTimer: null,
+      browserRetryPendingWhenVisible: false,
+      browserRetryVisibilityCleanup: null,
+      browserRetryController: null,
+      appliedBrowserVersionPayloads: new WeakSet(),
+      browserVersionCacheDropper: null,
     };
     probeStores.set(key, store);
   }
@@ -121,7 +154,227 @@ export function setRestartHint(store: VersionProbeStore, next: DeviceChannelRest
   for (const listener of [...store.hintListeners]) listener();
 }
 
-/** The one writer outside the link session: a design frame primes the notice with it. */
+/**
+ * Only the instance's own restart sentence is a reason to say anything: a bare `device_channel: 0`,
+ * which a starting/migrating home or a non-restart wait also answers, is not.
+ */
+export function extractRestartSentence(body: unknown): DeviceChannelRestartHint | null {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return null;
+  const hint = (body as Record<string, unknown>).hint;
+  if (
+    typeof hint === 'object' && hint !== null && !Array.isArray(hint)
+    && typeof (hint as Record<string, unknown>).en === 'string'
+    && typeof (hint as Record<string, unknown>).zh === 'string'
+  ) {
+    const en = ((hint as Record<string, unknown>).en as string).trim();
+    const zh = ((hint as Record<string, unknown>).zh as string).trim();
+    if (en.length > 0 && zh.length > 0) {
+      return { en, zh };
+    }
+  }
+  return null;
+}
+
+function isBrowserDocumentVisible(): boolean {
+  return typeof document === 'undefined' || document.visibilityState === 'visible';
+}
+
+function clearBrowserRetryTimerOnly(store: VersionProbeStore): void {
+  if (store.browserRetryTimer !== null) {
+    clearTimeout(store.browserRetryTimer);
+    store.browserRetryTimer = null;
+  }
+}
+
+export function clearBrowserHintRetry(store: VersionProbeStore): void {
+  clearBrowserRetryTimerOnly(store);
+  store.browserRetryPendingWhenVisible = false;
+  if (store.browserRetryVisibilityCleanup) {
+    store.browserRetryVisibilityCleanup();
+    store.browserRetryVisibilityCleanup = null;
+  }
+  store.browserRetryController?.abort();
+  store.browserRetryController = null;
+  store.browserRetryCount = 0;
+}
+
+function ensureBrowserRetryVisibilityListener(store: VersionProbeStore): void {
+  if (typeof document === 'undefined' || store.browserRetryVisibilityCleanup) return;
+  const onVisibility = () => {
+    if (hasNativeDeviceLinkV1()) {
+      clearBrowserHintRetry(store);
+      return;
+    }
+    if (document.visibilityState !== 'visible') {
+      if (store.browserRetryTimer !== null) {
+        clearBrowserRetryTimerOnly(store);
+        store.browserRetryPendingWhenVisible = true;
+      }
+      return;
+    }
+    if (store.browserRetryPendingWhenVisible && store.browserRetryTimer === null) {
+      store.browserRetryPendingWhenVisible = false;
+      scheduleNextBrowserHintRetry(store);
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+  store.browserRetryVisibilityCleanup = () => {
+    document.removeEventListener('visibilitychange', onVisibility);
+  };
+}
+
+function scheduleNextBrowserHintRetry(store: VersionProbeStore): void {
+  if (hasNativeDeviceLinkV1()) return;
+  if (store.browserRetryCount >= BACKOFF_DELAYS_MS.length) {
+    clearBrowserRetryTimerOnly(store);
+    store.browserRetryPendingWhenVisible = false;
+    if (store.browserRetryVisibilityCleanup) {
+      store.browserRetryVisibilityCleanup();
+      store.browserRetryVisibilityCleanup = null;
+    }
+    return;
+  }
+  if (store.browserRetryTimer !== null) return;
+  ensureBrowserRetryVisibilityListener(store);
+  if (!isBrowserDocumentVisible()) {
+    store.browserRetryPendingWhenVisible = true;
+    return;
+  }
+  const delayMs = BACKOFF_DELAYS_MS[store.browserRetryCount];
+  store.browserRetryTimer = setTimeout(() => {
+    store.browserRetryTimer = null;
+    if (hasNativeDeviceLinkV1()) {
+      clearBrowserHintRetry(store);
+      return;
+    }
+    if (!isBrowserDocumentVisible()) {
+      store.browserRetryPendingWhenVisible = true;
+      return;
+    }
+    store.browserRetryCount += 1;
+    const seq = ++store.browserVersionSeq;
+    const controller = new AbortController();
+    store.browserRetryController?.abort();
+    store.browserRetryController = controller;
+    void fetchBrowserVersionPayload(controller.signal)
+      .then((payload) => {
+        if (controller.signal.aborted) return;
+        if (payload) {
+          observeBrowserVersionRestartHint(payload, seq, { dropCache: true });
+        } else if (seq >= store.browserVersionAppliedSeq && store.browserRetryCount < BACKOFF_DELAYS_MS.length) {
+          scheduleNextBrowserHintRetry(store);
+        }
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        if (seq >= store.browserVersionAppliedSeq && store.browserRetryCount < BACKOFF_DELAYS_MS.length) {
+          scheduleNextBrowserHintRetry(store);
+        }
+      })
+      .finally(() => {
+        if (store.browserRetryController === controller) {
+          store.browserRetryController = null;
+        }
+      });
+  }, delayMs);
+}
+
+async function fetchBrowserVersionPayload(signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+  return withApiDeadline(BROWSER_VERSION_DEADLINE_MS, signal, async (reqSignal) => {
+    const res = await apiFetch('/api/version', { cache: 'no-store', signal: reqSignal });
+    if (!res.ok) return null;
+    const payload: unknown = await res.json();
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return null;
+    if (typeof (payload as { current?: unknown }).current !== 'string') return null;
+    return payload as Record<string, unknown>;
+  });
+}
+
+/** Registers the API client's `/api/version` cache invalidator for applied uncached reads. */
+export function registerBrowserVersionCacheDropper(dropper: () => void): void {
+  currentProbeStore().browserVersionCacheDropper = dropper;
+}
+
+/**
+ * Issues a monotonic sequence number for a browser-tab `/api/version` read so out-of-order
+ * responses cannot overwrite newer ones. Does NOT cancel an active backoff schedule or reset
+ * its retry count: only a known answer (`device_channel === 1`, absent, or a valid hint) does.
+ */
+export function beginBrowserVersionRead(): number {
+  if (hasNativeDeviceLinkV1()) return 0;
+  const store = currentProbeStore();
+  return ++store.browserVersionSeq;
+}
+
+/**
+ * Updates the shared restart notice from a browser tab's or Desktop app's `/api/version` read.
+ * Inert when the iPhone App's native device-link bridge is present, so the device-link probe
+ * (with its three back-offs) remains the sole writer there.
+ *
+ * Three answers, three meanings:
+ * - `device_channel === 0` with a valid hint: light or replace with that sentence, cancel retries.
+ * - `device_channel === 0` without a valid hint: not known yet (service may still be starting) —
+ *   keep whatever is shown and re-read on `BACKOFF_DELAYS_MS` (2 s, 5 s, 15 s; paused while hidden;
+ *   at most 3 re-reads per not-known episode).
+ * - `device_channel === 1` (or absent on an older instance): well — clear notice and cancel retries.
+ *
+ * Cached re-deliveries of an already-applied payload object are ignored by identity, and any
+ * uncached network read drops the `/api/version` read cache once applied.
+ */
+export function observeBrowserVersionRestartHint(
+  body: unknown,
+  seq?: number,
+  options?: { dropCache?: boolean; onApplied?: () => void },
+): void {
+  if (hasNativeDeviceLinkV1()) return;
+  const store = currentProbeStore();
+  const isObj = typeof body === 'object' && body !== null;
+  if (isObj && store.appliedBrowserVersionPayloads.has(body)) return;
+  if (isObj) store.appliedBrowserVersionPayloads.add(body);
+  if (seq !== undefined) {
+    if (seq < store.browserVersionAppliedSeq) return;
+    store.browserVersionAppliedSeq = seq;
+  }
+  if (options?.dropCache) store.browserVersionCacheDropper?.();
+  options?.onApplied?.();
+
+  const hint = extractRestartSentence(body);
+  if (hint !== null) {
+    clearBrowserHintRetry(store);
+    setRestartHint(store, hint);
+    return;
+  }
+  const channel = isObj && !Array.isArray(body)
+    ? (body as Record<string, unknown>).device_channel
+    : undefined;
+  if (channel === 0) {
+    scheduleNextBrowserHintRetry(store);
+    return;
+  }
+  clearBrowserHintRetry(store);
+  setRestartHint(store, null);
+}
+
+/**
+ * Performs one bounded (10 s deadline) cache-bypassing `/api/version` read on controller-leg
+ * reconnect in non-iOS-bridge tabs, unconditionally lighting or clearing the restart notice (and
+ * arming the bounded backoff schedule if the service is still in its `device_channel: 0` window).
+ */
+export async function refreshBrowserRestartHintFromVersion(
+  signal?: AbortSignal,
+  onApplied?: () => void,
+): Promise<void> {
+  if (hasNativeDeviceLinkV1()) return;
+  clearBrowserHintRetry(currentProbeStore());
+  const seq = beginBrowserVersionRead();
+  const payload = await fetchBrowserVersionPayload(signal);
+  if (signal?.aborted) return;
+  if (payload) {
+    observeBrowserVersionRestartHint(payload, seq, { dropCache: true, onApplied });
+  }
+}
+
+/** The one writer outside the link session and `/api/version` reads: a design frame primes the notice with it. */
 export function setDeviceChannelRestartHint(next: DeviceChannelRestartHint | null): void {
   setRestartHint(currentProbeStore(), next);
 }
@@ -146,6 +399,10 @@ export function notifyProbeStore(store: VersionProbeStore): void {
 
 export function resetProbeStore(store: VersionProbeStore): void {
   clearStoreRetryTimer(store);
+  clearBrowserHintRetry(store);
+  store.browserVersionSeq += 1;
+  store.browserVersionAppliedSeq = store.browserVersionSeq;
+  store.appliedBrowserVersionPayloads = new WeakSet();
   store.inFlightController?.abort();
   store.inFlightController = null;
   store.inFlight = null;

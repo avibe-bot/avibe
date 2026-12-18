@@ -41,6 +41,7 @@ import {
 } from './update/useFollowInstall';
 import { useDesktopClientProjection, usePresentDesktopClient } from '../desktop/useDesktopClient';
 import { InstanceVersionChip } from '../desktop/InstanceVersionChip';
+import { useDeviceChannelRestartHint } from '../lib/useDeviceChannelVersion';
 
 
 // Its own chunk: the first screen draws only the badge (scripts/check-first-load-budget.mjs).
@@ -769,9 +770,13 @@ export const VersionBadge: React.FC<{
       receiveVersion(fresh);
     }).catch(() => undefined)
   ), [readCoalescedVersion, receiveVersion]);
+  const restartHint = useDeviceChannelRestartHint();
   // An install may have started since this page last read the version: read again quietly on focus/return.
+  // Inside the Desktop app on the local instance, re-read on return only while a restart notice is lit so
+  // returning after an external restart clears it without adding reads in the healthy case.
   useReadOnReturn(
-    (standalone || managedObserver) && !upgrading && !restarting && !trackingRemoteRequest && !followedControlId && !checking,
+    (standalone || managedObserver || Boolean(inDesktopShell && restartHint))
+      && !upgrading && !restarting && !trackingRemoteRequest && !followedControlId && !checking,
     readBackgroundVersion,
   );
   // Opening the popover on a desktop-managed host rereads `/api/version` (never POST check) unless fresh.

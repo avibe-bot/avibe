@@ -2,7 +2,10 @@ import { accessDigestChanged, isAccessDigestChange, recordAccessDigest } from '.
 import { rememberAddressReceipt, setAddressStreamProbe } from '../addressRetired';
 import { apiFetch, recoverRemoteAuthFromSessionProbe } from '../apiFetch';
 import { isAuthorizationSensitiveReadPath } from '../authorizationCache';
-import { shouldReprobeDeviceChannelOnStreamReconnect } from '../deviceLinkState';
+import {
+  refreshBrowserRestartHintFromVersion,
+  shouldReprobeDeviceChannelOnStreamReconnect,
+} from '../deviceLinkState';
 import { invalidateInFlightGets } from '../inFlightGets';
 import { clearLiveSessionTitles } from '../liveSessionTitles';
 import { setLiveStreamVia } from '../liveStreamVia';
@@ -14,6 +17,7 @@ import {
   wipeLocalStore,
 } from '../localStore';
 import {
+  hasNativeDeviceLinkV1,
   nativeDirectBaselineState,
   nativeDirectPageHidden,
   onNativeDirectClosure,
@@ -96,6 +100,8 @@ export function createWorkbenchEventsController(
   let eventLastFrameAt: number | null = null;
   let eventHeartbeatSeq = 0;
   let eventFrameSeq = 0;
+  let serviceReconnectPending = false;
+  let browserRestartHintRefreshController: AbortController | null = null;
 
   const dispatchToWorkbenchHandlers = (dispatch: (handlers: WorkbenchEventHandlers) => void) => {
     for (const handlers of Array.from(eventHandlers)) {
@@ -162,6 +168,21 @@ export function createWorkbenchEventsController(
         .catch(() => undefined);
     }
     dispatchToWorkbenchHandlers((handlers) => handlers.onConnected?.());
+  };
+
+  const refreshBrowserRestartHintOnControllerConnect = () => {
+    if (hasNativeDeviceLinkV1() || browserRestartHintRefreshController) return;
+    const controller = new AbortController();
+    browserRestartHintRefreshController = controller;
+    void refreshBrowserRestartHintFromVersion(controller.signal, () => {
+      transport.deleteReadCacheKey('/api/version');
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        if (browserRestartHintRefreshController === controller) {
+          browserRestartHintRefreshController = null;
+        }
+      });
   };
 
   const emitLocalSessionActivity = (data: SessionActivityPayload) => {
@@ -261,6 +282,7 @@ export function createWorkbenchEventsController(
   };
 
   const failWorkbenchEventStream = (reason: NativeStreamReconnectReason = 'other') => {
+    if (eventStreamHasConnected) serviceReconnectPending = true;
     noteStreamReconnectReason(reason, { overwrite: reason === 'link_ended' });
     closeActiveWorkbenchEventSource();
     setWorkbenchEventConnectionState('reconnecting');
@@ -565,6 +587,7 @@ export function createWorkbenchEventsController(
         getWorkbenchEventReconnectLoop().streamOpened();
         const previousLeg = eventControllerLeg;
         eventControllerLeg = connected ? 'connected' : 'disconnected';
+        if (!connected) serviceReconnectPending = true;
         setWorkbenchEventConnectionState(connected ? 'connected' : 'reconnecting');
         dispatchToWorkbenchHandlers((handlers) => {
           handlers.onAny?.(envelope);
@@ -572,6 +595,10 @@ export function createWorkbenchEventsController(
         });
         if (previousLeg === 'disconnected' && connected) {
           announceStreamGap();
+        }
+        if (connected && (previousLeg === 'disconnected' || serviceReconnectPending)) {
+          serviceReconnectPending = false;
+          refreshBrowserRestartHintOnControllerConnect();
         }
       },
     });
@@ -599,6 +626,9 @@ export function createWorkbenchEventsController(
     eventReconnectLoop = null;
     eventStreamHasConnected = false;
     eventStreamReconnectReason = null;
+    serviceReconnectPending = false;
+    browserRestartHintRefreshController?.abort();
+    browserRestartHintRefreshController = null;
     setWorkbenchEventConnectionState('reconnecting');
   };
 
