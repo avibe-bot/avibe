@@ -1,4 +1,5 @@
-import { desktopVoiceBridge } from './desktopVoiceCapture';
+import { hasDesktopNativeVoiceCapture } from './desktopShell';
+import { desktopVoiceBridge, desktopVoiceStop } from './desktopVoiceCapture';
 import { holdPageRequests } from './pageConnections';
 import { notePageHold } from './pageReport';
 
@@ -867,7 +868,14 @@ export async function nativeVoiceCaptureStart(
 
 export async function nativeVoiceCaptureStop(take: string): Promise<void> {
   try {
-    await callNativeVoice('voiceCapture', 'voice.captureStop', { take });
+    const native = voiceBridge();
+    if (native && (native.capabilities.voiceCapture ?? 0) >= 1) {
+      await native.call('voice.captureStop', { take });
+      return;
+    }
+    if (hasDesktopNativeVoiceCapture()) {
+      await desktopVoiceStop(take);
+    }
   } catch {
     // The App ends the take on its own when the page goes.
   }

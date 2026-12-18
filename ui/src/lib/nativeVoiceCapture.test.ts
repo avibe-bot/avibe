@@ -657,6 +657,22 @@ describe('NativePcmCapture', () => {
       expect(startArgs).not.toHaveProperty('deviceUid');
       safeCapture.stop();
       window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, { detail: { take: String(startArgs?.take ?? ''), ended: true } }));
+
+      // Flipping app_hold to false mid-take must still reach desktop_voice_stop so the mic never leaks.
+      invoke.mockClear();
+      const midTakeOn = handlers();
+      const midTake = new NativePcmCapture(midTakeOn, 5_000);
+      await midTake.start();
+      const midTakeId = String(
+        (invoke.mock.calls.find(([cmd]) => cmd === 'desktop_voice_start')?.[1] as { take?: string })?.take ?? '',
+      );
+      expect(midTakeId).not.toBe('');
+      noteAppVoice({ app_hold: false });
+      midTake.stop();
+      await Promise.resolve();
+      expect(invoke).toHaveBeenCalledWith('desktop_voice_stop', { take: midTakeId });
+      window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, { detail: { take: midTakeId, ended: true } }));
+      expect(midTakeOn.onStopped).toHaveBeenCalledTimes(1);
     } finally {
       window.removeEventListener(VOICE_INPUT_FALLBACK_EVENT, fallbacks);
       writeVoiceInputSelection(SYSTEM_DEFAULT_VOICE_INPUT);

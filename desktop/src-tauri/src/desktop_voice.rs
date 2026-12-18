@@ -12,11 +12,8 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde::Serialize;
-use tauri::{AppHandle, Webview};
+use tauri::{AppHandle, Manager, Webview};
 use tokio::sync::oneshot;
-
-#[cfg(target_os = "macos")]
-use tauri::Manager;
 
 /// Advertises macOS native desktop voice capture to trusted top-level HTTP(S)
 /// Workbench and Desktop Mini documents (never `/show/*`, `tauri://`, or
