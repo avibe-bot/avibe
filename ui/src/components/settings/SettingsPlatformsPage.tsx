@@ -7,6 +7,7 @@ import { AlertCircle, Check, ChevronUp, KeyRound, Loader2, Pencil } from 'lucide
 
 import { useApi } from '@/context/ApiContext';
 import { useToast } from '@/context/ToastContext';
+import { usePlatformConnectedAccounts } from '@/lib/usePlatformConnectedAccounts';
 import { useSystemCredentialsHealth } from '@/lib/useSystemCredentialsHealth';
 import {
   configChanges,
@@ -20,7 +21,9 @@ import {
   platformHasRunnableConfig,
 } from '@/lib/platforms';
 import { PlatformIcon } from '@/components/visual';
+import { formatPlatformIdentity, type PlatformIdentitySegments } from '@/lib/platformIdentity';
 import { PlatformConfigEmbed } from './PlatformConfigEmbed';
+import { PlatformIdentityLine } from './PlatformIdentityLine';
 import { savePlatformSettings } from './shared/savePlatformSettings';
 import { SettingsPageShell } from './SettingsPageShell';
 import { Badge } from '@/components/ui/badge';
@@ -68,6 +71,8 @@ export const SettingsPlatformsPage: React.FC = () => {
     approvalFailure,
     approveMacPermission,
   } = useSystemCredentialsHealth();
+  const { accounts: connectedAccounts, refresh: refreshConnectedAccounts } =
+    usePlatformConnectedAccounts();
   const [config, setConfig] = useState<any>(null);
   // Platforms the user revealed to configure but has NOT enabled yet (no creds
   // saved). Frontend-only: these show a config card below but persist nothing
@@ -144,6 +149,7 @@ export const SettingsPlatformsPage: React.FC = () => {
           updateEnabledPlatforms({ [op]: [platform] }),
         ]);
         showApplyResult(savedConfig);
+        void refreshConnectedAccounts();
       } catch {
         showToast(t('common.saveFailed'), 'error');
         return false;
@@ -232,6 +238,7 @@ export const SettingsPlatformsPage: React.FC = () => {
           setRevealed((prev) => prev.filter((p) => p !== platform));
           setOpenConfig((prev) => (prev === platform ? null : prev));
           void refreshCredentialHealth();
+          void refreshConnectedAccounts();
         }
         return;
       }
@@ -247,6 +254,7 @@ export const SettingsPlatformsPage: React.FC = () => {
         setRevealed((prev) => prev.filter((p) => p !== platform));
         setOpenConfig((prev) => (prev === platform ? null : prev));
         void refreshCredentialHealth();
+        void refreshConnectedAccounts();
       }
     } finally {
       setRestartPhase('idle');
@@ -352,7 +360,6 @@ export const SettingsPlatformsPage: React.FC = () => {
           const descriptor = platformCatalog.find((p) => p.id === id);
           const label = platformText(t, id, 'title', descriptor?.title_key);
           const description = platformText(t, id, 'desc', descriptor?.description_key);
-          const tile = tileStyle(id);
           const runnable = platformHasRunnableConfig(config, id);
           const enabled = enabledPlatforms.includes(id);
           const pausedState =
@@ -364,6 +371,13 @@ export const SettingsPlatformsPage: React.FC = () => {
             credentialHealth.state !== 'ok' &&
             credentialHealth.affected_platforms.includes(id)
               ? credentialHealth.state
+              : null;
+          // ui/design: settings/platform-identity/connected-all,
+          // settings/platform-identity/no-name-yet, settings/platform-identity/disconnected,
+          // settings/platform-identity/member
+          const identity =
+            enabled && runnable && !pausedState
+              ? formatPlatformIdentity(id, connectedAccounts[id])
               : null;
           // ``toggleTile`` opens a freshly-revealed platform's form (so settings
           // appear right when you check it); from then on the Configure/Close
@@ -433,48 +447,15 @@ export const SettingsPlatformsPage: React.FC = () => {
                 ) : null
               }
               header={
-                <div className="flex min-w-0 flex-1 items-center gap-3">
-                  <span
-                    className={clsx(
-                      'inline-flex size-9 shrink-0 items-center justify-center rounded-[10px] border',
-                      tile.bg,
-                      tile.border
-                    )}
-                  >
-                    <PlatformIcon platform={id as any} size={18} />
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[14px] font-semibold text-foreground">{label}</span>
-                      {pausedState === 'needs_mac_approval' ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium text-gold-ink">
-                          <KeyRound size={10} />
-                          {t('platform.credentialHealth.needsApprovalBadge')}
-                        </span>
-                      ) : pausedState === 'needs_reentry' ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-destructive/35 bg-destructive/8 px-1.5 py-0.5 text-[10px] font-medium text-destructive-ink">
-                          <AlertCircle size={10} />
-                          {t('platform.credentialHealth.needsReentryBadge')}
-                        </span>
-                      ) : runnable ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-mint/30 bg-mint/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-mint-ink">
-                          <Check size={10} />
-                          {t('platform.validationSuccess')}
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded border border-gold/30 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium text-gold-ink">
-                          {t('platform.stepAddBotToken')}
-                        </span>
-                      )}
-                      {enabled && (
-                        <Badge variant="success" className="px-1.5 py-0 text-[10px]">
-                          {t('common.enabled')}
-                        </Badge>
-                      )}
-                    </div>
-                    <p className="mt-0.5 truncate text-[11px] text-muted">{description}</p>
-                  </div>
-                </div>
+                <PlatformCardHeader
+                  platform={id}
+                  label={label}
+                  description={description}
+                  identity={identity}
+                  runnable={runnable}
+                  enabled={enabled}
+                  pausedState={pausedState}
+                />
               }
             >
               <div className="px-5 py-4">
@@ -524,12 +505,73 @@ export const SettingsPlatformsPage: React.FC = () => {
   );
 };
 
-const PlatformCard: React.FC<{
+export const PlatformCardHeader: React.FC<{
+  platform: string;
+  label: string;
+  description: string;
+  identity?: PlatformIdentitySegments | null;
+  runnable: boolean;
+  enabled: boolean;
+  pausedState?: 'needs_mac_approval' | 'needs_reentry' | null;
+}> = ({ platform, label, description, identity, runnable, enabled, pausedState = null }) => {
+  const { t } = useTranslation();
+  const tile = tileStyle(platform);
+  return (
+    <div className="flex min-w-0 flex-1 items-center gap-3">
+      <span
+        className={clsx(
+          'inline-flex size-9 shrink-0 items-center justify-center rounded-[10px] border',
+          tile.bg,
+          tile.border
+        )}
+      >
+        <PlatformIcon platform={platform as any} size={18} />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="whitespace-nowrap text-[14px] font-semibold text-foreground">{label}</span>
+          {pausedState === 'needs_mac_approval' ? (
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-gold/35 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium text-gold-ink">
+              <KeyRound size={10} className="shrink-0" />
+              {t('platform.credentialHealth.needsApprovalBadge')}
+            </span>
+          ) : pausedState === 'needs_reentry' ? (
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-destructive/35 bg-destructive/8 px-1.5 py-0.5 text-[10px] font-medium text-destructive-ink">
+              <AlertCircle size={10} className="shrink-0" />
+              {t('platform.credentialHealth.needsReentryBadge')}
+            </span>
+          ) : runnable ? (
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-mint/30 bg-mint/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-mint-ink">
+              <Check size={10} className="shrink-0" />
+              {t('platform.validationSuccess')}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-gold/30 bg-gold/10 px-1.5 py-0.5 text-[10px] font-medium text-gold-ink">
+              {t('platform.stepAddBotToken')}
+            </span>
+          )}
+          {enabled && (
+            <Badge variant="success" className="whitespace-nowrap px-1.5 py-0 text-[10px]">
+              {t('common.enabled')}
+            </Badge>
+          )}
+        </div>
+        {identity ? (
+          <PlatformIdentityLine first={identity.first} second={identity.second} />
+        ) : (
+          <p className="mt-0.5 truncate text-scope-meta text-muted">{description}</p>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const PlatformCard: React.FC<{
   expanded: boolean;
   onToggle: () => void;
   header: React.ReactNode;
   notice?: React.ReactNode;
-  children: React.ReactNode;
+  children?: React.ReactNode;
 }> = ({ expanded, onToggle, header, notice, children }) => {
   const { t } = useTranslation();
   return (
@@ -539,13 +581,13 @@ const PlatformCard: React.FC<{
         expanded ? 'border-mint/35' : 'border-edge shadow-elevation-0'
       )}
     >
-      <div className="flex items-stretch gap-3 px-5 py-4">
+      <div className="flex items-center gap-3 px-5 py-4">
         {header}
         <button
           type="button"
           onClick={onToggle}
           className={clsx(
-            'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[12px] font-medium transition',
+            'inline-flex min-h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 py-1.5 text-[12px] font-medium transition',
             expanded
               ? 'border-mint/35 bg-mint/[0.08] text-mint-ink'
               : 'border-edge text-foreground bg-field hover:bg-field-hover'

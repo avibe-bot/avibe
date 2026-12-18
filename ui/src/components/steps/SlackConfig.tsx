@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Shield, RefreshCw, Copy, ExternalLink, Check, ChevronDown, Key, Hash, Plus, ArrowLeft, ArrowRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 import { useApi } from '../../context/ApiContext';
+import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useToast } from '../../context/ToastContext';
+import { formatSlackValidationIdentity } from '../../lib/platformIdentity';
 import { hasUsableSecret, secretInputValue, withSecretDrafts } from '../../lib/secretFields';
 import { copyTextToClipboard } from '../../lib/utils';
 import { openLinkInNewContext } from '../../lib/pwaNavigation';
@@ -29,6 +31,8 @@ interface SlackConfigProps {
 export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, embedded = false, onApply, onCancel }) => {
   const { t } = useTranslation();
   const api = useApi();
+  const { capabilities, provisional } = useInstanceAuthorization();
+  const isOwner = capabilities.is_instance_owner === true && !provisional;
   const { showToast } = useToast();
   const [botToken, setBotToken] = useState(secretInputValue(data.slack, 'bot_token') || data.slackBotToken || '');
   const [appToken, setAppToken] = useState(secretInputValue(data.slack, 'app_token') || data.slackAppToken || '');
@@ -36,6 +40,9 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
   const [checking, setChecking] = useState(false);
   const [applying, setApplying] = useState(false);
   const [authResult, setAuthResult] = useState<any>(null);
+  const [validatedKey, setValidatedKey] = useState<string | null>(null);
+  const authTestSeqRef = useRef(0);
+  const currentValidationKey = `${botToken}\n${proxyUrl}`;
   const [manifest, setManifest] = useState<string>('');
   const [manifestCompact, setManifestCompact] = useState<string>('');
   const [manifestLoading, setManifestLoading] = useState(false);
@@ -108,14 +115,20 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
 
   const runAuthTest = async () => {
     if (!botToken && !hasUsableSecret(data.slack, 'bot_token')) return;
+    const requestKey = `${botToken}\n${proxyUrl}`;
+    const seq = ++authTestSeqRef.current;
     setChecking(true);
     try {
       const result = await api.slackAuthTest(botToken, proxyUrl);
+      if (seq !== authTestSeqRef.current) return;
       setAuthResult(result);
+      setValidatedKey(result?.ok ? requestKey : null);
     } catch (err) {
+      if (seq !== authTestSeqRef.current) return;
       setAuthResult({ ok: false, error: errorMessage(err) || 'Request failed' });
+      setValidatedKey(null);
     } finally {
-      setChecking(false);
+      if (seq === authTestSeqRef.current) setChecking(false);
     }
   };
 
@@ -129,6 +142,18 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
     appToken.startsWith('xapp-') || (!appToken && hasUsableSecret(data.slack, 'app_token')),
     Boolean(authResult?.ok),
   ].filter(Boolean).length;
+
+  const slackValidationParts = useMemo(
+    () =>
+      authResult?.ok && isOwner && validatedKey === currentValidationKey
+        ? formatSlackValidationIdentity(authResult)
+        : [],
+    [authResult, currentValidationKey, isOwner, validatedKey]
+  );
+
+  const slackValidationLabel = authResult?.ok
+    ? [t('slackConfig.tokenValidated'), ...slackValidationParts].join(t('devices.partSeparator'))
+    : '';
 
   const buildSubmitData = () => ({
     slack: {
@@ -235,7 +260,10 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
                   <Input
                     type="password"
                     value={botToken}
-                    onChange={(e) => setBotToken(e.target.value)}
+                    onChange={(e) => {
+                      setBotToken(e.target.value);
+                      setValidatedKey(null);
+                    }}
                     placeholder={t('slackConfig.botTokenPlaceholder')}
                     className="w-full font-mono text-[12px]"
                   />
@@ -304,7 +332,13 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
             {expandedSteps[4] && (
               <div className="space-y-4 border-t border-border px-5 py-4">
                 <p className="text-[13px] leading-[1.55] text-muted">{t('slackConfig.step4Description')}</p>
-                <ProxyUrlField value={proxyUrl} onChange={setProxyUrl} />
+                <ProxyUrlField
+                  value={proxyUrl}
+                  onChange={(nextProxyUrl) => {
+                    setProxyUrl(nextProxyUrl);
+                    setValidatedKey(null);
+                  }}
+                />
                 <div className="flex flex-wrap items-center gap-3">
                   <Button
                     variant="brand"
@@ -321,15 +355,22 @@ export const SlackConfig: React.FC<SlackConfigProps> = ({ data, onNext, onBack, 
                   </Button>
                   {authResult && (
                     <span
+                      data-testid="slack-validation-pill"
                       className={clsx(
-                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium',
+                        'inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] font-medium',
                         authResult.ok
                           ? 'border-mint/30 bg-mint/[0.08] text-mint-ink'
                           : 'border-destructive/30 bg-destructive/10 text-destructive-ink'
                       )}
                     >
-                      {authResult.ok ? <Check size={14} /> : null}
-                      {authResult.ok ? t('slackConfig.tokenValidated') : `${t('slackConfig.authFailed')}: ${authResult.error}`}
+                      {authResult.ok ? <Check size={14} className="shrink-0" /> : null}
+                      {authResult.ok ? (
+                        <span title={slackValidationLabel} className="min-w-0 truncate">
+                          {slackValidationLabel}
+                        </span>
+                      ) : (
+                        `${t('slackConfig.authFailed')}: ${authResult.error}`
+                      )}
                     </span>
                   )}
                 </div>
