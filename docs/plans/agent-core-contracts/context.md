@@ -472,13 +472,16 @@ is written, so projection stays a pure function of the rows:
   (pointing to the earlier record when there is one). Only what is exact is counted: a path pushed out and touched
   again is the same path, so a count of pushed-out paths would grow with every cycle and say what is not. The files
   that matter for the work are the now's exact references; the lists only point.
-- **Skills** (`skills_carried`: `{name, revision, loaded_at, content, truncated}`; `skills` names them): as Claude
-  Code does after its compaction, a checkpoint carries back the text of the skills this cut takes out of the context,
-  as they read when it is written. The candidates are those the latest checkpoint carried and those the summarized
-  rows loaded (§9's marks), minus those whose load result the kept rows still hold whole (one a `context_edit`
-  cleared or cut to fit no longer holds it), the most recently loaded first.
-  `loaded_at` is the commit time of the result that last really loaded one (a carry is not a load, so a skill not
-  loaded again sinks; a `checkpoint-v4` row's names count as loaded when it was written). In that order, each is
+- **Skills**: only a real load (§9's result mark) in this compaction window or the immediately preceding one
+  qualifies. A window starts after the last checkpoint row, not at its cut: a load left in the tail across cuts
+  does not become fresh when finally summarized. A whole load still visible in the tail needs no carry; a result
+  cleared or cut to fit no longer holds it. The `skills` name index remembers this window's loads only (fresh
+  carries first, then recent kept loads, at most 20). Older v5 rows indexed all carries, so those qualify once
+  on upgrade; the names on a `checkpoint-v4` row count as loaded when it was written.
+  `skills_carried` records `{name, revision, loaded_at, content, truncated}` in order of last real load, newest
+  first. `loaded_at` is the commit time of that result. The body lives only in the frozen `summary`; `content`
+  is an empty string for strict v1 readers. Earlier rows with inline bodies project their original summary too.
+  Each candidate is
   rendered by the host now (one that no longer resolves is skipped), cut to 5,000 tokens with its head kept and
   `[Skill cut short here; run \`vibe skill load <name>\` for the whole of it.]`, and carried while the total stays
   within `min(25,000, W / 10)`; one that would pass it is skipped, and at most 20 are carried. A skill's load result
@@ -507,7 +510,7 @@ is written, so projection stays a pure function of the rows:
   of the v5 fields and still projects as written; an Avibe build before v5 cannot load a Session holding a v5 row.
 
 Iterative checkpoints start from what the latest one kept: its mind is `mind.md`, its memo the checked lines, its
-skills candidates again, and its message is part of the forked prefix. The mind is revised, never rewritten whole, so
+still-recent skills are candidates again, and its message is part of the forked prefix. The mind is revised, never rewritten whole, so
 what the model leaves alone stays word for word across any number of checkpoints (§11).
 
 The latest checkpoint's memory is also how other Sessions recall this one. The transaction that appends a
@@ -534,8 +537,8 @@ once the request fits:
   one failed, no rolling prefix can fit, the rolls are used up, or the run takes no more checkpoints, §10), no model
   is called:
   the earliest part (§5) moves out of the context. Built like any checkpoint row (§7: fresh `state`, and the
-  in-flight Turn's inputs stay), the row keeps the previous checkpoint's now, mind, and carried skills as they were
-  (a `checkpoint-v4` row names its skills only: the host renders them now, as a checkpoint carries them, §7),
+  in-flight Turn's inputs stay), the row keeps the previous checkpoint's now and mind as they were, its still-recent
+  skills rendered by the host now (including `checkpoint-v4` names, §7),
   a memo that keeps every candidate (§7: the carried messages and every one this cut moves out, no one choosing
   among them, within the memo's budget, §10), and the `<earlier-record>` pointer; `checkpoint` is empty when there
   was none, and with nothing to carry the message has no framing text. All of that is kept only if the minimal

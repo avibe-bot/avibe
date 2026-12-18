@@ -654,6 +654,8 @@ async def test_a_carried_skill_is_what_its_load_prints_in_the_session_s_working_
     # One the Session can no longer load is not carried.
     assert "no-such-skill" not in found
     assert VibeyContextHost(engine, environment=lambda _: {"cwd": str(tmp_path)}).skill_contents(SESSION, ["carry-me"]) == {}
+    (skill / "SKILL.md").unlink()
+    assert host.skill_contents(SESSION, ["carry-me"]) == {}
 
 
 async def test_the_mind_is_revised_in_the_session_s_scratch_and_a_cut_one_points_to_its_read_only_copy(
