@@ -16787,12 +16787,14 @@ def build_parser():
 
     models_parser = subparsers.add_parser(
         "models",
-        help="Inspect Model Hub models, sources, routes, tools, quota, usage, and status",
+        help="Inspect the models Model Hub offers",
         error_help_command="vibe models --help",
     )
     models_subparsers = models_parser.add_subparsers(dest="models_command", metavar="{list}", required=True)
     models_list_parser = models_subparsers.add_parser(
-        "list", help="List available chat or image-generation models", error_help_command="vibe models list --help",
+        "list",
+        help="List available chat models (default) or image-generation models",
+        error_help_command="vibe models list --help",
     )
     models_list_parser.add_argument("--type", choices=("chat", "image"), default="chat", help="Model type (default: chat)")
     models_target = models_list_parser.add_mutually_exclusive_group()

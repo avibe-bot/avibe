@@ -5739,6 +5739,13 @@ async def test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and
     [
         # A non-advertised ID might be a listed alias; only the gateway can decide.
         ({"model": "relay/art", "prompt": "a cat"}, None, None, "en"),
+        # A non-canonical ID (trailing space) is refused here, and the reason points to the command that lists the model IDs.
+        ({"model": "gpt-image-2 ", "prompt": "a cat"},
+         "gpt-image-2 is not an image model of this turn. Run `vibe models list --type image` to list the available "
+         "image model IDs.", "image_model_unavailable", "en"),
+        ({"model": "gpt-image-2 ", "prompt": "a cat"},
+         "gpt-image-2 不是本轮可用的图片模型。 运行 `vibe models list --type image` 查看可用的图片模型 ID。",
+         "image_model_unavailable", "zh"),
         ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "images": ["cat.jpg"]},
          "gemini-3.1-flash-image does not take images. Models that take it: gpt-image-2.", "image_param_unsupported",
          "en"),
@@ -5769,7 +5776,7 @@ async def test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and
         # An empty list is no reference image: the call goes out without it.
         ({"model": "gemini-3.1-flash-image", "prompt": "a cat", "images": [], "size": "16:9"}, None, None, "en"),
     ],
-    ids=["model-outside-the-turn", "param-the-model-does-not-take", "size-form-the-model-does-not-take",
+    ids=["model-outside-the-turn", "malformed-model", "zh-malformed-model", "param-the-model-does-not-take", "size-form-the-model-does-not-take",
          "no-model-takes-the-call", "size-in-no-form", "unknown-argument", "reference-missing",
          "reference-not-an-image", "zh-param", "zh-size-in-no-form", "zh-reference-not-an-image", "reference-sent",
          "no-reference"],
@@ -5979,7 +5986,9 @@ async def test_a_generated_image_reaches_the_user_with_the_turns_reply_even_when
     assert first.input_schema["required"] == ["prompt"]
     model = first.input_schema["properties"]["model"]
     assert "enum" not in model and model["type"] == "string"
-    assert "gpt-image-2" in model["description"] and "gemini-3.1-flash-image" in model["description"]
+    # The default is named; the other models are listed by `vibe models list --type image`, not by the schema.
+    assert "(gpt-image-2)" in model["description"] and "gemini-3.1-flash-image" not in model["description"]
+    assert "vibe models list --type image" in model["description"]
     assert harness.controller.terminals[-1]["is_error"] is not replied
     result = next(row.message for row in await harness.context_rows() if isinstance(row.message, ToolResultMessage))
     images = result.hosted.record.images

@@ -164,7 +164,7 @@ async def test_an_image_call_its_turn_cannot_make_is_refused_unrun(tmp_path, cas
     (status, answer), _ = await _call(service, {"model": model, "prompt": "a cat"}, after_launch=turned_on)
     if case == "model_outside_the_enum":
         assert status == 200 and answer["record"]["error_code"] == "image_model_unavailable"
-        assert "Available: gpt-image-2, gemini-2.5-flash-image, gemini-3-pro-image-preview." in answer["record"]["error"]
+        assert answer["record"]["error"].endswith("Run `vibe models list --type image` to list the available image model IDs.")
     else:
         assert (status, answer["error"]["code"]) == (409, "tool_not_enabled")
     assert service.adapter.invocations == []
@@ -189,7 +189,7 @@ async def test_an_argument_the_model_does_not_take_fails_before_anything_runs(tm
 
 
 async def test_a_model_gone_mid_turn_is_unavailable_and_the_record_names_the_others(tmp_path):
-    """MH-HOSTED-GATEWAY-007: admitted on the final snapshot; no fallback, but the alternatives are named."""
+    """MH-HOSTED-GATEWAY-007: admitted on the final snapshot; no fallback, but the record points to the model list."""
 
     service = _vibey_service(tmp_path, _sources())
 
@@ -201,7 +201,7 @@ async def test_a_model_gone_mid_turn_is_unavailable_and_the_record_names_the_oth
     )
     assert status == 200
     assert answer["record"]["error_code"] == "image_model_unavailable"
-    assert answer["record"]["error"].endswith("Available: gpt-image-2, gemini-2.5-flash-image.")
+    assert answer["record"]["error"].endswith("Run `vibe models list --type image` to list the available image model IDs.")
     assert "execution" not in answer and service.adapter.invocations == []
 
 

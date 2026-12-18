@@ -732,7 +732,7 @@ E2E stay.
   ```json
   {"name": "image_generate",
    "parameters": {"type": "object", "required": ["prompt"], "properties": {
-     "model": {"type": "string", "description": "Optional. Default: gpt-image-2. Other IDs: …"},
+     "model": {"type": "string", "description": "Optional. Omit to use the default (gpt-image-2). Run `vibe models list --type image` to list available image model IDs."},
      "prompt": {"type": "string"},
      "size": {"type": "string", "description": "e.g. 1024x1024, 1536x1024; or an aspect ratio such as 16:9"},
      "images": {"type": "array", "items": {"type": "string"}, "maxItems": 4, "description": "paths of reference images to edit"},
@@ -745,7 +745,7 @@ E2E stay.
     declaring image **output**. Known models keep their metadata. Siblings inherit wire parameters but not pricing.
     Current refusals remove a pair. The saved Source/model wins, otherwise the same model on another Source,
     then the first available model in Vibey's Source order (catalog entries first). The rest follow by ID.
-    A turn freezes these choices; only a bounded sample goes into the prompt. Omission, null or an empty model
+    A turn freezes these choices; the prompt names only the default, and `vibe models list --type image` lists the rest. Omission, null or an empty model
     uses the default. An explicit ID never falls back to a different model.
   - **Common parameters only.** `prompt`, `size` (a size or an aspect ratio, mapped per endpoint), `images`
     (reference images for an edit) and `n`. The overlay's `params` say which of `size`, `images` and `n` each model
@@ -825,9 +825,11 @@ Unchanged from v1 §7.3 (owner decision, 2026-10-13 19:14), with the producer no
 - **No idle cut for a buffered call.** The engine client's 120 s socket-read bound applies only to streamed calls on
   the measured Sources, so a buffered images call longer than 120 s is not cut; the tool's call deadline bounds it.
   If an images path ever streams partial images, those partials must keep feeding the idle bound.
-- **No silent fallback.** A failed call returns a `failed` record whose error names the alternatives ("<reason>.
-  Available: gemini-2.5-flash-image, gemini-3-pro-image-preview"). The model may call again with another
-  model; the gateway never switches on its own.
+- **No silent fallback.** A failed call returns a `failed` record whose error points to the list of alternatives
+  ("<reason>. Run `vibe models list --type image` to list the available image model IDs."). The model may call
+  again with another model; the gateway never switches on its own. The schema never enumerates models, whatever
+  the inventory: its `model` description is constant-size, so a large or relay-discovered inventory costs no
+  prompt tokens.
 - **The result names the model used**, in `ProxyExecution` and in the path record.
 
 ## 8. User interface
