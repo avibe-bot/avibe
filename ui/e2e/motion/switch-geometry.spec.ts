@@ -1,4 +1,4 @@
-import { expect, test } from '../support/browserTest';
+import { expect, test } from '@playwright/test';
 
 /**
  * Browser geometry + CSS invariant proof for Switch, SwitchTrack, and ToggleSwitch
