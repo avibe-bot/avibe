@@ -1402,6 +1402,10 @@ def _copy_snapshot_entries(entries: Sequence[_SnapshotEntry], destination: Path)
         target_fd: int | None = None
         try:
             source_fd, before = _open_regular_file(entry.path)
+            # A temporarily swapped parent could supply identical bytes with
+            # different executable bits, then be restored before the final scan.
+            if _directory_identity(before) != entry.token[:2]:
+                raise RuntimeError(f"Built-in Skill source changed during publication: {entry.relative}")
             file_size = int(before.st_size)
             if file_size > BUILTIN_TREE_MAX_BYTES - consumed_bytes:
                 raise RuntimeError(
@@ -1469,8 +1473,13 @@ def _validate_builtin_catalog(root: Path) -> None:
             raise RuntimeError("Built-in Skill frontmatter exceeds the 8 MiB catalog budget")
 
 
-def _source_manifest(entries: Sequence[_SnapshotEntry]) -> tuple[tuple[bytes, bool, tuple[int, int, int, int, int]], ...]:
-    return tuple((entry.relative_bytes, entry.is_directory, entry.token) for entry in entries)
+def _source_manifest(entries: Sequence[_SnapshotEntry]) -> tuple[tuple[bytes, bool, tuple[int, ...]], ...]:
+    # Creating __pycache__ can change directory size and timestamps. Compare
+    # directory identity only; the manifest lists every bundled child separately.
+    return tuple(
+        (entry.relative_bytes, entry.is_directory, entry.token[:2] if entry.is_directory else entry.token)
+        for entry in entries
+    )
 
 
 def _assert_source_unchanged(source: Path, entries: Sequence[_SnapshotEntry], snapshot: Path) -> None:

@@ -36,7 +36,9 @@ def _load_module():
     spec = importlib.util.spec_from_file_location("wait_pr", script_path)
     module = importlib.util.module_from_spec(spec)
     assert spec is not None and spec.loader is not None
-    spec.loader.exec_module(module)
+    # Other tests may be publishing the same built-in Skill source tree.
+    with patch("sys.dont_write_bytecode", True):
+        spec.loader.exec_module(module)
     module.resolve_workflow_ids = lambda repo, token, *, workflows, cache: (
         {name: CI_WORKFLOW_IDS[name] for name in workflows if name in CI_WORKFLOW_IDS}, 1
     )

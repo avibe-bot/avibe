@@ -1259,6 +1259,76 @@ def test_publication_ignores_install_generated_python_bytecode(tmp_path: Path) -
     assert not (destination / "alpha" / "scripts" / "__pycache__").exists()
 
 
+@pytest.mark.parametrize("change", ["cache-only", "modify", "add", "remove", "swap-directory"])
+def test_publication_ignores_only_generated_bytecode_during_copy(
+    tmp_path: Path, monkeypatch, change: str,
+) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "runtime"
+    _write_skill(source, "alpha", "alpha", "Alpha")
+    scripts = source / "alpha" / "tools" / "scripts"
+    scripts.mkdir(parents=True)
+    helper = scripts / "helper.py"
+    helper.write_bytes(b"old\n")
+    os.utime(scripts, (1_600_000_000, 1_600_000_000))  # Distinct even on coarse clocks.
+    original_copy = managed_skills._copy_snapshot_entries
+
+    def copy_then_compile(entries, staging):
+        original_copy(entries, staging)
+        cache = scripts / "__pycache__"
+        cache.mkdir()
+        (cache / "helper.cpython-312.pyc").write_bytes(b"generated")
+        if change == "modify":
+            helper.write_bytes(b"new\n")
+        elif change == "add":
+            (scripts / "extra.py").touch()
+        elif change == "remove":
+            helper.unlink()
+        elif change == "swap-directory":
+            # Replace tools without changing any bundled file's identity or bytes.
+            old = scripts.parent.rename(tmp_path / "old-tools")
+            scripts.parent.mkdir()
+            (old / "scripts").rename(scripts)
+
+    monkeypatch.setattr(managed_skills, "_copy_snapshot_entries", copy_then_compile)
+    if change == "cache-only":
+        publish_builtin_skills(source_root=source, destination_root=destination)
+        published = destination / scripts.relative_to(source)
+        assert (published / "helper.py").read_bytes() == b"old\n"
+        assert not (published / "__pycache__").exists()
+    else:
+        with pytest.raises(RuntimeError, match="source changed"):
+            publish_builtin_skills(source_root=source, destination_root=destination)
+        assert not destination.exists()
+
+
+def test_publication_rejects_temporary_source_directory_swap(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "source"
+    destination = tmp_path / "runtime"
+    scripts = _write_skill(source, "alpha", "alpha", "Alpha").parent / "scripts"
+    scripts.mkdir()
+    (scripts / "helper.py").write_bytes(b"pass\n")
+    original_copy = managed_skills._copy_snapshot_entries
+
+    def copy_from_replacement(entries, staging):
+        original = scripts.rename(tmp_path / "original")
+        scripts.mkdir()
+        # Identical bytes, but the copy must not inherit a different file's mode.
+        replacement = scripts / "helper.py"
+        replacement.write_bytes(b"pass\n")
+        replacement.chmod(0o755)
+        try:
+            original_copy(entries, staging)
+        finally:
+            scripts.rename(tmp_path / "replacement")
+            original.rename(scripts)
+
+    monkeypatch.setattr(managed_skills, "_copy_snapshot_entries", copy_from_replacement)
+    with pytest.raises(RuntimeError, match="source changed"):
+        publish_builtin_skills(source_root=source, destination_root=destination)
+    assert not destination.exists()
+
+
 def test_publication_rejects_empty_companion_directories(tmp_path: Path) -> None:
     source = tmp_path / "source"
     skill_file = _write_skill(source, "alpha", "alpha", "Alpha")
