@@ -33,6 +33,7 @@ import { WorkbenchInboxProvider } from './WorkbenchInboxProvider';
 import {
   WorkbenchProjectsContext,
   useWorkbenchProjectsActions,
+  useWorkbenchProjectsSnapshotGetter,
   useWorkbenchProjectsTree,
   type WorkbenchProjectsTree,
 } from './WorkbenchProjectsContext';
@@ -521,6 +522,104 @@ describe('WorkbenchProjectsContext split, reconcile pagination, and agent_activi
     );
     expect(captured?.renameProject).toBe(mockRename);
   });
+
+  it('isolates useWorkbenchProjectsSnapshotGetter consumers from tree churn while returning the live snapshot on demand', async () => {
+    const project = makeProject('p1');
+    const session = makeSession('ses_1', 'p1');
+    let handlers: WorkbenchEventHandlers | null = null;
+    mockedApiRef.current = {
+      getWorkbenchProjectsBootstrap: vi.fn().mockResolvedValue({
+        projects: [project],
+        sessions: { p1: { sessions: [session], next_before_id: null } },
+      }),
+      listSessions: vi.fn().mockResolvedValue({ sessions: [session], next_before_id: null }),
+      getSession: vi.fn().mockResolvedValue(session),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    };
+
+    let getterRenders = 0;
+    const seenGetters = new Set<() => WorkbenchProjectsTree | null>();
+    let getSnapshot!: () => WorkbenchProjectsTree | null;
+    let treeHandle: WorkbenchProjectsTree | null = null;
+
+    const ImperativeReader = () => {
+      getterRenders += 1;
+      const getter = useWorkbenchProjectsSnapshotGetter();
+      seenGetters.add(getter);
+      getSnapshot = getter;
+      return null;
+    };
+
+    const TreeActivator = () => {
+      const tree = useWorkbenchProjectsTree();
+      useEffect(() => {
+        treeHandle = tree;
+      }, [tree]);
+      const rows = tree.sessionsOf('p1').sessions ?? [];
+      return <span data-testid="snapshot-tree-state">{rows.map((r) => `${r.id}:${r.agent_status}`).join(',')}</span>;
+    };
+
+    render(
+      <ToastContext.Provider value={{ showToast: () => undefined }}>
+        <WorkbenchProjectsProvider>
+          <ImperativeReader />
+          <TreeActivator />
+        </WorkbenchProjectsProvider>
+      </ToastContext.Provider>,
+    );
+    await settle();
+
+    expect(screen.getByTestId('snapshot-tree-state').textContent).toBe('ses_1:idle');
+    expect(getSnapshot()?.projects?.map((p) => p.id)).toEqual(['p1']);
+    expect(getSnapshot()?.sessionsOf('p1').sessions?.[0]?.agent_status).toBe('idle');
+    const rendersAfterBoot = getterRenders;
+
+    act(() => {
+      treeHandle?.toggleExpanded('p1');
+    });
+    act(() => {
+      handlers?.onSessionStatus?.({ session_id: 'ses_1', agent_status: 'running' });
+    });
+    await settle();
+
+    expect(screen.getByTestId('snapshot-tree-state').textContent).toBe('ses_1:running');
+    expect(getterRenders).toBe(rendersAfterBoot);
+    expect(seenGetters.size).toBe(1);
+    expect(getSnapshot()?.isExpanded('p1')).toBe(true);
+    expect(getSnapshot()?.sessionsOf('p1').sessions?.[0]?.agent_status).toBe('running');
+  });
+
+  it('supports direct WorkbenchProjectsContext.Provider fallback and outside-provider null for useWorkbenchProjectsSnapshotGetter', () => {
+    const firstTree = { projects: [makeProject('p1')] } as unknown as WorkbenchProjectsTree;
+    const secondTree = { projects: [makeProject('p2')] } as unknown as WorkbenchProjectsTree;
+    let getSnapshot!: () => WorkbenchProjectsTree | null;
+
+    const Probe = () => {
+      getSnapshot = useWorkbenchProjectsSnapshotGetter();
+      return null;
+    };
+
+    const { rerender, unmount } = render(
+      <WorkbenchProjectsContext.Provider value={firstTree}>
+        <Probe />
+      </WorkbenchProjectsContext.Provider>,
+    );
+    expect(getSnapshot()).toBe(firstTree);
+
+    rerender(
+      <WorkbenchProjectsContext.Provider value={secondTree}>
+        <Probe />
+      </WorkbenchProjectsContext.Provider>,
+    );
+    expect(getSnapshot()).toBe(secondTree);
+    unmount();
+
+    render(<Probe />);
+    expect(getSnapshot()).toBeNull();
+  });
 });
 
 describe('WorkbenchInboxContext tracked useWorkbenchInbox isolation', () => {
@@ -723,6 +822,111 @@ describe('WorkbenchInboxContext tracked useWorkbenchInbox isolation', () => {
     expect(latestProxy?.unreadBySession.ses_a).toBe(4);
   });
 
+  it('scopes unreadBySession subscriptions to unreadSessionId, switches cleanly, and allows unsubscribed post-commit inboxSessions reads', async () => {
+    let handlers: WorkbenchEventHandlers | null = null;
+    mockedApiRef.current = {
+      getInboxUnread: vi.fn().mockResolvedValue({ unread_by_session: { ses_a: 1, ses_b: 2 } }),
+      listInbox: vi.fn().mockResolvedValue({
+        sessions: [makeInboxRow('ses_a', 'a-v1', 1), makeInboxRow('ses_b', 'b-v1', 2)],
+        next_cursor: null,
+        unread_by_session: { ses_a: 1, ses_b: 2 },
+      }),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    };
+
+    let renders = 0;
+    let latestInbox: InboxState | null = null;
+    const ScopedConsumer = ({ targetSessionId }: { targetSessionId: string | null }) => {
+      renders += 1;
+      const inbox = useWorkbenchInbox({ feed: false, unreadSessionId: targetSessionId });
+      latestInbox = inbox;
+      const count = targetSessionId ? (inbox.unreadBySession[targetSessionId] ?? 0) : -1;
+      return <span data-testid="scoped-unread">{count}</span>;
+    };
+
+    const FeedActivator = () => {
+      useWorkbenchInbox();
+      return null;
+    };
+
+    const wrap = (targetSessionId: string | null) => (
+      <NotificationPreferencesContext.Provider
+        value={{ preferences: DEFAULT_NOTIFICATION_PREFERENCES, loaded: true, setPreference: async () => true }}
+      >
+        <BotRosterContext.Provider value={{ roster: { sessionIds: new Set(), known: true }, publish: () => {} }}>
+          <WorkbenchInboxProvider>
+            <FeedActivator />
+            <ScopedConsumer targetSessionId={targetSessionId} />
+          </WorkbenchInboxProvider>
+        </BotRosterContext.Provider>
+      </NotificationPreferencesContext.Provider>
+    );
+
+    const { rerender } = render(wrap('ses_a'));
+    await settle();
+
+    expect(screen.getByTestId('scoped-unread').textContent).toBe('1');
+    const rendersAfterBoot = renders;
+
+    // Unrelated session unread increment + preview churn: ZERO re-renders!
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_b', 'b-v2', 3));
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_c', 'c-v1', 5));
+    });
+    await settle();
+    expect(renders).toBe(rendersAfterBoot);
+
+    // Post-commit read of inboxSessions sees the live rows without subscribing.
+    expect(latestInbox?.inboxSessions.find((row) => row.session_id === 'ses_b')?.preview_text).toBe('b-v2');
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_b', 'b-v3', 4));
+    });
+    await settle();
+    expect(renders).toBe(rendersAfterBoot);
+    expect(latestInbox?.inboxSessions.find((row) => row.session_id === 'ses_b')?.preview_text).toBe('b-v3');
+
+    // Watched session (ses_a) unread increment DOES re-render.
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_a', 'a-v2', 2));
+    });
+    await settle();
+    expect(screen.getByTestId('scoped-unread').textContent).toBe('2');
+    expect(renders).toBe(rendersAfterBoot + 1);
+
+    // Switching unreadSessionId from ses_a to ses_b immediately sees ses_b's live count (4),
+    // subscribes to ses_b, and ignores ses_a.
+    rerender(wrap('ses_b'));
+    await settle();
+    expect(screen.getByTestId('scoped-unread').textContent).toBe('4');
+    const rendersOnB = renders;
+
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_a', 'a-v3', 9));
+    });
+    await settle();
+    expect(renders).toBe(rendersOnB);
+
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_b', 'b-v4', 6));
+    });
+    await settle();
+    expect(screen.getByTestId('scoped-unread').textContent).toBe('6');
+    expect(renders).toBe(rendersOnB + 1);
+
+    // unreadSessionId: null disables unreadBySession subscription altogether.
+    rerender(wrap(null));
+    await settle();
+    const rendersOnNull = renders;
+    act(() => {
+      handlers?.onInboxSessionUpdated?.(makeInboxRow('ses_b', 'b-v5', 7));
+    });
+    await settle();
+    expect(renders).toBe(rendersOnNull);
+  });
+
   it('supports direct WorkbenchInboxContext.Provider fallback for useWorkbenchInbox', () => {
     const mockInbox = {
       inboxSessions: [],
@@ -743,7 +947,7 @@ describe('WorkbenchInboxContext tracked useWorkbenchInbox isolation', () => {
     } as InboxState;
 
     const Probe = () => {
-      const { badgeTotal, unreadBySession, markRead } = useWorkbenchInbox({ feed: false });
+      const { badgeTotal, unreadBySession, markRead } = useWorkbenchInbox({ feed: false, unreadSessionId: 'ses_x' });
       return (
         <span data-testid="fallback">
           {badgeTotal}:{unreadBySession.ses_x ?? 0}:{typeof markRead}

@@ -301,7 +301,7 @@ export interface ChatHeaderBarProps {
 
 // Exported for the read-only regression test (ChatArchivedReadOnly.test.tsx),
 // which renders the header alone rather than mounting the whole page.
-export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onResetConversation, titleFieldRef }) => {
+export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defaultAgentName, onPatch, onBack, showPageMode, showPageBusy, onToggleShowPage, onPrepareShowPageLaunch, onShowPageVisibilityChange, onShareOpenChange, annotation, onAnnotateOpenChange, readOnlyReason, writable = readOnlyReason === null, showPageAccess = null, canOpenShowPage = true, canManageShowPage = true, canReadShowPageDetail = writable, canManageInstance = false, canPinToDock = false, sessionActions, onOpenFind, onOpenRestorePoints, onOpenContextRewrite, onResetConversation, titleFieldRef }: ChatHeaderBarProps) {
   const { t } = useTranslation();
   // A Bot's conversation (docs/plans/bots.md D5) shows the Bot — avatar and display
   // name, on a phone also the switch to the other Bots (BotConversationTitle) — in
@@ -560,7 +560,7 @@ export const ChatHeaderBar: React.FC<ChatHeaderBarProps> = ({ session, agents, d
     </div>
   );
   return windowChrome ? createPortal(header, windowChrome) : header;
-};
+});
 
 interface TitleFieldProps {
   title: string | null;

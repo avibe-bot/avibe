@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Activity, ArrowRight, Bot, ChevronDown, ChevronRight, Clock, Eye, Image as ImageIcon, Loader2, MapPin, MessageSquareQuote, Terminal, Undo2, X } from 'lucide-react';
@@ -319,12 +319,12 @@ const ActivityRow: React.FC<{
 // click expands an UPWARD popover (req 1) of per-kind rows sorted running-first
 // (req 5), max-height ~340 with internal scroll (req 3). Hidden entirely when
 // the global toggle is off (req 2) or the union is empty (current behavior).
-export const ActivityStrip: React.FC<{
+export const ActivityStrip = memo(function ActivityStrip({ state, sessionId, enabled, inBotConversation }: {
   state: SessionRuntimeState;
   sessionId: string;
   enabled: boolean;
   inBotConversation: boolean;
-}> = ({ state, sessionId, enabled, inBotConversation }) => {
+}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
@@ -440,7 +440,7 @@ export const ActivityStrip: React.FC<{
       </div>
     </div>
   );
-};
+});
 
 /** Opens Models from the queue strip, for those who manage the instance; nothing for anyone else,
  *  whose failure notice already says who can fix it. */
@@ -466,7 +466,7 @@ const QueueOpenModels: React.FC = () => {
 
 /** Sends the server has not placed yet (usePendingSends' "undecided"): a quiet line by the composer,
  *  so the message is visibly on its way without being drawn in a place it may not end up in. */
-export const PendingSendLine: React.FC<{ rows: WorkbenchMessage[] }> = ({ rows }) => {
+export const PendingSendLine = memo(function PendingSendLine({ rows }: { rows: WorkbenchMessage[] }) {
   const { t } = useTranslation();
   if (rows.length === 0) return null;
   return (
@@ -482,12 +482,12 @@ export const PendingSendLine: React.FC<{ rows: WorkbenchMessage[] }> = ({ rows }
       </div>
     </div>
   );
-};
+});
 
 /** Hold reasons that mean "no model to run on" (modules/agents/model_hub.py), not a failed start. */
 const NO_MODEL_RETRY_REASONS: ReadonlySet<string> = new Set(['model_supply_refusal', 'model_hub_disabled']);
 
-export const QueueStrip: React.FC<{
+export const QueueStrip = memo(function QueueStrip({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, rows = queue }: {
   queue: WorkbenchMessage[];
   onRemove: (id: string) => void;
   onRecall: (item: WorkbenchMessage) => void;
@@ -504,7 +504,7 @@ export const QueueStrip: React.FC<{
    *  with "Hide details" on, docs/plans/bots.md D5). Send now keeps reading the
    *  whole `queue`: it promotes the real head, which may be a hidden row. */
   rows?: WorkbenchMessage[];
-}> = ({ queue, onRemove, onRecall, onSendNow, sendingNow = false, botName = null, pendingIds = NO_PENDING_ROWS, rows = queue }) => {
+}) {
   const { t } = useTranslation();
   if (rows.length === 0 || queue.length === 0) return null;
   const held = rows.filter((item) => item.requires_explicit_retry === true);
@@ -593,4 +593,4 @@ export const QueueStrip: React.FC<{
       </div>
     </div>
   );
-};
+});

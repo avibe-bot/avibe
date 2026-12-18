@@ -1,6 +1,7 @@
-import { createContext, use, useContext, useEffect } from 'react';
+import { createContext, use, useCallback, useContext, useEffect, useLayoutEffect } from 'react';
 
 import type { ProjectDefaultAgent, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from './ApiContext';
+import { useLatestRef } from '../lib/useLatestRef';
 
 // The projects/sessions tree contract and the context handle every consumer
 // reads. `WorkbenchProjectsProvider.tsx` owns the cache, the SSE subscription
@@ -114,6 +115,7 @@ export interface WorkbenchProjectsTree extends WorkbenchProjectsActions {
 
 export const WorkbenchProjectsContext = createContext<WorkbenchProjectsTree | null>(null);
 export const WorkbenchProjectsActionsContext = createContext<WorkbenchProjectsActions | null>(null);
+export const WorkbenchProjectsSnapshotContext = createContext<(() => WorkbenchProjectsTree | null) | null>(null);
 
 /** Read the shared projects/sessions tree.
  *
@@ -146,4 +148,22 @@ export function useWorkbenchProjectsActions(): WorkbenchProjectsActions {
   const fallback = use(WorkbenchProjectsContext);
   if (!fallback) throw new Error('useWorkbenchProjectsActions must be used within a WorkbenchProjectsProvider');
   return fallback;
+}
+
+/** Read the latest projects/sessions tree imperatively without subscribing to
+ *  tree updates or activating the bootstrap.
+ *
+ *  Intended for post-commit snapshot seeding (`ChatPage` route transitions)
+ *  that only inspects whatever the sidebar or Projects page already loaded.
+ *  Falls back cleanly when a test mounts `<WorkbenchProjectsContext.Provider>`
+ *  directly without `<WorkbenchProjectsProvider>`. */
+export function useWorkbenchProjectsSnapshotGetter(): () => WorkbenchProjectsTree | null {
+  const getSnapshot = useContext(WorkbenchProjectsSnapshotContext);
+  const fallback = getSnapshot ? null : use(WorkbenchProjectsContext);
+  const fallbackRef = useLatestRef(fallback);
+  useLayoutEffect(() => {
+    fallbackRef.current = fallback;
+  }, [fallback, fallbackRef]);
+  const getFallback = useCallback(() => fallbackRef.current, [fallbackRef]);
+  return getSnapshot ?? getFallback;
 }

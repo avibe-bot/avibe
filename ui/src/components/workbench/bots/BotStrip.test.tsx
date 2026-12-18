@@ -14,6 +14,21 @@ import { BotHoldProvider } from './BotHold';
 import { BotHoldContext, useBotHold, type HeldBot } from './BotHoldContext';
 import { BotStrip } from './BotStrip';
 
+const avatarSlotRenderCounts = vi.hoisted(() => new Map<string, number>());
+
+vi.mock('../../ui/bot-avatar', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../ui/bot-avatar')>();
+  return {
+    ...actual,
+    BotAvatar: (props: React.ComponentProps<typeof actual.BotAvatar>) => {
+      if (props.size === 40) {
+        avatarSlotRenderCounts.set(props.name, (avatarSlotRenderCounts.get(props.name) ?? 0) + 1);
+      }
+      return actual.BotAvatar(props);
+    },
+  };
+});
+
 const api = vi.hoisted(() => ({
   removeBot: vi.fn(),
   listInbox: vi.fn(),
@@ -87,6 +102,7 @@ const renderStrip = (value: BotsState) => render(
 describe('BotStrip', () => {
   afterEach(() => {
     cleanup();
+    avatarSlotRenderCounts.clear();
     vi.clearAllMocks();
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -536,5 +552,124 @@ describe('BotStrip', () => {
     const interruptedView = renderWithHeld({ handle: 'cso', phase: 'interrupted', progress: 1, pointer: 'mouse' });
     const interruptedButton = interruptedView.container.querySelector<HTMLButtonElement>('[data-bot-hold-anchor="cso"]')!;
     expect(interruptedButton.querySelector('.voice-avatar-breathe-halo')).toBeNull();
+  });
+
+  it('skips BotStrip re-renders on unchanged parent updates and isolates BotSlots from unrelated session & sibling Bot churn', () => {
+    const stableAuthorize = () => null;
+    const stableOpenProfile = vi.fn();
+    const stableHoldOrder = () => () => undefined;
+    const stableAfterWrite = vi.fn().mockResolvedValue(undefined);
+    const stableSetHideDetails = vi.fn().mockResolvedValue(true);
+    const stableCloseProfile = vi.fn();
+    const stableBotForSession = (sessionId: string | null | undefined) => bots.find((each) => each.session_id === sessionId);
+    const stableBotForAgent = (name: string | null | undefined) => bots.find((each) => each.agent_name === name);
+    const stableBotForHandle = (handle: string | null | undefined) => bots.find((each) => each.handle === handle);
+    const stableDisplayName = vi.fn((each: Bot) => each.display_name || 'Vibey');
+
+    const makeStableBotsState = (statusBySession: BotsState['statusBySession']): BotsState => ({
+      enabled: true,
+      canManage: true,
+      bots,
+      loaded: true,
+      listed: true,
+      mainBot: bots[0],
+      limit: { count: 1, max: 5 },
+      atLimit: false,
+      statusBySession,
+      botForSession: stableBotForSession,
+      botForAgent: stableBotForAgent,
+      botForHandle: stableBotForHandle,
+      displayName: stableDisplayName,
+      afterWrite: stableAfterWrite,
+      holdOrder: stableHoldOrder,
+      setHideDetails: stableSetHideDetails,
+      openProfile: stableOpenProfile,
+      profileRequest: null,
+      closeProfile: stableCloseProfile,
+    });
+
+    const unsavedValue = { setRegistration: () => {}, authorizeRouteAction: stableAuthorize };
+
+    const SidebarLikeParent = ({
+      unreadBySession,
+      parentTick,
+    }: {
+      unreadBySession: Record<string, number>;
+      parentTick: number;
+    }) => (
+      <div data-parent-tick={parentTick}>
+        <BotStrip unreadBySession={unreadBySession} />
+      </div>
+    );
+
+    const Harness = ({
+      botsState,
+      unreadBySession,
+      parentTick,
+    }: {
+      botsState: BotsState;
+      unreadBySession: Record<string, number>;
+      parentTick: number;
+    }) => (
+      <UnsavedChangesContext.Provider value={unsavedValue}>
+        <BotsContext.Provider value={botsState}>
+          <MemoryRouter>
+            <SidebarLikeParent unreadBySession={unreadBySession} parentTick={parentTick} />
+          </MemoryRouter>
+        </BotsContext.Provider>
+      </UnsavedChangesContext.Provider>
+    );
+
+    const initialBotsState = makeStableBotsState({ ses_main: 'idle', ses_cso: 'idle' });
+    const initialUnread = { ses_main: 0, ses_cso: 0 };
+    const { rerender } = render(
+      <Harness botsState={initialBotsState} unreadBySession={initialUnread} parentTick={0} />,
+    );
+
+    const stripDisplayNameCallsAfterMount = stableDisplayName.mock.calls.length;
+    const mainAfterMount = avatarSlotRenderCounts.get('Vibey') ?? 0;
+    const csoAfterMount = avatarSlotRenderCounts.get('Security lead') ?? 0;
+    expect(stripDisplayNameCallsAfterMount).toBeGreaterThan(0);
+    expect(mainAfterMount).toBeGreaterThan(0);
+    expect(csoAfterMount).toBeGreaterThan(0);
+
+    // 1. Parent re-renders with the SAME unreadBySession reference (e.g. sidebar project expand):
+    //    BotStrip itself does ZERO renders (displayName not called), and ZERO BotSlots re-render.
+    rerender(<Harness botsState={initialBotsState} unreadBySession={initialUnread} parentTick={1} />);
+    expect(stableDisplayName.mock.calls.length).toBe(stripDisplayNameCallsAfterMount);
+    expect(avatarSlotRenderCounts.get('Vibey')).toBe(mainAfterMount);
+    expect(avatarSlotRenderCounts.get('Security lead')).toBe(csoAfterMount);
+
+    // 2. Unread updates ONLY for an unrelated ordinary session (ses_unrelated):
+    //    BotStrip re-renders once to read the new map, passes identical props -> ZERO BotSlots re-render!
+    rerender(
+      <Harness
+        botsState={initialBotsState}
+        unreadBySession={{ ses_main: 0, ses_cso: 0, ses_unrelated: 3 }}
+        parentTick={2}
+      />,
+    );
+    expect(stableDisplayName.mock.calls.length).toBeGreaterThan(stripDisplayNameCallsAfterMount);
+    expect(avatarSlotRenderCounts.get('Vibey')).toBe(mainAfterMount);
+    expect(avatarSlotRenderCounts.get('Security lead')).toBe(csoAfterMount);
+
+    // 3. Unread updates ONLY for Bot A (ses_main: 0 -> 2):
+    //    ONLY Bot A's slot re-renders (+1); sibling Bot B (Security lead) does ZERO re-renders!
+    const unreadMainUpdated = { ses_main: 2, ses_cso: 0, ses_unrelated: 3 };
+    rerender(
+      <Harness botsState={initialBotsState} unreadBySession={unreadMainUpdated} parentTick={3} />,
+    );
+    expect(avatarSlotRenderCounts.get('Vibey')).toBe(mainAfterMount + 1);
+    expect(avatarSlotRenderCounts.get('Security lead')).toBe(csoAfterMount);
+    expect(screen.getByRole('button', { name: 'bots.slotLabelUnread:{"name":"Vibey","count":2}' })).toBeTruthy();
+
+    // 4. statusBySession flips ONLY for Bot A (ses_main: idle -> running):
+    //    ONLY Bot A's slot re-renders (+1); sibling Bot B does ZERO re-renders!
+    const runningMainState = makeStableBotsState({ ses_main: 'running', ses_cso: 'idle' });
+    rerender(
+      <Harness botsState={runningMainState} unreadBySession={unreadMainUpdated} parentTick={4} />,
+    );
+    expect(avatarSlotRenderCounts.get('Vibey')).toBe(mainAfterMount + 2);
+    expect(avatarSlotRenderCounts.get('Security lead')).toBe(csoAfterMount);
   });
 });

@@ -176,23 +176,23 @@ function createTrackedInboxRenderPass(
   };
 }
 
-interface TrackedInboxReader {
-  store: WorkbenchInboxTrackedStore;
-  subscribe: (onStoreChange: () => void) => () => void;
-  getVersion: () => number;
-  commitRender: (pass: TrackedInboxRenderPass) => void;
-}
-
-const NOOP_SUBSCRIBE = () => () => undefined;
-const ZERO_VERSION = () => 0;
-
 function hasTrackedInboxDiff(
   fromSnapshot: InboxState,
   toSnapshot: InboxState,
   keys: ReadonlySet<PropertyKey>,
+  unreadSessionId?: string | null,
 ): boolean {
   if (Object.is(fromSnapshot, toSnapshot)) return false;
   for (const key of keys) {
+    if (key === 'unreadBySession') {
+      if (unreadSessionId === null) continue;
+      if (unreadSessionId !== undefined) {
+        if ((fromSnapshot.unreadBySession[unreadSessionId] ?? 0) !== (toSnapshot.unreadBySession[unreadSessionId] ?? 0)) {
+          return true;
+        }
+        continue;
+      }
+    }
     if (!Object.is(Reflect.get(fromSnapshot, key), Reflect.get(toSnapshot, key))) {
       return true;
     }
@@ -200,9 +200,20 @@ function hasTrackedInboxDiff(
   return false;
 }
 
+interface TrackedInboxReader {
+  store: WorkbenchInboxTrackedStore;
+  subscribe: (onStoreChange: () => void) => () => void;
+  getVersion: () => number;
+  commitRender: (pass: TrackedInboxRenderPass, unreadSessionId?: string | null) => void;
+}
+
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ZERO_VERSION = () => 0;
+
 function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInboxReader {
   let committedSnapshot = store.getSnapshot();
   let committedKeys: ReadonlySet<PropertyKey> = new Set();
+  let committedUnreadSessionId: string | null | undefined = undefined;
   let lastChecked = committedSnapshot;
   let version = 0;
   let notifyStoreChange: (() => void) | null = null;
@@ -211,7 +222,7 @@ function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInb
     const latest = store.getSnapshot();
     if (!Object.is(lastChecked, latest)) {
       lastChecked = latest;
-      if (hasTrackedInboxDiff(committedSnapshot, latest, committedKeys)) {
+      if (hasTrackedInboxDiff(committedSnapshot, latest, committedKeys, committedUnreadSessionId)) {
         version += 1;
       }
     }
@@ -232,13 +243,14 @@ function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInb
     };
   };
 
-  const commitRender = (pass: TrackedInboxRenderPass): void => {
+  const commitRender = (pass: TrackedInboxRenderPass, unreadSessionId?: string | null): void => {
     const { snapshot, accessed } = pass.finish();
     committedSnapshot = snapshot;
     committedKeys = accessed;
+    committedUnreadSessionId = unreadSessionId;
     const latest = store.getSnapshot();
     lastChecked = latest;
-    if (hasTrackedInboxDiff(snapshot, latest, accessed)) {
+    if (hasTrackedInboxDiff(snapshot, latest, accessed, unreadSessionId)) {
       version += 1;
       notifyStoreChange?.();
     }
@@ -250,6 +262,7 @@ function createTrackedInboxReader(store: WorkbenchInboxTrackedStore): TrackedInb
 function useTrackedInboxStore(
   store: WorkbenchInboxTrackedStore | null,
   actions: WorkbenchInboxActions | undefined,
+  unreadSessionId?: string | null,
 ): InboxState | null {
   const [reader, setReader] = useState<TrackedInboxReader | null>(() =>
     store ? createTrackedInboxReader(store) : null,
@@ -276,10 +289,18 @@ function useTrackedInboxStore(
 
   useLayoutEffect(() => {
     if (!activeReader || !renderPass) return;
-    activeReader.commitRender(renderPass);
+    activeReader.commitRender(renderPass, unreadSessionId);
   });
 
   return renderPass ? renderPass.proxy : null;
+}
+
+export interface UseWorkbenchInboxOptions {
+  feed?: boolean;
+  /** When set to a session ID, reading `unreadBySession` subscribes ONLY to
+   *  that session's unread count (ignoring churn in unrelated sessions).
+   *  When set to `null`, reading `unreadBySession` does not subscribe. */
+  unreadSessionId?: string | null;
 }
 
 /** Read the shared Inbox state.
@@ -293,10 +314,10 @@ function useTrackedInboxStore(
  *  Inside `<WorkbenchInboxProvider>`, property reads are tracked so consumers
  *  such as `AppShell` (`{ totalUnread }`) do not re-render on unrelated
  *  `inboxSessions` or per-session unread churn. */
-export const useWorkbenchInbox = (options?: { feed?: boolean }): InboxState => {
+export const useWorkbenchInbox = (options?: UseWorkbenchInboxOptions): InboxState => {
   const store = useContext(WorkbenchInboxStoreContext);
   const actions = useContext(WorkbenchInboxActionsContext);
-  const tracked = useTrackedInboxStore(store, actions);
+  const tracked = useTrackedInboxStore(store, actions, options?.unreadSessionId);
   const fallback = tracked ? undefined : use(WorkbenchInboxContext);
   const feed = options?.feed ?? true;
   const activateFeed = actions?.activateFeed ?? fallback?.activateFeed;

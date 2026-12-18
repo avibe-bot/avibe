@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { actionShortcutMatches, isPlainEscape, useActionShortcuts } from '../../lib/actionShortcuts';
 import { apiFetch } from '../../lib/apiFetch';
@@ -333,13 +333,16 @@ export function useShowPageAnnotation(src: string | null, keepTarget?: string | 
     post({ type: 'avibe:annotation:query' });
   }, [createVoiceHost, post]);
 
-  return {
-    state,
-    setIframe,
-    handleIframeLoad,
-    handleShortcutKeyDown,
-    enable,
-    disable,
-    setMode,
-  };
+  return useMemo(
+    () => ({
+      state,
+      setIframe,
+      handleIframeLoad,
+      handleShortcutKeyDown,
+      enable,
+      disable,
+      setMode,
+    }),
+    [state, setIframe, handleIframeLoad, handleShortcutKeyDown, enable, disable, setMode],
+  );
 }

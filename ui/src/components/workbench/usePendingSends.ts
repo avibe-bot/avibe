@@ -52,6 +52,11 @@ const isUserSteering = (row: WorkbenchMessage) => (
 
 type PendingSend = { message: WorkbenchMessage; principal: string | null; place: PendingSendPlace };
 
+const EMPTY_PENDING_SENDS: PendingSend[] = [];
+const EMPTY_MESSAGES: WorkbenchMessage[] = [];
+const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
 /** A fresh client id for one send. */
 export const newClientMessageId = (): string => (
   globalThis.crypto?.randomUUID?.()
@@ -136,7 +141,7 @@ export function usePendingSends(
   // the Message they become (same client id) is already shown.
   const { messages, queue, steeringIds } = useMemo(() => {
     if (!steeringInTranscript || !liveQueue.some(isUserSteering)) {
-      return { messages: liveMessages, queue: liveQueue, steeringIds: [] as string[] };
+      return { messages: liveMessages, queue: liveQueue, steeringIds: EMPTY_STRING_ARRAY };
     }
     const shownIds = new Set<string>();
     for (const row of liveMessages) shownIds.add(clientMessageIdOf(row) ?? row.id);
@@ -147,33 +152,40 @@ export function usePendingSends(
     return {
       messages: steering.length > 0 ? [...liveMessages, ...steering] : liveMessages,
       queue: liveQueue.filter((row) => !isUserSteering(row)),
-      steeringIds: steering.map((row) => row.id),
+      steeringIds: steering.length > 0 ? steering.map((row) => row.id) : EMPTY_STRING_ARRAY,
     };
   }, [steeringInTranscript, liveMessages, liveQueue]);
-  const confirmed = useMemo(() => {
-    const ids = new Set<string>();
-    for (const row of [...messages, ...queue]) {
+  const shown = useMemo(() => {
+    if (pending.length === 0) return EMPTY_PENDING_SENDS;
+    const confirmed = new Set<string>();
+    for (const row of messages) {
       const clientId = clientMessageIdOf(row);
-      if (clientId) ids.add(clientId);
+      if (clientId) confirmed.add(clientId);
     }
-    return ids;
-  }, [messages, queue]);
-  const shown = useMemo(
-    () => pending.filter((entry) => entry.message.session_id === sessionId && !confirmed.has(entry.message.id)),
-    [pending, sessionId, confirmed],
-  );
+    for (const row of queue) {
+      const clientId = clientMessageIdOf(row);
+      if (clientId) confirmed.add(clientId);
+    }
+    const next = pending.filter(
+      (entry) => entry.message.session_id === sessionId && !confirmed.has(entry.message.id),
+    );
+    return next.length === 0 ? EMPTY_PENDING_SENDS : next;
+  }, [pending, sessionId, messages, queue]);
   const rows = useMemo(() => appendShown(messages, shown, 'transcript'), [messages, shown]);
   // The strip draws `stripRows`; its controls (the head, whether it is fenced, Send now) read the
   // whole queue, steering rows included, which is what the server holds.
   const queueRows = useMemo(() => appendShown(liveQueue, shown, 'queue'), [liveQueue, shown]);
   const stripRows = useMemo(() => appendShown(queue, shown, 'queue'), [queue, shown]);
-  const undecidedRows = useMemo(
-    () => shown.filter((entry) => entry.place === 'undecided').map((entry) => entry.message),
-    [shown],
-  );
+  const undecidedRows = useMemo(() => {
+    if (shown.length === 0) return EMPTY_MESSAGES;
+    const next = shown.filter((entry) => entry.place === 'undecided').map((entry) => entry.message);
+    return next.length === 0 ? EMPTY_MESSAGES : next;
+  }, [shown]);
   // A steer drawn in the transcript is still on its way, so it is drawn as sending too.
   const pendingIds = useMemo(
-    () => new Set([...shown.map((entry) => entry.message.id), ...steeringIds]),
+    () => (shown.length === 0 && steeringIds.length === 0
+      ? EMPTY_STRING_SET
+      : new Set([...shown.map((entry) => entry.message.id), ...steeringIds])),
     [shown, steeringIds],
   );
 

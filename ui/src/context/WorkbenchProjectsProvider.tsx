@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -8,10 +8,12 @@ import type { ProjectDefaultAgent, WorkbenchProject, WorkbenchSession, Workbench
 import {
   WorkbenchProjectsActionsContext,
   WorkbenchProjectsContext,
+  WorkbenchProjectsSnapshotContext,
   type ProjectSessionsState,
   type WorkbenchProjectsActions,
   type WorkbenchProjectsTree,
 } from './WorkbenchProjectsContext';
+import { useLatestRef } from '../lib/useLatestRef';
 import { createdReconcileMinCount } from '../lib/sessionVisibilityEvents';
 import { orderProjectSessions } from '../lib/sessionPinning';
 import { orderProjects } from '../lib/projectOrder';
@@ -2098,9 +2100,17 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     ],
   );
 
+  const valueRef = useLatestRef(value);
+  useLayoutEffect(() => {
+    valueRef.current = value;
+  }, [value, valueRef]);
+  const getSnapshot = useCallback(() => valueRef.current, [valueRef]);
+
   return (
     <WorkbenchProjectsActionsContext.Provider value={actionsValue}>
-      <WorkbenchProjectsContext.Provider value={value}>{children}</WorkbenchProjectsContext.Provider>
+      <WorkbenchProjectsSnapshotContext.Provider value={getSnapshot}>
+        <WorkbenchProjectsContext.Provider value={value}>{children}</WorkbenchProjectsContext.Provider>
+      </WorkbenchProjectsSnapshotContext.Provider>
     </WorkbenchProjectsActionsContext.Provider>
   );
 };
