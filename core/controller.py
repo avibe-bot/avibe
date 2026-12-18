@@ -757,6 +757,8 @@ class Controller:
             next_primary = self._derive_primary_platform(new_config)
 
             for platform in removed + rebuilt:
+                if names := getattr(self, "dm_names", None):
+                    await names.stop(platform)
                 self.im_clients.pop(platform, None)
                 self._removed_im_clients[platform] = RemovedPlatformIMClient(platform)
                 await asyncio.to_thread(self.im_client.remove_client, platform)
@@ -827,6 +829,9 @@ class Controller:
         for platform, client in runtime_clients.items():
             client.formatter = self._create_formatter(platform)
         self.primary_platform = self._derive_primary_platform(self.config)
+        from core.dm_names import DMNames
+
+        self.dm_names = DMNames()
         self.im_clients = dict(runtime_clients)
 
         from modules.im.avibe import AvibeBot, AvibeConfig
@@ -1398,6 +1403,8 @@ class Controller:
             except Exception:
                 logger.exception("Failed to report interrupted turns for %s", platform)
         self.scheduled_task_service.notify_transport_ready(platform)
+        if names := getattr(self, "dm_names", None):
+            names.start(platform, self.im_clients.get(platform))
         notify_update_checker = getattr(self.update_checker, "notify_transport_ready", None)
         if callable(notify_update_checker):
             notify_update_checker(platform)
@@ -2653,6 +2660,8 @@ class Controller:
             await drain_activity()
 
         pre_stops = []
+        if names := getattr(self, "dm_names", None):
+            pre_stops.append(names.stop())
         if refresh := getattr(self, "native_inventory_refresh", None):
             pre_stops.append(refresh.stop())
         pre_stops.append(self._stop_model_hub_snapshot_reconciliation())

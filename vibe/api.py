@@ -9072,6 +9072,7 @@ def _scope_settings_payload(settings: ChannelSettings, platform: str) -> dict:
 def _user_settings_payload(settings: UserSettings, platform: str) -> dict:
     return {
         "display_name": settings.display_name,
+        "display_name_custom": settings.display_name_custom,
         "is_admin": settings.is_admin,
         "bound_at": settings.bound_at,
         "enabled": settings.enabled,
@@ -19182,11 +19183,14 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
             # Preserve dm_chat_id from existing user (not editable via UI)
             existing = store.get_user(user_id, platform=platform)
             users[user_id] = UserSettings(
-                display_name=up.get("display_name", ""),
+                display_name=existing.display_name if existing else "",
+                display_name_custom=existing.display_name_custom if existing else False,
                 is_admin=up.get("is_admin", existing.is_admin if existing else False),
                 bound_at=up.get("bound_at", existing.bound_at if existing else ""),
                 enabled=up.get("enabled", existing.enabled if existing else True),
-                show_message_types=scope_settings.normalize_scope_message_types(up.get("show_message_types"), platform),
+                show_message_types=scope_settings.normalize_scope_message_types(
+                    up.get("show_message_types", existing.show_message_types if existing else None), platform,
+                ),
                 custom_cwd=up.get("custom_cwd", existing.custom_cwd if existing else None),
                 routing=(
                     existing.routing if existing and "routing" not in up
@@ -19196,6 +19200,8 @@ def save_users(payload: dict, *, user_context: Any = None) -> dict:
                 pending_bind_menu_hint=existing.pending_bind_menu_hint if existing else False,
                 _agent_name_at_load=up.get("expected_agent_name", _UNSET_AGENT_BINDING),
             )
+            if isinstance(up.get("display_name"), str):
+                users[user_id].edit_display_name(user_id, up["display_name"])
 
         # Merge instead of replace: update existing users and add new ones,
         # but preserve users not included in the payload (e.g. concurrently bound)
@@ -19322,7 +19328,7 @@ def auto_bind_wechat_user(user_id: str) -> dict:
         already_bound = user is not None
         if user is None:
             user = state.users[key] = UserSettings(
-                display_name=user_id, is_admin=not state.has_enabled_admin("wechat"),
+                is_admin=not state.has_enabled_admin("wechat"),
                 bound_at=_now_iso(), custom_cwd=default_cwd,
             )
         is_admin = user.is_admin

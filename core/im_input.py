@@ -16,7 +16,7 @@ from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_
 from modules.im import MessageContext
 from storage import message_deliveries
 from storage.models import scope_settings, scopes
-from storage.settings_service import make_scope_id
+from storage.settings_service import fill_dm_display_name, make_scope_id
 
 
 # Never truncate or rewrite an address into a different, usable reply target.
@@ -139,7 +139,10 @@ def admit_bot_im_input(
         dedupe_key=message_deliveries.native_dedupe_key(envelope.provenance.platform, native_id),
         reuse_existing=True,
     )
-    if address.is_dm and address.platform != "wechat" and admitted.delivery["id"] == delivery_id:
+    if address.is_dm and admitted.delivery["id"] == delivery_id:
+        fill_dm_display_name(conn, address.platform, context.user_id, sender_name)
+        if address.platform == "wechat":
+            return admitted
         # Index the latest admitted DM across threads, not a replay or the newest
         # lexical message id. The immutable origin remains the source of the chat id.
         conn.execute(scopes.update().where(scopes.c.id == address.session_scope).values(
