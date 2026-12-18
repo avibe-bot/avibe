@@ -16793,7 +16793,13 @@ def build_parser():
 
     models_parser = subparsers.add_parser(
         "models",
-        help="Inspect the models Model Hub offers",
+        help="Inspect Model Hub: models, sources, routing, quota, usage and status (read-only)",
+        description=(
+            "Read-only view of Model Hub. 'list' shows the models available to use; 'sources', 'routes', 'tools', "
+            "'quota', 'usage' and 'status' show where they come from, how requests are routed, hosted tool "
+            "settings, subscription quota, token usage and engine status. Nothing here changes settings; "
+            "use the Web UI to change them."
+        ),
         error_help_command="vibe models --help",
     )
     models_subparsers = models_parser.add_subparsers(
@@ -16821,29 +16827,33 @@ def build_parser():
         _add_json_noop(parser)
         return parser
 
-    sources = models_read_parser("sources", "List Model Hub sources and health")
-    sources.add_argument("--source", metavar="ID")
+    sources = models_read_parser("sources", "List Model Hub sources with their health and per-model issues")
+    sources.add_argument("--source", metavar="ID", help="Only this source")
     _add_pagination_args(sources, help_command="vibe models sources --help", limit_default=str(MAX_PAGE_LIMIT))
 
-    routes = models_read_parser("routes", "Show source priority and routing chains")
+    routes = models_read_parser("routes", "Show a backend's source order and per-model routing chains")
     target = routes.add_mutually_exclusive_group()
-    target.add_argument("--agent", metavar="NAME")
-    target.add_argument("--backend", choices=AGENT_BACKENDS, help="Backend (default: vibey)")
-    routes.add_argument("--model", metavar="ID")
+    target.add_argument("--agent", metavar="NAME", help="Agent name (uses that Agent's backend)")
+    target.add_argument(
+        "--backend", choices=AGENT_BACKENDS, help="Backend (default: vibey; antigravity is always direct)",
+    )
+    routes.add_argument("--model", metavar="ID", help="Only this model's chain")
 
-    tools = models_read_parser("tools", "Show hosted tool settings and status")
-    tools.add_argument("--tool", choices=("web_search", "web_fetch", "image_generate"))
+    tools = models_read_parser("tools", "Show web_search, web_fetch and image_generate settings and status")
+    tools.add_argument("--tool", choices=("web_search", "web_fetch", "image_generate"), help="Only this tool")
 
-    quota = models_read_parser("quota", "Show subscription quota")
-    quota.add_argument("--source", metavar="ID")
-    quota.add_argument("--refresh", action="store_true", help="Request a fresh quota reading")
+    quota = models_read_parser("quota", "Show subscription quota windows")
+    quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
+    quota.add_argument(
+        "--refresh", action="store_true", help="Fetch fresh quota from all subscriptions instead of the cached reading",
+    )
 
     usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")
     period = usage.add_mutually_exclusive_group()
-    period.add_argument("--window", action="append", metavar="{24h,7d,30d,60d}")
+    period.add_argument("--window", action="append", metavar="{24h,7d,30d,60d}", help="Preset window instead of --days (default: 30d)")
     period.add_argument("--days", metavar="N", help="Number of days (default: 30)")
 
-    status = models_read_parser("status", "Show engine, runtime and recent events")
+    status = models_read_parser("status", "Show engine and runtime status and recent events")
     status.add_argument("--events-limit", type=int, default=20, help="Recent events (default: 20, maximum: 100)")
 
     model_requests_parser = subparsers.add_parser(
