@@ -116,6 +116,11 @@
 /ios/NotificationService/Info.plist @cyhhao
 /ios/AvibeLiveActivity/Info.plist @cyhhao
 
+# Android release signing and packaging
+/android/scripts/sign_release_apk.sh @cyhhao
+/android/app/build.gradle.kts @cyhhao
+/android/app/src/main/AndroidManifest.xml @cyhhao
+
 # npm publish package
 /npm/ @cyhhao
 

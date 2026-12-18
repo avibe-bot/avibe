@@ -1,0 +1,138 @@
+name: Android release APK
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/android-release.yml'
+      - 'android/scripts/sign_release_apk.sh'
+
+concurrency:
+  group: android-release-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  ANDROID_BUILD_TOOLS: '35.0.0'
+
+jobs:
+  build:
+    name: Build unsigned Android release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require the trusted release ref for manual runs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          if [[ "$RELEASE_REPOSITORY" != avibe-bot/avibe || "$RELEASE_REF" != refs/heads/master ]]; then
+            echo '::error::Dispatch Android release builds from avibe-bot/avibe master.'
+            exit 1
+          fi
+      - name: Require the protected release environment before signing
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          endpoint="repos/$GITHUB_REPOSITORY/environments/android-release"
+          if ! gh api "$endpoint" --jq '.' > "$RUNNER_TEMP/android-release-environment.json"; then
+            echo '::error::Create the protected android-release environment before dispatching this workflow (#5778).'
+            exit 1
+          fi
+          if ! jq -e '
+            .can_admins_bypass == false and
+            .deployment_branch_policy.custom_branch_policies == true and
+            any(.protection_rules[]; .type == "required_reviewers" and
+              [.reviewers[] | select(.type == "User") | .reviewer.login] == ["cyhhao"] and
+              (.reviewers | length) == 1)
+          ' "$RUNNER_TEMP/android-release-environment.json" >/dev/null; then
+            echo '::error::The android-release environment must require cyhhao approval, disable administrator bypass, and use a custom deployment branch policy.'
+            exit 1
+          fi
+          if ! GH_PAGER=cat gh api --paginate "$endpoint/deployment-branch-policies" | jq -es '
+            [.[].branch_policies[] | {name, type}] == [{name:"master", type:"branch"}]
+          ' >/dev/null; then
+            echo '::error::Allow only the master branch in the android-release environment.'
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build release APK without secrets
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" "build-tools;$ANDROID_BUILD_TOOLS"
+          npm ci --prefix ui
+          ./android/gradlew --project-dir android --no-daemon :app:assembleRelease
+          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          "$tools/aapt" dump badging "$apk" | sed -n '1p' | grep -F "package: name='bot.avibe.android' "
+          if "$tools/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo '::error::Expected an unsigned APK from the build job.'
+            exit 1
+          fi
+      - name: Hand the unsigned APK to the signing job
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-release-unsigned
+          path: android/app/build/outputs/apk/release/app-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    name: Sign and verify Android release APK
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Configure required reviewer and master-only deployment rules before use (#5778).
+    environment: android-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: android/scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: android-release-unsigned
+          path: ${{ runner.temp }}/android-unsigned
+      - name: Install Android verification tools
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;$ANDROID_BUILD_TOOLS"'
+      - name: Sign and verify the production package
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_STORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          bash android/scripts/sign_release_apk.sh \
+            "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS" \
+            "$RUNNER_TEMP/android-unsigned/app-release-unsigned.apk" \
+            "$RUNNER_TEMP/android-signed/avibe-android-release.apk"
+      - name: Upload verified release APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: avibe-android-release-${{ github.sha }}
+          path: ${{ runner.temp }}/android-signed/avibe-android-release.apk
+          if-no-files-found: error
+          retention-days: 7
