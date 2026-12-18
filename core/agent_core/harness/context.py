@@ -47,7 +47,7 @@ from core.agent_core.messages import (
     usage_to_dict,
 )
 from core.agent_core.tools.base import ToolSpec
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import hidden_block_ranges, strip_silent_blocks
 
 # --- constants (context.md) -----------------------------------------------------
 
@@ -1099,23 +1099,33 @@ def checkpoint_floor(window: int) -> int:
 def checkpoint_block(reply: str, window: int) -> tuple[str, Optional[str]]:
     """The checkpoint in a checkpoint turn's final reply, and why the reply is not one (None when it is; section 6).
 
-    Judged on what the user would see of it: the product's one silent-block grammar (``strip_silent_blocks``, which
-    delivery uses) removes its ``<silent>`` notes first. The checkpoint is the trimmed text of exactly one block, a
-    ``<checkpoint>`` tag followed by a ``</checkpoint>`` tag with neither tag anywhere else, so its content cannot close
-    it early; text outside the block is ignored. It must reach ``checkpoint_floor(window)`` tokens. Headings are not
-    judged. The one check every checkpoint path applies.
+    A silent note can hide an entire block, but inside a visible checkpoint ``<silent>`` is literal text. Only the
+    checkpoint delimiters are reserved there. The trimmed body must reach ``checkpoint_floor(window)`` tokens.
+    Headings are not judged. The one check every checkpoint path applies.
     """
-    visible = strip_silent_blocks(reply)
-    tags = list(_BLOCK_TAG.finditer(visible))
-    if not tags:
+    opening = _BLOCK_TAG.search(reply)
+    # Skip tags in outer silent notes without losing the source offsets of the visible block.
+    for start, end in hidden_block_ranges(reply):
+        if not opening or opening.start() < start:
+            break
+        if opening.start() < end:
+            opening = _BLOCK_TAG.search(reply, end)
+    if not opening:
         return "", "it has no <checkpoint> block"
-    closing = [bool(tag.group(1)) for tag in tags]
-    malformed = any(tag.group(2).strip() for tag in tags)
-    if closing == [False] and not malformed:
+    malformed = "its <checkpoint> and </checkpoint> tags do not form exactly one block"
+    if opening.group(1) or opening.group(2).strip():
+        return "", malformed
+    closing = _BLOCK_TAG.search(reply, opening.end())
+    if not closing:
         return "", "its <checkpoint> block is not closed"
-    if closing != [False, True] or malformed:
-        return "", "its <checkpoint> and </checkpoint> tags do not form exactly one block"
-    checkpoint = visible[tags[0].end() : tags[1].start()].strip()
+    if not closing.group(1) or closing.group(2).strip():
+        return "", malformed
+    if _BLOCK_TAG.search(reply, closing.end()):
+        # Check for extra visible tags with the body left out, retaining any surrounding Markdown fence.
+        outside = reply[: opening.end()] + "\n" + reply[closing.start() :]
+        if len(_BLOCK_TAG.findall(strip_silent_blocks(outside))) != 2:
+            return "", malformed
+    checkpoint = reply[opening.end() : closing.start()].strip()
     if not checkpoint:
         return "", "its <checkpoint> block is empty"
     size, floor = text_tokens(checkpoint), checkpoint_floor(window)

@@ -1120,6 +1120,7 @@ def _block(body: str) -> str:
         # Narration outside the block, a silent note, and a code fence around it are ignored.
         (f"Here is the checkpoint.\n{_block(_PLAIN)}\nI stop here.", _PLAIN),
         (f"<silent>an aside</silent>\n{_block(_PLAIN)}", _PLAIN),
+        (f"<silent>{_block('hidden')}</silent>\n{_block(_PLAIN)}\n<silent>{_block('hidden')}</silent>", _PLAIN),
         (f"```\n{_block(_PLAIN)}\n```", _PLAIN),
         # The tags in any letter case, with blanks inside the brackets.
         (f"<Checkpoint >\n{_PLAIN}\n< /CHECKPOINT>", _PLAIN),
@@ -1129,10 +1130,18 @@ def test_the_checkpoint_is_the_text_of_the_one_block_in_the_final_reply(reply, c
     assert checkpoint_block(reply, 32_000) == (checkpoint, None)
 
 
+@pytest.mark.parametrize("literal", ["`<silent>`", "`<silent>ok</silent>`", "<silent>", "<silent>ok</silent>"])
+def test_dense_checkpoint_keeps_silent_examples_verbatim(literal):
+    # No blank line: CommonMark sees one HTML block, not inline code spans.
+    body = f"# 6. Now\nRule: return {literal} here.\n{_PLAIN}"
+    assert checkpoint_block(_block(body), 32_000) == (body, None)
+
+
 @pytest.mark.parametrize(
     "reply,problem",
     [
         ("", "it has no <checkpoint> block"),
+        ("<silent>nothing to report</silent>", "it has no <checkpoint> block"),
         # The heading validator's false accept: numbered headings, no checkpoint.
         (_CONTINUATION, "it has no <checkpoint> block"),
         (_HAIKU_REPLY, "it has no <checkpoint> block"),
@@ -1142,6 +1151,8 @@ def test_the_checkpoint_is_the_text_of_the_one_block_in_the_final_reply(reply, c
         (f"<checkpoint>\n{_PLAIN}", "its <checkpoint> block is not closed"),
         (f"{_PLAIN}\n</checkpoint>", "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
         (f"{_block(_PLAIN)}\n{_block(_PLAIN)}", "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
+        (f"{_block(_PLAIN + ' `<silent>`')}\n{_block(_PLAIN)}",
+         "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
         (f"<checkpoint>\n{_block(_PLAIN)}\n</checkpoint>",
          "its <checkpoint> and </checkpoint> tags do not form exactly one block"),
         # The content cannot close the block early: a literal tag inside it is a stray tag.

@@ -312,9 +312,9 @@ applies them:
 - The checkpoint comes only from the turn's **final response**: the one that stops with `stop` and calls no tool
   (only a `tool_use` stop with calls continues the turn). Its text blocks are read; thinking is never read, and text
   in an earlier, tool-calling response of the turn is never used, a checkpoint block written there included. The
-  validator, the same for every checkpoint turn (normal and rolling), judges what the user would see of that text:
-  the product's one silent-block grammar (`core/reply_enhancer.strip_silent_blocks`, which delivery uses) removes its
-  `<silent>` notes first. Then:
+  validator, the same for every checkpoint turn (normal and rolling), applies delivery's silent-block grammar to
+  text outside the checkpoint. A `<silent>` note can hide a whole block. Inside a visible block, `<silent>` and
+  `</silent>` are literal text, with or without backticks.
   - **Exactly one block.** One `<checkpoint>` tag, then one `</checkpoint>` tag (any letter case, blanks allowed
     inside the brackets, no attributes), and neither tag anywhere else in the visible text. A missing closing tag, a
     second block, a nested or stray tag, or a tag with attributes is no block. So the content cannot close the block
