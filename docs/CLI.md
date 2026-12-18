@@ -66,10 +66,10 @@ and one output rule.
 ### Bounded list output
 
 Agent-facing collection commands share one pagination contract: `vibe agent list`,
-`vibe agent models`, `vibe models list`, `vibe runs list`, `vibe session list`,
+`vibe agent models`, `vibe models list`, `vibe models sources`, `vibe runs list`, `vibe session list`,
 `vibe session queue list`, Vault list/find/tags, Show Page list/marks,
 `vibe data query`, `vibe task list`, and `vibe watch list`. They return 20 rows
-by default (`vibe models list --type image` returns 100) and accept `--page` and `--limit`. A page holds at most 100 rows: a
+by default (`vibe models list --type image` and `vibe models sources` return 100) and accept `--page` and `--limit`. A page holds at most 100 rows: a
 larger `--limit` reads 100, and `pagination.limit` reports the limit used. A
 `--limit` or `--page` below 1 is an `invalid_pagination` error. There is no
 unpaginated `--all` bypass. Follow `pagination.next_command` for the next page
@@ -906,7 +906,22 @@ same compact row as `vibe runs list`, for status checks.
 
 ### `vibe models`
 
-The CLI entry point for what Model Hub offers. Today it lists models.
+The read-only CLI view of Model Hub: which models you can use and where they
+come from, how requests are routed, hosted tool settings, subscription quota,
+token usage and engine status. Nothing under `vibe models` changes a setting;
+change settings in the Web UI. Every subcommand needs the `member` role, like
+the matching Web pages, and prints JSON without secrets (credentials, keys and
+raw provider messages are never included).
+
+| Command | Shows |
+| --- | --- |
+| `vibe models list` | The models you can use (chat or image) |
+| `vibe models sources` | Sources, their health, and per-model issues |
+| `vibe models routes` | A backend's source order and routing chains |
+| `vibe models tools` | `web_search`, `x_search`, `web_fetch` and `image_generate` settings and status |
+| `vibe models quota` | Subscription quota windows |
+| `vibe models usage` | Token usage and API-equivalent USD cost |
+| `vibe models status` | Engine and runtime status, and recent events |
 
 ```bash
 vibe models list                       # chat models and their reasoning efforts, for the default (vibey) backend
@@ -931,6 +946,48 @@ filters are `--model` and pagination: `--agent`, `--backend`, and `--provider`
 are chat-only and refused with `--type image`. An image page defaults to 100
 rows instead of 20. Pass a listed `model_id` as `image_generate`'s optional
 `model`; the tool's own description does not list models.
+
+```bash
+vibe models sources                    # every source: state, retry_at, model_count, model_issues
+vibe models sources --source <id>
+vibe models routes                     # the vibey backend (or --backend codex, --agent my-agent, --model <id>)
+vibe models tools --tool image_generate
+vibe models quota                      # cached subscription quota (--source <id> prints one source)
+vibe models quota --refresh            # refresh every subscription first, then print
+vibe models usage --window 7d          # 24h, 7d, 30d or 60d; or --days N; neither: the last 30 days
+vibe models status --events-limit 50   # default 20, at most 100
+```
+
+`sources` prints each source's `state` (`status`, `retry_at`) and `model_count`.
+`model_issues` lists the visible models that have a recorded health state (the
+same state fields, including a cooldown's `retry_at`); models with none are
+omitted, so an empty list means no recorded issue. It is `null` when an older
+Model Hub does not report it.
+`--source` selects one source; the output is paginated (`--page`, `--limit`).
+
+`routes` follows `--backend` (default `vibey`; `opencode`, `claude`, `codex` and
+`antigravity` are also accepted) or `--agent <name>`, which uses that Agent's
+backend. The two cannot be combined. `mode` is `hub` (with `source_order` and one
+`chains` row per model: `current`, each hop's `health`, `runnable`, `recovery`
+and `retry_at`, and any `manual_override`) or `direct`, which has no Model Hub
+chains. Antigravity is always `direct`. `--model` keeps one model's chain.
+
+`tools` prints each tool's `enabled` flag, source and executor order, default
+model, and `status` (`latest_ok`, `refused`, `verified`). `--tool` keeps one.
+
+`quota` prints per-source plan and `windows` (`used_pct`, `window_seconds`,
+`resets_at`). `--refresh` is the same live refresh the Web quota panel runs and
+covers all subscriptions; `--source` only filters what is printed. `pending`
+names sources whose reading is still being fetched.
+
+`usage` prints `totals`, `sources` (with per-model rows) and `services`:
+requests, input, cached-input and output tokens, and `api_cost_usd` (what the
+same tokens would cost at API prices; not a bill). `--window` and `--days` are
+mutually exclusive; without either, `usage` covers the last 30 days.
+
+`status` prints `engine` (state and releases), `runtime` (health of the
+installed engine) and the latest `events`. A failed read reports
+`model_hub_unavailable` instead of a transport error.
 
 ### `vibe model-requests`
 

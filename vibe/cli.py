@@ -1134,6 +1134,10 @@ def cmd_debug_prompt(args) -> int:
 SESSION_SPEED_CHOICES = ("fast", "standard")
 
 
+# Mirrors config.v2_config.MODEL_HUB_HOSTED_TOOLS (a test keeps them equal); that module is too heavy to import at parse time.
+MODEL_HUB_TOOL_NAMES = ("web_search", "x_search", "web_fetch", "image_generate")
+
+
 def _add_pagination_args(parser, *, help_command: str, limit_default: str = str(DEFAULT_PAGE_LIMIT)) -> None:
     parser.add_argument("--page", type=int, help="Page number to return. Defaults to 1.")
     parser.add_argument(
@@ -5732,6 +5736,12 @@ async def _wait_for_run_result(
 
 def cmd_models_list(args):
     from vibe.cli_models import cmd_models_list as _impl
+
+    return _impl(args)
+
+
+def cmd_models_read(args):
+    from vibe.cli_models import cmd_models_read as _impl
 
     return _impl(args)
 
@@ -16787,10 +16797,18 @@ def build_parser():
 
     models_parser = subparsers.add_parser(
         "models",
-        help="Inspect the models Model Hub offers",
+        help="Inspect Model Hub: models, sources, routing, quota, usage and status (read-only)",
+        description=(
+            "Read-only view of Model Hub. 'list' shows the models available to use; 'sources', 'routes', 'tools', "
+            "'quota', 'usage' and 'status' show where they come from, how requests are routed, hosted tool "
+            "settings, subscription quota, token usage and engine status. Nothing here changes settings; "
+            "use the Web UI to change them."
+        ),
         error_help_command="vibe models --help",
     )
-    models_subparsers = models_parser.add_subparsers(dest="models_command", metavar="{list}", required=True)
+    models_subparsers = models_parser.add_subparsers(
+        dest="models_command", metavar="{list,sources,routes,tools,quota,usage,status}", required=True,
+    )
     models_list_parser = models_subparsers.add_parser(
         "list",
         help="List available chat models (default) or image-generation models",
@@ -16807,6 +16825,40 @@ def build_parser():
         limit_default=f"{DEFAULT_PAGE_LIMIT} for chat and {MAX_PAGE_LIMIT} for image",
     )
     _add_json_noop(models_list_parser)
+
+    def models_read_parser(name, help_text):
+        parser = models_subparsers.add_parser(name, help=help_text, error_help_command=f"vibe models {name} --help")
+        _add_json_noop(parser)
+        return parser
+
+    sources = models_read_parser("sources", "List Model Hub sources with their health and per-model issues")
+    sources.add_argument("--source", metavar="ID", help="Only this source")
+    _add_pagination_args(sources, help_command="vibe models sources --help", limit_default=str(MAX_PAGE_LIMIT))
+
+    routes = models_read_parser("routes", "Show a backend's source order and per-model routing chains")
+    target = routes.add_mutually_exclusive_group()
+    target.add_argument("--agent", metavar="NAME", help="Agent name (uses that Agent's backend)")
+    target.add_argument(
+        "--backend", choices=AGENT_BACKENDS, help="Backend (default: vibey; antigravity is always direct)",
+    )
+    routes.add_argument("--model", metavar="ID", help="Only this model's chain")
+
+    tools = models_read_parser("tools", "Show hosted tool (web_search, x_search, web_fetch, image_generate) settings and status")
+    tools.add_argument("--tool", choices=MODEL_HUB_TOOL_NAMES, help="Only this tool")
+
+    quota = models_read_parser("quota", "Show subscription quota windows")
+    quota.add_argument("--source", metavar="ID", help="Only print this source (does not limit --refresh)")
+    quota.add_argument(
+        "--refresh", action="store_true", help="Fetch fresh quota from all subscriptions instead of the cached reading",
+    )
+
+    usage = models_read_parser("usage", "Show token usage and API-equivalent USD cost")
+    period = usage.add_mutually_exclusive_group()
+    period.add_argument("--window", action="append", metavar="{24h,7d,30d,60d}", help="Preset window (without --window or --days: the last 30 days)")
+    period.add_argument("--days", metavar="N", help="Number of days (default: 30)")
+
+    status = models_read_parser("status", "Show engine and runtime status and recent events")
+    status.add_argument("--events-limit", type=int, default=20, help="Recent events (default: 20, maximum: 100)")
 
     model_requests_parser = subparsers.add_parser(
         "model-requests",
@@ -18594,6 +18646,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "show"): "member",
     ("agent", "models"): "member",
     ("models", "list"): "member",
+    ("models", "sources"): "member",
+    ("models", "routes"): "member",
+    ("models", "tools"): "member",
+    ("models", "quota"): "member",
+    ("models", "usage"): "member",
+    ("models", "status"): "member",
     ("agent", "run"): "member",
     ("agent", "create"): "member",
     ("agent", "update"): "member",
@@ -19092,7 +19150,7 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
     if args.command == "models":
         if args.models_command == "list":
             sys.exit(cmd_models_list(args))
-        parser.error("models command is required")
+        sys.exit(cmd_models_read(args))
     if args.command == "model-requests":
         if args.model_requests_command == "list":
             sys.exit(cmd_model_requests_list(args))

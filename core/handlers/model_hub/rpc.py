@@ -78,6 +78,8 @@ async def dispatch_model_hub_rpc(
     payload: dict[str, Any],
 ) -> Any:
     if operation == "list_sources":
+        if payload.get("include_model_health") is True:
+            return await service.read_sources(include_model_health=True)
         return await service.read_sources()
     if operation == "observe_source":
         return await service.observe_source(payload.get("observation"))

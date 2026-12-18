@@ -2,7 +2,7 @@
 name: use-avibe
 slug: use-avibe
 description: Safely inspect and modify local Avibe configuration, routing, runtime settings, watches, scheduled tasks, Avibe Cloud remote access, and operational state. Also use it to report an Avibe bug, send product feedback, or file a feature request from the current conversation.
-version: 0.9.11
+version: 0.9.12
 ---
 
 # Use Avibe
@@ -22,6 +22,7 @@ Typical requests include:
 - create, inspect, run, pause, resume, or remove a scheduled task with `vibe task`
 - run a one-shot Agent job with `vibe agent run`, including async background runs
 - inspect or cancel concrete Agent Run records with `vibe runs`
+- inspect Model Hub read-only with `vibe models` (`list`, `sources`, `routes`, `tools`, `quota`, `usage`, `status`)
 - check or apply Avibe updates (`vibe check-update`, `vibe upgrade`)
 - inspect logs, run doctor, check service status, or explain where Avibe stores state
 - explain why a macOS service lost the Keychain (it runs outside the desktop session or outlived it) and what repairs it, or turn launch at login on or off (`vibe autostart`)

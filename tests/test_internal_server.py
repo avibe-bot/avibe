@@ -688,6 +688,25 @@ def test_model_hub_rpc_uses_controller_owned_service(monkeypatch, env_value):
     controller.model_hub_service.read_sources.assert_awaited_once_with()
 
 
+def test_model_hub_rpc_list_sources_model_health_is_strict_opt_in(monkeypatch):
+    monkeypatch.delenv("VIBE_MODEL_HUB_ENABLED", raising=False)
+    controller = _build_controller_double()
+    controller.model_hub_service = MagicMock()
+    controller.model_hub_service.read_sources = AsyncMock(return_value=[])
+    app = internal_server.create_app(controller)
+
+    async def _go(payload):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            return await client.post("/internal/model-hub", json={"operation": "list_sources", "payload": payload})
+
+    asyncio.run(_go({"include_model_health": "true"}))
+    controller.model_hub_service.read_sources.assert_awaited_once_with()
+    controller.model_hub_service.read_sources.reset_mock()
+    asyncio.run(_go({"include_model_health": True}))
+    controller.model_hub_service.read_sources.assert_awaited_once_with(include_model_health=True)
+
+
 def test_model_hub_rpc_is_stably_disabled_without_touching_service(monkeypatch):
     monkeypatch.setenv("VIBE_MODEL_HUB_ENABLED", "0")
     controller = _build_controller_double()
