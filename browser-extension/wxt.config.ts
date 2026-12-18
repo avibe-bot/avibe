@@ -19,6 +19,12 @@ if ((accountOrigin || manifestRoot || pageOrigin) && (fixtureOrigin || !accountO
 const encryptedFixture = accountOrigin && manifestRoot && pageOrigin ? {
   origin: accountOrigin, roots: { 'avibe-browser-fixture': manifestRoot }, pageOrigin, clientId: 'avibe-browser-fixture',
 } : null;
+const icons = {
+  16: 'icons/avibe-16.png',
+  32: 'icons/avibe-32.png',
+  48: 'icons/avibe-48.png',
+  128: 'icons/avibe-128.png',
+};
 
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
@@ -35,6 +41,8 @@ export default defineConfig({
   manifest: {
     name: 'Avibe',
     description: 'Hand over Chrome tabs to your Avibe Agents.',
+    icons,
+    action: { default_icon: icons },
     minimum_chrome_version: '120',
     incognito: 'not_allowed',
     content_security_policy: { extension_pages: encryptedFixture
