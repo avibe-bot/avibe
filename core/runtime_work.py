@@ -13,6 +13,7 @@ from enum import Enum
 from functools import partial
 from typing import Any, NoReturn, Protocol, TypeVar
 
+from core.read_attribution import track_read_op
 from core.inbox_events import (
     DEFINITIONS_UPDATED_EVENT,
     QUEUE_UPDATED_EVENT,
@@ -712,14 +713,16 @@ class RuntimeWorkSupervisor:
                 try:
                     registration.scan_started_at = self._monotonic()
                     try:
-                        items, has_more = await self.run_sync(
-                            partial(
-                                registration.handler.scan,
-                                limit=min(capacity, self._scan_page_size),
-                                occupied=occupied,
-                                cursor=scan_cursor,
+                        with track_read_op("recovery_reconcile") as span:
+                            items, has_more = await self.run_sync(
+                                partial(
+                                    registration.handler.scan,
+                                    limit=min(capacity, self._scan_page_size),
+                                    occupied=occupied,
+                                    cursor=scan_cursor,
+                                )
                             )
-                        )
+                            span.rows = len(items)
                     finally:
                         registration.scan_started_at = None
                 except Exception:

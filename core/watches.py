@@ -41,6 +41,7 @@ from core.process_isolation import (
     terminate_process_group_by_pgid,
     terminate_process_tree_by_pid,
 )
+from core.read_attribution import track_read_op
 from core.runtime_work import (
     RuntimeWorkHandler,
     RuntimeWorkItem,
@@ -1953,13 +1954,14 @@ class ManagedWatchService:
                     unblocked = ()
                 if self._apply_recovery_unblocked(unblocked):
                     self._runtime_state_dirty = True
-                self.store.maybe_reload()
-                if self.reconcile_watches():
-                    self._runtime_state_dirty = True
-                if self._runtime_state_dirty:
-                    self._write_runtime_state()
-                self._note_store_reconcile_ok()
-                await self._settle_unowned_jobs()
+                with track_read_op("watch_reconcile"):
+                    self.store.maybe_reload()
+                    if self.reconcile_watches():
+                        self._runtime_state_dirty = True
+                    if self._runtime_state_dirty:
+                        self._write_runtime_state()
+                    self._note_store_reconcile_ok()
+                    await self._settle_unowned_jobs()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -2143,6 +2145,8 @@ class ManagedWatchService:
             )
         self._store_reconcile_failures = 0
 
+    # Track the storage phases, never the potentially unbounded waiter itself.
+    @track_read_op("watch_cycle")
     def _watch_store_call(self, watch_id: str, operation: str, callback, *, guarded: bool = False) -> bool:
         """Run a store call for ``watch_id``; ``False`` means "do not proceed".
 

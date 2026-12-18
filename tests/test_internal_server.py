@@ -485,6 +485,16 @@ async def _health_round_trip():
     return resp
 
 
+@pytest.mark.asyncio
+async def test_read_stats_stay_behind_control_ipc_auth():
+    app = internal_server.create_app(_build_controller_double(), instance_id="test", bearer_token="test-token")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        assert (await client.get("/internal/read-stats")).status_code == 401
+        response = await client.get("/internal/read-stats", headers={"Authorization": "Bearer test-token"})
+        assert response.status_code == 200
+        assert "operations" in response.json()
+
+
 def test_health_endpoint(monkeypatch):
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
     resp = asyncio.run(_health_round_trip())

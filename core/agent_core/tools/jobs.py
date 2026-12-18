@@ -270,6 +270,23 @@ def _call_job_id(call: CallInstance) -> str:
     return "job_" + hashlib.sha256(key.encode("ascii")).hexdigest()[:32]
 
 
+# Compare bounded filesystem evidence across the settlement/Watch lookup.
+# Do not retain a page of potentially multi-megabyte metadata dictionaries.
+_JobStamp = dict[str, tuple[int, int, int, int, int]]
+
+
+def _stamp(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@dataclass
+class _Inspection:
+    stamp: _JobStamp
+    size: int
+    meta: dict[str, Any]
+    identity: Optional[PersistedProcessIdentity]
+
+
 @dataclass
 class PrunePass:
     """In-memory observations of one maintenance attempt; never used as deletion evidence."""
@@ -994,7 +1011,7 @@ class LocalJobHost:
                     break
                 if stream.tell() == size:
                     break
-                candidates: list[tuple[int, str]] = []
+                candidates: list[tuple[int, str, _JobStamp]] = []
                 for _ in range(min(max_jobs - examined, _PRUNE_SETTLE_PAGE)):
                     position = stream.tell()
                     if time.monotonic() >= deadline:
@@ -1008,12 +1025,10 @@ class LocalJobHost:
                         continue
                     name = line[:-1].decode("ascii")
                     try:
-                        prunable, _job_bytes = self._inspect_prunable(
-                            name, cutoff, report, live_candidates=live_candidates
-                        )
-                        if prunable:
-                            if settled(self.meta(name)):
-                                candidates.append((position, name))
+                        inspection = self._inspect_prunable(name, cutoff, report, live_candidates=live_candidates)
+                        if inspection is not None:
+                            if settled(inspection.meta):
+                                candidates.append((position, name, inspection.stamp))
                             else:
                                 report.skipped["unsettled"] += 1
                     except (KeyError, FileNotFoundError):
@@ -1024,8 +1039,8 @@ class LocalJobHost:
                         report.skipped["io_error"] += 1
                 # Check Watch ownership *after* durable results, as before, but share the query
                 # for this page instead of scanning Watch definitions separately for each job.
-                owned = unsettled_watches([name for _, name in candidates]) if candidates and unsettled_watches else set()
-                for index, (position, name) in enumerate(candidates):
+                owned = unsettled_watches([name for _, name, _ in candidates]) if candidates and unsettled_watches else set()
+                for index, (position, name, stamp) in enumerate(candidates):
                     if name in owned:
                         report.skipped["watch_owned"] += 1
                         continue
@@ -1035,14 +1050,16 @@ class LocalJobHost:
                         stream.seek(position)  # Resume at the first candidate we didn't finish.
                         break
                     try:
-                        prunable, job_bytes = self._inspect_prunable(
-                            name, cutoff, report, live_candidates=live_candidates
-                        )
-                        if prunable:
-                            shutil.rmtree(self.job_dir(name))
-                            removed.append(name)
-                            report.removed += 1
-                            report.bytes_reclaimed += job_bytes
+                        fresh = self._inspect_prunable(name, cutoff, report, live_candidates=live_candidates)
+                        if fresh is None:
+                            continue
+                        if fresh.stamp != stamp:
+                            report.skipped["young"] += 1
+                            continue
+                        shutil.rmtree(self.job_dir(name))
+                        removed.append(name)
+                        report.removed += 1
+                        report.bytes_reclaimed += fresh.size
                     except (KeyError, FileNotFoundError):
                         report.skipped["vanished"] += 1
                     except (ValueError, NotADirectoryError):
@@ -1058,10 +1075,6 @@ class LocalJobHost:
         report.stop = stop
         return removed
 
-    def _prunable(self, name: str, cutoff: float, report: PrunePass) -> bool:
-        prunable, _ = self._inspect_prunable(name, cutoff, report)
-        return prunable
-
     def _inspect_prunable(
         self,
         name: str,
@@ -1069,23 +1082,24 @@ class LocalJobHost:
         report: PrunePass,
         *,
         live_candidates: Optional[set[str]] = None,
-    ) -> tuple[bool, int]:
+    ) -> _Inspection | None:
         job_dir = self.job_dir(name)
         dir_info = os.lstat(job_dir)
         if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
             report.skipped["unexpected_shape"] += 1
-            return False, 0
+            return None
         resolved = os.path.realpath(job_dir)
         try:
             if os.path.commonpath([self._jobs_dir, resolved]) != self._jobs_dir or resolved == self._jobs_dir:
                 report.skipped["unexpected_shape"] += 1
-                return False, 0
+                return None
         except ValueError:
             report.skipped["unexpected_shape"] += 1
-            return False, 0
+            return None
         if live_candidates and (job_dir in live_candidates or resolved in live_candidates):
             report.skipped["running"] += 1
-            return False, 0
+            return None
+        stamp = {".": _stamp(dir_info)}
         total_bytes = 0
         with os.scandir(job_dir) as entries:
             # Runtime artifacts are a small flat set. Unexpected trees, symlinks, or oversized
@@ -1096,22 +1110,25 @@ class LocalJobHost:
                 info = entry.stat(follow_symlinks=False)
                 if index >= 64 or stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
                     report.skipped["unexpected_shape"] += 1
-                    return False, 0
+                    return None
                 if info.st_mtime > cutoff:
                     report.skipped["young"] += 1
-                    return False, 0
+                    return None
+                stamp[entry.name] = _stamp(info)
                 total_bytes += info.st_size
             if not found:
                 report.skipped["empty"] += 1
-                return False, 0
+                return None
+        meta = self.meta(name)
+        inspection = _Inspection(stamp, total_bytes, meta, self._identity_from_meta(meta))
         # An exited wrapper can still be draining children that hold its pipe.
-        if self._alive(name) or self._orphaned_group_runs(name):
+        if self._alive(name, inspection) or self._orphaned_group_runs(name, inspection):
             report.skipped["running"] += 1
-            return False, 0
-        if self._exit_code(name) is None and _unverified_live_pid(self._path(name, "pid"), self._identity(name)):
+            return None
+        if self._exit_code(name) is None and _unverified_live_pid(self._path(name, "pid"), inspection.identity):
             report.skipped["running"] += 1
-            return False, 0
-        return True, total_bytes
+            return None
+        return inspection
 
     # --- internals --------------------------------------------------------
 
@@ -1125,14 +1142,18 @@ class LocalJobHost:
             return None
 
     def _identity(self, job_id: str) -> Optional[PersistedProcessIdentity]:
-        process = self.meta(job_id).get("process")
+        return self._identity_from_meta(self.meta(job_id))
+
+    @staticmethod
+    def _identity_from_meta(meta: dict[str, Any]) -> Optional[PersistedProcessIdentity]:
+        process = meta.get("process")
         if not isinstance(process, dict) or process.get("pgid") != process.get("pid"):
             return None
         return process_identity_from_payload(
             {key: process.get(key) for key in ("pid", "create_time", "worker_fingerprint")}, process.get("pid")
         )
 
-    def _alive(self, job_id: str) -> bool:
+    def _alive(self, job_id: str, inspection: _Inspection | None = None) -> bool:
         """Whether the job's wrapper still runs: our child, or the process whose argv names this job."""
         child = self._children.get(job_id)
         if child is not None:
@@ -1142,7 +1163,7 @@ class LocalJobHost:
             # also returns None while wait() owns its lock. Check the session leader first;
             # any surviving children still need the separate orphaned-group marker check.
             return _heads_its_tree(job_id, child.pid) is True and child.returncode is None
-        identity = self._identity(job_id)
+        identity = inspection.identity if inspection is not None else self._identity(job_id)
         if identity is None:
             return False
         if _WINDOWS and not windows_job.process_running(identity.pid):
@@ -1155,14 +1176,14 @@ class LocalJobHost:
         job_dir = self.job_dir(job_id)
         return any(argv[i : i + 2] == ["avibe-job", job_dir] for i in range(len(argv) - 1))
 
-    def _orphaned_group_runs(self, job_id: str) -> bool:
+    def _orphaned_group_runs(self, job_id: str, inspection: _Inspection | None = None) -> bool:
         """The wrapper was killed on its own (SIGKILL), but its group still provably runs the job.
 
         Never on Windows: the tree ends with the wrapper's handle to its job object.
         """
         if _WINDOWS:
             return False
-        identity = self._identity(job_id)
+        identity = inspection.identity if inspection is not None else self._identity(job_id)
         return identity is not None and _group_exists(identity.pid) and self._group_carries_marker(identity)
 
     def _group_carries_marker(self, identity: PersistedProcessIdentity) -> bool:

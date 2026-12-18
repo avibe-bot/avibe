@@ -68,6 +68,7 @@ from storage.models import (
     scopes,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
+from core.read_attribution import track_read_op
 from core.watch_protocol import NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
     DEFINITION_AGENT_BINDING_REVISION_KEY,
@@ -2614,6 +2615,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             _defer_run_ids_updated_from_connection(conn, [parent_run_id])
         return str(callback_run_id)
 
+    @track_read_op("scheduler_enqueue")
     def enqueue_definition_run(
         self,
         payload: dict[str, Any],
@@ -2971,6 +2973,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 _defer_run_ids_updated_from_connection(conn, [cleaned_run_id])
             return {"agent_id": canonical_id, "agent_name": canonical_name}
 
+    @track_read_op("session_runs_list")
     def list_runs(
         self,
         *,
@@ -3011,6 +3014,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         ).all()
         return [value for (value,) in rows if value is not None]
 
+    @track_read_op("session_runs_list")
     def list_runs_page(
         self,
         *,
@@ -3334,9 +3338,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             query=query,
             count=True,
         )
-        with self.engine.connect() as conn:
+        with self.engine.connect() as conn, track_read_op("session_runs_count"):
             return int(conn.execute(stmt).scalar_one() or 0)
 
+    @track_read_op("session_runs_count")
     def count_runs_by_status(
         self,
         *,

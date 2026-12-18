@@ -179,6 +179,7 @@ _RETAINED_OWNER_ROUTES = {
     ("PATCH", "/api/devices/connection"),
     ("POST", "/api/remote-access/direct/suspend"),
     ("POST", "/api/remote-access/direct/release"),
+    ("POST", "/api/internal/read-stats"),
     ("POST", "/api/wechat/qr_login/start"),
     ("POST", "/api/wechat/qr_login/poll"),
     ("POST", "/api/users/{user_id}/admin"),
@@ -356,7 +357,8 @@ def test_complete_registered_api_management_inventory():
     # + 2 session handover methods with linked-account and chat access checks.
     # + 5 Owner-only Vault Passkey change routes.
     # + 1 Owner-only live IM account status method.
-    assert len(endpoints) == 478
+    # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
+    assert len(endpoints) == 479
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"

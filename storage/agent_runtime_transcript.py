@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 from sqlalchemy import select, text
 from sqlalchemy.engine import Connection
 
+from core.read_attribution import track_read_op
 from core.agent_core.harness.cache_metrics import valid_record
 from core.agent_core.harness.projection import ProjectionError, _index_results
 from core.agent_core.harness.runtime import RunTranscript, compact_runtime, is_anchor_response
@@ -303,6 +304,11 @@ def read_runtime(conn: Connection, session_id: str) -> tuple[RunTranscript, list
 
     chain = _ancestry(conn, session_id)
     projection = read_projection(conn, chain)
+    return _load_transcript(conn, chain, projection)
+
+
+@track_read_op("transcript_load")
+def _load_transcript(conn: Connection, chain: Chain, projection: CarryProjection) -> tuple[RunTranscript, list[Publication]]:
     checkpoint = _checkpoint(conn, chain, projection=projection)
     if checkpoint is None:
         return replace(compact_runtime(_range(conn, chain, projection=projection)),

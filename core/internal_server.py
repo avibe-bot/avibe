@@ -936,6 +936,12 @@ def create_app(
         from storage.mobile_read_proof import refresh_service_proof
         return {'ready': await asyncio.to_thread(refresh_service_proof)}
 
+    @app.get("/internal/read-stats")
+    def _read_stats() -> dict[str, Any]:
+        from core.read_attribution import requested_read_stats
+
+        return requested_read_stats()
+
     @app.get("/internal/health")
     async def _health() -> dict[str, Any]:
         from vibe.desktop_runtime import desktop_runtime_id
