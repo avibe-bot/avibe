@@ -1,7 +1,7 @@
 import { platformText } from '@/lib/platforms';
 import type { TFunction } from 'i18next';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Bot,
@@ -11,10 +11,13 @@ import {
   Copy,
   KeyRound,
   Loader2,
+  Lock,
   Plus,
   RefreshCw,
   Shield,
   Trash2,
+  User,
+  X,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
@@ -43,6 +46,7 @@ interface UserConfig {
   expected_bot_handle?: string | null;
   bot_available?: boolean;
   display_name: string;
+  display_name_custom?: boolean;
   is_admin: boolean;
   bound_at: string;
   enabled: boolean;
@@ -80,18 +84,215 @@ const hashCode = (s: string) => {
   return Math.abs(h);
 };
 
-const getInitials = (name: string, fallback: string): string => {
-  const trimmed = (name || '').trim();
-  if (!trimmed) return (fallback || '??').slice(0, 2).toUpperCase();
-  const parts = trimmed.split(/\s+/);
-  if (parts.length >= 2) return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-  const onlyAlpha = trimmed.replace(/[^a-zA-Z]/g, '');
-  return (onlyAlpha || trimmed).slice(0, 2).toUpperCase();
+const PLACEHOLDER_DISPLAY_NAMES = new Set(['wechat user']);
+
+const realDisplayName = (displayName: string | null | undefined, userId: string): string | null => {
+  const trimmed = (displayName || '').trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === userId.trim().toLowerCase()) return null;
+  if (PLACEHOLDER_DISPLAY_NAMES.has(lower)) return null;
+  return trimmed;
 };
 
-const displayNameForUser = (u: AggregatedUser): string => {
-  const name = (u.config.display_name || '').trim();
-  return name || u.userId;
+const platformDmFallback = (t: TFunction, platform: string): string => {
+  switch (platform) {
+    case 'slack':
+      return t('userList.dmFallback.slack');
+    case 'wechat':
+      return t('userList.dmFallback.wechat');
+    case 'discord':
+      return t('userList.dmFallback.discord');
+    case 'lark':
+      return t('userList.dmFallback.lark');
+    case 'feishu':
+      return t('userList.dmFallback.feishu');
+    case 'telegram':
+      return t('userList.dmFallback.telegram');
+    default:
+      return t('userList.dmFallback.other', { platform: platformText(t, platform, 'title') });
+  }
+};
+
+const compareStableUnnamed = (a: AggregatedUser, b: AggregatedUser): number => {
+  const aBound = a.config.bound_at || '';
+  const bBound = b.config.bound_at || '';
+  if (aBound && !bBound) return -1;
+  if (!aBound && bBound) return 1;
+  if (aBound !== bBound) return aBound < bBound ? -1 : 1;
+  return a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0;
+};
+
+const getInitials = (name: string): string => {
+  const trimmed = name.trim();
+  const parts = trimmed.split(/\s+/);
+  if (parts.length >= 2) {
+    const first = [...parts[0]][0] || '';
+    const last = [...parts[parts.length - 1]][0] || '';
+    return (first + last).toUpperCase();
+  }
+  const onlyAlpha = trimmed.replace(/[^a-zA-Z]/g, '');
+  return [...(onlyAlpha || trimmed)].slice(0, 2).join('').toUpperCase();
+};
+
+const displayNameForUser = (
+  u: AggregatedUser,
+  t: TFunction,
+  unnamedOrdinalByKey: ReadonlyMap<string, number>,
+): string => {
+  const real = realDisplayName(u.config.display_name, u.userId);
+  if (real) return real;
+  const fallback = platformDmFallback(t, u.platform);
+  const ordinal = unnamedOrdinalByKey.get(u.key);
+  return ordinal !== undefined ? t('userList.dmFallback.indexed', { label: fallback, index: ordinal }) : fallback;
+};
+
+interface RemarkFieldProps {
+  realName: string | null;
+  rawDisplayName: string;
+  isCustom: boolean;
+  fallbackTitle: string;
+  disabled: boolean;
+  onSave: (nextDisplayName: string) => void;
+}
+
+const RemarkField: React.FC<RemarkFieldProps> = ({
+  realName,
+  rawDisplayName,
+  isCustom,
+  fallbackTitle,
+  disabled,
+  onSave,
+}) => {
+  const { t } = useTranslation();
+  const inputId = useId();
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const skipNextBlurRef = useRef(false);
+  const lastSubmittedRef = useRef<string | null>(null);
+
+  const savedValue = isCustom ? (rawDisplayName || '').trim() : '';
+  const [draft, setDraft] = useState(savedValue);
+  const [prevSaved, setPrevSaved] = useState(savedValue);
+  if (prevSaved !== savedValue) {
+    setPrevSaved(savedValue);
+    setDraft(savedValue);
+  }
+
+  const placeholder = !isCustom && realName ? realName : fallbackTitle;
+
+  const commit = (rawValue: string) => {
+    if (disabled) return;
+    const trimmed = rawValue.trim();
+    if (trimmed === savedValue) {
+      if (rawValue !== savedValue) setDraft(savedValue);
+      return;
+    }
+    if (lastSubmittedRef.current === trimmed) return;
+    lastSubmittedRef.current = trimmed;
+    onSave(trimmed);
+  };
+
+  const handleClearOrReset = () => {
+    if (disabled) return;
+    lastSubmittedRef.current = null;
+    setDraft('');
+    if (isCustom) {
+      lastSubmittedRef.current = '';
+      onSave('');
+    }
+  };
+
+  return (
+    <div className="border-t border-border/60 px-5 py-3.5">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
+        <div className="min-w-0 flex-1">
+          <label
+            htmlFor={inputId}
+            className="block text-scope-row font-medium text-foreground"
+          >
+            {t('userList.remarkLabel')}
+          </label>
+          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-scope-body leading-snug text-muted">
+            {disabled ? (
+              <span className="inline-flex items-center gap-1">
+                <Lock size={12} className="shrink-0" />
+                {t('userList.remarkOwnerOnly')}
+              </span>
+            ) : isCustom ? (
+              <>
+                <span className="text-mint-ink">{t('userList.remarkHintCustom')}</span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={handleClearOrReset}
+                  className="text-muted underline decoration-border-strong underline-offset-2 transition-colors hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {t('userList.remarkReset')}
+                </button>
+              </>
+            ) : realName ? (
+              <span>{t('userList.remarkHintPlatform')}</span>
+            ) : (
+              <span>{t('userList.remarkHintFallback', { fallback: fallbackTitle })}</span>
+            )}
+          </div>
+        </div>
+        <div className="relative w-full shrink-0 sm:w-[280px] md:w-[320px]">
+          <Input
+            ref={inputRef}
+            id={inputId}
+            type="text"
+            value={draft}
+            disabled={disabled}
+            placeholder={placeholder}
+            aria-label={t('userList.remarkLabel')}
+            onChange={(e) => {
+              lastSubmittedRef.current = null;
+              setDraft(e.target.value);
+            }}
+            onBlur={() => {
+              if (skipNextBlurRef.current) {
+                skipNextBlurRef.current = false;
+                return;
+              }
+              commit(draft);
+            }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commit(draft);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                skipNextBlurRef.current = true;
+                lastSubmittedRef.current = null;
+                setDraft(savedValue);
+                inputRef.current?.blur();
+              }
+            }}
+            className={clsx(
+              'h-8 text-scope-body',
+              !disabled && draft.length > 0 && 'pr-8',
+              disabled && 'cursor-default opacity-60',
+            )}
+          />
+          {!disabled && draft.length > 0 && (
+            <button
+              type="button"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleClearOrReset}
+              aria-label={t('userList.remarkClear')}
+              title={t('userList.remarkClear')}
+              className="absolute right-1.5 top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-md text-muted transition-colors hover:bg-wash hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 };
 
 const formatExpiry = (expiresAt: string | null): string => {
@@ -465,6 +666,9 @@ export const UserList: React.FC = () => {
   const [refreshTrigger, setRefreshTrigger] = useState(0);
   const userSaveVersionRef = useRef<Record<string, number>>({});
   const routeSaveVersionRef = useRef<Record<string, number>>({});
+  const remarkSaveVersionRef = useRef<Record<string, number>>({});
+  const remarkSavingRef = useRef<Record<string, number>>({});
+  const remarkCommittedBaseRef = useRef<Record<string, { display_name: string; display_name_custom?: boolean }>>({});
 
   const enabledPlatforms = useMemo(() => getEnabledPlatforms(config), [config]);
   const vibeAgents = config.agent_catalog?.agents || [];
@@ -531,6 +735,24 @@ export const UserList: React.FC = () => {
 
   useEffect(() => { loadAllUsers(); }, [enabledPlatforms.join(','), refreshTrigger]);
 
+  // Stable per-platform ordinal for 2+ unnamed users, independent of search/filter.
+  const unnamedOrdinalByKey = useMemo(() => {
+    const ordinals = new Map<string, number>();
+    for (const [platform, users] of Object.entries(usersByPlatform)) {
+      const unnamed: AggregatedUser[] = [];
+      for (const [userId, cfg] of Object.entries(users)) {
+        if (!realDisplayName(cfg.display_name, userId)) {
+          unnamed.push({ key: `${platform}::${userId}`, platform, userId, config: cfg });
+        }
+      }
+      if (unnamed.length >= 2) {
+        unnamed.sort(compareStableUnnamed);
+        unnamed.forEach((u, idx) => ordinals.set(u.key, idx + 1));
+      }
+    }
+    return ordinals;
+  }, [usersByPlatform]);
+
   // Aggregate users
   const aggregated = useMemo<AggregatedUser[]>(() => {
     const flat: AggregatedUser[] = [];
@@ -542,10 +764,10 @@ export const UserList: React.FC = () => {
     return flat.sort(
       (a, b) =>
         Number(b.config.is_admin) - Number(a.config.is_admin) ||
-        displayNameForUser(a).localeCompare(displayNameForUser(b)) ||
+        displayNameForUser(a, t, unnamedOrdinalByKey).localeCompare(displayNameForUser(b, t, unnamedOrdinalByKey)) ||
         a.userId.localeCompare(b.userId)
     );
-  }, [usersByPlatform]);
+  }, [usersByPlatform, t, unnamedOrdinalByKey]);
 
   // Filtered and search-applied list
   const visibleUsers = useMemo(() => {
@@ -553,11 +775,14 @@ export const UserList: React.FC = () => {
     return aggregated.filter((u) => {
       if (!showDisabled && !u.config.enabled) return false;
       if (!q) return true;
-      const name = (u.config.display_name || '').toLowerCase();
+      const real = (realDisplayName(u.config.display_name, u.userId) || '').toLowerCase();
+      const title = displayNameForUser(u, t, unnamedOrdinalByKey).toLowerCase();
+      const fallback = platformDmFallback(t, u.platform).toLowerCase();
+      const platformTitle = platformText(t, u.platform, 'title').toLowerCase();
       const id = u.userId.toLowerCase();
-      return name.includes(q) || id.includes(q);
+      return real.includes(q) || title.includes(q) || fallback.includes(q) || platformTitle.includes(q) || id.includes(q);
     });
-  }, [aggregated, searchQuery, showDisabled]);
+  }, [aggregated, searchQuery, showDisabled, t, unnamedOrdinalByKey]);
 
   // Each edit sends only what it changed on one user; the stored row it gets
   // back replaces the local one unless a newer edit of that user is in flight.
@@ -580,7 +805,13 @@ export const UserList: React.FC = () => {
       const stored = result.settings as UserConfig | undefined;
       if (userSaveVersionRef.current[rowKey] !== version) return;
       if (stored) {
-        setUsersByPlatform((prev) => ({ ...prev, [platform]: { ...(prev[platform] || {}), [userId]: stored } }));
+        setUsersByPlatform((prev) => {
+          const current = prev[platform]?.[userId];
+          const merged = (remarkSavingRef.current[rowKey] || 0) > 0 && current
+            ? { ...stored, display_name: current.display_name, display_name_custom: current.display_name_custom }
+            : stored;
+          return { ...prev, [platform]: { ...(prev[platform] || {}), [userId]: merged } };
+        });
       }
     } catch (err) {
       const isConflict = err instanceof ApiError && (err.status === 409 || err.code === 'settings_conflict');
@@ -602,6 +833,106 @@ export const UserList: React.FC = () => {
     }
     setUsersByPlatform((prev) => ({ ...prev, [platform]: { ...(prev[platform] || {}), [userId]: next } }));
     void persistUser(platform, userId, base, next);
+  };
+
+  const saveRemark = async (platform: string, userId: string, rawRemark: string) => {
+    if (!canManageAccessMembers) return;
+    const base = (usersByPlatform[platform] || {})[userId];
+    if (!base) return;
+    const trimmed = rawRemark.trim();
+    const rowKey = `${platform}::${userId}`;
+    const version = (remarkSaveVersionRef.current[rowKey] || 0) + 1;
+    remarkSaveVersionRef.current[rowKey] = version;
+    const prevInFlight = remarkSavingRef.current[rowKey] || 0;
+    if (prevInFlight === 0) {
+      remarkCommittedBaseRef.current[rowKey] = {
+        display_name: base.display_name,
+        display_name_custom: base.display_name_custom,
+      };
+    }
+    remarkSavingRef.current[rowKey] = prevInFlight + 1;
+
+    setUsersByPlatform((prev) => {
+      const current = prev[platform]?.[userId];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [platform]: {
+          ...(prev[platform] || {}),
+          [userId]: {
+            ...current,
+            display_name: trimmed,
+            display_name_custom: trimmed.length > 0,
+          },
+        },
+      };
+    });
+    setSavingRows((prev) => ({ ...prev, [rowKey]: (prev[rowKey] || 0) + 1 }));
+
+    try {
+      const result = await api.saveUsers(
+        { users: { [userId]: { display_name: trimmed } } },
+        platform,
+      );
+      if (result && (result as { ok?: boolean }).ok === false) {
+        throw new Error('remark_save_failed');
+      }
+      const stored = (result as { users?: Record<string, UserConfig> } | null)?.users?.[userId];
+      if (remarkSaveVersionRef.current[rowKey] !== version) {
+        if (stored) {
+          remarkCommittedBaseRef.current[rowKey] = {
+            display_name: stored.display_name ?? '',
+            display_name_custom: stored.display_name_custom,
+          };
+        }
+        return;
+      }
+      delete remarkCommittedBaseRef.current[rowKey];
+      if (stored) {
+        setUsersByPlatform((prev) => {
+          const current = prev[platform]?.[userId];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [platform]: {
+              ...(prev[platform] || {}),
+              [userId]: {
+                ...current,
+                display_name: stored.display_name ?? '',
+                display_name_custom: stored.display_name_custom,
+              },
+            },
+          };
+        });
+      }
+    } catch {
+      showToast(t('userList.remarkSaveFailed'), 'error');
+      if (remarkSaveVersionRef.current[rowKey] === version) {
+        const rollback = remarkCommittedBaseRef.current[rowKey] ?? {
+          display_name: base.display_name,
+          display_name_custom: base.display_name_custom,
+        };
+        delete remarkCommittedBaseRef.current[rowKey];
+        setUsersByPlatform((prev) => {
+          const current = prev[platform]?.[userId];
+          if (!current) return prev;
+          return {
+            ...prev,
+            [platform]: {
+              ...(prev[platform] || {}),
+              [userId]: {
+                ...current,
+                display_name: rollback.display_name,
+                display_name_custom: rollback.display_name_custom,
+              },
+            },
+          };
+        });
+      }
+    } finally {
+      remarkSavingRef.current[rowKey] = Math.max(0, (remarkSavingRef.current[rowKey] || 1) - 1);
+      setSavingRows((prev) => ({ ...prev, [rowKey]: Math.max(0, (prev[rowKey] || 1) - 1) }));
+    }
   };
 
   const handleToggleAdmin = async (platform: string, userId: string, isAdmin: boolean) => {
@@ -731,10 +1062,15 @@ export const UserList: React.FC = () => {
             visibleUsers.map((u) => {
               const expanded = expandedKey === u.key;
               const userConfig = u.config;
-              const isBot = !userConfig.is_admin && (userConfig.display_name || u.userId).toLowerCase().includes('bot');
+              const realName = realDisplayName(userConfig.display_name, u.userId);
+              const isBot = !userConfig.is_admin && Boolean(realName && realName.toLowerCase().includes('bot'));
               const tone = AVATAR_TONES[hashCode(u.userId) % AVATAR_TONES.length];
-              const initials = getInitials(userConfig.display_name, u.userId);
-              const displayName = displayNameForUser(u);
+              const displayName = displayNameForUser(u, t, unnamedOrdinalByKey);
+              const baseFallback = platformDmFallback(t, u.platform);
+              const ordinal = unnamedOrdinalByKey.get(u.key);
+              const fallbackTitle = ordinal !== undefined
+                ? t('userList.dmFallback.indexed', { label: baseFallback, index: ordinal })
+                : baseFallback;
               const botHandle = userConfig.routing.bot_handle ?? null;
               const metaPrefix = userConfig.enabled
                 ? (botHandle ? '' : scopeRouteSummary(userConfig.routing, agentByName, defaultAgentName, t, knownEffortMenusByBackend))
@@ -789,8 +1125,10 @@ export const UserList: React.FC = () => {
                       >
                         {isBot ? (
                           <Bot size={17} className="text-muted" />
+                        ) : realName ? (
+                          <span className={tone.textCls}>{getInitials(realName)}</span>
                         ) : (
-                          <span className={tone.textCls}>{initials}</span>
+                          <User size={17} strokeWidth={2} className={tone.textCls} aria-hidden="true" />
                         )}
                       </span>
                       <span
@@ -864,36 +1202,46 @@ export const UserList: React.FC = () => {
                     )}
                   </div>
 
-                  {/* Expanded body — RoutingConfigPanel shared with /groups, no @mention toggle (ui/design: settings/direct-messages/expanded) */}
+                  {/* Expanded body — Remark field + RoutingConfigPanel shared with /groups, no @mention toggle (ui/design: settings/direct-messages/expanded) */}
                   {expanded && (
-                    <RoutingConfigPanel
-                      value={userConfig}
-                      onChange={(patch) => updateRow(patch)}
-                      onBrowseDirectory={() => setBrowsingCwdFor(u.key)}
-                      globalConfig={config}
-                      vibeAgents={vibeAgents}
-                      defaultAgentName={defaultAgentName}
-                      availableMessageTypes={availableMessageTypes(u.platform)}
-                      showRequireMention={false}
-                      scopeKind="user"
-                      dmUser={{ name: displayName, isAdmin: userConfig.is_admin }}
-                      saving={saving}
-                      routeNotice={newSessionRows[u.key] ? t('channelList.newSessionHint') : null}
-                      footerActions={
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="xs"
-                          disabled={!canManageAccessMembers}
-                          onClick={() => handleRemoveUser(u.platform, u.userId)}
-                          title={t('userList.removeUser')}
-                          className="text-muted hover:border-destructive/40 hover:text-destructive-ink"
-                        >
-                          <Trash2 size={12} />
-                          {t('userList.removeUser')}
-                        </Button>
-                      }
-                    />
+                    <>
+                      <RemarkField
+                        realName={realName}
+                        rawDisplayName={userConfig.display_name || ''}
+                        isCustom={Boolean(userConfig.display_name_custom)}
+                        fallbackTitle={fallbackTitle}
+                        disabled={!canManageAccessMembers}
+                        onSave={(nextName) => { void saveRemark(u.platform, u.userId, nextName); }}
+                      />
+                      <RoutingConfigPanel
+                        value={userConfig}
+                        onChange={(patch) => updateRow(patch)}
+                        onBrowseDirectory={() => setBrowsingCwdFor(u.key)}
+                        globalConfig={config}
+                        vibeAgents={vibeAgents}
+                        defaultAgentName={defaultAgentName}
+                        availableMessageTypes={availableMessageTypes(u.platform)}
+                        showRequireMention={false}
+                        scopeKind="user"
+                        dmUser={{ name: displayName, isAdmin: userConfig.is_admin }}
+                        saving={saving}
+                        routeNotice={newSessionRows[u.key] ? t('channelList.newSessionHint') : null}
+                        footerActions={
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            disabled={!canManageAccessMembers}
+                            onClick={() => handleRemoveUser(u.platform, u.userId)}
+                            title={t('userList.removeUser')}
+                            className="text-muted hover:border-destructive/40 hover:text-destructive-ink"
+                          >
+                            <Trash2 size={12} />
+                            {t('userList.removeUser')}
+                          </Button>
+                        }
+                      />
+                    </>
                   )}
                 </div>
               );

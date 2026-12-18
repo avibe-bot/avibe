@@ -5943,7 +5943,25 @@
     "adminToggled": "Admin status updated",
     "userRemoved": "User removed",
     "noUsersForSearch": "No users match your search.",
-    "inheritsGlobal": "— inherits global —"
+    "inheritsGlobal": "— inherits global —",
+    "dmFallback": {
+      "slack": "Slack DM",
+      "wechat": "WeChat DM",
+      "discord": "Discord DM",
+      "lark": "Feishu DM",
+      "feishu": "Feishu DM",
+      "telegram": "Telegram DM",
+      "other": "{{platform}} DM",
+      "indexed": "{{label}} · {{index}}"
+    },
+    "remarkLabel": "Remark name",
+    "remarkHintPlatform": "Using platform name",
+    "remarkHintFallback": "No platform name; shows \"{{fallback}}\" when empty",
+    "remarkHintCustom": "Custom",
+    "remarkReset": "Reset",
+    "remarkClear": "Clear remark name",
+    "remarkOwnerOnly": "Only the owner can change this",
+    "remarkSaveFailed": "Failed to save remark name"
   },
   "bindCode": {
     "title": "Bind Codes",
