@@ -1333,7 +1333,7 @@ class Agent:
                             request, route.capabilities, transcript=view.messages, anchor=borrowed_last_anchor(self._rows, view)
                         )
                         movable = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned) is not None
-                        kind = "context_exhausted" if movable else self._cause(view, None)
+                        kind = "context_exhausted" if movable else self._cause(view, plan, refused=True)
                         raise self._exhausted(request, view, plan, kind=kind)
                     retries, started, retry_error = 0, time.monotonic(), None
                     continue
@@ -2359,7 +2359,7 @@ class Agent:
             if ladder.overflows and await self._fit_batch(view, plan, (self._batch_tokens(view, plan) // 2,), floor=True):
                 return True
             if ladder.overflows or not plan.can_fit:
-                kind = self._cause(view, None if ladder.overflows else plan)
+                kind = self._cause(view, plan, refused=bool(ladder.overflows))
                 raise self._exhausted(request, view, plan, kind=kind)
             return False
 
@@ -2405,27 +2405,27 @@ class Agent:
         await self._commit_context(edits)
         return True
 
-    def _cause(self, view: ContextView, measured: Optional[Budget]) -> str:
+    def _cause(self, view: ContextView, measured: Budget, *, refused: bool = False) -> str:
         """What a stop names as too large when nothing more can move out (section 8 d), decided by measurement.
 
-        ``measured`` is the request the stop judged (the minimal request, or the request itself), whose estimate is
-        over its limit: a part of the newest unit is named only when the request without it fits. A request the
-        provider refused (None) fit our estimate, so its excess is unknown: the results are named while the cuts left
-        them above their notes, the step once they are at their notes.
+        At a local limit, name a part of the newest unit only when the request without it fits. For a provider
+        refusal the excess is unknown: use the same route weight as the cut to tell whether results are still
+        above their notes. Once at their notes, the step itself is too large.
         """
         last = view.units[-1] if view.units else None
         if last is None:
             return "context_exhausted"
         if last.lead.kind == "input":
-            if measured is None:
+            if refused:
                 return "context_exhausted"
             without = measured.est - message_tokens(last.lead.message, extra=measured.extra) + measured.output
             return "input_too_large" if without <= measured.input_limit else "context_exhausted"
-        if measured is None:
-            batch = self._newest_batch(view)
-            at_notes = messages_tokens([msg for _, msg in batch]) <= notes_tokens([entry.message for entry, _ in batch])
+        results = self._batch_tokens(view, measured)
+        if refused:
+            originals = [entry.message for entry, _ in self._newest_batch(view)]
+            at_notes = results <= notes_tokens(originals, extra=measured.extra)
             return "step_too_large" if at_notes else "tool_output_too_large"
-        rest = measured.est - self._batch_tokens(view, measured) + measured.output
+        rest = measured.est - results + measured.output
         if rest <= measured.input_limit:
             return "tool_output_too_large"  # the results, even at their notes, are the excess
         if rest - message_tokens(last.lead.message, extra=measured.extra) <= measured.input_limit:

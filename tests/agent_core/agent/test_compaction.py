@@ -1464,6 +1464,16 @@ async def test_a_refused_step_whose_results_are_already_at_their_notes_is_named_
     assert [e.kind for e in events if isinstance(e, AgentError)] == ["step_too_large"]
 
 
+async def test_a_refused_claude_result_cut_to_its_note_names_the_step():
+    # 20 CJK characters cost 30 on this route, not the default 20. The 27-token note really is the floor.
+    model = Model([call("read", "r", path="f"), [OVERFLOW], [OVERFLOW]])
+    agent = make_agent(model, tools=[reader("汉" * 20)], selection=ModelSelection(CLAUDE, SMALL.capabilities))
+    events = await run(agent)
+    result = model.conversation_requests[-1].messages[-1]
+    assert isinstance(result, ToolResultMessage) and result.content == (text(TOOL_TRUNCATED),)
+    assert [e.kind for e in events if isinstance(e, AgentError)] == ["step_too_large"]
+
+
 async def test_the_stop_names_the_tool_output_when_even_its_notes_cannot_fit():
     # 300 results on an 8,000-token route: cut to their notes, they still do not fit beside the step that asked for
     # them. The newest tool output is the cause, not the conversation's length, and the error says so.

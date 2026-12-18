@@ -80,7 +80,7 @@ and estimation error, triggering at 811k. A tool batch can still jump past this 
 
 For request admission, `tokens(x) = ceil((B + extra * (B - N)) / 4)`, with `B` the UTF-8 bytes and `N` the
 code points. `B - N` counts continuation bytes. ASCII stays at four bytes per token. Three-byte characters count
-as one token by default (`extra = 0.5`) and 1.5 on recognized Claude models (`extra = 1.5`). Across seven days of
+as one token by default (`extra = 0.5`) and 1.5 on Claude-named routes, including relays (`extra = 1.5`). Across seven days of
 paired requests the provider-to-local input ratios were 1.44 for Claude, 1.11 for GPT and 1.16 for Gemini. Those
 whole-request ratios inform the relative weights, not a multiplier on English or proof of a particular CJK share.
 A message rounds its text, thinking text, and tool names and JSON arguments together; each image adds 1,600.
@@ -121,9 +121,11 @@ usage(R) = input_tokens + cache_read_tokens + cache_write_tokens + output_tokens
 ```
 
 `transcript` is what the rows put in this request (rehydrated messages aside); `R's transcript` is what they put
-before `R` when its request was built. The anchor holds while (a) the origin is unchanged or the model alone changes
-within a recognized tokenizer family on the same provider and API (versioned Claude Fable/Opus/Sonnet/Haiku,
-GPT-6, or Gemini within one major version), and (b) the transcript up to `R` is the
+before `R` when its request was built. The anchor holds while (a) the origin is unchanged, or only the model changes
+with a matching nonempty Source identity and recognized model IDs on the family's native provider/API. These are
+Claude 5 on `anthropic/anthropic`, GPT-6 on `openai/openai_responses`, and Gemini 3 or 4 within one major on
+`gemini/google`. Custom providers, unknown aliases and missing identities cannot extend usage across models.
+Condition (b) is that the transcript up to `R` is the
 one `R`'s request carried, the content of tool results aside: the messages the rows put before `R` now are the ones
 they put there then, but a tool result's content may differ (its call id, tool name, and error flag the same), and
 `R` follows them. Clearing (§4) and a cut to fit (§3) change only that content, so the anchor survives them and the

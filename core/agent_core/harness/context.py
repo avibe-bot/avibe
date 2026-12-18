@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Collection, Literal, Mapping, Optional, Protocol, Sequence
 
 from core.agent_core.ai._common import endpoint_origin, native_hosted_tools
+from core.agent_core.ai.claude_thinking import is_claude_model
 from core.agent_core.ai.hosted import portable_sizes
 from core.agent_core.ai.transform import SYNTHETIC_TOOL_RESULT
 from core.agent_core.ai.provider import HostedToolRoute, ModelCapabilities, ModelEndpoint, ModelRequest
@@ -604,21 +605,37 @@ def _valid_usage(message: Optional[Message]) -> bool:
     )
 
 
-def _tokenizer_family(model: str) -> Optional[str]:
-    """Recognized model IDs only. A protocol or a shared gateway alone says nothing about tokenization."""
-    if re.fullmatch(r"claude-(?:fable|opus|sonnet|haiku)-[0-9]+(?:[.-][0-9]+)*", model):
-        return "claude"
-    match = re.fullmatch(r"(gpt-6|gemini-[0-9]+)(?:\.[0-9]+)?(?:-[a-z0-9]+)*", model)
-    return match[1] if match else None
+def _tokenizer_family(origin: Origin) -> Optional[str]:
+    """Closed model shapes on their native provider/API only. Unknown aliases must re-estimate."""
+    pair = origin.provider, origin.api
+    if pair == ("anthropic", "anthropic"):
+        if re.fullmatch(r"claude-(?:fable|opus|sonnet|haiku)-5(?:[.-][0-9]{1,2})?(?:-[0-9]{8})?", origin.model):
+            return "claude-5"
+    elif pair == ("openai", "openai_responses"):
+        if re.fullmatch(
+            r"gpt-6(?:\.[0-9]{1,2})?(?:-(?:astra|sol|luna|terra))?(?:-[0-9]{4}-[0-9]{2}-[0-9]{2})?", origin.model
+        ):
+            return "gpt-6"
+    elif pair == ("gemini", "google"):
+        match = re.fullmatch(
+            r"(gemini-[34])(?:\.[0-9]{1,2})?-(?:flash(?:-lite)?|pro|argon|neon|carbon|hydrogen)(?:-preview)?",
+            origin.model,
+        )
+        if match:
+            return match[1]
+    return None
 
 
-def _shares_usage(previous: Origin, current: Origin) -> bool:
+def _shares_usage(response: AssistantMessage, endpoint: ModelEndpoint) -> bool:
+    previous, current = response.origin, endpoint_origin(endpoint)
     if previous == current:
         return True
-    if previous.provider != current.provider or previous.api != current.api:
+    # A vendor label can also belong to a relay. A model change needs the same verified Source,
+    # not just two compatible-looking model names or two legacy rows with missing identities.
+    if not response.source_identity or response.source_identity != endpoint.source_identity:
         return False
-    family = _tokenizer_family(previous.model)
-    return family is not None and family == _tokenizer_family(current.model)
+    family = _tokenizer_family(previous)
+    return family is not None and family == _tokenizer_family(current)
 
 
 def sent_tokens(request: ModelRequest, *, extra: float = 0) -> int:
@@ -697,7 +714,7 @@ def _estimate(request: ModelRequest, transcript: Sequence[Message], anchor: Opti
     result before the response differs, the estimate is at least ``tokens()`` of the request, since what the change
     removed is a local estimate taken from a provider count.
     """
-    if anchor is None or not _shares_usage(anchor.response.origin, endpoint_origin(request.endpoint)):
+    if anchor is None or not _shares_usage(anchor.response, request.endpoint):
         return sent_tokens(request, extra=extra)
     sent = len(anchor.transcript)
     if len(transcript) <= sent or transcript[sent] != anchor.response:
@@ -828,7 +845,8 @@ def budget(
     image_count, image_bytes = (
         request_image_stats(request.messages, image_sizes) if request.supports_images else (0, 0)
     )
-    extra = 1.5 if _tokenizer_family(request.endpoint.model_id) == "claude" else _DEFAULT_EXTRA
+    # Keep Claude's higher text estimate on relays even where sharing billed usage is unsafe.
+    extra = 1.5 if is_claude_model(request.endpoint.model_id) else _DEFAULT_EXTRA
     return Budget(
         window,
         limit,

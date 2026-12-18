@@ -346,7 +346,7 @@ def _anchored_rows(billed: int = 5_000, *, endpoint=ENDPOINT, origin=ORIGIN):
     sent = make_request(context_view(rows.rows).messages, endpoint=endpoint)
     anchored = rows.add(
         "response",
-        AssistantMessage((read,), origin, "tool_use", usage=_usage(billed)),
+        AssistantMessage((read,), origin, "tool_use", usage=_usage(billed), source_identity=endpoint.source_identity),
         payload={"request": request_facts(sent)},
     )
     result = rows.result(read, "y" * 4_000)
@@ -513,23 +513,45 @@ def test_a_stored_request_size_the_transcript_cannot_explain_hides_at_most_its_e
 
 
 @pytest.mark.parametrize(
-    "api,previous,current,keep",
+    "provider,api,previous,current,keep",
     [
-        ("anthropic", "claude-fable-5-2", "claude-opus-5-5", True),
-        ("anthropic", "claude-opus-5-5", "claude-sonnet-5-5", True),
-        ("anthropic", "claude-sonnet-5-5", "claude-fable-5.2", True),
-        ("openai_responses", "gpt-6.2", "gpt-6.3-astra", True),
-        ("google", "gemini-4-argon", "gemini-4-neon", True),
-        ("openai_chat", "glm-5.4", "deepseek-v4-flash", False),
-        ("openai_chat", "claude-opus-5-5", "gpt-6.3-astra", False),
-        ("openai_responses", "gpt-6.3-astra", "gpt-5.6", False),
-        ("openai_responses", "gpt-6.3-astra", "gpt-60", False),
-        ("anthropic", "claude-fable-5-2", "claude-compatible", False),
+        ("anthropic", "anthropic", "claude-fable-5-2", "claude-opus-5-5", True),
+        ("anthropic", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", True),
+        ("anthropic", "anthropic", "claude-sonnet-5-5", "claude-fable-5.2", True),
+        ("openai", "openai_responses", "gpt-6.2", "gpt-6.3-astra", True),
+        ("gemini", "google", "gemini-4-argon", "gemini-4-neon", True),
+        ("gemini", "google", "gemini-3.8-flash", "gemini-3.1-pro", True),
+        ("custom", "openai_chat", "glm-5.4", "deepseek-v4-flash", False),
+        ("anthropic", "anthropic", "claude-opus-5-5", "gpt-6.3-astra", False),
+        ("anthropic", "anthropic", "claude-fable-5-2", "claude-compatible", False),
+        ("anthropic", "anthropic", "claude-opus-3", "claude-sonnet-5-5", False),
+        ("anthropic", "anthropic", "claude-fable-5-2", "claude-opus-6", False),
+        ("custom", "anthropic", "claude-fable-5-2", "claude-opus-5-5", False),
+        ("deepseek", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("minimax", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("endpoint:relay", "anthropic", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("anthropic", "openai_chat", "claude-opus-5-5", "claude-sonnet-5-5", False),
+        ("openai", "openai_chat", "gpt-6.2", "gpt-6.3-astra", False),
+        ("custom", "openai_responses", "gpt-6.2", "gpt-6.3-astra", False),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-5.6", False),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-60", False),
+        ("openai", "openai_responses", "gpt-6.3-astra", "gpt-6-custom", False),
+        ("openai", "openai_responses", "gpt-6-auto", "gpt-6.2", False),
+        ("openai", "openai_responses", "gpt-6.2", "ft:gpt-6.2:org:trial", False),
+        ("openai", "openai_responses", "gpt-6.2-ft-myorg", "gpt-6.3-astra", False),
+        ("gemini", "google", "gemini-3.8-flash", "gemini-4-neon", False),
+        ("gemini", "google", "gemini-3.8-flash", "gemini-5", False),
+        ("gemini", "google", "gemini-4-neon", "gemini-5-pro", False),
+        ("gemini", "google", "gemini-4-neon", "gemini-4-custom", False),
+        ("gemini", "google", "gemini-4-neon", "gemini-4-proxy", False),
+        ("gemini", "google", "gemini-4-latest", "gemini-4-neon", False),
+        ("custom", "google", "gemini-4-argon", "gemini-4-neon", False),
+        ("gemini", "openai_chat", "gemini-4-argon", "gemini-4-neon", False),
     ],
 )
-def test_usage_follows_only_known_tokenizer_families_on_the_same_provider_and_api(api, previous, current, keep):
-    origin = Origin("test-provider", api, previous)
-    endpoint = replace(ENDPOINT, protocol=api, model_id=previous)
+def test_usage_follows_only_known_tokenizer_families_on_the_same_provider_and_api(provider, api, previous, current, keep):
+    origin = Origin(provider, api, previous)
+    endpoint = replace(ENDPOINT, provider=provider, protocol=api, model_id=previous, source_identity="official")
     rows, _, _ = _anchored_rows(endpoint=endpoint, origin=origin)
     switched = make_request(context_view(rows.rows).messages, endpoint=replace(endpoint, model_id=current))
     # Billed usage plus the 1,000-token result and 10-token reply since the anchor, not their entire history.
@@ -539,6 +561,18 @@ def test_usage_follows_only_known_tokenizer_families_on_the_same_provider_and_ap
         other = "openai_chat" if api != "openai_chat" else "openai_responses"
         assert _est(rows, replace(switched, endpoint=replace(switched.endpoint, provider="other"))) == 2_120
         assert _est(rows, replace(switched, endpoint=replace(switched.endpoint, protocol=other))) == 2_120
+        # Even identical provider/API labels can hide a different upstream behind a relay.
+        for identity in ("relay", None):
+            assert _est(rows, replace(switched, endpoint=replace(switched.endpoint, source_identity=identity))) == 2_120
+
+
+def test_legacy_response_without_source_identity_anchors_only_the_exact_origin():
+    origin = Origin("openai", "openai_responses", "gpt-6.2")
+    endpoint = replace(ENDPOINT, provider=origin.provider, protocol=origin.api, model_id=origin.model)
+    rows, _, _ = _anchored_rows(endpoint=endpoint, origin=origin)
+    request = make_request(context_view(rows.rows).messages, endpoint=endpoint)
+    assert _est(rows, request) == 6_010
+    assert _est(rows, replace(request, endpoint=replace(endpoint, model_id="gpt-6.3-astra"))) == 2_120
 
 
 @pytest.mark.parametrize("model,expected", [("claude-sonnet-5-5", 130), ("gpt-6.3-astra", 110), ("gemini-4-neon", 110)])
@@ -553,12 +587,13 @@ def test_unanchored_mixed_request_keeps_the_persisted_baseline(model, expected):
 def test_a_legacy_cjk_prefix_is_not_charged_twice_on_a_claude_switch():
     rows = Rows()
     rows.input("历史" * 2_000)
-    origin = replace(ORIGIN, model="claude-fable-5-2")
-    reply = AssistantMessage((text("好"),), origin, "stop", usage=_usage(6_000))
+    origin = Origin("anthropic", "anthropic", "claude-fable-5-2")
+    reply = AssistantMessage((text("好"),), origin, "stop", usage=_usage(6_000), source_identity="official")
     # An existing response: 12,000 UTF-8 bytes / 4, plus the two-token system prompt.
     rows.add("response", reply, payload={"request": {"tokens": 3_002}})
     rows.input("新增" * 100)
-    request = make_request(context_view(rows.rows).messages, endpoint=replace(ENDPOINT, model_id="claude-opus-5-5"))
+    endpoint = replace(ENDPOINT, model_id="claude-opus-5-5", provider="anthropic", source_identity="official")
+    request = make_request(context_view(rows.rows).messages, endpoint=endpoint)
     assert _est(rows, request) == 6_300
     assert _est(rows, replace(request, system="system" + "a" * 400)) == 6_400
     assert _est(rows, replace(request, endpoint=replace(ENDPOINT, model_id="gpt-6.3"))) == 4_203
