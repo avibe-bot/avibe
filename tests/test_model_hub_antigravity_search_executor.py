@@ -174,26 +174,29 @@ def test_antigravity_claude_model_keeps_its_protocol_and_gets_the_same_own_searc
 
 
 @pytest.mark.parametrize(
-    ("source", "model_id", "native"),
+    ("source", "model_id", "declaration"),
     [
         (_source("src_anth00001", kind="subscription", vendor="anthropic", protocol="anthropic",
-                 models=("claude-opus-5-5", "claude-haiku-4-5")), "claude-opus-5-5", "unsupported"),
+                 models=("claude-opus-5-5", "claude-haiku-4-5")), "claude-opus-5-5",
+         {"type": "web_search_20250305", "name": "web_search", "max_uses": 5}),
         (_source("src_oai00001", kind="subscription", vendor="openai", protocol="openai_responses",
-                 models=("gpt-6-astra", "gpt-6-luna")), "gpt-6-astra", "assumed"),
+                 models=("gpt-6-astra", "gpt-6-luna")), "gpt-6-astra", {"type": "web_search"}),
         (_source("src_gemkey0001", kind="api_key", vendor="gemini", protocol="google",
-                 models=("gemini-4-neon-high", "gemini-3.5-flash-lite")), "gemini-4-neon-high", "assumed"),
+                 models=("gemini-4-neon-high", "gemini-3.5-flash-lite")), "gemini-4-neon-high", {"type": "google_search"}),
         (_source("src_custom001", kind="api_key", vendor="custom", protocol="google",
-                 models=("gemini-4-neon-high", "gemini-3.5-flash-lite")), "gemini-4-neon-high", "assumed"),
+                 models=("gemini-4-neon-high", "gemini-3.5-flash-lite")), "gemini-4-neon-high", {"type": "google_search"}),
     ],
     ids=["anthropic-subscription", "openai-subscription", "gemini-api-key", "custom-google-relay"],
 )
-def test_turns_on_other_source_kinds_are_unchanged(tmp_path, source, model_id, native):
+def test_other_native_search_hops_keep_the_saved_executor_order(tmp_path, source, model_id, declaration):
+    """MH-HOSTED-001: native search goes on the agent request, not a preferred proxy slot."""
     evidence = _evidence(tmp_path)
     assert executor_wire_protocol(source.vendor, source.protocol, source.kind, model_id) == source.protocol
-    facts = hosted_tool_facts(source, model_id, "web_search", evidence=evidence, spec_for=hosted_tool_spec)
-    assert facts.native == native
     turn = freeze_turn_tools(_config_with([source, _xai()]), evidence=evidence, spec_for=hosted_tool_spec,
                              primary_source_id=source.id, primary_model_id=model_id)
+    search = hop_hosted_tools(turn, source, model_id, evidence=evidence, spec_for=hosted_tool_spec)["web_search"]
+    assert search["native"] == "assumed"
+    assert search["declaration"] == declaration
     slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID]
     assert all(not slot.preferred for slot in slots)
     assert slots[0].source_id == XAI
@@ -238,7 +241,10 @@ def test_other_source_turn_keeps_saved_order_and_appends_antigravity_last(tmp_pa
         primary_source_id=anthropic.id, primary_model_id="claude-opus-5-5",
     )
     slots = [slot for slot in turn.executors["web_search"] if slot.source_id != KEYLESS_EXA_SOURCE_ID]
-    expected = [(XAI, "grok-4.20-0309-non-reasoning"), ("src_gemkey0001", "gemini-3.5-flash-lite")]
+    expected = [
+        (XAI, "grok-4.20-0309-non-reasoning"), ("src_gemkey0001", "gemini-3.5-flash-lite"),
+        (anthropic.id, "claude-haiku-4-5"),
+    ]
     if has_antigravity:
         expected.append((ANTIGRAVITY, "gemini-3.5-flash-lite"))
     assert [(slot.source_id, slot.model_id) for slot in slots] == expected

@@ -104,9 +104,12 @@ The user has an Anthropic API key, an xAI API key and an OpenAI API key, and has
   simply gets the proxy function.
 - **Eligibility is unchanged.** `runs_on` stays the one rule: a hub Source with an eligible credential and an
   untranslated path that serves the model (an API-key Source any model it does not list as retired; a subscription
-  only its listed models), for which the overlay declares the tool. A Claude subscription Source is never eligible:
-  not for native mode, not as an executor, not for images. Anthropic restricts OAuth credentials to Claude Code and
-  its own apps ([`model-hub-tos-review.md`](model-hub-tos-review.md)).
+  only its listed models), for which the overlay declares the tool. A Claude subscription connected to the hub
+  (`supply_channel == "hub"`) is eligible like any other hub subscription, for native mode and as an executor
+  (amended 2026-12-18); one kept on Claude Code's own login (`native_cli`) is not a hub Source and stays outside
+  hosted tools. A refusal from the account or upstream falls back through the passive refusal path. The ToS risk of
+  holding a Claude subscription in the hub is unchanged and is stated where it is connected
+  ([`model-hub-tos-review.md`](model-hub-tos-review.md)).
 - **A custom Source takes each model's own vendor's priors (amended 2026-10-20, #2873).** A Source added under
   自定义 has `vendor: custom`, which has no overlay row, so it used to be excluded from every hosted tool however
   clearly its models were one vendor's. Each model it serves now takes the priors of the one overlay vendor that
@@ -261,8 +264,8 @@ The evidence store, its record and its owner are the capability model's §3. v2 
     - search tools: `executor_order` (saved, null when automatic), `effective_order` (as the gateway would try now),
       and `executor_candidates: [{source_id, model_id, billing, relay, price}]` in effective order (`model_id` the
       vendor's executor model; `price` the overlay's list price with its units, or null) (`relay` true for a Source on a
-      non-official endpoint, labelled "at API price"), every eligible executor Source (a Claude
-      subscription never is) with its per-call price, so the order can be edited over the full list;
+      non-official endpoint, labelled "at API price"), every eligible executor Source (a `native_cli`
+      credential never is) with its per-call price, so the order can be edited over the full list;
     - `image_generate`: `default_model` (saved, null when default; a saved model no longer available, or whose pair
       is refused, stays saved, flagged `available: false`); `effective_default` (the saved default if available,
       else the same `model_id` on another Source that serves it, since the user picked a model, not a relay, else
@@ -1088,11 +1091,11 @@ and no real credentials.
 | Layer | Owner boundary | Cases |
 | --- | --- | --- |
 | Evidence | `evidence_rules` against recorded served streams and error bodies | a served native web search writes one positive record; an executor call writes one for the executor; `Unsupported tool type` and `Invalid encrypted_content` each write one negative record; overload, 5xx and other 400s write none; a negative record under another wire stamp reads as unknown; a negative record does not expire with age; the clear endpoint removes one (Source, tool)'s records, or every Source's for the tool, and nothing else; an effort refusal does not expire, and clearing it lets the next request at that effort reach the Source |
-| Hop facts | `hosted_tools` resolution | `assumed` from priors with no evidence; `unsupported` with a current negative; a Claude subscription never `assumed`; a translated path never `assumed`; the image enum and default, deterministic |
+| Hop facts | `hosted_tools` resolution | `assumed` from priors with no evidence; `unsupported` with a current negative; a `native_cli` Claude subscription never `assumed`, a hub-connected one as any hub subscription; a translated path never `assumed`; the image enum and default, deterministic |
 | Config | `ModelHubConfig` loader | a 3.2.0 config without the section has every tool on; an rc-era section keeps each tool's `enabled` and ignores the unknown key and fields with a warning; `executor_order` and `default_model` round-trip |
 | Gateway refusal | real gateway + loopback fake engine | a pinned native request refused with `Unsupported tool type` answers 409 with `reason`, and the evidence is written first; admission refuses a declared tool with current negative evidence; a refusal whose evidence write fails still refuses the next native declaration; an Anthropic `web_search_tool_result_error` writes no positive record |
 | Re-render | Vibey loop with a stub gateway | re-resolve after `hosted_unsupported` resends with the function, other native content still pinned; the per-key and per-turn bounds; same facts go portable; an in-flight continuation whose tool turned proxy uses the in-place form; a decrypt 400 on an unpinned request re-renders once without that identity's opaque payloads; a `pause_turn` continuation's `pin_unavailable` still ends `interrupted` |
-| Executor chain | gateway endpoint, stub providers | order from `executor_order` then Source order; failover on 5xx and on a narrow refusal; a mid-stream failure moves on and is metered; a response that never ran the tool ends the chain; a candidate removed during the chain is skipped; `model_not_found` moves on; no candidate gives a `failed` record naming the fix; metering on the executor Source; a Claude subscription is never a candidate |
+| Executor chain | gateway endpoint, stub providers | order from `executor_order` then Source order; failover on 5xx and on a narrow refusal; a mid-stream failure moves on and is metered; a response that never ran the tool ends the chain; a candidate removed during the chain is skipped; `model_not_found` moves on; no candidate gives a `failed` record naming the fix; metering on the executor Source; a hub-connected Claude subscription is a candidate like any hub subscription, a `native_cli` one never is |
 | Images | gateway endpoint + Vibey tool runtime, stub endpoints | a model outside the turn's enum is refused; generations and edits per kind; a buffered call over 120 s is not cut; reference images within the per-tool request bound; JPEG requested where allowed; a failure names the alternatives and no other model is called; bytes saved once through the media sink; the path record; no base64 in history |
 | Parsing and replay | adapters and transforms | v1's mapping and replay cases minus native images; an injected `image_generation_call` is ignored like any undeclared item, without decoding |
 | UI | Tools tab, Source chips, tool card | default on; status lines appear only after use; "清除" and "全部清除" on refusals call the clear endpoint; executor order up/down and reset; image models and default; chips without actions; no probe UI |

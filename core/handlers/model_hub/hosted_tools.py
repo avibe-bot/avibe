@@ -87,13 +87,9 @@ Assumption = Literal["assumed", "unsupported"]
 
 
 def credential_eligible(source: ModelHubSourceConfig) -> bool:
-    """Whether a Source may run hosted tools at all: natively, as executor, or for images.
+    """Hub-connected subscriptions and API keys may run hosted tools; native CLI credentials may not."""
 
-    Anthropic restricts OAuth credentials to Claude Code and its own apps
-    (``model-hub-tos-review.md``), so a Claude subscription never is.
-    """
-
-    return not (source.vendor == "anthropic" and source.kind == "subscription")
+    return source.supply_channel == "hub"
 
 
 def _serves(source: ModelHubSourceConfig, model_id: str) -> bool:
@@ -111,12 +107,12 @@ def runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *, spec_for:
     """The declaration a search ``tool`` runs with natively on this (Source, model), or None where it cannot.
 
     One rule for every place that asks: a hop's facts, an executor candidate,
-    and admission. The Source is a hub Source with an eligible credential (Vibey
-    speaks every Source's own protocol, so its path is untranslated), it serves
-    the model, and the overlay declares the tool for it.
+    and admission. The Source is connected to the hub (Vibey speaks each
+    Source's own protocol, so its path is untranslated), it serves the model,
+    and the overlay declares the tool for it.
     """
 
-    if source.supply_channel != "hub" or not credential_eligible(source):
+    if not credential_eligible(source):
         return None
     if not _serves(source, model_id):
         return None
@@ -131,7 +127,7 @@ def _executor_runs_on(source: ModelHubSourceConfig, model_id: str, tool: str, *,
     the agent hop's own native-tool facts stay on the Source protocol.
     """
 
-    if source.supply_channel != "hub" or not credential_eligible(source):
+    if not credential_eligible(source):
         return None
     # Both callers already require an active listed row; do not rescan a relay's
     # entire inventory for each potential executor.
@@ -409,7 +405,7 @@ def listed_executor_model(
     independently skips models without its declaration on the executor wire.
     """
     hints = source_executor_models(source.vendor, source.protocol)
-    if not hints or source.supply_channel != "hub" or not credential_eligible(source):
+    if not hints or not credential_eligible(source):
         return None
     for model_id in _executor_order(source, hints):
         if _executor_runs_on(source, model_id, tool, spec_for=spec_for) is None:
@@ -510,7 +506,7 @@ class ImageChoices:
 def image_models_of(source: ModelHubSourceConfig) -> tuple[ImageModelSpec, ...]:
     """Discover image capabilities once per inventory on the resolution worker."""
 
-    if source.supply_channel != "hub" or source.protocol not in IMAGE_PROTOCOLS or not credential_eligible(source):
+    if not credential_eligible(source) or source.protocol not in IMAGE_PROTOCOLS:
         return ()
     # OAuth inventory comes directly from CPA; a manual name cannot add a native route.
     listed = (model.id for model in source.models if not model.retired
@@ -528,7 +524,7 @@ def _image_aliases(config: ModelHubConfig, evidence: HostedEvidence) -> tuple[tu
     feature = EvidenceFeature.hosted(IMAGE_TOOL, "call")
     aliases = []
     for source in _vibey_order(config):
-        if source.kind != "api_key" or source.supply_channel != "hub" or not image_key_route(source.vendor, source.protocol):
+        if source.kind != "api_key" or not credential_eligible(source) or not image_key_route(source.vendor, source.protocol):
             continue
         # Check the cheap key first: computing a wire stamp for every chat ID
         # would scan large Source inventories once per model.
@@ -604,7 +600,7 @@ def admitted_image(config: ModelHubConfig, choice: ImageChoice, *, evidence: Hos
     if (
         source is None
         or identity_digest(source) != choice.identity
-        or source.supply_channel != "hub" or not credential_eligible(source)
+        or not credential_eligible(source)
         or source.kind not in choice.spec.kinds
         or not any(m.id == choice.model_id and not m.retired and (
             source.kind == "api_key" or m.provenance == "discovered"

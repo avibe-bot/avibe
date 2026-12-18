@@ -225,7 +225,7 @@
         "effective_order": { "type": "array", "items": { "$ref": "#/definitions/SourceId" }, "description": "The order the executor chain would try now." },
         "executor_candidates": {
           "type": "array",
-          "description": "Every eligible executor Source for the tool, in effective order, with its vendor's executor model; a Claude subscription never is one.",
+          "description": "Every eligible executor Source for the tool, in effective order, with its vendor's executor model; a `native_cli` credential never is one.",
           "items": { "oneOf": [{ "$ref": "#/definitions/ModelExecutor" }, { "$ref": "#/definitions/ServiceExecutor" }] }
         }
       }
