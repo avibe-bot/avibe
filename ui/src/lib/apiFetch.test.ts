@@ -1,3 +1,4 @@
+import i18n from 'i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const remoteAuth = vi.hoisted(() => ({
@@ -8,6 +9,8 @@ const remoteAuth = vi.hoisted(() => ({
 
 vi.mock('./remoteAuth', () => remoteAuth);
 
+import { devicesApi } from '../components/devices/api';
+import { replaceAuthorizedUsers } from '../features/permissions/api';
 import { setPageWhyReader } from './pageReport';
 import {
   apiFetch,
@@ -612,6 +615,166 @@ describe('message terminal hint at the HTTP boundary', () => {
     expect(headerAt(2)).toBe(expected);
     expect(headerAt(3)).toBe('en');
     expect(headerAt(4)).toBeNull();
+  });
+});
+
+describe('Accept-Language on mail-triggering Web requests', () => {
+  const originalLanguage = Object.getOwnPropertyDescriptor(i18n, 'language');
+  const originalResolvedLanguage = Object.getOwnPropertyDescriptor(i18n, 'resolvedLanguage');
+
+  const restoreI18nLanguage = () => {
+    if (originalLanguage) {
+      Object.defineProperty(i18n, 'language', originalLanguage);
+    } else {
+      delete (i18n as unknown as Record<string, unknown>).language;
+    }
+    if (originalResolvedLanguage) {
+      Object.defineProperty(i18n, 'resolvedLanguage', originalResolvedLanguage);
+    } else {
+      delete (i18n as unknown as Record<string, unknown>).resolvedLanguage;
+    }
+  };
+
+  const setActiveUiLanguage = (language: string | undefined, resolvedLanguage?: string) => {
+    Object.defineProperty(i18n, 'language', { value: language, configurable: true, writable: true });
+    Object.defineProperty(i18n, 'resolvedLanguage', {
+      value: resolvedLanguage,
+      configurable: true,
+      writable: true,
+    });
+  };
+
+  afterEach(() => {
+    restoreI18nLanguage();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    { label: 'Chinese UI (zh-CN) with English browser', uiLanguage: 'zh-CN', browserLanguage: 'en-US', expected: 'zh' },
+    { label: 'Chinese UI (zh) with English browser', uiLanguage: 'zh', browserLanguage: 'en-US', expected: 'zh' },
+    { label: 'English UI (en-US) with Chinese browser', uiLanguage: 'en-US', browserLanguage: 'zh-CN', expected: 'en' },
+    { label: 'English UI (en) with Chinese browser', uiLanguage: 'en', browserLanguage: 'zh-CN', expected: 'en' },
+    { label: 'unsupported UI locale normalizes strictly to en', uiLanguage: 'fr-FR', browserLanguage: 'zh-CN', expected: 'en' },
+  ])('sends normalized Accept-Language on address change and authorized-users PUT ($label)', async ({
+    uiLanguage,
+    browserLanguage,
+    expected,
+  }) => {
+    setActiveUiLanguage(uiLanguage, uiLanguage);
+    vi.stubGlobal('navigator', { language: browserLanguage, languages: [browserLanguage] });
+    vi.stubGlobal('window', {
+      location: { pathname: '/settings/remote-access/connection' },
+      localStorage: { getItem: () => null },
+    });
+    vi.stubGlobal('document', { cookie: 'vibe_csrf_token=csrf-test' });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/api/instance-address/change') {
+        return Response.json({ state: 'pending' });
+      }
+      return Response.json({ ok: true, authorization_revision: 2, entries: [], instance_id: 'inst-1' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await devicesApi.changeAddress('confirm-1');
+    await replaceAuthorizedUsers([], 1, 'inst-1');
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const [addressUrl, addressInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const [permissionsUrl, permissionsInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
+
+    expect(addressUrl).toBe('/api/instance-address/change');
+    expect(addressInit.method).toBe('POST');
+    expect(addressInit.cache).toBe('no-store');
+    expect(addressInit.redirect).toBeUndefined();
+    const addressHeaders = new Headers(addressInit.headers);
+    expect(addressHeaders.get('Accept-Language')).toBe(expected);
+    expect(addressHeaders.get('Accept-Language')).not.toBe(browserLanguage);
+    expect(addressHeaders.get('X-Vibe-CSRF-Token')).toBe('csrf-test');
+    expect(addressHeaders.get('Content-Type')).toBe('application/json');
+    expect(addressHeaders.get('Accept')).toBe('application/json');
+
+    expect(permissionsUrl).toBe('/api/permissions/authorized-users');
+    expect(permissionsInit.method).toBe('PUT');
+    expect(permissionsInit.credentials).toBe('same-origin');
+    expect(permissionsInit.redirect).toBeUndefined();
+    const permissionsHeaders = new Headers(permissionsInit.headers);
+    expect(permissionsHeaders.get('Accept-Language')).toBe(expected);
+    expect(permissionsHeaders.get('Accept-Language')).not.toBe(browserLanguage);
+    expect(permissionsHeaders.get('X-Vibe-CSRF-Token')).toBe('csrf-test');
+    expect(permissionsHeaders.get('Content-Type')).toBe('application/json');
+    expect(permissionsHeaders.get('Accept')).toBe('application/json');
+  });
+
+  it.each([
+    { uiLanguage: 'zh', browserAcceptLanguage: 'en-US,en;q=0.9', expected: 'zh' },
+    { uiLanguage: 'en', browserAcceptLanguage: 'zh-CN,zh;q=0.9', expected: 'en' },
+  ])('overrides the browser default Accept-Language ($browserAcceptLanguage) with Avibe UI language ($uiLanguage)', async ({
+    uiLanguage,
+    browserAcceptLanguage,
+    expected,
+  }) => {
+    setActiveUiLanguage(uiLanguage, uiLanguage);
+    vi.stubGlobal('window', {
+      location: { pathname: '/permissions' },
+      localStorage: { getItem: () => null },
+    });
+    vi.stubGlobal('document', { cookie: 'vibe_csrf_token=csrf-test' });
+    const wireAcceptLanguages: Array<{ url: string; method: string; acceptLanguage: string }> = [];
+    // Simulate the browser supplying its own Accept-Language whenever the caller omits it.
+    // Removing the override from apiFetch leaves the browser header on the wire and fails this test.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const headers = new Headers(init.headers);
+      wireAcceptLanguages.push({
+        url: String(input),
+        method: (init.method || 'GET').toUpperCase(),
+        acceptLanguage: headers.get('Accept-Language') ?? browserAcceptLanguage,
+      });
+      if (String(input) === '/api/instance-address/change') {
+        return Response.json({ state: 'pending' });
+      }
+      return Response.json({ ok: true, authorization_revision: 2, entries: [], instance_id: 'inst-1' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await devicesApi.changeAddress('confirm-2');
+    await replaceAuthorizedUsers([], 1, 'inst-1');
+
+    expect(wireAcceptLanguages).toEqual([
+      { url: '/api/instance-address/change', method: 'POST', acceptLanguage: expected },
+      { url: '/api/permissions/authorized-users', method: 'PUT', acceptLanguage: expected },
+    ]);
+  });
+
+  it('reuses the localStorage fallback when i18n has no live language and leaves non-matching routes/methods untouched', async () => {
+    setActiveUiLanguage(undefined, undefined);
+    vi.stubGlobal('window', {
+      location: { pathname: '/permissions' },
+      localStorage: { getItem: (key: string) => (key === 'i18nextLng' ? 'zh-TW' : null) },
+    });
+    vi.stubGlobal('document', { cookie: 'vibe_csrf_token=csrf-test' });
+    const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await apiFetch('/api/instance-address/change', { method: 'POST', body: '{}' });
+    await apiFetch('/api/permissions/authorized-users', { method: 'PUT', body: '{}' });
+    await apiFetch('/api/instance-address/preview', { method: 'POST', body: '{}' });
+    await apiFetch('/api/instance-address/change', { method: 'GET' });
+    await apiFetch('/api/instance-address/change', { method: 'PUT', body: '{}' });
+    await apiFetch('/api/permissions/authorized-users', { method: 'GET' });
+    await apiFetch('/api/permissions/authorized-users', { method: 'POST', body: '{}' });
+    await apiFetch('/api/permissions/projects/p1/access', { method: 'PUT', body: '{}' });
+
+    const headerAt = (index: number) =>
+      new Headers((fetchMock.mock.calls[index] as unknown as [string, RequestInit])[1].headers).get('Accept-Language');
+    expect(headerAt(0)).toBe('zh');
+    expect(headerAt(1)).toBe('zh');
+    expect(headerAt(2)).toBeNull();
+    expect(headerAt(3)).toBeNull();
+    expect(headerAt(4)).toBeNull();
+    expect(headerAt(5)).toBeNull();
+    expect(headerAt(6)).toBeNull();
+    expect(headerAt(7)).toBeNull();
   });
 });
 
