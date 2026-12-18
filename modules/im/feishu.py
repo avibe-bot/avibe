@@ -34,6 +34,7 @@ from .message_facts import (
     is_original_human_feishu_text,
 )
 from .download_target import open_download_target
+from .connected_account import account_fact
 from .feishu_api import FeishuApi
 from .feishu_events import FeishuEventDispatcher
 from .feishu_ws import FeishuLongConnection
@@ -345,23 +346,38 @@ class FeishuBot(BaseIMClient):
             logger.error("Failed to get tenant_access_token: %s", exc)
             return None
 
-    async def _fetch_bot_info(self):
-        """Fetch the bot's own open_id on startup."""
+    @property
+    def connected_account(self) -> dict[str, str] | None:
+        if self._stop_requested.is_set() or not self._connection or not self._connection.connected:
+            return None
+        return self._account.value
+
+    def _connection_changed(self, connected: bool) -> None:
+        # The socket runs on another thread. Dispatch in order, on the message loop.
+        loop = self._loop
+        if not loop or not loop.is_running():
+            return
         try:
-            token = await self._get_tenant_token()
-            if not token:
-                return
-            url = f"{self.config.api_base_url}/open-apis/bot/v3/info"
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, headers={"Authorization": f"Bearer {token}"}) as resp:
-                    result = await resp.json()
-                    if result.get("code") == 0:
-                        bot = result.get("bot", {})
-                        self._bot_open_id = bot.get("open_id")
-                        logger.info("Feishu bot info: open_id=%s", self._bot_open_id)
-        except Exception as exc:
-            logger.warning("Failed to fetch bot info: %s", exc)
+            if connected:
+                loop.call_soon_threadsafe(self._account.refresh, "lark", self._fetch_bot_info)
+            else:
+                loop.call_soon_threadsafe(self._account.clear)
+        except RuntimeError:
+            # Shutdown can close the adapter loop while the socket is closing.
+            logger.debug("Feishu account status loop stopped")
+
+    async def _fetch_bot_info(self) -> dict[str, str] | None:
+        token = await self._tenant_token()
+        url = f"{self.config.api_base_url}/open-apis/bot/v3/info"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as session:
+            async with session.get(url, headers={"Authorization": f"Bearer {token}"}, allow_redirects=False) as resp:
+                resp.raise_for_status()
+                result = await resp.json()
+        if result.get("code") != 0:
+            raise ValueError("Feishu bot info failed")
+        bot = result["bot"]
+        self._bot_open_id = bot.get("open_id")
+        return account_fact("lark", bot_name=bot.get("app_name"), bot_id=self._bot_open_id)
 
     # ------------------------------------------------------------------
     # Event deduplication
@@ -1535,11 +1551,13 @@ class FeishuBot(BaseIMClient):
 
             # Extract @mentions from text and clean them
             mentions = message.get("mentions") or []
+            if mentions and not self._bot_open_id:
+                await self._account.wait_for_identity()
             bot_mentioned = False
             for mention in mentions:
                 mention_key = mention.get("key", "")
                 mention_id = mention.get("id", {}).get("open_id", "")
-                if mention_id == self._bot_open_id:
+                if mention_id and mention_id == self._bot_open_id:
                     bot_mentioned = True
                 # Remove @mention placeholders from text
                 text = text.replace(mention_key, "").strip()
@@ -2940,9 +2958,6 @@ class FeishuBot(BaseIMClient):
             if self._stop_requested.is_set():
                 return
 
-            # Fetch bot info
-            await self._fetch_bot_info()
-
             # Pre-populate DM chat IDs from persisted user settings
             self._populate_dm_chat_ids()
 
@@ -2954,6 +2969,7 @@ class FeishuBot(BaseIMClient):
                 app_id=self.config.app_id,
                 app_secret=self.config.app_secret,
                 handle_event=self._build_event_handler().handle,
+                on_connection=self._connection_changed,
             )
             if self._stop_requested.is_set():
                 return
@@ -2970,6 +2986,7 @@ class FeishuBot(BaseIMClient):
 
             # Wait until stop is requested
             await self._stop_event.wait()
+            self._account.clear()
 
         try:
             asyncio.run(start())

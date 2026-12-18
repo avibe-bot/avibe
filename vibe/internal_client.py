@@ -710,6 +710,18 @@ async def archive_session(session_id: str, *, socket_path: Optional[Path] = None
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
+async def connected_accounts() -> dict[str, Any]:
+    """Read live adapters over the instance-fenced control socket; no persisted fallback."""
+    endpoint = await _resolve_endpoint_async(None)
+    async with httpx.AsyncClient(
+        transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers, timeout=1.0,
+    ) as client:
+        response = await client.get("/internal/platforms/connected-accounts")
+        _validate_response(response, endpoint)
+        response.raise_for_status()
+        return response.json()
+
+
 async def reconcile_platforms(
     *,
     socket_path: Optional[Path] = None,

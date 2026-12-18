@@ -802,6 +802,9 @@ def http_authorization_policy(
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
+    if path == "/api/platforms/connected-accounts":
+        # Live IM identities are not part of the Viewer-readable platform catalog.
+        return HttpAuthorizationPolicy("owner")
     if _path_in_namespaces(path, _VIEWER_HTTP_NAMESPACES):
         return HttpAuthorizationPolicy("viewer")
     if any(

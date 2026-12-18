@@ -23,6 +23,7 @@ from .base import (
     InlineButton,
     FileAttachment,
 )
+from .connected_account import account_fact
 from .message_facts import (
     is_original_human_slack_attachment,
     is_original_human_slack_text,
@@ -86,6 +87,24 @@ def _shown_in_mrkdwn(character: str) -> str:
     if character in "*_~`":
         return _MRKDWN_INERT + character
     return character
+
+
+class _AccountSocket(SocketModeClient):
+    """Slack SDK calls connect again itself when replacing a socket."""
+
+    def __init__(self, *, on_connection: Callable[[bool], None], **kwargs):
+        super().__init__(**kwargs)
+        self._on_connection = on_connection
+
+    async def connect(self):
+        self._on_connection(False)
+        await super().connect()
+        if not self.closed:
+            self._on_connection(True)
+
+    async def disconnect(self):
+        self._on_connection(False)
+        await super().disconnect()
 
 
 class SlackBot(BaseIMClient):
@@ -332,7 +351,8 @@ class SlackBot(BaseIMClient):
             self.web_client = AsyncWebClient(token=self.config.bot_token, proxy=proxy)
 
         if self.socket_client is None and self.config.app_token:
-            self.socket_client = SocketModeClient(
+            self.socket_client = _AccountSocket(
+                on_connection=self._connection_changed,
                 app_token=self.config.app_token,
                 web_client=self.web_client,
                 proxy=proxy,
@@ -369,21 +389,36 @@ class SlackBot(BaseIMClient):
         await self._hydrate_bot_identity()
         return self._bot_user_id
 
+    @property
+    def connected_account(self) -> dict[str, str] | None:
+        socket = self.socket_client
+        if not socket or socket.closed or socket.stale or not socket.current_session or socket.current_session.closed:
+            return None
+        if self._stop_event and self._stop_event.is_set():
+            return None
+        return self._account.value
+
+    def _connection_changed(self, connected: bool) -> None:
+        if connected:
+            self._account.refresh("slack", self._fetch_bot_identity)
+        else:
+            self._account.clear()
+
     async def _hydrate_bot_identity(self) -> None:
+        await self._account.wait_for_identity()
         if (self._bot_user_id and self._bot_id) or self._bot_identity_lookup_attempted:
             return
-
-        self._ensure_clients()
-        auth_test = getattr(self.web_client, "auth_test", None)
-        if not callable(auth_test):
-            return
-
+        # Web-only mode and retries for message routing, not a connected account.
         try:
-            response = await auth_test()
+            await asyncio.wait_for(self._fetch_bot_identity(), timeout=3)
         except Exception as exc:
-            logger.debug("Failed to resolve Slack bot identity: %s", exc)
-            return
+            logger.debug("Failed to resolve Slack bot identity: %s", type(exc).__name__)
 
+    async def _fetch_bot_identity(self) -> dict[str, str] | None:
+        self._ensure_clients()
+        response = await self.web_client.auth_test()
+        if self._slack_response_get(response, "ok") is False:
+            raise ValueError("Slack auth.test failed")
         self._bot_identity_lookup_attempted = True
         user_id = self._slack_response_get(response, "user_id")
         if isinstance(user_id, str) and user_id:
@@ -391,6 +426,11 @@ class SlackBot(BaseIMClient):
         bot_id = self._slack_response_get(response, "bot_id")
         if isinstance(bot_id, str) and bot_id:
             self._bot_id = bot_id
+        return account_fact(
+            "slack", workspace_name=self._slack_response_get(response, "team"),
+            workspace_id=self._slack_response_get(response, "team_id"),
+            bot_name=self._slack_response_get(response, "user"), bot_id=bot_id,
+        )
 
     @staticmethod
     def _has_specific_mention(text: str, user_id: Optional[str]) -> bool:

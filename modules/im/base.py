@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from core.delivery_target import MessageKind
 
+from .connected_account import AccountStatus
 from .download_target import open_download_target
 
 logger = logging.getLogger(__name__)
@@ -140,12 +141,17 @@ class BaseIMClient(ABC):
 
     def __init__(self, config: BaseIMConfig):
         self.config = config
+        self._account = AccountStatus()
         # Initialize callback storage
         self.on_message_callback: Optional[Callable] = None
         self.on_command_callbacks: Dict[str, Callable] = {}
         self.on_callback_query_callback: Optional[Callable] = None
         # Platform-specific formatter will be set by subclasses
         self.formatter: Optional[Any] = None
+
+    @property
+    def connected_account(self) -> dict[str, str] | None:
+        return self._account.value
 
     def get_default_parse_mode(self) -> Optional[str]:
         """Get the default parse mode for this platform
