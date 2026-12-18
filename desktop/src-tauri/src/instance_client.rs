@@ -3088,6 +3088,7 @@ impl NativeView {
             && self.presentation_epoch(owner).is_ok()
     }
     async fn retire_runtime(&self, mut role: RuntimeDocument) -> Result<(), ClientError> {
+        crate::desktop_voice::stop_for_webview(&self.app, &role.label, "background");
         if let Err(error) = crate::app_windows::close_runtime_completed(&self.app, &role.label, role.window).await {
             self.views.lock().expect("views").retired.push(role);
             return Err(failure(error));

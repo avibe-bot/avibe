@@ -1,3 +1,7 @@
+import { appVoiceEnabled } from './appVoice';
+import { hasDesktopNativeVoiceCapture } from './desktopShell';
+import { listDesktopVoiceInputDevices } from './desktopVoiceCapture';
+
 const VOICE_INPUT_STORAGE_KEY = 'avibe.voiceInput.deviceId';
 
 export const SYSTEM_DEFAULT_VOICE_INPUT = 'default' as const;
@@ -53,6 +57,9 @@ const mediaDevices = (): MediaDevices | null => (
 );
 
 export const listVoiceInputDevices = async (): Promise<VoiceInputDevice[]> => {
+  if (hasDesktopNativeVoiceCapture() && appVoiceEnabled()) {
+    return listDesktopVoiceInputDevices();
+  }
   const devices = await mediaDevices()?.enumerateDevices?.();
   if (!devices) return [];
   return devices

@@ -1,5 +1,10 @@
 import { desktopVoiceLock } from './desktopVoiceLock';
-import { adoptedCaptureFactory, emptyVoiceStream, nativeCaptureFactory } from './nativeVoiceCapture';
+import {
+  adoptedCaptureFactory,
+  desktopAdoptedCaptureFactory,
+  emptyVoiceStream,
+  nativeCaptureFactory,
+} from './nativeVoiceCapture';
 import type { HoldMiss } from './nativeVoiceHold';
 import {
   finalizeVoiceDictation,
@@ -68,9 +73,10 @@ export type ShowPageVoiceDictationInput = {
   /** How the take is recorded (lib/voiceRecording): through Web Audio, or without it (no live
    *  words, no level: its words come on release), or without it and getting no sound at all. */
   onCaptureState?: (state: VoiceCaptureState) => void;
-  /** The iOS App records the take (lib/nativeVoiceCapture) instead of getUserMedia and Web Audio.
-   *  `adopt`: the take is one the App began itself when it recognised the hold; this takes it. */
-  nativeCapture?: boolean | { adopt: string };
+  /** The App or macOS Desktop shell records the take (lib/nativeVoiceCapture) instead of
+   *  getUserMedia and Web Audio. `adopt`: an iOS hold take; `desktopAdopt`: a macOS Desktop early
+   *  hold take started before hold recognition. */
+  nativeCapture?: boolean | { adopt: string } | { desktopAdopt: string };
   /** When the press that started this take began (`Date.now()`), for the capture trace. */
   pressedAt?: number;
   /** A microphone the press opened while it was held (components/voice/useHoldToTalk), so the
@@ -295,7 +301,9 @@ export class ShowPageVoiceDictation {
         ...(this.input.nativeCapture
           ? {
               createCapture: typeof this.input.nativeCapture === 'object'
-                ? adoptedCaptureFactory(this.input.nativeCapture.adopt)
+                ? ('desktopAdopt' in this.input.nativeCapture
+                  ? desktopAdoptedCaptureFactory(this.input.nativeCapture.desktopAdopt)
+                  : adoptedCaptureFactory(this.input.nativeCapture.adopt))
                 : nativeCaptureFactory,
             }
           : {}),

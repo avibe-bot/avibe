@@ -1,0 +1,27 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-desktop-voice",
+  "description": "Allow macOS Desktop native voice capture commands only on the loopback Workbench and Desktop Mini pet window.",
+  "platforms": [
+    "macOS"
+  ],
+  "local": false,
+  "windows": [
+    "main",
+    "pet"
+  ],
+  "remote": {
+    "urls": [
+      "http://127.0.0.1:*/*",
+      "http://[\\:\\:1]:*/*"
+    ]
+  },
+  "permissions": [
+    "allow-desktop-voice-permission",
+    "allow-desktop-voice-prepare",
+    "allow-desktop-voice-start",
+    "allow-desktop-voice-adopt",
+    "allow-desktop-voice-stop",
+    "allow-desktop-voice-list-devices"
+  ]
+}

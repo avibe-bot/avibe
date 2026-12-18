@@ -949,6 +949,7 @@ fn sync_voice(app: &AppHandle, locked: bool) {
     }
     if locked {
         crate::pet::cancel_voice_for_app_lock(app);
+        crate::desktop_voice::stop_all(app, "interrupted");
     }
     let script = voice_script(app);
     for view in app.webviews().values() {

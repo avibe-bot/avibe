@@ -1,3 +1,4 @@
+import { desktopVoiceBridge } from './desktopVoiceCapture';
 import { holdPageRequests } from './pageConnections';
 import { notePageHold } from './pageReport';
 
@@ -139,11 +140,12 @@ export type NativeSystemScheduleReceipt = {
   error: { code: string; message: string } | null;
 };
 
-interface AvibeNative {
+export interface AvibeNative {
   readonly contract: 1;
   /** `desktop`: the desktop app, in a window of another computer's instance.
-   *  It answers `direct` only, and is not a native shell in any other sense. */
-  readonly platform: NativePlatform | 'desktop';
+   *  It answers `direct` only, and is not a native shell in any other sense.
+   *  `macos`: the macOS desktop voice capture bridge only (never `isNativeShell()`). */
+  readonly platform: NativePlatform | 'desktop' | 'macos';
   readonly shellVersion: string;
   readonly capabilities: Readonly<Record<string, number>>;
   call<T>(method: string, params?: Record<string, unknown>): Promise<T>;
@@ -224,7 +226,7 @@ export function watchNativeCompatibilityReady(probe: () => void): (() => void) |
 }
 
 function voiceBridge(): AvibeNative | null {
-  return bridge() ?? androidCompatibilityBridge();
+  return bridge() ?? androidCompatibilityBridge() ?? desktopVoiceBridge();
 }
 
 async function callNativeVoice<T>(
@@ -837,6 +839,9 @@ export type NativeVoiceCaptureStarted = {
   /** How long the App took to activate its audio session, and to start the microphone (ms). */
   activateMs?: number;
   engineMs?: number;
+  firstBufferMs?: number;
+  bufferedBytes?: number;
+  deviceFallback?: boolean;
 };
 
 /** What a take's App capture says: a chunk of PCM (base64, Int16 little-endian), or its end. */
@@ -849,8 +854,13 @@ export type NativeVoiceCaptureEvent = {
 };
 
 /** Starts the App's microphone for `take`; rejects with the bridge's error when it does not. */
-export async function nativeVoiceCaptureStart(take: string): Promise<NativeVoiceCaptureStarted> {
-  const started = await callNativeVoice<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', { take });
+export async function nativeVoiceCaptureStart(
+  take: string,
+  options?: { deviceUid?: string },
+): Promise<NativeVoiceCaptureStarted> {
+  const params: Record<string, unknown> = { take };
+  if (options?.deviceUid) params.deviceUid = options.deviceUid;
+  const started = await callNativeVoice<NativeVoiceCaptureStarted>('voiceCapture', 'voice.captureStart', params);
   if (!started) throw { code: 'unavailable', message: 'The App cannot record.' } satisfies NativeBridgeError;
   return started;
 }

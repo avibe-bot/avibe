@@ -35,6 +35,8 @@ declare global {
     /** A Show app window also exports its own content as a PDF or image; the Workbench, which has
      *  no trusted tie to the pixels of a Show it embeds, shares links only. */
     readonly __AVIBE_DESKTOP_SHOW_EXPORT__?: 1;
+    /** The macOS shell captures 16 kHz mono Int16 PCM natively through AVAudioEngine. */
+    readonly __AVIBE_DESKTOP_VOICE__?: 1;
     /** The current Workbench handled the shell's update-popover request. */
     __AVIBE_DESKTOP_UPDATES_HANDLED__?: boolean;
     /** Last native open request accepted in this document; not install authority. */
@@ -99,6 +101,16 @@ export function canRunDesktopVaultPasskey(): boolean {
 /** Probe the native desktop notification settings contract before rendering its switch. */
 export function canConfigureDesktopNotifications(): boolean {
   return isDesktopShell() && window.__AVIBE_DESKTOP_NOTIFICATIONS__ === true;
+}
+
+/**
+ * True when this document runs inside the macOS desktop shell with native
+ * AVAudioEngine voice capture enabled and the Tauri IPC bridge present.
+ */
+export function hasDesktopNativeVoiceCapture(): boolean {
+  if (!isDesktopShell() || window.__AVIBE_DESKTOP_VOICE__ !== 1) return false;
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__;
+  return typeof internals?.invoke === 'function';
 }
 
 export const DESKTOP_OPEN_SHORTCUT_SETTINGS_EVENT = 'avibe:desktop-open-shortcut-settings';

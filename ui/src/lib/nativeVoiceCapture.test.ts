@@ -3,14 +3,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { noteAppVoice } from './appVoice';
+import { DESKTOP_VOICE_EVENT } from './desktopVoiceCapture';
 import {
   adoptedCaptureFactory,
+  desktopAdoptedCaptureFactory,
   emptyVoiceStream,
   isNativeHoldGone,
+  NATIVE_CAPTURE_SAMPLE_RATE,
+  NATIVE_HOLD_GONE,
   nativeCaptureAllowed,
   NativePcmCapture,
   nativeCaptureFactory,
 } from './nativeVoiceCapture';
+import {
+  SYSTEM_DEFAULT_VOICE_INPUT,
+  VOICE_INPUT_FALLBACK_EVENT,
+  writeVoiceInputSelection,
+} from './voiceInput';
+import { VoiceTranscriptionError } from './voiceRuntimeCore';
 import { VoiceCaptureTrace } from './voiceCaptureTrace';
 import { VoiceRecordingPipeline } from './voiceRecording';
 
@@ -528,5 +538,117 @@ describe('NativePcmCapture', () => {
     emit({ ended: true });
     await vi.waitFor(() => expect(stopped).toHaveBeenCalled());
     expect(segments).toEqual([1_000]);
+  });
+
+  it('supports macOS Desktop direct start, deviceUid, fallback event, error mapping, and early adopt', async () => {
+    delete (window as { avibeNative?: unknown }).avibeNative;
+    const win = window as Window & {
+      __AVIBE_DESKTOP_SHELL__?: true;
+      __AVIBE_DESKTOP_VOICE__?: 1;
+      __TAURI_INTERNALS__?: { invoke?: ReturnType<typeof vi.fn> };
+    };
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'desktop_voice_permission') return { state: 'undetermined' };
+      if (cmd === 'desktop_voice_start') {
+        return { sampleRate: 16_000, engineMs: 25, firstBufferMs: 41, deviceFallback: true };
+      }
+      if (cmd === 'desktop_voice_adopt') {
+        const take = String(args?.take ?? '');
+        window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, {
+          detail: { take, pcm: pcm([10, -10, 20, -20]) },
+        }));
+        return { sampleRate: 16_000, engineMs: 12, firstBufferMs: 30, bufferedBytes: 8, deviceFallback: true };
+      }
+      if (cmd === 'desktop_voice_stop') return null;
+      return null;
+    });
+    win.__AVIBE_DESKTOP_SHELL__ = true;
+    win.__AVIBE_DESKTOP_VOICE__ = 1;
+    win.__TAURI_INTERNALS__ = { invoke };
+
+    const fallbacks = vi.fn();
+    window.addEventListener(VOICE_INPUT_FALLBACK_EVENT, fallbacks);
+    try {
+      // macOS Desktop allows native capture even when TCC is undetermined (prompts in start).
+      expect(await nativeCaptureAllowed()).toBe(true);
+      noteAppVoice({ app_hold: false });
+      expect(await nativeCaptureAllowed()).toBe(false);
+      noteAppVoice({ app_hold: true });
+
+      // Direct start forwards saved deviceUid and announces fallback.
+      writeVoiceInputSelection('usb-mic-1');
+      const directTrace = new VoiceCaptureTrace('hold');
+      const directOn = handlers();
+      const direct = new NativePcmCapture(directOn, 5_000, directTrace);
+      await direct.start();
+      expect(invoke).toHaveBeenCalledWith('desktop_voice_start', expect.objectContaining({
+        deviceUid: 'usb-mic-1',
+      }));
+      expect(fallbacks).toHaveBeenCalledTimes(1);
+      expect(directTrace.toEvent('sent').attempts[0]).toMatchObject({
+        kind: 'native',
+        holdStartMs: 25,
+        holdBufMs: 41,
+      });
+      direct.stop();
+      const directTake = String((invoke.mock.calls.find(([cmd]) => cmd === 'desktop_voice_start')?.[1] as { take?: string })?.take ?? '');
+      window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, { detail: { take: directTake, ended: true } }));
+      expect(directOn.onStopped).toHaveBeenCalledTimes(1);
+
+      // Early adopt calls desktop_voice_adopt and flushes buffered PCM into onSamples.
+      const adoptTrace = new VoiceCaptureTrace('hold');
+      const adoptOn = handlers();
+      const adopted = desktopAdoptedCaptureFactory('d_early_1')(
+        emptyVoiceStream(),
+        NATIVE_CAPTURE_SAMPLE_RATE,
+        16_000,
+        adoptOn,
+        5_000,
+        adoptTrace,
+      );
+      await adopted.start();
+      expect(invoke).toHaveBeenCalledWith('desktop_voice_adopt', { take: 'd_early_1' });
+      expect(fallbacks).toHaveBeenCalledTimes(2);
+      expect(adoptOn.onSamples).toHaveBeenCalledTimes(1);
+      expect(Array.from(adoptOn.onSamples.mock.calls[0][0] as Int16Array)).toEqual([10, -10, 20, -20]);
+      expect(adoptTrace.toEvent('sent').attempts[0]).toMatchObject({
+        kind: 'native',
+        hold: 'early',
+        holdStartMs: 12,
+        holdBufMs: 30,
+      });
+      adopted.stop();
+      window.dispatchEvent(new CustomEvent(DESKTOP_VOICE_EVENT, { detail: { take: 'd_early_1', ended: true } }));
+
+      // Error mapping: locked -> cancelled, gone -> NATIVE_HOLD_GONE, permission -> NotAllowedError, busy -> NotReadableError.
+      invoke.mockRejectedValueOnce('locked');
+      await expect(new NativePcmCapture(handlers(), 5_000).start()).rejects.toMatchObject({
+        name: 'VoiceTranscriptionError',
+        code: 'cancelled',
+      });
+      expect(new VoiceTranscriptionError('cancelled').code).toBe('cancelled');
+
+      invoke.mockRejectedValueOnce('gone');
+      await expect(new NativePcmCapture(handlers(), 5_000, undefined, { desktopAdopt: 'd_gone' }).start()).rejects.toMatchObject({
+        name: NATIVE_HOLD_GONE,
+      });
+
+      invoke.mockRejectedValueOnce('permission');
+      await expect(new NativePcmCapture(handlers(), 5_000).start()).rejects.toMatchObject({
+        name: 'NotAllowedError',
+      });
+
+      invoke.mockRejectedValueOnce('busy');
+      await expect(new NativePcmCapture(handlers(), 5_000).start()).rejects.toMatchObject({
+        name: 'NotReadableError',
+      });
+    } finally {
+      window.removeEventListener(VOICE_INPUT_FALLBACK_EVENT, fallbacks);
+      writeVoiceInputSelection(SYSTEM_DEFAULT_VOICE_INPUT);
+      noteAppVoice({ app_hold: true });
+      delete win.__AVIBE_DESKTOP_SHELL__;
+      delete win.__AVIBE_DESKTOP_VOICE__;
+      delete win.__TAURI_INTERNALS__;
+    }
   });
 });

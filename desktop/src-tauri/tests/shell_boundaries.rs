@@ -174,7 +174,8 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "main-window-focus",
             "show-share",
             "show-entry",
-            "update-popover"
+            "update-popover",
+            "main-desktop-voice"
         ])
     );
     // The update popup (ui/design: chrome/remote-update-popup): its own bundled window only,
@@ -756,6 +757,12 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_show_share",
         "desktop_show_install",
         "desktop_show_status",
+        "desktop_voice_permission",
+        "desktop_voice_prepare",
+        "desktop_voice_start",
+        "desktop_voice_adopt",
+        "desktop_voice_stop",
+        "desktop_voice_list_devices",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -2010,5 +2017,86 @@ fn show_install_has_its_own_remote_capability_without_expanding_sharing() {
     ] {
         let url = url::Url::parse(url).unwrap();
         assert_eq!(patterns.iter().any(|pattern| pattern.test(&url)), allowed, "{url}");
+    }
+}
+
+#[test]
+fn desktop_voice_capability_is_macos_only_loopback_and_strictly_scoped() {
+    let grant = read_json(crate_dir().join("capabilities/main-desktop-voice.json"));
+    assert_eq!(grant["platforms"], serde_json::json!(["macOS"]));
+    assert_eq!(grant["local"], false);
+    assert_eq!(grant["windows"], serde_json::json!([MAIN_WINDOW, "pet"]));
+    assert!(grant.get("webviews").is_none());
+    assert_eq!(
+        grant["permissions"],
+        serde_json::json!(avibe_desktop_lib::desktop_voice::VOICE_PERMISSIONS)
+    );
+    let patterns = loopback_patterns(&grant);
+    for allowed in [
+        "http://127.0.0.1:5123/chat/ses_1",
+        "http://[::1]:6174/pet",
+    ] {
+        let url = url::Url::parse(allowed).unwrap();
+        assert!(patterns.iter().any(|pattern| pattern.test(&url)), "{url}");
+    }
+    for rejected in [
+        "https://studio.avibe.bot/chat/ses_1",
+        "http://localhost:5123/",
+        "http://192.168.1.2:5123/",
+        "tauri://localhost/account/",
+    ] {
+        let url = url::Url::parse(rejected).unwrap();
+        assert!(!patterns.iter().any(|pattern| pattern.test(&url)), "{url}");
+    }
+    for entry in std::fs::read_dir(crate_dir().join("capabilities")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name != "main-desktop-voice.json") {
+            let text = read_to_string(&path);
+            for permission in avibe_desktop_lib::desktop_voice::VOICE_PERMISSIONS {
+                assert!(
+                    !text.contains(permission),
+                    "{} must not grant {permission}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn desktop_voice_remote_capability_and_marker_respect_shell_boundaries() {
+    let build = |raw: &str| {
+        avibe_desktop_lib::desktop_voice::remote_voice_capability("main-runtime-5", &raw.parse().unwrap()).map(|c| {
+            match tauri::ipc::RuntimeCapability::build(c) {
+                tauri::utils::acl::capability::CapabilityFile::Capability(cap) => {
+                    serde_json::to_value(cap).unwrap()
+                }
+                _ => panic!("expected one capability"),
+            }
+        })
+    };
+    let https = build("https://studio.avibe.bot/chat/1?x=2").unwrap();
+    assert_eq!(https["webviews"], serde_json::json!(["main-runtime-5"]));
+    assert_eq!(https["remote"]["urls"], serde_json::json!(["https://studio.avibe.bot/*"]));
+    assert_eq!(https["local"], false);
+    assert_eq!(https["platforms"], serde_json::json!(["macOS"]));
+    assert_eq!(
+        https["permissions"],
+        serde_json::json!(avibe_desktop_lib::desktop_voice::VOICE_PERMISSIONS)
+    );
+    let http_port = build("http://10.0.0.5:8443/chat").unwrap();
+    assert_eq!(http_port["remote"]["urls"], serde_json::json!(["http://10.0.0.5:8443/*"]));
+    assert!(build("tauri://localhost/").is_none());
+    assert!(build("about:blank").is_none());
+    assert!(build("javascript:alert(1)").is_none());
+
+    #[cfg(target_os = "macos")]
+    {
+        let marker = avibe_desktop_lib::desktop_voice::MARKER;
+        assert_eq!(
+            marker,
+            "if (window.self === window.top) Object.defineProperty(window, '__AVIBE_DESKTOP_VOICE__', { value: 1 });"
+        );
+        assert!(!marker.contains("writable") && !marker.contains("configurable"));
     }
 }

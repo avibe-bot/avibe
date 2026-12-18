@@ -1,8 +1,11 @@
-// A take recorded by the iOS App itself (ios/Avibe/NativeHoldCapture.swift) rather than through
-// getUserMedia and Web Audio, which opened about 0.5 s (p90 1 s) after a hold on an iPhone. Only
-// the capture step changes: the pipeline (lib/voiceRecording) segments, previews and sends the
-// App's PCM as it does the page's own.
-import { appRecordsEveryTake } from './voiceRuntimeCore';
+// A take recorded by the iOS/Android/macOS Desktop App itself rather than through
+// getUserMedia and Web Audio, which opened about 0.5 s (p90 1 s) after a hold on an iPhone
+// and froze CoreAudio clocks on cold macOS Desktop takes. Only the capture step changes: the
+// pipeline (lib/voiceRecording) segments, previews and sends the App's PCM as it does the
+// page's own.
+import { hasDesktopNativeVoiceCapture } from './desktopShell';
+import { desktopVoiceAdopt } from './desktopVoiceCapture';
+import { appRecordsEveryTake, VoiceTranscriptionError } from './voiceRuntimeCore';
 import {
   isAndroidNativeShell,
   nativeVoiceCaptureStart,
@@ -14,6 +17,11 @@ import {
   type NativeVoiceCaptureEvent,
   type NativeVoiceHoldTimings,
 } from './native';
+import {
+  readVoiceInputSelection,
+  SYSTEM_DEFAULT_VOICE_INPUT,
+  VOICE_INPUT_FALLBACK_EVENT,
+} from './voiceInput';
 import { VOICE_LEVEL_INTERVAL_MS } from './voiceActivity';
 import type {
   VoiceCaptureAttempt,
@@ -42,8 +50,8 @@ export { appRecordsEveryTake };
  *  asks it. */
 export const nativeCaptureAllowed = async (): Promise<boolean> => {
   if (!appRecordsEveryTake()) return false;
-  // Android prompts during captureStart, where the shell can verify the sender's frame.
-  return isAndroidNativeShell() || (await nativeVoicePermission()) === 'granted';
+  // Android and macOS Desktop prompt during captureStart, where the shell can verify the caller.
+  return isAndroidNativeShell() || hasDesktopNativeVoiceCapture() || (await nativeVoicePermission()) === 'granted';
 };
 
 /** The stream a take the App records stands on: no track of the page's own. */
@@ -83,11 +91,21 @@ const decodePcm = (base64: string): Int16Array<ArrayBuffer> | null => {
   }
 };
 
+const bridgeErrorReason = (error: unknown): string | null => {
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string') return message;
+  }
+  return null;
+};
+
 const bridgeErrorName = (error: unknown): string => {
-  const code = (error as { code?: unknown; message?: unknown } | null)?.code;
-  const message = (error as { message?: unknown } | null)?.message;
-  if (code === 'failed' && message === 'permission') return 'NotAllowedError';
-  if (code === 'failed' && message === 'busy') return 'NotReadableError';
+  const code = (error as { code?: unknown } | null)?.code;
+  const reason = bridgeErrorReason(error);
+  if ((code === undefined || code === 'failed') && reason === 'permission') return 'NotAllowedError';
+  if ((code === undefined || code === 'failed') && reason === 'busy') return 'NotReadableError';
+  if ((code === undefined || code === 'failed') && reason === 'gone') return NATIVE_HOLD_GONE;
   return 'other';
 };
 
@@ -228,8 +246,10 @@ export class NativePcmCapture implements VoicePcmCapture {
   private readonly stopTimeoutMs: number;
   private readonly trace: VoiceCaptureTrace | null;
   private readonly take: string;
-  /** The take is one the App began itself, at the hold's touch-down: taken, not started. */
+  /** The take is one the iOS App began itself, at the hold's touch-down: taken, not started. */
   private readonly adopted: boolean;
+  /** The take is an early hold take the macOS Desktop shell began before hold recognition. */
+  private readonly desktopAdopted: boolean;
   private attempt: VoiceCaptureAttempt | null = null;
   private unsubscribe: (() => void) | null = null;
   private unsubscribeHold: (() => void) | null = null;
@@ -244,12 +264,28 @@ export class NativePcmCapture implements VoicePcmCapture {
   private stopping = false;
   private stopped = false;
 
-  constructor(handlers: VoicePcmCaptureHandlers, stopTimeoutMs: number, trace?: VoiceCaptureTrace, adopt?: string) {
+  constructor(
+    handlers: VoicePcmCaptureHandlers,
+    stopTimeoutMs: number,
+    trace?: VoiceCaptureTrace,
+    adopt?: string | { desktopAdopt: string },
+  ) {
     this.handlers = handlers;
     this.stopTimeoutMs = stopTimeoutMs;
     this.trace = trace ?? null;
-    this.take = adopt ?? newTakeId();
-    this.adopted = adopt !== undefined;
+    if (typeof adopt === 'string') {
+      this.take = adopt;
+      this.adopted = true;
+      this.desktopAdopted = false;
+    } else if (adopt && typeof adopt === 'object') {
+      this.take = adopt.desktopAdopt;
+      this.adopted = false;
+      this.desktopAdopted = true;
+    } else {
+      this.take = newTakeId();
+      this.adopted = false;
+      this.desktopAdopted = false;
+    }
   }
 
   async start(): Promise<void> {
@@ -274,19 +310,49 @@ export class NativePcmCapture implements VoicePcmCapture {
         });
         const taken = await nativeVoiceHoldAdopt(this.take);
         if (attempt) Object.assign(attempt, holdTimings(taken.timings));
+      } else if (this.desktopAdopted) {
+        const taken = await desktopVoiceAdopt(this.take);
+        if (taken.deviceFallback === true && typeof window !== 'undefined') {
+          window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
+        }
+        if (attempt) {
+          Object.assign(attempt, holdTimings({
+            variant: 'early',
+            startMs: taken.engineMs,
+            firstBufferAt: taken.firstBufferMs,
+          }));
+        }
       } else {
-        const started = await nativeVoiceCaptureStart(this.take);
+        const selection = hasDesktopNativeVoiceCapture() ? readVoiceInputSelection() : SYSTEM_DEFAULT_VOICE_INPUT;
+        const deviceUid = selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined;
+        const started = await nativeVoiceCaptureStart(this.take, deviceUid ? { deviceUid } : undefined);
+        if (started.deviceFallback === true && typeof window !== 'undefined') {
+          window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
+        }
         // The App's own steps: activating its session, and starting the microphone.
-        if (attempt) Object.assign(attempt, holdTimings({ activateMs: started.activateMs, startMs: started.engineMs }));
+        if (attempt) {
+          Object.assign(attempt, holdTimings({
+            activateMs: started.activateMs,
+            startMs: started.engineMs,
+            firstBufferAt: started.firstBufferMs,
+          }));
+        }
       }
     } catch (error) {
-      const failure = Object.assign(new Error('native voice capture did not start'), {
-        name: this.adopted ? NATIVE_HOLD_GONE : bridgeErrorName(error),
-      });
+      const reason = bridgeErrorReason(error);
+      const failure = reason === 'locked'
+        ? new VoiceTranscriptionError('cancelled')
+        : Object.assign(new Error('native voice capture did not start'), {
+            name: this.adopted
+              ? NATIVE_HOLD_GONE
+              : this.desktopAdopted
+                ? (reason === 'gone' ? NATIVE_HOLD_GONE : bridgeErrorName(error))
+                : bridgeErrorName(error),
+          });
       this.trace?.micSettled(traceRequestedAt, failure);
       if (attempt) {
         attempt.micMs = Math.round(performance.now() - requestedAt);
-        attempt.mic = failure.name;
+        attempt.mic = failure instanceof VoiceTranscriptionError ? failure.code : failure.name;
         this.trace?.ended(attempt, 'error', null);
       }
       this.release();
@@ -431,4 +497,18 @@ export const adoptedCaptureFactory = (take: string): VoicePcmCaptureFactory => (
 ) => {
   if (sampleRate !== NATIVE_CAPTURE_SAMPLE_RATE) throw new Error('native voice capture records 16 kHz only');
   return new NativePcmCapture(handlers, stopTimeoutMs ?? VOICE_CAPTURE_STOP_TIMEOUT_MS, trace, take);
+};
+
+/** The same for an early hold take the macOS Desktop shell began before hold recognition
+ *  (`desktop_voice_adopt`): awaits the first real CoreAudio buffer and flushes buffered PCM. */
+export const desktopAdoptedCaptureFactory = (take: string): VoicePcmCaptureFactory => (
+  _stream,
+  sampleRate,
+  _segmentSamples,
+  handlers,
+  stopTimeoutMs,
+  trace,
+) => {
+  if (sampleRate !== NATIVE_CAPTURE_SAMPLE_RATE) throw new Error('native voice capture records 16 kHz only');
+  return new NativePcmCapture(handlers, stopTimeoutMs ?? VOICE_CAPTURE_STOP_TIMEOUT_MS, trace, { desktopAdopt: take });
 };

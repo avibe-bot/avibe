@@ -1,5 +1,14 @@
+import { appVoiceEnabled } from './appVoice';
+import { hasDesktopNativeVoiceCapture } from './desktopShell';
+import { desktopVoiceStart, desktopVoiceStop, onDesktopVoiceEvent } from './desktopVoiceCapture';
 import { createVoiceLevel, type VoiceLevel } from './voiceLevel';
-import { requestVoiceInputStream, type VoiceInputStreamOptions } from './voiceInput';
+import {
+  readVoiceInputSelection,
+  requestVoiceInputStream,
+  SYSTEM_DEFAULT_VOICE_INPUT,
+  VOICE_INPUT_FALLBACK_EVENT,
+  type VoiceInputStreamOptions,
+} from './voiceInput';
 
 export type VoiceInputTest = {
   level: VoiceLevel;
@@ -18,6 +27,86 @@ const audioContextConstructor = (): AudioContextConstructor | null => {
   return typeof candidate === 'function' ? candidate : null;
 };
 
+const emptyDesktopStream = (): MediaStream => (
+  typeof MediaStream === 'function'
+    ? new MediaStream()
+    : { getTracks: () => [], getAudioTracks: () => [] } as unknown as MediaStream
+);
+
+const decodeChunkRms = (base64: string): number | null => {
+  try {
+    const binary = atob(base64);
+    const sampleCount = Math.floor(binary.length / 2);
+    if (sampleCount === 0) return null;
+    let sum = 0;
+    for (let index = 0; index < sampleCount; index += 1) {
+      const raw = binary.charCodeAt(index * 2) | (binary.charCodeAt(index * 2 + 1) << 8);
+      const sample = (raw >= 0x8000 ? raw - 0x10000 : raw) / 0x8000;
+      sum += sample * sample;
+    }
+    return Math.sqrt(sum / sampleCount);
+  } catch {
+    return null;
+  }
+};
+
+const desktopStartError = (error: unknown): Error => {
+  const message = typeof error === 'string'
+    ? error
+    : error && typeof error === 'object' && typeof (error as { message?: unknown }).message === 'string'
+      ? (error as { message: string }).message
+      : 'Microphone test unavailable';
+  const mapped = new Error(message);
+  if (message === 'permission') mapped.name = 'NotAllowedError';
+  else if (message === 'busy') mapped.name = 'NotReadableError';
+  else if (message === 'locked') mapped.name = 'AbortError';
+  return mapped;
+};
+
+const startDesktopVoiceInputTest = async (
+  options: VoiceInputTestOptions,
+): Promise<VoiceInputTest> => {
+  const take = `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  const selection = readVoiceInputSelection();
+  const deviceUid = selection !== SYSTEM_DEFAULT_VOICE_INPUT ? selection : undefined;
+  const level = createVoiceLevel();
+  const stream = emptyDesktopStream();
+  let stopped = false;
+
+  const unsubscribe = onDesktopVoiceEvent((event) => {
+    if (event.take !== take || stopped) return;
+    if (event.pcm) {
+      const rms = decodeChunkRms(event.pcm);
+      if (rms !== null) level.set(rms);
+    }
+    if (event.ended) {
+      stopped = true;
+      unsubscribe();
+      options.onStreamEnded?.();
+    }
+  });
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    unsubscribe();
+    void desktopVoiceStop(take);
+  };
+
+  try {
+    const started = await desktopVoiceStart(take, deviceUid ? { deviceUid } : undefined);
+    if (started.deviceFallback === true) {
+      if (options.onDeviceFallback) options.onDeviceFallback();
+      else if (typeof window !== 'undefined') window.dispatchEvent(new Event(VOICE_INPUT_FALLBACK_EVENT));
+    }
+    return { level, stream, stop };
+  } catch (error) {
+    unsubscribe();
+    stopped = true;
+    throw desktopStartError(error);
+  }
+};
+
 /**
  * Opens the selected input for a local-only level test. The stream is never
  * connected to an output, encoded, persisted, or sent to the network.
@@ -25,6 +114,9 @@ const audioContextConstructor = (): AudioContextConstructor | null => {
 export const startVoiceInputTest = async (
   options: VoiceInputTestOptions = {},
 ): Promise<VoiceInputTest> => {
+  if (hasDesktopNativeVoiceCapture() && appVoiceEnabled()) {
+    return startDesktopVoiceInputTest(options);
+  }
   const stream = await requestVoiceInputStream(options);
   const AudioContext = audioContextConstructor();
   if (!AudioContext) {
