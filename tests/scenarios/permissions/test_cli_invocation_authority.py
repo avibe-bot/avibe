@@ -44,6 +44,7 @@ from vibe.authorization import (
     AuthorizationContext,
     current_invocation_authority,
     default_authorization_context,
+    required_instance_role,
 )
 
 
@@ -717,6 +718,14 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", ["who", "set", "--clear"], ("who", "set"), False),
         ("viewer", ["models", "list", "--type", "image"], ("models", "list"), False),
         ("member", ["models", "list"], ("models", "list"), True),
+        *[
+            (role, ["models", name, *flags], ("models", name), admitted)
+            for name, flags in (
+                ("sources", []), ("routes", ["--agent", "probe"]), ("tools", []), ("quota", []),
+                ("quota", ["--refresh"]), ("usage", []), ("status", []),
+            )
+            for role, admitted in (("viewer", False), ("member", True))
+        ],
         ("viewer", ["agent", "list"], ("agent", "list"), False),
         ("member", ["agent", "list"], ("agent", "list"), True),
         ("editor", ["agent", "list"], ("agent", "list"), True),
@@ -767,6 +776,21 @@ def test_permissions_026_each_namespace_admits_at_its_own_floor(
     assert payload["code"] == "instance_access_forbidden"
     assert payload["details"]["command"] == " ".join(("vibe", *path))
     assert payload["details"]["minimum_role"] == cli._CLI_COMMAND_FLOORS[path]
+
+
+@pytest.mark.parametrize(("name", "paths"), [
+    ("sources", ["/api/models/sources"]),
+    ("routes", ["/api/models/agents/vibey/sources", "/api/models/agents/vibey/chains"]),
+    ("tools", ["/api/models/hosted-tools"]),
+    ("quota", ["/api/models/quota", "/api/models/quota/refresh"]),
+    ("usage", ["/api/models/usage"]),
+    ("status", ["/api/dependencies", "/api/models/runtime/status", "/api/models/events"]),
+])
+def test_permissions_026_model_hub_reads_match_web_authority(name, paths):
+    """PERMISSIONS-026: a Web policy tightening must not leave a less restrictive CLI read."""
+    for path in paths:
+        method = "POST" if path.endswith("/refresh") else "GET"
+        assert cli._CLI_COMMAND_FLOORS["models", name] == required_instance_role(method, path) == "member"
 
 
 def test_permissions_026_a_refused_command_leaves_the_record_it_would_have_written(invoke, capsys):

@@ -94,3 +94,266 @@ def _list_images(args: Namespace, command: list[str]) -> int:
         **cli._paginated_fields(result, command=command),
     )
     return 0
+
+
+def cmd_models_read(args: Namespace) -> int:
+    from vibe import cli
+
+    name = args.models_command
+    help_command = f"vibe models {name} --help"
+    try:
+        from vibe.model_hub_client import ModelHubRemoteService
+
+        read = {
+            "sources": _sources, "routes": _routes, "tools": _tools,
+            "quota": _quota, "usage": _usage, "status": _status,
+        }[name]
+        result = read(ModelHubRemoteService(), args)
+        cli._print_cli_payload(f"model_hub_{name}", **result)
+        return 0
+    except cli.TaskCliError as exc:
+        cli._print_task_error(exc, help_command=help_command)
+    except Exception:
+        # Neither an upstream error nor a malformed success is a public diagnostic.
+        cli._print_task_error(
+            cli.TaskCliError("Model Hub is unavailable.", code="model_hub_unavailable"), help_command=help_command,
+        )
+    return 1
+
+
+def _fields(row: dict, *keys: str) -> dict:
+    """Only named scalar leaves. Never pass a controller object through by reference."""
+    from core.handlers.model_hub.events import redact_untrusted_text
+
+    output = {}
+    for key in keys:
+        if key not in row:
+            continue
+        value = row[key]
+        if isinstance(value, str):
+            # Even display names and model ids can be supplied by a provider or pasted by a user.
+            output[key] = redact_untrusted_text(value)
+        elif value is None or isinstance(value, (bool, int, float)):
+            output[key] = value
+    return output
+
+
+def _order(ids: list | None) -> list[str] | None:
+    from core.handlers.model_hub.events import redact_untrusted_text
+
+    if ids is None:
+        return None
+    if not isinstance(ids, list) or not all(isinstance(item, str) for item in ids):
+        raise ValueError("Invalid source order")
+    return [redact_untrusted_text(item) for item in ids]
+
+
+def _health(row: dict) -> dict:
+    from core.handlers.model_hub.events import SOURCE_DETAIL_EVENT_REASONS
+
+    state = _fields(row, "status", "retry_at")
+    if row.get("detail_key") in SOURCE_DETAIL_EVENT_REASONS:
+        state["detail_key"] = row["detail_key"]
+    return state
+
+
+def _source(row: dict) -> dict:
+    models = row["models"]
+    source = _fields(row, "id", "display_name", "kind", "vendor", "protocol", "supply_channel", "billing",
+                     "enabled", "trial_pending", "last_discovered_at")
+    source["verification_pending"] = bool(row.get("verification_pending"))
+    source["state"] = _health(row["state"])
+    source["model_count"] = sum(not model.get("retired") for model in models)
+    # Missing on older controllers is unknown, not a clean bill of health.
+    source["model_issues"] = [
+        {**_fields(issue, "model_id"), **_health(issue)} for issue in row["model_issues"]
+    ] if "model_issues" in row else None
+    return source
+
+
+def _sources(service, args: Namespace) -> dict:
+    from vibe import cli
+
+    page = cli._page_request_from_args(args, help_command="vibe models sources --help", default_limit=cli.MAX_PAGE_LIMIT)
+    rows = service.list_sources(include_model_health=True)
+    if args.source is not None:
+        rows = [row for row in rows if row["id"] == args.source]
+    result = cli.page_sequence(rows, page)
+    command = ["vibe", "models", "sources"]
+    cli._add_optional_arg(command, "--source", args.source)
+    return {"sources": [_source(row) for row in result.items], **cli._paginated_fields(result, command=command)}
+
+
+def _chain(row: dict) -> dict:
+    from core.handlers.model_hub.events import SOURCE_DETAIL_EVENT_REASONS
+
+    chain = _fields(row, "model_id", "route_origin", "supply_state")
+    current = row.get("current")
+    chain["current"] = _fields(current, "source_id", "model_id") if current else None
+    override = row.get("manual_override")
+    if override:
+        chain["manual_override"] = {
+            **_fields(override, "cache_ttl"),
+            "hops": [_fields(hop, "source_id", "model_id") for hop in override["hops"]],
+        }
+    chain["chain"] = []
+    for hop in row["chain"]:
+        item = _fields(hop, "source_id", "model_id", "channel", "health", "runnable", "recovery", "retry_at")
+        reason = hop.get("reason")
+        if reason in SOURCE_DETAIL_EVENT_REASONS or reason in (
+            "native_cli_unavailable", "models.source.backoff.connection_failed", "source_missing", "model_unsupported",
+        ):
+            item["reason"] = reason
+        chain["chain"].append(item)
+    return chain
+
+
+def _routes(service, args: Namespace) -> dict:
+    from core.vibe_agents import VibeAgentAccessError
+    from vibe import cli
+
+    backend = args.backend or "vibey"
+    agent = None
+    if args.agent is not None:
+        if not args.agent.strip():
+            raise cli.TaskCliError("--agent requires a name", code="invalid_agent_models_target")
+        try:
+            agent = cli._agent_store(read_only=True).require_accessible(args.agent)
+        except VibeAgentAccessError:
+            raise cli.TaskCliError("Agent access denied.", code="agent_access_forbidden") from None
+        except ValueError:
+            raise cli.TaskCliError("Agent not found.", code="agent_not_found") from None
+        backend = agent.backend
+    # Antigravity is direct-only and has no ModelHubAgentSupplyConfig row.
+    supply = {"mode": "direct"} if backend == "antigravity" else service.get_agent_sources(backend)
+    target = _fields({"agent": agent.name if agent else None, "backend": backend}, "agent", "backend")
+    if supply["mode"] == "direct":
+        return {**target, "mode": "direct", "source_order": None, "chains": []}
+    if supply["mode"] != "hub":
+        raise ValueError("Unknown routing mode")
+    # The saved routes map alone omits automatic chains and live hop health.
+    return {
+        **target, "mode": "hub", "source_order": _order(supply["sources"]["order"]),
+        "chains": [_chain(row) for row in service.agent_chains(backend)
+                   if args.model is None or row["model_id"] == args.model],
+    }
+
+
+def _tool(row: dict) -> dict:
+    tool = _fields(row, "name", "enabled", "prefer_native")
+    for key in ("service_order", "executor_order", "effective_order"):
+        if key in row:
+            tool[key] = _order(row[key])
+    for key in ("default_model", "effective_default"):
+        if key in row:
+            tool[key] = _fields(row[key], "source_id", "model_id", "available") if row[key] else None
+    if "executor_candidates" in row:
+        candidates = []
+        for candidate in row["executor_candidates"]:
+            item = _fields(candidate, "kind", "source_id", "model_id", "trial_pending", "cooldown_until")
+            if "state" in candidate:
+                item["state"] = _health(candidate["state"])
+            if "settings" in candidate:
+                item["settings"] = _fields(candidate["settings"], "enabled", "results")
+            candidates.append(item)
+        tool["executor_candidates"] = candidates
+    status = row["status"]
+    latest = status.get("latest_ok")
+    # A refusal's reason comes from provider evidence. Report the affected pair and aspect, not the text.
+    tool["status"] = {
+        "latest_ok": _fields(latest, "source_id", "model_id", "mode", "at") if latest else None,
+        "refused": [_fields(item, "source_id", "model_id", "aspect", "at") for item in status["refused"]],
+        "verified": [_fields(item, "source_id", "model_id", "mode", "at") for item in status.get("verified", [])],
+    }
+    return tool
+
+
+def _tools(service, args: Namespace) -> dict:
+    rows = asyncio.run(service.hosted_tools_status())["hosted_tools"]["tools"]
+    return {"tools": [_tool(row) for row in rows if row["name"] in ("web_search", "web_fetch", "image_generate")
+                      and (args.tool is None or row["name"] == args.tool)]}
+
+
+def _quota(service, args: Namespace) -> dict:
+    summary = asyncio.run(service.quota_summary(force=args.refresh))
+    sources = []
+    for row in summary["sources"]:
+        if args.source is not None and row["source_id"] != args.source:
+            continue
+        source = _fields(row, "source_id", "vendor", "display_name", "plan", "fetched_at", "state")
+        source["windows"] = [
+            _fields(window, "id", "kind", "scope_model", "used_pct", "window_seconds", "resets_at")
+            for window in row["windows"]
+        ]
+        sources.append(source)
+    quota = _fields(summary, "refresh_interval_seconds")
+    quota["sources"] = sources
+    if "pending" in summary:
+        pending = set(summary["pending"])
+        quota["pending"] = [source["source_id"] for source in sources if source["source_id"] in pending]
+    return {"quota": quota}
+
+
+_COUNTERS = (
+    "requests", "token_reports", "input_tokens", "cached_input_tokens", "output_tokens", "fast_requests",
+    "cache_write_input_tokens", "cache_write_1h_input_tokens", "cache_write_30m_input_tokens",
+    "cache_write_12h_input_tokens", "cache_write_uncaptured_reports", "cache_write_ttl_uncaptured_reports",
+    "api_cost_usd", "api_cost_lower_bound", "excluded_tokens", "service_reported_usd", "excluded_service_requests",
+)
+
+
+def _usage(service, args: Namespace) -> dict:
+    from core.handlers.model_hub.usage import USAGE_DEFAULT_WINDOW_DAYS, USAGE_WINDOW_KEYS
+    from vibe import cli
+
+    if args.window:
+        if len(set(args.window)) != 1 or args.window[0] not in USAGE_WINDOW_KEYS:
+            raise cli.TaskCliError("Invalid usage window.", code="invalid_arguments")
+        summary = asyncio.run(service.usage_summary(window=args.window[0]))
+    else:
+        # As in GET /api/models/usage, a missing or malformed legacy days parameter uses the default.
+        try:
+            days = int(args.days or USAGE_DEFAULT_WINDOW_DAYS)
+        except ValueError:
+            days = USAGE_DEFAULT_WINDOW_DAYS
+        summary = asyncio.run(service.usage_summary(days=days))
+    usage = _fields(summary, "window_days", "window_key", "from_day", "to_day", "from_at", "to_at", "granularity")
+    usage["totals"] = _fields(summary["totals"], *_COUNTERS)
+    usage["pricing"] = _fields(summary.get("pricing", {}), "currency", "price_table_date", "service_price_date", "pending")
+    usage["sources"] = [
+        {**_fields(row, "source_id", "last_metered_at", *_COUNTERS),
+         "models": [_fields(model, "model_id", "priced", *_COUNTERS) for model in row["models"]]}
+        for row in summary["sources"]
+    ]
+    usage["services"] = [
+        _fields(row, "source_id", "service_id", "tool", "requests", "billable_requests", "uncertain_requests",
+                "reported_requests", "reported_usd", "api_cost_usd", "api_cost_lower_bound", "priced")
+        for row in summary.get("services", [])
+    ]
+    return {"usage": usage}
+
+
+def _status(service, args: Namespace) -> dict:
+    from core.handlers.model_hub.events import EVENT_REASON_AUTHORITY
+    from vibe import cli
+
+    if args.events_limit < 1:
+        raise cli.TaskCliError("--events-limit must be positive.", code="invalid_arguments")
+    limit = min(args.events_limit, 100)
+    engine = asyncio.run(service.engine_status())
+    runtime = asyncio.run(service.runtime_status())
+    events = []
+    for row in service.list_events(limit=limit)[:limit]:
+        event = _fields(row, "id", "ts", "kind", "agent", "model_id", "from_source", "to_source", "severity")
+        if row.get("reason") in EVENT_REASON_AUTHORITY:
+            event["reason"] = row["reason"]
+        events.append(event)
+    return {
+        "engine": _fields(engine, "state", "update_state", "active_release", "default_release", "available_release",
+                          "min_avibe_version", "auto_update", "last_checked_at"),
+        "runtime": {
+            **_fields(runtime, "enabled", "host_platform", "committed_release", "running_release"),
+            "status": _fields(runtime["status"], "installed_version", "verified", "health", "last_check"),
+        },
+        "events": events,
+    }

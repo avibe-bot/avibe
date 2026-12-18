@@ -3628,10 +3628,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # can report its current bindings. Do not start it or cache a snapshot.
         return await reader() if reader is not None else None
 
-    async def read_sources(self) -> list[dict]:
+    async def read_sources(self, *, include_model_health: bool = False) -> list[dict]:
         await self._reconcile_subscription_sign_in()
         self.request_inventory_refresh()
-        return await asyncio.to_thread(self.list_sources, registered=await self.picker_registrations())
+        return await asyncio.to_thread(
+            self.list_sources, registered=await self.picker_registrations(), include_model_health=include_model_health,
+        )
 
     async def _reconcile_subscription_sign_in(self) -> None:
         reader = getattr(self.adapter, "subscription_sign_in_required", None)
@@ -3674,9 +3676,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise
                     logger.warning("Could not persist Model Hub subscription warning")
 
-    def list_sources(self, *, registered: RegisteredModels | None = None) -> list[dict]:
+    def list_sources(
+        self, *, registered: RegisteredModels | None = None, include_model_health: bool = False,
+    ) -> list[dict]:
         config = registered_picker_config(self.store.load(), registered)
-        return [self._source_payload(source, config) for source in config.sources]
+        rows = [self._source_payload(source, config) for source in config.sources]
+        if include_model_health:
+            # CLI-only opt-in: the Web Source contract omits model_states. Never expose
+            # the raw map, which can also contain targets outside the visible inventory.
+            for source, row in zip(config.sources, rows):
+                row["model_issues"] = [
+                    {"model_id": model.id, **source.model_states[model.id].to_payload()}
+                    for model in source.models if not model.retired and model.id in source.model_states
+                ]
+        return rows
 
     async def _search_free_check(
         self,

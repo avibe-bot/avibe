@@ -136,7 +136,9 @@ async def _post(path: str, body: dict[str, Any]) -> Any:
 class ModelHubRemoteService:
     """Mirror the UI-facing service API without owning config or engine state."""
 
-    def list_sources(self) -> list[dict]:
+    def list_sources(self, *, include_model_health: bool = False) -> list[dict]:
+        if include_model_health:
+            return _rpc_sync("list_sources", {"include_model_health": True})
         return _rpc_sync("list_sources")
 
     async def observe_source(self, payload: dict) -> dict:
