@@ -428,7 +428,7 @@ class DeviceChat:
             hop = await hub.resolve_hop(conversation.model, process_scope=scope, turn_id=turn_id)
             selection = selection_from_hop(hop)
             # Explicitly erase provider-native declarations as well as local tools.
-            endpoint = replace(selection.endpoint, hosted_tools={}, image_models=None)
+            endpoint = replace(selection.endpoint, hosted_tools={})
             origin = Origin(endpoint.provider, endpoint.protocol, endpoint.model_id)
             messages = tuple(
                 UserMessage((TextBlock(content),)) if role == "user" else

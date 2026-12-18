@@ -52,8 +52,7 @@ from .provenance import (
 from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
 
 from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILABLE_CODE, THREAD_CALLS_HEADER, read_thread_calls, thread_mode
-from .hosted_images import IMAGE_CALL_MAX_BYTES
-from .hosted_turn import IMAGE_TOOL, TurnHostedTools
+from .hosted_turn import TurnHostedTools
 from .request import ModelHubRequest, forwarded_caller_headers
 from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_gateway import GRANT_HEADER, HANDBACK_HEADER, NativeGateway
@@ -901,7 +900,6 @@ class ModelHubTurnGateway:
         if token is None:
             return refused(401, "authentication_error")
         tool = request.match_info["tool"]
-        image = tool == IMAGE_TOOL
 
         def live_turn() -> tuple[str, TurnHostedTools | None] | None:
             return self.correlation.live_hosted_turn(
@@ -911,15 +909,10 @@ class ModelHubTurnGateway:
         # A turn that admits no more work is answered first, before its body is read.
         if live_turn() is None:
             return refused(409, "turn_not_live")
-        # Every step proportional to the request or the answer runs off the
-        # controller loop. A search call's arguments are small; an image call
-        # adds its reference images, each within read's inline limit. The bound
-        # is on the bytes parsed: an encoded body would be inflated past it, and
-        # on the loop, before the check could see it.
         if (
             request.headers.get("Content-Encoding", "identity").strip().lower() not in {"", "identity"}
             or request.content_length is None
-            or request.content_length > (IMAGE_CALL_MAX_BYTES if image else _HOSTED_TOOL_REQUEST_MAX_BYTES)
+            or request.content_length > _HOSTED_TOOL_REQUEST_MAX_BYTES
         ):
             return refused(400, "invalid_request_error")
         raw = await request.read()
@@ -936,13 +929,9 @@ class ModelHubTurnGateway:
             with self._own_turn_call(live[0]):
                 # Only what the caller's live turn froze may run.
                 language = self._language_provider() or "en"
-                result = await (
-                    self.service.run_image_tool(payload, turn=live[1], language=language) if image
-                    else self.service.run_hosted_tool(tool, payload, turn=live[1], language=language)
-                )
+                result = await self.service.run_hosted_tool(tool, payload, turn=live[1], language=language)
         except ModelHubError as exc:
             return refused(exc.status, exc.code)
-        # An image answer carries megabytes of base64: encode it off the loop.
         body = await asyncio.to_thread(lambda: json.dumps(result).encode("utf-8"))
         return web.Response(
             body=body,

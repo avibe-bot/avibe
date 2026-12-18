@@ -1359,22 +1359,12 @@ async def test_hop_resolution_states_each_enabled_hosted_tool(tmp_path):
                 "include": ["web_search_call.action.sources"],
                 "replay": "assumed",
             },
-            # The bundled overlay's verified image model on an OpenAI key, its params as sorted lists.
-            "image_generate": {
-                "models": [{
-                    "source_id": "src_primary01", "model_id": "gpt-image-2",
-                    "description": "GPT Image 2: precise prompts, legible text, edits",
-                    "params": ["images", "n", "size"], "size_forms": ["pixels"],
-                }],
-                "default": {"source_id": "src_primary01", "model_id": "gpt-image-2"},
-            },
         }
         _assert_mandatory_fields("hop-resolution.schema.json", hop, HOSTED_TOOL_MANDATORY_FIELDS)
         image = {"source_id": "src_primary01", "model_id": "gpt-image-2", "description": "OpenAI images",
                  "params": ["images", "n", "size"], "size_forms": ["pixels"]}
         _validate("hop-resolution.schema.json", {**hop, "hosted_tools": {
             "web_search": {"native": "unsupported", "replay": "unsupported"},
-            "image_generate": {"models": [image], "default": {"source_id": "src_primary01", "model_id": "gpt-image-2"}},
         }})
         for broken in (
             # Declaration and include belong to an assumed native tool only.
@@ -1384,9 +1374,8 @@ async def test_hop_resolution_states_each_enabled_hosted_tool(tmp_path):
             {"web_search": {"mode": "proxy", "executor": None, "replay": False}},
             {"web_search": {"native": "assumed", "declaration": {"type": "web_search"}, "include": [], "replay": True}},
             {"image_generation": {"native": "unsupported", "replay": "unsupported"}},
-            # image_generate is absent rather than empty, and names only what the enum needs.
-            {"image_generate": {"models": [], "default": {"source_id": "src_primary01", "model_id": "gpt-image-2"}}},
-            {"image_generate": {"models": [{**image, "endpoint": "images"}], "default": image}},
+            # Even a previously valid image inventory is no longer a turn declaration.
+            {"image_generate": {"models": [image], "default": {"source_id": "src_primary01", "model_id": "gpt-image-2"}}},
         ):
             with pytest.raises(ValidationError):
                 _validate("hop-resolution.schema.json", {**hop, "hosted_tools": broken})

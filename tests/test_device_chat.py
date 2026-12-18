@@ -151,7 +151,7 @@ async def test_final_only_tool_blocks_are_rejected_and_get_honest_handoff(contro
 
     class Adapter:
         async def stream(self, request, cancel):
-            assert request.tools == () and request.endpoint.hosted_tools == {} and request.endpoint.image_models is None
+            assert request.tools == () and request.endpoint.hosted_tools == {}
             yield Done(AssistantMessage((block,), Origin("synthetic", "openai_chat", "synthetic-model"), "stop",
                                         hosted_summary=HostedSummary({}) if kind == "hosted" else None))
 

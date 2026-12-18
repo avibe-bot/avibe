@@ -60,7 +60,6 @@ def test_first_sweep_keeps_registered_names_even_after_recordless_rename(tmp_pat
 
 
 def test_sweep_matches_a_whole_final_component_with_either_separator(tmp_path, monkeypatch):
-    import base64
 
     monkeypatch.setenv('AVIBE_HOME', str(tmp_path / 'home'))
     ensure_sqlite_state()
@@ -71,8 +70,7 @@ def test_sweep_matches_a_whole_final_component_with_either_separator(tmp_path, m
         images = []
         for n in (1, 2):
             blob = b'\xff\xd8\xff\xe0' + bytes([n]) * 64
-            image = asyncio.run(media.save_image(base64.b64encode(blob).decode()))
-            path = Path(image.path)
+            path = media._store(blob, 'image/jpeg')
             os.utime(path, (old, old))
             images.append(path)
             # The second path contains the complete content name but its final

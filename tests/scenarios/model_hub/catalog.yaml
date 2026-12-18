@@ -194,7 +194,7 @@ scenarios:
     layer: contract
     test: tests/test_model_hub_vibey_consumer.py::test_released_config_adds_only_empty_vibey_supply
   - id: MH-HOSTED-001
-    name: A Vibey hop's hosted tools come from the overlay's priors and current refusals, with no probe; proxied search runs on an executor chain and image_generate names its model from a deterministic enum
+    name: A Vibey hop resolves search and fetch without scanning or declaring image models; the standalone RPC and Settings use a deterministic image inventory
     status: covered
     kind: contract
     layer: contract
@@ -205,7 +205,7 @@ scenarios:
       - tests/test_model_hub_hosted_tools_resolution.py::test_the_executor_chain_follows_the_users_order_then_vibeys
       - tests/test_model_hub_hosted_tools_resolution.py::test_a_custom_relays_models_take_the_priors_of_the_vendor_that_claims_each
       - tests/test_model_hub_hosted_tools_resolution.py::test_the_image_enum_is_deterministic_with_the_default_first
-      - tests/test_model_hub_hosted_tools_resolution.py::test_a_turn_freezes_its_tools_executors_and_image_enum_and_each_hop_states_its_own_facts
+      - tests/test_model_hub_hosted_tools_resolution.py::test_a_turn_freezes_only_search_and_fetch_and_each_hop_states_its_own_facts
   - id: MH-HOSTED-002
     name: Absent hosted-tools config means every tool is on; an rc-era section keeps each tool's enabled, and a broken section or entry turns only its tools off without the whole-section Model Hub reset
     status: covered
@@ -304,11 +304,11 @@ scenarios:
       - tests/test_hosted_activity.py::test_the_im_line_names_a_subscription_and_a_shared_response_cost
       - tests/test_hosted_activity.py::test_the_im_line_leaves_no_mention_or_masked_link_live_in_untrusted_text
   - id: MH-HOSTED-UI-012
-    name: A completed image_generate call saves and registers its file for the tool card and gives the model its path and file:// URI without auto-appending unlinked images to the final reply; a textless stop after it is still an empty reply, and the turn keeps its first hop's image models
+    name: Historical image_generate records still replay, compact and render as cards without auto-attaching unlinked files to new replies
     status: covered
     kind: contract
     layer: contract
-    test: tests/test_vibey_agent.py::test_generated_images_are_attached_only_when_the_agent_links_them
+    test: tests/test_vibey_agent.py::test_historical_image_replays_and_compacts_without_a_live_tool
     related_tests:
       - tests/test_agent_transcript.py::test_a_final_commits_as_the_loops_reply_decision_says
       - tests/agent_core/agent/test_loop.py::test_tool_result_settlement_keeps_the_first_committed_image_record
@@ -492,15 +492,14 @@ scenarios:
       - tests/test_hosted_activity.py::test_deferred_search_has_no_card_or_share_of_an_earlier_search_cost
       - tests/test_agent_activity_service.py::test_reload_omits_only_old_deferred_search_cards
   - id: MH-HOSTED-VIBEY-007
-    name: An image_generate call goes to the gateway's image endpoint with its arguments alone, after the turn's frozen models accept every argument and its reference images are read as read reads them; the images it returns are saved through the media sink and its record names those files; no base64 enters history, and a call that saved no file is a failed record with its code
+    name: Vibey never advertises or executes image_generate, including from warm persisted prompt prefixes; historical image files remain registered
     status: covered
     kind: contract
     layer: contract
-    test: tests/test_vibey_agent.py::test_an_image_the_endpoint_returns_is_saved_through_the_media_sink_and_its_record_names_the_file
+    test: tests/test_model_hub_hosted_images.py::test_a_live_vibey_turn_cannot_generate_images_even_when_enabled
     related_tests:
-      - tests/test_vibey_agent.py::test_an_image_call_is_checked_against_the_turns_models_and_its_references_read_before_it_runs
-      - tests/test_vibey_agent.py::test_vibeys_image_tool_runs_on_the_gateways_image_endpoint_from_the_hop_it_resolves
-      - tests/test_vibey_agent.py::test_a_generated_image_is_kept_as_an_immutable_file_its_bytes_name_and_type
+      - tests/test_vibey_prompt_snapshots.py::test_restart_drops_retired_image_tool_from_a_warm_prefix
+      - tests/test_tool_activity_projection.py::test_hosted_images_use_the_exact_canonical_registration_without_a_trace
       - tests/test_agent_transcript.py::test_the_media_sweep_keeps_every_file_a_row_registers_and_takes_only_stale_orphans
   - id: MH-HOSTED-UI-001
     name: A Tools-tab control writes only the field it changes, and a tool's controls hold while its write is out
@@ -3260,16 +3259,16 @@ scenarios:
     layer: contract
     test: tests/test_model_hub_hosted_executor.py::test_a_refused_listed_executor_model_is_listed_again_and_leaves_once_unlisted
   - id: MH-HOSTED-GATEWAY-007
-    name: image_generate runs directly on the images endpoint of a model its turn's frozen enum names, admitted on the final snapshot with no fallback; an argument the model does not take or a model no longer admitted fails before anything runs; only usable base64 images complete; only an upstream refusal of the model or its endpoint is learned; each offered path is verified through the pinned engine
+    name: The generate_image RPC admits a model against current inventory with no fallback, validates arguments and results, meters calls, and learns only upstream model or endpoint refusals; each offered path is verified through the pinned engine
     status: covered
     kind: contract
     layer: contract
     test: tests/test_model_hub_hosted_images.py::test_an_image_call_runs_directly_on_the_named_models_source
     related_tests:
       - tests/test_model_hub_hosted_images.py::test_a_ratio_and_reference_images_map_to_the_endpoints_fields
-      - tests/test_model_hub_hosted_images.py::test_an_image_call_its_turn_cannot_make_is_refused_unrun
+      - tests/test_model_hub_hosted_images.py::test_an_unlisted_image_model_is_refused_unrun
       - tests/test_model_hub_hosted_images.py::test_an_argument_the_model_does_not_take_fails_before_anything_runs
-      - tests/test_model_hub_hosted_images.py::test_a_model_gone_mid_turn_is_unavailable_and_the_record_names_the_others
+      - tests/test_model_hub_hosted_images.py::test_a_model_gone_before_admission_is_unavailable_and_the_record_names_the_others
       - tests/test_model_hub_hosted_images.py::test_only_usable_images_complete_the_call
       - tests/test_model_hub_hosted_images.py::test_only_an_upstream_refusal_of_the_model_or_endpoint_is_learned
       - tests/test_model_hub_hosted_images.py::test_a_custom_relay_offers_the_image_models_it_lists_until_its_endpoint_refuses_them

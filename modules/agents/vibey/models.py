@@ -20,14 +20,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-import re
 from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from core.agent_core.agent.models import ModelSelection
 from core.agent_core.ai.provider import (
     HostedToolRoute,
-    ImageModel,
-    ImageModels,
     ModelCapabilities,
     ModelEndpoint,
     ProviderAdapter,
@@ -58,28 +55,20 @@ _FACTS = ("assumed", "unsupported")
 _SEARCH_KEYS = {"assumed": {"native", "replay", "declaration", "include"}, "unsupported": {"native", "replay"}}
 #: A key an ``unsupported`` entry may carry: the hop's own Source refused the tool (C-6 ``refused``).
 _REFUSED_KEY = "refused"
-_IMAGE_KEYS = {"source_id", "model_id", "description", "params", "size_forms"}
-_IMAGE_PARAMS = {"size", "images", "n"}
-_SIZE_FORMS = {"pixels", "ratio"}
-_SOURCE_ID = re.compile(r"src_[a-z0-9]{8,}")
 
 
-def _hosted_routes(raw: Any) -> tuple[dict[str, HostedToolRoute], Optional[ImageModels]]:
-    """``HopResolution.hosted_tools``: each enabled search tool's facts as its route, and ``image_generate``'s models."""
+def _hosted_routes(raw: Any) -> dict[str, HostedToolRoute]:
+    """Read the turn's search and fetch routes from ``HopResolution.hosted_tools``."""
     if not isinstance(raw, Mapping):
         raise HopResolutionError("hop has no hosted_tools")
     routes: dict[str, HostedToolRoute] = {}
-    images: Optional[ImageModels] = None
     for tool, entry in raw.items():
         try:
-            if tool == "image_generate":
-                images = _image_models(entry)
-            else:
-                routes[tool] = _hosted_route(tool, entry)
+            routes[tool] = _hosted_route(tool, entry)
         except (TypeError, ValueError, KeyError) as error:
             # Every malformed entry fails here, whatever the parse raised on it.
             raise HopResolutionError(f"hop hosted tool {tool!r} is invalid: {error}") from None
-    return routes, images
+    return routes
 
 
 def _hosted_route(tool: Any, entry: Any) -> HostedToolRoute:
@@ -111,37 +100,6 @@ def _hosted_route(tool: Any, entry: Any) -> HostedToolRoute:
     )
 
 
-def _image_models(entry: Any) -> ImageModels:
-    """``image_generate``'s models, default first, exactly as the hop schema allows them (§7.2)."""
-    if not isinstance(entry, Mapping) or set(entry) != {"models", "default"}:
-        raise ValueError("an image_generate entry has exactly models and default")
-    raw_models, default = entry["models"], entry["default"]
-    if not isinstance(raw_models, list) or not raw_models:
-        raise ValueError("models is a non-empty list")
-    models = []
-    for item in raw_models:
-        if not isinstance(item, Mapping) or set(item) != _IMAGE_KEYS:
-            raise ValueError(f"an image model has exactly {', '.join(sorted(_IMAGE_KEYS))}")
-        if not isinstance(item["source_id"], str) or not _SOURCE_ID.fullmatch(item["source_id"]):
-            raise ValueError("an image model names its Source")
-        for name in ("model_id", "description"):
-            if not isinstance(item[name], str) or not item[name]:
-                raise ValueError(f"an image model has a {name}")
-        params, forms = item["params"], item["size_forms"]
-        if not isinstance(params, list) or not set(params) <= _IMAGE_PARAMS or len(set(params)) != len(params):
-            raise ValueError("params lists distinct size, images and n")
-        if not isinstance(forms, list) or not set(forms) <= _SIZE_FORMS or len(set(forms)) != len(forms):
-            raise ValueError("size_forms lists distinct pixels and ratio")
-        models.append(
-            ImageModel(item["source_id"], item["model_id"], item["description"], tuple(params), tuple(forms))
-        )
-    if not isinstance(default, Mapping) or set(default) != {"source_id", "model_id"}:
-        raise ValueError("default is a Source id and a model id")
-    if (models[0].source_id, models[0].model_id) != (default["source_id"], default["model_id"]):
-        raise ValueError("the default is the first model")
-    return ImageModels(tuple(models))
-
-
 def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
     """Build the loop's selection from one ``HopResolution`` (hop-resolution.schema.json)."""
     if hop.get("backend") != "vibey":
@@ -157,7 +115,7 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         isinstance(key, str) and isinstance(value, str) for key, value in headers.items()
     ):
         raise HopResolutionError("hop request_headers must map strings to strings")
-    hosted_tools, image_models = _hosted_routes(hop.get("hosted_tools"))
+    hosted_tools = _hosted_routes(hop.get("hosted_tools"))
     raw = hop.get("capabilities")
     if not isinstance(raw, Mapping):
         raise HopResolutionError("hop has no capabilities")
@@ -213,7 +171,6 @@ def selection_from_hop(hop: Mapping[str, Any]) -> ModelSelection:
         native_responses_grant=(hop.get("native_responses_grant") if protocol == "openai_responses"
                                 and isinstance(hop.get("native_responses_grant"), str) else None),
         hosted_tools=hosted_tools,
-        image_models=image_models,
     )
     return ModelSelection(endpoint=endpoint, capabilities=capabilities)
 

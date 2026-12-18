@@ -1400,7 +1400,7 @@ class VibeyAgent(BaseAgent):
         # Job-backed tools receive the loop's tracking wrapper, so Stop kills foreground commands.
         tools = mark_skill_loads(filter_local_tools(
             (
-                *hosted_tools(router, self._gateway_client, self.media, language=self._language),
+                *hosted_tools(router, self._gateway_client),
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
