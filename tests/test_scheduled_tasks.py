@@ -6863,10 +6863,11 @@ def test_recovered_agent_run_resubmits_through_real_session_gate(
         execution = service._inflight_executions.get(request.id)
         assert execution is not None
         await execution
-        for _ in range(100):
-            if not controller.session_turns.in_flight:
-                break
-            await asyncio.sleep(0)
+        # The scheduler hands off to a separate Turn task. Loop ticks do not
+        # guarantee that its off-loop dispatch guard has finished.
+        turn = controller.session_turns.in_flight.get(session_id)
+        if turn is not None:
+            await asyncio.wait_for(asyncio.shield(turn.task), timeout=3)
 
     asyncio.run(_exercise())
 
