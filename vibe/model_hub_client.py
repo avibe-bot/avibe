@@ -117,7 +117,9 @@ async def _post(path: str, body: dict[str, Any]) -> Any:
             transport=internal_client._async_transport(endpoint),
             base_url=endpoint.base_url,
             headers=endpoint.headers,
-            timeout=httpx.Timeout(MODEL_HUB_RPC_TIMEOUT_SECONDS, connect=2.0),
+            # Let the image executor's own deadline settle and report usage before IPC times out.
+            timeout=httpx.Timeout(MODEL_HUB_RPC_TIMEOUT_SECONDS + (30 if body.get("operation") == "generate_image" else 0),
+                                  connect=2.0),
         )
     except _TRANSPORT_ERRORS:
         raise _ControllerUnreached() from None
@@ -400,6 +402,9 @@ class ModelHubRemoteService:
 
     async def quota_summary(self, *, force: bool = False) -> dict:
         return await _rpc("quota_summary", {"force": force})
+
+    async def generate_image(self, arguments: dict[str, Any]) -> dict:
+        return await _rpc("generate_image", {"arguments": arguments})
 
     async def hosted_tools_status(self) -> dict:
         return await _rpc("hosted_tools_status", {})

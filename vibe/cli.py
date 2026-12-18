@@ -5734,6 +5734,12 @@ async def _wait_for_run_result(
     )
 
 
+def cmd_models_image(args):
+    from vibe.cli_models import cmd_models_image as _impl
+
+    return _impl(args)
+
+
 def cmd_models_list(args):
     from vibe.cli_models import cmd_models_list as _impl
 
@@ -16797,9 +16803,9 @@ def build_parser():
 
     models_parser = subparsers.add_parser(
         "models",
-        help="Inspect Model Hub: models, sources, routing, quota, usage and status (read-only)",
+        help="Inspect Model Hub or generate and edit images",
         description=(
-            "Read-only view of Model Hub. 'list' shows the models available to use; 'sources', 'routes', 'tools', "
+            "'image' generates or edits images. 'list' shows available models; 'sources', 'routes', 'tools', "
             "'quota', 'usage' and 'status' show where they come from, how requests are routed, hosted tool "
             "settings, subscription quota, token usage and engine status. Nothing here changes settings; "
             "use the Web UI to change them."
@@ -16807,7 +16813,7 @@ def build_parser():
         error_help_command="vibe models --help",
     )
     models_subparsers = models_parser.add_subparsers(
-        dest="models_command", metavar="{list,sources,routes,tools,quota,usage,status}", required=True,
+        dest="models_command", metavar="{list,image,sources,routes,tools,quota,usage,status}", required=True,
     )
     models_list_parser = models_subparsers.add_parser(
         "list",
@@ -16825,6 +16831,21 @@ def build_parser():
         limit_default=f"{DEFAULT_PAGE_LIMIT} for chat and {MAX_PAGE_LIMIT} for image",
     )
     _add_json_noop(models_list_parser)
+
+    image = models_subparsers.add_parser(
+        "image", help="Generate or edit images", error_help_command="vibe models image --help",
+    )
+    prompt = image.add_mutually_exclusive_group(required=True)
+    prompt.add_argument("--prompt", metavar="TEXT", help="Generation or editing prompt")
+    prompt.add_argument("--prompt-file", metavar="PATH", help="UTF-8 prompt file (up to 64 KiB)")
+    image.add_argument("--model", metavar="ID", help="Image model (default: Model Hub's effective default)")
+    image.add_argument("--image", metavar="PATH", action="append", help="Local reference image (repeat up to 8 times)")
+    image.add_argument("--size", help="Pixels (1024x1024) or ratio (16:9)")
+    image.add_argument("--n", metavar="COUNT", default=1, help="Number of images (1–4, default: 1)")
+    image.add_argument("--out", metavar="PATH", help="Output file or directory (directory for multiple images)")
+    image.add_argument("--option", action="append", metavar="KEY=VALUE", help="Provider option (repeatable)")
+    image.add_argument("--options-json", action="append", metavar="JSON", help="Provider options as a JSON object")
+    _add_json_noop(image)
 
     def models_read_parser(name, help_text):
         parser = models_subparsers.add_parser(name, help=help_text, error_help_command=f"vibe models {name} --help")
@@ -18646,6 +18667,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "show"): "member",
     ("agent", "models"): "member",
     ("models", "list"): "member",
+    ("models", "image"): "member",
     ("models", "sources"): "member",
     ("models", "routes"): "member",
     ("models", "tools"): "member",
@@ -19148,6 +19170,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             sys.exit(cmd_runs_cancel(args))
         parser.error("runs command is required")
     if args.command == "models":
+        if args.models_command == "image":
+            sys.exit(cmd_models_image(args))
         if args.models_command == "list":
             sys.exit(cmd_models_list(args))
         sys.exit(cmd_models_read(args))

@@ -56,8 +56,8 @@ def test_image_generate_spec_schema_and_conditional_params():
     assert model_prop["type"] == "string" and "enum" not in model_prop
     assert model_prop["description"] == f"Optional. Omit to use the default (gpt-image-2). {LIST_HINT}"
     assert set(schema["properties"]) == {"model", "prompt", "size", "images", "n"}
-    assert schema["properties"]["images"]["maxItems"] == MAX_IMAGES
-    assert schema["properties"]["n"]["maximum"] == MAX_IMAGES
+    assert schema["properties"]["images"]["maxItems"] == MAX_IMAGES == 8
+    assert schema["properties"]["n"]["maximum"] == 4
 
     minimal = image_generate_spec(ImageModels((_model("grok-imagine-image", "", params=(), size_forms=()),)))
     assert set(minimal.input_schema["properties"]) == {"model", "prompt"}

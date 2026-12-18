@@ -11,14 +11,14 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Mapping
 
 from core.agent_core.messages import IMAGE_MIME_TYPES
 # Vibey checks a call by the same bounds and size grammar before sending, so nothing it sends is refused here.
-from core.agent_core.tools.hosted import MAX_IMAGES, size_form
+from core.agent_core.tools.hosted import MAX_IMAGES, MAX_IMAGE_OUTPUTS, size_form
 from core.agent_core.tools.read import MAX_INLINE_IMAGE_BYTES, detect_supported_image_mime_type
-from vibe.backend_model_catalog import ImageModelSpec, image_model_family
+from vibe.backend_model_catalog import IMAGE_CALL_FIELDS, ImageModelSpec, image_model_family
 
 from .hosted_executor import ExecutorCallRefused, Say, failed_record, failure
 
@@ -34,6 +34,32 @@ IMAGE_RESPONSE_MAX_BYTES: Final = IMAGES_TOTAL_MAX_BYTES * 4 // 3 + 1024 * 1024
 _SIZE_FIELDS: Final = {"pixels": "size", "ratio": "aspect_ratio"}
 
 
+_RESERVED_OPTIONS = IMAGE_CALL_FIELDS | {"image", "response_format", "user"}
+_URL_PREFIXES = ("http://", "https://", "file://", "data:")
+
+
+def validate_image_options(options: object) -> dict[str, Any]:
+    """Only a small JSON object of scalars or short scalar lists, never another input channel."""
+
+    if not isinstance(options, dict) or len(options) > 16:
+        raise ValueError("Image options must be an object with at most 16 keys.")
+    for key, value in options.items():
+        if not isinstance(key, str) or not key or key.strip() != key or key.casefold() in _RESERVED_OPTIONS:
+            raise ValueError("Invalid or reserved image option key.")
+        items = value if isinstance(value, list) else [value]
+        if len(items) > 16:
+            raise ValueError("Image option lists can have at most 16 items.")
+        for item in items:
+            if item is not None and not isinstance(item, (str, bool, int, float)):
+                raise ValueError("Image options accept only JSON scalars or lists of scalars.")
+            if isinstance(item, str) and item.lstrip().lower().startswith(_URL_PREFIXES):
+                raise ValueError("Image options cannot contain URLs or data URIs.")
+    encoded = json.dumps(options, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    if len(encoded) > 4096:
+        raise ValueError("Image options exceed 4096 bytes.")
+    return options
+
+
 @dataclass(frozen=True)
 class ImageCall:
     model: str
@@ -42,6 +68,7 @@ class ImageCall:
     n: int | None = None
     # Each reference image's MIME type and base64 data, as read resolved them.
     images: tuple[tuple[str, str], ...] = ()
+    options: Mapping[str, Any] = field(default_factory=dict)
 
     @property
     def given(self) -> tuple[str, ...]:
@@ -58,7 +85,7 @@ def parse_image_call(payload: object) -> ImageCall:
     if not isinstance(payload, dict) or set(payload) != {"arguments"}:
         raise ExecutorCallRefused("invalid_request_error", 400)
     arguments = payload["arguments"]
-    if not isinstance(arguments, dict) or set(arguments) - {"model", "prompt", "size", "images", "n"}:
+    if not isinstance(arguments, dict) or set(arguments) - {"model", "prompt", "size", "images", "n", "options"}:
         raise ExecutorCallRefused("invalid_request_error", 400)
     model, prompt = arguments.get("model"), arguments.get("prompt")
     size, n, images = arguments.get("size"), arguments.get("n"), arguments.get("images")
@@ -66,10 +93,14 @@ def parse_image_call(payload: object) -> ImageCall:
         (model is not None and not isinstance(model, str))
         or not isinstance(prompt, str) or not prompt.strip()
         or (size is not None and size_form(size) is None)
-        or (n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_IMAGES))
+        or (n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_IMAGE_OUTPUTS))
         or (images is not None and (not isinstance(images, list) or not 1 <= len(images) <= MAX_IMAGES))
     ):
         raise ExecutorCallRefused("invalid_request_error", 400)
+    try:
+        options = validate_image_options(arguments.get("options", {}))
+    except ValueError:
+        raise ExecutorCallRefused("invalid_request_error", 400) from None
     references = []
     for encoded in images or ():
         # Vibey read each one as ``read`` reads it; the gateway checks again as the execution boundary.
@@ -81,7 +112,7 @@ def parse_image_call(payload: object) -> ImageCall:
         if mime is None:
             raise ExecutorCallRefused("invalid_request_error", 400)
         references.append((mime, encoded))
-    return ImageCall(model or "", prompt, size, n, tuple(references))
+    return ImageCall(model or "", prompt, size, n, tuple(references), options)
 
 
 def _image_mime(data: bytes) -> str | None:
@@ -111,7 +142,11 @@ def image_request(call: ImageCall, spec: ImageModelSpec, *, api_key: bool) -> di
     The engine routes a body with reference images to ``/v1/images/edits``.
     """
 
-    body: dict[str, Any] = {**spec.request, "prompt": call.prompt}
+    body: dict[str, Any] = {**spec.request, **call.options, "prompt": call.prompt}
+    if call.options.get("background") == "transparent" and "output_format" not in call.options:
+        body["output_format"] = "png"
+    if body.get("output_format") == "png" and "output_compression" not in call.options:
+        body.pop("output_compression", None)
     if call.n is not None:
         body["n"] = call.n
     if call.size is not None:

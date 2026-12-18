@@ -17,10 +17,11 @@ import aiohttp
 import pytest
 
 from config.v2_config import ModelHubHostedToolConfig, ModelHubImageModelChoice, ModelHubModelConfig
-from core.handlers.model_hub import hosted_images as images_module
+from core.handlers.model_hub import ModelHubError, hosted_images as images_module
 from core.handlers.model_hub import hosted_tools as hosted_tools_module
 from core.handlers.model_hub.adapter import RawOutcomeKind
 from core.handlers.model_hub.capability_evidence import EvidenceFeature
+from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
 from core.handlers.model_hub.stream_wire import ProtocolUsageReport
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
@@ -103,6 +104,66 @@ async def test_discovered_and_explicit_only_images_use_exact_inventory(tmp_path,
     assert offered == [row["model_id"] for row in card["models"]] == ["gpt-image-2.7", "gpt-image-2", "gpt-image-2.6"]
     assert status == 200 and answer["execution"]["executor_origin"]["model"] == expected
     assert service.adapter.invocations == [(OPENAI, expected, "vibey")]
+
+
+@pytest.mark.parametrize("options", [
+    None, [], "png", {"nested": {"x": 1}}, {"nested": [[1]]}, {"nested": [{}]}, {"x": [1] * 17},
+    {"x": "字" * 1364}, {str(i): 1 for i in range(17)}, {"x": float("inf")}, {"x": float("nan")},
+    {"x": "http://host"}, {"x": [1, "  HTTPS://host"]}, {"x": "File://path"}, {"x": ["data:abc"]},
+    *[{key: 1} for key in ("model", "prompt", "images", "image", "n", "size", "aspect_ratio", "stream",
+                           "response_format", "user", " N", "MODEL", "")],
+])
+def test_invalid_options_are_rejected_at_the_shared_execution_boundary(options):
+    with pytest.raises(images_module.ExecutorCallRefused):
+        images_module.parse_image_call({"arguments": {"prompt": "test", "options": options}})
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ({"background": "transparent"}, {"output_format": "png", "background": "transparent"}),
+    ({"output_format": "png", "quality": "high"}, {"output_format": "png", "quality": "high"}),
+    ({"background": "transparent", "output_format": "webp"},
+     {"background": "transparent", "output_format": "webp", "output_compression": 90}),
+    ({"output_format": "png", "output_compression": 75}, {"output_format": "png", "output_compression": 75}),
+])
+async def test_image_rpc_overrides_only_provider_defaults_and_meters_the_effective_pair(tmp_path, options, expected):
+    service = _vibey_service(tmp_path, _sources()[::-1], handles=[_served(PNG)])
+    service.store.config.hosted_tools[IMAGE] = ModelHubHostedToolConfig(
+        enabled=True, default_image=ModelHubImageModelChoice(OPENAI, "gpt-image-2"),
+    )
+    result = await dispatch_model_hub_rpc(service, "generate_image", {"arguments": {"prompt": "a cat", "options": options}})
+    assert dict(service.adapter.requests[0]) == {"prompt": "a cat", **expected}
+    assert result["execution"]["executor_source_name"] == "OpenAI key"
+    assert _usage_of(service, OPENAI) and latest_ok(service, IMAGE) == (OPENAI, "gpt-image-2", "direct")
+
+
+async def test_standalone_call_can_use_an_explicit_alias_without_a_default_but_never_a_disabled_tool(tmp_path):
+    relay = _source(OPENAI, "Relay", vendor="custom", protocol="openai_chat", model_id="relay/art")
+    service = _vibey_service(tmp_path, [relay], handles=[_served(PNG)])
+    args = {"prompt": "edit", "images": [PNG] * 8, "n": 4, "size": "3:2", "options": {"future": [1, True, None]}}
+    with pytest.raises(ModelHubError, match="image_model_unavailable"):
+        await service.generate_image({"arguments": args})
+    args["model"] = "relay/art"
+    result = await service.generate_image({"arguments": args})
+    assert result["record"]["status"] == "completed"
+    assert dict(service.adapter.requests[0]) == {
+        "prompt": "edit", "n": 4, "aspect_ratio": "3:2", "future": [1, True, None], "response_format": "b64_json",
+        "images": [{"image_url": f"data:image/png;base64,{PNG}"}] * 8,
+    }
+    service.store.config.hosted_tools[IMAGE] = ModelHubHostedToolConfig(enabled=False)
+    with pytest.raises(ModelHubError, match="tool_not_enabled"):
+        await service.generate_image({"arguments": args})
+    assert len(service.adapter.invocations) == 1
+
+
+@pytest.mark.parametrize(("status", "code"), [(400, "model_not_found"), (404, "not_found_error")])
+async def test_option_refusal_does_not_disable_the_model_or_its_siblings(tmp_path, status, code):
+    outcome = _outcome(RawOutcomeKind.HTTP_ERROR, status=status, code=code, source_id=GEMINI)
+    service = _vibey_service(tmp_path, [_sources()[1]], handles=[InvokeHandle(outcome), _served(PNG, source_id=GEMINI)])
+    result = await service.generate_image({"arguments": {"prompt": "test", "options": {"image_size": "2K"}}})
+    assert f"HTTP {status}" in result["record"]["error"]
+    assert len(service.freeze_turn_hosted_tools(service.store.config).images) == 2
+    assert (await service.generate_image({"arguments": {"prompt": "test"}}))["record"]["status"] == "completed"
+    assert service.adapter.invocations[0] == service.adapter.invocations[1]
 
 
 async def test_an_image_call_runs_directly_on_the_named_models_source(tmp_path):
@@ -308,7 +369,7 @@ async def test_a_custom_relay_offers_the_image_models_it_lists_until_its_endpoin
     {"model": "gpt-image-2", "prompt": " "},
     {"model": "gpt-image-2", "prompt": "a cat", "n": 5},
     {"model": "gpt-image-2", "prompt": "a cat", "size": "large"},
-    {"model": "gpt-image-2", "prompt": "a cat", "images": [PNG] * 5},
+    {"model": "gpt-image-2", "prompt": "a cat", "images": [PNG] * 9},
     {"model": "gpt-image-2", "prompt": "a cat", "images": ["not base64!"]},
     {"model": "gpt-image-2", "prompt": "a cat", "images": [NOT_AN_IMAGE]},
     {"model": "gpt-image-2", "prompt": "a cat", "images": [BMP]},
@@ -323,13 +384,13 @@ async def test_a_malformed_image_call_is_refused_before_anything_runs(tmp_path, 
 
 
 async def test_an_image_call_body_is_bounded_by_its_reference_images(tmp_path, monkeypatch):
-    """MH-HOSTED-GATEWAY-007: four reference images at read's inline limit fit; more is refused before parsing."""
+    """MH-HOSTED-GATEWAY-007: eight reference images at read's inline limit fit; more is refused before parsing."""
 
     service = _vibey_service(tmp_path, _sources())
     padded = json.dumps({"arguments": {"model": "gpt-image-2", "prompt": "x" * images_module.IMAGE_CALL_MAX_BYTES}})
     (status, answer), _ = await _call(service, None, raw=padded.encode())
     assert (status, answer["error"]["code"]) == (400, "invalid_request_error")
-    assert images_module.IMAGE_CALL_MAX_BYTES > 4 * (images_module.MAX_INLINE_IMAGE_BYTES * 4 // 3)
+    assert images_module.IMAGE_CALL_MAX_BYTES > 8 * (images_module.MAX_INLINE_IMAGE_BYTES * 4 // 3)
 
 
 PRICED = ImageModelSpec(

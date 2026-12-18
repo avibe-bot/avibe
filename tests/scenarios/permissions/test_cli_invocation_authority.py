@@ -721,6 +721,7 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         *[
             (role, ["models", name, *flags], ("models", name), admitted)
             for name, flags in (
+                ("image", ["--prompt", "a lighthouse"]),
                 ("sources", []), ("routes", ["--agent", "probe"]), ("tools", []), ("quota", []),
                 ("quota", ["--refresh"]), ("usage", []), ("status", []),
             )

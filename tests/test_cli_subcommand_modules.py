@@ -89,7 +89,7 @@ EXTRACTED_COMMANDS: dict[str, tuple[str, ...]] = {
         "cmd_agent_import",
         "cmd_agent_run",
     ),
-    "vibe.cli_models": ("cmd_models_list", "cmd_models_read"),
+    "vibe.cli_models": ("cmd_models_list", "cmd_models_image", "cmd_models_read"),
     "vibe.cli_bot_project": (
         "cmd_bot_list",
         "cmd_bot_show",
@@ -299,6 +299,7 @@ def test_vibe_cli_reexports_and_coroutine_parity(module_name: str, symbol_names:
         ["project", "update", "--help"],
         ["models", "--help"],
         ["models", "list", "--help"],
+        ["models", "image", "--help"],
         ["models", "sources", "--help"],
         ["models", "routes", "--help"],
         ["models", "tools", "--help"],

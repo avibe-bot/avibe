@@ -1121,9 +1121,10 @@ def listed_image_spec(model_id: str, family: str | None = None) -> ImageModelSpe
         if template is not None:
             return replace(template, id=model_id, description=model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS],
                            prices=(), tokens_per_image=None)
-    params = IMAGE_MODEL_PARAMS if family == "xai" else ("n", "size") if family == "imagen" else ()
+    params = ("n", "size") if family == "imagen" else IMAGE_MODEL_PARAMS
+    forms = ("ratio",) if family in {"xai", "imagen"} else IMAGE_SIZE_FORMS
     return ImageModelSpec(
-        model_id, model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS], params, ("ratio",) if params else (),
+        model_id, model_id[:IMAGE_MODEL_DESCRIPTION_MAX_CHARS], params, forms,
         kinds=IMAGE_MODEL_KINDS if family == "xai" else ("api_key",), request_json='{"response_format":"b64_json"}',
     )
 
