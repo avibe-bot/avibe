@@ -21,6 +21,7 @@ _MISSING_SUBCOMMANDS = [
     (["bot"], "{list,show,create,set,update,remove}",
      "usage: vibe bot [-h] {list,show,create,set,update,remove} ...", None),
     (["runs"], "{list,show,cancel}", "usage: vibe runs [-h] {list,show,cancel} ...", None),
+    (["models"], "{list}", "usage: vibe models [-h] {list} ...", None),
     (["model-requests"], "{list,show,export}", "usage: vibe model-requests [-h] {list,show,export} ...", None),
     (["harness"], "{status}", "usage: vibe harness [-h] {status} ...", None),
     (["session"], "{list,get,queue,send-now,update}", "usage: vibe session [-h] {list,get,queue,send-now,update} ...",

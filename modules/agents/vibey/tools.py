@@ -283,10 +283,9 @@ def _image_refusal(models: ImageModels, arguments: dict[str, Any], say: Say) -> 
         return say("hostedTools.image.unknownArguments", names=", ".join(unknown)), "image_argument_invalid"
     chosen = next((model for model in models.models if model.model_id == arguments.get("model")), None)
     if not v2_config.is_model_hub_model_id(arguments.get("model")):
-        available = image_model_names(model.model_id for model in models.models)
         reason = say("hostedTools.image.notOffered", model=str(arguments.get("model")))
-        if available:
-            reason += " " + say("modelHub.hostedTools.imageAlternatives", models=available)
+        if models.models:
+            reason += " " + say("modelHub.hostedTools.imageAlternatives")
         return reason, "image_model_unavailable"
     prompt = arguments.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():

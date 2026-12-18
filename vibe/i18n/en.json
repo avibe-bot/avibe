@@ -1504,7 +1504,7 @@
       "imageModelUnavailable": "{model} is no longer available this turn.",
       "imageParamUnsupported": "{model} does not take {param}.",
       "imageParamTakers": "Models that take it: {models}.",
-      "imageAlternatives": "Available: {models}."
+      "imageAlternatives": "Run `vibe models list --type image` to list the available image model IDs."
     },
     "events": {
       "sourceFallback": "provider",

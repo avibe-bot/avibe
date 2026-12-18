@@ -1504,7 +1504,7 @@
       "imageModelUnavailable": "本轮中 {model} 已不可用。",
       "imageParamUnsupported": "{model} 不支持 {param}。",
       "imageParamTakers": "支持它的模型：{models}。",
-      "imageAlternatives": "可用：{models}。"
+      "imageAlternatives": "运行 `vibe models list --type image` 查看可用的图片模型 ID。"
     },
     "events": {
       "sourceFallback": "供应商",

@@ -427,7 +427,9 @@ class FeishuLongConnection:
         app_id: str,
         app_secret: str,
         handle_event: Callable[[bytes], Optional[Dict[str, Any]]],
+        on_connection: Optional[Callable[[bool], None]] = None,
     ) -> None:
+        self._on_connection = on_connection
         self._base_url = base_url.rstrip("/")
         self._app_id = app_id
         self._app_secret = app_secret
@@ -580,6 +582,8 @@ class FeishuLongConnection:
             return
         self._label = label
         # The URL's query is the ticket; only where and which connection is logged.
+        if self._on_connection:
+            self._on_connection(True)
         logger.info("Feishu long connection: connected to %s", self._label)
 
     def _fetch_endpoint(self) -> str:
@@ -664,6 +668,8 @@ class FeishuLongConnection:
         socket, self._socket = self._socket, None
         if socket is None:
             return
+        if self._on_connection:
+            self._on_connection(False)
         await close_socket(socket)
         if self._held is socket:
             self._held = None

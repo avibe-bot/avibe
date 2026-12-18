@@ -6218,6 +6218,27 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+@app.get("/api/platforms/connected-accounts", include_in_schema=False)
+async def platform_accounts_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import internal_client
+
+        context = _request_authorization_context()
+        if context is None or not context.is_instance_owner:
+            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
+        try:
+            result = await internal_client.connected_accounts()
+        except Exception as exc:
+            # The UI can outlive the controller during restart or upgrade.
+            logger.debug("IM account status unavailable: %s", type(exc).__name__)
+            result = {"platforms": {}}
+        response = jsonify(result)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.route("/api/agent-backends", methods=["GET"])
 def agent_backends_get():
     from vibe import api
@@ -11222,6 +11243,14 @@ async def thread_settings_delete(starlette_request: FastAPIRequest):
     return await _dispatch_native_ui_request(starlette_request, handler)
 
 
+def _im_verification_response(payload: dict, result: dict):
+    # The verifier uses the stored credential iff no token was supplied.
+    context = _request_authorization_context()
+    if result.get("ok") and not payload.get("bot_token") and not (context and context.is_instance_owner):
+        return jsonify({"ok": True})
+    return jsonify(result)
+
+
 @app.route("/api/slack/auth_test", methods=["POST"])
 def slack_auth_test():
     from vibe import api
@@ -11231,7 +11260,7 @@ def slack_auth_test():
         payload.get("bot_token", ""),
         proxy_url=payload.get("proxy_url"),
     )
-    return jsonify(result)
+    return _im_verification_response(payload, result)
 
 
 @app.route("/api/slack/channels", methods=["POST"])
@@ -11258,7 +11287,7 @@ async def discord_auth_test():
         payload.get("bot_token", ""),
         proxy_url=payload.get("proxy_url"),
     )
-    return jsonify(result)
+    return _im_verification_response(payload, result)
 
 
 @app.route("/api/discord/guilds", methods=["POST"])
@@ -11312,7 +11341,7 @@ async def telegram_auth_test():
         payload.get("bot_token", ""),
         proxy_url=payload.get("proxy_url")
     )
-    return jsonify(result)
+    return _im_verification_response(payload, result)
 
 
 @app.route("/api/telegram/chats", methods=["POST"])

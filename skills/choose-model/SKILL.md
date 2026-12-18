@@ -2,7 +2,7 @@
 name: choose-model
 slug: choose-model
 description: Choose the model, reasoning effort, and speed for work you hand out or continue. Match them to the work and how fast it is needed. See and switch an existing Session's settings rather than start over, and pass the choice explicitly.
-version: 0.3.3
+version: 0.3.4
 ---
 
 # Choose a Model
@@ -12,9 +12,11 @@ Before you dispatch or continue work, pick the model, reasoning effort, and spee
 ## 1. See what is configured
 - `vibe agent list` shows each enabled Agent with its backend, default model, and effort.
 - `vibe agent models <agent>` lists the models and efforts an Agent can use, and which of them have a fast tier.
+- `vibe models list` lists the Model Hub's chat models with their reasoning efforts; add `--agent <name>` or `--backend <backend>` to see what one Agent or backend can use.
+- `vibe models list --type image` lists the Model Hub's image-generation models. Pass one of its IDs as the `model` of the `image_generate` tool; leave `model` out to use the default.
 - `vibe session models --session-id <id>` shows a Session's current model, effort, and speed, and exactly what it can switch to. This is the menu the user sees in the Web.
 
-Choose from these lists. A Vibey or OpenCode Agent runs every family its list shows. A Claude Code Agent runs only Claude, a Codex Agent only GPT, and an Antigravity Agent runs the models configured on that account. If the family that fits is not configured, use the closest one and tell the user when it matters.
+Choose from these chat-model lists. A Vibey or OpenCode Agent runs every family its list shows. A Claude Code Agent runs only Claude, a Codex Agent only GPT, and an Antigravity Agent runs the models configured on that account. If the family that fits is not configured, use the closest one and tell the user when it matters.
 
 ## 2. Match the work to a family
 Judge by family, not version; a family keeps its character across releases. These profiles come from the Avibe team's daily use.

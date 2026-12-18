@@ -162,6 +162,7 @@ class FakeFeishu:
     endpoint_code: int = 0
     endpoint_msg: str = "ok"
     bot_open_id: str = "ou_bot"
+    app_name: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.received: List[ReceivedFrame] = []
@@ -266,7 +267,7 @@ class FakeFeishu:
         return web.json_response({"code": 0, "msg": "ok", "tenant_access_token": "t-fake", "expire": 7200})
 
     async def _bot_info(self, _request: web.Request) -> web.Response:
-        return web.json_response({"code": 0, "msg": "ok", "bot": {"open_id": self.bot_open_id}})
+        return web.json_response({"code": 0, "bot": {"open_id": self.bot_open_id, "app_name": self.app_name}})
 
     async def _socket(self, request: web.Request) -> web.StreamResponse:
         if self.handshake_refusals:
