@@ -3419,6 +3419,8 @@
         },
         "image": {
           "title": "Available image models",
+          "titleCount_one": "Available image models ({{count}})",
+          "titleCount_other": "Available image models ({{count}})",
           "noUnitPrice": "No unit price",
           "perImage": "${{usd}} / image",
           "perImageEstimated": "≈ ${{usd}} / image",
