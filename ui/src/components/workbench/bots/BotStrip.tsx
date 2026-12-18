@@ -323,7 +323,7 @@ function HoldMark({ held }: { held: HeldBot }) {
     if (held.pointer !== 'mouse' || held.progress <= 0) return null;
     return (
       <span className="pointer-events-none absolute inset-0 grid place-items-center" aria-hidden="true">
-        <PressRing progress={held.progress} />
+        <PressRing progress={held.progress} durationMs={held.ringDurationMs} />
       </span>
     );
   }

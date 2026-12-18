@@ -1,3 +1,4 @@
+import { isIosDevice } from './platform';
 import { VOICE_LEVEL_INTERVAL_MS } from './voiceActivity';
 import {
   contextStateName,
@@ -36,7 +37,7 @@ export {
 
 const PCM_SAMPLE_RATE = 16_000;
 const PCM_WORKLET_NAME = 'avibe-voice-pcm-capture';
-const PCM_DELIVERY_MS = 250;
+const PCM_DELIVERY_MS = 100;
 const PCM_BYTES_PER_SAMPLE = 2;
 const WAV_HEADER_BYTES = 44;
 const DEFAULT_SEGMENT_OVERLAP_MS = 500;
@@ -247,7 +248,7 @@ const prewarmDropReason = (
 ): VoicePrewarmDrop | null => {
   if (prewarmedAudioContextConstructor !== constructor) return 'constructor';
   if (!canReuseAudioContext(context)) return 'state';
-  if (prewarmedAcrossHidden) return 'hidden';
+  if (prewarmedAcrossHidden && isIosDevice()) return 'hidden';
   // The page has since found that another rate renders (lib/voiceEngine).
   if (prewarmedRate !== preferredVoiceSampleRate()) return 'rate';
   return null;
@@ -297,11 +298,11 @@ const watchVisibility = (): void => {
   if (watchingVisibility || typeof document === 'undefined') return;
   watchingVisibility = true;
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') prewarmedAcrossHidden = true;
+    if (document.visibilityState === 'hidden' && isIosDevice()) prewarmedAcrossHidden = true;
   });
   // A page restored from the back/forward cache was hidden too.
   window.addEventListener('pageshow', (event) => {
-    if (event.persisted) prewarmedAcrossHidden = true;
+    if (event.persisted && isIosDevice()) prewarmedAcrossHidden = true;
   });
 };
 

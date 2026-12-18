@@ -22,10 +22,21 @@ import { LazyImageViewerLightbox } from './components/ui/image-viewer-lightbox-l
 import { LazyNewProjectDialog } from './components/workbench/LazyNewProjectDialog';
 import { LazyAgentRoutePickerMenu } from './components/workbench/lazyAgentRoutePickerMenu';
 import { LazySettingsOverlayDialog } from './components/settings/SettingsOverlayRouteSurface';
+import { LazyComposerHoldActiveCard, LazyComposerHoldActiveSurface } from './components/voice/ComposerHold';
 import { LazyMainBotHoldActiveOverlay } from './components/voice/MainBotVoice';
 import { LazyBotHoldActiveLayer } from './components/workbench/bots/BotHold';
 import { VoiceRuntimePrefetch } from './lib/voiceRuntimeLoader';
 import { withCopy } from './i18n/surfaceCopy';
+
+const VoiceHoldPrefetch = {
+  preload: () => Promise.allSettled([
+    VoiceRuntimePrefetch.preload(),
+    LazyComposerHoldActiveCard.preload(),
+    LazyComposerHoldActiveSurface.preload(),
+    LazyBotHoldActiveLayer.preload(),
+    LazyMainBotHoldActiveOverlay.preload(),
+  ]),
+};
 
 const DeferredApiDomainsPrefetch = {
   preload: () => Promise.all([
@@ -181,11 +192,9 @@ export function preloadInitialRoute(): void {
 const PREFETCH_ORDER = [
   LazyNewProjectDialog,
   ChatPage,
+  VoiceHoldPrefetch,
   LazyHomeGuide,
   LazyAgentRoutePickerMenu,
-  VoiceRuntimePrefetch,
-  LazyMainBotHoldActiveOverlay,
-  LazyBotHoldActiveLayer,
   LazyImageViewerLightbox,
   DeferredInboxPreview,
   DeferredMarkdown,

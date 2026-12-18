@@ -92,10 +92,15 @@ describe('voice realtime client protocol', () => {
       openSocket: connect(socket),
     });
     const start = session.start();
-    expect(session.sendPcm(new Int16Array([1]))).toBe(true);
+    // Buffers up to 128 x 100 ms PCM chunks (12.8 s) safely while WS handshakes.
+    const chunk100ms = new Int16Array(1_600);
+    chunk100ms[0] = 1;
+    for (let i = 0; i < 128; i += 1) {
+      expect(session.sendPcm(chunk100ms)).toBe(true);
+    }
     socket.open();
     await start;
-    expect(socket.sent.some((frame) => JSON.parse(frame).type === 'audio')).toBe(true);
+    expect(socket.sent.filter((frame) => JSON.parse(frame).type === 'audio')).toHaveLength(128);
     await expect(session.finish()).resolves.toEqual({
       text: '最终文本',
       cleanup: 'success',

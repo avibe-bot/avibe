@@ -155,6 +155,8 @@ export type HoldToTalkOptions = {
   canHold?: (pointerType: string) => boolean;
   /** A press released before `holdMs` without moving: called inside pointerup, so it may focus. */
   onTap?: () => void;
+  /** Called once when the press enters the ring-filling state (`ringDelayMs`, or immediately if `ringDelayMs <= 0`). */
+  onRingStart?: () => void;
   /** The gesture's numbers, or the numbers for a press's `pointerType` (a mouse and a finger
    *  on one surface hold differently). Read when the press starts. */
   gesture?: Partial<HoldGesture> | ((pointerType: string) => Partial<HoldGesture>);
@@ -215,7 +217,7 @@ type Press = {
   element: HTMLElement;
   startedAt: number;
   timer: ReturnType<typeof setTimeout>;
-  frame: number;
+  ringTimer: ReturnType<typeof setTimeout> | null;
   /** Stops the window following a press the element has not captured (a mouse before `holdMs`). */
   unfollow: (() => void) | null;
   /** Stops the window hearing a finger's moves, release and cancel, which it does for the whole press. */
@@ -473,6 +475,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
   const [editText, setEditText] = useState('');
   const [seconds, setSeconds] = useState(0);
   const [progress, setProgress] = useState(0);
+  const [ringDurationMs, setRingDurationMs] = useState<number | null>(null);
   const [outcome, setOutcome] = useState<HoldOutcome | null>(null);
   const [canUndoCancel, setCanUndoCancel] = useState(false);
   const [geo, setGeoState] = useState<VoiceArcGeo | null>(null);
@@ -660,7 +663,12 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     press.current = null;
     if (!current) return;
     clearTimeout(current.timer);
-    cancelAnimationFrame(current.frame);
+    if (current.ringTimer) clearTimeout(current.ringTimer);
+    current.ringTimer = null;
+    if (mounted.current) {
+      setProgress(0);
+      setRingDurationMs(null);
+    }
     current.unfollow?.();
     current.ends?.();
     if (current.micTimer) clearTimeout(current.micTimer);
@@ -693,6 +701,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     updateEditText('');
     updateSeconds(0);
     setProgress(0);
+    setRingDurationMs(null);
     setInterruptReason(null);
     setCanRetry(false);
     setLiveUnavailable(false);
@@ -1090,7 +1099,8 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     current.reached = true;
     // A press the App was following, and whose word did not come by now: the page's own take.
     if (current.followed && !current.taken && !current.miss) current.miss = 'unanswered';
-    cancelAnimationFrame(current.frame);
+    if (current.ringTimer) clearTimeout(current.ringTimer);
+    current.ringTimer = null;
     if (current.unfollow) {
       // A hold now: the pointer is the element's until the press ends, wherever it goes. If the
       // capture is refused, the window goes on following it.
@@ -1103,6 +1113,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       }
     }
     setProgress(1);
+    setRingDurationMs(null);
     if (isAndroidCompatibility() && !hasNativeVoiceCapture()) {
       end('mic-failed');
       return;
@@ -1204,8 +1215,10 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     current.taken = true;
     current.reached = true;
     clearTimeout(current.timer);
-    cancelAnimationFrame(current.frame);
+    if (current.ringTimer) clearTimeout(current.ringTimer);
+    current.ringTimer = null;
     setProgress(1);
+    setRingDurationMs(null);
     startTake(true, current.startedAt, nativeTake);
     return true;
   }, [startTake]);
@@ -1899,7 +1912,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     if (clock.current) clearInterval(clock.current);
     if (press.current) {
       clearTimeout(press.current.timer);
-      cancelAnimationFrame(press.current.frame);
+      if (press.current.ringTimer) clearTimeout(press.current.ringTimer);
       press.current.unfollow?.();
       press.current.ends?.();
       if (press.current.micTimer) clearTimeout(press.current.micTimer);
@@ -2097,14 +2110,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     const miss = !isMouse && hasNativeVoiceHold() && !followed
       ? holdMissReason(surfaceId, event.clientX, event.clientY)
       : undefined;
-    const tick = () => {
-      const current = press.current;
-      if (!current || current.startedAt !== startedAt) return;
-      const elapsed = Date.now() - startedAt;
-      setProgress(Math.max(0, Math.min(1, (elapsed - ringDelayMs) / Math.max(1, holdMs - ringDelayMs))));
-      current.frame = requestAnimationFrame(tick);
-    };
-    press.current = {
+    const current: Press = {
       pointerId: event.pointerId,
       gesture,
       x: event.clientX,
@@ -2112,7 +2118,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       element,
       startedAt,
       timer: setTimeout(() => void holdReached(), holdMs + (followed ? NATIVE_HOLD_GRACE_MS : 0)),
-      frame: requestAnimationFrame(tick),
+      ringTimer: null,
       unfollow,
       ends,
       followed,
@@ -2124,22 +2130,39 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
       micTimer: null,
       holdStart: null,
     };
+    press.current = current;
     // The App records its own takes; in a page, the device is started while the press is held,
     // where a take may record: nothing about the microphone is asked before this account's yes.
     // When the start value is at or above `holdMs`, the microphone opens at recognition instead
     // of racing a second timer against `holdReached`.
     if (!isAndroidCompatibility() && !hasNativeVoiceCapture() && availableRef.current === true && voiceConsentForPress() === 'granted') {
       const start = pressMicStart(event.pointerType);
-      press.current.holdStart = start;
+      current.holdStart = start;
       if (start.ms < holdMs) {
         const permission = permissionState();
-        press.current.micTimer = setTimeout(() => void openMic(startedAt, permission), start.ms);
+        current.micTimer = setTimeout(() => void openMic(startedAt, permission), start.ms);
       }
     }
     setOutcome(null);
-    setProgress(0);
     setOver('home');
     toPhase('pressing');
+    if (ringDelayMs <= 0) {
+      const remainingMs = Math.max(0, holdMs);
+      setProgress(remainingMs > 0 ? 0.01 : 1);
+      setRingDurationMs(remainingMs > 0 ? remainingMs : null);
+      latest.current.onRingStart?.();
+    } else {
+      setProgress(0);
+      setRingDurationMs(null);
+      current.ringTimer = setTimeout(() => {
+        if (press.current !== current || current.reached || current.taken || !mounted.current) return;
+        current.ringTimer = null;
+        const remainingMs = Math.max(0, current.gesture.holdMs - (Date.now() - current.startedAt));
+        setProgress(remainingMs > 0 ? 0.01 : 1);
+        setRingDurationMs(remainingMs > 0 ? remainingMs : null);
+        latest.current.onRingStart?.();
+      }, ringDelayMs);
+    }
   }, [clearUndo, holdReached, onPointerCancel, onPointerMove, onPointerUp, openMic, setGeo, setOver, surfaceId, toPhase]);
 
   const onLostPointerCapture = useCallback((event: ReactPointerEvent<HTMLElement>) => {
@@ -2238,6 +2261,7 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setEditText: updateEditText,
     seconds,
     progress,
+    ringDurationMs,
     outcome,
     canUndoCancel,
     geo,

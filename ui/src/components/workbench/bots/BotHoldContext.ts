@@ -8,7 +8,7 @@ import type { HoldOver, HoldPhase } from '../../voice/useHoldToTalk';
 // handlers an avatar binds. This module is the component-free handle avatars import.
 
 /** The avatar a hold is on, and how far it is. */
-export type HeldBot = { handle: string; phase: HoldPhase; progress: number; pointer: HoldPointer; over?: HoldOver };
+export type HeldBot = { handle: string; phase: HoldPhase; progress: number; ringDurationMs?: number | null; pointer: HoldPointer; over?: HoldOver };
 
 /** The press handlers an avatar spreads on its button. `onPointerDown` takes the avatar's tap
  *  (opening its conversation); `onClick` and `onContextMenu` mark the events the hold answered

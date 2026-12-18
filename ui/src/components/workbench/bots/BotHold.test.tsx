@@ -13,33 +13,60 @@ import { capabilitiesFor } from '../../../lib/testing/instanceRoleCapabilities';
 import { BotHoldProvider } from './BotHold';
 import { holdOwnsTouch, useBotHold } from './BotHoldContext';
 import { MOUSE_HOLD_GESTURE } from '../../voice/useHoldToTalk';
+import { noteVoiceStatus } from '../../../lib/voiceConsent';
 
 // The hold's own path is useHoldToTalk's test, and the gesture on the strip is the browser's
 // (e2e/voice-shortcut/strip.spec.ts). Here: the one hold every avatar shares stays usable when the
 // Bot a take was for goes away.
 const hold = vi.hoisted(() => ({
   phase: 'idle' as string,
+  progress: 0,
+  ringDurationMs: null as number | null,
+  available: true as boolean | null,
   discard: vi.fn(),
   sendLocked: vi.fn(),
   options: null as null | {
     context?: () => unknown;
+    onRingStart?: () => void;
     gesture?: ((pointerType: string) => unknown) | unknown;
     holdSurface?: string;
   },
   listSessionMessages: vi.fn(),
+  prewarmVoiceCapture: vi.fn(async () => undefined),
+  hasNativeVoiceCapture: vi.fn(() => false),
+  idleCallbacks: [] as Array<() => void>,
 }));
 vi.mock('../../voice/useHoldToTalk', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../voice/useHoldToTalk')>()),
   useHoldToTalk: (options: NonNullable<typeof hold.options>) => ({
     ...((hold.options = options), {}),
-    phase: hold.phase, interruptReason: 'send-failed', text: 'heard', stash: '', seconds: 3, progress: 0, outcome: null,
-    available: true, holdable: hold.phase !== 'interrupted', canRetry: false,
+    phase: hold.phase, interruptReason: 'send-failed', text: 'heard', stash: '', seconds: 3,
+    progress: hold.progress, ringDurationMs: hold.ringDurationMs, outcome: null,
+    available: hold.available, holdable: hold.phase !== 'interrupted', canRetry: false,
     bind: {
       onPointerDown: () => {}, onPointerMove: () => {}, onPointerUp: () => {}, onPointerCancel: () => {},
       onLostPointerCapture: () => {}, onClick: () => {}, onContextMenu: () => {},
     },
     sendInterrupted: () => {}, sendLocked: hold.sendLocked, retry: () => {}, discard: hold.discard, dismiss: () => {},
   }),
+}));
+vi.mock('../../../lib/chatPrefetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../lib/chatPrefetch')>()),
+  whenIdle: (run: () => void) => {
+    hold.idleCallbacks.push(run);
+    return () => {
+      const idx = hold.idleCallbacks.indexOf(run);
+      if (idx !== -1) hold.idleCallbacks.splice(idx, 1);
+    };
+  },
+}));
+vi.mock('../../../lib/native', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../lib/native')>()),
+  hasNativeVoiceCapture: () => hold.hasNativeVoiceCapture(),
+}));
+vi.mock('../../../lib/voiceRuntimeLoader', () => ({
+  getLoadedVoiceRuntime: () => ({ prewarmVoiceCapture: hold.prewarmVoiceCapture }),
+  loadVoiceRuntime: async () => ({ prewarmVoiceCapture: hold.prewarmVoiceCapture }),
 }));
 vi.mock('../../../context/ApiContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../context/ApiContext')>()),
@@ -117,10 +144,16 @@ describe('the hold every Bot avatar shares', () => {
   afterEach(() => {
     cleanup();
     hold.phase = 'idle';
+    hold.progress = 0;
+    hold.ringDurationMs = null;
+    hold.available = true;
     hold.options = null;
     hold.discard.mockReset();
     hold.sendLocked.mockReset();
     hold.listSessionMessages.mockReset();
+    hold.prewarmVoiceCapture.mockReset().mockResolvedValue(undefined);
+    hold.hasNativeVoiceCapture.mockReset().mockReturnValue(false);
+    hold.idleCallbacks.length = 0;
   });
 
   it("hears a take in the held Bot's own conversation", async () => {
@@ -218,5 +251,102 @@ describe('the hold every Bot avatar shares', () => {
     rendered.rerender(tree(true));
     expect(mounts).toBe(1);
     expect(hold.options?.holdSurface).toBe('bot_avatar');
+  });
+
+  it('starts loadVoiceContext once on onRingStart (never on fast taps) and reuses that promise in context()', async () => {
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    hold.listSessionMessages.mockResolvedValue({
+      messages: [
+        { author: 'user', type: 'user', text: '早安', content: {} },
+        { author: 'agent', type: 'result', text: '早安，今天做什么？', content: {} },
+      ],
+      next_after_id: null,
+    });
+    const { getByText } = render(view([pm, cso]));
+
+    // Fast tap (< ringDelayMs): pointerDown without onRingStart triggers 0 listSessionMessages calls.
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    expect(hold.listSessionMessages).not.toHaveBeenCalled();
+
+    // Crossing ringDelayMs triggers onRingStart -> starts listSessionMessages once.
+    hold.options?.onRingStart?.();
+    expect(hold.listSessionMessages).toHaveBeenCalledTimes(1);
+    expect(hold.listSessionMessages).toHaveBeenCalledWith('ses_pm', expect.objectContaining({ tail: true, cache: false }));
+
+    // startTake reading context() reuses the in-flight promise instead of issuing a second request.
+    const ctxPromise = hold.options?.context?.();
+    expect(hold.listSessionMessages).toHaveBeenCalledTimes(1);
+    await expect(ctxPromise).resolves.toEqual({ reply: '早安，今天做什么？', userPrevious: '早安' });
+  });
+
+  it('does not prefetch loadVoiceContext on onRingStart when voice consent is not granted or voice is unavailable', () => {
+    noteVoiceStatus({ available: true, consent: 'declined' });
+    const { getByText, rerender } = render(view([pm, cso]));
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    hold.options?.onRingStart?.();
+    expect(hold.listSessionMessages).not.toHaveBeenCalled();
+
+    noteVoiceStatus({ available: true, consent: 'granted' });
+    hold.available = false;
+    rerender(view([pm, cso]));
+    hold.options?.onRingStart?.();
+    expect(hold.listSessionMessages).not.toHaveBeenCalled();
+  });
+
+  it('idle-prewarms AudioContext/AudioWorklet when voice is available on web/desktop, without touching getUserMedia', () => {
+    const getUserMedia = vi.fn();
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia } });
+
+    // Read-only viewer: never mounts ActiveBotHold and never prewarms.
+    const viewer = render(view([pm, cso], capabilitiesFor('viewer')));
+    expect(hold.idleCallbacks).toHaveLength(0);
+    viewer.unmount();
+
+    // Unavailable voice: never prewarms.
+    hold.available = false;
+    const unavailable = render(view([pm, cso]));
+    expect(hold.idleCallbacks).toHaveLength(0);
+    unavailable.unmount();
+
+    // Available web/desktop voice: schedules idle prewarm without requesting microphone access.
+    hold.available = true;
+    const ready = render(view([pm, cso]));
+    expect(hold.idleCallbacks).toHaveLength(1);
+    hold.idleCallbacks[0]();
+    expect(hold.prewarmVoiceCapture).toHaveBeenCalledTimes(1);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    ready.unmount();
+  });
+
+  it('propagates ringDurationMs through BotHoldContext for CSS-driven PressRing', () => {
+    const observed = { held: null as ReturnType<typeof useBotHold>['held'] };
+    const Observer = () => {
+      const { held } = useBotHold();
+      useEffect(() => {
+        observed.held = held;
+      }, [held]);
+      return <Avatar of={pm} />;
+    };
+    const tree = () => (
+      <MemoryRouter>
+        <InstanceAuthorizationContext.Provider
+          value={{ remote: false, instanceKind: null, instanceRole: null, capabilities: capabilitiesFor('owner') }}
+        >
+          <BotsContext.Provider value={state([pm, cso], true)}>
+            <BotHoldProvider>
+              <Observer />
+            </BotHoldProvider>
+          </BotsContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>
+    );
+
+    const { getByText, rerender } = render(tree());
+    fireEvent.pointerDown(getByText('pm'), { button: 0, pointerType: 'mouse' });
+    hold.phase = 'pressing';
+    hold.progress = 0.01;
+    hold.ringDurationMs = 250;
+    rerender(tree());
+    expect(observed.held).toMatchObject({ handle: 'pm', phase: 'pressing', progress: 0.01, ringDurationMs: 250 });
   });
 });
