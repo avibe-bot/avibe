@@ -250,6 +250,7 @@ def _seed_parity_fixture(db_path: Path) -> None:
 
 
 _JOB_INDEX = "ix_run_definitions_unreleased_job_watch"
+_OWNER_INDEX = "ix_run_definitions_job_owner"
 _INSERT_WATCH = (
     "INSERT INTO run_definitions (id, definition_type, enabled, created_at, updated_at, metadata_json) "
     "VALUES (?, 'watch', 0, '2026-12-17', '2026-12-17', ?)"
@@ -292,14 +293,111 @@ def test_unreleased_job_watch_plans_and_malformed_writes(tmp_path: Path) -> None
     assert not any("TEMP B-TREE" in step for step in plans[0]), plans[0]
 
 
-def test_job_watch_index_matches_fresh_schema_and_round_trips(tmp_path: Path) -> None:
-    parent, revision = "20261216_0120", "20261217_0121"
+def test_job_watch_owner_seek_is_bounded_with_released_history(tmp_path: Path) -> None:
+    path = tmp_path / "owners.sqlite"
+    migrations.run_migrations(path)
+
+    def historical_metadata(i: int) -> str:
+        if i % 2:
+            return json.dumps({"watch_target": {"kind": "job", "job_id": f"job{i}", "released_at": "then"}})
+        return "{bad" if i % 10 == 0 else "{}"
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(_INSERT_WATCH, ((f"w{i}", historical_metadata(i)) for i in range(6000)))
+
+    # Use the real lookup's SQL and binds: literal_binds would hide a matcher regression.
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "FROM run_definitions" in statement:
+            statements.append((statement, parameters))
+
+    with closing(SQLiteBackgroundTaskStore(path, read_only=True)) as store:
+        event.listen(store.engine, "before_cursor_execute", capture)
+        try:
+            assert store.find_job_watch("job5999") == "w5999"
+            assert store.find_job_watch("absent") is None
+        finally:
+            event.remove(store.engine, "before_cursor_execute", capture)
+    assert len(statements) == 2
+    with closing(sqlite3.connect(path)) as db:
+        for analyzed in (False, True):
+            if analyzed:
+                db.execute("ANALYZE")
+            for (sql, params), job_id in zip(statements, ("job5999", "absent")):
+                assert params == (job_id,)
+                plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + sql, params)]
+                assert any(f"SEARCH run_definitions USING INDEX {_OWNER_INDEX} (<expr>=?)" in p for p in plan), plan
+                assert not any("TEMP B-TREE" in p for p in plan), plan
+                # Abort even a SEARCH that walks an unbounded slice of the expression index.
+                db.set_progress_handler(lambda: 1, 200)
+                try:
+                    db.execute(sql, params).fetchall()
+                finally:
+                    db.set_progress_handler(None, 0)
+
+
+def test_job_watch_owner_parity_across_upgrade_and_old_writes(tmp_path: Path) -> None:
+    path = tmp_path / "adopt.sqlite"
+    migrations.run_migrations(path, revision="20261217_0122")
+
+    def job(value, **extra):
+        return json.dumps({"watch_target": {"kind": "job", "job_id": value, **extra}})
+
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(_INSERT_WATCH, [
+            ("live", job("live' OR 1=1 --")), ("paused", job("paused")), ("done", job("done")),
+            ("removed", job("removed")), ("released", job("released", released_at="yesterday")),
+            ("z", job("shared")), ("b", job("shared", released_at="then")), ("a", job("shared")),
+            ("broken", "{bad"), ("scalar", "null"), ("array", "[]"), ("missing", "{}"),
+            ("number", job(123)), ("empty", job("")), ("scheduled", job("not-watch")),
+            ("other", '{"watch_target":{"kind":"other","job_id":"not-job"}}'),
+        ])
+        db.execute("UPDATE run_definitions SET enabled=1 WHERE id='live'")
+        db.execute("UPDATE run_definitions SET retired_at='then', last_finished_at='then' WHERE id='done'")
+        db.execute("UPDATE run_definitions SET deleted_at='then' WHERE id IN ('removed','b')")
+        db.execute("UPDATE run_definitions SET created_at='2026-12-18' WHERE id='a'")
+        db.execute("UPDATE run_definitions SET definition_type='scheduled' WHERE id='scheduled'")
+
+    # The read-only predecessor path must return the same owners without installing an index.
+    for upgraded in (False, True):
+        if upgraded:
+            command.upgrade(migrations.alembic_config(path), "20261218_0123")
+            with closing(sqlite3.connect(path)) as db, db:
+                db.executemany(_INSERT_WATCH, [("bad", "no JSON"), ("null", "null"), ("old", job("old"))])
+                db.execute("UPDATE run_definitions SET metadata_json='{bad' WHERE id='old'")
+                db.execute("UPDATE run_definitions SET metadata_json=? WHERE id='bad'", (job("new"),))
+        with closing(SQLiteBackgroundTaskStore(path, read_only=True)) as store:
+            assert store.find_job_watch("live' OR 1=1 --") == "live"
+            for owner in ("paused", "done", "removed", "released"):
+                assert store.find_job_watch(owner) == owner
+            assert store.find_job_watch("shared") == "b"
+            for invalid in ("not-watch", "not-job", "123", "", 123, None, "old"):
+                assert store.find_job_watch(invalid) is None
+            assert store.find_job_watch("new") == ("bad" if upgraded else None)
+
+    # The shipped column is NOT NULL. Isolate the index on a nullable table
+    # to exercise SQL NULL (as distinct from JSON null) without relaxing it.
+    with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(":memory:")) as nullable:
+        ddl = db.execute("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (_OWNER_INDEX,)).fetchone()[0]
+        nullable.execute("CREATE TABLE run_definitions(id, definition_type, enabled, created_at, updated_at, metadata_json)")
+        nullable.execute(ddl)
+        nullable.executemany(_INSERT_WATCH, [("empty", None), ("owner", job("active"))])
+        nullable.execute("UPDATE run_definitions SET metadata_json=NULL WHERE id='owner'")
+        assert nullable.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize(("parent", "revision", "index"), [
+    ("20261216_0120", "20261217_0121", _JOB_INDEX),
+    ("20261217_0122", "20261218_0123", _OWNER_INDEX),
+])
+def test_job_watch_index_matches_fresh_schema_and_round_trips(tmp_path: Path, parent, revision, index) -> None:
     ddl = "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?"
     engine = create_sqlite_engine(tmp_path / "fresh.sqlite")
     try:
         metadata.create_all(engine)
         with engine.connect() as conn:
-            fresh = conn.exec_driver_sql(ddl, (_JOB_INDEX,)).scalar_one()
+            fresh = conn.exec_driver_sql(ddl, (index,)).scalar_one()
     finally:
         engine.dispose()
 
@@ -316,13 +414,14 @@ def test_job_watch_index_matches_fresh_schema_and_round_trips(tmp_path: Path) ->
         else:
             command.upgrade(cfg, target)
         with closing(sqlite3.connect(path)) as db:
-            assert db.execute(ddl, (_JOB_INDEX,)).fetchone() == (None if target == parent else (fresh,))
+            assert db.execute(ddl, (index,)).fetchone() == (None if target == parent else (fresh,))
             assert db.execute("SELECT metadata_json FROM run_definitions WHERE id = 'legacy'").fetchone() == ("{bad",)
         if target == parent:
             # A read-only caller cannot install the index on a pre-upgrade database.
             with closing(SQLiteBackgroundTaskStore(path, read_only=True)) as store:
                 assert [row["id"] for row in store.list_job_watch_targets()] == ["owned"]
                 assert store.unsettled_job_watches(["live"]) == {"live"}
+                assert store.find_job_watch("live") == "owned"
 
 
 def test_migration_is_mechanically_additive_and_no_copy_on_epoch_four(tmp_path: Path) -> None:
