@@ -38,7 +38,7 @@ vi.mock('../../lib/workbenchUpload', async (importOriginal) => ({
   uploadWorkbenchAttachment,
 }));
 
-type Phase = 'idle' | 'pressing' | 'listening' | 'recording' | 'armed' | 'settling' | 'interrupted';
+type Phase = 'idle' | 'pressing' | 'listening' | 'recording' | 'armed' | 'locked' | 'settling' | 'interrupted';
 const hookMock = vi.hoisted(() => ({
   options: null as HoldToTalkOptions | null,
   state: {} as Record<string, unknown>,
@@ -617,5 +617,18 @@ describe('a refused spoken send', () => {
     refuse(false);
     await expect(pending).resolves.toBe(false);
     expect(onDraftChange).toHaveBeenLastCalledWith('Keep these words');
+  });
+});
+
+describe('locked voice surface GPU glow', () => {
+  it('paints the static trough glow on the locked box so ::after breathes opacity without box-shadow animation', async () => {
+    hookMock.state = { phase: 'locked', seconds: 4, text: 'Recording hands-free' };
+    renderComposer();
+    await waitFor(() => {
+      const surface = document.querySelector<HTMLElement>('.voice-box-breathe');
+      expect(surface).not.toBeNull();
+      expect(surface!.className).toContain('shadow-glow-sm-mint');
+      expect(surface!.className).not.toContain('shadow-glow-md-mint');
+    });
   });
 });

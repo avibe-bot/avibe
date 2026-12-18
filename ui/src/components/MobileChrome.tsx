@@ -155,7 +155,7 @@ export const MobileBotCenter: React.FC<BotCenter> = ({
             phase === 'recording' && 'scale-110 shadow-glow-xl-mint ring-4 ring-mint',
             phase === 'away' && 'scale-[1.02] opacity-70 ring-[3px] ring-border-strong',
             phase === 'armed' && 'scale-[1.02] opacity-70 ring-4 ring-destructive/70',
-            phase === 'locked' && 'voice-avatar-breathe scale-[1.08] shadow-glow-xl-mint ring-[3px] ring-mint',
+            phase === 'locked' && 'voice-avatar-breathe scale-[1.08] shadow-glow-md-mint ring-[3px] ring-mint',
             phase === 'interrupted' && 'scale-[1.08] shadow-glow-md-gold ring-[3px] ring-gold',
             phase === 'settling' && 'shadow-glow-lg-mint ring-2 ring-mint',
           )}

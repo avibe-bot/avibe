@@ -153,7 +153,7 @@ export function BotHoldActiveLayer({
           className={clsx(
             'fixed z-50 flex -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-surface transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
             phase === 'locked'
-              ? 'voice-avatar-breathe scale-[1.08] shadow-glow-xl-mint ring-[3px] ring-mint'
+              ? 'voice-avatar-breathe scale-[1.08] shadow-glow-md-mint ring-[3px] ring-mint'
               : 'scale-[1.08] shadow-glow-md-gold ring-[3px] ring-gold',
           )}
         >

@@ -2823,6 +2823,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     style: holdBoxStyle,
     'data-hold-to-talk': holdHint ? 'ready' : undefined,
   };
+  const workingSweep = busyControls ? (
+    <span aria-hidden="true" className="composer-edge-sweep">
+      <span className="composer-edge-sweep-beam" />
+    </span>
+  ) : null;
 
   return (
     <div
@@ -2888,6 +2893,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             holdLiveScale && 'scale-[1.015]',
           )}
         >
+          {workingSweep}
           {holdSurface}
           <div className="flex w-full min-w-0 px-1.5">{inputControl}</div>
           <div className="flex w-full items-center justify-between gap-2">
@@ -2913,6 +2919,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
             holdLiveScale && 'scale-[1.015]',
           )}
         >
+          {workingSweep}
           {holdSurface}
           {mediaControls}
           {inputControl}
