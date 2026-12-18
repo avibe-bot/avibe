@@ -790,8 +790,9 @@ every Agent backend and to Vibey through its shell, and it runs as one standalon
   - On the Google protocol, Gemini image models use the Source's existing `gemini-api-key` registration and
     CPA's native `generateContent` route for generation and edits. The images handler needs catalog image-output
     metadata that newer IDs may lack. Use `IMAGE` output, inline references and the model's image config directly,
-    not a second attempt after a refusal. Keep the same download, count and format bounds, ignore thought
-    images and meter Google usage. A native model's 404 applies only to its own URL.
+    not a second attempt after a refusal. Treat this as one output: reject `n > 1` before dispatch rather than
+    asking for multiple candidates or silently billing more requests. Keep the same download and format bounds,
+    ignore thought images and meter Google usage. A native model's 404 applies only to its own URL.
   - API keys on OpenAI Chat/Responses use a private, per-key OpenAI-compatible images prefix. Google keys keep
     this route at `/v1beta/openai` for other listed IDs (including Imagen and explicit aliases), never route-only
     targets. Chat and credential ownership do not change. The reload barrier checks both sets of names.

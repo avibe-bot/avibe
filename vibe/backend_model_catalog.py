@@ -779,7 +779,7 @@ class ImageModelPrice:
 class ImageModelSpec:
     """One image model a vendor offers to ``image_generate`` (capability model §4).
 
-    Every one runs through the engine's images endpoints (``vibey-hosted-tools.md`` §7.4).
+    The engine serves the Source's image route (``vibey-hosted-tools.md`` §7.4).
     ``params`` and ``size_forms`` are sorted, so anything built from them is stable.
     ``kinds`` are the credential kinds its route was verified on. ``request`` holds the
     fixed fields every call to it sends (an output format, base64 results).
@@ -794,6 +794,7 @@ class ImageModelSpec:
     request_json: str = "{}"
     prices: tuple[ImageModelPrice, ...] = ()
     tokens_per_image: int | None = None
+    max_outputs: int | None = None
 
     @property
     def request(self) -> dict[str, Any]:
@@ -1153,7 +1154,8 @@ def source_image_models(vendor: str, protocol: str, listed: Iterable[str]) -> tu
         spec = known.get(model_id) or listed_image_spec(model_id, family)
         if native_google_image(protocol, model_id):
             # The bundled templates describe the OpenAI-compatible route, not generateContent.
-            spec = replace(spec, params=IMAGE_MODEL_PARAMS, request_json="{}")
+            # Native image generation is single-candidate; never multiply a call behind the user's back.
+            spec = replace(spec, params=IMAGE_MODEL_PARAMS, request_json="{}", max_outputs=1)
         # Antigravity's native generateContent bridge accepts image-output
         # Gemini models (including edits), never Imagen. No generic OAuth alias.
         if family == vendor and _SUBSCRIPTION_IMAGES.get(vendor) == protocol and "/" not in model_id:

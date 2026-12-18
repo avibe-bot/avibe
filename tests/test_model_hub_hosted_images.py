@@ -211,6 +211,17 @@ async def test_a_ratio_and_reference_images_map_to_the_endpoints_fields(tmp_path
     assert service.adapter.requests[1]["images"] == [{"image_url": f"data:image/png;base64,{PNG}"}]
 
 
+async def test_native_google_refuses_multiple_images_before_dispatch(tmp_path):
+    """MH-HOSTED-GATEWAY-007: no unsupported candidate count and no implicit extra paid requests."""
+    openai, gemini = _sources()
+    gemini.protocol = "google"
+    service = _vibey_service(tmp_path, [openai, gemini])
+    answer = await _call(service, {"model": "gemini-2.5-flash-image", "prompt": "sky", "n": 2})
+    assert answer["record"]["error_code"] == "image_param_unsupported"
+    assert "gpt-image-2" in answer["record"]["error"] and "gemini-3-pro-image-preview" not in answer["record"]["error"]
+    assert not service.adapter.invocations and not _usage_of(service, GEMINI)
+
+
 async def test_an_unlisted_image_model_is_refused_unrun(tmp_path):
     """MH-HOSTED-GATEWAY-007: no fallback to the configured default."""
     service = _vibey_service(tmp_path, _sources())
@@ -220,7 +231,7 @@ async def test_an_unlisted_image_model_is_refused_unrun(tmp_path):
 
 
 @pytest.mark.parametrize(("arguments", "error"), [
-    # Gemini takes no reference images: the record names the models that do.
+    # This OpenAI-compatible Gemini route takes no reference images.
     ({"model": "gemini-2.5-flash-image", "prompt": "edit", "images": [PNG]},
      "gemini-2.5-flash-image does not take images. Models that take it: gpt-image-2."),
     # GPT Image takes sizes in pixels only.

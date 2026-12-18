@@ -193,8 +193,8 @@ def test_image_edit_from_caller_cwd_through_controller_to_private_file(tmp_path,
     }
 
 
-def test_google_image_edit_cli_maps_options_and_decodes_native_candidates(tmp_path, monkeypatch, capsys):
-    """MH-HOSTED-GATEWAY-007: CLI → shared image service, with a real reference file and multiple outputs."""
+def test_google_image_edit_cli_maps_options_and_decodes_native_candidate(tmp_path, monkeypatch, capsys):
+    """MH-HOSTED-GATEWAY-007: real reference file, standalone image RPC and single-candidate wire."""
     from core.handlers.model_hub.adapter import RawOutcomeKind
     from core.handlers.model_hub.rpc import dispatch_model_hub_rpc
     from tests.test_model_hub_hosted_images import GEMINI, PNG, _sources
@@ -205,7 +205,7 @@ def test_google_image_edit_cli_maps_options_and_decodes_native_candidates(tmp_pa
     source.protocol = "google"
     (tmp_path / "in.png").write_bytes(base64.b64decode(PNG))
     inline = {"inlineData": {"mimeType": "image/png", "data": PNG}}
-    reply = {"candidates": [{"content": {"parts": [inline]}}] * 2}
+    reply = {"candidates": [{"content": {"parts": [inline]}, "finishReason": "STOP"}]}
     handle = LiveInvokeHandle(_outcome(RawOutcomeKind.SUCCESS, source_id=GEMINI), (json.dumps(reply).encode(),))
     service = _service(tmp_path, sources=[source], live_handles=[handle])
 
@@ -213,13 +213,14 @@ def test_google_image_edit_cli_maps_options_and_decodes_native_candidates(tmp_pa
         return await dispatch_model_hub_rpc(service, operation, payload)
 
     monkeypatch.setattr(model_hub_client, "_rpc", rpc)
-    result = _run(monkeypatch, capsys, "models", "image", "--model", "gemini-3-pro-image-preview", "--n", "2",
+    result = _run(monkeypatch, capsys, "models", "image", "--model", "gemini-3-pro-image-preview", "--n", "1",
                   "--prompt", "blue sky", "--image", "in.png", "--size", "3:2", "--option", "image_size=2K", "--out", "out/")
-    assert result["source_id"] == GEMINI and len(result["files"]) == 2
-    assert all(Path(item["path"]).read_bytes() == base64.b64decode(PNG) for item in result["files"])
+    assert result["source_id"] == GEMINI
+    [item] = result["files"]
+    assert Path(item["path"]).read_bytes() == base64.b64decode(PNG)
     [request] = service.adapter.requests
     assert request["contents"] == [{"role": "user", "parts": [{"text": "blue sky"}, inline]}]
-    assert request["generationConfig"] == {"candidateCount": 2, "responseModalities": ["IMAGE"],
+    assert request["generationConfig"] == {"responseModalities": ["IMAGE"],
                                            "imageConfig": {"aspectRatio": "3:2", "imageSize": "2K"}}
 
 

@@ -134,6 +134,8 @@ def unsupported_argument(call: ImageCall, spec: ImageModelSpec) -> str | None:
     for name in call.given:
         if name not in spec.params:
             return name
+    if call.n is not None and spec.max_outputs is not None and call.n > spec.max_outputs:
+        return f"n > {spec.max_outputs}"
     if call.size is not None and size_form(call.size) not in spec.size_forms:
         return "size"
     return None
@@ -145,8 +147,6 @@ def google_image_request(call: ImageCall) -> dict[str, Any]:
     parts: list[dict[str, Any]] = [{"text": call.prompt}]
     parts.extend({"inlineData": {"mimeType": mime, "data": data}} for mime, data in call.images)
     config: dict[str, Any] = {"responseModalities": ["IMAGE"]}
-    if call.n and call.n > 1:
-        config["candidateCount"] = call.n
     # Options belong to imageConfig only, never contents or the generation envelope.
     image_config = dict(call.options)
     if "image_size" in image_config:
