@@ -10,6 +10,8 @@ desktop/cua-driver/policy.yaml text eol=lf
 desktop/cua-driver/policy-macos.yaml text eol=lf
 desktop/cua-driver/legacy/* text eol=lf
 desktop/cua-driver/menu/* text eol=lf
+desktop/cua-driver/desktop-control/policy.yaml text eol=lf
+desktop/cua-driver/desktop-control/tools-v0.31.0.json text eol=lf
 tests/fixtures/computer_use/*.json text eol=lf
 # A reviewed engine candidate is identified by the digest of these exact bytes.
 patches/model-hub-engine-candidates/**/*.json text eol=lf

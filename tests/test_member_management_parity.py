@@ -114,6 +114,8 @@ _RETAINED_OWNER_ROUTES = {
     ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
     ("PUT", "/api/settings/experimental/context-rewrite"),
+    ("GET", "/api/settings/experimental/computer-use-desktop"),
+    ("PUT", "/api/settings/experimental/computer-use-desktop"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/detail"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
@@ -362,7 +364,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
     # + 1 Member Inbox question read, matching pending Vault requests.
     # + 2 Owner-only Session whiteboard setting methods.
-    assert len(endpoints) == 482
+    # + 2 Owner-only desktop control setting methods.
+    assert len(endpoints) == 484
     assert ("GET", "/api/inbox/questions") in endpoints
     assert http_authorization_policy("GET", "/api/inbox/questions").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints

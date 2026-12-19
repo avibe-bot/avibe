@@ -1372,7 +1372,10 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
 
-    config = api.save_config(_full_config_payload())
+    # Exercise the serializers directly; credential custody is unrelated to
+    # their field inventory and must not be needed on a local Mac test host.
+    config = V2Config.from_payload(_full_config_payload())
+    config.save()
 
     ui_field_names = {f.name for f in fields(UiConfig)}
     runtime_field_names = {f.name for f in fields(RuntimeConfig)}
@@ -1391,7 +1394,8 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
         assert "active_turn_timeout_seconds" not in payload["agents"]["opencode"]
         assert "error_retry_limit" not in payload["agents"]["opencode"]
 
-    _assert_complete("config_to_payload", api.config_to_payload(config))
+    _assert_complete("config_to_payload", api.config_to_payload(config, include_internal=True))
+    assert "computer_use_desktop_enabled" not in api.config_to_payload(config)["runtime"]
 
     import json
 

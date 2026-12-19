@@ -38,7 +38,8 @@ pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
 /// The capability marker a Runtime emits when it approves the current pair.
 pub const COMPUTER_USE_TOOL_PROFILE_MARKER: &str = "session-display-v1";
 pub const COMPUTER_USE_DESKTOP_PROFILE_MARKER: &str = "mac-desktop-control-v1";
-pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str = "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251";
+pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str =
+    "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251";
 pub const VERSION_MAPPED_REASON: &str = "version_mapped";
 pub const VERSION_UNMAPPED_REASON: &str = "version_unmapped";
 pub const VERSION_UNAVAILABLE_REASON: &str = "version_unavailable";
@@ -79,7 +80,9 @@ impl ToolProfile {
             (Self::MenuV1, true) => None,
             (Self::SessionDisplayV1, false) => Some("3983ba757395b56960899df97e8703d668f7087301200139ad6bc278bd96874d"),
             (Self::SessionDisplayV1, true) => Some("da442e8f1800eec2bba69b8177a1ababe28ba4ff57a008651911ae08c2255418"),
-            (Self::MacDesktopControlV1, false) => Some("025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9"),
+            (Self::MacDesktopControlV1, false) => {
+                Some("025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9")
+            }
             (Self::MacDesktopControlV1, true) => None,
         }
     }

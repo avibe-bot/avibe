@@ -62,10 +62,18 @@ def test_windows_driver_requires_an_amd64_pe_executable(tmp_path: Path, case: st
             desktop_release.verify_windows_driver_pe(binary)
 
 
-def test_windows_snapshot_hash_survives_git_autocrlf_checkout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("asset", ["windows_snapshot", "desktop_policy", "desktop_snapshot"])
+def test_pinned_asset_hash_survives_git_autocrlf_checkout(tmp_path: Path, asset: str) -> None:
     """Git's Windows checkout filter must preserve the bytes pinned by the manifest."""
     root = Path(__file__).parents[1]
-    relative = Path("desktop/cua-driver/tools-windows-v0.31.0.json")
+    manifest = _SCRIPT["load_manifest"]()
+    profile = manifest["driver"]["macos"]["desktop_control_profile"]
+    filename, expected_digest = {
+        "windows_snapshot": ("tools-windows-v0.31.0.json", manifest["driver"]["windows"]["tool_snapshot_sha256"]),
+        "desktop_policy": (profile["policy"], profile["policy_sha256"]),
+        "desktop_snapshot": (profile["tool_snapshot"], profile["tool_snapshot_sha256"]),
+    }[asset]
+    relative = Path("desktop/cua-driver") / filename
     snapshot = tmp_path / relative
     snapshot.parent.mkdir(parents=True)
     shutil.copyfile(root / ".gitattributes", tmp_path / ".gitattributes")
@@ -75,8 +83,7 @@ def test_windows_snapshot_hash_survives_git_autocrlf_checkout(tmp_path: Path) ->
     subprocess.run([*command, "add", ".gitattributes", relative.as_posix()], check=True)
     snapshot.unlink()
     subprocess.run([*command, "checkout-index", "--all", "--force"], check=True)
-    manifest = _SCRIPT["load_manifest"]()
-    assert _SCRIPT["digest"](snapshot) == manifest["driver"]["windows"]["tool_snapshot_sha256"]
+    assert _SCRIPT["digest"](snapshot) == expected_digest
     assert snapshot.read_bytes() == (root / relative).read_bytes()
 
 

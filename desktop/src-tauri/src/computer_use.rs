@@ -15,9 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use avibe_runtime_host::computer_use::{
     CapabilityCache, CapabilityProbe, CapabilityVerdict, ComputerUseLifecycle, ComputerUsePhase, ComputerUseRecord,
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
-    StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE,
-    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE, COMPUTER_USE_STATE_FILE,
-    COMPUTER_USE_DESKTOP_PROFILE_MARKER,
+    StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DESKTOP_PROFILE_MARKER,
+    COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE, COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE,
+    COMPUTER_USE_STATE_FILE,
 };
 #[cfg(test)]
 use avibe_runtime_host::computer_use::{
@@ -1364,9 +1364,15 @@ async fn start_driver_once(
     if !profile.assets_valid(&policy, &profile.asset_path(&paths.snapshot), false) {
         return HealthResult::Unhealthy("assets_invalid".to_owned());
     }
-    let desktop_policy = (profile == ToolProfile::MacDesktopControlV1)
-        .then(|| paths.state_dir.join("desktop-control-policy.json"));
-    *daemon = match spawn_daemon(&paths.driver, &paths.socket, host_bundle_id, &policy, desktop_policy.as_deref()) {
+    let desktop_policy =
+        (profile == ToolProfile::MacDesktopControlV1).then(|| paths.state_dir.join("desktop-control-policy.json"));
+    *daemon = match spawn_daemon(
+        &paths.driver,
+        &paths.socket,
+        host_bundle_id,
+        &policy,
+        desktop_policy.as_deref(),
+    ) {
         Ok(child) => Some(child),
         Err(_) => return HealthResult::Unhealthy("spawn_failed".to_owned()),
     };
@@ -1610,9 +1616,11 @@ async fn probe_capabilities(origin: &LoopbackOrigin, version: &UnmarkedVersion) 
         .and_then(Value::as_str);
     let mut verdict = classify_capability_payload(controller_id.as_deref(), schema, marker);
     if verdict == CapabilityVerdict::SupportedSessionDisplayV1
-        && payload.as_ref()
+        && payload
+            .as_ref()
             .and_then(|value| value.get("computer_use_desktop_profile"))
-            .and_then(Value::as_str) == Some(COMPUTER_USE_DESKTOP_PROFILE_MARKER)
+            .and_then(Value::as_str)
+            == Some(COMPUTER_USE_DESKTOP_PROFILE_MARKER)
     {
         verdict = CapabilityVerdict::SupportedMacDesktopControlV1;
     }
@@ -3211,8 +3219,8 @@ esac
         std::fs::write(&policy, "version: 1\n").expect("policy fixture");
         let ready = tokio::net::UnixDatagram::bind(temporary.path().join("ready")).expect("bind readiness receiver");
         let driver = write_graceful_daemon_driver(temporary.path(), &socket, &request_path);
-        let mut daemon =
-            spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy, None).expect("spawn graceful daemon fixture");
+        let mut daemon = spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy, None)
+            .expect("spawn graceful daemon fixture");
         let daemon_pid = daemon.child.id().expect("spawned daemon pid");
         let details = || {
             // Only the two test-owned logs, and only when an assertion fails.
