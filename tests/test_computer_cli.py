@@ -616,7 +616,6 @@ def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
     )
 
 
-
 def test_runtime_unavailable_keeps_status_and_reason_context() -> None:
     result = {
         "isError": True,
@@ -1197,6 +1196,7 @@ def test_internal_route_refuses_missing_computer_use_runtime_structured(
         "core.computer_server.ComputerUseServer",
         lambda: (_ for _ in ()).throw(ComputerUseRuntimeUnavailable("missing")),
     )
+    monkeypatch.setattr(internal_server, "_last_computer_use_runtime_log", float("-inf"))
     with caplog.at_level("INFO", logger="core.internal_server"):
         status, body = asyncio.run(exercise())
 
@@ -1207,9 +1207,10 @@ def test_internal_route_refuses_missing_computer_use_runtime_structured(
         "params": expected_params,
     }
     assert "Traceback" not in caplog.text
-    assert caplog.text.count("Computer Use unavailable:") <= 1
+    assert caplog.text.count("Computer Use unavailable:") == 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="real Unix flock")
 def test_missing_state_with_live_desktop_lock_keeps_never_enabled_status(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1222,7 +1223,7 @@ def test_missing_state_with_live_desktop_lock_keeps_never_enabled_status(
     lock_path = tmp_path / COMPUTER_USE_LOCK_FILE
     with lock_path.open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        response = internal_server._computer_use_runtime_unavailable_response()
+        response = asyncio.run(internal_server._computer_use_runtime_unavailable_response())
 
     assert json.loads(response.body) == {
         "ok": False,

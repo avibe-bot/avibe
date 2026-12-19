@@ -296,7 +296,7 @@ class ComputerJsKernelManager:
             self._in_flight.pop(token, None)
             self._script_sessions.close(token)
 
-    def reset(self, caller_session_id: str) -> dict[str, Any]:
+    async def reset(self, caller_session_id: str) -> dict[str, Any]:
         """Discard the caller Session's kernel and every binding in it."""
 
         from core.computer_script_sessions import ComputerScriptSessionError
@@ -305,11 +305,13 @@ class ComputerJsKernelManager:
             session_id = self._script_sessions.check_caller(caller_session_id)
         except ComputerScriptSessionError as exc:
             return {"ok": False, "error": _envelope(exc.code, exc.code)}
-        try:
-            status = self._status_reader()
-        except Exception:
-            status = None
-        if status is not None and _status_invalidation_reason(status) == "desktop_unavailable":
+        # Invalidate on the owning loop before yielding: a delayed probe must
+        # never discard a kernel admitted by a later Turn.
+        slot = self._slots.get(session_id)
+        discarded = bool(slot and slot.kernel and slot.kernel.alive)
+        self._invalidate_slot(session_id, "reset")
+        status = await self._computer_use_status()
+        if _status_invalidation_reason(status) == "desktop_unavailable":
             return {
                 "ok": False,
                 "error": _envelope(
@@ -318,9 +320,6 @@ class ComputerJsKernelManager:
                     params={"status": "unavailable", "reason": "desktop_unavailable"},
                 ),
             }
-        slot = self._slots.get(session_id)
-        discarded = bool(slot and slot.kernel and slot.kernel.alive)
-        self._invalidate_slot(session_id, "reset")
         return {"ok": True, "discarded": discarded}
 
     def on_token_invalidated(self, token: str, code: str) -> None:

@@ -63,11 +63,11 @@ _COMPUTER_USE_RUNTIME_LOG_INTERVAL = 60.0
 _last_computer_use_runtime_log = 0.0
 
 
-def _computer_use_runtime_unavailable_response(*, include_dispatched: bool = False) -> JSONResponse:
+async def _computer_use_runtime_unavailable_response(*, include_dispatched: bool = False) -> JSONResponse:
     from core.computer_use import desktop_computer_use_shell_is_live
 
     global _last_computer_use_runtime_log
-    if desktop_computer_use_shell_is_live():
+    if await asyncio.to_thread(desktop_computer_use_shell_is_live):
         status, reason = "off", "never_enabled"
         log_message = "Computer Use unavailable: Desktop is live but Computer Use has never been enabled"
     else:
@@ -1105,7 +1105,7 @@ def create_app(
             try:
                 computer_server = ComputerUseServer()
             except ComputerUseRuntimeUnavailable:
-                return _computer_use_runtime_unavailable_response()
+                return await _computer_use_runtime_unavailable_response()
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(
@@ -1265,7 +1265,7 @@ def create_app(
             try:
                 computer_server = ComputerUseServer()
             except ComputerUseRuntimeUnavailable:
-                return _computer_use_runtime_unavailable_response(include_dispatched=True)
+                return await _computer_use_runtime_unavailable_response(include_dispatched=True)
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(
@@ -1422,7 +1422,7 @@ def create_app(
             or not caller_session_id.strip()
         ):
             return _computer_js_request_error("invalid_computer_js_request", 400)
-        return computer_js_kernels.reset(caller_session_id.strip())
+        return await computer_js_kernels.reset(caller_session_id.strip())
 
     @app.post("/internal/show-access/settings-read")
     async def _show_access_settings_read(request: Request) -> Any:

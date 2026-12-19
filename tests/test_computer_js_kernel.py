@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 import json
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
@@ -68,7 +69,6 @@ class _Harness:
         self.driver: _Driver = controller.computer_use_server
         self.kernels: ComputerJsKernelManager = controller.computer_js_kernels
         self.status = "ready"
-        self.reason: str | None = None
         self._turns: list[asyncio.Task[Any]] = []
         self.start_turn("turn-1")
 
@@ -126,7 +126,7 @@ async def _harness(**manager_options: Any) -> AsyncIterator[_Harness]:
         controller.computer_script_sessions,
         endpoint_resolver=lambda: {"transport": "unix", "socket_path": str(socket_path)},
         node_resolver=lambda: Path(NODE),
-        status_reader=lambda: SimpleNamespace(status=holder["h"].status, reason=holder["h"].reason),
+        status_reader=lambda: SimpleNamespace(status=holder["h"].status, reason=None),
         **manager_options,
     )
     # create_app reuses these owners and wires the Turn-end listener.
@@ -229,7 +229,7 @@ def test_startup_failure_or_cancellation_reaps_the_child(tmp_path, monkeypatch, 
         elif ending == "turn":
             h.controller.session_turns.in_flight[SESSION].task.cancel()
         elif ending == "reset":
-            h.kernels.reset(SESSION)
+            await h.kernels.reset(SESSION)
         elif ending == "archive":
             h.kernels.discard_session(SESSION)
         elif ending == "off":
@@ -341,11 +341,21 @@ def test_js_reset_discards_bindings_and_the_next_call_is_fresh() -> None:
     assert again == {"ok": True, "discarded": True}
 
 
-def test_js_reset_refuses_when_desktop_is_unavailable() -> None:
+def test_js_reset_probes_missing_desktop_off_loop() -> None:
+    from core.computer_use import ComputerUseStatus
+
     async def scenario(h: _Harness) -> dict:
-        h.status = "unavailable"
-        h.reason = "desktop_unavailable"
-        return await h.reset()
+        controller_thread = threading.get_ident()
+        probes = []
+
+        def read_status() -> ComputerUseStatus:
+            probes.append(threading.get_ident())
+            return ComputerUseStatus("unavailable", "desktop_unavailable")
+
+        h.kernels._status_reader = read_status
+        result = await h.reset()
+        assert probes and controller_thread not in probes
+        return result
 
     result = _run(scenario)
 
@@ -384,6 +394,7 @@ def test_default_js_status_distinguishes_missing_desktop_from_live_never_enabled
     )
 
 
+def test_timeout_cancels_the_call_and_keeps_the_kernel() -> None:
     async def scenario(h: _Harness) -> tuple[dict, dict]:
         await h.js("let survivor = 'kept'")
         stuck = await h.js("await new Promise(() => {})", timeout_ms=200)
