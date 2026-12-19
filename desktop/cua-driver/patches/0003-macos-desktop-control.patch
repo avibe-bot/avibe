@@ -284,10 +284,10 @@ index f79faf9..2242146 100644
  extern "C" {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..9a39157
+index 0000000..54a4c4d
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,492 @@
 +//! Capture-side admission for desktop screenshots. This module creates no
 +//! input events. Capture blanks only Avibe's own windows so their secret
 +//! material never reaches the screenshot sent to the model; every other
@@ -648,21 +648,20 @@ index 0000000..9a39157
 +    }
 +}
 +
-+/// Resolve a browser window's page for capture. An unreadable page is still
-+/// captured (with no document metadata); only Avibe's own pages are blanked.
++/// Resolve a browser window's page for capture. An unreadable page is blanked
++/// (fail-closed) because it may be one of Avibe's own pages, and a page on one
++/// of Avibe's own origins is always blanked.
 +pub(super) fn browser_capture_document(
 +    window: &Window,
 +    local_ports: &[u16],
 +    protected_origins: &[String],
 +    deadline: std::time::Instant,
-+) -> Result<Option<String>, ()> {
-+    let Some(url) = browser_document_url(window, deadline) else {
-+        return Ok(None);
-+    };
++) -> Result<String, ()> {
++    let url = browser_document_url(window, deadline).ok_or(())?;
 +    if avibe_page(&url, local_ports, protected_origins) {
 +        return Err(());
 +    }
-+    Ok(Some(url))
++    Ok(url)
 +}
 +
 +fn browser_document_url(window: &Window, deadline: std::time::Instant) -> Option<String> {
@@ -1507,7 +1506,7 @@ index 0000000..0548bf3
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..3fc3ce3
+index 0000000..be8ea25
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
 @@ -0,0 +1,304 @@
@@ -1621,7 +1620,7 @@ index 0000000..3fc3ce3
 +
 +fn capture_selection(
 +    scene: &Scene,
-+    mut browser_document: impl FnMut(&Window) -> Result<Option<String>, ()>,
++    mut browser_document: impl FnMut(&Window) -> Result<String, ()>,
 +) -> Result<BTreeMap<u32, Option<String>>, Refusal> {
 +    Ok(scene
 +        .windows
@@ -1633,7 +1632,7 @@ index 0000000..3fc3ce3
 +            }
 +            let document = if bundle.is_some_and(admission::is_browser) {
 +                match browser_document(window) {
-+                    Ok(document) => document,
++                    Ok(url) => Some(url),
 +                    Err(()) => return None,
 +                }
 +            } else {
@@ -1771,7 +1770,7 @@ index 0000000..3fc3ce3
 +        };
 +        let selection = capture_selection(&scene, |browser| match browser.window_id {
 +            4 => Err(()),
-+            6 => Ok(Some("https://fixture.example/".into())),
++            6 => Ok("https://fixture.example/".into()),
 +            other => panic!("unexpected browser {other}"),
 +        })
 +        .unwrap();
