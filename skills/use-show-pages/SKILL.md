@@ -2,14 +2,24 @@
 name: use-show-pages
 slug: use-show-pages
 description: Build, inspect, update, restore, or share Avibe Show Pages for visual explanations, diagrams, reports, or interactive prototypes. Covers the page workspace and its Git history.
-version: 0.5.1
+version: 0.6.0
 ---
 
 # Use Show Pages
 
 When a visual page would help the user understand a problem, plan, process, result, or complex information more clearly, use Show Pages. They are useful for diagrams, flowcharts, mind maps, timelines, architecture maps, comparison views, dashboards, visual reports, interactive explanations, and small prototypes.
 
-Each Agent Session has one Show Page. Get this session's page directory:
+Each Agent Session has one Show Page with its own Dock app, name, icon, share
+link, annotations, and history. Add a route for a view within the same app.
+When the user wants to open, pin, or share an independent report, tracker, or
+tool on its own, create a Show Page in a new session:
+
+`vibe show new --title '<App name>'`
+
+Work in the returned `path`. Use the returned `session_id` with `--session-id`
+in later `vibe show` commands, and save it wherever you track that page.
+
+For this session's own page directory:
 
 `vibe show path`
 
