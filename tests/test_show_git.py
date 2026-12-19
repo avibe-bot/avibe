@@ -737,6 +737,29 @@ def test_maintain_losslessly_packs_accumulated_loose_objects_under_limits(resolv
     assert not collect_calls
 
 
+def test_consolidation_keeps_unreachable_objects_loose(resolved_git, monkeypatch):
+    workspace = _workspace("ses_consolidate_orphan")
+    repo = _repo("ses_consolidate_orphan", resolved_git)
+    for index in range(4):
+        (workspace / "page.txt").write_text(f"version {index}\n", encoding="utf-8")
+        repo.checkpoint(POST_TURN)
+    orphan_oid = subprocess.run(
+        [str(repo.git.path), f"--git-dir={repo.gitdir}", "hash-object", "-w", "--stdin"],
+        input="unreachable restore artifact\n",
+        text=True,
+        check=True,
+        capture_output=True,
+    ).stdout.strip()
+    monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 1)
+
+    repo.maintain()
+
+    assert _platform_git(repo, "cat-file", "-p", orphan_oid).stdout == "unreachable restore artifact\n"
+    orphan_path = repo.gitdir / "objects" / orphan_oid[:2] / orphan_oid[2:]
+    assert orphan_path.is_file()
+    assert _commit_count(repo) == 4
+
+
 def test_maintain_skips_lossless_pack_below_threshold_or_low_disk_space(resolved_git, monkeypatch):
     workspace = _workspace("ses_loose_guards")
     repo = _repo("ses_loose_guards", resolved_git)
@@ -773,7 +796,7 @@ def test_maintain_skips_lossless_pack_below_threshold_or_low_disk_space(resolved
     monkeypatch.setattr(
         repo,
         "_collect_history",
-        lambda *, prune: (collect_calls.append(prune), real_collect(prune=prune)),
+        lambda *, prune, consolidate=False: (collect_calls.append(prune), real_collect(prune=prune, consolidate=consolidate)),
     )
     trim_calls = []
     monkeypatch.setattr(repo, "_trim_local_history", lambda: trim_calls.append(True) or False)
@@ -1498,6 +1521,55 @@ def test_dormant_sweep_packs_one_repo_per_cursor_step_and_skips_open_turn(
         service.stop()
 
 
+def test_dormant_sweep_is_pack_only_even_when_retention_limits_are_exceeded(resolved_git, monkeypatch):
+    session_id = "ses_sweep_pack_only"
+    workspace = _workspace(session_id)
+    target = workspace / "page.txt"
+    repo = _repo(session_id, resolved_git)
+    for index in range(6):
+        target.write_text(f"version {index}\n", encoding="utf-8")
+        repo.checkpoint(POST_TURN)
+    before = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
+    old = time.time() - 2 * show_git.SHOW_GIT_DORMANT_SECONDS - 1
+    os.utime(repo.gitdir / "refs" / "heads" / "main", (old, old))
+    monkeypatch.setattr(show_git, "SHOW_GIT_DORMANT_SECONDS", 0)
+    monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
+    monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 1)
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    service.start(bus)
+    try:
+        service._queue_dormant_pack()
+        assert service._maintenance.drain(5)
+    finally:
+        service.stop()
+    assert _count_loose_via_git(repo) == 0
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout.strip() == before
+    assert _commit_count(repo) == 6
+
+
+def test_dormant_sweep_cursor_failure_releases_reservation(resolved_git, monkeypatch):
+    session_id = "ses_sweep_cursor_failure"
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("content\n", encoding="utf-8")
+    repo = _repo(session_id, resolved_git)
+    repo.checkpoint(POST_TURN)
+    old = time.time() - 2 * show_git.SHOW_GIT_DORMANT_SECONDS - 1
+    os.utime(repo.gitdir / "refs" / "heads" / "main", (old, old))
+    monkeypatch.setattr(show_git, "SHOW_GIT_DORMANT_SECONDS", 0)
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    service.start(bus)
+    monkeypatch.setattr(service, "_write_sweep_cursor", lambda _session_id: (_ for _ in ()).throw(OSError("full")))
+    try:
+        service._queue_dormant_pack()
+        assert session_id not in service._scheduled
+        assert service._maintenance.drain(1)
+    finally:
+        service.stop()
+
+
+def test_history_status_uses_startup_latched_checkpoint_service_state(resolved_git, monkeypatch):
     bus = InboxEventBus()
     unavailable_service = ShowGitCheckpointService(None)
     unavailable_service.start(bus)

@@ -617,7 +617,7 @@ class ShowGitRepository:
             return False
         raise ShowGitError(result.stderr.strip() or result.stdout.strip() or "failed to commit Show Page checkpoint")
 
-    def maintain(self, *, force_pack: bool = False) -> None:
+    def maintain(self) -> None:
         """Run after a completed turn, with exclusive access to this page's checkpoints."""
         if not self.gitdir.is_dir() or not self._has_commits():
             return
@@ -636,7 +636,6 @@ class ShowGitRepository:
         under_limits = commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES
         needs_loose_pack = (
             loose_objects >= MAX_LOOSE_OBJECTS_BEFORE_PACK
-            or force_pack and loose_objects > 0
             or (
                 loose_bytes >= MIN_LOOSE_BYTES_FOR_DENSITY
                 and loose_bytes // max(loose_objects, 1) >= MAX_LOOSE_BYTES_PER_OBJECT
@@ -654,7 +653,7 @@ class ShowGitRepository:
 
         if self._has_remote():
             if not under_limits or needs_loose_pack:
-                self._collect_history(prune=False)
+                self._collect_history(prune=False, consolidate=not under_limits)
             return
         if self.cleanup_tip:
             # Cancellation after publication: retry cleanup, not the rewrite.
@@ -675,10 +674,10 @@ class ShowGitRepository:
             if needs_loose_pack:
                 self._collect_history(prune=False)
             return
-        if size > MAX_GITDIR_BYTES and loose_objects > 0:
-            # Loose versions of the same file may shrink to tiny deltas. Never
-            # discard a restore point just because automatic packing is disabled.
-            self._collect_history(prune=False)
+        if size > MAX_GITDIR_BYTES:
+            # Consolidate existing packs before deciding whether retention must
+            # rewrite history. `-A -d` keeps unreachable objects loose.
+            self._collect_history(prune=False, consolidate=True)
             stats = self._gitdir_stats()
             if stats is None:
                 return
@@ -709,13 +708,35 @@ class ShowGitRepository:
         tracking = self._run_checked(["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/"])
         return bool(tracking.stdout)
 
-    def _collect_history(self, *, prune: bool) -> None:
+    def pack_loose_objects(self, *, consolidate: bool = False) -> None:
+        """Pack loose objects only; never trim commits, refs, reflogs, or unreachable objects."""
+        if not self.gitdir.is_dir() or not self._has_commits():
+            return
+        stats = self._gitdir_stats()
+        loose_stats = self._loose_object_stats()
+        if stats is None or loose_stats is None:
+            return
+        size, _loose_objects = stats
+        _loose_bytes, loose_count, _oldest_loose = loose_stats
+        if not consolidate and loose_count == 0:
+            return
+        try:
+            if shutil.disk_usage(self.gitdir).free < size + max(size // 4, 64 * 1024 * 1024):
+                return
+        except OSError:
+            return
+        self._pack_loose_objects(consolidate=consolidate)
+
+    def _pack_loose_objects(self, *, consolidate: bool) -> None:
+        command = ["repack"]
+        if consolidate:
+            command.append("-A")
+        command.append("-d")
+        self._run_checked(command, timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS, nice=SHOW_GIT_PACK_NICE)
+
+    def _collect_history(self, *, prune: bool, consolidate: bool = False) -> None:
         if not prune:
-            self._run_checked(
-                ["repack", "-d"],
-                timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
-                nice=SHOW_GIT_PACK_NICE,
-            )
+            self.pack_loose_objects(consolidate=consolidate)
             return
         self._run_checked(
             [
@@ -1141,7 +1162,7 @@ class ShowGitCheckpointService:
                         deadline = time.monotonic() + MAINTENANCE_QUIET_SECONDS
                         self._maintenance.submit(self._maintain, result, deadline)
 
-    def _maintain(self, repo: ShowGitRepository, deadline: float, force_pack: bool = False) -> None:
+    def _maintain(self, repo: ShowGitRepository, deadline: float, pack_only: bool = False) -> None:
         # Equal quiet intervals mean FIFO submission is already deadline order.
         # A cancelled slot wakes immediately; no per-page timers or loop waits.
         if repo.interrupted.wait(max(0, deadline - time.monotonic())):
@@ -1153,7 +1174,7 @@ class ShowGitCheckpointService:
             self._maintaining = session_id
         repo.cleanup_tip = self._cleanup_tips.pop(session_id, None)
         try:
-            repo.maintain(force_pack=True) if force_pack else repo.maintain()
+            repo.pack_loose_objects() if pack_only else repo.maintain()
         except _MaintenanceInterrupted:
             pass  # The next successful POST schedules a fresh attempt.
         except Exception:
@@ -1173,7 +1194,10 @@ class ShowGitCheckpointService:
         if self._sweep_stop.wait(SHOW_GIT_SWEEP_INITIAL_DELAY_SECONDS):
             return
         while not self._sweep_stop.is_set():
-            self._queue_dormant_pack()
+            try:
+                self._queue_dormant_pack()
+            except Exception:
+                logger.exception("Dormant Show Git sweep iteration failed")
             if self._sweep_stop.wait(SHOW_GIT_SWEEP_INTERVAL_SECONDS):
                 return
 
@@ -1228,8 +1252,16 @@ class ShowGitCheckpointService:
                 ):
                     continue
                 self._scheduled[session_id] = repo
-            self._write_sweep_cursor(session_id)
-            self._maintenance.submit(self._maintain, repo, time.monotonic(), True)
+            try:
+                self._write_sweep_cursor(session_id)
+                self._maintenance.submit(self._maintain, repo, time.monotonic(), True)
+            except Exception:
+                with self._admission:
+                    if self._scheduled.get(session_id) is repo:
+                        self._scheduled.pop(session_id, None)
+                        repo.interrupted.set()
+                logger.exception("Could not queue dormant Show Git maintenance for session=%s", session_id)
+                return
             return
 
     @staticmethod
