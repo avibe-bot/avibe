@@ -101,10 +101,14 @@ edit Dock preferences or use another input route to bypass this boundary.
 ## Whole desktop on Mac
 
 Use this mode when a task needs a desktop gesture, such as dragging between
-two app windows. The owner must first turn on **Allow full desktop control** in
-Experimental settings. Before the first desktop action, tell the user what you
-will do and that it may move their real pointer. Stop immediately if the user
-starts moving the Mac's mouse or asks you to stop.
+two app windows. It is available only in the local Owner session on this Mac;
+remote sessions cannot use it. The owner must first turn on **Allow full
+desktop control** in Experimental settings. Before the first desktop action,
+tell the user what you will do, that every display screenshot is sent to the
+model currently in use, and that the action may move the real pointer. Stop if
+the user says to stop. Never turn this mode on yourself, edit Avibe's
+configuration or policy files to widen it, or work around any refusal by
+another tool, another route, another window, or a retry.
 
 ```js
 const frame = await computer.desktop.observe();
@@ -127,12 +131,36 @@ CLI alternatives are `vibe computer observe desktop --json` and
 Pass `--output` with a new directory to save one image per display.
 
 Browser input must land in the verified webpage, outside browser controls
-such as the address bar and tab strip. A desktop drag cannot start in a
-browser. System consent and credential windows can block both observation and
-input. System consent, credential, and Avibe approval surfaces require the
-owner's own input; do not switch routes, use another tool, or otherwise bypass
-a refusal to reach them. If one is visible, tell the user what needs their
-attention and wait for them to handle it.
+such as the address bar and tab strip. If Avibe cannot read the current page
+URL, the browser window is unverified and input is refused. A desktop drag
+cannot start in a browser. Avibe's own windows, Vault and approval surfaces,
+System Settings, login windows, system consent dialogs, SecurityAgent, and
+password or secure-input surfaces are protected. Avibe does not send input to
+them. Tell the user what needs their attention and wait for them to handle it.
+
+macOS desktop refusals are terminal for that action:
+
+- `desktop_owner_required`: use a local Owner session on this Mac; do not
+  switch to another route.
+- `desktop_mode_disabled`: the owner must enable full desktop control in
+  Experimental settings.
+- `desktop_scene_unavailable`: Avibe cannot read the desktop scene or its
+  existing permissions. Tell the user and stop.
+- `desktop_protected_surface`: the target is an Avibe, Vault, approval,
+  settings, login, credential, or other protected surface. Tell the user and
+  stop.
+- `system_consent_required`: the user must handle the system permission
+  prompt. Do not click it or try another input route.
+- `desktop_secure_input`: secure typing is active. Wait for the user to finish
+  and then observe again.
+- `desktop_browser_page_unverified`: Avibe cannot verify the browser's current
+  page URL. Do not use pixel clicks or another window to bypass it.
+- `desktop_browser_drag_source_unsupported`: a desktop drag cannot start in a
+  browser. Choose a non-browser source or ask the user.
+- `desktop_target_changed` or `desktop_target_unverified`: stop, observe again,
+  and tell the user before deciding whether to continue.
+- `desktop_audit_unavailable` or `desktop_input_failed`: stop and report the
+  refusal; do not retry blindly.
 
 ## SDK cheat-sheet
 
@@ -236,7 +264,7 @@ monitors, and input methods may not work as expected on Windows.
   - `unverified_window`: Avibe could not confirm which app owns the window.
     Observe the app once more and act only on a window from that new
     observation; if it is refused again, stop and tell the user.
-  - `desktop_state_unavailable`: the desktop is locked or not available. Ask the
+  - `desktop_unavailable`: the desktop is locked or not available. Ask the
     user to unlock or reconnect, and stop until they say it is ready; do not
     wait or poll in a loop.
   - `administrator_runtime_refused`: Avibe itself runs as administrator, so

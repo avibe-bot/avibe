@@ -295,19 +295,32 @@ type DesktopControlSetting = {
 };
 
 const DESKTOP_CONTROL_AVAILABILITY_KEYS: Record<string, TranslationKey> = {
+  local_only: 'settings.experimental.desktopControl.localOnly',
+  owner_only: 'settings.experimental.desktopControl.ownerOnly',
   desktop_runtime_unavailable: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
   desktop_profile_unavailable: 'settings.experimental.desktopControl.availability.desktopProfileUnavailable',
   controller_unavailable: 'settings.experimental.desktopControl.availability.controllerUnavailable',
+  computer_use_off: 'settings.experimental.desktopControl.availability.computerUseOff',
+  computer_use_state_unverified: 'settings.experimental.desktopControl.availability.computerUseStateUnverified',
+  shell_not_running: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
+  daemon_unreachable: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
   accessibility: 'settings.experimental.desktopControl.availability.accessibility',
   screen_recording: 'settings.experimental.desktopControl.availability.screenRecording',
   permission_required: 'settings.experimental.desktopControl.availability.permissionRequired',
 };
 
+function desktopControlAvailabilityKey(reason: unknown): TranslationKey | null {
+  return typeof reason === 'string'
+    ? DESKTOP_CONTROL_AVAILABILITY_KEYS[reason]
+      ?? 'settings.experimental.desktopControl.availability.unavailable'
+    : null;
+}
+
 function parseDesktopControlSetting(payload: unknown): DesktopControlSetting {
   const value = payload as Partial<DesktopControlSetting> | null;
   return {
     supported: value?.supported === true,
-    available: value?.available !== false,
+    available: value?.available === true,
     enabled: typeof value?.enabled === 'boolean' ? value.enabled : null,
     reason: typeof value?.reason === 'string' ? value.reason : null,
   };
@@ -318,6 +331,7 @@ function DesktopControlExperimentRow() {
   const [setting, setSetting] = useState<DesktopControlSetting | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [errorKey, setErrorKey] = useState<TranslationKey | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const savingRef = useRef(false);
@@ -327,11 +341,44 @@ function DesktopControlExperimentRow() {
     void (async () => {
       try {
         const response = await apiFetch(DESKTOP_CONTROL_SETTING, { signal: controller.signal });
-        if (!response.ok) throw new Error('Desktop control settings could not be loaded');
+        if (!response.ok) {
+          let payload: { error?: unknown; code?: unknown; reason?: unknown } | null = null;
+          try {
+            payload = await response.json();
+          } catch {
+            // Keep the generic load failure for responses without a JSON body.
+          }
+          if (response.status === 403 && payload?.error === 'direct_loopback_required') {
+            setSetting({
+              supported: true,
+              available: false,
+              enabled: null,
+              reason: 'local_only',
+            });
+            setLoadFailed(false);
+            setFailed(false);
+            setErrorKey(null);
+            return;
+          }
+          if (response.status === 403 && payload?.error === 'not_owner') {
+            setSetting({
+              supported: true,
+              available: false,
+              enabled: null,
+              reason: 'owner_only',
+            });
+            setLoadFailed(false);
+            setFailed(false);
+            setErrorKey(null);
+            return;
+          }
+          throw new Error('Desktop control settings could not be loaded');
+        }
         if (!controller.signal.aborted) {
           setSetting(parseDesktopControlSetting(await response.json()));
           setLoadFailed(false);
           setFailed(false);
+          setErrorKey(null);
         }
       } catch {
         if (!controller.signal.aborted) setLoadFailed(true);
@@ -345,13 +392,51 @@ function DesktopControlExperimentRow() {
     savingRef.current = true;
     setSaving(true);
     setFailed(false);
+    setErrorKey(null);
     try {
       const response = await apiFetch(DESKTOP_CONTROL_SETTING, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: nextEnabled }),
       });
-      if (!response.ok) throw new Error('Desktop control settings update rejected');
+      if (!response.ok) {
+        let payload: { error?: unknown; code?: unknown; reason?: unknown } | null = null;
+        try {
+          payload = await response.json();
+        } catch {
+          // Use the generic save error for responses without a JSON body.
+        }
+        const code = typeof payload?.code === 'string' ? payload.code : null;
+        const error = typeof payload?.error === 'string' ? payload.error : null;
+        const reason = typeof payload?.reason === 'string' ? payload.reason : null;
+        if (
+          response.status === 409
+          && code === 'desktop_control_unavailable'
+          && reason !== null
+        ) {
+          setSetting((current) => current
+            ? { ...current, available: false, reason }
+            : current);
+          setErrorKey(desktopControlAvailabilityKey(reason));
+        } else if (response.status === 403 && payload?.error === 'direct_loopback_required') {
+          setSetting((current) => current
+            ? { ...current, available: false, reason: 'local_only' }
+            : current);
+          setErrorKey('settings.experimental.desktopControl.localOnly');
+        } else if (response.status === 403 && (error === 'not_owner' || code === 'not_owner')) {
+          setSetting((current) => current
+            ? { ...current, available: false, reason: 'owner_only' }
+            : current);
+          setErrorKey('settings.experimental.desktopControl.ownerOnly');
+        } else if (response.status === 400 && code === 'invalid_payload') {
+          setErrorKey('settings.experimental.desktopControl.invalidPayload');
+        } else if (response.status === 409 && code === 'desktop_control_save_failed') {
+          setErrorKey('settings.experimental.desktopControl.saveFailed');
+        } else if (reason !== null) {
+          setErrorKey(desktopControlAvailabilityKey(reason));
+        }
+        throw new Error('Desktop control settings update rejected');
+      }
       setSetting(parseDesktopControlSetting(await response.json()));
       return true;
     } catch {
@@ -363,14 +448,19 @@ function DesktopControlExperimentRow() {
     }
   }
 
-  if (!setting?.supported) return null;
-  const enabled = setting.enabled === true;
-  const availabilityKey: TranslationKey | null = setting.reason
-    ? DESKTOP_CONTROL_AVAILABILITY_KEYS[setting.reason]
-      ?? 'settings.experimental.desktopControl.availability.unavailable'
-    : null;
-  const unavailable = !setting.available;
-  const toggleDisabled = saving || setting.enabled === null || (unavailable && !enabled);
+  if (setting && !setting.supported) return null;
+  if (!setting && !loadFailed) return null;
+  const enabled = setting?.enabled === true;
+  const availabilityKey: TranslationKey | null = setting?.reason === 'local_only'
+    ? 'settings.experimental.desktopControl.localOnly'
+    : setting?.enabled === null
+    ? 'settings.experimental.desktopControl.availability.computerUseStateUnverified'
+    : desktopControlAvailabilityKey(setting?.reason);
+  const saveMessageKey = errorKey
+    ?? 'settings.experimental.desktopControl.saveFailed';
+  const unavailable = !setting || !setting.available;
+  const needsAvailabilityMessage = unavailable || setting?.enabled === null;
+  const toggleDisabled = saving || !setting || setting.enabled === null || (unavailable && !enabled);
   return (
     <>
       <div
@@ -383,11 +473,11 @@ function DesktopControlExperimentRow() {
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
           <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
-          {availabilityKey && unavailable && (
+          {availabilityKey && needsAvailabilityMessage && (
             <span role="status" className="text-[12px] leading-relaxed text-muted">{t(availabilityKey)}</span>
           )}
           {loadFailed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.loadFailed')}</span>}
-          {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.saveFailed')}</span>}
+          {failed && <span role="alert" className="text-[12px] text-destructive">{t(saveMessageKey)}</span>}
         </span>
         <ToggleSwitch
           enabled={enabled}
@@ -406,6 +496,11 @@ function DesktopControlExperimentRow() {
         title={t('settings.experimental.desktopControl.confirmTitle')}
         description={t('settings.experimental.desktopControl.confirmDescription')}
         confirmLabel={t('settings.experimental.desktopControl.confirmAction')}
+        children={failed ? (
+          <p role="alert" className="text-[12px] text-destructive">
+            {t(saveMessageKey)}
+          </p>
+        ) : null}
         onConfirm={async () => {
           if (await save(true)) setConfirmOpen(false);
         }}

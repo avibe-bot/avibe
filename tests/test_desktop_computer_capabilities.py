@@ -79,6 +79,43 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
     }
 
 
+@pytest.mark.parametrize(
+    ("status", "reason", "expected_reason"),
+    [
+        ("off", "never_enabled", "computer_use_off"),
+        ("off", "toggle_off", "computer_use_off"),
+        ("unavailable", "state_unverified", "computer_use_state_unverified"),
+        ("unavailable", "invalid_state_file", "computer_use_state_unverified"),
+        ("unavailable", "snapshot_invalid", "computer_use_state_unverified"),
+        ("unavailable", "shell_not_running", "desktop_runtime_unavailable"),
+        ("unavailable", "daemon_unreachable", "desktop_runtime_unavailable"),
+    ],
+)
+def test_desktop_setting_availability_explains_computer_use_state(
+    monkeypatch,
+    status,
+    reason,
+    expected_reason,
+) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    monkeypatch.setattr(
+        "core.computer_use.effective_computer_use_status",
+        lambda: ComputerUseStatus(status, reason),
+    )
+
+    assert asyncio.run(ui_server._desktop_control_setting_availability()) == {
+        "supported": True,
+        "available": False,
+        "reason": expected_reason,
+    }
+
+
 def test_desktop_setting_keeps_an_enabled_switch_visible_when_runtime_is_down(
     monkeypatch,
 ) -> None:

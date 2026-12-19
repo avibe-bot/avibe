@@ -19,6 +19,7 @@ import pytest
 from core import internal_server, session_turns
 from core.computer_cli import (
     _COMPUTER_ERROR_I18N_KEYS,
+    _COMPUTER_REASON_I18N_KEYS,
     COMPUTER_CLI_TOOLS,
     build_driver_arguments,
     format_human_result,
@@ -518,6 +519,62 @@ def test_computer_cli_error_translations_exist_in_all_supported_languages() -> N
             assert isinstance(value, str) and value.strip(), (
                 f"{catalog_path.stem} has an empty translation for {key}"
             )
+
+
+def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> None:
+    repo_root = Path(__file__).parents[1]
+    skill = (repo_root / "skills/computer-use/SKILL.md").read_text()
+    windows_driver = (
+        repo_root / "desktop/cua-driver/patches/0002-windows-security-boundary.patch"
+    ).read_text()
+    macos_driver = (
+        repo_root / "desktop/cua-driver/patches/0003-macos-desktop-control.patch"
+    ).read_text()
+    service_sources = "\n".join(
+        (repo_root / path).read_text()
+        for path in (
+            "core/computer_server.py",
+            "core/computer_script_sessions.py",
+        )
+    )
+    macos_codes = {
+        "desktop_owner_required",
+        "desktop_mode_disabled",
+        "desktop_scene_unavailable",
+        "desktop_protected_surface",
+        "system_consent_required",
+        "desktop_secure_input",
+        "desktop_browser_page_unverified",
+        "desktop_browser_drag_source_unsupported",
+        "desktop_target_changed",
+        "desktop_target_unverified",
+        "desktop_audit_unavailable",
+        "desktop_input_failed",
+    }
+    windows_codes = {
+        "protected_window",
+        "unverified_window",
+        "desktop_unavailable",
+        "administrator_runtime_refused",
+    }
+
+    for code in macos_codes:
+        assert f"`{code}`" in skill
+        assert code in macos_driver or code in service_sources
+        assert code in _COMPUTER_ERROR_I18N_KEYS
+    for code in windows_codes:
+        assert f"`{code}`" in skill
+        assert code in windows_driver
+        assert code in _COMPUTER_ERROR_I18N_KEYS
+
+    assert macos_codes.isdisjoint(windows_codes)
+    assert "desktop_unavailable" not in macos_driver
+    assert "desktop_scene_unavailable" not in windows_driver
+    patches = (repo_root / "desktop/cua-driver/PATCHES.md").read_text()
+    assert "desktop_scene_unavailable" in patches
+    assert "desktop_unavailable" in patches
+    assert "desktop_unavailable" not in _COMPUTER_REASON_I18N_KEYS
+    assert "`desktop_state_unavailable`" not in skill
 
 
 def test_cmd_computer_reports_missing_screenshot_error(

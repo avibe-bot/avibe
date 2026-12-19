@@ -176,7 +176,11 @@ display's own geometry. The checked input path excludes Avibe, credential and
 system permission surfaces and refuses while secure input is active. Browser
 input requires a readable AX web document URL with an allowed origin. Window
 capture and event delivery are separate system operations; the result does not
-claim that dispatch verified the intended UI effect.
+claim that dispatch verified the intended UI effect. macOS scene/capture
+failures use `desktop_scene_unavailable`, while `desktop_unavailable` remains
+the Windows locked-or-unavailable-desktop refusal. Browser drag sources are
+refused before the mouse-down, and an interrupted drag releases its HID-level
+mouse button even when the original source window has disappeared.
 
 The future host integration must provide a managed ceiling listing both
 tools and the absolute `AVIBE_MAC_DESKTOP_CONTROL_POLICY` path. The file must

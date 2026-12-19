@@ -221,8 +221,18 @@ def _desktop_computer_use_supported() -> bool:
 async def _desktop_control_setting_supported() -> bool:
     """Compatibility predicate for callers that only need a boolean."""
 
-    availability = await _desktop_control_setting_availability()
-    return bool(availability["available"])
+    if _desktop_host_platform() != "macos":
+        return False
+    if not await asyncio.to_thread(_desktop_computer_use_supported):
+        return False
+    from vibe import internal_client
+    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
+
+    try:
+        capabilities = await internal_client.desktop_capabilities()
+    except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
+        return False
+    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
 
 
 async def _desktop_control_setting_availability() -> dict[str, Any]:
@@ -271,13 +281,18 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": status.reason or "permission_required",
         }
-    if status.status != "ready" and not (
-        status.status == "off" and status.reason == "never_enabled"
-    ):
+    if status.status != "ready":
+        reason = status.reason or "desktop_runtime_unavailable"
+        if status.status == "off" and reason in {"never_enabled", "toggle_off"}:
+            reason = "computer_use_off"
+        elif reason in {"shell_not_running", "daemon_unreachable"}:
+            reason = "desktop_runtime_unavailable"
+        elif reason in {"state_unverified", "invalid_state_file", "snapshot_invalid"}:
+            reason = "computer_use_state_unverified"
         return {
             "supported": True,
             "available": False,
-            "reason": status.reason or "desktop_runtime_unavailable",
+            "reason": reason,
         }
     return {
         "supported": True,
@@ -5899,7 +5914,11 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
                 desktop_control_choice=True,
             )
         except (ValueError, OSError):
-            return jsonify({"ok": False, "code": "desktop_control_save_failed"}), 409
+            return jsonify({
+                "ok": False,
+                "code": "desktop_control_save_failed",
+                "reason": "desktop_control_save_failed",
+            }), 409
         return jsonify({
             **availability,
             "enabled": config.runtime.computer_use_desktop_enabled,

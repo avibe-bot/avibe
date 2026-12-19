@@ -503,10 +503,10 @@ it('normalizes missing last_block to null and preserves valid last_block payload
 it('confirms before enabling full desktop control and explains all-display screenshots', async () => {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/api/settings/experimental/computer-use-desktop' && !init?.method) {
-      return answer({ supported: true, enabled: false });
+      return answer({ supported: true, available: true, enabled: false });
     }
     if (path === '/api/settings/experimental/computer-use-desktop' && init?.method === 'PUT') {
-      return answer({ supported: true, enabled: true });
+      return answer({ supported: true, available: true, enabled: true });
     }
     return answer({ enabled: false, supported: false });
   });
@@ -527,6 +527,101 @@ it('confirms before enabling full desktop control and explains all-display scree
     '/api/settings/experimental/computer-use-desktop',
     expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
   ));
+});
+
+it('keeps the desktop row visible and explains local-only access on a remote request', async () => {
+  apiFetch.mockImplementation(async (path: string) => {
+    if (path === '/api/settings/experimental/computer-use-desktop') {
+      return answer({ error: 'direct_loopback_required' }, 403);
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+
+  const localOnly = await screen.findByText(/This can only be turned on in Avibe on this Mac/);
+  const row = localOnly.closest('[data-experiment="computer-use-desktop"]') as HTMLElement;
+  expect(row).toBeTruthy();
+  expect((within(row).getByRole('switch') as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('shows a load failure when the desktop setting cannot be read', async () => {
+  apiFetch.mockImplementation(async (path: string) => {
+    if (path === '/api/settings/experimental/computer-use-desktop') return answer({}, 500);
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+
+  expect(await screen.findByText(/Could not read the desktop control setting/)).toBeTruthy();
+});
+
+it('shows an enable failure inside the confirmation dialog', async () => {
+  apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings/experimental/computer-use-desktop' && !init?.method) {
+      return answer({ supported: true, available: true, enabled: false });
+    }
+    if (path === '/api/settings/experimental/computer-use-desktop' && init?.method === 'PUT') {
+      return answer({ ok: false, code: 'desktop_control_unavailable', reason: 'screen_recording' }, 409);
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+  fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
+
+  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
+    'Screen Recording permission is missing.',
+  ));
+  expect(screen.getByRole('dialog')).toBeTruthy();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  expect((await screen.findByRole('switch', { name: 'Allow full desktop control' }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('explains a rejected desktop control request from the server', async () => {
+  apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings/experimental/computer-use-desktop' && !init?.method) {
+      return answer({ supported: true, available: true, enabled: false });
+    }
+    if (path === '/api/settings/experimental/computer-use-desktop' && init?.method === 'PUT') {
+      return answer({ ok: false, code: 'invalid_payload' }, 400);
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+  fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
+
+  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
+    'The full desktop control request was invalid.',
+  ));
+});
+
+it('explains when enabling is attempted outside the local owner session', async () => {
+  apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings/experimental/computer-use-desktop' && !init?.method) {
+      return answer({ supported: true, available: true, enabled: false });
+    }
+    if (path === '/api/settings/experimental/computer-use-desktop' && init?.method === 'PUT') {
+      return answer({ ok: false, error: 'direct_loopback_required' }, 403);
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+  fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
+
+  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
+    'This can only be turned on in Avibe on this Mac.',
+  ));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  expect((await screen.findByRole('switch', { name: 'Allow full desktop control' }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 it('keeps an enabled switch visible and explains missing screen recording permission', async () => {
@@ -568,4 +663,23 @@ it('shows Avibe Desktop runtime unavailability and prevents enabling it', async 
   const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
   expect((toggle as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText(/Avibe Desktop is not running/)).toBeTruthy();
+});
+
+it('explains when the saved desktop setting cannot be verified', async () => {
+  apiFetch.mockImplementation(async (path: string) => {
+    if (path === '/api/settings/experimental/computer-use-desktop') {
+      return answer({
+        supported: true,
+        available: true,
+        enabled: null,
+      });
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+
+  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
+  expect((toggle as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/could not verify the Computer Use state/)).toBeTruthy();
 });

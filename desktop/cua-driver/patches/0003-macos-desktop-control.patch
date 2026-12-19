@@ -271,7 +271,7 @@ index f79faf9..7d57391 100644
  }
  
  extern "C" {
-@@ -1156,8 +1169,79 @@ where
+@@ -1156,8 +1169,84 @@ where
      Ok(())
  }
  
@@ -318,6 +318,11 @@ index f79faf9..7d57391 100644
 +        || {
 +            if let Some(source) = source_for_release() {
 +                release.post_to_pid(source);
++            } else {
++                // The down event was posted at the HID level. If the source
++                // disappeared or changed, release it at the same level so a
++                // user's next pointer movement cannot continue this gesture.
++                release.post(CGEventTapLocation::HID);
 +            }
 +        },
 +    )
@@ -431,7 +436,7 @@ index 0000000..1ebd104
 +
 +#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 +pub(super) enum Refusal {
-+    DesktopUnavailable,
++    DesktopSceneUnavailable,
 +    DesktopDisabled,
 +    AuditUnavailable,
 +    TargetChanged,
@@ -446,7 +451,7 @@ index 0000000..1ebd104
 +impl Refusal {
 +    pub(super) fn code(self) -> &'static str {
 +        match self {
-+            Self::DesktopUnavailable => "desktop_unavailable",
++            Self::DesktopSceneUnavailable => "desktop_scene_unavailable",
 +            Self::DesktopDisabled => "desktop_mode_disabled",
 +            Self::AuditUnavailable => "desktop_audit_unavailable",
 +            Self::TargetChanged => "desktop_target_changed",
@@ -1367,7 +1372,7 @@ index 0000000..ee3e82c
 +        input: Option<(String, Action)>,
 +    ) -> ToolResult {
 +        let Ok(mut frames) = self.frames.lock() else {
-+            return refusal(Refusal::DesktopUnavailable);
++            return refusal(Refusal::DesktopSceneUnavailable);
 +        };
 +        let Some((id, action)) = input else {
 +            return Self::observe(&mut frames, &session, policy_path);
@@ -1422,7 +1427,7 @@ index 0000000..ee3e82c
 +
 +fn refusal_with_dispatch(reason: Refusal, dispatched: Option<bool>) -> ToolResult {
 +    ToolResult::error(match reason {
-+        Refusal::DesktopUnavailable => "The desktop or its existing permissions are unavailable.",
++        Refusal::DesktopSceneUnavailable => "The desktop or its existing permissions are unavailable.",
 +        Refusal::DesktopDisabled => "Desktop control is not enabled for this Avibe instance.",
 +        Refusal::AuditUnavailable => "Avibe cannot write the local desktop input audit.",
 +        Refusal::TargetChanged => {
@@ -1480,7 +1485,7 @@ index 0000000..ee3e82c
 +    if DesktopPolicy::read(policy_path)? != *policy {
 +        return Err(Refusal::TargetChanged);
 +    }
-+    let live = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
++    let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let targets = checked_targets(scene, &live, points)?;
 +    for (index, target) in targets.iter().enumerate() {
 +        if !frame.window_ids.contains(&target.window_id) {
@@ -1496,7 +1501,7 @@ index 0000000..ee3e82c
 +    }
 +    // The AX read can race a desktop change. Recheck WindowServer and the
 +    // secure keyboard state at the tail of attribution, next to dispatch.
-+    let latest = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
++    let latest = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    checked_targets(scene, &latest, points)?;
 +    // A password field can receive a submit/cancel click too. Avoid any
 +    // desktop dispatch while the system's secure-input state is active.
@@ -1525,7 +1530,7 @@ index 0000000..ee3e82c
 +    policy_path: &Path,
 +) -> Result<(), DispatchError> {
 +    if !crate::permissions::status::current_status().all_granted() {
-+        return Err(Refusal::DesktopUnavailable.into());
++        return Err(Refusal::DesktopSceneUnavailable.into());
 +    }
 +    let scene = &frame.scene;
 +    // The capture was required to have an intact layout. Convert only through
@@ -2121,12 +2126,12 @@ index 0000000..d097ca9
 +    protected_origins: &[String],
 +) -> Result<Capture, Refusal> {
 +    if !crate::permissions::status::screen_recording_granted() {
-+        return Err(Refusal::DesktopUnavailable);
++        return Err(Refusal::DesktopSceneUnavailable);
 +    }
 +    admission::check_secure_input()?;
-+    let scene = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
++    let scene = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let eligible = capture_eligible_windows(&scene, local_ports, protected_origins)?;
-+    let content = SCShareableContent::get().map_err(|_| Refusal::DesktopUnavailable)?;
++    let content = SCShareableContent::get().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let displays = content.displays();
 +    let shareable = content.windows();
 +    let windows: Vec<_> = shareable
@@ -2146,7 +2151,7 @@ index 0000000..d097ca9
 +        })
 +        .collect();
 +    if windows.is_empty() {
-+        return Err(Refusal::DesktopUnavailable);
++        return Err(Refusal::DesktopSceneUnavailable);
 +    }
 +    let window_ids = windows.iter().map(|window| window.window_id()).collect();
 +    let mut images = Vec::with_capacity(scene.displays.len());
@@ -2157,7 +2162,7 @@ index 0000000..d097ca9
 +        let display = displays
 +            .iter()
 +            .find(|candidate| candidate.display_id() == record.id)
-+            .ok_or(Refusal::DesktopUnavailable)?;
++            .ok_or(Refusal::DesktopSceneUnavailable)?;
 +        let mut filter = SCContentFilter::create()
 +            .with_display(display)
 +            .with_including_windows(&windows)
@@ -2168,18 +2173,18 @@ index 0000000..d097ca9
 +            .with_height(record.height_px)
 +            .with_shows_cursor(false);
 +        let image = SCScreenshotManager::capture_image(&filter, &config)
-+            .map_err(|_| Refusal::DesktopUnavailable)?;
++            .map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +        if image.width() != record.width_px as usize || image.height() != record.height_px as usize
 +        {
-+            return Err(Refusal::DesktopUnavailable);
++            return Err(Refusal::DesktopSceneUnavailable);
 +        }
 +        images.push(
 +            crate::capture::cgimage_to_png(&image, "desktop display")
-+                .map_err(|_| Refusal::DesktopUnavailable)?,
++                .map_err(|_| Refusal::DesktopSceneUnavailable)?,
 +        );
 +    }
 +    admission::check_secure_input()?;
-+    let current = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
++    let current = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let still_eligible = capture_eligible_windows(&current, local_ports, protected_origins)?;
 +    admission::check_secure_input()?;
 +    if current != scene || eligible != still_eligible {
