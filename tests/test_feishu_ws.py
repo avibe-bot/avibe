@@ -37,7 +37,7 @@ from modules.im.feishu_ws import (
     encode_frame,
     ping_frame,
 )
-from tests.feishu_fake import FakeFeishu, _Frame, card_action_event, message_event, running_adapter
+from tests.feishu_fake import FakeFeishu, _Frame, card_action_event, message_event, running_adapter, supervised_adapter
 
 RECORDED = json.loads((Path(__file__).parent / "fixtures" / "feishu_lark_oapi_1_7_5.json").read_text(encoding="utf-8"))
 
@@ -324,6 +324,64 @@ def test_the_adapter_and_feishu_see_what_they_saw_with_the_sdk(fake: FakeFeishu)
 
 
 # --- dropped, refused, stopped -------------------------------------------------------
+
+
+@pytest.mark.parametrize("at_start", [True, False])
+def test_supervisor_does_not_advertise_or_retry_a_refused_app(fake, monkeypatch, at_start):
+    monkeypatch.setattr("modules.im.multi._RUNTIME_RETRY_INITIAL_SECONDS", 0.05)
+    ready = threading.Event()
+
+    async def connected(**kwargs):
+        ready.set()
+
+    if at_start:
+        fake.endpoint_code = 10014
+    with supervised_adapter(fake, on_transport_ready=connected) as multi:
+        if not at_start:
+            assert ready.wait(5)
+            fake.endpoint_code = 10014
+            fake.drop_connection()
+        fake.wait_until(lambda: multi.clients["lark"].verify_stopped(), what="receiver exit")
+        assert ready.is_set() == (not at_start)
+        fake.wait_until(lambda: not multi.is_transport_ready("lark"), timeout=2, what="refusal propagated")
+        threading.Event().wait(0.25)  # longer than the supervisor's first retry
+        assert len(fake.endpoint_requests) == (1 if at_start else 2)
+
+
+@pytest.mark.parametrize("exit_reason", ["crash", "retry_budget"])
+def test_supervisor_replaces_a_failed_receiver_but_not_a_short_disconnect(fake, monkeypatch, caplog, exit_reason):
+    fake.app_name = "First"
+    transitions = []
+
+    async def connected(**kwargs):
+        transitions.append("up")
+
+    async def disconnected(**kwargs):
+        transitions.append("down")
+
+    with supervised_adapter(fake, on_transport_ready=connected, on_transport_unready=disconnected) as multi:
+        fake.wait_until(multi.connected_accounts)
+        fake.app_name = "Second"
+        if exit_reason == "retry_budget":
+            fake.client_config["ReconnectCount"] = 0
+        fake.drop_connection()
+        fake.wait_until(lambda: multi.connected_accounts().get("lark", {}).get("bot_name") == "Second")
+        assert transitions == ["up"]
+
+        async def crash():
+            raise RuntimeError("socket-secret")
+
+        receiver = multi.clients["lark"]._connection
+        if exit_reason == "crash":
+            monkeypatch.setattr(receiver, "_reconnect", crash)
+        fake.drop_connection()
+        fake.wait_until(lambda: "down" in transitions, timeout=3, what="transport unavailable during backoff")
+        assert not multi.is_transport_ready("lark") and not multi.connected_accounts()
+        fake.wait_until(multi.connected_accounts, timeout=5, what="fresh transport after receiver exit")
+        assert multi.clients["lark"]._connection is not receiver
+        assert transitions == ["up", "down", "up"]
+    assert transitions == ["up", "down", "up", "down"]
+    assert "socket-secret" not in caplog.text
 
 
 def test_a_dropped_connection_is_replaced_through_a_new_endpoint(fake: FakeFeishu):

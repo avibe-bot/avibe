@@ -453,6 +453,29 @@ def card_action_event(**action: Any) -> Dict[str, Any]:
     }
 
 
+@contextmanager
+def supervised_adapter(fake: FakeFeishu, **callbacks: Any):
+    """Exercise the transport gate through the same supervisor as the controller."""
+    from config.v2_config import LarkConfig
+    from modules.im.feishu import FeishuBot
+    from modules.im.multi import MultiIMClient
+
+    with patch.object(LarkConfig, "api_base_url", property(lambda _self: fake.url)):
+        bot = FeishuBot(LarkConfig(app_id="cli_app", app_secret="socket-secret"))
+        multi = MultiIMClient({"lark": bot}, primary_platform="lark")
+        multi.register_callbacks(**callbacks)
+        thread = threading.Thread(target=multi.run, daemon=True)
+        thread.start()
+        try:
+            fake.wait_until(lambda: fake.endpoint_requests, what="the initial endpoint request")
+            yield multi
+        finally:
+            multi.stop()
+            thread.join(timeout=10)
+            assert not thread.is_alive() and bot.verify_stopped()
+            assert not multi.is_transport_ready("lark")
+
+
 class RunningAdapter:
     """A Feishu adapter connected to the fake, with its two event entry points recorded."""
 

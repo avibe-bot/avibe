@@ -27,6 +27,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
@@ -377,6 +378,10 @@ class ConnectionRefused(Exception):
         self.code = code
 
 
+class _ReconnectExhausted(Exception):
+    """The server's retry budget ran out without a permanent refusal."""
+
+
 class _Retry(Exception):
     """A failed attempt that is worth another."""
 
@@ -404,6 +409,14 @@ class ClientConfig:
                 setattr(self, name, value)
 
 
+class ConnectionState(Enum):
+    CONNECTED = auto()
+    DISCONNECTED = auto()  # the receiver is still retrying
+    STOPPED = auto()
+    REFUSED = auto()
+    FAILED = auto()
+
+
 class FeishuLongConnection:
     """One long connection, kept up until it is stopped or finally refused.
 
@@ -427,7 +440,7 @@ class FeishuLongConnection:
         app_id: str,
         app_secret: str,
         handle_event: Callable[[bytes], Optional[Dict[str, Any]]],
-        on_connection: Optional[Callable[[bool], None]] = None,
+        on_connection: Optional[Callable[[ConnectionState], None]] = None,
     ) -> None:
         self._on_connection = on_connection
         self._base_url = base_url.rstrip("/")
@@ -485,19 +498,26 @@ class FeishuLongConnection:
         """Run the connection on its own daemon thread until ``stop``; after a ``stop``, do nothing."""
 
         def serve() -> None:
-            loop = asyncio.new_event_loop()
+            # Even a loop setup failure or an unsolicited return must reach the supervisor.
+            outcome = ConnectionState.FAILED
             try:
-                self._loop = loop
-                self._runner = loop.create_task(self.run())
-                loop.run_until_complete(self._runner)
-            except ConnectionRefused:
-                pass  # logged where it was raised; the thread ends, as the SDK's did
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception("Feishu long connection: thread crashed")
+                loop = asyncio.new_event_loop()
+                try:
+                    self._loop = loop
+                    self._runner = loop.create_task(self.run())
+                    loop.run_until_complete(self._runner)
+                except _ReconnectExhausted:
+                    logger.warning("Feishu long connection: reconnect budget exhausted")
+                except ConnectionRefused:
+                    outcome = ConnectionState.REFUSED  # already logged without provider text
+                finally:
+                    self._end(loop)
+            except (Exception, asyncio.CancelledError) as exc:
+                if not self._stopping:
+                    logger.error("Feishu long connection: thread crashed (%s)", _kind(exc))
             finally:
-                self._end(loop)
+                if self._on_connection:
+                    self._on_connection(ConnectionState.STOPPED if self._stopping else outcome)
 
         with self._stop_lock:
             if self._stopping or self._thread is not None:
@@ -583,7 +603,7 @@ class FeishuLongConnection:
         self._label = label
         # The URL's query is the ticket; only where and which connection is logged.
         if self._on_connection:
-            self._on_connection(True)
+            self._on_connection(ConnectionState.CONNECTED)
         logger.info("Feishu long connection: connected to %s", self._label)
 
     def _fetch_endpoint(self) -> str:
@@ -654,7 +674,7 @@ class FeishuLongConnection:
         attempts = 0
         while not self._stopping:
             if 0 <= allowed <= attempts:
-                raise ConnectionRefused(-1, f"unable to connect to the server after trying {allowed} times")
+                raise _ReconnectExhausted
             attempts += 1
             logger.info("Feishu long connection: trying to reconnect, attempt %d", attempts)
             try:
@@ -669,7 +689,7 @@ class FeishuLongConnection:
         if socket is None:
             return
         if self._on_connection:
-            self._on_connection(False)
+            self._on_connection(ConnectionState.DISCONNECTED)
         await close_socket(socket)
         if self._held is socket:
             self._held = None
