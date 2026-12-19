@@ -3,7 +3,7 @@
 import logging
 from abc import ABC, abstractmethod
 from typing import Optional, Callable, Dict, Any, List, Tuple, Literal, cast
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from core.delivery_target import MessageKind
 
@@ -62,6 +62,14 @@ class MessageContext:
     # files never widens the existing ordinary-text contract.
     is_original_human_attachment: Optional[bool] = None
     message_kind: MessageKind = "unknown"
+    # One-shot, process-local receipt for transports that checkpoint input.
+    # Never put it in platform_specific (which can be persisted or replayed).
+    on_inbound_result: Optional[Callable[[bool], None]] = field(default=None, repr=False, compare=False)
+
+    def resolve_inbound(self, *, received: bool) -> None:
+        callback, self.on_inbound_result = self.on_inbound_result, None
+        if callback is not None:
+            callback(received)
 
 
 @dataclass

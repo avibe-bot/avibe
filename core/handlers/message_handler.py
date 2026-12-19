@@ -231,6 +231,7 @@ class MessageHandler(BaseHandler):
                         await self._deliver_bot_input(context, handle, message)
                     except Exception:
                         # Even a failed admission must never emit an Agent error into this room.
+                        context.resolve_inbound(received=False)
                         logger.exception("Failed to deliver IM input to Bot %s", handle)
                     return None
 
@@ -946,6 +947,7 @@ class MessageHandler(BaseHandler):
             logger.info("Skipping Agent dispatch for Bot-bound IM scope on %s", resolve_context_platform(context))
             return None if is_human else BotRoute.agent_required
         except Exception as e:
+            context.resolve_inbound(received=False)
             logger.error(f"Error processing user message: {e}", exc_info=True)
             # Clean up reaction on any exception
             try:
@@ -1160,6 +1162,8 @@ class MessageHandler(BaseHandler):
         finally:
             if lease:
                 lease.release()
+        # The transaction, not the subsequent Turn, owns this input now.
+        context.resolve_inbound(received=True)
         # Let the manager build its Avibe execution context from the permanent Session.
         request = manager._request_from_delivery(row, has_attachments=bool(files))
         execution = await asyncio.to_thread(manager._delivery_context, row["session_id"])
@@ -1360,6 +1364,7 @@ class MessageHandler(BaseHandler):
         if attachment_lease is not None:
             attachment_lease.adopt()
             attachment_lease.release()
+        context.resolve_inbound(received=True)
         result = await manager.deliver(request, context=context)
         await self._report_im_admission(context, result, session_id)
         return True

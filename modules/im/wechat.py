@@ -5,6 +5,7 @@ and HTTP POST for outbound messages, with CDN upload/download for media.
 """
 
 import asyncio
+from concurrent.futures import Future
 import json
 import logging
 import os
@@ -106,6 +107,8 @@ _MAX_POLL_TIMEOUT_MS = 60000
 _SHORT_RETRY_SECONDS = 2
 _LONG_RETRY_SECONDS = 30
 _MAX_CONSECUTIVE_FAILURES = 3
+_RECEIVE_DRAIN_SECONDS = 1.5  # Inside MultiIMClient's two-second thread join.
+_MAX_RECEIVE_ATTEMPTS = 5  # 2 + 4 + 8 + 16 seconds for transient failures before skipping one item.
 _DEDUP_SET_MAX = 1000
 
 
@@ -427,6 +430,7 @@ class WeChatBot(BaseIMClient):
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_event: Optional[asyncio.Event] = None
         self._poll_task: Optional[asyncio.Task] = None
+        self._draining_poll = False
         self._message_callback_tasks: Set[asyncio.Task[Any]] = set()
 
         # Context tokens per user (needed for replies)
@@ -457,7 +461,7 @@ class WeChatBot(BaseIMClient):
         self._on_resume_session: Optional[Callable] = None
 
         # Event deduplication
-        self._seen_message_ids: Set[str] = set()
+        self._seen_message_ids: Set[tuple[str, str]] = set()
         self._last_dedup_clean: float = time.monotonic()
 
     # ------------------------------------------------------------------
@@ -1149,20 +1153,15 @@ class WeChatBot(BaseIMClient):
         await self._notify_connection_state("start")
 
         # Start poll loop as a background task
+        self._draining_poll = False
         self._poll_task = asyncio.create_task(self._poll_loop())
 
         logger.info("WeChat bot started, entering poll loop")
 
-        # Block until stop is signalled
-        await self._stop_event.wait()
-
-        # Cancel poll task on shutdown
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except asyncio.CancelledError:
-                pass
+        try:
+            await self._stop_event.wait()
+        finally:
+            await self._stop_poll()
 
         await self._notify_connection_state("stop")
 
@@ -1177,10 +1176,23 @@ class WeChatBot(BaseIMClient):
         else:
             self._stop_event.set()
 
+    async def _stop_poll(self) -> None:
+        task = self._poll_task
+        if task and not task.done():
+            if not self._draining_poll:
+                self._draining_poll = True
+                task.cancel()
+            await asyncio.wait({task}, timeout=_RECEIVE_DRAIN_SECONDS + 0.1)
+
     async def shutdown(self) -> None:
         """Best-effort async shutdown for platform resources."""
-        if self._stop_event is not None:
-            self._stop_event.set()
+        self.stop()
+        if self._poll_task and not self._poll_task.done():
+            loop = self._poll_task.get_loop()
+            if loop is asyncio.get_running_loop():
+                await self._stop_poll()
+            elif loop.is_running():
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._stop_poll(), loop))
         await self._notify_connection_state("stop")
         # Persist sync buffer so we don't re-process old messages on restart
         self._save_sync_buf()
@@ -1216,6 +1228,8 @@ class WeChatBot(BaseIMClient):
             return
 
         consecutive_failures = 0
+        failed_key = None
+        attempts = 0
 
         while not self._stop_event.is_set():
             try:
@@ -1272,26 +1286,42 @@ class WeChatBot(BaseIMClient):
                         )
                         self._poll_timeout_ms = next_timeout_ms
 
-                # Update sync cursor
-                new_buf = resp.get("get_updates_buf", "")
-                if new_buf:
-                    self._sync_buf = new_buf
-                    self._save_sync_buf()
-
-                # Process messages
                 msgs = resp.get("msgs", [])
+                if not isinstance(msgs, list):
+                    raise ValueError("Invalid WeChat batch")
                 if msgs:
                     logger.info("Received %d message(s)", len(msgs))
                 for msg in msgs:
+                    if self._stop_event.is_set():
+                        return
+                    if not isinstance(msg, dict) or not msg.get("from_user_id") or msg.get("message_id") in (None, ""):
+                        logger.warning("Ignoring WeChat item without a sender or native identity")
+                        continue
+                    key = (str(msg["from_user_id"]), str(msg["message_id"]))
+                    self._maybe_clean_dedup_set()
+                    if key in self._seen_message_ids:
+                        continue
                     try:
-                        await self._process_inbound_message(msg)
-                    except Exception as msg_exc:
-                        logger.error(
-                            "Failed to process message %s: %s",
-                            msg.get("message_id", "?"),
-                            msg_exc,
-                            exc_info=True,
-                        )
+                        if not await self._receive_one(msg):
+                            # A cancelled controller callback is not a poison item.
+                            await asyncio.sleep(_SHORT_RETRY_SECONDS)
+                            break
+                    except Exception:
+                        attempts = attempts + 1 if key == failed_key else 1
+                        failed_key = key
+                        if attempts < _MAX_RECEIVE_ATTEMPTS:
+                            logger.exception("Retrying WeChat batch after receive failure %d for %s", attempts, key[1])
+                            await asyncio.sleep(_SHORT_RETRY_SECONDS * 2 ** (attempts - 1))
+                            break
+                        logger.exception("Skipping WeChat message after %d failed attempts: %s", attempts, key[1])
+                    self._seen_message_ids.add(key)
+                else:
+                    # Only a fully handled batch can acknowledge the server cursor.
+                    failed_key = None
+                    new_buf = resp.get("get_updates_buf", "")
+                    if new_buf and not self._stop_event.is_set():
+                        self._sync_buf = new_buf
+                        self._save_sync_buf()
 
             except asyncio.CancelledError:
                 break
@@ -1309,6 +1339,25 @@ class WeChatBot(BaseIMClient):
     # Inbound message processing
     # ------------------------------------------------------------------
 
+    async def _receive_one(self, msg: dict) -> bool:
+        # Wait without forwarding poll cancellation into an in-flight write.
+        receive = asyncio.create_task(self._process_inbound_message(msg))
+        try:
+            await asyncio.wait({receive})
+        except asyncio.CancelledError:
+            done, _ = await asyncio.wait({receive}, timeout=_RECEIVE_DRAIN_SECONDS)
+            if not done:
+                logger.warning("WeChat receive still pending at stop; leaving cursor for replay")
+                receive.cancel()
+            elif not receive.cancelled():
+                receive.exception()
+            raise
+        if receive.cancelled():
+            logger.warning("WeChat receive cancelled; retrying batch")
+            return False
+        receive.result()
+        return True
+
     async def _wait_for_message_callback_capacity(self) -> None:
         while len(self._message_callback_tasks) >= self._MAX_IN_FLIGHT_MESSAGE_CALLBACK_TASKS:
             pending = tuple(self._message_callback_tasks)
@@ -1316,13 +1365,29 @@ class WeChatBot(BaseIMClient):
                 return
             await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
 
-    async def _spawn_message_callback_task(self, context: MessageContext, text: str) -> None:
+    async def _receive_callback(self, context: MessageContext, text: str) -> None:
         if not self.on_message_callback:
-            return
+            raise RuntimeError("No WeChat message receiver registered")
         await self._wait_for_message_callback_capacity()
+        # The controller may run on another thread. A committed Delivery releases
+        # polling immediately, even if dispatch/indicators are still running.
+        receipt: Future[bool] = Future()
+        context.on_inbound_result = receipt.set_result
         task = asyncio.create_task(self.on_message_callback(context, text))
         self._message_callback_tasks.add(task)
         task.add_done_callback(self._handle_message_callback_task_done)
+        try:
+            await asyncio.wait({task, asyncio.wrap_future(receipt)}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            if not receipt.done():
+                task.cancel()
+            raise
+        if receipt.done():
+            if not receipt.result():
+                raise RuntimeError("WeChat input was not admitted")
+        else:
+            # Normal return without a reservation: duplicate or policy disposition.
+            task.result()
 
     def _handle_message_callback_task_done(self, task: asyncio.Task[Any]) -> None:
         self._message_callback_tasks.discard(task)
@@ -1379,16 +1444,17 @@ class WeChatBot(BaseIMClient):
         self._clear_pending_bind_menu_hint(context.user_id, user)
 
     async def _process_inbound_message(self, msg: dict) -> None:
-        """Convert an iLink message to MessageContext and dispatch."""
+        """Convert an iLink message and wait for admission or a policy disposition."""
         message_id = str(msg.get("message_id", ""))
-
-        # Dedup
-        if message_id and not self._mark_message_seen(message_id):
-            return
-
         from_user = msg.get("from_user_id", "")
         if not from_user:
             logger.debug("Skipping message with empty from_user_id")
+            return
+
+        # Commands and denials have no Delivery. A later failure in this batch
+        # must not repeat a command or reinterpret a denial after a new binding.
+        disposition = (f"im:wechat:{from_user}", "wechat:poll", message_id)
+        if self.sessions and self.sessions.has_processed_message(*disposition):
             return
 
         context_token = msg.get("context_token", "")
@@ -1438,6 +1504,8 @@ class WeChatBot(BaseIMClient):
             settings_manager=self.settings_manager,
         )
         if not auth_result.allowed:
+            if self.sessions:
+                self.sessions.try_record_processed_message(*disposition)
             logger.info(
                 "Dropping unauthorized WeChat message from=%s denial=%s",
                 from_user,
@@ -1467,19 +1535,11 @@ class WeChatBot(BaseIMClient):
             text,
             allow_plain_bind=allow_plain_bind,
         ):
+            if self.sessions:
+                self.sessions.try_record_processed_message(*disposition)
             return
 
-        # Dispatch to message handler
-        if self.on_message_callback:
-            try:
-                await self._spawn_message_callback_task(context, text)
-            except Exception as exc:
-                logger.error(
-                    "Message callback error for user %s: %s",
-                    from_user,
-                    exc,
-                    exc_info=True,
-                )
+        await self._receive_callback(context, text)
 
     # ------------------------------------------------------------------
     # Text / media extraction
@@ -1609,17 +1669,6 @@ class WeChatBot(BaseIMClient):
     # ------------------------------------------------------------------
     # Deduplication
     # ------------------------------------------------------------------
-
-    def _mark_message_seen(self, message_id: str) -> bool:
-        """Return True if this is a new message; False if already seen."""
-        self._maybe_clean_dedup_set()
-
-        if message_id in self._seen_message_ids:
-            logger.debug("Duplicate message ignored: %s", message_id)
-            return False
-
-        self._seen_message_ids.add(message_id)
-        return True
 
     def _maybe_clean_dedup_set(self) -> None:
         """Periodically trim the dedup set to avoid unbounded growth."""

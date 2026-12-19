@@ -711,6 +711,7 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
                 bot.dispatch_text_command = AsyncMock(return_value=False)
                 bot._process_media_items = AsyncMock(return_value=None)
 
+                bot.on_message_callback = AsyncMock()
                 msg = {
                     "message_id": "mid-token-1",
                     "from_user_id": "user-1",
@@ -835,7 +836,8 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
         callback_started = asyncio.Event()
         release_callback = asyncio.Event()
 
-        async def running_callback(_context, _text: str):
+        async def running_callback(context, _text: str):
+            context.resolve_inbound(received=True)
             callback_started.set()
             await release_callback.wait()
 
@@ -858,10 +860,8 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
             "item_list": [{"type": 1, "text_item": {"text": "/new"}}],
         }
 
-        first_task = asyncio.create_task(bot._process_inbound_message(normal_msg))
-        await asyncio.sleep(0)
-        self.assertTrue(first_task.done())
-        await callback_started.wait()
+        await asyncio.wait_for(bot._process_inbound_message(normal_msg), timeout=1)
+        self.assertTrue(callback_started.is_set())
 
         second_task = asyncio.create_task(bot._process_inbound_message(command_msg))
         await asyncio.sleep(0)
