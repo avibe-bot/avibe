@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.6.0
+version: 1.7.0
 requires: computer-use-runtime
 ---
 
@@ -100,29 +100,23 @@ edit Dock preferences or use another input route to bypass this boundary.
 
 ## Whole desktop on Mac
 
-When the owner enables **Allow full desktop control** in **Settings → Computer
-Use**, any active Turn on the instance can observe the displays, click by
-screen position, and type into the verified focused window. The switch is the
-owner's to change. The Agent must never turn it on itself or work around a refusal.
+When the owner turns on **Allow full desktop control** in **Settings →
+Computer Use**, any active Turn on the instance can see every display and act
+on whatever is on screen. Only the owner changes that switch; never work
+around a refusal. Password fields, system permission prompts, and Vault
+approvals stay the user's to answer.
 
 ```js
 const frame = await computer.desktop.observe();
-const point = { display_id: frame.displays[0].id, x: 120, y: 80 };
-await computer.desktop.input(frame.frame_id, { kind: "click", point });
+await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_id: 1, x: 1200, y: 800 } });
 ```
 
-Use pixels from the matching display image. Use a fresh frame for each action;
-if the target changes, observe again before deciding whether to continue.
-The CLI equivalents are `vibe computer observe desktop --json` and
-`vibe computer desktop-input --args-json '{"frame_id":"FRAME_FROM_OBSERVATION","action":{"kind":"click","point":{"display_id":1,"x":120,"y":80}}}' --json`.
-
-- `desktop_mode_disabled`: ask the instance owner to enable the switch.
-- `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS permissions.
-- `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
-  points are in one authorized window.
-
-System permission prompts, password fields, and Vault approvals are the user's
-to answer.
+Look at the display's image first: `point` is in its pixels. One frame, one
+input: observe before every action. There is no drag. `desktop_mode_disabled`
+means the owner has not turned the switch on. Before your first desktop
+action, read `references/desktop.md` in this Skill's directory for the rest,
+including each refusal's next step. Tell the user about a refusal in plain
+words, not the code.
 
 ## SDK cheat-sheet
 
