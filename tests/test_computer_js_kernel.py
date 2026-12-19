@@ -109,13 +109,16 @@ class _Harness:
 
 
 @asynccontextmanager
-async def _harness(**manager_options: Any) -> AsyncIterator[_Harness]:
+async def _harness(
+    *, driver: Any = None, emit_agent_message: Any = None, **manager_options: Any
+) -> AsyncIterator[_Harness]:
     import uvicorn
 
     socket_directory = Path(tempfile.mkdtemp(prefix="avibe-js-", dir="/tmp"))
     socket_path = socket_directory / "c.sock"
     controller = SimpleNamespace(
-        computer_use_server=_Driver(),
+        computer_use_server=driver if driver is not None else _Driver(),
+        emit_agent_message=emit_agent_message,
         controller_id="controller-test",
         _session_id_from_context=lambda context: context.platform_specific["agent_session_id"],
     )

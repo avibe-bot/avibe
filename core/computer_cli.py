@@ -73,6 +73,26 @@ SCREENSHOT_TOOLS = frozenset({"get_window_state", "zoom"})
 # The CLI waits at least this long so it never gives up before the Controller.
 COMPUTER_JS_CONNECTION_LEASE_SECONDS = 3600.0
 COMPUTER_JS_CLIENT_MARGIN_SECONDS = 60.0
+DIALOG_WAIT_TOOL = "wait_for_dialog"
+MAX_DIALOG_CROP_ENCODED_BYTES = 700_000
+DIALOG_CROP_PREFIX = "data:image/png;base64,"
+
+
+def dialog_identity(evidence: Mapping[str, Any]) -> tuple[int, int, int | None] | None:
+    """Validate correlation fields without treating them as action authority."""
+
+    identity = evidence.get("identity")
+    if not isinstance(identity, dict):
+        return None
+    pid, window_id, space_id = (identity.get(key) for key in ("pid", "window_id", "space_id"))
+    if not all(
+        type(value) is int and 0 < value <= maximum
+        for value, maximum in ((pid, 2**31 - 1), (window_id, 2**32 - 1))
+    ):
+        return None
+    if type(space_id) is not int or not 0 < space_id < 2**64:
+        return pid, window_id, None
+    return pid, window_id, space_id
 
 
 class ComputerCliError(ValueError):
@@ -219,6 +239,11 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "controller_timeout": "computer.cli.error.scriptOperationTimedOut",
     "controller_unavailable": "computer.cli.error.scriptControllerUnavailable",
     "desktop_busy": "computer.cli.error.targetBusy",
+    "dialog_probe_unavailable": "computer.dialog.probeUnavailable",
+    "dialog_readback_denied": "computer.dialog.readbackDenied",
+    "dialog_readback_unavailable": "computer.dialog.readbackUnavailable",
+    "dialog_runtime_changed": "computer.dialog.runtimeChanged",
+    "dialog_wait_timeout": "computer.dialog.waitTimeout",
     "element_not_actionable": "computer.cli.error.scriptElementNotActionable",
     "element_not_found": "computer.cli.error.scriptTargetNotFound",
     "invalid_arguments": "computer.cli.error.invalidDriverArguments",

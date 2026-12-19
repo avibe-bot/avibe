@@ -24,12 +24,17 @@
         {
           "file": "patches/0004-macos-dialog-evidence.patch",
           "sha256": "82b244ce3dce32131189c148323d6b3b91b681bced5c680266736c9d539372b6"
+        },
+        {
+          "file": "patches/0005-macos-dialog-continuation.patch",
+          "sha256": "21c8db870077732b257a6e2f14cba4ae6e08aef4f6fed151a72fea9ae23f3aef"
         }
       ],
       "patch_order": [
         "patches/0001-macos-raw-single-click.patch",
         "patches/0003-macos-desktop-control.patch",
-        "patches/0004-macos-dialog-evidence.patch"
+        "patches/0004-macos-dialog-evidence.patch",
+        "patches/0005-macos-dialog-continuation.patch"
       ]
     },
     "windows": {
