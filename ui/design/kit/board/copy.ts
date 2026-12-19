@@ -25,6 +25,7 @@ const zh = {
   'live.panel.ask': '问它一句…',
   'live.panel.toChat': '去它的对话',
   'live.panel.close': '关闭',
+  'live.matter.wrote': '{age}写的',
 };
 
 export type CopyKey = keyof typeof zh;
@@ -51,6 +52,7 @@ const en: Record<CopyKey, string> = {
   'live.panel.ask': 'Ask it…',
   'live.panel.toChat': 'Open its chat',
   'live.panel.close': 'Close',
+  'live.matter.wrote': 'wrote this {age}',
 };
 
 export const COPY: Record<Lang, Record<CopyKey, string>> = { zh, en };

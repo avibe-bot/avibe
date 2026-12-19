@@ -22,6 +22,9 @@ It has two forms, and they are one thing at two sizes:
 
 The page, the summary and the board are all called 「现场」.
 
+A Bot can also put the same pieces on a Show Page it writes about one matter
+(section 4.8).
+
 Three tests decide every element on it, in this order: it carries information
 (taking it away would make the reader misread the state), it still works in
 English, and it looks right standing still. Motion is extra.
@@ -125,7 +128,8 @@ to-do rows.
   sticky.
 - Below it, one column at a time at 85% width, so the next column shows its
   edge; inside a column, cards are grouped by Bot under a compact lane head.
-- An empty column says 「这一列现在没有会话」.
+- An empty column says 「这一列现在没有会话」 when it is the one in front; as the
+  edge of the next column it stays blank.
 - Swiping between columns is the baseline in section 8 and must not change.
 
 ### 4.4 Session panel: `SessionPanel` (`kit/board/panel.tsx`)
@@ -198,6 +202,38 @@ Question types and their states:
 After submit the card closes, its row in the list becomes 「已定」, the Bot's
 count drops by one, and a Session that had stopped for it goes back to 推进中.
 
+### 4.8 The page of one matter: `MatterHead`, `Steps` (`kit/board/matter-head.tsx`)
+
+A Bot can write a Show Page about one thing it runs (a release, an incident).
+The page is built from the board's own pieces, so the two read as one family.
+It has three bands:
+
+| Band | Content |
+| --- | --- |
+| The Bot's words | Who wrote them and how long ago, the matter's name, one sentence of where it stands, and the dates ahead (`Steps`) |
+| 找你 | `AsksList` for this matter only, as a sheet of the page's glass. It is answered there: a quick question on its row, any other opens the full card |
+| The board | `Board` on a desktop, `BoardPhone embedded` on a phone, holding only the Sessions that work on this matter, whichever Bot runs them |
+
+- The first band is all the Bot writes. The list and the board are live, as
+  they are on 现场.
+- `Steps` uses the board's marks: grey is behind us, mint is what is being
+  worked towards, a ring is still ahead. A hairline runs from each date to the
+  next.
+- Lane heads carry no 「N 件找你」 here (`asks={false}`): the list is on the page.
+- Desktop: the bands sit on the board's five columns. The words take the first
+  two and the dates start where the third begins; each row of the list is one
+  line (`AsksList wide`).
+- Phone: one column. The board is one part of the page: the strip, then one
+  column with the next showing its edge. A column with no Sessions says so when
+  it is in front and stays blank when it only shows its edge.
+- The page uses the console glow as its background, so the glass reads as it
+  does on the board.
+- The Show Page window and route that hold the page are the shipped ones,
+  unchanged.
+
+Open: how a Session comes to belong to a matter (the Bot names them, or they
+are tagged when dispatched) is not decided. The page only needs the list.
+
 ## 5. Copy
 
 Chinese is the copy. English is a working translation whose only job so far is
@@ -230,6 +266,7 @@ Keys already used by the kit (`kit/board/copy.ts`):
 | `live.panel.ask` | 问它一句… | Ask it… |
 | `live.panel.toChat` | 去它的对话 | Open its chat |
 | `live.panel.close` | 关闭 | Close |
+| `live.matter.wrote` | {age}写的 | wrote this {age} |
 
 Strings the list and the decision card draw in Chinese only, with the key each
 would take:
@@ -452,12 +489,17 @@ Everything else uses the existing scales.
 | `board/decision` | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` | `list-desktop`, `list-phone`, `desktop-4-settled`, `phone-4-settled` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `desktop-approved`, `phone-approve-brief`, `phone-approve` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
+| `board/matter` | | `page`, `page-phone`, `window`, `phone` |
 
 He approved the summary, the handle, the expansion, the warm dot and the glass on
 a prototype on his phone, and the board and the full decision card on earlier
 stills. The list as a popover or sheet under 「N 件找你」, the other question
 types, the entry above the composer, the quiet state and the English frames are
-drawn to the same rules and wait for his look.
+drawn to the same rules and wait for his look. So does the page of one matter.
+
+In `board/matter`, `window` and `phone` are the shipped Show Page window and
+route; the iframe each holds opens `page` or `page-phone` from the same canvas,
+so the page inside is the drawing itself.
 
 The data in them is an invented team on the shell's demo Bots, in the
 proportions of a real busy day (36 Sessions: 2 · 1 · 5 · 15 · 13).
@@ -470,5 +512,6 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
 - Dark theme: the `live` tokens and the frames are light only.
 - English: names and wording are a working translation; 现场 has no English name.
 - A day with no Sessions at all, and loading and error states of the summary.
-- The page for one matter (a decision or a Session shown alone as a Show Page).
+- On the page of one matter: English, and a matter with nothing waiting on the
+  reader.
 - What the board shows a Member of someone else's workspace.

@@ -81,8 +81,8 @@ const LOOK: Record<Phase, string> = {
 
 /** A Session's state, as the mark on its card and its line: the warm dot waits on the reader, red is stuck,
  *  mint moves, a hollow ring waits, grey is done. Flat, the same in every size. */
-export function PhaseMark({ phase, lang = 'zh', className }: { phase: Phase; lang?: Lang; className?: string }) {
-  return <span role="img" aria-label={t(lang, `live.phase.${phase}`)} className={clsx('inline-block size-2 shrink-0 rounded-full', LOOK[phase], className)} />;
+export function PhaseMark({ phase, lang = 'zh', label, className }: { phase: Phase; lang?: Lang; /** What the mark says where it is not a Session's state. */ label?: string; className?: string }) {
+  return <span role="img" aria-label={label ?? t(lang, `live.phase.${phase}`)} className={clsx('inline-block size-2 shrink-0 rounded-full', LOOK[phase], className)} />;
 }
 
 /** The same mark as one dot of the dot field (the summary, the phone's strip): smaller, and wordless. */

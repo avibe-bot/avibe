@@ -94,8 +94,9 @@ export function LaneHead({ lane, lang, compact = false, asks = true }: { lane: L
   );
 }
 
-/** The board on a desktop. `fold` caps the two quiet columns of each lane; the rest is one line (还有 N). */
-export function Board({ lanes, lang = 'zh', selected, fold = 5 }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number }) {
+/** The board on a desktop. `fold` caps the two quiet columns of each lane; the rest is one line (还有 N).
+ *  `asks` is off where the page around the board already lists what waits on the reader. */
+export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number; asks?: boolean }) {
   return (
     <div className="flex flex-col gap-3">
       <div className={clsx(FLOAT, GRID, 'relative z-10 -mx-2 rounded-3xl px-6.5 pb-3.5 pt-3.25')}>
@@ -105,7 +106,7 @@ export function Board({ lanes, lang = 'zh', selected, fold = 5 }: { lanes: Lane[
       </div>
       {lanes.map((lane) => (
         <section key={lane.bot} className={clsx(GLASS, 'flex flex-col gap-3 rounded-3xl px-4.5 pb-4 pt-3.25 shadow-live-lane')}>
-          <LaneHead lane={lane} lang={lang} />
+          <LaneHead lane={lane} lang={lang} asks={asks} />
           <div className={GRID}>
             {PHASES.map((phase) => {
               const all = lane.sessions.filter((s) => s.phase === phase);
@@ -188,18 +189,35 @@ export function Strip({ lanes, lang, picked, className }: { lanes: Lane[]; lang:
   );
 }
 
-/** The opened board on a phone: the strip, the picked column under it, the next column showing its edge. */
-export function BoardPhone({ lanes, lang = 'zh', picked = 'you', selected }: { lanes: Lane[]; lang?: Lang; picked?: Phase; selected?: string }) {
+/** The opened board on a phone: the strip, the picked column under it, the next column showing its edge.
+ *  `embedded` is the same board as one part of a longer page: no title, no handle, as tall as its cards.
+ *  `asks` is off where the page around the board already lists what waits on the reader. */
+export function BoardPhone({
+  lanes,
+  lang = 'zh',
+  picked = 'you',
+  selected,
+  embedded = false,
+  asks = true,
+}: {
+  lanes: Lane[];
+  lang?: Lang;
+  picked?: Phase;
+  selected?: string;
+  embedded?: boolean;
+  asks?: boolean;
+}) {
   const next = PHASES[PHASES.indexOf(picked) + 1];
-  const column = (phase: Phase) => {
+  // An empty column says so when it is the one in front; as the edge of the next column it stays blank.
+  const column = (phase: Phase, front: boolean) => {
     const groups = lanes.map((lane) => ({ lane, sessions: lane.sessions.filter((s) => s.phase === phase) })).filter((group) => group.sessions.length > 0);
     return (
       <div key={phase} className="flex min-w-0 shrink-0 basis-live-column flex-col gap-4">
-        {groups.length === 0 && <p className="px-1 py-4.5 text-scope-row text-muted">{t(lang, 'live.empty')}</p>}
+        {groups.length === 0 && front && <p className="px-1 py-4.5 text-scope-row text-muted">{t(lang, 'live.empty')}</p>}
         {groups.map(({ lane, sessions }) => (
           <section key={lane.bot} className="flex flex-col gap-2">
             <div className="px-0.5 pb-0.5">
-              <LaneHead lane={lane} lang={lang} compact asks={phase === 'you'} />
+              <LaneHead lane={lane} lang={lang} compact asks={asks && phase === 'you'} />
             </div>
             {sessions.map((session) => (
               <SessionCard key={session.id} session={session} lang={lang} dense={QUIET.includes(phase)} selected={session.id === selected} />
@@ -210,14 +228,14 @@ export function BoardPhone({ lanes, lang = 'zh', picked = 'you', selected }: { l
     );
   };
   return (
-    <div className="relative flex h-full flex-col">
-      <PageTitle lanes={lanes} lang={lang} phone />
+    <div className={clsx('relative flex flex-col', !embedded && 'h-full')}>
+      {!embedded && <PageTitle lanes={lanes} lang={lang} phone />}
       <Strip lanes={lanes} lang={lang} picked={picked} className="mx-2.5" />
-      <div className="flex min-h-0 flex-1 gap-2.5 overflow-hidden px-4 pt-3.5">
-        {column(picked)}
-        {next && column(next)}
+      <div className={clsx('flex gap-2.5 overflow-hidden px-4 pt-3.5', !embedded && 'min-h-0 flex-1')}>
+        {column(picked, true)}
+        {next && column(next, false)}
       </div>
-      <HandlePill lang={lang} className="absolute bottom-3.5 left-1/2 z-20 -translate-x-1/2" />
+      {!embedded && <HandlePill lang={lang} className="absolute bottom-3.5 left-1/2 z-20 -translate-x-1/2" />}
     </div>
   );
 }
