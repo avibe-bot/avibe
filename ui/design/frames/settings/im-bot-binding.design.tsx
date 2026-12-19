@@ -78,17 +78,6 @@ const groupsFixtures = (
     ...extra,
   });
 
-const proposedBotSentenceCopy: NonNullable<WorkbenchFixtures['copy']> = {
-  'channelList.botSentenceBoundMention': {
-    zh: '绑定用户在{{place}}里 @ {{bot}}的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
-    en: 'Messages from bound users who @mention {{bot}} in {{place}} go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. It carries everything you and it have talked about.',
-  },
-  'channelList.botSentenceDmMember': {
-    zh: '{{user}} 的私聊会进{{bot}}的同一个对话；它知道对方不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
-    en: 'Direct messages from {{user}} go into the same conversation you have with {{bot}}; it knows this is not you and judges how far to help. It carries everything you and it have talked about.',
-  },
-};
-
 const groupsPage = settingsPage('platforms/groups', <ChannelList isPage />);
 const usersPage = settingsPage('platforms/users', <UserList />);
 const groupsRoute = '/settings/platforms/groups';
@@ -359,30 +348,27 @@ const designFrames: FrameSpec[] = frames([
     ),
     render: usersPage,
   },
-  // 8d. Proposed botSentence copy (PR #5859 follow-up): group (Bound only, Require @mention) and DM non-admin member with ⓘ open.
+  // 8d. Shipped botSentence copy with ⓘ open: group (Bound only, Require @mention) and DM non-admin member.
   {
     ...D,
     width: 1440,
     height: 1000,
     themes: ['light', 'dark'],
-    status: 'proposed',
     name: 'bot-sentence-group',
-    title: '群组 · 仅绑定用户 + 需要 @提及 · ⓘ 说明新文案（待确认）',
-    fixtures: groupsFixtures(
-      { C04AIBOTS: botChannel('main', { require_bind: true, require_mention: true }) },
-      { copy: proposedBotSentenceCopy },
-    ),
+    title: '群组 · 仅绑定用户 + 需要 @提及 · ⓘ 说明',
+    fixtures: groupsFixtures({
+      C04AIBOTS: botChannel('main', { require_bind: true, require_mention: true }),
+    }),
     click: ['text=ai-bots', 'role=button[name="{t:channelList.botBindingInfoLabel}"]'],
     render: groupsPage,
   },
   {
     ...D,
     width: 1440,
-    height: 1000,
+    height: 1200,
     themes: ['light', 'dark'],
-    status: 'proposed',
     name: 'bot-sentence-dm-member',
-    title: '私聊 · 非管理员用户 · ⓘ 说明新文案（待确认）',
+    title: '私聊 · 非管理员用户 · ⓘ 说明',
     route: '/settings/platforms/users?platform=telegram&user=58181121',
     fixtures: settingsFixtures(
       {
@@ -399,7 +385,7 @@ const designFrames: FrameSpec[] = frames([
           },
         },
       },
-      { bots, copy: proposedBotSentenceCopy },
+      { bots },
     ),
     click: ['role=button[name="{t:channelList.botBindingInfoLabel}"]'],
     render: usersPage,

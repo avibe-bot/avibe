@@ -528,6 +528,52 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     );
   });
 
+  it.each([
+    {
+      requireBind: true,
+      requireMention: false,
+      expected:
+        'Messages from bound users in this group go into the same conversation you have with 阿橙; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. It carries everything you and it have talked about.',
+    },
+    {
+      requireBind: false,
+      requireMention: true,
+      expected:
+        'Messages from anyone who @mentions 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. It carries everything you and it have talked about.',
+    },
+    {
+      requireBind: false,
+      requireMention: false,
+      expected:
+        'Messages from anyone in this group go into the same conversation you have with 阿橙; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. It carries everything you and it have talked about.',
+    },
+  ])(
+    'pins the English room sentence for requireBind=$requireBind and requireMention=$requireMention',
+    async ({ requireBind, requireMention, expected }) => {
+      await testI18n.changeLanguage('en');
+      render(
+        wrap(
+          <RoutingConfigPanel
+            value={baseValue({
+              require_bind: requireBind,
+              require_mention: requireMention,
+              routing: { bot_handle: 'main', agent_name: null },
+              bot_available: true,
+            })}
+            onChange={vi.fn()}
+            onBrowseDirectory={vi.fn()}
+            globalConfig={{}}
+            showRequireMention
+            scopeKind="group"
+            inheritsFromKey="slack"
+          />,
+        ),
+      );
+      await userEvent.click(screen.getByRole('button', { name: 'About this binding' }));
+      expect(screen.getByText(expected)).toBeTruthy();
+    },
+  );
+
   it('keeps the Bot name untruncated on its own line and truncates only the description in the Bot picker', async () => {
     render(
       wrap(
