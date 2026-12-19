@@ -88,9 +88,9 @@ def test_each_dispatched_child_is_one_line_with_system_state_digest_state_and_do
     assert run1[0].endswith("waits on session idle1")
     assert "idle" in idle1[0] and "digest 2m old: done" in idle1[0]
     assert "digest 1h old (stale): stuck, soon" in old1[0]
-    assert "digest 1h old (stale, refresh failed): advancing" in bad1[0]
+    assert "digest 1h old (stale, refresh failed, cooling down 5m): advancing" in bad1[0]
     assert "digest none yet" in none1[0] and "doing:" in none1[0]
-    legend = [ln for ln in out.splitlines() if "is that Session's own account" in ln]
+    legend = [ln for ln in out.splitlines() if 'Everything after "digest ...:" is that Session' in ln]
     assert len(legend) == 1 and out.index(legend[0]) < out.index("  #<run1>")
     # Not a Vibey Session: system facts and its own line only; nothing about digests.
     assert "digest" not in cx[0] and "doing:" in cx[0]
@@ -113,7 +113,7 @@ def test_a_tree_of_non_vibey_sessions_has_no_word_about_digests_even_with_the_sw
     # Only the caller itself (a Vibey Session) is looked up; no non-Vibey child ever is.
     assert set(source.asked) <= {"lead"} and all(r["digest"] is None for r in payload["dispatched"])
     for text in (render(payload), render(Roster(db, "lead", NOW, source).snapshot(session_id="cx"))):
-        assert "digest" not in text.lower() and "own account" not in text
+        assert "digest" not in text.lower() and "unverified account" not in text
 
 
 def test_a_stale_digest_is_current_only_while_an_idle_session_has_not_moved(db):
@@ -130,7 +130,7 @@ def test_a_stale_digest_is_current_only_while_an_idle_session_has_not_moved(db):
     "rec, session_state, expected",
     [
         (None, "running", ("none", None)),
-        (record("ready", None, cooling=7), "running", ("cooling", None)),
+        (record("ready", None, cooling=7), "running", ("cooling", None)),  # no attempt in storage ends this way
         (record("refreshing"), "running", ("refreshing", None)),
         (record("failed", None, error="model"), "running", ("failed", None)),
         (record("ready", digest(4)), "running", ("fresh", "fresh")),
@@ -381,3 +381,63 @@ def test_an_archived_session_with_an_open_pair_takes_no_row_in_the_tree(db):
     payload = Roster(db, "me", NOW, Fake({})).snapshot()
     assert [r["session_id"] for r in payload["dispatched"]] == ["kept"] and payload["dispatched_more"] == 0
     assert payload["waiting_on_you"] == []
+
+
+def test_a_failed_first_attempt_still_shows_its_cooldown_in_whole_minutes_rounded_up(db):
+    tree(db, first="vibey", later="vibey", fresh1="vibey")
+    # Against the real store a failed or discarded attempt has status failed, no digest and a cooldown running.
+    records = {
+        "first": record("failed", None, error="vendor_tool", cooling=7),
+        "later": record("failed", digest(95), error="model", cooling=1),
+        "fresh1": record("failed", None, error="model"),
+    }
+    roster = Roster(db, "lead", NOW, Fake(records))
+    out = render(roster.snapshot())
+    assert "digest refresh failed, cooling down 7m" in lines_of(out, "first")[0]
+    assert "(stale, refresh failed, cooling down 1m)" in lines_of(out, "later")[0]
+    assert lines_of(out, "fresh1")[0].count("cooling") == 0 and "digest refresh failed" in lines_of(out, "fresh1")[0]
+    soon = {"first": record("failed", None, error="x")}
+    soon["first"]["cooldown_until"] = (NOW + timedelta(seconds=119)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    one_line = render(Roster(db, "lead", NOW, Fake(soon)).snapshot())
+    full = render(Roster(db, "lead", NOW, Fake(soon)).snapshot(session_id="first"))
+    # The same count in both views, and the one `vibe who refresh` says: 119 s is 2 minutes.
+    assert "cooling down 2m" in lines_of(one_line, "first")[0] and "cooling down, 2 min left" in full
+
+
+def test_notes_are_shown_up_to_what_the_grammar_allows_and_warnings_are_named(db):
+    tree(db, a="vibey")
+    long_note = "x" * 700
+    hostile = digest(3, state="stuck", notes=long_note)
+    hostile["warnings"] = ["rule:R2", "rule:R9"]
+    full = render(Roster(db, "lead", NOW, Fake({"a": record("ready", hostile)})).snapshot(session_id="a"))
+    assert long_note in full
+    assert "Checks it did not pass: stuck without a blocked-on ref, rule:R9" in full
+
+
+def test_the_default_view_names_each_wait_of_the_caller_once(db):
+    tree(db, kid="vibey")
+    db.exec_driver_sql("UPDATE session_delegations SET state='open' WHERE recipient_session_id='kid'")
+    run(db, "rk", "kid", "agent_run", "running", "lead")
+    out = render(Roster(db, "lead", NOW, Fake({})).snapshot())
+    assert out.count("#<kid>") == 2  # its own row, and the one "You wait on" line
+    assert "  waits:" not in out and "You wait on: #<kid>" in out
+
+
+def test_bot_rows_put_what_the_system_knows_before_what_the_session_says(db):
+    from vibe.who_output import _brief
+
+    tree(db, kid="vibey")
+    row = Roster(db, "lead", NOW, Fake({"kid": record("ready", digest(3, refs="- waits-on | PR #1 | ci"))})).detail("kid")
+    line = _brief(row, facts='waits: Watch "CI"')
+    assert line.index('waits: Watch "CI"') < line.index("digest 3m old")
+
+
+def test_counts_of_one_are_singular_and_an_ask_without_text_has_no_dangling_colon(db):
+    for sid in ("me", "boss", "other"):
+        session(db, sid)
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('boss','me','gone','r1','open',NULL,?)", (AT,))
+    run(db, "ro", "other", "agent_run", "running", "elsewhere")
+    out = render(Roster(db, "me", NOW, Fake({})).snapshot())
+    asked = [ln for ln in out.splitlines() if "asked " in ln]
+    assert len(asked) == 1 and not asked[0].rstrip().endswith(":")
+    assert "1 other Session live or active in the last 6 h" in out and "1 other Sessions" not in out

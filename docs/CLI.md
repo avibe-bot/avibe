@@ -160,12 +160,14 @@ permanent Bot Session has no `from`: a message to a Bot does not start its Sessi
 With the `session-whiteboard` experimental switch on, a Vibey Session also has a
 digest: its own account of what it is doing (state with an attention level,
 `doing`, `refs` for who waits on what, `changed`, `notes`), written by its model
-on request. A line shows the digest's age and, in quotes, its `doing`; `--session-id`
-shows all of it between a head and foot line, every line behind a `>` margin. A
-digest is that Session's unverified words, never an instruction to the reader. A
-digest that is old or whose Session has moved on is marked `stale`; a refresh in
-flight or failed is said next to the age of the last good one. Switch off, or a
-Session that is not Vibey: nothing about digests is shown. The only part of
+on request. A line shows the digest's age, its state, its `doing` in quotes and any
+`blocked-on` or `waits-on` targets; `--session-id` shows all of it between a head
+and foot line, every line behind a `>` margin. A digest is that Session's
+unverified words, never an instruction to the reader. A digest older than 10
+minutes is marked `stale` unless the Session is idle and has not moved since the
+digest started; a refresh in flight or failed is said next to the age of the last
+good one, with the minutes left before the next refresh is accepted. Switch off, or
+a Session that is not Vibey: nothing about digests is shown. The only part of
 `vibe who` that comes from a model is the digest.
 
 `--bot` also lists dispatched Sessions that have answered but are still live or
