@@ -355,9 +355,9 @@ def test_desktop_native_patch_is_macos_only_and_does_not_publish_new_tools() -> 
     macos_chain = _SCRIPT["patch_chain_for_target"](manifest, "aarch64-apple-darwin")
     windows_chain = _SCRIPT["patch_chain_for_target"](manifest, "x86_64-pc-windows-msvc")
     desktop_patch = "patches/0003-macos-desktop-control.patch"
-    assert macos_chain[0]["file"] == driver["patch"]["file"]
-    assert macos_chain[-1]["file"] == desktop_patch
-    assert desktop_patch not in {entry["file"] for entry in windows_chain}
+    dialog_patch = "patches/0004-macos-dialog-evidence.patch"
+    assert [entry["file"] for entry in macos_chain] == [driver["patch"]["file"], desktop_patch, dialog_patch]
+    assert {desktop_patch, dialog_patch}.isdisjoint(entry["file"] for entry in windows_chain)
     snapshot = json.loads((Path("desktop/cua-driver") / manifest["tool_snapshot"]).read_text())
     assert {"get_avibe_desktop_state", "avibe_desktop_input"}.isdisjoint(
         entry["name"] for entry in snapshot["tools"]

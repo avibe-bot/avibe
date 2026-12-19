@@ -6,6 +6,20 @@ for this variant. The package workflow downloads the pinned source archive,
 verifies its SHA-256, applies the patch recorded in `sources.json`, builds the
 requested macOS target, and records the resulting provenance.
 
+## Passive macOS dialog evidence
+
+The macOS patch chain applies `0004-macos-dialog-evidence.patch` after the
+shared native desktop foundation. It adds bounded, read-only dialog
+correlation to degraded window observations, related existing background
+refusals, and PID-scoped current-screen window queries. Positive results
+carry the content-free `blocked_by_dialog` contract. They supply no action
+target, image, or input token. The existing managed tool inventory and both
+platforms' released snapshots keep their original bytes. The ordered patch
+chain, including the dialog patch digest, is part of native build provenance.
+
+The native AppKit fixture acceptance is opt-in and requires an isolated GUI
+session with existing grants. No fixture requests real system authorization.
+
 ## Managed tool policies
 
 macOS uses `policy-macos.yaml`: the delivered 29-tool roster followed by
