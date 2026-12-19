@@ -257,7 +257,9 @@ def is_original_human_telegram_attachment(
     native_shapes = tuple(
         value
         for value in (
-            message.get("document"),
+            message.get("animation") or message.get("document"),  # same file on the Bot API
+            message.get("video"),
+            message.get("video_note"),
             message.get("photo"),
             message.get("voice"),
             message.get("audio"),
@@ -275,10 +277,7 @@ def is_original_human_telegram_attachment(
                 message.get("forward_from"),
                 message.get("sender_chat"),
                 message.get("via_bot"),
-                message.get("video"),
-                message.get("animation"),
                 message.get("sticker"),
-                message.get("video_note"),
                 message.get("is_system"),
                 message.get("system"),
                 message.get("type") in {"system", "system_message"},

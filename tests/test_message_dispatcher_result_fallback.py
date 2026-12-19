@@ -1439,8 +1439,39 @@ class MessageDispatcherResultFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         persist.assert_not_called()
 
-    async def _emit_split_result(self, *, fail_chunk: int | None, upload_id: str | None):
-        """Emit a Discord result long enough to split, optionally failing one chunk."""
+    async def test_telegram_result_splits_for_destination_with_topic_links_and_last_buttons(self):
+        for size in (4000, 4096, 4097, 5000, 9000):
+            with self.subTest(size=size):
+                client = _NativeMarkdownIMClient()
+                client.send_markdown_message = mock.AsyncMock(wraps=client.send_markdown_message)
+                controller = _StubController(platform="telegram", im_client=client, reply_enhancements=True)
+                dispatcher = ConsolidatedMessageDispatcher(controller)
+                context = MessageContext(user_id="42", channel_id="-100123", thread_id="8", platform="telegram")
+                if size == 9000:
+                    context = MessageContext(
+                        user_id="U1", channel_id="C1", platform="slack",
+                        platform_specific={"delivery_override": {
+                            "platform": "telegram", "channel_id": "-100123", "thread_id": "8",
+                        }},
+                    )
+                link = "[source](https://example.org/article)"
+                text = ("x" * 3995 + link).ljust(size, "x") if size > 4000 else "x" * size
+                message_id = await dispatcher.emit_agent_message(
+                    context, "result", text + "\n\n---\n[Continue] | [Stop]", result_footer="done"
+                )
+                self.assertEqual(message_id, "native-1")
+                calls = client.send_markdown_message.await_args_list
+                chunks = [call.args[1] for call in calls]
+                self.assertEqual("".join(chunks), text + "\n\ndone")
+                self.assertTrue(all(0 < len(chunk) <= 4000 for chunk in chunks))
+                self.assertEqual(sum(link in chunk for chunk in chunks), int(size > 4000))
+                self.assertTrue(all(call.args[0].thread_id == "8" for call in calls))
+                self.assertTrue(all(call.kwargs["keyboard"] is None for call in calls[:-1]))
+                self.assertIsNotNone(calls[-1].kwargs["keyboard"])
+                self.assertEqual(client.uploaded_markdowns, [])
+
+    async def _emit_split_result(self, *, fail_chunk: int | None, upload_id: str | None, platform="discord"):
+        """Emit a result long enough to split, optionally failing one chunk."""
 
         class _FlakyChunkClient(_StubIMClient):
             def __init__(self):
@@ -1455,9 +1486,9 @@ class MessageDispatcherResultFallbackTests(unittest.IsolatedAsyncioTestCase):
                         raise RuntimeError("chunk send failed")
                 return await super().send_message(context, text, parse_mode, reply_to)
 
-        controller = _StubController(platform="discord", im_client=_FlakyChunkClient())
+        controller = _StubController(platform=platform, im_client=_FlakyChunkClient())
         dispatcher = ConsolidatedMessageDispatcher(controller)
-        context = MessageContext(user_id="U1", channel_id="C1", platform="discord")
+        context = MessageContext(user_id="U1", channel_id="C1", platform=platform)
         text = "x" * 5000
         with mock.patch("core.message_dispatcher.persist_agent_message") as persist:
             message_id = await dispatcher.emit_agent_message(context, "result", text)
@@ -1475,16 +1506,19 @@ class MessageDispatcherResultFallbackTests(unittest.IsolatedAsyncioTestCase):
         persist.assert_called_once()
 
     async def test_split_result_later_chunk_and_upload_failure_reports_failure_without_resending(self):
-        client, dispatcher, _text, message_id, persist = await self._emit_split_result(fail_chunk=1, upload_id=None)
-
-        # No second split: chunk 0 is never resent, and the turn reports failure.
-        self.assertEqual(client.chunk_attempts, 2)
-        self.assertEqual(len(client.uploaded_markdowns), 1)
-        self.assertIsNone(message_id)
-        sent_texts = [sent[1] for sent in client.sent_messages]
-        self.assertEqual(len([sent for sent in sent_texts if sent.startswith("x")]), 1)
-        self.assertIn(dispatcher._t("error.resultDeliveryFailed"), sent_texts)
-        persist.assert_not_called()
+        for platform in ("discord", "telegram"):
+            with self.subTest(platform=platform):
+                client, dispatcher, text, message_id, persist = await self._emit_split_result(
+                    fail_chunk=1, upload_id=None, platform=platform
+                )
+                # No second split: chunk 0 is never resent, and the turn reports failure.
+                self.assertEqual(client.chunk_attempts, 2)
+                self.assertEqual([upload[2] for upload in client.uploaded_markdowns], [text])
+                self.assertIsNone(message_id)
+                sent_texts = [sent[1] for sent in client.sent_messages]
+                self.assertEqual(len([sent for sent in sent_texts if sent.startswith("x")]), 1)
+                self.assertIn(dispatcher._t("error.resultDeliveryFailed"), sent_texts)
+                persist.assert_not_called()
 
     async def test_split_result_all_chunks_delivered_uploads_nothing(self):
         client, dispatcher, text, message_id, persist = await self._emit_split_result(fail_chunk=None, upload_id="file-1")

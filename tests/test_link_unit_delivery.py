@@ -906,7 +906,7 @@ class TestTheSplitKeepsALinkWhole:
         link = f"[a b]({PLAIN})"
         text = "x" * 1890 + link + " tail"
 
-        chunks = dispatcher_for("discord", _DiscordLikeClient())._split_result_text(text, 1900)
+        chunks = dispatcher_for("discord", _DiscordLikeClient()).split_room_reply(discord_context(), text)
 
         assert "".join(chunks) == text
         assert sum(chunk.count(link) for chunk in chunks) == 1
@@ -916,7 +916,7 @@ class TestTheSplitKeepsALinkWhole:
         first, second = f"[a]({PLAIN})", f"[b c]({STAR})"
         text = "x" * (1900 - len(first) - 3) + first + second + " tail"
 
-        chunks = dispatcher_for("discord", _DiscordLikeClient())._split_result_text(text, 1900)
+        chunks = dispatcher_for("discord", _DiscordLikeClient()).split_room_reply(discord_context(), text)
 
         assert "".join(chunks) == text
         assert [chunk.count(first) for chunk in chunks] == [1, 0]
