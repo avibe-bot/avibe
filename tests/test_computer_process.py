@@ -599,7 +599,7 @@ def test_windows_real_kernel_pipe_timeout_and_tree_cleanup(ending, monkeypatch):
             descendant = result["result"]
             kernel = manager._slots["native-kernel"].kernel
             if ending == "reset":
-                assert manager.reset("native-kernel")["discarded"]
+                assert (await manager.reset("native-kernel"))["discarded"]
             else:
                 pending = asyncio.create_task(manager.evaluate("native-kernel", "await new Promise(() => {})", 30000))
                 while not kernel.pending:
