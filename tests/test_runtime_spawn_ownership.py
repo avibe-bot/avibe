@@ -71,11 +71,15 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
         return child
 
     monkeypatch.setattr(runtime.subprocess, "Popen", popen)
-    child = runtime._spawn_owned_process([str(python), '-m', 'fixture'], "stdout.log", "stderr.log", {})
+    (tmp_path / "Temp").mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "install"))
+    child = runtime._spawn_owned_process([str(python), '-m', 'fixture'], "stdout.log", "stderr.log", None)
 
     assert len(spawned) == 3, 'two log sinks and the owned worker'
     assert child is spawned[-1][0]
     for _, argv, kwargs in spawned:
+        assert kwargs["env"]["TMPDIR"] == str(tmp_path / "Temp")
         assert argv[0] == kwargs['env']['__PYVENV_LAUNCHER__'] == str(python)
         assert kwargs['executable'] == str(base)
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
@@ -314,6 +318,103 @@ def test_a_child_that_could_not_be_confirmed_dead_keeps_its_record(spawned, monk
     assert len(spawned) == 1
     assert spawned[0].poll() is None
     assert pid_path.read_text(encoding="utf-8") == str(spawned[0].pid)
+
+
+@pytest.mark.parametrize("marker", [None, "AVIBE_SESSION_ID", WATCH_ID_ENV, "RUNNER_TEMP"])
+def test_resident_temp_keeps_owner_directory_but_not_session_scratch(monkeypatch, tmp_path, marker):
+    root = tmp_path / "system"
+    nested = root / "installer"
+    nested.mkdir(parents=True)
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(runtime, "_POSIX_TEMP_ROOT", root)
+    keep = {"AVIBE_HOME": "isolated", "PATH": "tools", "HTTPS_PROXY": "proxy"}
+    caller = {**keep, "TMPDIR": str(tmp_path), "TMP": str(nested), "TEMP": str(tmp_path / "missing")}
+    if marker:
+        caller[marker] = str(tmp_path)
+    if marker == "RUNNER_TEMP":
+        keep[marker] = caller[marker]
+    original = caller.copy()
+    assert runtime.independent_process_env(caller) == {
+        **keep, "TMPDIR": str(root if marker else tmp_path), "TMP": str(root), "TEMP": str(root),
+    }
+    assert caller == original
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX user directory permissions")
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_log_sink_drops_session_scratch(monkeypatch, tmp_path, platform):
+    from core import avault_verification
+
+    root = tmp_path / "system"
+    root.mkdir(mode=0o700)
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform=platform, executable=sys.executable))
+    monkeypatch.setattr(avault_verification, "sys", runtime.sys)
+    monkeypatch.setattr(runtime, "_POSIX_TEMP_ROOT", root)
+    monkeypatch.setattr(runtime.os, "confstr", lambda key: str(root) if key == 65537 else None)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "session")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr(runtime, "get_working_dir", lambda: tmp_path)
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: kwargs["env"])
+    assert runtime._spawn_runtime_log_sink(tmp_path / "log")["TMPDIR"] == str(root)
+
+
+@pytest.mark.parametrize("noexec", [False, True])
+def test_resident_temp_does_not_force_an_unusable_linux_root(monkeypatch, tmp_path, noexec):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(runtime, "_POSIX_TEMP_ROOT", tmp_path)
+    monkeypatch.setattr(runtime.os, "ST_NOEXEC", 8, raising=False)
+    monkeypatch.setattr(runtime.os, "statvfs", lambda _: SimpleNamespace(f_flag=8 if noexec else 0), raising=False)
+    monkeypatch.setattr(runtime.os, "access", lambda *_: noexec)
+    env = {"RUNNER_TEMP": str(tmp_path), "TMPDIR": str(tmp_path / "install")}
+    assert runtime.independent_process_env(env) == env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX user directory permissions")
+@pytest.mark.parametrize("failure", ["error", "none", "missing", "public", "denied", "absent"])
+def test_bad_darwin_temp_leaves_environment_intact(monkeypatch, tmp_path, failure, caplog):
+    from core import avault_verification
+
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(avault_verification, "sys", runtime.sys)
+    root = tmp_path / "system"
+    if failure == "public":
+        root.mkdir()
+        root.chmod(0o755)
+    elif failure == "denied":
+        root.mkdir(mode=0o700)
+        monkeypatch.setattr(runtime.os, "access", lambda *_: False)
+
+    def confstr(key):
+        if failure == "error":
+            raise OSError
+        return None if failure == "none" else str(root)
+
+    if failure == "absent":
+        monkeypatch.delattr(runtime.os, "confstr", raising=False)
+    else:
+        monkeypatch.setattr(runtime.os, "confstr", confstr, raising=False)
+    env = {"RUNNER_TEMP": str(tmp_path), "TMPDIR": str(tmp_path)}
+    assert runtime.independent_process_env(env) == env
+    assert len([r for r in caplog.records if r.name == runtime.__name__]) == 1
+
+
+def test_windows_resident_temp_is_case_insensitive_and_requires_a_local_directory(monkeypatch, tmp_path):
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="win32"))
+    env = {"RUNNER_TEMP": str(tmp_path), "LocalAppData": str(tmp_path)}
+    assert runtime.independent_process_env(env) == env
+    for local in (None, "relative", str(tmp_path), r"\\server\share"):
+        caller = {"RUNNER_TEMP": str(tmp_path), "Temp": str(tmp_path)}
+        if local:
+            caller["LocalAppData"] = local
+        assert runtime.independent_process_env(caller) == caller
+    root = tmp_path / "Temp"
+    root.mkdir()
+    caller = {**env, "Temp": str(tmp_path)}
+    assert runtime.independent_process_env(caller) == {**env, "Temp": str(root)}
+    reparse = SimpleNamespace(st_mode=root.stat().st_mode, st_file_attributes=0x400)
+    original_lstat = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda p: reparse if p == root else original_lstat(p))
+    assert runtime.independent_process_env(caller) == caller
 
 
 def test_a_process_avibe_owns_is_not_told_it_is_the_watch_that_started_it():

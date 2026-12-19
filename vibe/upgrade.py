@@ -37,7 +37,6 @@ from vibe.package_shape import CORE_PACKAGE_NAME, LEGACY_CORE_PACKAGE_NAME
 
 from config import paths as config_paths
 from config.atomic_io import open_snapshot, read_snapshot, write_atomic
-from core.caller_context import environment_without_caller_context
 from core.install_integrity import (
     IntegrityResult,
     isolated_probe_environment,
@@ -892,7 +891,7 @@ def defer_upgrade_activation(
             # under the installation's authority, not the caller's. Keep the
             # interpreter isolation this spawn already needs and drop the caller
             # hop on top of it, rather than changing what probes inherit.
-            **runtime_mod._owned_python_options(command, environment_without_caller_context(isolated_probe_environment())),
+            **runtime_mod._owned_python_options(command, runtime_mod.independent_process_env(isolated_probe_environment())),
         )
     # The parent still owns the install lock and is alive. Publish the helper's
     # PID before releasing that lock, including the interval where the helper

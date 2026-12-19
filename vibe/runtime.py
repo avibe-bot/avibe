@@ -1688,7 +1688,79 @@ def _owned_python_options(argv, env):
     return {'executable': str(base), 'env': {**(os.environ if env is None else env), '__PYVENV_LAUNCHER__': str(python)}}
 
 
+_POSIX_TEMP_ROOT = Path("/tmp")
+
+
+def _usable_temp_dir(path: Path) -> bool:
+    if not path.is_absolute():
+        return False
+    try:
+        info = path.lstat()
+        return (
+            stat.S_ISDIR(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            and os.access(path, os.W_OK | os.X_OK)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _resident_temp_root(env: dict[str, str]) -> Path | None:
+    # tempfile.gettempdir() caches the launcher's choice, not the OS default.
+    if sys.platform == "darwin":
+        from core.avault_verification import _darwin_user_temp_dir
+
+        root = _darwin_user_temp_dir()
+    elif sys.platform == "win32":
+        local = next((v for k, v in env.items() if k.upper() == "LOCALAPPDATA"), None)
+        if not local or Path(local).drive.startswith("\\\\") or local.startswith("//"):
+            return None
+        root = Path(local) / "Temp"
+    else:
+        root = _POSIX_TEMP_ROOT
+        if getattr(os, "ST_NOEXEC", 0) and os.statvfs(root).f_flag & os.ST_NOEXEC:
+            return None
+    if root is None or not _usable_temp_dir(root):
+        return None
+    if sys.platform == "win32":
+        # os.access does not check the directory ACL on Windows.
+        with tempfile.TemporaryFile(dir=root):
+            pass
+    return root
+
+
+def _reset_resident_temp(child_env: dict[str, str]) -> None:
+    """Keep working owner overrides, not scratch paths tied to the launching job."""
+    from core.caller_context import CALLER_CONTEXT_ENV_NAMES
+    from core.watch_protocol import WATCH_CYCLE_ENV_NAMES
+
+    windows = sys.platform == "win32"
+    names = [key for key in child_env if (key.upper() if windows else key) in ("TMPDIR", "TMP", "TEMP")]
+    if not names:
+        return
+    try:
+        root = _resident_temp_root(child_env)
+    except (AttributeError, OSError, ValueError):
+        root = None
+    if root is None:
+        logger.warning("No usable system temp directory; keeping the launcher's temp environment")
+        return
+
+    # Check provenance before independent_process_env strips the same markers.
+    markers = CALLER_CONTEXT_ENV_NAMES | WATCH_CYCLE_ENV_NAMES | {"RUNNER_TEMP"}
+    ephemeral = not markers.isdisjoint(child_env)
+    roots = {Path(os.path.realpath(root))}
+    if sys.platform == "darwin":
+        roots.add(Path(os.path.realpath(_POSIX_TEMP_ROOT)))
+    for name in names:
+        path = Path(child_env[name])
+        if ephemeral or not _usable_temp_dir(path) or roots.intersection(Path(os.path.realpath(path)).parents):
+            child_env[name] = str(root)
+
+
 def _spawn_runtime_log_sink(path: Path) -> subprocess.Popen:
+    env = os.environ.copy()
+    _reset_resident_temp(env)
     return subprocess.Popen(
         [
             sys.executable,
@@ -1705,7 +1777,7 @@ def _spawn_runtime_log_sink(path: Path) -> subprocess.Popen:
         stderr=subprocess.DEVNULL,
         cwd=str(get_working_dir()),
         close_fds=True,
-        **_owned_python_options([sys.executable], None),
+        **_owned_python_options([sys.executable], env),
         **isolated_subprocess_kwargs(console=False),
     )
 
@@ -1747,10 +1819,11 @@ def independent_process_env(
     from core.caller_context import environment_without_caller_context
     from core.watch_protocol import WATCH_CYCLE_ENV_NAMES
 
-    child_env = environment_without_caller_context(env)
+    child_env = dict(os.environ if env is None else env)
+    _reset_resident_temp(child_env)
     for name in WATCH_CYCLE_ENV_NAMES:
         child_env.pop(name, None)
-    return child_env
+    return environment_without_caller_context(child_env)
 
 
 #: How long a child that was killed because its spawn failed is waited for.
