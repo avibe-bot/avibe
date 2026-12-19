@@ -2586,8 +2586,11 @@ class ConsolidatedMessageDispatcher:
         return len(text.encode("utf-8"))
 
     def _get_result_max_chars(self, context: MessageContext) -> int:
-        if self._get_platform(context) == "discord":
+        platform = self._get_platform(context)
+        if platform == "discord":
             return 1900
+        if platform == "telegram":
+            return 4000
         return DEFAULT_RESULT_MAX_CHARS
 
     def _get_result_max_bytes(self, context: MessageContext) -> Optional[int]:
@@ -2596,7 +2599,7 @@ class ConsolidatedMessageDispatcher:
         return None
 
     def _should_split_long_result(self, context: MessageContext) -> bool:
-        return self._get_platform(context) in {"discord", "wechat"}
+        return self._get_platform(context) in {"discord", "telegram", "wechat"}
 
     def _result_within_limit(self, context: MessageContext, text: str) -> bool:
         max_bytes = self._get_result_max_bytes(context)
@@ -2775,9 +2778,6 @@ class ConsolidatedMessageDispatcher:
 
         return _ResultSplit(chunks=chunks, links_whole=links_whole)
 
-    def _split_result_text(self, text: str, max_chars: int) -> list[str]:
-        return self._plan_result_split(text, max_chars).chunks
-
     def _plan_result_split_by_bytes(self, text: str, max_bytes: int) -> _ResultSplit:
         if self._get_text_byte_length(text) <= max_bytes:
             return _ResultSplit(chunks=[text], links_whole=True)
@@ -2831,8 +2831,6 @@ class ConsolidatedMessageDispatcher:
 
     def split_room_reply(self, context: MessageContext, text: str) -> list[str]:
         """Text only: no document fallback. Leave room for Lark's card markup."""
-        if context.platform == "telegram":
-            return self._split_result_text(text, 4000)
         if context.platform == "lark":
             return self._split_result_text_by_bytes(text, 24_000)
         return self._split_result_text_for_context(context, text)
@@ -3893,7 +3891,7 @@ class ConsolidatedMessageDispatcher:
                 footer_kwargs = {"subtext": done_footer} if done_footer else {}
 
                 # Deliver the result as a NEW message: inline / split / summarized.
-                if self._result_within_limit(context, display_text):
+                if self._result_within_limit(target_context, display_text):
                     try:
                         primary_message_id = await self._send_result_inline(
                             im_client,
@@ -3916,7 +3914,7 @@ class ConsolidatedMessageDispatcher:
                                 logger.error("Failed to send fallback result message: %s", fallback_err)
                         else:
                             logger.error("Failed to send result message: %s", err)
-                elif self._should_split_long_result(context):
+                elif self._should_split_long_result(target_context):
                     split_attempted = True
                     try:
                         primary_message_id = await self._send_split_result_messages(
@@ -3935,7 +3933,7 @@ class ConsolidatedMessageDispatcher:
                     # short summary AND attach the full content as a .md file. The
                     # attachment supplements ONLY this path — inline/split already
                     # deliver the full result, so they don't upload.
-                    summary = self._build_result_summary(display_text, self._get_result_max_chars(context))
+                    summary = self._build_result_summary(display_text, self._get_result_max_chars(target_context))
                     try:
                         primary_message_id = await im_client.send_message(
                             target_context, summary, parse_mode=parse_mode, **footer_kwargs
@@ -3944,7 +3942,7 @@ class ConsolidatedMessageDispatcher:
                     except Exception as err:
                         logger.error("Failed to send result summary: %s", err)
 
-                    if self._get_platform(context) in {"slack", "discord", "telegram", "lark"} and hasattr(
+                    if self._get_platform(target_context) in {"slack", "discord", "telegram", "lark"} and hasattr(
                         im_client, "upload_markdown"
                     ):
                         try:
@@ -3957,7 +3955,7 @@ class ConsolidatedMessageDispatcher:
                             if primary_message_id is None:
                                 primary_message_id = attachment_message_id
                                 delivered_as_attachment = True
-                                if self._attachment_id_can_anchor_delivery(context):
+                                if self._attachment_id_can_anchor_delivery(target_context):
                                     scheduled_anchor_message_id = attachment_message_id
                         except Exception as err:
                             logger.warning(f"Failed to upload result attachment: {err}")
@@ -3980,7 +3978,7 @@ class ConsolidatedMessageDispatcher:
                         primary_message_id = attachment_id
                         file_uploaded = True
                         delivered_as_attachment = True
-                        if self._attachment_id_can_anchor_delivery(context):
+                        if self._attachment_id_can_anchor_delivery(target_context):
                             scheduled_anchor_message_id = primary_message_id
                         logger.info("Result delivered as .md file attachment (fallback)")
 

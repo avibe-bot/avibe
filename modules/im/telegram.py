@@ -846,14 +846,33 @@ class TelegramBot(BaseIMClient):
 
     def _extract_files(self, message: dict[str, Any]) -> list[FileAttachment]:
         files: list[FileAttachment] = []
+        # Telegram also sends a document for animations. Extract that file only once.
+        animation = message.get("animation")
         document = message.get("document")
-        if document:
+        if document and not animation:
             files.append(
                 FileAttachment(
                     name=document.get("file_name") or "telegram-document",
                     mimetype=document.get("mime_type") or "application/octet-stream",
                     url=document.get("file_id"),
                     size=document.get("file_size"),
+                )
+            )
+        for kind in ("video", "video_note", "animation"):
+            media = message.get(kind)
+            if not media:
+                continue
+            if kind == "animation" and document:
+                media = {**document, **media}
+            name = media.get("file_name")
+            mime = media.get("mime_type") or ("image/gif" if (name or "").lower().endswith(".gif") else "video/mp4")
+            extension = "gif" if mime == "image/gif" else "mp4"
+            files.append(
+                FileAttachment(
+                    name=name or f"telegram-{kind.replace('_', '-')}.{extension}",
+                    mimetype=mime,
+                    url=media.get("file_id"),
+                    size=media.get("file_size"),
                 )
             )
         photo = message.get("photo") or []
@@ -920,23 +939,32 @@ class TelegramBot(BaseIMClient):
 
     @staticmethod
     def _text_and_entities(message: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-        if message.get("text"):
-            return message["text"], message.get("entities") or []
+        raw = message.get("text") or message.get("caption") or ""
+        entities = message.get("entities" if message.get("text") else "caption_entities")
+        text = raw.strip()
+        if not entities:
+            return text, []
 
-        caption = message.get("caption") or ""
-        if not message.get("caption_entities"):
-            return caption, []
-        # Telegram counts UTF-16 units in the raw caption; mention checks slice stripped Python text.
-        leading = len(caption) - len(caption.lstrip())
-        encoded = caption.encode("utf-16-le")
-        mentions = []
-        for entity in message.get("caption_entities") or []:
-            if entity.get("type") == "mention":
-                start = int(entity.get("offset", 0)) * 2
-                offset = len(encoded[:start].decode("utf-16-le", errors="replace")) - leading
-                # Telegram @usernames are ASCII, so their lengths need no conversion.
-                mentions.append({**entity, "offset": offset})
-        return caption.strip(), mentions
+        # Both fields use UTF-16 units in the untrimmed string. Map only real
+        # code point boundaries, relative to the text the mention checks slice.
+        leading = len(raw) - len(raw.lstrip())
+        units = 0
+        indices = {0: -leading}
+        for index, char in enumerate(raw, 1):
+            units += 2 if ord(char) > 0xFFFF else 1
+            indices[units] = index - leading
+
+        normalized = []
+        for entity in entities:
+            offset = entity.get("offset")
+            length = entity.get("length")
+            if not isinstance(offset, int) or not isinstance(length, int):
+                continue
+            start = indices.get(offset)
+            end = indices.get(offset + length)
+            if start is not None and end is not None and 0 <= start < end <= len(text):
+                normalized.append({**entity, "offset": start, "length": end - start})
+        return text, normalized
 
     def _strip_leading_bot_mention(self, text: str, entities: list[dict[str, Any]]) -> str:
         stripped = (text or "").strip()

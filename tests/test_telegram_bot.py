@@ -194,18 +194,25 @@ def test_inbound_message_refreshes_config_before_reading_options() -> None:
     bot.on_message_callback.assert_awaited_once()
 
 
+@pytest.mark.parametrize("media", [None, "photo", "document"])
 @pytest.mark.parametrize(
-    "media,body,offset,expected",
+    "body,spans,expected",
     [
-        ("photo", "@mybot summarize", 0, "summarize"),
-        ("document", "  @mybot summarize", 2, "summarize"),
-        ("photo", "📎 @mybot summarize", 3, "📎 @mybot summarize"),
-        ("document", "summarize", None, None),
-        ("photo", "@urBot summarize", 0, None),
-        (None, "@mybot summarize", 0, "summarize"),
+        ("@mybot summarize", [("mention", 0, 6)], "summarize"),
+        ("  @mybot summarize  ", [("mention", 2, 6)], "summarize"),
+        ("📎 @mybot summarize", [("mention", 3, 6)], "📎 @mybot summarize"),
+        ("请看 @mybot ok", [("mention", 3, 6)], "请看 @mybot ok"),
+        ("📎请看 @mybot ok", [("mention", 5, 6)], "📎请看 @mybot ok"),
+        ("  👩‍💻 @mybot ok ", [("mention", 8, 6)], "👩‍💻 @mybot ok"),
+        ("@urBot 😀 @mybot", [("mention", 0, 6), ("mention", 10, 6)], "@urBot 😀 @mybot"),
+        ("summarize", [], None),
+        ("@urBot summarize", [("mention", 0, 6)], None),
+        ("https://t.me/@mybot", [("url", 0, 19)], None),
+        ("  /ask@mybot ok", [("bot_command", 2, 10)], "/ask ok"),
+        ("  /ask@urBot ok", [("bot_command", 2, 10)], None),
     ],
 )
-def test_group_required_mention_routes_text_and_captions(media, body, offset, expected) -> None:
+def test_group_required_mention_routes_text_and_captions(media, body, spans, expected) -> None:
     bot = TelegramBot(TelegramConfig(bot_token="123456:test-token", require_mention=True))
     bot._bot_user = {"id": 1, "username": "mybot"}
     bot.on_message_callback = AsyncMock()
@@ -217,8 +224,9 @@ def test_group_required_mention_routes_text_and_captions(media, body, offset, ex
     }
     if media:
         message[media] = [{"file_id": "photo"}] if media == "photo" else {"file_id": "doc"}
-    if offset is not None:
-        message["caption_entities" if media else "entities"] = [{"type": "mention", "offset": offset, "length": 6}]
+    message["caption_entities" if media else "entities"] = [
+        {"type": kind, "offset": offset, "length": length} for kind, offset, length in spans
+    ]
 
     asyncio.run(bot._handle_message(message))
 
@@ -287,6 +295,46 @@ def test_photo_context_publishes_ordinary_attachment_fact_from_largest_photo() -
     assert context.is_original_human_attachment is True
     assert context.files is not None
     assert [file.url for file in context.files] == ["large"]
+
+
+@pytest.mark.parametrize(
+    "kind,metadata,name,mime",
+    [
+        ("video", {"file_name": "clip.mov", "mime_type": "video/quicktime"}, "clip.mov", "video/quicktime"),
+        ("video_note", {}, "telegram-video-note.mp4", "video/mp4"),
+        ("animation", {"mime_type": "image/gif"}, "telegram-animation.gif", "image/gif"),
+        ("animation", {"file_name": "loop.mp4"}, "loop.mp4", "video/mp4"),
+    ],
+)
+def test_native_video_delivers_one_attachment(kind, metadata, name, mime) -> None:
+    bot = TelegramBot(TelegramConfig(bot_token="123456:test-token", require_mention=True))
+    bot._bot_user = {"id": 1, "username": "mybot"}
+    bot.on_message_callback = AsyncMock()
+    message = {
+        "message_id": 80,
+        "chat": {"id": -100123, "type": "group"},
+        "from": {"id": 42, "is_bot": False},
+        kind: {"file_id": "clip", "file_size": 1234, **metadata},
+    }
+    if kind == "video_note":
+        message["reply_to_message"] = {"from": {"id": 1}}
+    else:
+        message.update(caption="  @mybot", caption_entities=[{"type": "mention", "offset": 2, "length": 6}])
+    if kind == "animation" and "file_name" in metadata:
+        message["document"] = dict(message[kind])  # Bot API compatibility alias
+
+    asyncio.run(bot._handle_message(message))
+
+    bot.on_message_callback.assert_awaited_once()
+    context, body = bot.on_message_callback.await_args.args
+    assert body == ""
+    assert [(f.name, f.mimetype, f.url, f.size) for f in context.files] == [(name, mime, "clip", 1234)]
+    assert context.is_original_human_attachment is True
+    assert context.is_original_human_text is False
+    assert context.message_kind == "original"
+    forwarded = bot._build_message_context({**message, "forward_origin": {"type": "user"}})
+    assert forwarded.is_original_human_attachment is False
+    assert forwarded.message_kind == "forwarded"
 
 
 def test_plain_group_sessions_are_channel_scoped() -> None:
