@@ -1,5 +1,5 @@
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
-index 67be045..4c765c0 100644
+index 67be045..d49f226 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
 +++ b/libs/cua-driver/rust/crates/cua-driver-core/src/authorization.rs
 @@ -229,6 +229,8 @@ const EXISTING_PROFILE_REVOCATION: &[&str] = &[
@@ -40,6 +40,52 @@ index 67be045..4c765c0 100644
          // External/file side effects or generic compound action surfaces.
          "get_desktop_state"
          | "get_window_state"
+@@ -1583,7 +1593,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn native_menu_adds_only_macos_desktop_input_membership() {
++    fn native_menu_and_managed_desktop_input_are_macos_only_additions() {
+         let legacy_operations = [
+             "click",
+             "double_click",
+@@ -1608,24 +1618,26 @@ mod tests {
+             DESKTOP_INPUT_OPERATIONS
+                 .iter()
+                 .copied()
+-                .filter(|name| *name != "invoke_menu")
++                .filter(|name| !matches!(*name, "invoke_menu" | "avibe_desktop_input"))
+                 .collect::<Vec<_>>(),
+             legacy_operations,
+         );
+-        assert_eq!(
+-            DESKTOP_INPUT_OPERATIONS.contains(&"invoke_menu"),
+-            cfg!(target_os = "macos")
+-        );
+-        let menu_adapters = enforcement_adapters_for_call("invoke_menu", &serde_json::json!({}))
+-            .iter()
+-            .map(|adapter| adapter.id)
+-            .collect::<Vec<_>>();
+         let expected = if cfg!(target_os = "macos") {
+             vec!["desktop_input"]
+         } else {
+             vec![]
+         };
+-        assert_eq!(menu_adapters, expected);
++        for name in ["invoke_menu", "avibe_desktop_input"] {
++            assert_eq!(
++                DESKTOP_INPUT_OPERATIONS.contains(&name),
++                cfg!(target_os = "macos")
++            );
++            let adapters = enforcement_adapters_for_call(name, &serde_json::json!({}))
++                .iter()
++                .map(|adapter| adapter.id)
++                .collect::<Vec<_>>();
++            assert_eq!(adapters, expected, "{name}");
++        }
+         for name in legacy_operations {
+             let adapters = enforcement_adapters_for_call(name, &serde_json::json!({}))
+                 .iter()
 diff --git a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs b/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
 index c5db9ea..841d89a 100644
 --- a/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
@@ -341,10 +387,10 @@ index f79faf9..7d57391 100644
          let events = foreground_drag_events(1.0, 2.0, 3.0, 4.0, 0);
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..d7a826e
+index 0000000..1ebd104
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,731 @@
 +//! Attribution for desktop input. This module creates no input events.
 +
 +use crate::windows::WindowBounds;
@@ -433,6 +479,8 @@ index 0000000..d7a826e
 +    pub bounds: WindowBounds,
 +    pub app_name: String,
 +    pub title: String,
++    #[serde(skip)]
++    pub bundle_id: Option<String>,
 +}
 +
 +impl From<crate::windows::WindowInfo> for Window {
@@ -445,6 +493,7 @@ index 0000000..d7a826e
 +            bounds: info.bounds,
 +            app_name: info.app_name,
 +            title: info.title,
++            bundle_id: None,
 +        }
 +    }
 +}
@@ -460,6 +509,7 @@ index 0000000..d7a826e
 +                && observed.layer == live.layer
 +                && observed.bounds == live.bounds
 +                && observed.app_name == live.app_name
++                && observed.bundle_id == live.bundle_id
 +                && observed.title == live.title =>
 +        {
 +            Ok(live)
@@ -479,6 +529,8 @@ index 0000000..d7a826e
 +            | "com.google.Chrome.beta"
 +            | "com.google.Chrome.dev"
 +            | "com.google.Chrome.canary"
++            | "com.google.Chrome.forTesting"
++            | "com.google.chrome.for.testing"
 +            | "org.chromium.Chromium"
 +            | "org.mozilla.firefox"
 +            | "org.mozilla.firefoxdeveloperedition"
@@ -503,23 +555,67 @@ index 0000000..d7a826e
 +    )
 +}
 +
-+pub(super) fn check_owner(bundle: Option<&str>, owner: &str) -> Result<(), Refusal> {
-+    if system_consent_owner(owner)
-+        || matches!(
-+            bundle,
-+            Some("com.apple.UserNotificationCenter" | "com.apple.CoreServicesUIAgent")
-+        )
++fn system_consent_surface(bundle: Option<&str>, owner: &str) -> bool {
++    system_consent_owner(owner)
++        || bundle.is_some_and(|id| {
++            matches!(
++                id.to_ascii_lowercase().as_str(),
++                "com.apple.usernotificationcenter"
++                    | "com.apple.coreservicesuiagent"
++                    | "com.apple.coreservices.uiagent"
++                    | "com.apple.universalaccessauthwarn"
++            )
++        })
++}
++
++fn credential_surface(bundle: Option<&str>, owner: &str) -> bool {
++    credential_owner(owner)
++        || bundle.is_some_and(|id| {
++            let id = id.to_ascii_lowercase();
++            id.starts_with("com.apple.securityagent")
++                || id.starts_with("com.apple.coreauth")
++                || matches!(
++                    id.as_str(),
++                    "com.apple.localauthentication.uiagent"
++                        | "com.apple.authorizationhost"
++                        | "com.apple.loginwindow"
++                        | "com.apple.passwords"
++                        | "com.apple.keychainaccess"
++                )
++        })
++}
++
++/// System dialogs can block input or expose private content even without
++/// becoming the OS frontmost app. Use the identity from the same scene.
++pub(super) fn check_desktop_blockers(windows: &[Window]) -> Result<(), Refusal> {
++    if windows
++        .iter()
++        .any(|w| system_consent_surface(w.bundle_id.as_deref(), &w.app_name))
 +    {
 +        return Err(Refusal::SystemConsentRequired);
 +    }
-+    if credential_owner(owner)
++    if windows
++        .iter()
++        .any(|w| credential_surface(w.bundle_id.as_deref(), &w.app_name))
++    {
++        return Err(Refusal::ProtectedSurface);
++    }
++    Ok(())
++}
++
++pub(super) fn check_owner(bundle: Option<&str>, owner: &str) -> Result<(), Refusal> {
++    if system_consent_surface(bundle, owner) {
++        return Err(Refusal::SystemConsentRequired);
++    }
++    if credential_surface(bundle, owner)
 +        || bundle.is_some_and(|id| {
++            let id = id.to_ascii_lowercase();
 +            id == "bot.avibe.desktop"
 +                || id.starts_with("bot.avibe.desktop.")
 +                || id.starts_with("bot.avibe.vault")
-+                || id.starts_with("com.apple.SecurityAgent")
-+                || id.starts_with("com.apple.CoreAuth")
-+                || matches!(id, "com.apple.loginwindow" | "com.apple.systempreferences")
++                || id == "bot.avibe.show"
++                || id.starts_with("bot.avibe.show.")
++                || id == "com.apple.systempreferences"
 +        })
 +    {
 +        return Err(Refusal::ProtectedSurface);
@@ -548,6 +644,7 @@ index 0000000..d7a826e
 +            },
 +            app_name: "Fixture".into(),
 +            title: "Fixture window".into(),
++            bundle_id: Some("bot.avibe.test.fixture".into()),
 +        }
 +    }
 +
@@ -633,7 +730,7 @@ index 0000000..d7a826e
 +    blocked_origins: &[String],
 +) -> Result<(), Refusal> {
 +    use url::Host;
-+    let address = url::Url::parse(url).map_err(|_| Refusal::BrowserPageUnverified)?;
++    let address = parse_page_url(url)?;
 +    if !matches!(address.scheme(), "https" | "http") {
 +        return Err(Refusal::BrowserPageUnverified);
 +    }
@@ -673,6 +770,20 @@ index 0000000..d7a826e
 +    Ok(())
 +}
 +
++pub(super) fn parse_page_url(raw: &str) -> Result<url::Url, Refusal> {
++    let mut address = url::Url::parse(raw).map_err(|_| Refusal::BrowserPageUnverified)?;
++    if let Some(url::Host::Domain(host)) = address.host() {
++        let stripped = host.trim_end_matches('.');
++        if stripped != host {
++            let stripped = stripped.to_owned();
++            address
++                .set_host(Some(&stripped))
++                .map_err(|_| Refusal::BrowserPageUnverified)?;
++        }
++    }
++    Ok(address)
++}
++
 +#[cfg(test)]
 +#[test]
 +fn page_gate_checks_canonical_origin_and_requires_a_web_document() {
@@ -707,6 +818,14 @@ index 0000000..d7a826e
 +    assert_eq!(
 +        check_page_url("http://localhost:5124/", &[5123], &[]),
 +        Ok(())
++    );
++    assert_eq!(
++        check_page_url(
++            "https://fixture.example.:4430/",
++            &[5123],
++            &["https://fixture.example:4430".into()]
++        ),
++        Err(Refusal::ProtectedSurface)
 +    );
 +}
 +
@@ -816,17 +935,9 @@ index 0000000..d7a826e
 +                    return Err(Refusal::TargetUnverified);
 +                }
 +                if browser {
-+                    if subrole.as_deref() != Some("AXStandardWindow") {
-+                        return Err(Refusal::BrowserPageUnverified);
-+                    }
++                    verify_browser_hit(subrole.as_deref(), page_seen)?;
 +                    if !desktop_ax_children(current.0, "AXSheets", 1)?.is_empty() {
 +                        return Err(Refusal::ProtectedSurface);
-+                    }
-+                    if !page_seen {
-+                        // Address and tab controls are siblings of the selected
-+                        // document. Read that document, never the address bar.
-+                        let url = window_document_url(current.0, window.pid, deadline)?;
-+                        check_page_url(&url, local_ports, blocked_origins)?;
 +                    }
 +                }
 +                return Ok(());
@@ -843,9 +954,79 @@ index 0000000..d7a826e
 +    })
 +}
 +
++fn verify_browser_hit(subrole: Option<&str>, document_on_target_path: bool) -> Result<(), Refusal> {
++    if subrole != Some("AXStandardWindow") || !document_on_target_path {
++        return Err(Refusal::BrowserPageUnverified);
++    }
++    Ok(())
++}
++
++#[test]
++fn desktop_browser_input_does_not_borrow_a_sibling_documents_url() {
++    assert_eq!(
++        verify_browser_hit(Some("AXStandardWindow"), false),
++        Err(Refusal::BrowserPageUnverified)
++    );
++    assert_eq!(verify_browser_hit(Some("AXStandardWindow"), true), Ok(()));
++}
++
 +fn browser_prompt(role: &str, subrole: Option<&str>) -> bool {
 +    matches!(role, "AXSheet" | "AXDialog" | "AXPopover" | "AXMenu")
 +        || matches!(subrole, Some("AXDialog" | "AXSystemDialog" | "AXSheet"))
++}
++
++/// Prove the page represented by a WindowServer entry for *observation*.
++/// Input must independently prove a document on the hit/focus ancestry.
++pub(super) fn browser_capture_document(
++    window: &Window,
++    focused: bool,
++    local_ports: &[u16],
++    protected_origins: &[String],
++    deadline: std::time::Instant,
++) -> Result<String, Refusal> {
++    use crate::ax::bindings::*;
++    if std::time::Instant::now() >= deadline {
++        return Err(Refusal::BrowserPageUnverified);
++    }
++    if focused {
++        // A focused browser control can bring up credentials or other
++        // native overlays that are not document content.
++        check_input_surface(window, None, local_ports, protected_origins)?;
++    }
++    unsafe {
++        let app = AXUIElementCreateApplication(window.pid);
++        if app.is_null() {
++            return Err(Refusal::BrowserPageUnverified);
++        }
++        let app = OwnedElement(app);
++        AXUIElementSetMessagingTimeout(app.0, 0.15);
++        let ax = desktop_ax_children(app.0, "AXWindows", 32)?
++            .into_iter()
++            .find(|item| {
++                if std::time::Instant::now() >= deadline {
++                    return false;
++                }
++                AXUIElementSetMessagingTimeout(item.0, 0.15);
++                ax_get_window_id(item.0) == Some(window.window_id)
++            })
++            .ok_or(Refusal::BrowserPageUnverified)?;
++        let mut pid = 0;
++        if AXUIElementGetPid(ax.0, &mut pid) != kAXErrorSuccess
++            || pid != window.pid
++            || copy_string_attr(ax.0, "AXRole").as_deref() != Some("AXWindow")
++            || copy_string_attr(ax.0, "AXSubrole").as_deref() != Some("AXStandardWindow")
++        {
++            return Err(Refusal::BrowserPageUnverified);
++        }
++        if copy_bool_attr(ax.0, "AXModal") == Some(true)
++            || !desktop_ax_children(ax.0, "AXSheets", 1)?.is_empty()
++        {
++            return Err(Refusal::ProtectedSurface);
++        }
++        let document = window_document_url(ax.0, window.pid, deadline)?;
++        check_page_url(&document, local_ports, protected_origins)?;
++        Ok(document)
++    }
 +}
 +
 +unsafe fn desktop_ax_children(
@@ -892,6 +1073,7 @@ index 0000000..d7a826e
 +        if browser_prompt(&role, subrole.as_deref())
 +            || role == "AXSecureTextField"
 +            || subrole.as_deref() == Some("AXSecureTextField")
++            || copy_bool_attr(element.0, "AXModal") == Some(true)
 +        {
 +            return Err(Refusal::ProtectedSurface);
 +        }
@@ -942,10 +1124,10 @@ index 0000000..d7a826e
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..4ae16ee
+index 0000000..ee3e82c
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,836 @@
 +//! Mac desktop operations for the managed Avibe driver. The packaged tool
 +//! policy, not this registry, decides whether a caller can reach these tools.
 +
@@ -957,7 +1139,7 @@ index 0000000..4ae16ee
 +use cua_driver_core::tool::{Tool, ToolDef};
 +use serde::Deserialize;
 +use serde_json::{json, Value};
-+use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
 +use std::fs::{File, OpenOptions};
 +use std::io::{Read, Write};
 +use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1012,7 +1194,7 @@ index 0000000..4ae16ee
 +            || policy.protected_local_ports.is_empty()
 +            || policy.protected_local_ports.contains(&0)
 +            || policy.protected_origins.iter().any(|origin| {
-+                !url::Url::parse(origin).ok().is_some_and(|url| {
++                !admission::parse_page_url(origin).ok().is_some_and(|url| {
 +                    matches!(url.scheme(), "http" | "https")
 +                        && url.origin().ascii_serialization() == *origin
 +                })
@@ -1068,6 +1250,7 @@ index 0000000..4ae16ee
 +struct Frame {
 +    id: String,
 +    scene: Scene,
++    window_ids: BTreeSet<u32>,
 +    policy: DesktopPolicy,
 +    expires: Instant,
 +}
@@ -1127,21 +1310,39 @@ index 0000000..4ae16ee
 +            Ok(policy) => policy,
 +            Err(reason) => return refusal(reason),
 +        };
-+        let Ok((scene, images)) = desktop_frame::capture() else {
-+            return refusal(Refusal::DesktopUnavailable);
++        let captured = match desktop_frame::capture(
++            &policy.protected_local_ports,
++            &policy.protected_origins,
++        ) {
++            Ok(captured) => captured,
++            Err(reason) => return refusal(reason),
 +        };
++        // Check again before returning metadata or images, including on the
++        // stale-frame refresh path. A revoked policy cannot publish a frame.
++        if DesktopPolicy::read(policy_path).ok().as_ref() != Some(&policy) {
++            return refusal(Refusal::DesktopDisabled);
++        }
++        if let Err(reason) = admission::check_secure_input() {
++            return refusal(reason);
++        }
 +        let id = uuid::Uuid::new_v4().to_string();
 +        let expires = Instant::now() + FRAME_LIFETIME;
-+        let mut result =
-+            ToolResult::text("Desktop observation, one image per display in display order.")
-+                .with_structured(json!({
-+                    "frame_id": id,
-+                    "displays": scene.displays,
-+                    "windows": scene.windows,
-+                    "focus": scene.focus,
-+                }));
++        let focus = captured
++            .scene
++            .focus
++            .filter(|(_, id)| captured.window_ids.contains(id));
++        let mut result = ToolResult::text(
++            "Desktop observation, one filtered image per display in display order.",
++        )
++        .with_structured(json!({
++            "frame_id": id,
++            "displays": captured.scene.displays,
++            "windows": captured.public_windows(),
++            "focus": focus,
++        }));
 +        result.content.extend(
-+            images
++            captured
++                .images
 +                .iter()
 +                .map(|png| Content::image_png(BASE64.encode(png))),
 +        );
@@ -1150,7 +1351,8 @@ index 0000000..4ae16ee
 +            session.to_owned(),
 +            Frame {
 +                id,
-+                scene,
++                scene: captured.scene,
++                window_ids: captured.window_ids,
 +                policy,
 +                expires,
 +            },
@@ -1248,22 +1450,10 @@ index 0000000..4ae16ee
 +    if seen.displays != live.displays {
 +        return Err(Refusal::TargetChanged);
 +    }
++    // Consent and credential dialogs can be active while the application's
++    // apparent focus remains unchanged. Use bundle IDs and owner names.
++    admission::check_desktop_blockers(&live.windows)?;
 +    if points.is_empty() {
-+        // A system panel need not become NSWorkspace's frontmost app.
-+        if live
-+            .windows
-+            .iter()
-+            .any(|w| admission::system_consent_owner(&w.app_name))
-+        {
-+            return Err(Refusal::SystemConsentRequired);
-+        }
-+        if live
-+            .windows
-+            .iter()
-+            .any(|w| admission::credential_owner(&w.app_name))
-+        {
-+            return Err(Refusal::ProtectedSurface);
-+        }
 +        return Ok(vec![admission::same_target(
 +            seen.focused(),
 +            live.focused(),
@@ -1281,17 +1471,22 @@ index 0000000..4ae16ee
 +}
 +
 +fn verify_live_targets(
-+    scene: &Scene,
++    frame: &Frame,
 +    points: &[(f64, f64)],
-+    policy: &DesktopPolicy,
 +    policy_path: &Path,
 +) -> Result<Scene, Refusal> {
++    let scene = &frame.scene;
++    let policy = &frame.policy;
 +    if DesktopPolicy::read(policy_path)? != *policy {
 +        return Err(Refusal::TargetChanged);
 +    }
 +    let live = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
 +    let targets = checked_targets(scene, &live, points)?;
 +    for (index, target) in targets.iter().enumerate() {
++        if !frame.window_ids.contains(&target.window_id) {
++            admission::check_owner(target.bundle_id.as_deref(), &target.app_name)?;
++            return Err(Refusal::TargetUnverified);
++        }
 +        admission::check_input_surface(
 +            target,
 +            points.get(index).copied(),
@@ -1346,7 +1541,7 @@ index 0000000..4ae16ee
 +                .ok_or(Refusal::TargetUnverified)
 +        })
 +        .collect::<Result<Vec<_>, _>>()?;
-+    let latest = verify_live_targets(scene, &points, &frame.policy, policy_path)?;
++    let latest = verify_live_targets(frame, &points, policy_path)?;
 +    let targets = checked_targets(scene, &latest, &points)?;
 +    let drag_bundle = if matches!(action, Action::Drag { .. }) {
 +        Some(drag_source_bundle(
@@ -1381,12 +1576,12 @@ index 0000000..4ae16ee
 +    if frame.expires <= Instant::now() {
 +        return Err(Refusal::TargetChanged.into());
 +    }
-+    let latest = verify_live_targets(scene, &points, &frame.policy, policy_path)?;
++    let latest = verify_live_targets(frame, &points, policy_path)?;
 +    let targets = checked_targets(scene, &latest, &points)?;
 +    use crate::input::{keyboard, mouse};
 +    let interruption = std::cell::Cell::new(None);
 +    let recheck_point = |x, y| {
-+        verify_live_targets(scene, &[(x, y)], &frame.policy, policy_path)
++        verify_live_targets(frame, &[(x, y)], policy_path)
 +            .map(|_| ())
 +            .map_err(|reason| {
 +                interruption.set(Some(reason));
@@ -1459,7 +1654,7 @@ index 0000000..4ae16ee
 +        }
 +        Action::Type { text } => {
 +            for character in text.chars() {
-+                let current = verify_live_targets(scene, &points, &frame.policy, policy_path)
++                let current = verify_live_targets(frame, &points, policy_path)
 +                    .map_err(DispatchError::Interrupted)?;
 +                let window = current.focused().ok_or(DispatchError::Input)?;
 +                keyboard::type_text(window.pid, &character.to_string())
@@ -1579,6 +1774,7 @@ index 0000000..4ae16ee
 +            },
 +            app_name: owner.into(),
 +            title: "Test-owned window".into(),
++            bundle_id: Some("bot.avibe.test.fixture".into()),
 +        }
 +    }
 +
@@ -1605,11 +1801,14 @@ index 0000000..4ae16ee
 +            .insert(0, window(7, 70, 8, "UserNotificationCenter", 100.0));
 +        assert_eq!(
 +            checked_targets(&seen, &live, &[(50.0, 50.0), (150.0, 50.0)]),
-+            Err(Refusal::TargetChanged)
++            Err(Refusal::SystemConsentRequired)
 +        );
++        live.windows.remove(0);
++        live.windows
++            .insert(0, window(7, 70, 8, "Fixture overlay", 100.0));
 +        assert_eq!(
-+            checked_targets(&seen, &live, &[(50.0, 50.0)]).unwrap()[0].pid,
-+            1
++            checked_targets(&seen, &live, &[(50.0, 50.0), (150.0, 50.0)]),
++            Err(Refusal::TargetChanged)
 +        );
 +    }
 +
@@ -1749,6 +1948,7 @@ index 0000000..4ae16ee
 +            Frame {
 +                id: "frame-a".into(),
 +                scene: scene(),
++                window_ids: [10, 20].into_iter().collect(),
 +                policy: DesktopPolicy {
 +                    enabled: true,
 +                    revision: "test".into(),
@@ -1766,18 +1966,20 @@ index 0000000..4ae16ee
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..54cda73
+index 0000000..d097ca9
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,308 @@
 +//! A display capture and its independently validated WindowServer evidence.
 +
-+use super::desktop_admission::{Display, Window};
++use super::desktop_admission::{self as admission, Display, Refusal, Window};
 +use crate::windows::WindowBounds;
 +use anyhow::{anyhow, bail, Result};
 +use core_graphics::display::CGDisplay;
 +use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
 +use screencapturekit::screenshot_manager::SCScreenshotManager;
++use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::time::{Duration, Instant};
 +
 +#[derive(Clone, Debug, PartialEq)]
 +pub(super) struct Scene {
@@ -1818,9 +2020,17 @@ index 0000000..54cda73
 +            bail!("Active display geometry is unavailable");
 +        }
 +        displays.sort_by_key(|d| d.id);
++        let mut owners = HashMap::new();
 +        let windows: Vec<Window> = crate::windows::desktop_visible_windows()
 +            .into_iter()
-+            .map(Window::from)
++            .map(|info| {
++                let mut window = Window::from(info);
++                window.bundle_id = owners
++                    .entry(window.pid)
++                    .or_insert_with(|| crate::apps::bundle_id_for_pid(window.pid))
++                    .clone();
++                window
++            })
 +            .collect();
 +        if windows.is_empty() {
 +            bail!("The visible window stack is unavailable");
@@ -1844,40 +2054,229 @@ index 0000000..54cda73
 +    }
 +}
 +
-+pub(super) fn capture() -> Result<(Scene, Vec<Vec<u8>>)> {
-+    if !crate::permissions::status::screen_recording_granted() {
-+        bail!("Screen Recording is unavailable");
++pub(super) struct Capture {
++    pub scene: Scene,
++    pub images: Vec<Vec<u8>>,
++    pub window_ids: BTreeSet<u32>,
++}
++
++impl Capture {
++    pub fn public_windows(&self) -> Vec<Window> {
++        // Keep the truthful bounds and stacking order, since a hidden
++        // surface must still occlude otherwise actionable windows.
++        self.scene
++            .windows
++            .iter()
++            .map(|window| {
++                let mut public = window.clone();
++                if !self.window_ids.contains(&window.window_id) {
++                    public.title.clear();
++                }
++                public
++            })
++            .collect()
 +    }
-+    let scene = Scene::read()?;
-+    let content = SCShareableContent::get()
-+        .map_err(|error| anyhow!("Could not enumerate capturable displays: {error}"))?;
++}
++
++fn capture_selection(
++    scene: &Scene,
++    mut browser_document: impl FnMut(&Window) -> Result<String, Refusal>,
++) -> Result<BTreeMap<u32, Option<String>>, Refusal> {
++    admission::check_desktop_blockers(&scene.windows)?;
++    Ok(scene
++        .windows
++        .iter()
++        .filter_map(|window| {
++            let bundle = window.bundle_id.as_deref()?;
++            admission::check_owner(Some(bundle), &window.app_name).ok()?;
++            let document = if admission::is_browser(bundle) {
++                Some(browser_document(window).ok()?)
++            } else {
++                None
++            };
++            Some((window.window_id, document))
++        })
++        .collect())
++}
++
++fn capture_eligible_windows(
++    scene: &Scene,
++    local_ports: &[u16],
++    protected_origins: &[String],
++) -> Result<BTreeMap<u32, Option<String>>, Refusal> {
++    let deadline = Instant::now() + Duration::from_millis(900);
++    capture_selection(scene, |window| {
++        admission::browser_capture_document(
++            window,
++            scene.focus == Some((window.pid, window.window_id)),
++            local_ports,
++            protected_origins,
++            deadline,
++        )
++    })
++}
++
++pub(super) fn capture(
++    local_ports: &[u16],
++    protected_origins: &[String],
++) -> Result<Capture, Refusal> {
++    if !crate::permissions::status::screen_recording_granted() {
++        return Err(Refusal::DesktopUnavailable);
++    }
++    admission::check_secure_input()?;
++    let scene = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
++    let eligible = capture_eligible_windows(&scene, local_ports, protected_origins)?;
++    let content = SCShareableContent::get().map_err(|_| Refusal::DesktopUnavailable)?;
 +    let displays = content.displays();
++    let shareable = content.windows();
++    let windows: Vec<_> = shareable
++        .iter()
++        .filter(|candidate| {
++            candidate.is_on_screen()
++                && eligible.contains_key(&candidate.window_id())
++                && scene.windows.iter().any(|window| {
++                    window.window_id == candidate.window_id()
++                        && window.layer == candidate.window_layer()
++                        && candidate.owning_application().is_some_and(|app| {
++                            app.process_id() == window.pid
++                                && Some(app.bundle_identifier().as_str())
++                                    == window.bundle_id.as_deref()
++                        })
++                })
++        })
++        .collect();
++    if windows.is_empty() {
++        return Err(Refusal::DesktopUnavailable);
++    }
++    let window_ids = windows.iter().map(|window| window.window_id()).collect();
 +    let mut images = Vec::with_capacity(scene.displays.len());
-+    // Include the same windows used for attribution. A window we cannot establish
-+    // as the destination may block input, even if its pixels are transparent.
++    // Use an inclusion filter, not a complete display minus a snapshot of
++    // known protected windows. A newly appearing window was never admitted.
 +    for record in &scene.displays {
++        admission::check_secure_input()?;
 +        let display = displays
 +            .iter()
 +            .find(|candidate| candidate.display_id() == record.id)
-+            .ok_or_else(|| anyhow!("Display {} is unavailable for capture", record.id))?;
-+        let mut filter = SCContentFilter::create().with_display(display).build();
-+        filter.set_include_menu_bar(true);
++            .ok_or(Refusal::DesktopUnavailable)?;
++        let mut filter = SCContentFilter::create()
++            .with_display(display)
++            .with_including_windows(&windows)
++            .build();
++        filter.set_include_menu_bar(false);
 +        let config = SCStreamConfiguration::new()
 +            .with_width(record.width_px)
 +            .with_height(record.height_px)
 +            .with_shows_cursor(false);
 +        let image = SCScreenshotManager::capture_image(&filter, &config)
-+            .map_err(|error| anyhow!("Could not capture display {}: {error}", record.id))?;
++            .map_err(|_| Refusal::DesktopUnavailable)?;
 +        if image.width() != record.width_px as usize || image.height() != record.height_px as usize
 +        {
-+            bail!("Display {} changed during capture", record.id);
++            return Err(Refusal::DesktopUnavailable);
 +        }
-+        images.push(crate::capture::cgimage_to_png(&image, "desktop display")?);
++        images.push(
++            crate::capture::cgimage_to_png(&image, "desktop display")
++                .map_err(|_| Refusal::DesktopUnavailable)?,
++        );
 +    }
-+    if Scene::read()? != scene {
-+        bail!("The desktop window stack or displays changed during capture");
++    admission::check_secure_input()?;
++    let current = Scene::read().map_err(|_| Refusal::DesktopUnavailable)?;
++    let still_eligible = capture_eligible_windows(&current, local_ports, protected_origins)?;
++    admission::check_secure_input()?;
++    if current != scene || eligible != still_eligible {
++        return Err(Refusal::TargetChanged);
 +    }
-+    Ok((scene, images))
++    Ok(Capture {
++        scene,
++        images,
++        window_ids,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn window(window_id: u32, bundle: Option<&str>) -> Window {
++        Window {
++            pid: window_id as i32,
++            window_id,
++            layer: 8,
++            z_index: 0,
++            bounds: WindowBounds {
++                x: 0.0,
++                y: 0.0,
++                width: 300.0,
++                height: 200.0,
++            },
++            app_name: "An uninformative owner name".into(),
++            title: format!("Private marker {window_id}"),
++            bundle_id: bundle.map(str::to_owned),
++        }
++    }
++
++    #[test]
++    fn desktop_capture_excludes_private_or_unproven_windows_and_their_titles() {
++        let scene = Scene {
++            displays: vec![],
++            windows: vec![
++                window(1, Some("com.apple.TextEdit")),
++                window(2, Some("bot.avibe.desktop")),
++                window(3, Some("bot.avibe.show.fixture")),
++                window(4, Some("com.apple.Safari")),
++                window(5, None),
++                window(6, Some("com.google.Chrome")),
++            ],
++            focus: Some((1, 1)),
++        };
++        let selection = capture_selection(&scene, |browser| match browser.window_id {
++            4 => Err(Refusal::ProtectedSurface),
++            6 => Ok("https://fixture.example/".into()),
++            other => panic!("unexpected browser {other}"),
++        })
++        .unwrap();
++        assert_eq!(selection.keys().copied().collect::<Vec<_>>(), [1, 6]);
++        let captured = Capture {
++            scene,
++            images: vec![],
++            window_ids: selection.into_keys().collect(),
++        };
++        let public = captured.public_windows();
++        assert_eq!(public[0].title, "Private marker 1");
++        assert!(public[1..5].iter().all(|window| window.title.is_empty()));
++        assert_eq!(public[5].title, "Private marker 6");
++        assert_eq!(public[3].bounds, captured.scene.windows[3].bounds);
++        let payload = serde_json::to_string(&public).unwrap();
++        assert!(!payload.contains("bot.avibe"));
++        assert!(!payload.contains("Private marker 4"));
++    }
++
++    #[test]
++    fn desktop_capture_refuses_system_or_credential_windows_by_bundle_even_without_focus() {
++        for (bundle, refusal) in [
++            (
++                "com.apple.coreservices.uiagent",
++                Refusal::SystemConsentRequired,
++            ),
++            (
++                "com.apple.LocalAuthentication.UIAgent",
++                Refusal::ProtectedSurface,
++            ),
++            ("com.apple.Passwords", Refusal::ProtectedSurface),
++            ("com.apple.keychainaccess", Refusal::ProtectedSurface),
++        ] {
++            let scene = Scene {
++                displays: vec![],
++                windows: vec![window(1, Some("com.apple.Safari")), window(2, Some(bundle))],
++                focus: Some((1, 1)),
++            };
++            assert_eq!(
++                capture_selection(&scene, |_| panic!(
++                    "do not inspect a browser during this refusal"
++                )),
++                Err(refusal),
++            );
++        }
++    }
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
 index 3c84305..65158fb 100644

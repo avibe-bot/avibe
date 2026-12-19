@@ -623,7 +623,7 @@ def test_macos_desktop_control(source_archive: Path | None = None) -> None:
         for directory in ("home", "avibe", "tmp"):
             (work / directory).mkdir()
         subprocess.run(
-            ["cargo", "test", "--locked", "-p", "platform-macos", "--lib", "desktop_"],
+            ["cargo", "test", "--locked", "-p", "platform-macos", "-p", "cua-driver-core", "--lib"],
             cwd=root / "libs/cua-driver/rust",
             check=True,
             env={
