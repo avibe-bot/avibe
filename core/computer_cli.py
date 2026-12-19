@@ -223,14 +223,11 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "controller_timeout": "computer.cli.error.scriptOperationTimedOut",
     "controller_unavailable": "computer.cli.error.scriptControllerUnavailable",
     "desktop_audit_unavailable": "computer.cli.error.desktopAuditUnavailable",
-    "desktop_browser_page_unverified": "computer.cli.error.desktopBrowserPageUnverified",
     # Keep the released wire alias aligned with the JavaScript SDK.
     "desktop_busy": "computer.cli.error.targetBusy",
     "desktop_drag_unsupported": "computer.cli.error.desktopDragUnsupported",
     "desktop_input_failed": "computer.cli.error.desktopInputFailed",
     "desktop_mode_disabled": "computer.cli.error.desktopModeDisabled",
-    "desktop_protected_surface": "computer.cli.error.desktopProtectedSurface",
-    "desktop_secure_input": "computer.cli.error.desktopSecureInput",
     "desktop_target_changed": "computer.cli.error.desktopTargetChanged",
     "desktop_target_unverified": "computer.cli.error.desktopTargetUnverified",
     "desktop_unavailable": "computer.cli.error.desktopUnavailable",
@@ -238,7 +235,6 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "protected_window": "computer.cli.error.protectedWindow",
     "unverified_window": "computer.cli.error.unverifiedWindow",
     "administrator_runtime_refused": "computer.cli.error.administratorRuntimeRefused",
-    "system_consent_required": "computer.cli.error.systemConsentRequired",
     "element_not_actionable": "computer.cli.error.scriptElementNotActionable",
     "element_not_found": "computer.cli.error.scriptTargetNotFound",
     "invalid_arguments": "computer.cli.error.invalidDriverArguments",
@@ -432,10 +428,13 @@ def write_desktop_screenshots(
         item for item in (content if isinstance(content, list) else [])
         if isinstance(item, dict) and item.get("type") == "image"
     ]
-    if len(images) != len(displays) or not displays:
+    if not displays:
+        raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")
+    # An all-blanked scene returns zero images while still listing its displays.
+    if len(images) not in (0, len(displays)):
         raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")
     decoded: dict[int, bytes] = {}
-    for display, image in zip(displays, images, strict=True):
+    for display, image in zip(displays, images):
         display_id = display.get("id") if isinstance(display, dict) else None
         if type(display_id) is not int or display_id <= 0 or display_id in decoded:
             raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")

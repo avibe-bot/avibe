@@ -172,11 +172,18 @@ input uses single-use, session-owned frames. The driver checks a current
 WindowServer inventory against the observed target, corroborates pointer
 targets against the system accessibility hit test, and verifies the focused
 window for keys. Coordinates are local to one image and converted using that
-display's own geometry. The checked input path excludes Avibe, credential and
-system permission surfaces and refuses while secure input is active. Browser
-input requires a readable AX web document URL with an allowed origin. Window
-capture and event delivery are separate system operations; the result does not
-claim that dispatch verified the intended UI effect. macOS scene/capture
+display's own geometry. The checked input path no longer blocks system
+consent, credential, Avibe, Settings, password, or browser surfaces, and it
+does not stop while secure input is active. Capture admission blanks Avibe's
+own windows — the desktop app and the Vault, and in a browser the local
+Workbench (including its Vault and Show pages), the addresses this Avibe is
+reached on, and every `*.avibe.bot` / `*.avibe.tech` page — from the screenshots
+sent to the model. Blanking a browser page is best effort (a page whose URL
+cannot be identified in time is shown); every other window on screen is
+captured, except windows macOS cannot attribute to an app, which are left out
+of the image.
+Window capture and event delivery are separate system operations; the result
+does not claim that dispatch verified the intended UI effect. macOS scene/capture
 failures use `desktop_scene_unavailable`, while `desktop_unavailable` remains
 the Windows locked-or-unavailable-desktop refusal. Desktop drag requests
 return `desktop_drag_unsupported` before any input. The window-scoped drag
