@@ -1427,6 +1427,8 @@ class ShowGitCheckpointService:
             return
         if event_type == "turn.start":
             self._open_bus_turns.add(session_id)
+        else:
+            self._open_bus_turns.discard(session_id)
         turn_id = str(data.get("turn_id") or "").strip() or None
         if event_type == "turn.start":
             started_at = datetime.now(timezone.utc).isoformat()
