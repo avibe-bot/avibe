@@ -1780,7 +1780,7 @@ class _BackgroundFailureNoticeMixin:
             count += 1
         return count
 
-    def failure_streak_decision(self, definition_id: str, run_id: str) -> dict[str, Any]:
+    def failure_streak_decision(self, definition_id: str, run_id: str, *, match_incident: bool = False) -> dict[str, Any]:
         """The three facts ``core.failure_notices.decide`` needs, in ONE statement.
 
         Not the streak. The drain never wanted a streak — it wanted to know whether
@@ -1938,6 +1938,26 @@ class _BackgroundFailureNoticeMixin:
                 .where(position < closed)
             )
 
+        if match_incident:
+            # A message task's recipient and failure class are part of its
+            # incident. A previous self-notice must not suppress a changed
+            # execution policy, owner or root cause after a definition edit.
+            def signature(table):
+                metadata = case((func.json_valid(table.c.metadata_json) == 1, table.c.metadata_json), else_="{}")
+                policy = func.coalesce(func.nullif(table.c.session_policy, ""), "existing")
+                owner = func.coalesce(
+                    func.json_extract(metadata, "$.task_failure_owner.session_id"),
+                    case((policy == "existing", table.c.session_id),
+                         else_=func.json_extract(metadata, "$.created_by.caller.session_id")),
+                )
+                failure = func.coalesce(func.nullif(func.json_extract(metadata, "$.failure_code"), ""), table.c.error)
+                return func.json_array(policy, owner, table.c.agent_id, table.c.agent_name, table.c.agent_backend, failure)
+
+            anchor = agent_runs.alias("incident_anchor")
+            same_incident = signature(agent_runs) == select(signature(anchor)).where(anchor.c.id == run_id).scalar_subquery()
+        else:
+            same_incident = literal(True)
+
         statement = select(
             exists(
                 self._definition_history_scope(definition_id, literal(1))
@@ -1949,10 +1969,10 @@ class _BackgroundFailureNoticeMixin:
             exists(
                 _window(literal(1))
                 .where(agent_runs.c.id != run_id)
-                .where(notice_state == NOTICE_SENT)
+                .where(notice_state == NOTICE_SENT, same_incident)
             ).label("has_sent_elsewhere"),
             _window(agent_runs.c.id)
-            .where(notice_state == NOTICE_PENDING)
+            .where(notice_state == NOTICE_PENDING, same_incident)
             .order_by(agent_runs.c.created_at, agent_runs.c.id)
             .limit(1)
             .scalar_subquery()

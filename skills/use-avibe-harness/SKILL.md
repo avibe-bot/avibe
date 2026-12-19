@@ -45,7 +45,7 @@ Add `--no-reply` to an existing `--session-id` or `--bot` message: receiver sees
 
 ### Tasks and Watches
 `vibe task update <id> --at <future>` or `--cron` re-arms a consumed one-shot, not an explicit pause. Check `enabled` and `next_run_at`.
-Tasks and Watches default to this Session. Use named cron weekdays (`mon-fri`), not numbers. Failures go to `--session-id` or the creating Session for its Agent to handle; the user gets a plain notice only when no Session can. Recurring commands report the second matching failure once (success resets), one-shots the first. `--on-failure agent` reports every failure; `none` only records it.
+Tasks and Watches default to this Session. Use named cron weekdays (`mon-fri`), not numbers. Failures normally go to `--session-id` or the creating Session for its Agent to handle. If a Bot Run, a self-bound Task or Watch Turn, or its failure-report/callback Run fails, the instance Owner receives a plain notice in the workspace notifications inbox or, for a visible custom Bot, the main Bot conversation. The failed Session retains its records; repeated identical failures in that Session share an Owner notice for ten minutes. Recurring commands report the second matching failure once (success resets), one-shots the first. `--on-failure agent` reports every failure; `none` only records it.
 
 Watch waiter contract: `0` = one new event; retry code (default `75`) = waiting; `64` + `avibe-watch: no-event` on stderr = quiet cycle (retires once, re-arms forever). Errors (bare `64`, unconfigured `124`, launch/cwd) stop once/job Watches; forever Watches retry with backoff (no stop code), notifying once at 3 consecutive failures until `0`/quiet/retry resets. Forever waiters need cursors or edges; six events in 60s pauses the Watch.
 

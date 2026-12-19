@@ -6642,10 +6642,11 @@ def test_owed_notice_takes_over_when_the_callback_dead_letters(tmp_path: Path) -
         patch.setattr(scheduled_tasks, "emit_replayed_backend_failure", service._spy_emit)
         asyncio.run(service._drain_failure_notices())
 
-    assert sorted(delivered) == ["run-cb-binding", "run-cb-dead"], (
-        "a dead-lettered callback hands the transition back to the notice lane, and "
-        "a binding-change notice is never shielded by an unrelated callback; got "
-        f"{delivered!r}"
+    assert sorted(value for value in delivered if not value.startswith("owner-failure:")) == ["run-cb-binding", "run-cb-dead"]
+    [owner_notice] = [value for value in delivered if value.startswith("owner-failure:")]
+    assert owner_notice.endswith(":run-cb-dead"), (
+        "a failed callback retains its local history and receives one independent Owner notice; "
+        "a binding-change notice still travels independently of its callback"
     )
     assert sqlite.owed_failure_notice("run-cb-dead")["state"] == "sent"
     assert sqlite.owed_failure_notice("run-cb-binding")["state"] == "sent"
@@ -6701,7 +6702,9 @@ def test_failed_callback_owns_notice_when_successful_parent_has_no_fallback(
         patch.setattr(scheduled_tasks, "emit_replayed_backend_failure", service._spy_emit)
         asyncio.run(service._drain_failure_notices())
 
-    assert delivered == [callback.id]
+    local, owner_notice = delivered
+    assert local == callback.id
+    assert owner_notice.startswith("owner-failure:") and owner_notice.endswith(f":{callback.id}")
     assert sqlite.owed_failure_notice(callback.id)["state"] == "sent"
 
 
