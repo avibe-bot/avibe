@@ -1021,7 +1021,6 @@ const ELEMENT_RESOLUTION_OPTIONS = Object.freeze({ include_screenshot: false });
 
 async function resolveWindowElement(handle, selector, force, deadline) {
   validateSelector(selector, ELEMENT_SELECTOR_FIELDS, "Element");
-  requireUnblockedObservation(windowState.get(handle).snapshot);
   const observation = await observeWindow(
     handle,
     force,
@@ -1035,6 +1034,8 @@ async function resolveWindowElement(handle, selector, force, deadline) {
 
 async function runElementAction(handle, selector, label, tool, options = {}) {
   return sdkStep(label, async () => {
+    // Only an explicit read-only observation may refresh a known blocker.
+    requireUnblockedObservation(windowState.get(handle).snapshot);
     let element = await resolveWindowElement(handle, selector, true);
     if (typeof element.element_token !== "string" || !element.element_token) {
       throw new NotFound("The matched element is not actionable.", {

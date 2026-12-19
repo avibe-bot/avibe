@@ -129,6 +129,7 @@ def _fake_controller(
     interaction_errors: dict[str, str] | None = None,
     observation_screenshot_modes: list[str] | None = None,
     observation_blocker: dict | None = None,
+    observation_blocker_once: bool = False,
     window_lookup_blocker: dict | None = None,
 ) -> Iterator[tuple[ThreadingHTTPServer, list[dict]]]:
     requests: list[dict] = []
@@ -381,7 +382,7 @@ def _fake_controller(
                                 "screenshot_height": 600,
                             }
                         )
-                    if observation_blocker is not None:
+                    if observation_blocker is not None and (not observation_blocker_once or observations == 1):
                         observation = {"pid": 41, "window_id": 9, "elements": [], "observation_only": True,
                                        "blocked_by_dialog": observation_blocker}
                         mode = "tree"
@@ -527,6 +528,7 @@ def _run_node_script(
     interaction_errors: dict[str, str] | None = None,
     observation_screenshot_modes: list[str] | None = None,
     observation_blocker: dict | None = None,
+    observation_blocker_once: bool = False,
     window_lookup_blocker: dict | None = None,
 ) -> tuple[dict, ThreadingHTTPServer, list[dict]]:
     if NODE is None:
@@ -563,6 +565,7 @@ def _run_node_script(
         interaction_errors=interaction_errors,
         observation_screenshot_modes=observation_screenshot_modes,
         observation_blocker=observation_blocker,
+        observation_blocker_once=observation_blocker_once,
         window_lookup_blocker=window_lookup_blocker,
     ) as (server, requests):
         request = {
@@ -3598,6 +3601,26 @@ export default async () => {
     tools = [tool for tool, _args in _tool_requests(requests)]
     assert set(tools).isdisjoint({"press_key", "click", "bring_to_front"})
     assert tools.count("get_window_state") == 1
+
+
+@pytest.mark.parametrize("lookup", ["waitFor", "expect"])
+def test_sdk_explicit_read_only_element_lookup_refreshes_blocked_snapshot(tmp_path, lookup):
+    blocker = {"kind": "app_dialog", "owner": "Fixture", "next_action": "human_action_required"}
+    expression = "await win.waitFor(selector, 0);" if lookup == "waitFor" else "await win.expect(selector).toExist(0);"
+    payload, _server, requests = _run_node_script(tmp_path, f'''
+import {{ computer }} from "@avibe/computer";
+export default async () => {{
+  const app = await computer.app({{ bundleId: "com.apple.mail" }});
+  const win = await app.window({{title: "New Message"}});
+  const selector = {{role: "button", label: "Send", index: 0}};
+  const observation = await win.observe({{include_screenshot: false}});
+  {expression}
+  return observation.blocked_by_dialog;
+}};
+''', observation_blocker=blocker, observation_blocker_once=True)
+    assert payload["result"] == blocker
+    tools = [tool for tool, _args in _tool_requests(requests)]
+    assert tools == ["list_apps", "list_windows", "get_window_state", "get_window_state"]
 
 
 @pytest.mark.parametrize("nested", [False, True])
