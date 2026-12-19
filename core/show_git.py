@@ -1430,6 +1430,16 @@ class ShowGitCheckpointService:
         else:
             self._open_bus_turns.discard(session_id)
         turn_id = str(data.get("turn_id") or "").strip() or None
+        if (
+            event_type == "turn.start"
+            and not paths.get_show_page_dir(session_id).is_dir()
+            and not paths.get_show_git_dir(session_id).is_dir()
+            and _bot_directory_for_session(session_id) is None
+        ):
+            # A first path-owned lifecycle event can precede workspace creation.
+            # Avoid queuing a PRE_TURN job that would observe files created later
+            # in the same turn; content enumeration remains worker-only.
+            return
         if event_type == "turn.start":
             started_at = datetime.now(timezone.utc).isoformat()
             self._pre_turn_jobs[session_id] = self._submit(
