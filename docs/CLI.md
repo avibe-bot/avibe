@@ -178,7 +178,8 @@ entries separated by semicolons.
 `--json` for the default view returns `you`, `waiting_on_you`, `dispatched`,
 `waiting_on` and `others`; `bots` and `sessions` (the old lists) come with
 `--all` or when there is no caller Session. Each Session row carries `backend`
-and `digest` (null when digests are not shown).
+and `digest` (null when digests are not shown); `digest.refs` is a list of
+`{relation, ref, text}`.
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the

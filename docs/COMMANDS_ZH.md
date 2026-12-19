@@ -541,7 +541,7 @@ bind vr-a3x9k2
 | `vibe upgrade` | 升级到最新版 |
 | `vibe agent ...` | 管理 Avibe Agent，并直接运行 Agent |
 | `vibe runs ...` | 查看和取消 Agent Run 记录 |
-| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session，开关 `session-whiteboard` 打开时含它的摘要）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。 |
+| `vibe who [--all \| --bot <handle> \| --session-id <id>] [--json]` | 谁在等你、你派出了什么、你在等什么（`--all` 加上伙伴和其他所有正在运行或最近 24 小时活跃的；`--session-id` 完整显示一个 Session，开关 `session-whiteboard` 打开时含它的自述）。`vibe who set '<line>' \| --clear` 写这个 Session 自己的一行。 |
 | `vibe task ...` | 管理定时任务 |
 
 ### `vibe`
