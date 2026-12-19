@@ -1149,7 +1149,7 @@ class MessageHandler(BaseHandler):
     async def _deliver_bot_input(self, context: MessageContext, handle: str, message: str) -> None:
         from core.bots import bot_directory
         from core.runtime_work import land_step
-        from .im_delivery import reserve_bot_input
+        from .im_delivery import deliver_bot_input, reserve_bot_input
 
         manager = self.controller.session_turns
         sender, channel = await self._input_names(context)
@@ -1177,10 +1177,7 @@ class MessageHandler(BaseHandler):
                 lease.release()
         # The transaction, not the subsequent Turn, owns this input now.
         context.resolve_inbound(received=True)
-        # Let the manager build its Avibe execution context from the permanent Session.
-        request = manager._request_from_delivery(row, has_attachments=bool(files))
-        execution = await asyncio.to_thread(manager._delivery_context, row["session_id"])
-        result = await manager.deliver(request, context=execution)
+        result = await deliver_bot_input(manager, row, has_attachments=bool(files))
         await self._report_im_admission(context, result, row["session_id"])
 
     async def _admit_human_delivery(
