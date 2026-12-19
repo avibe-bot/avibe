@@ -721,7 +721,7 @@ def test_cmd_computer_reports_driver_error_before_writing_screenshot(
             "needs_permission",
             "screen_recording",
             "需要系统权限",
-            "缺少屏幕录制权限",
+            "缺少屏幕与系统音频录制权限",
         ),
         ("starting", None, "桌面驱动正在启动", "未提供原因"),
     ],

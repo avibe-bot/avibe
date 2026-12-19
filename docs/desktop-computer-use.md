@@ -15,7 +15,7 @@ Avibe desktop shell is running.
 5. Return to Avibe after granting access. Avibe silently checks the grants
    while it is active and every five seconds. If Screen & System Audio
    Recording is missing, Avibe opens that pane, and the menu item reads that
-   Screen Recording is needed: click **+** or drag Avibe into the list, then
+   Screen & System Audio Recording is needed: click **+** or drag Avibe into the list, then
    enable it. Avibe shows no extra alert of its own; **Settings → System →
    Computer Use** carries the full steps. Return to Avibe after both
    permissions are enabled; it observes the grant transition and starts
@@ -47,10 +47,10 @@ While the page is visible it reads the status about every 1.5 seconds, so a
 step turns done within seconds of macOS reporting the grant; it stops reading
 while the page is hidden and reads again when it returns. **Recheck** remains
 as a manual fallback. Accessibility comes first because the managed driver
-checks it before Screen Recording.
+checks it before Screen & System Audio Recording.
 
-If macOS asks to **Quit & Reopen** after the Screen Recording grant, choose it.
-When Screen Recording settings were opened from this page, the app quits
+If macOS asks to **Quit & Reopen** after the Screen & System Audio Recording grant, choose it.
+When Screen & System Audio Recording settings were opened from this page, the app quits
 without asking whether to stop the Runtime: the Runtime keeps running, so Agent
 turns in flight are not interrupted, and the relaunched app reconnects to it.
 It then opens the
@@ -108,7 +108,7 @@ signing credentials, or a release from before signing) has a different identity
 each time, so macOS may no longer apply the old grants; the first signed build
 after one also needs them once more. Turn on the updated installed app in the
 same two Privacy & Security panes. On some macOS 26 ad-hoc builds, ScreenCaptureKit can be
-denied while macOS refuses to create the Screen Recording row. Avibe opens the
+denied while macOS refuses to create the Screen & System Audio Recording row. Avibe opens the
 pane and guides you to click **+** or drag the exact Avibe app into the list,
 then enable it. This manual addition is the accepted Phase 1 workaround; it
 does not prove that automatic registration succeeded. Avibe remains in **Needs
@@ -184,7 +184,7 @@ change reports it, for at most 15 seconds; a failed or unconfirmed change
 returns to the reported value with a note. When the opt-in cannot be read,
 the page shows no switch. A desktop app that can only turn Computer Use on
 shows the switch locked when on and points to the tray to turn it off.
-Windows has no Accessibility or Screen Recording grants, so the macOS
+Windows has no Accessibility or Screen & System Audio Recording grants, so the macOS
 permission steps, **Open Settings** actions, and Quit & Reopen guidance never
 appear there. The page also states that:
 

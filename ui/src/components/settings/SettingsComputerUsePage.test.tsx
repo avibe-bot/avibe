@@ -132,6 +132,11 @@ describe('SettingsComputerUsePage', () => {
     if (role === 'owner') {
       expect((await screen.findByRole('switch', { name: 'settings.computerUse.desktopControl.title' }))
         .getAttribute('aria-checked')).toBe('false');
+      const statusBanner = screen.getByTestId('computer-use-guide-status');
+      const steps = screen.getByTestId('computer-use-steps');
+      const fullDesktop = screen.getByTestId('computer-use-full-desktop');
+      expect(statusBanner.compareDocumentPosition(fullDesktop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(steps.compareDocumentPosition(fullDesktop) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     } else {
       expect(screen.queryByTestId('computer-use-full-desktop')).toBeNull();
       expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/computer-use/full-desktop')).toBe(false);
