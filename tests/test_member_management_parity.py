@@ -110,6 +110,8 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/mcp/{name}/approve"),
     ("POST", "/api/mcp/{name}/configure"),
     ("DELETE", "/api/mcp/{name}"),
+    ("GET", "/api/settings/experimental/session-whiteboard"),
+    ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
     ("PUT", "/api/settings/experimental/context-rewrite"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
@@ -358,7 +360,8 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only Vault Passkey change routes.
     # + 1 Owner-only live IM account status method.
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
-    assert len(endpoints) == 479
+    # Two owner-only Session whiteboard setting methods.
+    assert len(endpoints) == 481
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"

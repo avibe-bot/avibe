@@ -171,6 +171,7 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "session_delegations",
     "agent_events",
     "session_who_lines",
+    "session_status",
     "configured_assistants",
     "session_digests",
     "session_cache_state",

@@ -1,0 +1,114 @@
+"""The experimental whiteboard setting and latest Session self-report (not checkpoint memory)."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+from typing import Iterable
+
+from sqlalchemy.engine import Connection
+
+_KEY = 'experimental.session-whiteboard'
+_DEFAULT_MINUTES = 10
+
+
+def _validated(data: dict) -> dict:
+    if not isinstance(data, dict) or not isinstance(data.get('digest', {}), dict):
+        raise ValueError('invalid_payload')
+    active = data.get('enabled', False)
+    digest = data.get('digest', {})
+    period = digest.get('digest_cooldown_minutes', _DEFAULT_MINUTES)
+    if type(active) is not bool or type(period) is not int or not 1 <= period <= 240:
+        raise ValueError('invalid_payload')
+    return {**data, 'enabled': active, 'digest': {**digest, 'digest_cooldown_minutes': period}}
+
+
+def settings(conn: Connection) -> dict:
+    raw = conn.exec_driver_sql('SELECT value_json FROM state_meta WHERE key=?', (_KEY,)).scalar()
+    try:
+        return _validated(json.loads(raw) if raw is not None else {})
+    except (TypeError, ValueError, RecursionError):
+        logging.getLogger(__name__).warning('Invalid Session whiteboard setting; disabled')
+        return _validated({})
+
+
+def enabled(conn: Connection) -> bool:
+    return settings(conn)['enabled']
+
+
+def update_settings(conn: Connection, patch: dict) -> dict:
+    """Patch known fields only; an older client cannot erase other mechanisms or future digest fields."""
+    _validated(patch)
+    if not patch or set(patch) - {'enabled', 'digest'} or set(patch.get('digest', {})) - {'digest_cooldown_minutes'}:
+        raise ValueError('invalid_payload')
+    data = settings(conn)
+    data['enabled'] = patch.get('enabled', data['enabled'])
+    data['digest'].update(patch.get('digest', {}))
+    conn.exec_driver_sql(
+        'INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) '
+        'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at',
+        (_KEY, json.dumps(data), datetime.now(timezone.utc).isoformat()),
+    )
+    return data
+
+
+def period(conn: Connection) -> timedelta:
+    return timedelta(minutes=settings(conn)['digest']['digest_cooldown_minutes'])
+
+
+def read_many(conn: Connection, session_ids: Iterable[str]) -> dict[str, dict]:
+    ids = tuple(dict.fromkeys(session_ids))
+    result = {}
+    cooldown = period(conn)
+    for i in range(0, len(ids), 200):
+        batch = ids[i:i + 200]
+        for row in conn.exec_driver_sql(
+            f"SELECT * FROM session_status WHERE session_id IN ({','.join('?' for _ in batch)})", batch,
+        ).mappings():
+            data = dict(row)
+            data['digest'] = json.loads(data.pop('digest_json') or 'null')
+            started = datetime.fromisoformat(row['last_attempt_at'])
+            data['cooldown_until'] = (started + cooldown).isoformat()
+            # A controller crash cannot leave a permanent spinner. Calls time out after 120s.
+            if data['status'] == 'refreshing' and datetime.now(timezone.utc) - started > timedelta(seconds=150):
+                data.update(status='failed', error='interrupted')
+            result[row['session_id']] = data
+    return result
+
+
+def read(conn: Connection, session_id: str) -> dict | None:
+    return read_many(conn, [session_id]).get(session_id)
+
+
+def reserve(conn: Connection, sid: str, now: datetime) -> bool:
+    # Single indexed write. Never recreate status for an archived/deleted Session.
+    config = settings(conn)
+    if not config['enabled']:
+        return False
+    cutoff = now - timedelta(minutes=config['digest']['digest_cooldown_minutes'])
+    return bool(conn.exec_driver_sql(
+        "INSERT INTO session_status(session_id,last_attempt_at,status) SELECT id,?,'refreshing' "
+        "FROM agent_sessions WHERE id=? AND status='active' AND agent_backend='vibey' "
+        "ON CONFLICT(session_id) DO UPDATE SET last_attempt_at=excluded.last_attempt_at, "
+        "status='refreshing',error=NULL WHERE session_status.last_attempt_at<=?",
+        (now.isoformat(), sid, cutoff.isoformat()),
+    ).rowcount)
+
+
+def finish(conn: Connection, sid: str, started: datetime, *, digest: dict | None, error: str | None) -> bool:
+    return bool(conn.exec_driver_sql(
+        "UPDATE session_status SET status=?,error=?,digest_json=COALESCE(?,digest_json) "
+        "WHERE session_id=? AND status='refreshing' AND last_attempt_at=?",
+        ('failed' if error else 'ready', error, json.dumps(digest) if digest and not error else None,
+         sid, started.isoformat()),
+    ).rowcount)
+
+
+def withdraw(conn: Connection, sid: str, started: datetime, previous: dict | None) -> None:
+    """Hub refused locally, without admitting any upstream attempt."""
+    match = " WHERE session_id=? AND status='refreshing' AND last_attempt_at=?"
+    if previous:
+        conn.exec_driver_sql('UPDATE session_status SET status=?,error=?,last_attempt_at=?' + match,
+                             (previous['status'], previous['error'], previous['last_attempt_at'], sid, started.isoformat()))
+    else:
+        conn.exec_driver_sql('DELETE FROM session_status' + match, (sid, started.isoformat()))

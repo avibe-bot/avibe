@@ -1168,6 +1168,10 @@ class Agent:
                             await self._audit("attempt", payload)
 
                         observation.settle_discard = settle_discard
+                if purpose == "conversation" and (capture := getattr(self.models, "capture_request", None)):
+                    request = replace(request, on_upload=capture(
+                        request, self._rows[-1].context_seq if self._rows else 0, self._carry_projection,
+                    ))
                 stream = self.models.provider_for(request.endpoint.protocol).stream(request, self._ctx.cancel)
                 streamed = False
                 streamed_text = False

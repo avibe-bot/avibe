@@ -54,8 +54,10 @@ class ModelHubRequest(dict[str, Any]):
         routing_effort: str | None = None,
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
         plain_thread_recovery: bool = False,
+        single_attempt: bool = False,
     ) -> None:
         super().__init__(payload)
+        self.single_attempt = single_attempt
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
         self.protocol = protocol
         self.headers = dict(headers or {})
@@ -85,7 +87,7 @@ class ModelHubRequest(dict[str, Any]):
         return ModelHubRequest(
             payload, protocol=self.protocol, headers=self.headers,
             routing_effort=self.routing_effort,
-            primary_origin=self.primary_origin, pinned_hop=self.pinned_hop,
+            primary_origin=self.primary_origin, pinned_hop=self.pinned_hop, single_attempt=self.single_attempt,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
             plain_thread_recovery=self.plain_thread_recovery,

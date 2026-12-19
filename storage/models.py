@@ -290,6 +290,15 @@ session_who_lines = Table(
     Column("set_at", String, nullable=False),
 )
 
+session_status = Table(
+    "session_status", metadata,
+    Column("session_id", String, ForeignKey("agent_sessions.id", ondelete="CASCADE"), primary_key=True),
+    Column("last_attempt_at", String, nullable=False),
+    Column("status", String, nullable=False),
+    Column("error", String),
+    Column("digest_json", Text),
+)
+
 runtime_records = Table(
     "runtime_records",
     metadata,

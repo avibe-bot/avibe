@@ -11,6 +11,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Mapping
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from typing import Any, TypeVar
 from urllib.parse import parse_qsl, unquote, unquote_to_bytes, urlencode, urlsplit, urlunsplit
@@ -101,6 +102,7 @@ class ServedResolution:
 ServedHopResolver = Callable[
     [Mapping[str, str]], ServedHop | None | Awaitable[ServedHop | None]
 ]
+hosted_start: ContextVar[Callable[[], None] | None] = ContextVar("hosted_start", default=None)
 _SOURCE_ID = re.compile(r"src_[a-z0-9]{8,}")
 _T = TypeVar("_T")
 WireTranslator = Callable[[AsyncIterator[SSEEvent]], AsyncIterator[Any]]
@@ -432,6 +434,8 @@ class StreamAssembler:
 
     def observe_hosted_call(self) -> str | None:
         """Record execution even if its Source is unknown and the opaque call cannot be kept."""
+        if callback := hosted_start.get():
+            callback()
         self._observed_hosted_call = True
         return self.source_id
 
@@ -1893,6 +1897,7 @@ async def drive_sse_stream(
     translate: WireTranslator,
     refused: Callable[[ProviderError], bool] | None = None,
     on_send: Callable[[int], None] | None = None,
+    on_upload: Callable[[bytes, str | None], Awaitable[None]] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
     on_http_error: Callable[[int, str], None] | None = None,
     bound_pin_handback: bool = False,
@@ -2096,6 +2101,8 @@ async def drive_sse_stream(
                             resolved_origin.source_id,
                             resolved_origin.source_identity,
                         )
+                        if on_upload is not None:
+                            await on_upload(request.content, resolved_origin.source_id if resolved_origin.verified else None)
                         if successful_wires is not None:
                             receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
                                                      gateway=gateway, custom_resolver=resolver is not None)

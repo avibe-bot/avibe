@@ -2350,6 +2350,13 @@ def create_app(
         asyncio.create_task(_runner(), name="vault-request-notification")
         return {"ok": True, "queued": True}
 
+    @app.post("/internal/session-digest")
+    async def _session_digest(request: Request) -> Any:
+        from core.handlers.session_digest import handle
+
+        data = await request.json()
+        return await handle(controller, data) if isinstance(data, dict) else {"ok": False, "code": "invalid_payload"}
+
     @app.post("/internal/context-rewrite")
     async def _context_rewrite(request: Request) -> Any:
         from core.handlers.context_rewrite import handle

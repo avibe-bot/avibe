@@ -5791,6 +5791,7 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
+_WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
 
@@ -5830,9 +5831,30 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
+
+
+@app.get(_WHITEBOARD_SETTING, include_in_schema=False)
+@app.put(_WHITEBOARD_SETTING, include_in_schema=False)
+async def session_whiteboard_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.handlers.request_preview import preview_caller
+        from storage import session_digest
+        from vibe import internal_client
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.is_instance_owner:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        if request.method == "PUT":
+            body = request.json
+            result = await internal_client.session_digest({"authority": preview_caller(authority), "settings": body})
+            return jsonify(result), 200 if "enabled" in result else 400 if result.get('code') == 'invalid_payload' else 503
+        data = await _session_db(lambda: _projects_engine().connect(), session_digest.settings)
+        return jsonify(data)
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_EDIT_SETTING, include_in_schema=False)

@@ -711,6 +711,8 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("viewer", ["session", "reset", "--session-id", "ses_main", "--yes"], ("session", "reset"), False),
         ("member", ["who", "--bot", "main"], ("who",), True),
         ("viewer", ["who"], ("who",), True),
+        ("viewer", ["who", "refresh", "--session-id", "probe", "--wait", "--json"], ("who", "refresh"), True),
+        ("viewer", ["who", "refresh"], ("who", "refresh"), True),
         ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), True),
         ("owner", ["who"], ("who",), True),
         ("member", ["who", "set", "working"], ("who", "set"), True),
