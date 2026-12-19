@@ -5746,14 +5746,16 @@ final class HealthSyncTests: XCTestCase {
 
     @MainActor
     func testForegroundSecureConnectionRetriesNeverRaiseNoticeAndStillRetry() async throws {
-        var clock = Date()
-        let fixture = try coordinatorFixture(savedIdentity: true, now: { clock })
+        let fixture = try coordinatorFixture(savedIdentity: true)
         fixture.client.claims = []
         fixture.reader.holdQueries = true
-        defer { fixture.reader.releaseQuery() }
+        defer {
+            fixture.reader.holdQueries = false
+            fixture.reader.releaseQuery()
+        }
         fixture.client.manifestErrors = [
             HealthSyncError.http(503, "secure_connection_required", 1),
-            HealthSyncError.http(503, "secure_connection_required", 1),
+            HealthSyncError.code("secure_connection_required"),
         ]
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
         let previous = scene.windows.first { $0.isKeyWindow }
@@ -5769,7 +5771,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(fixture.coordinator.notice)
         XCTAssertNil(host.presentedViewController)
 
-        // Foreground retry timer still fires automatically without raising any alert.
+        // Foreground retry timer fires automatically (~5 s, past the 1 s retry floor) without raising any alert.
         try await eventually(timeout: .seconds(10)) {
             fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count == 2
         }
@@ -5777,7 +5779,7 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertNil(host.presentedViewController)
 
         // Upload retries failing with secure_connection_required also stay silent and keep the entry queued.
-        clock.addTimeInterval(2)
+        fixture.reader.holdQueries = false
         fixture.reader.releaseQuery()
         try await eventually { fixture.uploader.uploads.count == 1 }
         let upload = try XCTUnwrap(fixture.uploader.uploads.first)
@@ -5792,12 +5794,16 @@ final class HealthSyncTests: XCTestCase {
         try await eventually { fixture.uploader.uploads.filter { $0.id == upload.id }.count >= 2 }
         XCTAssertNil(fixture.coordinator.notice)
         XCTAssertNil(host.presentedViewController)
-        await fixture.uploader.fail(try XCTUnwrap(fixture.uploader.uploads.last { $0.id == upload.id }), HealthSyncError.code("secure_connection_required"))
+        await fixture.uploader.fail(
+            try XCTUnwrap(fixture.uploader.uploads.last { $0.id == upload.id }),
+            HealthSyncError.code("secure_connection_required")
+        )
         XCTAssertNil(fixture.coordinator.notice)
         XCTAssertNil(host.presentedViewController)
 
         // A later success completes queued work and leaves notice nil.
         fixture.uploader.autoAcknowledge = true
+        fixture.reader.holdQueries = false
         fixture.reader.releaseQuery()
         await fixture.coordinator.resume(foreground: true)
         await second.value
