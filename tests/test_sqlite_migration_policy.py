@@ -30,6 +30,8 @@ ADDITIVE = [
     'op.create_index("ix_items_value", "items", ["value"], unique=False, if_not_exists=True)',
     'op.create_table("extra", sa.Column("id", sa.Integer, primary_key=True), sa.Column("value", sa.Text(), unique=True))',
     'op.add_column("items", sa.Column("extra", sa.Text(), nullable=True))',
+    '''if "extra" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("items")}:
+    op.add_column("items", sa.Column("extra", sa.Text(), nullable=True))''',
     'op.add_column("items", sa.Column("extra", sa.String(20)))',
     'op.add_column("items", sa.Column("extra", sa.Integer(), nullable=False, server_default=sa.text("0")))',
     'op.add_column("items", sa.Column("extra", sa.Text(), nullable=False, server_default="NULL"))',
@@ -97,6 +99,8 @@ def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
         'op.rename_table("items", "new_items")',
         'op.alter_column("items", "value", nullable=False)',
         "helper()",
+        '''if "other" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("items")}:
+    op.add_column("items", sa.Column("extra", sa.Text(), nullable=True))''',
         'if True:\n    op.create_index("ix", "items", ["value"])',
         'with op.batch_alter_table("items") as batch:\n    batch.add_column(sa.Column("extra", sa.Text()))',
         "pass",

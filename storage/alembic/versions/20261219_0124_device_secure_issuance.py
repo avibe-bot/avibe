@@ -12,7 +12,10 @@ MIGRATION_COMPATIBILITY = "additive"
 
 
 def upgrade() -> None:
-    op.add_column("device_channel_digests", sa.Column("secure_issued_at", sa.Integer(), nullable=True))
+    if "secure_issued_at" not in {
+        column["name"] for column in sa.inspect(op.get_bind()).get_columns("device_channel_digests")
+    }:
+        op.add_column("device_channel_digests", sa.Column("secure_issued_at", sa.Integer(), nullable=True))
 
 
 def downgrade() -> None:

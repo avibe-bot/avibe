@@ -287,6 +287,10 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             and isinstance(statement.value.value, str)
         ):
             continue
+        guard = None
+        if isinstance(statement, ast.If) and len(statement.body) == 1 and not statement.orelse:
+            guard = statement.test
+            statement = statement.body[0]
         if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
             raise UnprovenMigration("upgrade contains SQL, helpers, branching or unclassified work")
         call = statement.value
@@ -298,6 +302,8 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             and fn.attr in _OPERATION_KWARGS
         ):
             raise UnprovenMigration("operation is not on the additive allowlist")
+        if guard is not None and fn.attr != "add_column":
+            raise UnprovenMigration("only add_column may inspect for its own existing column")
         if any(keyword.arg not in _OPERATION_KWARGS[fn.attr] for keyword in call.keywords) or len(
             {keyword.arg for keyword in call.keywords}
         ) != len(call.keywords):
@@ -328,6 +334,16 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             operation = ops.CreateIndexOp(*args, **kwargs)
         elif fn.attr == "add_column":
             operation = ops.AddColumnOp(*args, **kwargs)
+            if guard is not None:
+                # The exact existence check lets a head-shaped unversioned
+                # database replay this operation without adding the column twice.
+                expected = ast.parse(
+                    f"{operation.column.name!r} not in {{column['name'] for column in "
+                    f"sa.inspect(op.get_bind()).get_columns({operation.table_name!r})}}",
+                    mode="eval",
+                ).body
+                if ast.dump(guard) != ast.dump(expected):
+                    raise UnprovenMigration("add_column guard must inspect the exact target column")
         else:
             operation = ops.CreateTableOp(args[0], args[1:], **kwargs)
         emitted.append(operation)

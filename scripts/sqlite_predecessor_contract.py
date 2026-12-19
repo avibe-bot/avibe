@@ -75,7 +75,8 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261215_0118',  # Model-metadata table required by head admission, delete, and sweep paths.
     '20261215_0119',  # Ordinary open checks browser_account_links in model metadata, even with the browser channel off.
     '20261217_0122',  # Ordinary open checks browser_handover_grants in model metadata.
-})  # New tables in metadata require service update before opening.
+    '20261219_0124',  # Ordinary open checks secure_issued_at in model metadata.
+})  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
 

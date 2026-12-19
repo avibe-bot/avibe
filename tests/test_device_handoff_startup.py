@@ -455,6 +455,7 @@ def test_deferred_prepare_on_unfamiliar_additive_revision(monkeypatch, cut_evide
     with closing(sqlite3.connect(registry)) as db, db:
         db.execute("UPDATE alembic_version SET version_num='20990101_0003'")
         db.execute('ALTER TABLE agents ADD COLUMN future_optional TEXT')
+        db.execute('ALTER TABLE device_channel_digests ADD COLUMN secure_issued_at INTEGER')
         if cut_evidence:
             db.execute(f'CREATE TABLE {cut.PREFIX + cut.MAIN_TABLES[0]} (id INTEGER)')
     before = _snapshot(registry)
