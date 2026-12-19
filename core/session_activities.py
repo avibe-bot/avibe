@@ -2251,9 +2251,17 @@ class SessionActivityRegistry:
         for backend, entries in self._recovered_backend_eligibility.items():
             if not entries:
                 continue
-            first = entries[0][0]
-            elapsed = max(0.0, (now - first).total_seconds())
-            delay = max(0.0, float(grace_seconds(backend)) - elapsed)
+            # Already-due keys belong to the page drain or to their current
+            # worker/backoff. A zero timer there re-polls the occupied key and
+            # masks the next grace expiry. Seek past the due prefix in O(log n).
+            grace = float(grace_seconds(backend))
+            if grace <= 0:
+                continue
+            index = bisect_right(entries, -grace, key=lambda entry: (entry[0] - now).total_seconds())
+            if index == len(entries):
+                continue
+            elapsed = max(0.0, (now - entries[index][0]).total_seconds())
+            delay = grace - elapsed
             earliest = delay if earliest is None else min(earliest, delay)
         return earliest
 

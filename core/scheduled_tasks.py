@@ -310,7 +310,7 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
                     grace_seconds=self.service._activity_output_grace_seconds,
                 )
             )
-            if retry_after is not None:
+            if retry_after is not None and retry_after > 0:
                 self.service._schedule_runtime_work_wake(
                     RuntimeWorkLane.ACTIVITY_OUTPUTS,
                     retry_after,

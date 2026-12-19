@@ -1385,6 +1385,38 @@ def test_dispatch_pair_probe_keeps_accepted_direction_after_answer(harness):
         assert not has_dispatch_pair(conn, "sesB", "sesA")
 
 
+def test_live_return_seeks_skip_terminal_sender_history(harness):
+    from sqlalchemy import exists
+    first, _, callback = pending_return_queries("sesA", "sesB")
+    probes = [select(exists(q)) for q in (first, callback)]
+    with harness.engine.begin() as conn:
+        def result():
+            return [conn.execute(q).scalar_one() for q in probes]
+
+        def row(i, kind, status):
+            return dict(id=str(i), run_type="agent_run", session_id="sesA", source_kind=kind,
+                        source_actor="sesB", metadata_json=json.dumps({"source_session_id": "sesB"}),
+                        created_at=NOW, updated_at=NOW, status=status)
+
+        assert result() == [False, False]
+        conn.execute(agent_runs.insert(), [row(i, "callback" if i % 3 else "agent",
+                                               "failed" if i % 2 else "succeeded") for i in range(600)])
+        assert result() == [False, False]
+        conn.execute(agent_runs.insert(), [row("live", "agent", "running"), row("cb", "callback", "queued")])
+        for analyzed in (False, True):
+            if analyzed:
+                conn.exec_driver_sql("ANALYZE")
+            assert result() == [True, True]  # no accepted delivery
+            for query in probes:
+                compiled = query.compile(dialect=conn.dialect, compile_kwargs={"render_postcompile": True})
+                params = tuple(compiled.params[k] for k in compiled.positiontup)
+                plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + str(compiled), params)]
+                assert any("SEARCH agent_runs" in step and "status=?" in step for step in plan), plan
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "live").values(source_actor="sesC"))
+        conn.execute(update(agent_runs).where(agent_runs.c.id == "cb").values(source_kind="scheduler"))
+        assert result() == [False, False]
+
+
 def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="old"), *pending_wake_queries("sesB"),

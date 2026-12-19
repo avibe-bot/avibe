@@ -3914,25 +3914,39 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             run["notification_category"] = row["notification_category"]
             return self._enrich_runs([run], conn)[0]
 
+    def watch_fence_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        with self.engine.connect() as conn:
+            row = conn.execute(select(
+                agent_runs.c.status, agent_runs.c.completed_at, agent_runs.c.updated_at,
+            ).where(agent_runs.c.id == run_id)).mappings().first()
+            return None if row is None else {**row, "status": normalize_run_status(row["status"])}
+
+    def unsettled_watch_run_id(self, definition_id: str) -> Optional[str]:
+        with self.engine.connect() as conn:
+            return conn.execute(self._unsettled_watch_query(definition_id, agent_runs.c.id)).scalar()
+
     def get_unsettled_watch_run(self, definition_id: str) -> Optional[dict[str, Any]]:
         """Return the oldest queued/running Agent follow-up owned by one Watch."""
-
         with self.engine.connect() as conn:
-            row = conn.execute(
-                select(agent_runs)
-                .where(agent_runs.c.definition_id == definition_id)
-                .where(_UNSETTLED_TYPE == "watch")
-                # A retrying notice informs; it is not a follow-up the next cycle waits on.
-                .where(_not_a_retrying_notice())
-                # With very few definitions, ANALYZE otherwise prices the
-                # live-status seek like the whole terminal history.
-                .where(func.unlikely(agent_runs.c.status.in_(
-                    _status_query_values("queued") + _status_query_values("running")
-                )))
-                .order_by(*_UNSETTLED_ORDER)
-                .limit(1)
-            ).mappings().first()
+            row = conn.execute(self._unsettled_watch_query(definition_id, agent_runs)).mappings().first()
             return self._run_from_row(row) if row is not None else None
+
+    @staticmethod
+    def _unsettled_watch_query(definition_id: str, columns: Any) -> Any:
+        return (
+            select(columns)
+            .where(agent_runs.c.definition_id == definition_id)
+            .where(_UNSETTLED_TYPE == "watch")
+            # A retrying notice informs; it is not a follow-up the next cycle waits on.
+            .where(_not_a_retrying_notice())
+            # With very few definitions, ANALYZE otherwise prices the
+            # live-status seek like the whole terminal history.
+            .where(func.unlikely(agent_runs.c.status.in_(
+                _status_query_values("queued") + _status_query_values("running")
+            )))
+            .order_by(*_UNSETTLED_ORDER)
+            .limit(1)
+        )
 
     def list_deferred_runs(self) -> list[dict[str, Any]]:
         """Return non-terminal Runs carrying a durable terminal intent."""

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from config.atomic_io import write_atomic
+from core.read_attribution import track_read_op
 from core.agent_core.ai.provider import HostedToolRoute, ModelEndpoint
 from core.agent_core.messages import TextBlock
 from core.agent_core.tools.base import Tool, ToolContext, ToolResult, ToolSpec
@@ -386,8 +387,14 @@ class SnapshotStore:
     def load(self, session_id: str) -> State | None:
         try:
             directory = self.directory(session_id)
-            raw = json.loads((directory / "snapshot.json").read_text(encoding="utf-8"))
-            waiting = json.loads((directory / "pending.json").read_text(encoding="utf-8"))
+            with track_read_op("prompt_snapshot_load") as span:
+                def read_json(name: str):
+                    data = (directory / name).read_bytes()
+                    span.consumed_bytes += len(data)
+                    return json.loads(data.decode("utf-8"))
+
+                raw = read_json("snapshot.json")
+                waiting = read_json("pending.json")
             if raw["version"] != VERSION or waiting["version"] != VERSION:
                 raise ValueError("unknown prompt state version")
             data = raw["prefix"]

@@ -21,6 +21,113 @@ from core.runtime_work import (
 )
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("other,replace_generation", [(False, False), (True, False), (False, True)])
+async def test_deferred_snapshot_backoff_owns_retry(other, replace_generation):
+    from core.read_attribution import read_stats_snapshot
+
+    lane = RuntimeWorkLane.WATCH_DEFINITIONS
+    expiry = asyncio.Event()
+    saved = asyncio.Event()
+    progressed = asyncio.Event()
+    calls = []
+    scans = []
+    dirty = True
+
+    async def wait(delay):
+        assert 0 < delay <= 1
+        await expiry.wait()
+
+    class Handler:
+        def scan(self, *, occupied, **kwargs):
+            scans.append(occupied)
+            result = [RuntimeWorkItem("watch", None, rearm_after_process=False,
+                                      defer_until_partition_release="watch" in occupied)]
+            if other and "watch" in occupied and "other" not in calls:
+                result.append(RuntimeWorkItem("other", None, rearm_after_process=False))
+            return result, False
+
+        async def process(self, item):
+            nonlocal dirty
+            calls.append(item.partition_key)
+            if len(calls) == 1:
+                return False
+            if item.partition_key == "other":
+                progressed.set()
+            else:
+                dirty = False
+                saved.set()
+            return True
+
+    supervisor = RuntimeWorkSupervisor(retry_wait=wait, monotonic=lambda: 0.0)
+    token = supervisor.register(lane, Handler())
+    before = read_stats_snapshot()["runtime_work"].get(lane.value, {}).get("skipped_backoff", 0)
+    await supervisor.activate()
+    try:
+        reg = supervisor._registrations[lane]
+        async def drained():
+            while len(scans) < 2 or reg.scan_started_at is not None or reg.event.is_set():
+                await asyncio.sleep(0.001)
+        await asyncio.wait_for(drained(), 2)
+        if other:
+            await asyncio.wait_for(progressed.wait(), 1)
+        assert dirty and len(scans) == 2 and "watch" in reg.backoff_deadlines
+        stats = read_stats_snapshot()["runtime_work"][lane.value]
+        assert stats["skipped_backoff"] == before + 1
+        assert stats["occupied_placeholders"] >= 1 and stats["backoffs"] >= 1
+        if replace_generation:
+            await supervisor.unregister(token)
+            assert supervisor.register(lane, Handler()) != token
+            assert not reg.live and not reg.workers
+        expiry.set()
+        await asyncio.wait_for(saved.wait(), 2)
+        assert not dirty and calls.count("watch") == 2
+    finally:
+        await supervisor.stop()
+
+
+@pytest.mark.anyio
+async def test_deferred_release_during_scan_rewinds_once():
+    lane = RuntimeWorkLane.WATCH_DEFINITIONS
+    supervisor = RuntimeWorkSupervisor()
+    entered, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    scanning, resume = threading.Event(), threading.Event()
+    calls = []
+
+    class Handler:
+        def scan(self, *, occupied, **kwargs):
+            if occupied:
+                scanning.set()
+                assert resume.wait(3)
+            return [RuntimeWorkItem("watch", None, rearm_after_process=False,
+                                    defer_until_partition_release=bool(occupied))], False
+
+        async def process(self, item):
+            calls.append(item)
+            if len(calls) == 1:
+                entered.set()
+                await release.wait()
+            else:
+                done.set()
+            return True
+
+    supervisor.register(lane, Handler())
+    await supervisor.activate()
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        supervisor.notify(lane)
+        assert await asyncio.to_thread(scanning.wait, 2)
+        worker = supervisor._registrations[lane].workers["watch"]
+        release.set()
+        await asyncio.wait_for(worker, 1)
+        resume.set()
+        await asyncio.wait_for(done.wait(), 2)
+        assert len(calls) == 2 and not any(i.defer_until_partition_release for i in calls)
+    finally:
+        resume.set()
+        await supervisor.stop()
+
+
 @dataclass
 class _Handler(RuntimeWorkHandler):
     items: list[RuntimeWorkItem]

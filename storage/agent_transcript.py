@@ -83,6 +83,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now_iso_z
+from core.read_attribution import track_read_op
 from core.agent_core.harness.fork import ForkPointError, fork_point, latest_cut
 from core.agent_core.harness.projection import open_tool_calls
 from core.agent_core.harness.runtime import RunTranscript
@@ -541,7 +542,9 @@ class SQLiteTranscriptStore:
             # A call instance is settled once, whoever writes (a run, T2 at resume, a
             # recovery pass): checked under the writer lock, so a racing second writer
             # gets the first result back instead of a duplicate.
-            settled = _settled_result(conn, session_id, message.tool_call_id)
+            with track_read_op("transcript_tool_settle") as span:
+                settled = _settled_result(conn, session_id, message.tool_call_id)
+                span.rows = int(settled is not None)
             if settled is not None:
                 return settled
             entry = self._append_event(conn, session_id, "tool_result", payload, message, agent_name, turn_id)
