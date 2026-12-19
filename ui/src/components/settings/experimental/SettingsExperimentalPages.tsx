@@ -9,6 +9,7 @@ import { useTranslation } from 'react-i18next';
 import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, Monitor, TriangleAlert } from 'lucide-react';
 import clsx from 'clsx';
 
+import type { TranslationKey } from '@/i18n/types';
 import { useAppLaunch } from '@/apps/useAppLaunch';
 import { FilesApiError, fileBrowserErrorMessage, fileMeta, joinPath } from '@/lib/filesApi';
 import { Badge } from '@/components/ui/badge';
@@ -286,11 +287,38 @@ function useContextRewriteSetting(owner: boolean) {
 
 const DESKTOP_CONTROL_SETTING = '/api/settings/experimental/computer-use-desktop';
 
+type DesktopControlSetting = {
+  supported: boolean;
+  available: boolean;
+  enabled: boolean | null;
+  reason: string | null;
+};
+
+const DESKTOP_CONTROL_AVAILABILITY_KEYS: Record<string, TranslationKey> = {
+  desktop_runtime_unavailable: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
+  desktop_profile_unavailable: 'settings.experimental.desktopControl.availability.desktopProfileUnavailable',
+  controller_unavailable: 'settings.experimental.desktopControl.availability.controllerUnavailable',
+  accessibility: 'settings.experimental.desktopControl.availability.accessibility',
+  screen_recording: 'settings.experimental.desktopControl.availability.screenRecording',
+  permission_required: 'settings.experimental.desktopControl.availability.permissionRequired',
+};
+
+function parseDesktopControlSetting(payload: unknown): DesktopControlSetting {
+  const value = payload as Partial<DesktopControlSetting> | null;
+  return {
+    supported: value?.supported === true,
+    available: value?.available !== false,
+    enabled: typeof value?.enabled === 'boolean' ? value.enabled : null,
+    reason: typeof value?.reason === 'string' ? value.reason : null,
+  };
+}
+
 function DesktopControlExperimentRow() {
   const { t } = useTranslation();
-  const [setting, setSetting] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  const [setting, setSetting] = useState<DesktopControlSetting | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const savingRef = useRef(false);
 
@@ -299,9 +327,14 @@ function DesktopControlExperimentRow() {
     void (async () => {
       try {
         const response = await apiFetch(DESKTOP_CONTROL_SETTING, { signal: controller.signal });
-        if (response.ok && !controller.signal.aborted) setSetting(await response.json());
+        if (!response.ok) throw new Error('Desktop control settings could not be loaded');
+        if (!controller.signal.aborted) {
+          setSetting(parseDesktopControlSetting(await response.json()));
+          setLoadFailed(false);
+          setFailed(false);
+        }
       } catch {
-        // Other settings remain available when this desktop is unreachable.
+        if (!controller.signal.aborted) setLoadFailed(true);
       }
     })();
     return () => controller.abort();
@@ -319,7 +352,7 @@ function DesktopControlExperimentRow() {
         body: JSON.stringify({ enabled: nextEnabled }),
       });
       if (!response.ok) throw new Error('Desktop control settings update rejected');
-      setSetting(await response.json());
+      setSetting(parseDesktopControlSetting(await response.json()));
       return true;
     } catch {
       setFailed(true);
@@ -331,6 +364,13 @@ function DesktopControlExperimentRow() {
   }
 
   if (!setting?.supported) return null;
+  const enabled = setting.enabled === true;
+  const availabilityKey: TranslationKey | null = setting.reason
+    ? DESKTOP_CONTROL_AVAILABILITY_KEYS[setting.reason]
+      ?? 'settings.experimental.desktopControl.availability.unavailable'
+    : null;
+  const unavailable = !setting.available;
+  const toggleDisabled = saving || setting.enabled === null || (unavailable && !enabled);
   return (
     <>
       <div
@@ -343,14 +383,18 @@ function DesktopControlExperimentRow() {
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
           <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
+          {availabilityKey && unavailable && (
+            <span role="status" className="text-[12px] leading-relaxed text-muted">{t(availabilityKey)}</span>
+          )}
+          {loadFailed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.loadFailed')}</span>}
           {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.saveFailed')}</span>}
         </span>
         <ToggleSwitch
-          enabled={setting.enabled}
-          disabled={saving}
+          enabled={enabled}
+          disabled={toggleDisabled}
           label={t('settings.experimental.desktopControl.title')}
           onClick={() => {
-            const nextEnabled = !setting.enabled;
+            const nextEnabled = !enabled;
             if (nextEnabled) setConfirmOpen(true);
             else void save(false);
           }}

@@ -238,6 +238,7 @@ def test_script_manager_enforces_one_total_deadline() -> None:
 
 def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_binding() -> None:
     from core.computer_cli import COMPUTER_CLI_TOOLS, COMPUTER_SHARED_TOOLS
+    from core.computer_desktop import DESKTOP_TOOLS
 
     cli_only = set(COMPUTER_CLI_TOOLS.values()) - set(COMPUTER_SHARED_TOOLS.values())
     assert {"get_session_state", "set_agent_cursor_theme"} <= cli_only
@@ -263,6 +264,10 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
                 with pytest.raises(ComputerScriptSessionError) as refusal:
                     manager.prepare_tool_request(token, tool, {})
                 assert refusal.value.code == "invalid_computer_script_tool", tool
+            for tool in sorted(DESKTOP_TOOLS):
+                with pytest.raises(ComputerScriptSessionError) as refusal:
+                    manager.prepare_tool_request(token, tool, {})
+                assert refusal.value.code == "desktop_owner_required", tool
             assert manager.prepare_tool_request(token, "list_apps", {}) == (
                 "ses-script", {"session": "ses-script"}, False,
             )

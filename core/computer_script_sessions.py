@@ -13,6 +13,7 @@ import secrets
 from typing import TYPE_CHECKING, Any, Callable
 
 from core.computer_cli import COMPUTER_SHARED_TOOLS
+from core.computer_desktop import DESKTOP_TOOLS
 
 if TYPE_CHECKING:
     from core.session_turns import SessionTurnManager, Turn
@@ -157,6 +158,8 @@ class ComputerScriptSessionManager:
                 "invalid_computer_script_tool",
                 status_code=400,
             )
+        if tool in DESKTOP_TOOLS and not binding.desktop_owner:
+            raise ComputerScriptSessionError("desktop_owner_required")
         if "session" in arguments:
             raise ComputerScriptSessionError(
                 "session_argument_forbidden",

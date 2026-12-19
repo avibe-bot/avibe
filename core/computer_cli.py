@@ -455,6 +455,38 @@ def write_desktop_screenshots(
     return paths
 
 
+def redact_desktop_image_data(
+    result: dict[str, Any],
+    screenshot_paths: Mapping[str, str],
+) -> None:
+    """Keep CLI JSON useful without echoing full desktop PNGs as base64."""
+
+    structured = result.get("structuredContent")
+    displays = structured.get("displays") if isinstance(structured, dict) else None
+    content = result.get("content")
+    if not isinstance(displays, list) or not isinstance(content, list):
+        return
+
+    redacted: list[Any] = []
+    image_index = 0
+    for item in content:
+        if not isinstance(item, dict) or item.get("type") != "image":
+            redacted.append(item)
+            continue
+        display = displays[image_index] if image_index < len(displays) else None
+        display_id = display.get("id") if isinstance(display, dict) else None
+        replacement = {
+            key: value for key, value in item.items() if key != "data"
+        }
+        if type(display_id) is int:
+            replacement["display_id"] = display_id
+            if (path := screenshot_paths.get(str(display_id))) is not None:
+                replacement["path"] = path
+        redacted.append(replacement)
+        image_index += 1
+    result["content"] = redacted
+
+
 def _render_accessibility(
     payload: Mapping[str, Any],
     translate: Callable[..., str],

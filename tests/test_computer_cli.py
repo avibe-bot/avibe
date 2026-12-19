@@ -23,6 +23,7 @@ from core.computer_cli import (
     build_driver_arguments,
     format_human_result,
     prepare_arguments_for_output,
+    redact_desktop_image_data,
     tool_for_command,
     translate_computer_error,
     write_screenshot,
@@ -104,6 +105,11 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         parser.parse_args(["computer", "click", "--session-id", "manual"])
     with pytest.raises(SystemExit):
         parser.parse_args(["computer", "quit"])
+
+
+def test_desktop_cli_commands_keep_the_owner_floor() -> None:
+    assert cli._CLI_COMMAND_FLOORS[("computer", "observe", "desktop")] == "owner"
+    assert cli._CLI_COMMAND_FLOORS[("computer", "desktop-input")] == "owner"
 
 
 def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> None:
@@ -276,6 +282,40 @@ def test_screenshot_outputs_write_both_file_and_embedded_images(tmp_path: Path) 
     assert zoom_target.read_bytes() == b"png-bytes"
 
 
+def test_desktop_json_output_replaces_png_base64_with_auditable_paths() -> None:
+    result = {
+        "structuredContent": {
+            "displays": [{"id": 1}, {"id": 2}],
+        },
+        "content": [
+            {"type": "image", "data": "first", "mimeType": "image/png"},
+            {"type": "image", "data": "second", "mimeType": "image/png"},
+            {"type": "text", "text": "desktop snapshot"},
+        ],
+    }
+
+    redact_desktop_image_data(
+        result,
+        {"1": "/tmp/capture/display-1.png", "2": "/tmp/capture/display-2.png"},
+    )
+
+    assert result["content"] == [
+        {
+            "type": "image",
+            "mimeType": "image/png",
+            "display_id": 1,
+            "path": "/tmp/capture/display-1.png",
+        },
+        {
+            "type": "image",
+            "mimeType": "image/png",
+            "display_id": 2,
+            "path": "/tmp/capture/display-2.png",
+        },
+        {"type": "text", "text": "desktop snapshot"},
+    ]
+
+
 def test_cmd_computer_binds_the_caller_session_and_prints_structured_result(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
@@ -308,6 +348,43 @@ def test_cmd_computer_binds_the_caller_session_and_prints_structured_result(
     assert payload["session_id"] == "ses-cli"
     assert payload["result"]["structuredContent"]["apps"][0]["name"] == "Fixture"
     assert payload["result"]["content"][0]["type"] == "text"
+
+
+def test_cmd_computer_desktop_output_json_does_not_echo_png_base64(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses-cli")
+    encoded = base64.b64encode(b"png-bytes").decode("ascii")
+
+    def fake_computer_use_sync(**_kwargs):
+        return {
+            "status_code": 200,
+            "body": {
+                "ok": True,
+                "tool": "get_avibe_desktop_state",
+                "session_id": "ses-cli",
+                "result": {
+                    "isError": False,
+                    "structuredContent": {"displays": [{"id": 1}]},
+                    "content": [{"type": "image", "data": encoded, "mimeType": "image/png"}],
+                },
+            },
+        }
+
+    with patch("vibe.internal_client.computer_use_sync", fake_computer_use_sync):
+        args = cli.build_parser().parse_args(
+            ["computer", "observe", "desktop", "--output", str(tmp_path), "--json"]
+        )
+        assert cli.cmd_computer(args) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    image = payload["result"]["content"][0]
+    assert "data" not in image
+    assert image["path"] == str((tmp_path / "display-1.png").resolve())
+    assert payload["screenshot_paths"] == {"1": str((tmp_path / "display-1.png").resolve())}
+    assert (tmp_path / "display-1.png").read_bytes() == b"png-bytes"
 
 
 def test_cmd_computer_run_passes_string_arguments_and_prints_json(

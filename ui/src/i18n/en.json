@@ -3690,7 +3690,17 @@
         "confirmTitle": "Allow Agent to control the entire desktop?",
         "confirmDescription": "When enabled, the Agent can see all your displays (screenshots are sent to the model currently in use), click, type, and drag by screen position, and move your mouse. You can turn it off here at any time.",
         "confirmAction": "Enable",
-        "saveFailed": "Could not save the desktop control setting. Try again."
+        "saveFailed": "Could not save the desktop control setting. Try again.",
+        "loadFailed": "Could not read the desktop control setting. Try again.",
+        "availability": {
+          "desktopRuntimeUnavailable": "Avibe Desktop is not running. Open it to enable full desktop control.",
+          "desktopProfileUnavailable": "This Avibe Desktop does not provide full desktop control. Update or reopen Avibe Desktop.",
+          "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
+          "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
+          "screenRecording": "Screen Recording permission is missing. Allow Avibe in System Settings, then return here.",
+          "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
+          "unavailable": "Full desktop control is temporarily unavailable."
+        }
       },
       "restorePoints": {
         "title": "Restore points",

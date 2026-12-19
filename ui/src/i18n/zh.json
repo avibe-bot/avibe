@@ -3688,7 +3688,17 @@
         "confirmTitle": "允许 Agent 操作整个桌面？",
         "confirmDescription": "开启后，Agent 能看到你所有显示器上的画面（截图会发给当前使用的模型），并能按屏幕位置点击、输入和拖拽，会移动你的鼠标。可随时在这里关闭。",
         "confirmAction": "开启",
-        "saveFailed": "无法保存桌面操作设置，请重试。"
+        "saveFailed": "无法保存桌面操作设置，请重试。",
+        "loadFailed": "无法读取桌面操作设置，请重试。",
+        "availability": {
+          "desktopRuntimeUnavailable": "Avibe Desktop 当前没有运行。打开它后才能启用整个桌面操作。",
+          "desktopProfileUnavailable": "当前 Avibe Desktop 不提供整个桌面操作。请更新或重新打开 Avibe Desktop。",
+          "controllerUnavailable": "Avibe 服务当前没有响应，恢复后才能启用整个桌面操作。",
+          "accessibility": "缺少辅助功能权限。请在系统设置中允许 Avibe，然后回到这里。",
+          "screenRecording": "缺少屏幕录制权限。请在系统设置中允许 Avibe，然后回到这里。",
+          "permissionRequired": "缺少 macOS 权限。请在系统设置中允许 Avibe，然后回到这里。",
+          "unavailable": "整个桌面操作暂时不可用。"
+        }
       },
       "subtitle": "这些功能还在试用，可能随版本调整。",
       "loadFailed": "读取信息茧房失败，请重试。",

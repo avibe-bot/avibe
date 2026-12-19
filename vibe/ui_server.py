@@ -219,18 +219,71 @@ def _desktop_computer_use_supported() -> bool:
 
 
 async def _desktop_control_setting_supported() -> bool:
-    """Require both a live shell and the Controller's desktop tool profile."""
+    """Compatibility predicate for callers that only need a boolean."""
 
+    availability = await _desktop_control_setting_availability()
+    return bool(availability["available"])
+
+
+async def _desktop_control_setting_availability() -> dict[str, Any]:
+    """Describe whether the full-desktop switch can be enabled on this host."""
+
+    if _desktop_host_platform() != "macos":
+        return {
+            "supported": False,
+            "available": False,
+            "reason": "unsupported_host",
+        }
     if not await asyncio.to_thread(_desktop_computer_use_supported):
-        return False
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "desktop_runtime_unavailable",
+        }
+
     from vibe import internal_client
     from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
 
     try:
         capabilities = await internal_client.desktop_capabilities()
     except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
-        return False
-    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "controller_unavailable",
+        }
+    if capabilities.get("computer_use_desktop_profile") != COMPUTER_USE_DESKTOP_PROFILE:
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "desktop_profile_unavailable",
+        }
+
+    # A live shell can still be waiting for the two macOS grants that make
+    # desktop observation safe. Keep the row visible so the user can see the
+    # reason, but do not allow the switch to be enabled until the grants exist.
+    from core.computer_use import effective_computer_use_status
+
+    status = await asyncio.to_thread(effective_computer_use_status)
+    if status.status == "needs_permission":
+        return {
+            "supported": True,
+            "available": False,
+            "reason": status.reason or "permission_required",
+        }
+    if status.status != "ready" and not (
+        status.status == "off" and status.reason == "never_enabled"
+    ):
+        return {
+            "supported": True,
+            "available": False,
+            "reason": status.reason or "desktop_runtime_unavailable",
+        }
+    return {
+        "supported": True,
+        "available": True,
+        "reason": None,
+    }
 
 
 class _ShowEventDispatchOutcome(str, Enum):
@@ -5821,17 +5874,23 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.is_instance_owner:
             return jsonify({"ok": False, "code": "not_owner"}), 403
-        supported = _desktop_host_platform() == "macos" and await _desktop_control_setting_supported()
-        if request.method == "GET":
-            if not supported:
-                return jsonify({"supported": False, "enabled": False})
+        availability = await _desktop_control_setting_availability()
+        try:
             config = await asyncio.to_thread(V2Config.load)
-            return jsonify({"supported": True, "enabled": config.runtime.computer_use_desktop_enabled})
-        if not supported:
-            return jsonify({"ok": False, "code": "desktop_control_unavailable"}), 409
+            enabled = config.runtime.computer_use_desktop_enabled
+        except (OSError, ValueError):
+            enabled = None
+        if request.method == "GET":
+            return jsonify({**availability, "enabled": enabled})
         body = request.json
         if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
             return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        if body["enabled"] and not availability["available"]:
+            return jsonify({
+                "ok": False,
+                "code": "desktop_control_unavailable",
+                "reason": availability["reason"],
+            }), 409
         try:
             config = await asyncio.to_thread(
                 api.save_config,
@@ -5841,7 +5900,10 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
             )
         except (ValueError, OSError):
             return jsonify({"ok": False, "code": "desktop_control_save_failed"}), 409
-        return jsonify({"supported": True, "enabled": config.runtime.computer_use_desktop_enabled})
+        return jsonify({
+            **availability,
+            "enabled": config.runtime.computer_use_desktop_enabled,
+        })
 
     return await _dispatch_native_ui_request(starlette_request, handler)
 

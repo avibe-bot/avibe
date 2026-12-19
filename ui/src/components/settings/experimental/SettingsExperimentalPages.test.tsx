@@ -528,3 +528,44 @@ it('confirms before enabling full desktop control and explains all-display scree
     expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
   ));
 });
+
+it('keeps an enabled switch visible and explains missing screen recording permission', async () => {
+  apiFetch.mockImplementation(async (path: string) => {
+    if (path === '/api/settings/experimental/computer-use-desktop') {
+      return answer({
+        supported: true,
+        available: false,
+        enabled: true,
+        reason: 'screen_recording',
+      });
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+
+  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
+  expect(toggle.getAttribute('aria-checked')).toBe('true');
+  expect((toggle as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.getByText(/Screen Recording permission is missing/)).toBeTruthy();
+});
+
+it('shows Avibe Desktop runtime unavailability and prevents enabling it', async () => {
+  apiFetch.mockImplementation(async (path: string) => {
+    if (path === '/api/settings/experimental/computer-use-desktop') {
+      return answer({
+        supported: true,
+        available: false,
+        enabled: false,
+        reason: 'desktop_runtime_unavailable',
+      });
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+
+  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
+  expect((toggle as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText(/Avibe Desktop is not running/)).toBeTruthy();
+});

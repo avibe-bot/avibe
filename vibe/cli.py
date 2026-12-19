@@ -915,6 +915,7 @@ def cmd_computer(args) -> int:
         tool_for_command,
         write_screenshot,
         write_desktop_screenshots,
+        redact_desktop_image_data,
     )
     from vibe.internal_client import (
         InternalServerTimeout,
@@ -1054,6 +1055,8 @@ def cmd_computer(args) -> int:
         body["screenshot_path"] = screenshot_path
     if desktop_paths:
         body["screenshot_paths"] = desktop_paths
+        if args.json:
+            redact_desktop_image_data(result, desktop_paths)
     if args.json:
         print(json.dumps(body, ensure_ascii=False, sort_keys=True))
     else:
