@@ -277,7 +277,7 @@ def issue_link(viewer, instance, data, *, open_source=None):
             return issued
 
 
-def redeem_link(data, prior, *, open_source=None):
+def redeem_link(data, prior, *, open_source=None, direct_ingress: bool = False):
     _enabled()
     if 'device_kind' in data:
         from core.browser_tab_holds import BROWSER_DEVICE_KIND
@@ -300,9 +300,9 @@ def redeem_link(data, prior, *, open_source=None):
     if adoption:
         from core.handlers.device_health_transaction import live_writer
         with live_writer(open_source=open_source) as w:
-            return w.adopt(data['code'], data['credential'], prior)
+            return w.adopt(data['code'], data['credential'], prior, direct_ingress=direct_ingress)
     with _live_transaction() as (db, owner, now, _):
-        return registry.redeem(db, owner, data['code'], data['credential'], prior, now)
+        return registry.redeem(db, owner, data['code'], data['credential'], prior, now, direct_ingress=direct_ingress)
 
 
 def _existing_store():

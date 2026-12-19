@@ -135,6 +135,51 @@ def test_device_link_kind_extension_preserves_released_iphone_rows(tmp_path: Pat
             "SELECT count(*) FROM sqlite_schema "
             "WHERE type = 'table' AND name = 'device_channel_link_kinds'"
         ).fetchone() == (0,)
+
+
+def test_device_secure_issuance_preserves_the_predecessor_registry_contract(tmp_path: Path) -> None:
+    predecessor = "20261218_0123"
+    revision = "20261219_0124"
+    db_path = _seed_revision(tmp_path / "vibe.sqlite", predecessor)
+    prior_rows = [
+        ("adoptable", "legacy-health-id", None, "adoptable"),
+        ("adoption_spent", None, None, "adoption_spent"),
+        ("closed", None, "closed-code", "closed"),
+        ("installed", None, "used-code", "installed"),
+        ("open", None, "pending-code", "open"),
+        ("retired", None, None, "retired"),
+    ]
+    read_as_predecessor = (
+        "SELECT digest, adoption_id, admission_hash, state FROM device_channel_digests ORDER BY digest"
+    )
+    write_as_predecessor = "INSERT INTO device_channel_digests (digest, adoption_id, admission_hash, state) VALUES (?, ?, ?, ?)"
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(write_as_predecessor, prior_rows)
+
+    cfg = migrations.alembic_config(db_path)
+    command.upgrade(cfg, revision)
+    old_writer_row = ("replacement", None, "replacement-code", "installed")
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(read_as_predecessor).fetchall() == prior_rows
+        assert conn.execute(
+            "SELECT secure_issued_at FROM device_channel_digests ORDER BY digest"
+        ).fetchall() == [(None,)] * len(prior_rows)
+        conn.execute("UPDATE device_channel_digests SET secure_issued_at = 100 WHERE digest = 'installed'")
+        conn.execute("UPDATE device_channel_digests SET state = 'retired' WHERE digest = 'installed'")
+        conn.execute(write_as_predecessor, old_writer_row)
+        assert conn.execute(
+            "SELECT secure_issued_at FROM device_channel_digests WHERE digest = 'replacement'"
+        ).fetchone() == (None,)
+        prior_view = conn.execute(read_as_predecessor).fetchall()
+
+    command.downgrade(cfg, predecessor)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(read_as_predecessor).fetchall() == prior_view
+        assert {row[1] for row in conn.execute("PRAGMA table_info(device_channel_digests)")} == {
+            "digest", "adoption_id", "admission_hash", "state",
+        }
+
+
 MESSAGE_PARTIAL_INDEX_PREDICATES = {
     "ix_messages_inbox_activity": (
         "session_id is not null and type in "

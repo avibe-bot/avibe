@@ -1609,6 +1609,7 @@ device_channel_digests = Table(
     "device_channel_digests", metadata,
     Column("digest", String, primary_key=True), Column("adoption_id", String, unique=True),
     Column("admission_hash", String, unique=True), Column("state", String, nullable=False),
+    Column("secure_issued_at", Integer),
 )
 
 device_channel_codes = Table(

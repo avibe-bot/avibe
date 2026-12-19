@@ -277,7 +277,7 @@ class _HealthWriter:
         self.published = self.consumed_consent = True
         return {'grant_id':grant.id}
 
-    def adopt(self, code, candidate, old_token):
+    def adopt(self, code, candidate, old_token, *, direct_ingress: bool = False):
         record, candidate_digest = registry.precheck_redeem(self.reg,code,candidate,old_token,self.now,adoption=True)
         check_issued(record, self.now)
         src = self._source()
@@ -286,7 +286,9 @@ class _HealthWriter:
                 record['subject'],record['device_id'],registry.digest(old_token))):
             raise MobileError('device_unauthorized', 401)
         old = sources.legacy_device(self.reg,self.private,self.owner,src.legacy,self.now,source=self.paired_source)
-        result = registry._install_link(self.reg,self.owner,record,candidate_digest,int(self.now))
+        result = registry._install_link(
+            self.reg, self.owner, record, candidate_digest, int(self.now), direct_ingress=direct_ingress,
+        )
         link = self._native(candidate)
         grant = sources.new_grant(self.owner,link,old['id'])
         data.touch_source(self.private,grant,self.now,source=self.paired_source)  # actual legacy credential, not a service-side observation

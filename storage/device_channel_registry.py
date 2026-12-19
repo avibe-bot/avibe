@@ -502,14 +502,15 @@ def precheck_redeem(conn, code_value, candidate, prior, now, *, adoption=False,
     return code, candidate_digest
 
 
-def redeem(conn, owner, code_value, candidate, prior, now, *, device_kind='iphone_app', digest_only=False):
+def redeem(conn, owner, code_value, candidate, prior, now, *, device_kind='iphone_app', digest_only=False,
+           direct_ingress: bool = False):
     code, candidate_digest = precheck_redeem(
         conn, code_value, candidate, prior, now, device_kind=device_kind, digest_only=digest_only,
     )
-    return _install_link(conn, owner, code, candidate_digest, now, device_kind=device_kind)
+    return _install_link(conn, owner, code, candidate_digest, now, device_kind=device_kind, direct_ingress=direct_ingress)
 
 
-def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='iphone_app'):
+def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='iphone_app', direct_ingress: bool = False):
     require_pairing(code, owner)
     subject = code['subject']
     installation = issuer(
@@ -534,14 +535,18 @@ def _install_link(conn, owner, code, candidate_digest, now, *, device_kind='ipho
     active = old is not None
     if active:
         require_pairing(old, owner)
-    epoch = _persist_link(conn, owner, subject, installation, candidate_digest, now, device_kind, old)
+    epoch = _persist_link(
+        conn, owner, subject, installation, candidate_digest, now, device_kind, old,
+        secure_issued_at=now if direct_ingress else None,
+    )
     from storage.device_legacy_attach import bind_first_link
     bind_first_link(conn, owner, installation, epoch, now)
     _consume(conn, code)
     return {'device_id': installation['device_id'], 'instance_id': owner.instance, 'link_epoch': epoch, 'device_channel': 1}
 
 
-def _persist_link(conn, owner, subject, installation, candidate_digest, now, device_kind, old):
+def _persist_link(conn, owner, subject, installation, candidate_digest, now, device_kind, old,
+                  *, secure_issued_at: int | None = None):
     key = scoped(links, owner, installation['device_id'], link_subject=subject)
     active = old is not None
     epoch = old['epoch'] if active else secrets.token_hex(16)
@@ -566,7 +571,12 @@ def _persist_link(conn, owner, subject, installation, candidate_digest, now, dev
             index_elements=['binding', 'subject', 'device_id'],
             set_={'link_epoch': epoch, 'device_kind': device_kind},
         ))
-    conn.execute(digests.update().where(digests.c.digest == candidate_digest).values(state='installed'))
+    # Each candidate is a fresh reservation. Omitting the stamp leaves it null
+    # even when the outgoing credential had one or an older binary rotates it.
+    install_digest = digests.update().where(digests.c.digest == candidate_digest).values(state='installed')
+    if secure_issued_at is not None:
+        install_digest = install_digest.values(secure_issued_at=secure_issued_at)
+    conn.execute(install_digest)
     if active:
         conn.execute(digests.update().where(digests.c.digest == old['credential_hash']).values(state='retired'))
     return epoch
@@ -575,7 +585,9 @@ def _persist_link(conn, owner, subject, installation, candidate_digest, now, dev
 def close_admission(conn, credential, now, *, code=None):
     """Do not ACK just because a candidate hasn't redeemed yet. Serialize closure with installation."""
     key = digest(credential)
-    record = conn.execute(select(digests).where(digests.c.digest == key)).mappings().first()
+    record = conn.execute(select(digests.c.adoption_id, digests.c.admission_hash, digests.c.state).where(
+        digests.c.digest == key,
+    )).mappings().first()
     admission_hash = digest(code) if code is not None else None
     if admission_hash is not None:
         if not record or record['adoption_id'] or record['admission_hash'] != admission_hash:
