@@ -112,7 +112,7 @@ it.each([
 
   await page('en');
   fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('Only the instance owner can change full desktop control.');
+  expect((await screen.findByRole('alert')).textContent).toContain('signed in with their own account');
   expect((screen.getByRole('switch') as HTMLButtonElement).disabled).toBe(true);
 });
 

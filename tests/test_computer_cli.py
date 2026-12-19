@@ -108,9 +108,18 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         parser.parse_args(["computer", "quit"])
 
 
-def test_desktop_cli_commands_keep_the_owner_floor() -> None:
-    assert cli._CLI_COMMAND_FLOORS[("computer", "observe", "desktop")] == "owner"
-    assert cli._CLI_COMMAND_FLOORS[("computer", "desktop-input")] == "owner"
+@pytest.mark.parametrize("command", [("observe", "desktop"), ("desktop-input",)])
+def test_desktop_cli_commands_follow_the_computer_use_member_floor(command) -> None:
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["computer", *command])
+    with invocation_authority(AuthorizationContext(instance_role="member", is_remote=True)):
+        cli._require_command_admission(parser, args)
+    with invocation_authority(AuthorizationContext(instance_role="viewer", is_remote=True)):
+        with pytest.raises(SystemExit) as denied:
+            cli._require_command_admission(parser, args)
+        assert denied.value.code == 1
 
 
 def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> None:

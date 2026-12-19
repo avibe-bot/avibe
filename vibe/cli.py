@@ -18731,9 +18731,9 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("computer", "observe", "windows"): "member",
     ("computer", "observe", "window"): "member",
     ("computer", "observe", "session"): "member",
-    # Desktop-wide commands retain the unclassified command's Owner floor.
-    ("computer", "observe", "desktop"): "owner",
-    ("computer", "desktop-input"): "owner",
+    # Desktop mode also requires the instance switch at Controller dispatch.
+    ("computer", "observe", "desktop"): "member",
+    ("computer", "desktop-input"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",

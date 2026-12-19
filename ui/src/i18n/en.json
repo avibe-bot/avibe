@@ -1012,7 +1012,7 @@
         "description": "When on, the Agent can see and control the whole desktop, not just one window. Screenshots are sent to your model provider.",
         "saveFailed": "Could not save the full desktop control setting. Try again.",
         "loadFailed": "Could not read the desktop control setting. Try again.",
-        "ownerOnly": "Only the instance owner can change full desktop control.",
+        "ownerOnly": "Only the instance owner, signed in with their own account, can change full desktop control.",
         "invalidPayload": "The full desktop control request was invalid. Reload the page and try again.",
         "availability": {
           "desktopRuntimeUnavailable": "Avibe Desktop is not running. Open it to enable full desktop control.",

@@ -1012,7 +1012,7 @@
         "description": "开启后，Agent 能看到并操作整个桌面，不限于单个窗口。截图会发给你的模型服务商。",
         "saveFailed": "无法保存整个桌面操作设置，请重试。",
         "loadFailed": "无法读取桌面操作设置，请重试。",
-        "ownerOnly": "只有实例所有者可以修改整个桌面操作设置。",
+        "ownerOnly": "只有实例所有者用本人账号登录后，才能修改整个桌面操作设置。",
         "invalidPayload": "整个桌面操作请求无效。请重新加载页面后再试。",
         "availability": {
           "desktopRuntimeUnavailable": "Avibe Desktop 当前没有运行。打开它后才能启用整个桌面操作。",

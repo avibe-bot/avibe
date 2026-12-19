@@ -142,8 +142,8 @@ chat participant and scheduled runs. The Agent can observe all displays
 (screenshots go to the model provider), move the real pointer, click by screen
 position, and type or press keys in the verified focused window. System
 permission prompts, passwords and Vault approvals stay with the user.
-Avibe, Show and System Settings remain excluded where the driver cannot
-verify a safe surface. Full desktop control does not support dragging. You can drag
+Avibe, Show and System Settings are excluded from full desktop control.
+Full desktop control does not support dragging. You can drag
 manually, or the Agent can use window-scoped Computer Use when both ends are
 in one authorized window. You can turn full desktop control off at any time.
 The switch prevents accidental activation and unauthorized changes via Avibe's
