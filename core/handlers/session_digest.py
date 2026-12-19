@@ -10,7 +10,7 @@ from core.agent_core.agent.side_question import Guards, Rejected, ask
 from core.handlers.request_preview import require_ipc_role, require_preview_owner
 from core.services.digest_question import COPY, question
 from core.services.who import Roster
-from modules.agents.vibey.side_question import SentRequests, SideTransport
+from modules.agents.vibey.side_question import SentRequests, SideTransport, TooLarge
 from storage import agent_transcript, carry_projection, session_digest as store
 from storage.workbench_sessions_service import get_active_session
 from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
@@ -126,7 +126,12 @@ class Digests:
             return refusal
         prefix = self.sent.latest.get(sid) if self.sent else None
         if not prefix:
-            return _reply('no_request', sid)
+            miss = self.sent.misses.get(sid) if self.sent else None
+            if isinstance(miss, TooLarge):
+                reply = _reply('too_large', sid, size_mb=math.ceil(miss.size_bytes / 1024**2),
+                               cap_mb=miss.cap_bytes // 1024**2)
+                return dict(reply, size_bytes=miss.size_bytes, cap_bytes=miss.cap_bytes)
+            return _reply(miss or 'no_request', sid)
         task = asyncio.create_task(self._run(sid, prefix, previous, caller, authority, self.sent))
         self.tasks[sid] = task
         task.add_done_callback(lambda _: self.tasks.pop(sid, None))

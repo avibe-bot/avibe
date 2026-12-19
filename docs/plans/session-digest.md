@@ -18,6 +18,8 @@ The reusable primitive takes question text, a validator, a refusal and independe
 
 The cut is the last confirmed conversation **input**, not the last settled step. It may not yet include the latest reply or tool result. Append one user message containing the question and the previous status as dated context. Use the immutable rendered request, including hosted declarations and cache markers, not the current or pending prompt. Incremental adapters retain the matching logical full body, not a continuation token. A pinned Hub request must still pass current admission on the same account and model. Cache reuse is best effort. No credential or transcript copy on disk: the controller keeps at most 256 latest inputs, 16 MiB each and 64 MiB total. After eviction, disable or restart, wait for a new normal upload. No backfill.
 
+The controller separately keeps the latest capture miss for up to 256 Sessions. Refresh returns `source_changed` for an unverified or mismatched source, `too_large` with `size_bytes` and `cap_bytes` for a verified upload above the limit, or `evicted` after trimming a retained input. No body is kept for a miss. A successful capture, reset or restore clears that Session’s miss; disabling digests or restarting clears all of them. Without a retained input or reason, refresh returns `no_request`. These refusals do not start a cooldown.
+
 ## Read contract
 
 `storage.session_digest.enabled(conn) -> bool`; `read(conn, session_id) -> dict | None`; `read_many(conn, session_ids) -> dict[str, dict]` on a SQLAlchemy Connection. Only request visible Vibey ids. Missing rows mean no attempts. Timestamps are UTC ISO 8601.

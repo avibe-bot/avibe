@@ -332,6 +332,71 @@ async def test_no_upload_or_no_permission_never_opens_a_window(engine):
         assert not store.read_many(conn, ['parent', 'other', 'invisible'])
 
 
+def _capture(service, sid='parent', identity='identity'):
+    ep = ModelEndpoint('anthropic', 'http://local.invalid', 'm', 'unbound', provider='anthropic',
+                       source_id='src_abcdefgh', source_identity=identity, via_hub=True)
+    return service.sent.capture(sid, 'm', ModelRequest(ep, '', (), (), 100), 7, '')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('code,source,identity,detail', [
+    ('too_large', 'src_abcdefgh', 'identity', '17 MB, over the 16 MB'),
+    ('source_changed', None, 'identity', 'model connection'),
+    ('source_changed', 'src_ijklmnop', 'identity', 'model connection'),
+    ('source_changed', 'src_abcdefgh', None, 'model connection'),
+    ('evicted', 'src_abcdefgh', 'identity', 'memory bound'),
+])
+async def test_refresh_explains_discarded_upload_instead_of_reusing_old_input_or_claiming_none_sent(
+    engine, code, source, identity, detail,
+):
+    service = Digests(engine, None)
+    with engine.begin() as conn:
+        store.update_settings(conn, {'enabled': True})
+    await service.initialize()
+    uploaded, measured = _capture(service)
+    await uploaded(b'old', 'src_abcdefgh')
+    if code == 'evicted':
+        for i in range(256):
+            upload, _ = _capture(service, str(i))
+            await upload(b'new', source)
+    else:
+        upload, _ = _capture(service, identity=identity)
+        await upload(b'x' * (16 * 1024**2 + 1) if code == 'too_large' else b'new', source)
+    measured(42)  # Late usage cannot reinstate a discarded prefix.
+    assert 'parent' not in service.sent.latest
+    reply = await service.refresh('parent', None, False, authority=instance_owner_context())
+    assert reply['code'] == code
+    assert reply['ok'] is False and reply['session_id'] == 'parent'
+    assert detail in reply['message'] and reply['message'].splitlines() == [reply['message']]
+    if code == 'too_large':
+        assert (reply['size_bytes'], reply['cap_bytes']) == (16777217, 16777216)
+    else:
+        assert 'size_bytes' not in reply and 'cap_bytes' not in reply
+    with engine.connect() as conn:
+        assert store.read(conn, 'parent') is None
+
+
+@pytest.mark.asyncio
+async def test_capture_reasons_are_bounded_and_cannot_survive_replacement_reset_restore_or_switch_off(engine):
+    service = Digests(engine, None)
+    service.configure(True)
+    upload, _ = _capture(service)
+    await upload(b'bad', None)
+    await upload(b'good', 'src_abcdefgh')
+    assert not service.sent.misses and service.sent.latest['parent'].wire == b'good'
+    for i in range(257):
+        reject, _ = _capture(service, str(i))
+        await reject(b'bad', None)
+    assert len(service.sent.misses) == 256 and '0' not in service.sent.misses
+    assert service.sent.size == 4 and 'parent' in service.sent.latest
+    service.forget('256')  # Both reset and restore use this boundary.
+    assert '256' not in service.sent.misses and '255' in service.sent.misses
+    service.configure(False)
+    service.configure(True)
+    await upload(b'late', None)
+    assert not service.sent.misses and not service.sent.latest
+
+
 @pytest.mark.asyncio
 async def test_controller_rechecks_ipc_role_and_hides_inaccessible_targets_before_backend_or_window(engine):
     # Roster visibility alone never looked at Project or Owner-only Bot access. Neither a
