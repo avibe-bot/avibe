@@ -1058,10 +1058,9 @@ class SessionTurnManager:
             await asyncio.gather(*(entry.done.wait() for entry in entries))
 
     async def _has_active_durable_turn_async(self, session_id: str) -> bool:
-        if not self._durable_schema_available():
-            return False
-
         def _check() -> bool:
+            if not self._durable_schema_available():
+                return False
             with self._sqlite_engine().connect() as conn:
                 return delivery_store.active_turn(conn, session_id) is not None
 
@@ -14550,8 +14549,16 @@ class SessionTurnManager:
             "reason": result.reason,
         }
 
-    async def reset_bot_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+    async def reset_bot_conversation(
+        self, session_id: str, *, notice: str, caller_session_id: str | None = None,
+    ) -> dict[str, Any]:
         """Coalesce overlapping requests without stopping work admitted after their cut."""
+        # Stop would also kill the foreground tool waiting for this receipt.
+        # Refuse before joining or publishing a reset shared with other callers.
+        if caller_session_id == session_id and (
+            self.is_in_flight(session_id) or await self._has_active_durable_turn_async(session_id)
+        ):
+            return {"ok": False, "session_id": session_id, "code": "session_reset_own_turn"}
         writer = self._point_writers.get(session_id)
         if writer is not None:
             try:

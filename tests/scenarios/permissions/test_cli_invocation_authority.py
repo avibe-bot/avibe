@@ -708,6 +708,7 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
     ("role", "argv", "path", "admitted"),
     [
         ("viewer", ["session", "list"], ("session", "list"), True),
+        ("viewer", ["session", "reset", "--session-id", "ses_main", "--yes"], ("session", "reset"), False),
         ("member", ["who", "--bot", "main"], ("who",), True),
         ("viewer", ["who"], ("who",), True),
         ("viewer", ["who", "--session-id", "probe", "--json"], ("who",), True),
@@ -759,11 +760,15 @@ def test_permissions_026_each_namespace_admits_at_its_own_floor(
 ):
     """PERMISSIONS-026: the floor decides admission, and a refusal never dispatches."""
     dispatched: list[tuple[str, ...]] = []
-    monkeypatch.setattr(
-        cli,
-        "_dispatch_parsed_command",
-        lambda parser, args: dispatched.append(path) or sys.exit(0),
-    )
+    # Named mutations reach the service before admission. Observe dispatch there,
+    # not the thin client's handoff to the real in-process control handler.
+    operation = ".".join(path)
+    if operation in cli._SERVICE_COMMANDS:
+        monkeypatch.setitem(
+            cli._SERVICE_COMMANDS, operation, lambda args, invocation: dispatched.append(path) or {"ok": True},
+        )
+    else:
+        monkeypatch.setattr(cli, "_dispatch_parsed_command", lambda parser, args: dispatched.append(path) or sys.exit(0))
 
     exit_code = invoke(argv, caller=_caller_env(role))
 
