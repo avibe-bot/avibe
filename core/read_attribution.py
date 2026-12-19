@@ -1,18 +1,20 @@
-"""Process-local read diagnostics. Only fixed operation names and numbers leave here.
+"""Process-local I/O diagnostics. Only fixed names and numbers leave here.
 
-read_bytes is inclusive: do not sum it. exclusive_read_bytes counts only whole
-spans with no other tracked operation active at any point (including nesting).
-Uninstrumented threads can still contribute to a process delta. Unattributed
-includes startup, overlap, in-flight spans and reads outside any tracked span.
+Legacy read_bytes is inclusive; exclusive_read_bytes counts whole spans that
+never overlapped. The partition instead charges each interval to the *previous*
+active set, including intervals inside unfinished spans. Neither measure can
+separate an uninstrumented thread's I/O from the process delta.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sys
+from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
 from time import monotonic
 from typing import Callable, Iterator
@@ -37,10 +39,21 @@ _OPS = frozenset({
     "controller_job_pruning", "session_runs_list", "session_runs_count", "who_snapshot",
     "recovery_reconcile", "ui_inbox_list", "ui_sessions_list", "ui_messages_tail",
     "ui_turn_summaries", "ui_runs_list", "ui_sse_enrichment", "ui_logs_read",
+    "runtime_work_item", "transcript_tool_settle", "tool_read_file", "prompt_snapshot_load", "wal_checkpoint",
 })
+_LANE_FIELDS = ("scans", "occupied_placeholders", "skipped_backoff", "release_race_rewinds", "immediate_wakes",
+                "timer_wakes", "zero_delay_wakes", "workers_started", "backoffs", "cursor_only")
+_WATCH_FIELDS = ("reload_calls", "actual_reloads", "resident_rows", "lock_wait_ms", "reload", "fence",
+                 "mark_start", "mark_result", "snapshot_persist", "state_flush_retries")
+_LOGICAL_FIELDS = {
+    "tool_read_file": ("consumed_bytes", "eof_tail_bytes"),
+    "prompt_snapshot_load": ("consumed_bytes",),
+    "wal_checkpoint": ("busy", "log_frames", "checkpointed_frames"),
+}
+_Bytes = tuple[int, int]
 
 
-def _process_reader() -> Callable[[], int | None]:
+def _process_reader() -> Callable[[], _Bytes | None]:
     if sys.platform == "darwin":
         import ctypes
 
@@ -51,20 +64,20 @@ def _process_reader() -> Callable[[], int | None]:
         rusage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
         rusage.restype = ctypes.c_int
         # macOS SDK sys/resource.h, rusage_info_v4: 16-byte UUID then 16
-        # uint64s before ri_diskio_bytesread. Reserve the entire V4 output.
+        # uint64s before ri_diskio_bytesread and ri_diskio_byteswritten.
         buffer_type = ctypes.c_uint64 * 37
 
-        def darwin() -> int | None:
+        def darwin() -> _Bytes | None:
             buf = buffer_type()
-            return buf[18] if rusage(os.getpid(), 4, ctypes.byref(buf)) == 0 else None
+            return (buf[18], buf[19]) if rusage(os.getpid(), 4, ctypes.byref(buf)) == 0 else None
 
         return darwin
     if sys.platform.startswith("linux"):
-        def linux() -> int | None:
+        def linux() -> _Bytes | None:
             with open("/proc/self/io", "rb") as stream:
-                for line in stream:
-                    if line.startswith(b"read_bytes:"):
-                        return int(line.partition(b":")[2])
+                fields = dict(line.split() for line in stream)
+            if b"read_bytes:" in fields and b"write_bytes:" in fields:
+                return int(fields[b"read_bytes:"]), int(fields[b"write_bytes:"])
             return None
 
         return linux
@@ -74,50 +87,128 @@ def _process_reader() -> Callable[[], int | None]:
 _reader = _process_reader()
 
 
-def _sample() -> int | None:
+def _sample_io() -> _Bytes | None:
     try:
-        return _reader()
+        value = _reader()
+        return (value, 0) if isinstance(value, int) else value
     except (OSError, ValueError):
         return None
+
+
+def _sample() -> int | None:
+    value = _sample_io()
+    return value[0] if value is not None else None
+
+
+@dataclass
+class _Bucket:
+    read_bytes: int = 0
+    write_bytes: int = 0
+
+
+@dataclass
+class _Partition:
+    watermark: _Bytes | None = None
+    startup: _Bytes = (0, 0)
+    outside: _Bucket = field(default_factory=_Bucket)
+    single: dict[str, _Bucket] = field(default_factory=dict)
+    overlap_same: dict[str, _Bucket] = field(default_factory=dict)
+    overlap_multi: _Bucket = field(default_factory=_Bucket)
+    active: Counter[str] = field(default_factory=Counter)
+
+    def advance(self) -> _Bytes | None:
+        current = _sample_io()
+        if current is None:
+            return None
+        if self.watermark is None:
+            self.startup = self.watermark = current
+            return current
+        before = self.watermark
+        current = max(before[0], current[0]), max(before[1], current[1])
+        if not self.active:
+            bucket = self.outside
+        elif len(self.active) == 1:
+            op, count = next(iter(self.active.items()))
+            group = self.single if count == 1 else self.overlap_same
+            bucket = group.setdefault(op, _Bucket())
+        else:
+            bucket = self.overlap_multi
+        bucket.read_bytes += current[0] - before[0]
+        bucket.write_bytes += current[1] - before[1]
+        self.watermark = current
+        return current
+
+    def snapshot(self) -> dict:
+        return {
+            "outside": vars(self.outside).copy(), "overlap_multi": vars(self.overlap_multi).copy(),
+            "single": {key: vars(value).copy() for key, value in self.single.items()},
+            "overlap_same": {key: vars(value).copy() for key, value in self.overlap_same.items()},
+            "active": dict(self.active), "in_flight": sum(self.active.values()),
+        }
 
 
 _started = monotonic()
 _lock = Lock()
 _stats: dict[str, _Stats] = {}
-_active = 0
+_partition = _Partition()
+_partition.advance()
 _sequence = 0
+_lanes: dict[str, dict[str, int]] = {}
+_watch = dict.fromkeys(_WATCH_FIELDS, 0)
+_logical = {key: dict.fromkeys(fields, 0) for key, fields in _LOGICAL_FIELDS.items()}
+
+
+def count_runtime(lane, key: str) -> None:
+    from core.runtime_work import RuntimeWorkLane
+
+    if type(lane) is RuntimeWorkLane and key in _LANE_FIELDS:
+        with _lock:
+            if lane.value not in _lanes:
+                _lanes[lane.value] = dict.fromkeys(_LANE_FIELDS, 0)
+            _lanes[lane.value][key] += 1
+
+
+def count_watch(key: str, value: float = 1) -> None:
+    if key in _watch and type(value) in (int, float) and value >= 0 and math.isfinite(value):
+        with _lock:
+            _watch[key] += value
 
 
 @dataclass(slots=True)
 class _Span:
     rows: int = 0
+    consumed_bytes: int = 0
+    eof_tail_bytes: int = 0
+    busy: int = 0
+    log_frames: int = 0
+    checkpointed_frames: int = 0
 
 
 @contextmanager
 def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
     """Time one outer operation. Safe across awaits; as a decorator use on sync functions only."""
-    global _active, _sequence
+    global _sequence
     span = _Span(rows)
     if type(op_name) is not str or op_name not in _OPS:
         yield span
         return
-    # Serialize just the boundaries, including each sample. A later entry
-    # changes the sequence even if that entire span finishes before we exit.
     with _lock:
-        before = _sample()
+        before = _partition.advance()
         start = monotonic()
         _sequence += 1
-        ticket = _sequence if not _active else None
-        _active += 1
+        ticket = _sequence if not _partition.active else None
+        _partition.active[op_name] += 1
     try:
         yield span
     finally:
         with _lock:
             end = monotonic()
-            after = _sample()
-            _active -= 1
+            after = _partition.advance()
+            _partition.active[op_name] -= 1
+            if not _partition.active[op_name]:
+                del _partition.active[op_name]
             elapsed = (end - start) * 1000
-            delta = max(0, after - before) if before is not None and after is not None else 0
+            delta = after[0] - before[0] if before is not None and after is not None else 0
             if op_name not in _stats:
                 _stats[op_name] = _Stats()
             stats = _stats[op_name]
@@ -133,20 +224,31 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
             stats.last_at_monotonic = end
             if type(span.rows) is int and span.rows > 0:
                 stats.rows_returned += span.rows
+            for key in _LOGICAL_FIELDS.get(op_name, ()):
+                value = getattr(span, key)
+                if type(value) is int and value > 0:
+                    _logical[op_name][key] += value
 
 
 def read_stats_snapshot() -> dict:
     """Return detached counters. Uptime is since instrumentation loaded, bytes since process start."""
     with _lock:
-        sample = _sample()
+        sample = _partition.advance()
+        reads, writes = _partition.watermark or (0, 0)
         exclusive = sum(op.exclusive_read_bytes for op in _stats.values())
         return {
             "uptime_s": monotonic() - _started,
-            "active_count": _active,
+            "active_count": sum(_partition.active.values()),
             "counter_available": int(sample is not None),
-            "total_process_read_bytes": sample or 0,
-            "unattributed_read_bytes": max(0, (sample or 0) - exclusive),
+            "total_process_read_bytes": reads,
+            "unattributed_read_bytes": max(0, reads - exclusive),
             "operations": {name: vars(op).copy() for name, op in _stats.items()},
+            "total_process_write_bytes": writes,
+            "startup_read_bytes": _partition.startup[0], "startup_write_bytes": _partition.startup[1],
+            "partition": _partition.snapshot(),
+            "runtime_work": {lane: values.copy() for lane, values in _lanes.items()},
+            "watch_store": _watch.copy(),
+            "logical": {op: values.copy() for op, values in _logical.items()},
         }
 
 

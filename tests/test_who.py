@@ -259,8 +259,11 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
         elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
             assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
         elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
-            assert any("SEARCH" in step and "ix_who_messages_legacy" in step for step in plan), (sql, plan)
-            assert not any("SCAN " in step or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
+            seeks = [step for step in plan if "SEARCH messages" in step]
+            assert seeks and all("COVERING INDEX ix_who_messages_legacy" in step for step in seeks), (sql, plan)
+            # Each UNION ALL arm materializes at most one row, never a table scan.
+            assert not any(("SCAN " in step and not step.startswith("SCAN (subquery-"))
+                           or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
         else:
             assert not any(
                 ("SCAN " in step and not step.startswith("SCAN (subquery-")) or "TEMP B-TREE" in step
@@ -499,6 +502,47 @@ def test_snippets_follow_acceptance_and_only_show_transcript_labels(db):
         (json.dumps({"text": "Done\n\nfooter", "result_footer": "footer"}), "reply"),
     )
     assert roster.detail("worker")["last"] == "Done"
+
+
+def test_only_winning_snippets_and_first_harness_provenance_reach_payloads(db):
+    for sid in ("worker", "leader"):
+        session(db, sid)
+    run(db, "parent", "worker", "agent_run", "succeeded", "leader")
+    message(db, "worker", "a", "harness", "never display" * 12000, AT,
+            {"merged_harness_sources": [{"task_execution_id": "parent"}]})
+    message(db, "worker", "b", "harness", "loser" * 40000, AT)
+    message(db, "worker", "c", "user", "loser" * 40000, AT)
+    message(db, "worker", "d", "user", "New [goal](file:///a)", AT)
+    message(db, "worker", "e", "result", "old" * 50000, AT)
+    message(db, "worker", "f", "result", None, AT)
+    db.exec_driver_sql("UPDATE messages SET delivered_at=created_at WHERE id IN ('a','d','f')")
+    db.exec_driver_sql("UPDATE messages SET content_json=? WHERE id='f'",
+                       (json.dumps({"text": "Ready. More.\n\nend", "result_footer": "end"}),))
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('leader','worker','d','missing','open',NULL,?)", (AT,))
+    seen = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, sql, params, *_: seen.append((sql, params)))
+    out = Roster(db, "worker", NOW).snapshot(all_rows=True)
+    assert (out["you"]["doing"], out["you"]["last"], out["you"]["from_session_id"]) == ("New goal", "Ready.", "leader")
+    assert out["waiting_on_you"][0]["ask"]["text"] == "New goal"
+    bodies, parents = [], []
+    for sql, params in list(seen):
+        if "FROM messages" not in sql:
+            continue
+        if "delivered_at IS NOT NULL" in sql:
+            assert not any(col in sql for col in ("content_text", "content_json", "metadata_json"))
+        if "content_json" in sql or "metadata_json" in sql:
+            assert not (set(params) - {"a", "d", "f"})
+            plan = [r[3] for r in db.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+            assert any("SEARCH messages" in step and "(id=?)" in step for step in plan)
+            if "content_json" in sql:
+                bodies.extend(params)
+            if "metadata_json" in sql:
+                parents.extend(params)
+    assert sorted(bodies) == ["d", "f"] and parents == ["a"]
+    # Neither the first harness body (parentage only) nor the losing arms
+    # participate in the output, even with mixed delivery and timestamp ties.
+    db.exec_driver_sql("UPDATE messages SET content_text='changed',content_json='{}' WHERE id IN ('a','b','c','e')")
+    assert Roster(db, "worker", NOW).snapshot(all_rows=True) == out
 
 
 def test_queued_dispatch_and_sync_return_are_real_waits(db):
@@ -913,8 +957,11 @@ def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
         elif "SELECT DISTINCT session_id FROM agent_runs" in sql:
             assert any("SEARCH" in step and "status=?" in step for step in plan), (sql, plan)
         elif "FROM messages" in sql and "delivered_at IS NOT NULL" in sql:
-            assert any("SEARCH" in step and "ix_who_messages_legacy" in step for step in plan), (sql, plan)
-            assert not any("SCAN " in step or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
+            seeks = [step for step in plan if "SEARCH messages" in step]
+            assert seeks and all("COVERING INDEX ix_who_messages_legacy" in step for step in seeks), (sql, plan)
+            # Each UNION ALL arm materializes at most one row, never a table scan.
+            assert not any(("SCAN " in step and not step.startswith("SCAN (subquery-"))
+                           or step == "USE TEMP B-TREE FOR ORDER BY" for step in plan), (sql, plan)
         else:
             assert not any(
                 ("SCAN " in step and not step.startswith("SCAN (subquery-")) or "TEMP B-TREE" in step

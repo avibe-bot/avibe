@@ -256,10 +256,16 @@ def publish_bots_changed(handle: str) -> None:
         logger.debug("bots.changed bridge publish failed", exc_info=True)
 
 
-def publish_definitions_updated(*, definition_type: str) -> None:
+class WatchBookkeeping(dict):
+    """Local-only hint. JSON bridges deliberately drop the subtype, not the event."""
+
+
+def publish_definitions_updated(*, definition_type: str, bookkeeping: bool = False) -> None:
     """Publish a payload-free scheduling hint after a definition commit."""
 
     payload = {"definition_type": str(definition_type or "")}
+    if bookkeeping and definition_type == "watch":
+        payload = WatchBookkeeping(payload)
     bus.publish(DEFINITIONS_UPDATED_EVENT, payload)
     if is_controller_process():
         return

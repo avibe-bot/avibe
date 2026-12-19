@@ -1178,8 +1178,14 @@ async def test_a_call_instance_is_settled_once_whoever_writes(engine) -> None:
     await store.append_response("ses_main", _assistant("step", call_id="call_1"), final=False)
 
     # Two writers settle the same open call (a run and a recovery pass): one result row.
+    from core.read_attribution import read_stats_snapshot
+
+    before = read_stats_snapshot()["operations"].get("transcript_tool_settle", {})
     first = await store.append_tool_result("ses_main", _tool_result("call_1", "ok"), details={})
     second = await store.append_tool_result("ses_main", _tool_result("call_1", "again"), details={})
+    after = read_stats_snapshot()["operations"]["transcript_tool_settle"]
+    assert after["calls"] == before.get("calls", 0) + 2
+    assert after["rows_returned"] == before.get("rows_returned", 0) + 1
 
     assert second.row_id == first.row_id and second.message == first.message
     results = [entry for entry in await store.load("ses_main") if entry.kind == "tool_result"]

@@ -302,6 +302,54 @@ def test_hfr_174_watch_definition_commit_emits_watch_hint(
     ]
 
 
+def test_watch_stamps_still_reach_clients_but_only_changes_wake_lanes(tmp_path, monkeypatch):
+    from core import inbox_events, read_attribution
+    from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
+
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", True)
+    supervisor = RuntimeWorkSupervisor()
+    wakes, events = [], []
+    loop = SimpleNamespace(is_closed=lambda: False, call_soon_threadsafe=lambda fn, lanes: wakes.append(lanes))
+    monkeypatch.setattr(supervisor, "_loop", loop)
+    monkeypatch.setattr(supervisor, "_active", True)
+    expected = (RuntimeWorkLane.TASK_DEFINITIONS, RuntimeWorkLane.WATCH_DEFINITIONS,
+                RuntimeWorkLane.DELEGATION_SAFETY_NET)
+    def observe(event, payload):
+        if event == inbox_events.DEFINITIONS_UPDATED_EVENT:
+            events.append(json.loads(json.dumps(payload)))
+            supervisor._on_bus_event(event, payload)
+
+    sub = inbox_events.bus.subscribe_callback(observe)
+    try:
+        store = ManagedWatchStore(tmp_path / "watches.json")
+        watch = _add_recovery_watch(store, command=["true"])
+        service = ManagedWatchService(SimpleNamespace(), store=store,
+                                      request_store=TaskExecutionStore(tmp_path / "requests"),
+                                      runtime_store=WatchRuntimeStateStore(tmp_path / "runtime.json"))
+        before = read_attribution.read_stats_snapshot()["watch_store"]
+        assert service._watch_store_call(watch.id, "mark_cycle_start", lambda: store.mark_cycle_start(watch.id))
+        assert service._watch_store_call(watch.id, "mark_cycle_result",
+                                         lambda: store.mark_cycle_result(watch.id, exit_code=75, error=None))
+        after = read_attribution.read_stats_snapshot()["watch_store"]
+        for key in ("mark_start", "mark_result"):
+            assert after[key] == before[key] + 1
+        assert after["reload_calls"] >= before["reload_calls"] + 2
+        assert after["lock_wait_ms"] >= before["lock_wait_ms"]
+        assert events == [{"definition_type": "watch"}] * 3
+        assert wakes == [expected]
+        inbox_events.bus.publish(inbox_events.DEFINITIONS_UPDATED_EVENT, events[-1])
+        store.set_enabled(watch.id, False)
+        store.set_enabled(watch.id, True)
+        assert store.mark_cycle_result(watch.id, exit_code=0, error=None, metadata_updates={
+            "watch_target": {"kind": "job", "job_id": "local-job"},
+        })
+        store.release_job_watch(watch.id, released_at="2026-12-01T00:00:00Z")
+        assert store.mark_cycle_result(watch.id, exit_code=0, error=None, disable=True)
+        assert wakes == [expected] * 7
+    finally:
+        inbox_events.bus.unsubscribe(sub)
+
+
 def test_managed_watch_store_preserves_zero_values_on_reload(tmp_path: Path) -> None:
     store = ManagedWatchStore(tmp_path / "watches.json")
     watch = store.add_watch(
@@ -5965,17 +6013,39 @@ def test_a_pending_retrying_notice_never_fences_the_next_report(tmp_path: Path) 
         controller=SimpleNamespace(), store=store, request_store=request_store,
         runtime_store=WatchRuntimeStateStore(tmp_path / "watch_runtime.json"),
     )
-    assert service._commit_cycle_result(
-        watch, exit_code=75, error=None, hook_outcome=WATCH_HOOK_OUTCOME_RETRYING,
-        prompt="Watch has been retrying", follow_up_fence=False, request_id="wrn_stable_1",
+    from core import inbox_events
+    events = []
+    subscription = inbox_events.bus.subscribe_callback(
+        lambda event, payload: events.append(payload) if event == inbox_events.DEFINITIONS_UPDATED_EVENT else None
     )
+    try:
+        assert service._commit_cycle_result(
+            watch, exit_code=75, error=None, hook_outcome=WATCH_HOOK_OUTCOME_RETRYING,
+            prompt="Watch has been retrying", follow_up_fence=False, request_id="wrn_stable_1",
+        )
+    finally:
+        inbox_events.bus.unsubscribe(subscription)
+    assert events and type(events[-1]) is dict  # real outbox work, not local bookkeeping
     assert request_store.get_run("wrn_stable_1") is not None
     assert request_store.get_unsettled_watch_run(watch.id) is None
+    assert request_store.unsettled_watch_run_id(watch.id) is None
+    assert request_store.watch_fence_run("missing") is None
     reloaded = store.get_watch(watch.id)
     assert service._commit_cycle_result(
         reloaded, exit_code=0, error=None, event_detected=True, prompt="the real event",
     )
-    assert request_store.get_unsettled_watch_run(watch.id)["prompt"] == "the real event"
+    full = request_store.get_unsettled_watch_run(watch.id)
+    assert full["prompt"] == "the real event"
+    assert request_store.unsettled_watch_run_id(watch.id) == full["id"]
+    from storage.models import agent_runs
+    for status in ("queued", "running", "failed", "succeeded", "cancelled"):
+        with request_store.sqlite_backend.engine.begin() as conn:
+            conn.execute(agent_runs.update().where(agent_runs.c.id == full["id"]).values(status=status))
+        prior = request_store.get_run(full["id"])
+        assert request_store.watch_fence_run(full["id"]) == {
+            key: prior[key] for key in ("status", "completed_at", "updated_at")
+        }
+        assert request_store.unsettled_watch_run_id(watch.id) == (full["id"] if status in ("queued", "running") else None)
 
 
 def test_a_stale_run_of_retries_from_another_activation_is_ignored(tmp_path: Path, monkeypatch) -> None:

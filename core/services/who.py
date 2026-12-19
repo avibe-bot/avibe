@@ -189,8 +189,7 @@ _DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.sessi
  WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
  AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
  ELSE 1 END))"""
-_MSG_FIELDS = """id, coalesce(delivered_at,created_at) at, content_text, content_json, type,
- CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
+_PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
 _LATEST_INPUT_SPECS = (("user", "user"), ("harness", "annotation"))
@@ -221,6 +220,7 @@ class Roster:
         self.digest_source = digests if digests is not None else who_digest.StoreDigests(conn)
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
+        self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
 
     def hidden(self, sid):
@@ -373,14 +373,12 @@ class Roster:
         # Two plain-column covering-index seeks per (session, author, type) implement
         # transcript coalesce(delivered_at,created_at) order without scanning history.
         order = "ASC" if first else "DESC"
-        sub_null = (
-            "(SELECT id FROM messages WHERE session_id=? AND type=? AND author=? "
-            f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
+        arm = (
+            "SELECT * FROM (SELECT session_id,author,type,id,coalesce(delivered_at,created_at) at "
+            "FROM messages WHERE session_id=? AND type=? AND author=? "
         )
-        sub_not_null = (
-            "(SELECT id FROM messages WHERE session_id=? AND type=? AND author=? "
-            f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"
-        )
+        sub_null = arm + f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
+        sub_not_null = arm + f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"
         choose = min if first else max
         for chunk in _chunks(requests, _SCALAR_SUBQUERY_BATCH_SIZE // 2):
             subqueries = []
@@ -391,13 +389,24 @@ class Roster:
                 subqueries.append(sub_not_null)
                 params.extend((sid, kind, author))
             grouped: dict[tuple[str, str, str], list] = defaultdict(list)
-            for row in self.query(
-                f"SELECT session_id, author, {_MSG_FIELDS} FROM messages WHERE id IN ({','.join(subqueries)})",
-                *params,
-            ):
+            for row in self.query(" UNION ALL ".join(subqueries), *params):
                 grouped[(row["session_id"], row["type"], row["author"])].append(row)
             for (sid, kind, author), rows in grouped.items():
                 batch.messages[(sid, kind, author, first)] = choose(rows, key=lambda r: (r["at"], r["id"]))
+
+    def _hydrate(self, bodies, provenance=()) -> None:
+        # Keep fields disjoint: a first harness input can establish parentage
+        # without its (potentially large) text ever being displayed.
+        body_ids = {mid for mid in bodies if "content_text" not in self._bodies.get(mid, {})}
+        parent_ids = {mid for mid in provenance if "run_id" not in self._bodies.get(mid, {})}
+        for ids, fields in (
+            (body_ids - parent_ids, "content_text, content_json"),
+            (body_ids & parent_ids, f"content_text, content_json, {_PROVENANCE}"),
+            (parent_ids - body_ids, _PROVENANCE),
+        ):
+            for chunk in _chunks(sorted(ids), _IN_BATCH_SIZE):
+                for row in self.query(f"SELECT id, {fields} FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk):
+                    self._bodies.setdefault(row["id"], {}).update(row)
 
     def _prefetch_messages(self, sids, specs, *, first: bool, batch: _DetailBatch) -> None:
         self._prefetch_message_requests(
@@ -462,18 +471,8 @@ class Roster:
                 prev = best_by_sid.get(sid)
                 if prev is None or cand > prev:
                     best_by_sid[sid] = cand
-        if not best_by_sid:
-            return
-        known_by_id = {r["id"]: r for r in batch.messages.values() if r is not None}
-        missing_ids = [mid for _, mid in best_by_sid.values() if mid not in known_by_id]
-        for chunk in _chunks(list(dict.fromkeys(missing_ids)), _IN_BATCH_SIZE):
-            for row in self.query(
-                f"SELECT {_MSG_FIELDS} FROM messages WHERE id IN ({_placeholders(len(chunk))})",
-                *chunk,
-            ):
-                known_by_id[row["id"]] = row
-        for sid, (_, mid) in best_by_sid.items():
-            batch.assignments[sid] = known_by_id.get(mid)
+        for sid, (at, mid) in best_by_sid.items():
+            batch.assignments[sid] = {"id": mid, "at": at}
 
     def _prefetch_own(self, rows, batch: _DetailBatch) -> None:
         items = []
@@ -722,7 +721,7 @@ class Roster:
             for sid in chunk:
                 batch.digests[sid] = found.get(sid) or {}
 
-    def _prefetch_details(self, sids, batch: _DetailBatch) -> None:
+    def _prefetch_details(self, sids, batch: _DetailBatch, *, ask_ids=()) -> None:
         self._prefetch_sessions(sids)
         valid = [sid for sid in dict.fromkeys(sids) if not self.hidden(sid) and self._sessions.get(sid)]
         if not valid:
@@ -737,7 +736,7 @@ class Roster:
                 fresh_sids.add(sid)
         self._prefetch_messages(valid, INPUT_TURN_AUTHOR_TYPES, first=True, batch=batch)
         first_by_sid = {}
-        parent_run_ids = []
+        provenance = set()
         no_first = []
         for sid in valid:
             first = min(
@@ -746,12 +745,10 @@ class Roster:
                 default=None,
             )
             first_by_sid[sid] = first
-            if first and first["type"] == "harness" and first["run_id"]:
-                parent_run_ids.append(first["run_id"])
+            if first and first["type"] == "harness":
+                provenance.add(first["id"])
             elif not first:
                 no_first.append(sid)
-        if parent_run_ids:
-            self._prefetch_parents(parent_run_ids, batch)
         if no_first:
             self._prefetch_arrivals(no_first, batch)
         need_goal = [
@@ -766,6 +763,15 @@ class Roster:
         self._prefetch_message_requests(latest_requests, first=False, batch=batch)
         if need_goal:
             self._prefetch_assignments(need_goal, batch)
+        bodies = set(ask_ids)
+        for sid in need_goal:
+            if goal := self._goal(sid, first_by_sid[sid], batch):
+                bodies.add(goal["id"])
+        for sid in valid:
+            if result := batch.messages[(sid, "result", "agent", False)]:
+                bodies.add(result["id"])
+        self._hydrate(bodies, provenance)
+        self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
         self._prefetch_watches(valid, batch)
         self._prefetch_tasks(valid, batch)
         self._prefetch_children(valid, batch)
@@ -786,7 +792,11 @@ class Roster:
             return _batch.messages[(sid, kind, author, first)]
         batch = _DetailBatch()
         self._prefetch_messages([sid], ((author, kind),), first=first, batch=batch)
-        return batch.messages[(sid, kind, author, first)]
+        row = batch.messages[(sid, kind, author, first)]
+        if not row:
+            return None
+        self._hydrate([row["id"]], [row["id"]] if first and kind == "harness" else [])
+        return {**row, **self._bodies[row["id"]]}
 
     def inputs(self, sid, *, need_goal: bool = True, _batch: _DetailBatch | None = None):
         first = min(
@@ -795,12 +805,13 @@ class Roster:
             default=None,
         )
         parent = None
-        if first and first["type"] == "harness" and first["run_id"]:
-            if _batch is not None and first["run_id"] in _batch.parents:
-                parent = _batch.parents[first["run_id"]]
+        run_id = self._bodies[first["id"]]["run_id"] if first and first["type"] == "harness" else None
+        if run_id:
+            if _batch is not None and run_id in _batch.parents:
+                parent = _batch.parents[run_id]
             else:
                 parent = self.conn.exec_driver_sql(
-                    "SELECT source_actor FROM agent_runs WHERE id=? AND source_kind='agent'", (first["run_id"],)
+                    "SELECT source_actor FROM agent_runs WHERE id=? AND source_kind='agent'", (run_id,)
                 ).scalar()
         if not first:
             # A newly reserved Session has Run provenance before the delivery ledger
@@ -819,6 +830,12 @@ class Roster:
                 )
         if not need_goal:
             return parent, bool(first and first["type"] == "user"), ""
+        goal = self._goal(sid, first, _batch)
+        if goal and _batch is None:
+            self._hydrate([goal["id"]])
+        return parent, bool(first and first["type"] == "user"), _snippet(self._bodies[goal["id"]] if goal else None)
+
+    def _goal(self, sid, first, _batch):
         choices = [
             first,
             self.message(sid, "user", author="user", _batch=_batch),
@@ -835,8 +852,7 @@ class Roster:
             assignment_msg = temp.assignments[sid]
         if assignment_msg:
             choices.append(assignment_msg)
-        goal = max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
-        return parent, bool(first and first["type"] == "user"), _snippet(goal)
+        return max((r for r in choices if r), key=lambda r: (r["at"], r["id"]), default=None)
 
     def live_state(self, sid, *, _batch: _DetailBatch | None = None):
         """A Session-keyed liveness probe, independent of global roster samples."""
@@ -937,6 +953,7 @@ class Roster:
 
     def detail(self, sid, *, _batch: _DetailBatch | None = None):
         if _batch is None:
+            self._bodies.clear()
             _batch = _DetailBatch()
             self._prefetch_details([sid], _batch)
         row = self.session(sid)
@@ -947,7 +964,7 @@ class Roster:
         parent, user_started, goal = self.inputs(sid, need_goal=not fresh, _batch=_batch)
         state, since = self.state(row, _batch=_batch)
         reply = self.message(sid, "result", author="agent", _batch=_batch)
-        last = _snippet(reply, sentence=True)
+        last = _snippet(self._bodies[reply["id"]] if reply else None, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
         defs = list(_batch.watches[sid]) if sid in _batch.watches else [
@@ -1118,6 +1135,7 @@ class Roster:
 
     @track_read_op("who_snapshot")
     def snapshot(self, *, session_id=None, handle=None, all_rows=False):
+        self._bodies.clear()
         if session_id is not None:
             return {"session": self.detail(session_id)}
         if handle is not None:
@@ -1161,14 +1179,18 @@ class Roster:
         bodies = {}
         for chunk in _chunks([p["message_id"] for p in pairs if p["run_id"] not in runs], _IN_BATCH_SIZE):
             for row in self.query(
-                f"SELECT {_MSG_FIELDS} FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk
+                "SELECT id, coalesce(delivered_at,created_at) at FROM messages "
+                f"WHERE id IN ({_placeholders(len(chunk))})", *chunk
             ):
                 bodies[row["id"]] = row
         for p in pairs:
             msg = runs.get(p["run_id"]) or bodies.get(p["message_id"])
             at = msg["at"] if msg else ""
             if msg and at >= asked.get(p["sender_session_id"], ("",))[0]:
-                asked[p["sender_session_id"]] = (at, _snippet(msg), "dispatch")
+                if "content_text" in msg:
+                    asked[p["sender_session_id"]] = (at, _snippet(msg), "dispatch")
+                else:
+                    asked[p["sender_session_id"]] = (at, msg["id"], "message")
             else:
                 asked.setdefault(p["sender_session_id"], (at, "", "dispatch"))
         for row in self.query(
@@ -1215,9 +1237,11 @@ class Roster:
         wanted = [*dispatched_ids, *(sid for sid, _ in shown_asks), self.caller]
         self._prefetch_sessions(wanted)
         self._prefetch_states([sid for sid in wanted if self._sessions.get(sid)], batch)
-        self._prefetch_details(wanted, batch)
+        self._prefetch_details(wanted, batch, ask_ids=[mid for _, (_, mid, kind) in shown_asks if kind == "message"])
         ask_rows = []
         for sid, (at, text, kind) in shown_asks:
+            if kind == "message":
+                text, kind = _snippet(self._bodies[text]), "dispatch"
             if self.session(sid):
                 ask_rows.append(
                     {**self.detail(sid, _batch=batch), "ask": dict(text=text or None, age_seconds=_seconds(self.now, at), kind=kind)}

@@ -424,6 +424,16 @@ def _stat_file_size(path: Path) -> int:
         return 0
 
 
+def _checkpoint(conn, sql: str):
+    from core.read_attribution import track_read_op
+
+    with track_read_op("wal_checkpoint") as span:
+        row = conn.exec_driver_sql(sql).fetchone()
+        if row is not None and len(row) >= 3:
+            span.busy, span.log_frames, span.checkpointed_frames = row[:3]
+        return row
+
+
 def checkpoint_sqlite_wal(
     db_path: Path | None = None,
     *,
@@ -464,7 +474,7 @@ def checkpoint_sqlite_wal(
     try:
         with sqlite_engine_scope(db_path, read_only=False) as engine:
             with engine.connect() as conn:
-                passive_row = conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                passive_row = _checkpoint(conn, "PRAGMA wal_checkpoint(PASSIVE)")
                 busy = int(passive_row[0]) if passive_row is not None and len(passive_row) >= 3 else 0
                 log_frames = int(passive_row[1]) if passive_row is not None and len(passive_row) >= 3 else 0
                 checkpointed_frames = int(passive_row[2]) if passive_row is not None and len(passive_row) >= 3 else 0
@@ -480,7 +490,7 @@ def checkpoint_sqlite_wal(
                     )
                     conn.exec_driver_sql(f"PRAGMA busy_timeout = {capped_timeout}")
                     try:
-                        trunc_row = conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                        trunc_row = _checkpoint(conn, "PRAGMA wal_checkpoint(TRUNCATE)")
                     finally:
                         try:
                             conn.exec_driver_sql(f"PRAGMA busy_timeout = {prev_timeout}")

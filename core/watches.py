@@ -41,7 +41,7 @@ from core.process_isolation import (
     terminate_process_group_by_pgid,
     terminate_process_tree_by_pid,
 )
-from core.read_attribution import track_read_op
+from core.read_attribution import count_watch, track_read_op
 from core.runtime_work import (
     RuntimeWorkHandler,
     RuntimeWorkItem,
@@ -159,11 +159,11 @@ class JobWatchUpdateRefused(ValueError):
         self.watch_id = watch_id
 
 
-def _publish_watch_definitions_updated() -> None:
+def _publish_watch_definitions_updated(*, bookkeeping: bool = False) -> None:
     try:
         from core.inbox_events import publish_definitions_updated
 
-        publish_definitions_updated(definition_type="watch")
+        publish_definitions_updated(definition_type="watch", bookkeeping=bookkeeping)
     except Exception:
         logger.debug("watch definition wake failed", exc_info=True)
 
@@ -393,6 +393,8 @@ class ManagedWatchStore:
                     item["id"]: ManagedWatch.from_dict(item)
                     for item in self._sqlite.list_watches(include_retired=False, enrich=False)
                 }
+                count_watch("actual_reloads")
+                count_watch("resident_rows", len(self._watches))
                 self._reload_required = False
                 return
             if not self.path.exists():
@@ -441,6 +443,7 @@ class ManagedWatchStore:
         during a store outage stays invisible until some unrelated commit.
         """
 
+        count_watch("reload_calls")
         with self._mirror_lock:
             if self._sqlite is not None:
                 changed = self._sqlite.maybe_reload()
@@ -590,6 +593,7 @@ class ManagedWatchStore:
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         require_activation: Optional[str] = None,
+        bookkeeping: bool = False,
     ) -> bool:
         """Persist a whole watch row; ``False`` means the guard refused the write.
 
@@ -659,7 +663,10 @@ class ManagedWatchStore:
                 self.load()
         if not landed:
             return False
-        _publish_watch_definitions_updated()
+        if bookkeeping:
+            _publish_watch_definitions_updated(bookkeeping=True)
+        else:
+            _publish_watch_definitions_updated()
         return True
 
     def _reload_after_lost_write(self, watch_id: str) -> None:
@@ -960,20 +967,20 @@ class ManagedWatchStore:
         """Record that ``watch_id`` has no job left to manage, so the ownership sweep stops visiting it."""
 
         with self._mirror_lock:
-            if self._sqlite is not None:
-                self._sqlite.release_job_watch(watch_id, released_at=released_at)
+            landed = self._sqlite is not None and self._sqlite.release_job_watch(watch_id, released_at=released_at)
             cached = self._watches.get(watch_id)
             target = cached.job_target if cached is not None else None
-            if cached is None or target is None:
-                return
-            released = {
-                **cached.metadata,
-                WATCH_TARGET_METADATA_KEY: {**target, "released_at": released_at},
-            }
-            if self._sqlite is None:
-                self._save({**self._watches, watch_id: replace(cached, metadata=released)})
-            # One assignment, after the write landed.
-            cached.metadata = released
+            if cached is not None and target is not None:
+                released = {
+                    **cached.metadata,
+                    WATCH_TARGET_METADATA_KEY: {**target, "released_at": released_at},
+                }
+                if self._sqlite is None:
+                    self._save({**self._watches, watch_id: replace(cached, metadata=released)})
+                    landed = True
+                cached.metadata = released
+        if landed:
+            _publish_watch_definitions_updated()
 
     def remove_watch(self, watch_id: str) -> bool:
         """Delete a watch; the mirror rolls back with the delete (HFR-275).
@@ -1167,7 +1174,7 @@ class ManagedWatchStore:
             watch.updated_at = _utc_now_iso()
             # A runtime stamp: a lost write is reported by the return value, not by an
             # exception through the supervisor loop.
-            return self._write_watch(watch, expect)
+            return self._write_watch(watch, expect, bookkeeping=True)
 
     def mark_cycle_result(
         self,
@@ -1255,6 +1262,12 @@ class ManagedWatchStore:
             # the teardown cleared.
             return self._write_watch(
                 candidate, expect, queued_run=queued_run, require_activation=require_activation,
+                bookkeeping=(
+                    not (disable or pause or event_detected or queued_run is not None)
+                    and not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
+                    and not (set(metadata_updates or ()) - {RETRYING_SINCE_METADATA_KEY, WATCH_FAILURE_BACKOFF})
+                    and candidate.retired_at == watch.retired_at
+                ),
             )
 
 
@@ -1463,6 +1476,7 @@ class _ManagedWatchRuntimeWorkHandler(RuntimeWorkHandler):
         if self.service._runtime_state_dirty:
             await self.service._persist_runtime_state()
             if self.service._runtime_state_dirty:
+                count_watch("state_flush_retries")
                 return False
         return True
 
@@ -2064,6 +2078,7 @@ class ManagedWatchService:
             logger.exception("Failed to persist watch runtime state")
 
     def _write_runtime_state_payload(self, payload: dict[str, Any]) -> None:
+        count_watch("snapshot_persist")
         with self._store_worker_lock:
             self.runtime_store.write(payload)
 
@@ -2165,7 +2180,15 @@ class ManagedWatchService:
         case and must not stop the watch. Only the guarded writers opt in.
         """
 
+        phase = {
+            "reload": "reload",
+            "mark_cycle_start": "mark_start", "mark_cycle_result": "mark_result",
+        }.get(operation)
+        if phase:
+            count_watch(phase)
+        started = time.monotonic()
         with self._store_worker_lock:
+            count_watch("lock_wait_ms", (time.monotonic() - started) * 1000)
             result = callback()
         if guarded and result is False:
             # NOT a store error: the row is fine, this write simply lost to a
@@ -2361,15 +2384,20 @@ class ManagedWatchService:
 
         terminal_statuses = {"succeeded", "failed", "canceled"}
         future_completion_seen: tuple[str, float] | None = None
+        # The caller just reloaded and checked this activation, with no await
+        # between the authority check and entry. Subsequent polls must reload.
+        first = True
         while self._running:
             if not self._owns_service_instance():
                 return _FollowUpSlot(FOLLOW_UP_SLOT_STOPPED)
-            if not await self._watch_store_call_async(
+            count_watch("fence")
+            if not first and not await self._watch_store_call_async(
                 watch_id,
                 "reload before follow-up fence",
                 self.store.maybe_reload,
             ):
                 return _FollowUpSlot(FOLLOW_UP_SLOT_STOPPED)
+            first = False
             watch = self.store.get_watch(watch_id)
             if watch is None or not watch.enabled:
                 return _FollowUpSlot(FOLLOW_UP_SLOT_STOPPED)
@@ -2380,7 +2408,7 @@ class ManagedWatchService:
                 )
             try:
                 unsettled = await self._run_runtime_sync(
-                    self.request_store.get_unsettled_watch_run,
+                    self.request_store.unsettled_watch_run_id,
                     watch_id,
                 )
             except Exception as exc:
@@ -2391,7 +2419,7 @@ class ManagedWatchService:
                 )
                 return _FollowUpSlot(FOLLOW_UP_SLOT_STOPPED)
             if unsettled:
-                blocking_run_id = str(unsettled["id"])
+                blocking_run_id = unsettled
                 if lifetime_remaining is not None and lifetime_remaining <= 0:
                     return _FollowUpSlot(
                         FOLLOW_UP_SLOT_LIFETIME_EXPIRED,
@@ -2409,7 +2437,7 @@ class ManagedWatchService:
                     return _FollowUpSlot(FOLLOW_UP_SLOT_LIFETIME_EXPIRED)
                 return _FollowUpSlot(FOLLOW_UP_SLOT_READY)
             try:
-                run = await self._run_runtime_sync(self.request_store.get_run, run_id)
+                run = await self._run_runtime_sync(self.request_store.watch_fence_run, run_id)
             except Exception as exc:
                 self._back_off_watch_after_store_error(
                     "read previous follow-up",

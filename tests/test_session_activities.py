@@ -223,6 +223,37 @@ def test_hfr_285_deferred_runtime_scan_bounds_raw_rows_and_indexes_deadline() ->
     assert grace_calls == 3
 
 
+def test_due_activity_does_not_mask_future_grace_wake(monkeypatch):
+    from core import session_activities, scheduled_tasks
+    from core.runtime_work import RuntimeWorkLane
+
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(session_activities, "datetime", Clock)
+    rows = [dict(activity=SessionActivity(
+        id=key, backend="claude", runtime_key=key, session_id=key, kind="background_task", status="completed",
+        completed_at=(now - timedelta(seconds=age)).isoformat(),
+    ).to_dict(), phase="awaiting_output") for key, age in [("a", 5), ("b", 30)]]
+    registry = SessionActivityRegistry(SimpleNamespace(list_activities=lambda: rows))
+    wakes = []
+    service = SimpleNamespace(_activity_registry=lambda: registry, _activity_output_grace_seconds=lambda _: 10,
+                              _schedule_runtime_work_wake=lambda lane, delay: wakes.append(delay))
+    handler = scheduled_tasks._ScheduledRuntimeWorkHandler(service, RuntimeWorkLane.ACTIVITY_OUTPUTS)
+    occupied = frozenset({"claude\x1fb"})
+    items, more = handler.scan(limit=1, occupied=occupied, cursor="claude\x1fa")
+    assert not more and items[0].partition_key in occupied and wakes == [5]
+    now += timedelta(seconds=5)
+    # A timer rewinds the cursor even when the other worker is still live.
+    items, more = handler.scan(limit=2, occupied=occupied, cursor=None)
+    assert not more and [i.partition_key for i in items] == ["claude\x1fa", "claude\x1fb"]
+    assert wakes == [5]
+
+
 def test_activity_batch_claim_leaves_interleaved_output_in_place():
     registry = SessionActivityRegistry()
     for activity_id, turn_id in (
