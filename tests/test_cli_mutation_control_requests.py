@@ -52,6 +52,7 @@ _ARGV = {
     "watch.remove": ["watch", "remove", "w1"],
     "session.update": ["session", "update", "--session-id", "s1", "--title", "x"],
     "session.send-now": ["session", "send-now", "--session-id", "s1"],
+    "session.reset": ["session", "reset", "--session-id", "s1", "--yes"],
     "session.queue.remove": ["session", "queue", "remove", "m1", "--session-id", "s1"],
     "runs.cancel": ["runs", "cancel", "r1"],
 }

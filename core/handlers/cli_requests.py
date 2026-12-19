@@ -38,6 +38,7 @@ _HELP_COMMANDS = {
     "watch.update": "vibe watch update --help",
     "session.update": "vibe session update --help",
     "session.send-now": "vibe session send-now --help",
+    "session.reset": "vibe session reset --help",
     "session.queue.remove": "vibe session queue remove --help",
 }
 _NON_FINITE = {"inf", "-inf", "nan"}

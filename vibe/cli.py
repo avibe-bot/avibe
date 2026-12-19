@@ -5940,6 +5940,18 @@ def _session_send_now(args, invocation: _ServiceInvocation):
     return _impl(args, invocation)
 
 
+def cmd_session_reset(args):
+    from vibe.cli_session import cmd_session_reset as _impl
+
+    return _impl(args)
+
+
+def _session_reset(args, invocation: _ServiceInvocation):
+    from vibe.cli_session import _session_reset as _impl
+
+    return _impl(args, invocation)
+
+
 def cmd_session_queue_list(args):
     from vibe.cli_session import cmd_session_queue_list as _impl
 
@@ -17068,6 +17080,19 @@ def build_parser():
     )
     _add_session_target_arg(session_send_now_parser)
     _add_json_noop(session_send_now_parser)
+    session_reset_parser = session_subparsers.add_parser(
+        "reset",
+        help="Reset a Bot conversation's context without removing its history",
+        description=(
+            "Owner-only recovery action for a Bot Session. Stops its current Turn, cuts its model context, "
+            "and preserves its Session ID, message history, memory, Show Page, routing and Harness definitions. "
+            "Requires an explicit Session ID and confirmation."
+        ),
+        error_help_command="vibe session reset --help",
+    )
+    session_reset_parser.add_argument("--session-id", required=True, help="Bot Session ID")
+    session_reset_parser.add_argument("--yes", action="store_true", help="Confirm the context reset")
+    _add_json_noop(session_reset_parser)
     session_queue_parser = session_subparsers.add_parser(
         "queue",
         help="Inspect or remove queued Session messages",
@@ -18765,6 +18790,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("session", "models"): "member",
     ("session", "update"): "member",
     ("session", "send-now"): "member",
+    ("session", "reset"): "owner",
     ("session", "queue", "list"): "member",
     ("session", "queue", "remove"): "member",
     # Vault: the namespace is Editor work, as it is over HTTP. Metadata and
@@ -18954,6 +18980,7 @@ _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
     "watch.remove": lambda args, invocation: _watch_remove(args.watch_id, invocation),
     "session.update": lambda args, invocation: _session_update(args, invocation),
     "session.send-now": lambda args, invocation: _session_send_now(args, invocation),
+    "session.reset": lambda args, invocation: _session_reset(args, invocation),
     "session.queue.remove": lambda args, invocation: _session_queue_remove(args, invocation),
     "runs.cancel": lambda args, invocation: _runs_cancel(args, invocation),
 }
@@ -19249,6 +19276,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
             parser.error("session queue command is required")
         if args.session_command == "send-now":
             sys.exit(cmd_session_send_now(args))
+        if args.session_command == "reset":
+            sys.exit(cmd_session_reset(args))
         if args.session_command == "update":
             sys.exit(cmd_session_update(args))
         if args.session_command == "models":

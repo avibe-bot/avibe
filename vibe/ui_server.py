@@ -14814,7 +14814,7 @@ async def sessions_browser_handovers(session_id: str, hold_id: str | None = None
 
 @app.route("/api/sessions/<session_id>/reset", methods=["POST"])
 async def sessions_reset(session_id: str):
-    """A Workbench user action, not a registered Agent or CLI operation."""
+    """Authorize a Workbench user action before contacting the live Turn owner."""
     from storage.configured_assistants import ConfiguredAssistantRefusal
     from vibe import internal_client
 
