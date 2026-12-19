@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy.engine import Connection
 
-DIGEST_TAGS = ("doing", "state", "refs", "changed", "notes")
+# The text fields of a digest; its references are the separate list `refs`.
+DIGEST_TAGS = ("doing", "state", "changed", "notes")
 # A digest taken within this window is never called stale, even mid-Turn: the
 # Session cannot be refreshed sooner anyway.
 FRESH_SECONDS = 10 * 60
@@ -66,6 +67,16 @@ class StoreDigests:
         return session_digest.read_many(self.conn, list(session_ids))
 
 
+def _refs(items) -> list[dict]:
+    """The structured references, each as ``relation``, ``ref`` and ``text`` (an unknown relation keeps its own word)."""
+    out = []
+    for item in items:
+        if isinstance(item, dict) and item.get("ref") is not None:
+            relation = item.get("raw_relation") or item.get("relation") or "unknown"
+            out.append(dict(relation=str(relation), ref=str(item["ref"]), text=str(item.get("text") or "")))
+    return out
+
+
 def view(
     record: dict | None,
     *,
@@ -110,6 +121,7 @@ def view(
         has_digest=digest is not None,
         attention=None,
         tags={},
+        refs=[],
         state_detail=None,
         finished_at=None,
         warnings=[],
@@ -121,6 +133,7 @@ def view(
         out.update(
             attention=digest.get("attention"),
             tags={t: tags.get(t) for t in DIGEST_TAGS},
+            refs=_refs(digest.get("refs_items") or []),
             state_detail=digest.get("state_detail"),
             finished_at=digest.get("finished_at"),
             warnings=list(digest.get("warnings") or []),

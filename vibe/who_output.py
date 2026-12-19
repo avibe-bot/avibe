@@ -88,20 +88,12 @@ def _doing(row):
     return f"doing: {row['doing']} (goal)"
 
 
-def _ref_items(refs):
-    """``(relation, reference, text)`` for each ``relation | reference | text`` line of a digest's refs."""
-    for line in str(refs or "").splitlines():
-        fields = [f.strip() for f in line.strip().lstrip("-*").split("|")]
-        if len(fields) >= 2 and fields[0]:
-            yield fields[0].lower(), fields[1], fields[2] if len(fields) > 2 else ""
-
-
 def _holding_up(refs):
     """What the Session says it waits on or is blocked on, as one short phrase."""
     out = {"waits-on": [], "blocked-on": []}
-    for relation, ref, _ in _ref_items(refs):
-        if relation in out:
-            out[relation].append(_say(ref, 30).strip('"「」'))
+    for item in refs:
+        if item["relation"] in out:
+            out[item["relation"]].append(_say(item["ref"], 30).strip('"「」'))
     parts = []
     for relation, label in (("blocked-on", "blocked on"), ("waits-on", "waits on")):
         if out[relation]:
@@ -127,7 +119,7 @@ def _brief(row, *, lead=None, facts=None):
     else:
         # An answer that did not follow the format has no `doing`; its prose is all there is to show.
         said = digest["tags"].get("doing") or digest["tags"].get("notes")
-        holding = _holding_up(digest["tags"].get("refs"))
+        holding = _holding_up(digest["refs"])
         parts.append(
             f"digest {_digest_age(digest)}: {_verdict(digest)}"
             + (f" {_say(said)}" if said else "")
@@ -136,7 +128,7 @@ def _brief(row, *, lead=None, facts=None):
     return " · ".join(parts)
 
 
-_LISTS = ("refs", "changed")
+_LISTS = ("changed",)
 _WARNING_LABELS = {
     "rule:R1": "healthy-wait without a waits-on ref",
     "rule:R2": "stuck without a blocked-on ref",
@@ -154,6 +146,16 @@ def _items(tag, value):
     if tag in _LISTS or tag == "notes" or len(lines) > 1:
         return [f"{tag}:", *(f"  {_clean(ln, cut)}" for ln in lines)]
     return [f"{tag}: {_clean(lines[0], cut)}"]
+
+
+def _refs_lines(refs):
+    """The references one per line as ``relation: reference (text)``; a reference may hold any character."""
+    if not refs:
+        return ["refs: none"]
+    return [
+        "refs:",
+        *(f"  {_clean(r['relation'], 64)}: {_clean(r['ref'], 120)}" + (f" ({_clean(r['text'])})" if r["text"] else "") for r in refs),
+    ]
 
 
 def _digest_full(row):
@@ -176,6 +178,8 @@ def _digest_full(row):
             if tag == "notes" and not value:
                 continue
             body.extend(_items(tag, value))
+            if tag == "state":
+                body.extend(_refs_lines(digest["refs"]))
         lines.extend(_MARGIN + ln for ln in body)
         lines.append(f"  End of the digest from {sid}.")
         if digest.get("warnings"):
