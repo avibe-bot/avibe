@@ -11,6 +11,8 @@ from core import read_attribution as reads
 @pytest.fixture(autouse=True)
 def isolated(monkeypatch):
     monkeypatch.setattr(reads, "_stats", {})
+    monkeypatch.setattr(reads, "_partition", reads._Partition())
+    monkeypatch.setattr(reads, "_logical", {k: dict.fromkeys(v, 0) for k, v in reads._LOGICAL_FIELDS.items()})
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS process counter")
@@ -73,7 +75,9 @@ def test_no_dynamic_labels_or_payloads_and_missing_counter(monkeypatch):
         span.rows = "sensitive"
     snapshot = reads.requested_read_stats()
     assert set(snapshot) == {"uptime_s", "active_count", "counter_available", "total_process_read_bytes",
-                             "unattributed_read_bytes", "operations"}
+                             "unattributed_read_bytes", "operations", "total_process_write_bytes", "startup_read_bytes",
+                             "startup_write_bytes", "partition", "runtime_work", "watch_store", "logical"}
+    assert "sensitive" not in repr(snapshot)
     assert snapshot["counter_available"] == snapshot["total_process_read_bytes"] == 0
     assert list(snapshot["operations"]) == ["ui_logs_read"]
     stats = snapshot["operations"]["ui_logs_read"]
@@ -81,6 +85,72 @@ def test_no_dynamic_labels_or_payloads_and_missing_counter(monkeypatch):
                           "max_read_bytes", "rows_returned", "last_at_monotonic"}
     assert all(type(v) in (int, float) for v in stats.values())
     assert stats["calls"] == 1 and stats["read_bytes"] == stats["rows_returned"] == 0
+
+
+def _conserved():
+    snapshot = reads.read_stats_snapshot()
+    part = snapshot["partition"]
+    assert part["in_flight"] == snapshot["active_count"] == sum(part["active"].values())
+    for key in ("read_bytes", "write_bytes"):
+        buckets = [part["outside"], part["overlap_multi"], *part["single"].values(), *part["overlap_same"].values()]
+        assert snapshot["startup_" + key] + sum(b[key] for b in buckets) == snapshot["total_process_" + key]
+    return part
+
+
+def test_partitions_at_inflight_and_thread_boundaries(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    counter = iter((i, 3 * i) for i in range(10, 100))
+    monkeypatch.setattr(reads, "_reader", counter.__next__)
+    assert not _conserved()["active"]
+    entered, release = Event(), Event()
+
+    def worker():
+        with reads.track_read_op("watch_cycle"):
+            entered.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(1) as pool, reads.track_read_op("watch_cycle"):
+        assert _conserved()["single"]["watch_cycle"] == {"read_bytes": 1, "write_bytes": 3}
+        task = pool.submit(worker)
+        try:
+            assert entered.wait(3)
+            same = _conserved()
+            assert same["active"] == {"watch_cycle": 2}
+            assert same["overlap_same"]["watch_cycle"] == {"read_bytes": 1, "write_bytes": 3}
+            with reads.track_read_op("who_snapshot"):
+                assert _conserved()["overlap_multi"] == {"read_bytes": 1, "write_bytes": 3}
+        finally:
+            release.set()
+        task.result()
+    end = _conserved()
+    assert not end["active"] and end["outside"] == {"read_bytes": 2, "write_bytes": 6}
+    assert end["overlap_multi"] == {"read_bytes": 2, "write_bytes": 6}
+    assert same["active"] == {"watch_cycle": 2}  # snapshots are detached
+
+
+def test_logical_file_bytes_and_checkpoint_counts(tmp_path):
+    from types import SimpleNamespace
+    from core.agent_core.tools.read import _load
+    from modules.agents.vibey.prompt_snapshot import SnapshotStore
+    from storage.db import _checkpoint
+
+    path = tmp_path / "sensitive-name"
+    path.write_bytes(b"first\nsecond\n")
+    _load(str(path), str(path), 1, 1, lambda: False)
+    store = SnapshotStore(tmp_path)
+    directory = store.directory("sensitive-session")
+    directory.mkdir(parents=True)
+    for name in ("snapshot.json", "pending.json"):
+        (directory / name).write_bytes(b"{}")
+    assert store.load("sensitive-session") is None
+    _checkpoint(SimpleNamespace(exec_driver_sql=lambda _: SimpleNamespace(fetchone=lambda: (1, 9, 4))), "sensitive-sql")
+    snapshot = reads.read_stats_snapshot()
+    assert "sensitive" not in repr(snapshot)
+    assert snapshot["logical"]["tool_read_file"] == {"consumed_bytes": 13, "eof_tail_bytes": 7}
+    assert snapshot["logical"]["prompt_snapshot_load"]["consumed_bytes"] == 4
+    assert snapshot["logical"]["wal_checkpoint"] == {"busy": 1, "log_frames": 9, "checkpointed_frames": 4}
 
 
 def test_ui_read_stats_requires_direct_loopback_and_local_proof(monkeypatch, tmp_path):

@@ -13,12 +13,13 @@ from enum import Enum
 from functools import partial
 from typing import Any, NoReturn, Protocol, TypeVar
 
-from core.read_attribution import track_read_op
+from core.read_attribution import count_runtime, track_read_op
 from core.inbox_events import (
     DEFINITIONS_UPDATED_EVENT,
     QUEUE_UPDATED_EVENT,
     RUNS_UPDATED_EVENT,
     VAULTS_UPDATED_EVENT,
+    WatchBookkeeping,
     bus,
 )
 from vibe import runtime
@@ -166,6 +167,11 @@ class _Registration:
     unregister_task: asyncio.Task[None] | None = None
     live: bool = True
 
+    def wake(self, reason: str = "immediate_wakes") -> None:
+        # Count wake requests (including coalesced signals), not event-loop turns.
+        count_runtime(self.token.lane, reason)
+        self.event.set()
+
 
 _EVENT_LANES = {
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
@@ -257,7 +263,7 @@ class RuntimeWorkSupervisor:
         self._registrations[lane] = registration
         if self._active:
             self._start_registration(registration)
-            registration.event.set()
+            registration.wake()
         return token
 
     async def unregister(self, token: RuntimeWorkRegistrationToken) -> None:
@@ -277,7 +283,7 @@ class RuntimeWorkSupervisor:
         # Invalidate the generation before joining it. Worker completion can no
         # longer re-arm this lane or a later replacement registration.
         registration.live = False
-        registration.event.set()
+        registration.wake()
         delayed = self._delayed_wakes.pop(token, None)
         if delayed is not None:
             delayed.cancel()
@@ -318,7 +324,7 @@ class RuntimeWorkSupervisor:
         self._subscription_id = bus.subscribe_callback(self._on_bus_event)
         for registration in tuple(self._registrations.values()):
             self._start_registration(registration)
-            registration.event.set()
+            registration.wake()
         with self._pending_lock:
             pending = tuple(self._pending_lanes)
             rewinds = tuple(self._pending_rewinds)
@@ -413,7 +419,7 @@ class RuntimeWorkSupervisor:
         ):
             return
         if delay <= 0:
-            registration.event.set()
+            registration.wake("zero_delay_wakes")
             return
         loop = self._loop
         if loop is None:
@@ -441,7 +447,7 @@ class RuntimeWorkSupervisor:
             and not self._stopping
         ):
             registration.rewind_requested = True
-            registration.event.set()
+            registration.wake("timer_wakes")
 
     async def run_in_partition(
         self,
@@ -532,7 +538,7 @@ class RuntimeWorkSupervisor:
             registration.worker_started_at.pop(partition, None)
             self._rewind_after_partition_release(registration, partition)
         if registration.live and self._active and not self._stopping:
-            registration.event.set()
+            registration.wake()
 
     @staticmethod
     def _rewind_after_partition_release(
@@ -544,7 +550,7 @@ class RuntimeWorkSupervisor:
         registration.rewind_after_partitions.remove(partition)
         if registration.live:
             registration.rewind_requested = True
-            registration.event.set()
+            registration.wake()
 
     async def run_sync(self, operation: Callable[[], _T]) -> _T:
         """Run blocking store work without abandoning its exact worker future."""
@@ -576,7 +582,7 @@ class RuntimeWorkSupervisor:
         self._quiescing = True
         self._active = False
         for registration in self._registrations.values():
-            registration.event.set()
+            registration.wake()
 
     def _begin_stop(self) -> asyncio.Task[None]:
         if self._stop_task is None:
@@ -647,6 +653,8 @@ class RuntimeWorkSupervisor:
         )
 
     def _on_bus_event(self, event_type: str, _payload: Any) -> None:
+        if event_type == DEFINITIONS_UPDATED_EVENT and type(_payload) is WatchBookkeeping:
+            return
         lanes = _EVENT_LANES.get(event_type)
         if not lanes:
             return
@@ -662,6 +670,7 @@ class RuntimeWorkSupervisor:
         self,
         lanes: tuple[RuntimeWorkLane, ...] | list[RuntimeWorkLane],
         reset_cursor: bool = False,
+        periodic: bool = False,
     ) -> None:
         if not self._active or self._stopping:
             return
@@ -670,7 +679,7 @@ class RuntimeWorkSupervisor:
             if registration is not None and registration.live:
                 if reset_cursor:
                     registration.rewind_requested = True
-                registration.event.set()
+                registration.wake("timer_wakes" if periodic else "immediate_wakes")
 
     def _owns_service_instance(self) -> bool:
         return (
@@ -679,6 +688,7 @@ class RuntimeWorkSupervisor:
         )
 
     async def _coordinate(self, registration: _Registration) -> None:
+        lane = registration.token.lane
         while registration.live and not self._stopping:
             await registration.event.wait()
             registration.event.clear()
@@ -713,6 +723,7 @@ class RuntimeWorkSupervisor:
                 try:
                     registration.scan_started_at = self._monotonic()
                     try:
+                        count_runtime(lane, "scans")
                         with track_read_op("recovery_reconcile") as span:
                             items, has_more = await self.run_sync(
                                 partial(
@@ -737,7 +748,7 @@ class RuntimeWorkSupervisor:
                             registration.rewind_requested = True
                         await self._retry_wait(self._retry_backoff)
                         if registration.live and self._active and not self._stopping:
-                            registration.event.set()
+                            registration.wake()
                     break
                 if not registration.live or self._stopping:
                     break
@@ -758,9 +769,17 @@ class RuntimeWorkSupervisor:
                     registration.scan_cursor = None
                 for item in items:
                     if item.cursor_only:
+                        count_runtime(lane, "cursor_only")
                         continue
                     partition = str(item.partition_key or "").strip()
                     if not partition:
+                        continue
+                    if item.defer_until_partition_release:
+                        count_runtime(lane, "occupied_placeholders")
+                    # Occupied includes backoff. Only the current ledger can tell
+                    # whether expiry still owns this partition's retry after scan.
+                    if partition in registration.backoff_deadlines:
+                        count_runtime(lane, "skipped_backoff")
                         continue
                     if item.defer_until_partition_release:
                         # Some scans return an occupied partition only to preserve a
@@ -771,8 +790,9 @@ class RuntimeWorkSupervisor:
                         if partition in registration.workers:
                             registration.rewind_after_partitions.add(partition)
                         else:
+                            count_runtime(lane, "release_race_rewinds")
                             registration.rewind_requested = True
-                            registration.event.set()
+                            registration.wake()
                         continue
                     if partition in registration.workers:
                         # Row ordering can be finer-grained than the execution
@@ -780,14 +800,14 @@ class RuntimeWorkSupervisor:
                         # without polling its still-live owner.
                         registration.rewind_after_partitions.add(partition)
                         continue
-                    if partition in registration.backoff_deadlines:
-                        continue
                     if partition in scan_workers:
+                        count_runtime(lane, "release_race_rewinds")
                         # Its owner released during the scan. A fresh rewind,
                         # not this observation, may admit the skipped work.
                         registration.rewind_requested = True
-                        registration.event.set()
+                        registration.wake()
                         continue
+                    count_runtime(lane, "workers_started")
                     task = asyncio.create_task(
                         self._run_item(registration, item),
                         name=(
@@ -805,7 +825,7 @@ class RuntimeWorkSupervisor:
                     registration.expired_backoff_rewind_pending = False
                     registration.rewind_requested = True
                     if not registration.workers:
-                        registration.event.set()
+                        registration.wake()
                 if not has_more or len(registration.workers) >= self._lane_capacity:
                     break
                 if not page_advanced:
@@ -844,7 +864,7 @@ class RuntimeWorkSupervisor:
             if registration.scan_continuation_task is asyncio.current_task():
                 registration.scan_continuation_task = None
             if registration.live and self._active and not self._stopping:
-                registration.event.set()
+                registration.wake()
 
     async def _run_item(
         self,
@@ -855,7 +875,8 @@ class RuntimeWorkSupervisor:
         should_backoff = False
         try:
             if registration.live and self._owns_service_instance():
-                processed = await registration.handler.process(item)
+                with track_read_op("runtime_work_item"):
+                    processed = await registration.handler.process(item)
                 should_backoff = processed is False
             elif registration.live:
                 self._stop_for_lost_lease()
@@ -881,6 +902,7 @@ class RuntimeWorkSupervisor:
                 else:
                     self._rewind_after_partition_release(registration, partition)
             if should_backoff and registration.live and not self._stopping:
+                count_runtime(registration.token.lane, "backoffs")
                 self._start_partition_backoff(registration, partition)
             if (
                 registration.live
@@ -892,7 +914,7 @@ class RuntimeWorkSupervisor:
                     or registration.rewind_requested
                 )
             ):
-                registration.event.set()
+                registration.wake()
 
     def _start_partition_backoff(
         self,
@@ -954,7 +976,7 @@ class RuntimeWorkSupervisor:
                 and self._active
                 and not self._stopping
             ):
-                registration.event.set()
+                registration.wake("timer_wakes")
             if registration.live and registration.backoff_deadlines:
                 self._start_next_partition_backoff(registration)
 
@@ -966,7 +988,7 @@ class RuntimeWorkSupervisor:
                     self._stop_for_lost_lease()
                     return
                 self._report_overdue_workers()
-                self._notify_on_loop(tuple(self._registrations), True)
+                self._notify_on_loop(tuple(self._registrations), True, periodic=True)
         except asyncio.CancelledError:
             raise
 

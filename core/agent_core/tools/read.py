@@ -28,6 +28,7 @@ from core.agent_core.tools.args import (
     text_result,
 )
 from core.agent_core.tools.base import MAX_BYTES, MAX_LINES, ToolContext, ToolResult, ToolSpec
+from core.read_attribution import track_read_op
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.paths import (
     KIND_REASON,
@@ -160,12 +161,16 @@ def _load(
     """Everything read takes from the file, through one descriptor: the kind, the image type, the size,
     and the bytes. A file swapped or grown after an earlier check by path cannot get past its limits,
     and image work never looks past the bytes the cap allows."""
-    with os.fdopen(open_regular(absolute), "rb") as handle:
+    with track_read_op("tool_read_file") as span, os.fdopen(open_regular(absolute), "rb") as handle:
         head = handle.read(_IMAGE_SNIFF_BYTES)
         mime_type = _sniff_image(head)
-        if mime_type is None:
-            return _read_text(handle, absolute, path, offset, limit, cancelled)
-        image = _load_image(handle, head, mime_type)
+        try:
+            if mime_type is None:
+                return _read_text(handle, absolute, path, offset, limit, cancelled, span)
+            image = _load_image(handle, head, mime_type)
+        finally:
+            # Logical file extent consumed, not re-reading the sniffed prefix.
+            span.consumed_bytes = handle.tell()
     if isinstance(image, _Image):
         return image
     details = {"path": absolute, "mime_type": image.mime_type}
@@ -280,10 +285,11 @@ def _read_text(
     offset: Optional[int],
     limit: Optional[int],
     cancelled: Callable[[], bool],
+    span,
 ) -> ToolResult:
     start_line = offset - 1 if offset is not None else 0
     stop_line = start_line + limit if limit is not None else None
-    collected, total_lines, first_line_bytes = _scan_lines(handle, start_line, stop_line, cancelled)
+    collected, total_lines, first_line_bytes = _scan_lines(handle, start_line, stop_line, cancelled, span)
     if start_line >= total_lines:
         raise ToolInputError(f"Offset {offset} is beyond end of file ({total_lines} lines total)")
 
@@ -318,7 +324,7 @@ def _read_text(
 
 
 def _scan_lines(
-    handle: BinaryIO, start: int, stop: Optional[int], cancelled: Callable[[], bool] = lambda: False
+    handle: BinaryIO, start: int, stop: Optional[int], cancelled: Callable[[], bool] = lambda: False, span=None,
 ) -> tuple[list[str], int, int]:
     """Lines ``[start, stop)`` as Pi's ``text.split("\\n")`` gives them, without the ``\\r`` of a CRLF break,
     the file's line count, and the size of line ``start`` as it is shown.
@@ -369,6 +375,8 @@ def _scan_lines(
 
     def count_rest(chunk: bytes, pos: int) -> None:
         nonlocal index
+        if span is not None:
+            span.eof_tail_bytes += len(chunk) - pos
         if index == start:
             newline = chunk.find(b"\n", pos)
             measure(chunk[pos : len(chunk) if newline == -1 else newline], newline != -1)

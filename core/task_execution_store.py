@@ -902,6 +902,17 @@ class TaskExecutionStore:
             return self._sqlite.list_runs(status=status)
         return self._list_file_runs(status=status)
 
+    def unsettled_watch_run_id(self, definition_id: str) -> Optional[str]:
+        if self._sqlite is not None:
+            return self._sqlite.unsettled_watch_run_id(definition_id)
+        run = self.get_unsettled_watch_run(definition_id)
+        return str(run["id"]) if run else None
+
+    def watch_fence_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        if self._sqlite is not None:
+            return self._sqlite.watch_fence_run(run_id)
+        return self.get_run(run_id)
+
     def get_unsettled_watch_run(self, definition_id: str) -> Optional[dict[str, Any]]:
         """Return the oldest queued/running Watch follow-up for the admission fence."""
 

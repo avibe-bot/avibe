@@ -9,7 +9,7 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, or_, select, text, update
+from sqlalchemy import and_, case, exists, func, literal_column, or_, select, text, update
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -175,6 +175,10 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
     not_accepted = ~exists(select(message_deliveries.c.id).where(
         message_deliveries.c.id == agent_runs.c.delivery_id, message_deliveries.c.state == "accepted",
     ))
+    # Exclude source-first history indexes from these two live probes. Unary
+    # plus is a SQLite no-op here: the column and both compared values are text.
+    source_kind = literal_column("+agent_runs.source_kind")
+    live = func.unlikely(agent_runs.c.status.in_(_LIVE_RUN_STATUSES))
     own_receipt = or_(
         ~agent_runs.c.source_actor.startswith(IDLE_NOTICE_ACTOR_PREFIX),
         agent_runs.c.source_actor == f"{IDLE_NOTICE_ACTOR_PREFIX}{run_id or ''}",
@@ -184,8 +188,8 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
         # A accepts it; it is a return in flight. B's Runs to anyone else are not:
         # B's own delegate may work for hours (#4014 review).
         select(agent_runs.c.id).where(
-            agent_runs.c.source_kind == "agent", agent_runs.c.source_actor == recipient,
-            agent_runs.c.session_id == sender, agent_runs.c.status.in_(_LIVE_RUN_STATUSES), not_accepted,
+            source_kind == "agent", agent_runs.c.source_actor == recipient,
+            agent_runs.c.session_id == sender, live, not_accepted,
         ),
         select(agent_runs.c.id).where(
             agent_runs.c.session_id == recipient, agent_runs.c.callback_session_id == sender,
@@ -194,8 +198,8 @@ def pending_return_queries(sender: str, recipient: str, run_id: str | None = Non
                 agent_runs.c.status.in_(("failed", "canceled", "cancelled", "interrupted"))),
         ),
         select(agent_runs.c.id).where(
-            agent_runs.c.session_id == sender, agent_runs.c.status.in_(_LIVE_RUN_STATUSES),
-            agent_runs.c.source_kind == "callback", source_session == recipient, not_accepted, own_receipt,
+            agent_runs.c.session_id == sender, live,
+            source_kind == "callback", source_session == recipient, not_accepted, own_receipt,
         ),
     )
 
