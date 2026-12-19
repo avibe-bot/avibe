@@ -27,6 +27,7 @@ from vibe import browser_channel_custody as custody
 from vibe.account_assertion import verify_rs256_assertion
 from vibe.account_session_revoke import pairing_epoch
 from vibe.binding_admission import reset_in_progress
+from vibe.browser_lan_addresses import LanCandidate, private_ipv4
 from vibe.show_identity import ASSERTION_CLOCK_LEEWAY_SECONDS
 
 _A2_HEADER = b"avibe.browser.a2.1\n"
@@ -215,19 +216,41 @@ def load_registered_browser_identity() -> RegisteredBrowserIdentity:
         raise _state_unavailable() from None
 
 
-def register_browser_identity(*, loopback_port: int | None = None) -> RegisteredBrowserIdentity:
+def register_browser_identity(
+    *, loopback_port: int | None = None, lan_candidates: list[LanCandidate] | None = None,
+) -> RegisteredBrowserIdentity:
     """Serialize both publisher entry points without holding the config lock over the PUT."""
     if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
         raise MobileError("not_found", 404)
     lock = MigrationFileLock(get_state_dir() / "browser-channel-registration.lock", timeout_seconds=10)
     try:
+        if lan_candidates is not None:
+            _validate_lan_candidates(lan_candidates)
         with lock:
-            return _register_browser_identity(loopback_port)
+            return _register_browser_identity(loopback_port, lan_candidates)
     except (OSError, ValueError, RuntimeError, MigrationLockTimeout):
         raise _state_unavailable() from None
 
 
-def _register_browser_identity(loopback_port: int | None) -> RegisteredBrowserIdentity:
+def _validate_lan_candidates(candidates: list[LanCandidate]) -> None:
+    if len(candidates) > 2:
+        raise ValueError("Too many LAN candidates")
+    seen = set()
+    for candidate in candidates:
+        if not isinstance(candidate, dict) or set(candidate) != {"host", "port"}:
+            raise ValueError("Invalid LAN candidate")
+        host, port = candidate["host"], candidate["port"]
+        if not isinstance(host, str) or type(port) is not int or not 1024 <= port <= 65535:
+            raise ValueError("Invalid LAN candidate")
+        address = private_ipv4(host)
+        if address in seen:
+            raise ValueError("Duplicate LAN candidate")
+        seen.add(address)
+
+
+def _register_browser_identity(
+    loopback_port: int | None, lan_candidates: list[LanCandidate] | None,
+) -> RegisteredBrowserIdentity:
     from vibe.remote_access import BackendRequestError, _device_json_request
 
     def require_current_scope():
@@ -266,6 +289,8 @@ def _register_browser_identity(loopback_port: int | None) -> RegisteredBrowserId
     fields = {"public_key": key.public_key, "key_version": _KEY_VERSION}
     if loopback_port is not None:
         fields["loopback_port"] = loopback_port
+    if lan_candidates is not None:
+        fields["lan_candidates"] = lan_candidates
     try:
         receipt = _device_json_request(config, "PUT", "browser-channel-key", fields, timeout=5.0)
     except BackendRequestError as error:

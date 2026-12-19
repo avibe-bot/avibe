@@ -2,7 +2,7 @@ import { AccountClient, ExpiredAccountError, type AccountConfig, type AccountSes
 import { BrowserGroup } from './browser-group';
 import { BrowserChannel } from './channel';
 import { base64url, credentialGeneration, decodeBase64url } from './encoding';
-import { asInteger, asString, currentLocalCandidate, matchesPin, updateKnownPin, type InstancePin, type KnownPin } from './manifest-trust';
+import { asInteger, asString, currentLocalCandidate, matchesPin, routeFingerprint, updateKnownPin, withoutLanCandidates, type InstancePin, type KnownPin } from './manifest-trust';
 import { isPending, sameOffer, type Active, type InstanceRow, type Offer, type PopupCommand, type Snapshot, type Tab } from './popup-state';
 import { ChannelError, type Frame } from './secure-frame';
 import { snapshotPage } from './snapshot';
@@ -50,7 +50,9 @@ export class LinkController {
   private confirmations = new Map<string, { pin: InstancePin; token: string }>();
   private readonly live = new Map<string, BrowserChannel>();
   private readonly failed = new Set<string>();
+  private readonly unreachable = new Set<string>();
   private readonly retry = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryDelay = new Map<string, number>();
   private readonly offers = new Map<string, Offer>();
   private readonly operations = new Set<string>();
   private readonly recovery = new Map<string, Handover | Pending>();
@@ -71,7 +73,8 @@ export class LinkController {
   }
 
   private canDial(row: DirectoryEntry, pin?: InstancePin) {
-    return Boolean(pin && (currentLocalCandidate(pin) || (!this.policy.localOnly && row.available)));
+    return Boolean(pin && (currentLocalCandidate(pin) || (!this.policy.localOnly && row.available) ||
+      (row.relationship === 'owner' && pin.lanCandidates?.some((candidate) => candidate.expires > now()))));
   }
 
   start() {
@@ -184,7 +187,7 @@ export class LinkController {
     const link = this.saved.links[pin.id];
     const accountId = this.saved.session?.account.id;
     if (!accountId || !link || link.bindingId !== pin.bindingId) return;
-    return { pin, accountId, credentialDigest: await credentialGeneration(link.credential) };
+    return { pin: withoutLanCandidates(pin), accountId, credentialDigest: await credentialGeneration(link.credential) };
   }
 
   private async reconcile(pin: InstancePin, channel: BrowserChannel) {
@@ -230,11 +233,12 @@ export class LinkController {
         const pin = this.pins.get(row.id);
         const secret = this.live.has(row.id) ? this.saved.links[row.id] : undefined;
         return { id: row.id, origin: row.origin, name: row.name,
-          kind: row.relationship === 'owner' ? 'personal' : 'organization', pin,
+          kind: row.relationship === 'owner' ? 'personal' : 'organization', pin: pin && withoutLanCandidates(pin),
           confirmation: confirmation && this.canDial(row, confirmation.pin) ? confirmation.token : undefined,
           disconnectGeneration: secret ? await credentialGeneration(secret.credential) : undefined,
           status: confirmation ? 'key-changed' : this.live.has(row.id) ? 'connected' :
-            this.failed.has(row.id) ? 'identity-failed' : this.canDial(row, pin) ? 'available' : 'unavailable' };
+            this.failed.has(row.id) ? 'identity-failed' : !this.canDial(row, pin) ? 'unavailable' :
+            this.unreachable.has(row.id) ? 'route-unavailable' : 'available' };
       })),
     };
   }
@@ -297,6 +301,10 @@ export class LinkController {
     this.confirmations.clear();
     this.offers.clear();
     this.failed.clear();
+    this.unreachable.clear();
+    for (const timeout of this.retry.values()) clearTimeout(timeout);
+    this.retry.clear();
+    this.retryDelay.clear();
     this.ended = undefined;
     await this.persist();
     await Promise.allSettled([...this.live].map(([id, channel]) => this.revoke(id, channel)));
@@ -313,11 +321,12 @@ export class LinkController {
       const next = new Map<string, InstancePin>();
       const confirmations = new Map<string, { pin: InstancePin; token: string }>();
       for (const row of directory) {
-        const pin = manifest.instances.get(row.id);
-        if (!row.linkable || !pin || pin.origin !== row.origin || !this.policy.allowsInstanceOrigin(pin.origin)) continue;
+        const verified = manifest.instances.get(row.id);
+        if (!row.linkable || !verified || verified.origin !== row.origin || !this.policy.allowsInstanceOrigin(verified.origin)) continue;
+        const pin = row.relationship === 'owner' ? verified : withoutLanCandidates(verified);
         try {
           const previous = Object.hasOwn(this.saved.pins, row.id) ? this.saved.pins[row.id] : undefined;
-          const known = updateKnownPin(previous, pin, manifest.issued);
+          const known = updateKnownPin(previous, withoutLanCandidates(pin), manifest.issued);
           this.saved.pins = { ...this.saved.pins, [row.id]: known };
           if (known.pending) {
             const pending = this.confirmations.get(row.id);
@@ -333,6 +342,7 @@ export class LinkController {
                 channel.close();
                 await this.closed(row.id, channel);
               }
+              this.resetRetry(row.id);
             } else await this.retireIdentity(row.id);
           }
           next.set(row.id, pin);
@@ -340,6 +350,11 @@ export class LinkController {
       }
       const regainedAuthority = !this.authorityReady;
       this.authorityReady = true;
+      for (const id of new Set([...this.pins.keys(), ...next.keys()])) {
+        if (routeFingerprint(this.pins.get(id)) !== routeFingerprint(next.get(id))) {
+          this.resetRetry(id);
+        }
+      }
       this.pins = next;
       this.confirmations = confirmations;
       for (const [id, channel] of this.live) if (!next.has(id)) channel.close();
@@ -351,13 +366,18 @@ export class LinkController {
       await this.flushRevokes(session);
       if (reconnect) for (const row of directory) {
         const pin = next.get(row.id);
-        if (pin && this.canDial(row, pin) && Object.hasOwn(this.saved.links, row.id)) await this.dial(pin, session, false);
+        if (pin && this.canDial(row, pin) && !this.retry.has(row.id) && Object.hasOwn(this.saved.links, row.id)) {
+          await this.dial(pin, session, false);
+        }
       }
     } catch (error) {
       if (error instanceof ExpiredAccountError) { await this.signOut(); return; }
       this.authorityReady = false;
       this.attachment = undefined;
       this.confirmations.clear();
+      if (reconnect) for (const id of Object.keys(this.saved.links)) {
+        if (!this.live.has(id)) this.scheduleReconnect(id);
+      }
     } finally { this.changed(); }
   }
 
@@ -369,16 +389,17 @@ export class LinkController {
     await this.persist();
     for (const entry of confirmed) {
       const pin = this.pins.get(entry.id);
-      if (pin && entry.pin && matchesPin(pin, entry.pin) && this.directory.some((row) => row.id === entry.id && this.canDial(row, pin))) {
+      if (!pin || !entry.pin || !matchesPin(pin, entry.pin)) {
+        this.failed.add(entry.id);
+      } else if (this.directory.some((row) => row.id === entry.id && this.canDial(row, pin))) {
         await this.dial(pin, session, true);
-      } else this.failed.add(entry.id);
+      }
     }
   }
 
   private async retireIdentity(id: string) {
     delete this.saved.links[id];
-    clearTimeout(this.retry.get(id));
-    this.retry.delete(id);
+    this.resetRetry(id);
     const channel = this.live.get(id);
     if ((this.handover ?? this.pending)?.scope.pin.id === id) await this.takeBack('instance-ended', false);
     for (const [key, offer] of this.offers) if (offer.instanceId === id) this.offers.delete(key);
@@ -403,8 +424,8 @@ export class LinkController {
       throw error;
     }
     this.confirmations.delete(id);
-    this.pins.set(id, pending);
-    await this.dial(pending, session, true);
+    this.pins.set(id, confirmation.pin);
+    await this.dial(confirmation.pin, session, true);
   }
 
   private async dial(pin: InstancePin, session: AccountSession, confirmed: boolean) {
@@ -412,11 +433,14 @@ export class LinkController {
       revoke.accountId === session.account.id && keepsConsent(revoke.pin, pin))) return;
     let channel: BrowserChannel | undefined;
     try {
+      if (confirmed) this.resetRetry(pin.id);
       this.failed.delete(pin.id);
+      this.unreachable.delete(pin.id);
       let secret = Object.hasOwn(this.saved.links, pin.id) ? this.saved.links[pin.id] : undefined;
       if (secret?.bindingId !== pin.bindingId) secret = undefined;
       if (!secret && !confirmed) return;
       channel = await BrowserChannel.open(pin);
+      this.retryDelay.delete(pin.id);
       if (!secret) {
         const challenge = asString((await channel.exchange({ type: 'link_challenge' }, 'link_challenge')).challenge);
         if (decodeBase64url(challenge).length !== 32) throw new Error('Invalid challenge');
@@ -436,19 +460,31 @@ export class LinkController {
       if (error instanceof ChannelError && ['invalid_link', 'invalid_assertion', 'credential_reused', 'credential_retired'].includes(error.code)) {
         if ((this.handover ?? this.pending)?.scope.pin.id === pin.id) await this.takeBack('instance-ended', false);
         delete this.saved.links[pin.id];
+        this.resetRetry(pin.id);
         await this.persist();
       }
-      this.failed.add(pin.id);
+      if (error instanceof ChannelError && ['transport_unavailable', 'handshake_timeout'].includes(error.code)) {
+        this.unreachable.add(pin.id);
+      } else this.failed.add(pin.id);
       this.scheduleReconnect(pin.id);
     } finally { channel?.close(); this.changed(); }
   }
 
   private scheduleReconnect(id: string) {
     if (!Object.hasOwn(this.saved.links, id) || this.retry.has(id)) return;
+    const wait = this.retryDelay.get(id) ?? 1_000;
+    this.retryDelay.set(id, Math.min(wait * 2, 15_000));
     this.retry.set(id, setTimeout(() => {
       this.retry.delete(id);
       void this.enqueue(() => this.refresh()).catch(() => this.changed());
-    }, 1_000));
+    }, wait));
+  }
+
+  private resetRetry(id: string) {
+    clearTimeout(this.retry.get(id));
+    this.retry.delete(id);
+    this.retryDelay.delete(id);
+    this.unreachable.delete(id);
   }
 
   private async unlink(id: string, generation: string) {
@@ -467,8 +503,7 @@ export class LinkController {
     await chrome.storage.local.set({ avibeBrowserAccount: next });
     this.saved = next;
     this.confirmations.delete(id);
-    clearTimeout(this.retry.get(id));
-    this.retry.delete(id);
+    this.resetRetry(id);
     const channel = this.live.get(id);
     const clearing = hadConsent ? this.takeBack('taken-back', false) : undefined;
     if (channel) {

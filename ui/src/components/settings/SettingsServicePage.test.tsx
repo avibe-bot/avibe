@@ -2,7 +2,7 @@
 /* @vitest-environment-options {"url": "http://127.0.0.1:5123/settings/service"} */
 
 import { createInstance } from 'i18next';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
@@ -172,6 +172,33 @@ describe('the console server address for someone who is not the owner', () => {
     // Run control and the instance name are as before.
     expect(screen.getByRole('button', { name: en.common.restart })).toBeTruthy();
     expect(screen.getByRole('button', { name: en.common.save })).toBeTruthy();
+  });
+});
+
+describe('browser LAN consent', () => {
+  it('shows the disclosure before saving only the owner’s LAN preference', async () => {
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_lan: true } });
+    api.mutateConfig.mockResolvedValue({});
+    renderPage();
+
+    const toggle = await screen.findByRole('switch', { name: en.settings.browserLanTitle });
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByText(en.settings.browserLanDisclosure).id).toBe(toggle.getAttribute('aria-describedby'));
+    await userEvent.click(toggle);
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+    expect(api.mutateConfig).toHaveBeenCalledExactlyOnceWith([
+      { kind: 'set', path: ['ui', 'browser_lan_enabled'], value: true },
+    ]);
+    expect(apiFetch).not.toHaveBeenCalled();
+  });
+
+  it('does not offer this control to a member', async () => {
+    authorization.capabilities = { is_instance_owner: false };
+    api.getConfig.mockResolvedValue({ ui: {}, capabilities: { browser_lan: true } });
+    renderPage();
+
+    await screen.findByText(en.settings.consoleServerOwnerOnly);
+    expect(screen.queryByRole('switch', { name: en.settings.browserLanTitle })).toBeNull();
   });
 });
 

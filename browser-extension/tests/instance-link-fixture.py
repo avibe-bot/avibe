@@ -1,7 +1,6 @@
 """Run the avibe instance channel against the Chromium extension on loopback TLS."""
 
 import asyncio
-from contextlib import aclosing
 import base64
 import hashlib
 import json
@@ -11,7 +10,10 @@ import secrets
 import socket
 import ssl
 import subprocess
+import sys
 import time
+from contextlib import ExitStack, aclosing
+from ipaddress import IPv4Network
 from pathlib import Path
 
 import httpx
@@ -39,12 +41,15 @@ from tests.test_browser_channel_identity import (
     synthetic_custody as synthetic_custody,
 )
 from vibe import browser_channel_identity, internal_client, ui_browser_account_channel, ui_server
-from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_loopback_browser_app
+from vibe.ui_browser_account_channel import CONNECTION_PATH, EXTENSION_ORIGINS_ENV, create_local_browser_app
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = "/api/browser-extension"
 CID = "avibe-browser-fixture"
 ACCOUNT = {"id": "linked-account", "email": "linked@example.test"}
+LAN_HOSTS = ("192.168.81.10", "192.168.81.11")
+LAN_NETWORK = IPv4Network("192.168.81.0/24")
+LAN_CLIENT = "192.168.81.20"
 
 
 def encode(value):
@@ -56,6 +61,13 @@ def encode(value):
 def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mode):
     assert os.environ.get("AVIBE_HOME") == str(tmp_path)
     staging = build_mode == "staging"
+    lan_fixture = staging and os.environ.get("AVIBE_LINK_FIXTURE_LAN") == "1"
+    lan_exec = os.environ.get("AVIBE_LINK_FIXTURE_LAN_EXEC") if lan_fixture else None
+    if lan_fixture:
+        assert sys.platform == "linux"
+        netns = os.environ.get("AVIBE_LAN_INSTANCE_NS", "")
+        assert re.fullmatch(r"avibe-instance-[A-Za-z0-9]{6}", netns)
+        assert os.stat("/proc/self/ns/net").st_ino == os.stat(f"/run/netns/{netns}").st_ino
     client_id = "avibe-browser-staging-test" if staging else CID
     run_snapshot = staging or os.environ.get("AVIBE_LINK_FIXTURE_TEST_SNAPSHOT") == "1"
     cert = tmp_path / "cert.pem"
@@ -74,6 +86,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
     requests = []
     posts = 0
     local_gets = 0
+    lan_gets = [0, 0]
+    lan_index = 0
     stalled_stream = None
     live_stream = None
     silence_started = None
@@ -91,6 +105,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
     retirement_frames = []
     route_offline = False
     drop_revoke_receipt = False
+    cut_snapshot_result = False
     track_revocation = False
     race_on_ticket = False
     registration_race = None
@@ -98,7 +113,12 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
     send_frame = ui_browser_account_channel._ProtectedStream.send
 
     async def read_for_disconnect(stream):
+        nonlocal cut_snapshot_result, route_offline
         frame = await read_frame(stream)
+        if cut_snapshot_result and frame["type"] == "browser.result":
+            cut_snapshot_result = False
+            route_offline = True
+            raise ui_browser_account_channel.InvalidBrowserTransport
         if track_revocation:
             disconnect_frames.append(frame["type"])
         return frame
@@ -164,11 +184,28 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
     monkeypatch.setattr(internal_client, "browser_channel_request", controller_request)
     monkeypatch.setattr(internal_client, "browser_channel_events", controller_events)
 
-    with socket.socket() as listener, socket.socket() as loopback_listener:
+    with ExitStack() as sockets:
+        listener, loopback_listener = [sockets.enter_context(socket.socket()) for _ in range(2)]
         listener.bind(("127.0.0.1", 0))
         loopback_listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
         loopback_port = loopback_listener.getsockname()[1]
+        account_sockets = [listener]
+        bindings = {("127.0.0.1", loopback_port): None}
+        lan_sockets = []
+        lan_candidates = []
+        if lan_fixture:
+            if lan_exec:
+                account_bridge = sockets.enter_context(socket.socket())
+                account_bridge.bind((LAN_HOSTS[0], port))
+                account_sockets.append(account_bridge)
+            for host in LAN_HOSTS:
+                test_socket = sockets.enter_context(socket.socket())
+                test_socket.bind((host, 0))
+                destination = test_socket.getsockname()
+                bindings[destination] = LAN_NETWORK
+                lan_sockets.append(test_socket)
+                lan_candidates.append({"host": host, "port": destination[1]})
         account_origin = f"https://127.0.0.1:{port}"
         instance_origin = "https://browser-test-app.avibe.tech" if staging else f"https://instance.fixture.test:{port}"
         page_origin = f"https://{'page.example.test' if staging else 'page.fixture.test'}:{port}"
@@ -180,7 +217,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
 
         async def fixture(request):
             nonlocal origin, stalled_stream, silence_started, manifest_gate, manifest_waiting, child
-            nonlocal route_offline, drop_revoke_receipt, track_revocation, race_on_ticket
+            nonlocal route_offline, drop_revoke_receipt, track_revocation, race_on_ticket, lan_index, cut_snapshot_result
             params = request.query_params
             path = request.url.path
             if path == "/fixture/control":
@@ -192,6 +229,11 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                 if action.get("replace_connection"):
                     connection, = state.service._by_device.values()
                     await state.service.detach(connection)
+                if action.get("move_lan"):
+                    assert lan_exec and lan_index == 0 and route_offline
+                    lan_servers[0].should_exit = True
+                    await asyncio.wrap_future(lan_tasks[0])
+                    lan_index = 1
                 if action.get("reconnect_during_registration_change"):
                     connection, = state.service._by_device.values()
                     race_on_ticket = True
@@ -275,6 +317,9 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                     assert not drop_replies
                     drop_replies.extend((("handover.result", "accepted"), ("hold.recovery", "attached")))
                 if action.get("snapshot"):
+                    if action.get("cut_snapshot_result"):
+                        assert lan_exec
+                        cut_snapshot_result = True
                     try:
                         return JSONResponse(await controller_request("agent", {
                             "verb": "snapshot", "target": action["snapshot"], "caller_env": caller.to_env(),
@@ -288,7 +333,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                     rows = db.execute(select(grants).order_by(grants.c.ended_at, grants.c.revision)).mappings().all()
                 return JSONResponse({
                     "connections": len(state.service._by_device), "gets": stream_gets, "local_gets": local_gets,
-                    "posts": posts, "loopback_port": loopback_port,
+                    "posts": posts, "loopback_port": loopback_port, "lan_gets": lan_gets,
+                    "lan_candidate": lan_candidates[lan_index] if lan_fixture else None,
                     "active": [row["id"] for row in rows if row["ended_reason"] is None],
                     "attached": [connection.recovered_hold_id for connection in state.service._by_device.values()
                                  if connection.recovered_hold_id is not None],
@@ -354,6 +400,11 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                                          "binding_id": claims["binding_id"], "key_version": claims["key_version"],
                                          "public_key": encode(state.key),
                                          "local_candidate": {"port": loopback_port, "exp": now + 180}}]}
+                if lan_fixture:
+                    working = {**lan_candidates[lan_index], "exp": now + 180}
+                    # No host occupies this address in the test network.
+                    unreachable = {"host": "192.168.81.12", "port": working["port"], "exp": now + 180}
+                    fields["instances"][0]["lan_candidates"] = [unreachable, working] if lan_index == 0 else [working]
                 head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": client_id}
                 signed = ".".join(encode(json.dumps(part).encode()) for part in (head, fields))
                 return JSONResponse({"manifest": signed + "." + encode(manifest_signer.sign(signed.encode()))})
@@ -367,10 +418,10 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                 return JSONResponse({"assertion": state.make_token(new_claims), "expires_in": 60})
             return Response(status_code=404)
 
-        async def application(scope, receive, send, *, loopback=False):
+        async def application(scope, receive, send, *, loopback=False, lan=None):
             nonlocal stream_gets, local_gets, posts, live_stream, silence_ended
             if scope["path"] != CONNECTION_PATH:
-                if loopback:
+                if loopback or lan is not None:
                     return await local_app(scope, receive, send)
                 result = await fixture(Request(scope, receive))
                 return await result(scope, receive, send)
@@ -378,7 +429,9 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
             headers = dict(scope["headers"])
             trace = {"method": method, "cookie": b"cookie" in headers, "authorization": b"authorization" in headers,
                      "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"]),
-                     "loopback": loopback}
+                     "loopback": loopback, "lan": lan is not None}
+            if lan is not None:
+                trace["expected_peer"] = scope["client"][0] == LAN_CLIENT
             if method == "OPTIONS":
                 trace["preflight_method"] = headers.get(b"access-control-request-method", b"").decode()
             requests.append(trace)
@@ -402,6 +455,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                     if method == "GET" and status == 200:
                         if loopback:
                             local_gets += 1
+                        elif lan is not None:
+                            lan_gets[lan] += 1
                         else:
                             stream_gets += 1
                         live_stream = stream_id = dict(message["headers"])[b"x-avibe-stream"]
@@ -411,23 +466,35 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                 await send(message)
 
             try:
-                await (local_app if loopback else ui_server.app)(scope, receive, observe)
+                await (local_app if loopback or lan is not None else ui_server.app)(scope, receive, observe)
             finally:
                 if stream_id is not None and stream_id == stalled_stream and silence_ended is None:
                     silence_ended = time.monotonic()
 
         server = uvicorn.Server(uvicorn.Config(application, lifespan="off", log_config=None, access_log=False,
                                               ssl_keyfile=str(key), ssl_certfile=str(cert)))
-        local_app = create_loopback_browser_app(loopback_port)
+        local_app = create_local_browser_app(bindings)
 
         async def local_application(scope, receive, send):
             await application(scope, receive, send, loopback=True)
 
-        local_server = uvicorn.Server(uvicorn.Config(local_application, lifespan="off", log_config=None,
-            access_log=False, proxy_headers=False, timeout_graceful_shutdown=0))
+        def local_listener(handler):
+            return uvicorn.Server(uvicorn.Config(handler, lifespan="off", log_config=None,
+                access_log=False, proxy_headers=False, timeout_graceful_shutdown=0))
+
+        local_server = local_listener(local_application)
         portal = state.client.portal
-        task = portal.start_task_soon(server.serve, [listener])
+        task = portal.start_task_soon(server.serve, account_sockets)
         local_task = portal.start_task_soon(local_server.serve, [loopback_listener])
+        lan_servers = []
+        lan_tasks = []
+        for index, test_socket in enumerate(lan_sockets):
+            async def lan_application(scope, receive, send, *, index=index):
+                await application(scope, receive, send, lan=index)
+
+            lan_server = local_listener(lan_application)
+            lan_servers.append(lan_server)
+            lan_tasks.append(portal.start_task_soon(lan_server.serve, [test_socket]))
         try:
             with httpx.Client(verify=ssl.create_default_context(cafile=cert), trust_env=False) as client:
                 for _ in range(200):
@@ -471,13 +538,19 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
             else:
                 subprocess.run(["npm", "run", "build"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=180)
             env["AVIBE_LINK_FIXTURE_BUILD_MODE"] = build_mode
-            subprocess.run(["node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension", env=env, check=True, timeout=120)
+            launcher = [lan_exec, str(port), LAN_HOSTS[0]] if lan_exec else []
+            subprocess.run([*launcher, "node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension",
+                           env=env, check=True, timeout=220 if lan_exec else 120)
         finally:
             server.should_exit = True
             local_server.should_exit = True
+            for lan_server in lan_servers:
+                lan_server.should_exit = True
             try:
                 task.result(timeout=10)
                 local_task.result(timeout=10)
+                for lan_task in lan_tasks:
+                    lan_task.result(timeout=10)
             finally:
                 if child is not None:
                     child.close()

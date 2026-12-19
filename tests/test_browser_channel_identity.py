@@ -16,7 +16,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from ipaddress import IPv4Interface, IPv4Network
 from pathlib import Path
+from queue import Queue
 from sqlite3 import OperationalError
 from types import SimpleNamespace
 from uuid import uuid4
@@ -753,6 +755,112 @@ def test_loopback_listener_advertises_its_bound_port_and_serves_only_the_channel
             assert response.headers["Access-Control-Allow-Origin"] == _ORIGIN
     with socket.socket() as probe:
         assert probe.connect_ex(("127.0.0.1", port)) != 0
+
+
+def test_lan_listener_withdraws_and_closes_only_its_own_stream(account_socket, monkeypatch):
+    from vibe import ui_browser_account_channel as transport
+
+    registrations = Queue()
+    enabled = threading.Event()
+
+    def register(config, method, suffix, body, *, timeout):
+        assert (method, suffix) == ("PUT", "browser-channel-key")
+        registrations.put(body)
+        return {"binding_id": account_socket.claims["binding_id"], "key_version": 1}
+
+    monkeypatch.setattr(remote_access, "_device_json_request", register)
+    monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.03)
+    # Exercise actual TCP sockets, but never listen on the test machine's LAN.
+    monkeypatch.setattr(browser_loopback, "_configured_interfaces",
+                        lambda: [IPv4Interface("127.0.0.1/8")] if enabled.is_set() else [])
+    monkeypatch.setattr(transport, "direct_peer", lambda host, network: host == "127.0.0.1")
+    monkeypatch.setattr(identity, "private_ipv4", lambda host: host)
+    origin = {"Origin": _ORIGIN}
+
+    with browser_loopback.serving_browser_loopback(), httpx.Client(timeout=3, trust_env=False) as http:
+        initial = registrations.get(timeout=5)
+        local = f"http://127.0.0.1:{initial['loopback_port']}"
+        assert "lan_candidates" not in initial
+        enabled.set()
+        candidates = registrations.get(timeout=5)["lan_candidates"]
+        [candidate] = candidates
+        lan = f"http://127.0.0.1:{candidate['port']}"
+        assert lan != local
+        assert http.get(lan + "/api/session", headers=origin).status_code == 404
+        assert http.get(lan + _PATH, headers={**origin, "Host": "ignored.example"}).status_code == 403
+        assert http.get(lan + _PATH, headers={**origin, "Cookie": "fixture=1"}).status_code == 403
+        with http.stream("GET", lan + _PATH, headers=origin) as stream:
+            assert stream.status_code == 200
+            raw = stream.iter_raw()
+            assert next(raw) == b"AVB2"
+            headers = {**origin, "X-Avibe-Stream": stream.headers["X-Avibe-Stream"]}
+            assert http.post(local + _PATH, headers=headers, content=b"test").status_code == 404
+            enabled.clear()
+            assert registrations.get(timeout=5)["lan_candidates"] == []
+            with pytest.raises(httpx.RemoteProtocolError):
+                next(raw)
+        with pytest.raises(httpx.ConnectError):
+            http.get(lan + _PATH, headers=origin)
+        assert http.options(local + _PATH, headers={**origin, "Access-Control-Request-Method": "POST"}).status_code == 204
+
+
+def test_browser_lan_prefers_the_default_private_interface_and_excludes_virtual_or_invalid_addresses(monkeypatch):
+    from vibe import browser_lan_addresses as addresses
+
+    def entry(host, mask="255.255.255.0"):
+        return SimpleNamespace(family=socket.AF_INET, address=host, netmask=mask, ptp=None)
+
+    interfaces = {
+        "eth0": [entry("10.22.4.20"), entry("10.22.4.20"), entry("169.254.1.20")],
+        "wlan0": [entry("192.168.70.20"), entry("192.168.70.255")],
+        "enp0s3": [entry("172.16.5.20")],
+        "enp0s8": [entry("10.1.0.2", "128.0.0.0")],
+        "utun0": [entry("10.0.0.22")],
+        "veth0": [entry("172.16.1.20")],
+        "bridge0": [entry("192.168.1.20")],
+    }
+    monkeypatch.setattr(addresses.psutil, "net_if_addrs", lambda: interfaces)
+    monkeypatch.setattr(addresses.psutil, "net_if_stats",
+                        lambda: {name: SimpleNamespace(isup=True, flags="up") for name in interfaces})
+    monkeypatch.setattr(addresses, "_default_source", lambda: "192.168.70.20")
+    assert addresses.lan_interfaces() == [IPv4Interface("192.168.70.20/24"), IPv4Interface("10.22.4.20/24")]
+
+
+def test_browser_lan_windows_uses_the_os_physical_inventory_not_english_or_virtual_adapter_names(monkeypatch):
+    from vibe import browser_lan_addresses as addresses
+
+    interfaces = {"Wi-Fi": "192.168.70.20", "Réseau bureau": "10.22.4.20", "Ethernet 5": "172.16.5.20"}
+    monkeypatch.setattr(addresses, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(addresses, "_default_source", lambda: "192.168.70.20")
+    monkeypatch.setattr(addresses.psutil, "net_if_stats",
+                        lambda: {name: SimpleNamespace(isup=True, flags="") for name in interfaces})
+    monkeypatch.setattr(addresses.psutil, "net_if_addrs", lambda: {
+        name: [SimpleNamespace(family=socket.AF_INET, address=host, netmask="255.255.255.0", ptp=None)]
+        for name, host in interfaces.items()
+    })
+
+    def list_physical(command, **kwargs):
+        assert "Get-NetAdapter -Physical" in command[-1]
+        assert "-NoProfile" in command
+        return SimpleNamespace(stdout='["Wi-Fi","Réseau Bureau"]')
+
+    monkeypatch.setattr(addresses.subprocess, "run", list_physical)
+    assert addresses.lan_interfaces() == [IPv4Interface("192.168.70.20/24"), IPv4Interface("10.22.4.20/24")]
+
+
+@pytest.mark.asyncio
+async def test_lan_channel_uses_socket_peer_and_endpoint_not_forwarded_headers(account_socket):
+    from vibe.ui_browser_account_channel import create_local_browser_app
+
+    endpoint = "192.168.70.20", 49152
+    app = create_local_browser_app({endpoint: IPv4Network("192.168.70.0/24")})
+    base = f"http://{endpoint[0]}:{endpoint[1]}"
+    headers = {"Origin": _ORIGIN, "Access-Control-Request-Method": "POST"}
+    for peer, expected in (("192.168.70.21", 204), ("192.168.71.21", 403), ("192.168.70.255", 403)):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(peer, 12345)), base_url=base) as http:
+            response = await http.options(_PATH, headers={**headers, "X-Forwarded-For": "192.168.70.21"})
+            assert response.status_code == expected
+            assert (response.headers.get("Access-Control-Allow-Origin") == _ORIGIN) is (expected == 204)
 
 
 def test_v2_downlink_headers_flush_before_the_first_post(account_socket):

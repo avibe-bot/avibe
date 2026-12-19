@@ -17,7 +17,7 @@ export interface InstanceRow extends Instance {
   pin?: InstancePin;
   confirmation?: string;
   disconnectGeneration?: string;
-  status: 'available' | 'unavailable' | 'connected' | 'identity-failed' | 'key-changed';
+  status: 'available' | 'unavailable' | 'route-unavailable' | 'connected' | 'identity-failed' | 'key-changed';
 }
 
 export interface Offer {

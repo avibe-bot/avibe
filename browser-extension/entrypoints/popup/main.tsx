@@ -59,7 +59,8 @@ function Row({ row, toggle, action }: { row: InstanceRow; toggle?: { value: bool
   const personal = row.kind === 'personal';
   const Icon = personal ? UserRound : Building2;
   const status = {
-    available: '', connected: t('connected'), unavailable: t('unavailable'), 'identity-failed': t('identityFailed'),
+    available: '', connected: t('connected'), unavailable: t('unavailable'), 'route-unavailable': t('unavailable'),
+    'identity-failed': t('identityFailed'),
     'key-changed': t('instanceKeyChanged'),
   }[row.status];
   return (
@@ -158,9 +159,9 @@ function Popup() {
         else void act({ type: 'disconnect', ...target });
       }}>{t('disconnect')}</Button>;
     }
-    if (row.status === 'available' || row.status === 'identity-failed') return <Button size="compact" variant="outline" disabled={busy}
+    if (row.status === 'available' || row.status === 'identity-failed' || row.status === 'route-unavailable') return <Button size="compact" variant="outline" disabled={busy}
       onClick={() => void act({ type: 'connect', confirmed: [{ id: row.id, origin: row.origin, pin: row.pin }] })}>
-      {row.status === 'identity-failed' ? t('retry') : t('connect')}
+      {row.status === 'available' ? t('connect') : t('retry')}
     </Button>;
     return null;
   };

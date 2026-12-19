@@ -812,6 +812,7 @@ def test_generic_config_hides_cocoon_policy_without_resetting_persistence(manage
     ('owner', {'trusted_public_origins': ['https://workbench.example.test']}, 'proxy_origin_change_requires_direct_owner'),
     ('member', {'setup_port': 16318}, 'listener_change_requires_owner'),
     ('member', {'setup_host': 'localhost'}, 'listener_change_requires_owner'),
+    ('member', {'browser_lan_enabled': True}, 'browser_lan_change_requires_owner'),
 ])
 def test_network_authority_change_rejected_without_writing(management_http, role, patch, error):
     request = management_http(role)

@@ -1,5 +1,7 @@
 import { decodeBase64url, decodeUtf8, utf8 } from './encoding';
 
+export interface LanCandidate { host: string; port: number; expires: number }
+
 export interface InstancePin {
   id: string;
   origin: string;
@@ -7,15 +9,36 @@ export interface InstancePin {
   keyVersion: number;
   publicKey: string;
   localCandidate?: { port: number; expires: number };
+  lanCandidates?: LanCandidate[];
 }
 
-export function loopbackOrigin(port: number): string {
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid loopback port');
-  return `http://127.0.0.1:${port}`;
+function localOrigin(host: string, port: number): string {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid local port');
+  return `http://${host}:${port}`;
+}
+
+export function loopbackOrigin(port: number): string { return localOrigin('127.0.0.1', port); }
+
+export function lanOrigin(host: string, port: number): string {
+  if (!/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(host)) throw new Error('Invalid LAN host');
+  const octets = host.split('.').map(Number);
+  const [first, second] = octets;
+  if (octets.join('.') !== host || octets.some((part) => part > 255) || !(first === 10 || (first === 172 && second! >= 16 && second! <= 31) ||
+      (first === 192 && second === 168))) throw new Error('Invalid LAN host');
+  return localOrigin(host, port);
 }
 
 export function currentLocalCandidate(pin: InstancePin, now = Date.now() / 1000) {
   return pin.localCandidate && pin.localCandidate.expires > now ? pin.localCandidate : undefined;
+}
+
+export function withoutLanCandidates(pin: InstancePin): InstancePin {
+  const { lanCandidates: _lan, ...identity } = pin;
+  return identity;
+}
+
+export function routeFingerprint(pin?: InstancePin): string {
+  return JSON.stringify([pin?.localCandidate?.port, pin?.lanCandidates?.map(({ host, port }) => [host, port])]);
 }
 
 export function matchesPin(pin: InstancePin, instance: InstancePin): boolean {
@@ -111,6 +134,24 @@ export async function verifyManifest(compact: string, authority: ManifestAuthori
         throw new Error('Invalid loopback candidate');
       }
       if (expiresAt > now) pin.localCandidate = { port, expires: expiresAt };
+    }
+    if (entry.lan_candidates !== undefined) {
+      const candidates = entry.lan_candidates;
+      if (!Array.isArray(candidates) || candidates.length === 0 || candidates.length > 2) throw new Error('Invalid LAN candidates');
+      const hosts = new Set<string>();
+      pin.lanCandidates = candidates.flatMap((raw: unknown) => {
+        const candidate = asObject(raw);
+        const host = asString(candidate.host);
+        const port = asInteger(candidate.port);
+        const exp = asInteger(candidate.exp);
+        lanOrigin(host, port);
+        if (Object.keys(candidate).length !== 3 || hosts.has(host) || exp <= issued || exp > expires || exp - issued > 180) {
+          throw new Error('Invalid LAN candidate');
+        }
+        hosts.add(host);
+        return exp > now ? [{ host, port, expires: exp }] : [];
+      });
+      if (!pin.lanCandidates.length) delete pin.lanCandidates;
     }
     if (decodeBase64url(pin.publicKey).length !== 32 || instances.has(pin.id) || origins.has(pin.origin)) {
       throw new Error('Ambiguous or invalid instance entry');
