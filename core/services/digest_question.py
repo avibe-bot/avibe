@@ -72,7 +72,11 @@ MENTION = re.compile(r'[@#]<([A-Za-z0-9_.:-]+)>')
 def _plain(s: str) -> str:
     # Do this after decoding too. For example a JSON escape can contain a terminal control.
     s = ''.join(c for c in s.replace('\r\n', '\n') if c.isprintable() or c in '\n\t')
-    return MENTION.sub(r'\1', s).strip()
+    # Each successful substitution removes three characters, so nesting is bounded
+    # by the input length. One pass alone can uncover another active mention.
+    while (clean := MENTION.sub(r'\1', s)) != s:
+        s = clean
+    return s.strip()
 
 
 def _line(s: str) -> str:
@@ -100,7 +104,7 @@ def _fields(doing='', state='', attention='', refs=(), changed=(), notes='', war
         elif _word(value) in allowed:
             return _word(value)
         else:
-            raw[key] = value
+            raw[key] = value[:64].rstrip()
             warnings.append('bad_' + key)
         return fallback
 
@@ -111,16 +115,19 @@ def _fields(doing='', state='', attention='', refs=(), changed=(), notes='', war
     state = enum(state, 'state', STATES, 'unknown')
     attention = enum(attention, 'attention', ATTENTION, 'none')
     items = []
-    for relation, ref, text in refs:
-        rel = _word(_line(relation))
-        item = {'relation': rel, 'ref': _line(ref) or 'none', 'text': cut(_line(text), 'refs')}
+    if len(refs) > 12:
+        warnings.append('too_many:refs')
+    for entry in refs[:12]:
+        if not isinstance(entry, dict):
+            warnings.append('bad_ref_item')
+            continue
+        relation, ref, text = (_line(_scalar(entry.get(k))) for k in ('relation', 'ref', 'text'))
+        rel = _word(relation)
+        item = {'relation': rel, 'ref': cut(ref, 'refs', 120) or 'none', 'text': cut(text, 'refs')}
         if rel not in RELATIONS:
-            item.update(relation='unknown', raw_relation=_line(relation))
+            item.update(relation='unknown', raw_relation=relation[:64].rstrip())
             warnings.append('bad_relation')
         items.append(item)
-    if len(items) > 12:
-        warnings.append('too_many:refs')
-        items = items[:12]
     changes = [line for s in changed if (line := _line(s))]
     if len(changes) > 3:
         warnings.append('too_many:changed')
@@ -227,16 +234,11 @@ def _read(text):
         except ValueError:
             data = json.loads(_repair(obj))
             warnings.append('repaired')
-        refs = []
-        items = data.get('refs')
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, dict):
-                    refs.append(tuple(_scalar(item.get(k)) for k in ('relation', 'ref', 'text')))
-                else:
-                    warnings.append('bad_ref_item')
-        elif items not in (None, '', 'none'):
-            warnings.append('bad_refs')
+        refs = data.get('refs')
+        if not isinstance(refs, list):
+            if refs not in (None, '', 'none'):
+                warnings.append('bad_refs')
+            refs = []
         changed = data.get('changed')
         changes = [_scalar(c) for c in changed] if isinstance(changed, list) else _scalar(changed).splitlines()
         return _fields(_scalar(data.get('doing')), _scalar(data.get('state')), _scalar(data.get('attention')),

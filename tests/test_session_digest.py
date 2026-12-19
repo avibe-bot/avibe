@@ -181,6 +181,30 @@ def test_record_preserves_roster_lines_without_exposing_control_characters_or_ac
     assert validate('{"doing":"\\u001bunsafe"}')['tags']['doing'] == 'unsafe'
 
 
+def test_only_retained_reference_items_affect_warnings_and_fields_are_bounded_before_reuse():
+    # A count cap alone let a single large id dominate the roster and next request.
+    row = dict(relation='holds', ref='artifact', text='testing')
+    answer = dict(doing='testing', state='done', attention='none',
+                  refs=[row] * 12 + [dict(relation='bad', text='x' * 241), False])
+    result = validate(json.dumps(answer))
+    assert result['warnings'] == ['too_many:refs'] and result['refs'] == [row] * 12
+    result = validate(json.dumps(dict(answer, state='s' * 100, attention='a' * 100,
+                                      refs=[dict(row, relation='r' * 100, ref='i' * 300)])))
+    assert result['raw'] == {'state': 's' * 64, 'attention': 'a' * 64}
+    assert result['refs'][0]['ref'] == 'i' * 120
+    assert result['refs'][0]['raw_relation'] == 'r' * 64
+    assert 'too_long:refs' in result['warnings']
+
+
+def test_nested_mentions_are_inert_in_display_text_and_decoded_fields():
+    # Normalizing once leaves another active mention, including after JSON unescaping.
+    result = validate(r'{"doing":"@<\u0040<bot:main>>","notes":"#<#<#<ses123>>>",'
+                      r'"changed":["@<@<bot:main>>"],"refs":[{"relation":"holds","ref":"#<\u0023<ses123>>"}]}')
+    assert '@<bot:main>' not in result['text'] and '#<ses123>' not in result['text']
+    assert result['tags']['doing'] == result['tags']['changed'] == 'bot:main'
+    assert result['tags']['notes'] == result['refs'][0]['ref'] == 'ses123'
+
+
 def test_chat_codec_cannot_insert_a_second_system_message_in_the_middle_of_history():
     # Chat inserts a system role even when rendering a tail alone. Other adapters don't.
     from core.agent_core.ai.openai_chat import build_chat_payload
