@@ -537,6 +537,29 @@ jobs:
           cmp "$RUNNER_TEMP/dist-before.sha256" "$RUNNER_TEMP/dist-after.sha256"
           git checkout -- tests/test_upgrade_flow.py tests/test_install_script.py tests/e2e/test_install_command.py
 
+      # Only release_ai.yml creates drafts, under its per-tag lock. A faster
+      # build must wait for that release, never create a placeholder of its own.
+      - name: Wait for exact-source release notes
+        working-directory: release-automation
+        env: &notes-env
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
+          WORKFLOW_BRANCH: ${{ needs.resolve-tag.outputs.workflow_branch }}
+          WORKFLOW_SHA: ${{ needs.resolve-tag.outputs.workflow_sha }}
+          SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: &wait-notes |
+          python3 -ES scripts/github_release.py wait-notes \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$RELEASE_TAG" \
+            --workflow release_ai.yml \
+            --branch "$WORKFLOW_BRANCH" \
+            --run-sha "$WORKFLOW_SHA" \
+            --source-sha "$SOURCE_SHA" \
+            --event "$EVENT_NAME" \
+            --timeout 3600 \
+            --interval 15
+
       - &checkout-release-gate
         name: Checkout the workflow's release gate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -566,12 +589,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python release-automation/scripts/github_release.py ensure-draft \
-            --repo "$GITHUB_REPOSITORY" \
-            --tag "$TAG" \
-            --title "$TAG" \
-            --notes "Release assets for $TAG."
-
           # All artifacts are immutable per tag. Compare every existing byte
           # BEFORE uploading anything.
           existing="$(gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name')"
@@ -721,25 +738,10 @@ jobs:
         with:
           ref: ${{ needs.resolve-tag.outputs.workflow_sha }}
 
+      # Recheck after uploads, inside the repository-wide finalization lock.
       - name: Wait for exact-source release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.resolve-tag.outputs.tag }}
-          WORKFLOW_BRANCH: ${{ needs.resolve-tag.outputs.workflow_branch }}
-          WORKFLOW_SHA: ${{ needs.resolve-tag.outputs.workflow_sha }}
-          SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          python scripts/github_release.py wait-notes \
-            --repo "$GITHUB_REPOSITORY" \
-            --tag "$RELEASE_TAG" \
-            --workflow release_ai.yml \
-            --branch "$WORKFLOW_BRANCH" \
-            --run-sha "$WORKFLOW_SHA" \
-            --source-sha "$SOURCE_SHA" \
-            --event "$EVENT_NAME" \
-            --timeout 3600 \
-            --interval 15
+        env: *notes-env
+        run: *wait-notes
 
       - *checkout-release-gate
       - *reverify-release

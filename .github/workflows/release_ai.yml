@@ -645,9 +645,11 @@ jobs:
       actions: write
       contents: write
       pull-requests: read
+    # Sole draft creator. Push, dispatch and retries share the tag lock.
     concurrency:
       group: avibe-gh-release-${{ github.event.inputs.tag || github.ref_name }}
       cancel-in-progress: false
+      queue: max
     # GitHub holds this job without a runner while RC assets build. Stable
     # release notes use publish.yml's assets; their Stage 1 build is skipped.
     if: >-
@@ -963,7 +965,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/github_release.py update-notes \
+          python3 -ES release-gate/scripts/github_release.py update-notes \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --title "$TAG" \
@@ -1036,7 +1038,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         shell: bash
         run: |
-          python scripts/github_release.py update-notes \
+          python3 -ES release-gate/scripts/github_release.py update-notes \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --title "$TAG" \

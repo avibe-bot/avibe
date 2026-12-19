@@ -94,16 +94,25 @@ def _get_release_from_list(repo: str, tag: str) -> ReleaseState | None:
 
     try:
         pages = json.loads(completed.stdout)
-        matches = [
-            release
-            for page in pages
-            for release in page
-            if release.get("tag_name") == tag
-        ]
+        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+            raise ValueError("Invalid release pages")
+        matches = []
+        for page in pages:
+            for release in page:
+                if release.get("tag_name") == tag:
+                    matches.append(release)
+                elif release.get("draft") and release.get("name") == tag:
+                    # A body-only PATCH can detach a draft. Its title is evidence
+                    # of a conflict, never authority to upload to it or retag it.
+                    raise ReleaseError(
+                        f"Draft release ID {release.get('id')} named {tag} has tag_name "
+                        f"{release.get('tag_name')!r}; reconcile drafts before retrying"
+                    )
     except (AttributeError, TypeError, ValueError) as exc:
         raise ReleaseError(f"Invalid GitHub Release list payload for {tag}") from exc
     if len(matches) > 1:
-        raise ReleaseError(f"Multiple GitHub Releases found for tag {tag}")
+        ids = [release.get("id") for release in matches]
+        raise ReleaseError(f"Multiple GitHub Releases found for tag {tag}: IDs {ids}; reconcile before retrying")
     return _release_state(matches[0], tag=tag) if matches else None
 
 
@@ -168,8 +177,8 @@ def ensure_draft(
     ]
     created = _run_gh(arguments, check=False)
     if created.returncode != 0:
-        # Another release workflow may have won the create race. Only that
-        # proven state makes the failed create recoverable.
+        # The request may have landed despite the error. Only an unambiguous
+        # readback makes it safe to continue without another create.
         raced = get_release(repo, tag)
         if raced is None:
             detail = created.stderr.strip() or created.stdout.strip() or "unknown error"
@@ -215,6 +224,8 @@ def update_notes(
             tag,
             "--repo",
             repo,
+            "--tag",
+            tag,
             "--title",
             title,
             "--notes-file",
@@ -262,10 +273,10 @@ def announce(repo: str, tag: str, source_sha: str) -> None:
     if silent(body):
         raise ReleaseError("Removing the leading marker pair would not announce these notes")
     if body != state.body:
-        # PATCH only the body, not flags, title, or the repository-wide latest pointer.
+        # Restate the verified tag without changing flags, title or Latest.
         with tempfile.TemporaryDirectory() as directory:
             payload = Path(directory) / "notes.json"
-            payload.write_text(json.dumps({"body": body}), encoding="utf-8")
+            payload.write_text(json.dumps({"tag_name": tag, "body": body}), encoding="utf-8")
             _run_gh(["api", "--method", "PATCH", f"repos/{repo}/releases/{release['id']}", "--input", str(payload)])
 
 
@@ -302,9 +313,11 @@ def wait_for_notes(
     timeout: float,
     interval: float,
 ) -> ReleaseState:
+    _validate_publication_tag(tag)
     deadline = time.monotonic() + timeout
     while True:
-        state = get_release(repo, tag)
+        # A published release at /tags/{tag} can hide a conflicting draft.
+        state = _get_release_from_list(repo, tag)
         run_id = _ready_run_id(state.body, source_sha) if state is not None else None
         if run_id is not None:
             run = _get_workflow_run(repo=repo, run_id=run_id)
@@ -374,6 +387,8 @@ def finalize_release(
         tag,
         "--repo",
         repo,
+        "--tag",
+        tag,
         "--draft=false",
         "--prerelease" if prerelease else "--prerelease=false",
     ]

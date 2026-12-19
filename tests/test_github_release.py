@@ -115,29 +115,51 @@ def test_get_release_falls_back_to_paginated_drafts(
     ]
 
 
-def test_get_release_rejects_duplicate_drafts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    reads = iter(
-        [
-            _completed([], returncode=1, stderr="gh: Not Found (HTTP 404)\n"),
-            _completed(
-                [],
-                stdout=_release_pages(
-                    _release_payload(draft=True),
-                    _release_payload(draft=True),
-                ),
-            ),
-        ]
-    )
-    monkeypatch.setattr(
-        github_release,
-        "_run_gh",
-        lambda _arguments, check=True: next(reads),
-    )
+@pytest.mark.parametrize("detached", [True, False])
+def test_ensure_draft_rejects_detached_or_duplicate_drafts(monkeypatch, detached):
+    draft = dict(json.loads(_release_payload(draft=True)), name=TAG, id=456)
+    drafts = [dict(draft, tag_name="untagged-abc")] if detached else [draft, dict(draft, id=123)]
 
-    with pytest.raises(github_release.ReleaseError, match="Multiple GitHub Releases"):
-        github_release.get_release(REPO, TAG)
+    def gh(args, **kwargs):
+        assert args[0] == "api", "must not create or retag a release"
+        if "--paginate" in args:
+            return _completed(args, stdout=json.dumps([drafts]))
+        return _completed(args, returncode=1, stderr="HTTP 404")
+
+    monkeypatch.setattr(github_release, "_run_gh", gh)
+    with pytest.raises(github_release.ReleaseError, match="untagged-abc" if detached else "Multiple GitHub Releases"):
+        github_release.ensure_draft(repo=REPO, tag=TAG, title=TAG, notes="notes", notes_file=None)
+
+
+@pytest.mark.parametrize(
+    ("first", "second_tag", "error"),
+    [
+        ("draft", TAG, "Multiple GitHub Releases"),
+        ("draft", "untagged-abc", "untagged-abc"),
+        ("absent", "untagged-abc", "untagged-abc"),
+        ("published", "v3.0.13", "v3.0.13"),
+    ],
+)
+def test_wait_stops_on_the_first_inconsistent_inventory(monkeypatch, first, second_tag, error):
+    release = json.loads(_release_payload(draft=first != "published"))
+    other = dict(release, id=456, name=TAG, draft=True, tag_name=second_tag)
+    pages = [[dict(release, id=123)] if first != "absent" else [], [other]]
+
+    def gh(args, **kwargs):
+        if "--paginate" in args:
+            return _completed(args, stdout=json.dumps(pages))
+        if first == "published":
+            return _completed(args, stdout=json.dumps(release))
+        return _completed(args, returncode=1, stderr="HTTP 404")
+
+    monkeypatch.setattr(github_release, "_run_gh", gh)
+    monkeypatch.setattr(github_release.time, "sleep", lambda _: pytest.fail("slept on inconsistent drafts"))
+    with pytest.raises(github_release.ReleaseError, match=error) as exc:
+        github_release.wait_for_notes(
+            repo=REPO, tag=TAG, workflow="release_ai.yml", branch=TAG, run_sha=SOURCE_SHA,
+            source_sha=SOURCE_SHA, event="push", timeout=3600, interval=15,
+        )
+    assert TAG in str(exc.value) and "456" in str(exc.value)
 
 
 def test_ensure_draft_creates_a_verified_non_latest_draft(
@@ -210,27 +232,32 @@ def test_ensure_draft_reuses_every_existing_release_state(
     assert all(call[:2] != ["release", "create"] for call in calls)
 
 
-def test_update_notes_never_changes_publication_flags(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_update_notes_preserves_tag_and_reuses_draft_on_replay(tmp_path, monkeypatch):
     notes_file = tmp_path / "release.md"
     notes_file.write_text("release notes", encoding="utf-8")
-    calls: list[list[str]] = []
+    calls = []
+    drafts = []
 
-    def fake_run(arguments: list[str], *, check: bool = True):
-        calls.append(arguments)
-        if arguments[0] == "api":
-            return _completed(arguments, stdout=_release_payload(draft=True))
-        return _completed(arguments)
+    def fake_run(args, *, check=True):
+        calls.append(args)
+        if "--paginate" in args:
+            return _completed(args, stdout=json.dumps([drafts]))
+        if args[0] == "api":
+            return _completed(args, returncode=1, stderr="HTTP 404")
+        if args[:2] == ["release", "create"]:
+            drafts.append(dict(json.loads(_release_payload(draft=True)), name=TAG, id=123))
+        else:
+            assert args[:3] == ["release", "edit", TAG]
+            # A PATCH without tag_name can detach a draft from its tag.
+            drafts[0]["tag_name"] = args[args.index("--tag") + 1] if "--tag" in args else "untagged-abc"
+            drafts[0]["body"] = Path(args[args.index("--notes-file") + 1]).read_text()
+        return _completed(args)
 
     monkeypatch.setattr(github_release, "_run_gh", fake_run)
-    github_release.update_notes(
-        repo=REPO,
-        tag=TAG,
-        title=TAG,
-        notes_file=notes_file,
-    )
+    for _ in range(2):
+        state = github_release.update_notes(repo=REPO, tag=TAG, title=TAG, notes_file=notes_file)
+        assert state.tag == TAG and state.draft and state.body == notes_file.read_text()
+    assert len(drafts) == 1
 
     assert notes_file.read_bytes() == (
         b"<!-- avibe:update-notification=none -->\n<!-- vibe-remote:update-notification=none -->\n\nrelease notes"
@@ -287,7 +314,7 @@ def test_announce_only_complete_published_stable(monkeypatch, tmp_path, case):
             result = {"message": message, "object": {"type": "commit", "sha": "b" * 40 if case == "moved" else SOURCE_SHA}}
         else:
             assert args[:-1] == ["api", "--method", "PATCH", f"repos/{REPO}/releases/123", "--input"]
-            assert json.loads(Path(args[-1]).read_bytes()) == {"body": suffix}
+            assert json.loads(Path(args[-1]).read_bytes()) == {"tag_name": tag, "body": suffix}
             patches.append(args)
             release["body"] = suffix
             result = release
@@ -331,7 +358,7 @@ def test_wait_for_notes_requires_exact_source_success_and_ready_body(
     monkeypatch.setattr(github_release.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
         github_release,
-        "get_release",
+        "_get_release_from_list",
         lambda _repo, _tag: next(release_states),
     )
     monkeypatch.setattr(
@@ -368,7 +395,7 @@ def test_wait_for_notes_rejects_success_without_ready_marker(
 ) -> None:
     monkeypatch.setattr(
         github_release,
-        "get_release",
+        "_get_release_from_list",
         lambda _repo, _tag: github_release.ReleaseState(
             tag=TAG,
             draft=True,
@@ -397,7 +424,7 @@ def test_wait_for_notes_rejects_the_failed_run_named_by_the_tag_marker(
 ) -> None:
     monkeypatch.setattr(
         github_release,
-        "get_release",
+        "_get_release_from_list",
         lambda _repo, _tag: github_release.ReleaseState(
             tag=TAG,
             draft=True,
@@ -483,6 +510,7 @@ def test_finalize_is_the_only_explicit_publication_transition(
 
     assert state.draft is False
     edit = next(call for call in calls if call[:2] == ["release", "edit"])
+    assert edit[edit.index("--tag") + 1] == TAG
     assert expected_flags <= set(edit)
 
 
@@ -632,14 +660,14 @@ def test_release_workflows_stage_then_finalize_once() -> None:
     publish = (root / ".github/workflows/publish.yml").read_text(encoding="utf-8")
     notes = (root / ".github/workflows/release_ai.yml").read_text(encoding="utf-8")
 
-    assert "python release-automation/scripts/github_release.py ensure-draft" in publish
+    assert not any(command in publish for command in ("ensure-draft", "update-notes", "gh release create"))
     assert "path: release-automation" in publish
     assert "ref: ${{ needs.resolve-tag.outputs.workflow_sha }}" in publish
     assert publish.index("- name: Checkout release automation") < publish.index(
         "- name: Build Python distributions"
     )
     assert "finalize-github-release:" in publish
-    assert "python scripts/github_release.py wait-notes" in publish
+    assert "scripts/github_release.py wait-notes" in publish
     assert "WORKFLOW_SHA: ${{ needs.resolve-tag.outputs.workflow_sha }}" in publish
     assert "SOURCE_SHA: ${{ needs.resolve-tag.outputs.source_sha }}" in publish
     assert '--run-sha "$WORKFLOW_SHA"' in publish
@@ -662,7 +690,7 @@ def test_release_workflows_stage_then_finalize_once() -> None:
     assert "- finalize-github-release" in legacy_publish
 
     official_step = notes.split("- name: Update official release notes", 1)[1]
-    assert "python scripts/github_release.py update-notes" in official_step
+    assert "release-gate/scripts/github_release.py update-notes" in official_step
     assert "python scripts/github_release.py finalize" not in official_step
     assert github_release.NOTES_READY_MARKER_PREFIX in notes
     assert "run=${GITHUB_RUN_ID}" in notes
@@ -688,7 +716,7 @@ def _notes_run(**overrides):
 def _wait_as_master_dispatch(monkeypatch: pytest.MonkeyPatch, run: dict):
     monkeypatch.setattr(
         github_release,
-        "get_release",
+        "_get_release_from_list",
         lambda _repo, _tag: github_release.ReleaseState(
             tag=TAG, draft=True, prerelease=False,
             body=f"hand-written notes\n{github_release.notes_ready_marker(SOURCE_SHA, 44)}",

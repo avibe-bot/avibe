@@ -288,11 +288,13 @@ def test_workflow_owned_checkout_supplies_the_executed_contract(tmp_path, monkey
         resolve = _step(_job("publish.yml", "resolve-tag"), "Resolve tag")["run"]
         assert 'if [ "${{ github.event_name }}" = "push" ]; then' in resolve
         assert 'WORKFLOW_SHA="$SOURCE_SHA"' in resolve
-        upload = _step(job, "Upload GitHub release assets")
-        script = "release-automation/scripts/github_release.py"
-        assert f"python {script} ensure-draft" in upload["run"]
-        result = subprocess.run([sys.executable, str(tmp_path / script), "ensure-draft"],
-                                cwd=tmp_path, capture_output=True, text=True)
+        wait = _step(job, "Wait for exact-source release notes")
+        assert job["steps"].index(wait) < job["steps"].index(_step(job, "Upload GitHub release assets"))
+        assert wait["working-directory"] == checkout["with"]["path"]
+        script = "scripts/github_release.py"
+        assert f"{script} wait-notes" in wait["run"]
+        result = subprocess.run([sys.executable, script, "wait-notes"],
+                                cwd=destination, capture_output=True, text=True)
         assert result.returncode == 0 and "workflow-owned automation" in result.stdout
 
 
@@ -669,6 +671,22 @@ def _workflow_value(expression, fields, names=None):
         expression = expression.replace(field, repr(value))
     expression = re.sub(r"!(?!=)", " not ", expression.replace("&&", " and ").replace("||", " or "))
     return eval(" ".join(expression.split()), {"__builtins__": {}}, names or {})
+
+
+def test_only_serialized_notes_job_can_create_a_draft():
+    notes = _job("release_ai.yml", "release")
+    lock = notes["concurrency"]
+    assert not lock["cancel-in-progress"] and lock["queue"] == "max"
+    for tag in ("v3.2.14", "v3.2.15"):
+        for ref, input_tag in ((tag, ""), ("master", tag)):
+            assert _workflow_value(lock["group"].split("${{", 1)[1], {
+                "github.event.inputs.tag": input_tag, "github.ref_name": ref,
+            }) == tag
+    assert "update-notes" in _step(notes, "Update official release notes")["run"]
+    build = _job("publish.yml", "build")
+    wait = _step(build, "Wait for exact-source release notes")
+    finalize = _step(_job("publish.yml", "finalize-github-release"), wait["name"])
+    assert wait["run"] == finalize["run"] and wait["env"] == finalize["env"]
 
 
 def test_official_finalization_serializes_cross_version_decision_and_publication():

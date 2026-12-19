@@ -384,8 +384,8 @@ remain mandatory.
   release notes when it falls back to the GitHub API. Desktop apps built
   before this rule still offer, and with automatic updates on install, a
   silent release.
-- Push the tag and let the official workflows create the release. Do not
-  pre-create or manually edit a GitHub Release.
+- Let the workflows create the release. Never pre-create one or edit a
+  published release manually.
 - Keep the previous published release's tag and wheel: the predecessor proof
   downloads them (`gh-v3.2.12rc9` and its wheel must stay; in general, never
   delete a release tag or wheel that a later release proof names as a
@@ -425,6 +425,12 @@ Before pushing a stable tag, check on its RC's exact commit without publishing:
   signed Desktop evidence, and check Apple certificate/profile expiry in the
   signing account. Settings confirm presence, not credential validity or the
   stable-only Intel signing path; the notes dry run does not test signing or PyPI.
+
+**Authorized draft notes recovery only:** List all release pages. Stop unless
+there is one match by tag or draft title, still a draft with the correct
+`tag_name`. PATCH `/releases/<that-id>` (the asset holder if uploaded) with
+`tag_name` and `body`, keeping silent and producer markers. Recheck ID, tag
+and uniqueness.
 
 A stable `v*` release is done only when every surface has it. The release
 Session reports it complete only after all of these hold:
@@ -478,10 +484,10 @@ failures still first appear on the stable path. The keepalive's lookup-only
 behavior is an observation with warnings, not a release correctness gate.
 
 The official workflows stage notes and release assets in one immutable tag/release.
-`Release (AI Notes)` generates notes and publishes the core/runtime assets for
-GitHub-only pre-releases; for official stable tags it leaves a Draft for
-`Publish to PyPI`, which remains the stable core/PyPI finalizer after exact
-notes verification. Each publisher dispatches `Desktop Release (Stage 2)` only
+`Release (AI Notes)` alone creates the draft, serialized per tag. It publishes
+GitHub-only pre-releases. For official tags `Publish to PyPI` verifies exact-source
+notes before uploading assets and again before finalizing the same release.
+Each publisher dispatches `Desktop Release (Stage 2)` only
 after publishing the core assets. Desktop takes the digest-verified Show Runtime
 manifest from that same tag and checks its bytes inside the final `runtime.zip`;
 a missing or different manifest fails packaging rather than falling back to an
