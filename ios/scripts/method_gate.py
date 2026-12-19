@@ -48,7 +48,7 @@ from ios.scripts.xctest_stall_retry import (
     extract_xcresult_case_timings,
     parse_timing_payload,
 )
-from scripts import ci_native_pr_tests as native
+from ios.scripts import xctest_support as native
 from scripts import ios_candidate_proof as candidate_proof
 from scripts import ios_rc_stall_ledger as rc_ledger
 

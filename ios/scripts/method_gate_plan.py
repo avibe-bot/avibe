@@ -7,7 +7,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from scripts import ci_native_pr_tests as native
+from ios.scripts import xctest_support as native
 
 DATA = Path(__file__).resolve().parents[1] / 'ci'
 REPO_ROOT = Path(__file__).resolve().parents[2]

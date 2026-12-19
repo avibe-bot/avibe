@@ -2844,10 +2844,27 @@ def test_a1_inputs_have_no_tracked_symlinks_or_submodules() -> None:
     assert not (ROOT / ".gitmodules").exists()
 
 
+def test_ios_gate_trigger_excludes_are_strict_and_digest_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert list(ios_proof.IOS_GATE_TRIGGER_EXCLUDES) == sorted(set(ios_proof.IOS_GATE_TRIGGER_EXCLUDES))
+    assert ios_proof._path_matches_trigger("ui/src/foo.ts")
+    assert not ios_proof._path_matches_trigger("ui/src/foo.test.ts")
+    assert not ios_proof._path_matches_trigger("ui/src/bar.test.tsx")
+    assert not ios_proof._path_matches_trigger("ui/src/baz.test.mjs")
+    assert ios_proof._path_matches_trigger("ui/foo.test.dir/app.ts")
+    assert not ios_proof._path_matches_trigger("outside/foo.test.ts")
+    assert not ios_proof._path_matches_trigger("ui/design")
+    assert not ios_proof._path_matches_trigger("ui/design/frames/home.design.tsx")
+    assert ios_proof._path_matches_trigger("ui/design.html")
+
+    original = ios_proof.trigger_list_sha256()
+    monkeypatch.setattr(ios_proof, "IOS_GATE_TRIGGER_EXCLUDES", ("ui/design/**",))
+    assert ios_proof.trigger_list_sha256() != original
+
+
 def test_ios_gate_trigger_paths_ast_pbxproj_and_ui_out_of_tree_drift_guard() -> None:
     """Fail CI if any external dependency of ios-gate scripts, Xcode project, or mobile UI escapes IOS_GATE_TRIGGER_PATHS."""
     patterns = ios_proof.IOS_GATE_TRIGGER_PATHS
-    assert len(patterns) == 31
+    assert len(patterns) == 21
     assert list(patterns) == sorted(set(patterns)), "IOS_GATE_TRIGGER_PATHS must be strictly sorted and deduplicated"
     assert len(ios_proof.trigger_list_sha256()) == 64
 
