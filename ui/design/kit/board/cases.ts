@@ -237,3 +237,26 @@ export const signingKey: Decision = {
     },
   ],
 };
+
+export const storeShots: Decision = {
+  id: 'storeShots',
+  title: '商店页的截图用哪一组',
+  by: 'pm',
+  chain: ['商店上架'],
+  urgency: 'later',
+  holds: '不急 · 审核通过前定',
+  now: '2.5 已提交商店审核，今天是第 3 天。商店页的截图两组都已做好，现在挂的是浅色那组。',
+  why: '商店页是用户第一眼看到的样子，属于你定的。',
+  ifNot: '继续用浅色那组。',
+  questions: [
+    {
+      id: 'shots',
+      type: 'one',
+      title: '用哪一组',
+      options: [
+        { id: 'light', label: '浅色', then: '保持现在这组。' },
+        { id: 'dark', label: '深色', then: '审核通过后换成深色那组，不用重新提交。' },
+      ],
+    },
+  ],
+};

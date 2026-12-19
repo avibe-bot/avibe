@@ -104,7 +104,8 @@ export interface WorkbenchFixtures {
   storage?: Record<string, string>;
   /** API responses by path plus query (`/api/inbox?session=ses_pm&limit=1`) or by path, for anything else a frame fetches.
    *  A `Response` is served as is (a file's raw text); a string at a page path (`/show/<id>/`) is the URL an iframe
-   *  the page opens there is drawn from (a design asset). */
+   *  the page opens there is drawn from (a design asset, or `?frame=<id>&theme=…&lang=…` for another frame of this
+   *  canvas; give that frame `wait`, since the inner load is not part of its readiness). */
   api?: Record<string, unknown>;
   /** Proposed copy for shipped strings, by locale key: a shipped component in this frame reads it in place
    *  of today's (`chat.compose.placeholder`). Like kit copy, it moves to `src/i18n` when the design ships. */

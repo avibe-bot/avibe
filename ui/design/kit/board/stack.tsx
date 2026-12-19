@@ -16,6 +16,7 @@ export function AsksList({
   byHand = 0,
   settled = {},
   toBoard = false,
+  wide = false,
   className,
 }: {
   items: Decision[];
@@ -27,11 +28,13 @@ export function AsksList({
   settled?: Record<string, { text: string; at: string }>;
   /** In a conversation, the list links to the board. */
   toBoard?: boolean;
+  /** Where the list has a desktop page's width: each row is one line (the title, what it holds up, the answer). */
+  wide?: boolean;
   className?: string;
 }) {
   return (
     <div className={clsx('flex flex-col', className)}>
-      <header className="flex items-center gap-3 px-4 py-3">
+      <header className={clsx('flex items-center gap-3 py-3', wide ? 'px-5' : 'px-4')}>
         <h2 className="text-scope-heading font-semibold text-foreground">找你</h2>
         <span className="text-scope-heading font-semibold tabular-nums text-muted">{total}</span>
         {toBoard && (
@@ -43,7 +46,7 @@ export function AsksList({
       </header>
       <div className="flex flex-col divide-y divide-border border-t border-border">
         {items.map((decision) => (
-          <DecisionRow key={decision.id} decision={decision} settled={settled[decision.id]} stacked />
+          <DecisionRow key={decision.id} decision={decision} settled={settled[decision.id]} stacked={!wide} />
         ))}
       </div>
       {byHand > 0 && (
