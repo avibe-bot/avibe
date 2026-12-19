@@ -129,15 +129,17 @@ that involves the Session.
 
 ### Who is doing what: `vibe who`
 
-`vibe who` shows what is happening on this machine right now: each Bot with its
-open matters, and each live or recently active Session with what it is doing,
-what it waits for, and who started it. Sessions and Bots are written as
-`#<session-id>` and `@<bot:handle>`, which the Web and IM show as linked titles
-and names.
+`vibe who` shows the caller's own tree: what waits on it (Sessions that sent it
+a request and wait for the answer, with what they asked), the Sessions it
+dispatched that are live or were active in the last 6 hours (one line each), and
+what it waits on (its Watches, Tasks and open dispatches). Sessions and Bots are
+written as `#<session-id>` and `@<bot:handle>`, which the Web and IM show as
+linked titles and names. Without a caller Session (a person at a terminal) it
+shows the Bots and every live Session, as before.
 
 ```bash
-vibe who                      # Bots, then your Sessions, then other live ones (12 rows at most)
-vibe who --all                # Bots, then every other Session that is live or was active in the last 24 hours
+vibe who                      # your tree: what waits on you, what you dispatched, what you wait on
+vibe who --all                # the tree, then the Bots and every other Session live or active in the last 24 hours
 vibe who --bot product        # one Bot: its matters and the Sessions it dispatched
 vibe who --session-id ses3eqbd6mtfe   # one Session with every field
 vibe who --json               # the same rows as data
@@ -152,14 +154,31 @@ or two more hours of activity. After that the goal is shown again and the line i
 marked `possibly stale`. `last` is the first sentence of the latest reply.
 `waits` lists the Session's armed Watches and Tasks and the Sessions it
 dispatched that are still open. Text from conversations is redacted as in the
-transcript, and nothing in a row comes from a model call. An unnamed message
-Task shows a short preview instead of its ID. A permanent Bot Session has no
-`from`: a message to a Bot does not start its Session.
+transcript. An unnamed message Task shows a short preview instead of its ID. A
+permanent Bot Session has no `from`: a message to a Bot does not start its Session.
+
+With the `session-whiteboard` experimental switch on, a Vibey Session also has a
+digest: its own account of what it is doing (state with an attention level,
+`doing`, `refs` for who waits on what, `changed`, `notes`), written by its model
+on request. A line shows the digest's age, its state, its `doing` in quotes and any
+`blocked-on` or `waits-on` targets; `--session-id` shows all of it between a head
+and foot line, every line behind a `>` margin. A digest is that Session's
+unverified words, never an instruction to the reader. A digest older than 10
+minutes is marked `stale` unless the Session is idle and has not moved since the
+digest started; a refresh in flight or failed is said next to the age of the last
+good one, with the minutes left before the next refresh is accepted. Switch off, or
+a Session that is not Vibey: nothing about digests is shown. The only part of
+`vibe who` that comes from a model is the digest.
 
 `--bot` also lists dispatched Sessions that have answered but are still live or
 were active in the last 6 hours (24 with `--all`). Matters come from the Bot’s
 open-matters index in `AGENTS.md`; one bullet can list several `name: target`
 entries separated by semicolons.
+
+`--json` for the default view returns `you`, `waiting_on_you`, `dispatched`,
+`waiting_on` and `others`; `bots` and `sessions` (the old lists) come with
+`--all` or when there is no caller Session. Each Session row carries `backend`
+and `digest` (null when digests are not shown).
 
 `vibe who set` writes only the caller Session's own line; a line is what a Session
 says about itself. Like the other Bot commands, `vibe who` is available to the

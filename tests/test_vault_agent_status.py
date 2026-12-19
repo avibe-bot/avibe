@@ -92,14 +92,15 @@ def _make_short_home() -> Path:
 
 
 def _seed_verified_binary(
-    home: Path,
+    tmp_path: Path,
     monkeypatch,
     *,
     version: str = "0.1.18",
     payload: bytes = b"#!/bin/sh\necho avault-test\n",
     stage: bool = False,
 ) -> tuple[Path, avault_verification.VerifiedAvaultBinary, Path | None]:
-    bin_dir = home / "bin"
+    # The binary lives in pytest scratch space. Only the socket needs a short home.
+    bin_dir = tmp_path / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     binary_path = bin_dir / "avault"
     binary_path.write_bytes(payload)
@@ -142,11 +143,11 @@ def _write_sidecar(socket_path: Path, binary_path: Path, *, fingerprint: str, st
     return sidecar
 
 
-def test_vault_agent_status_no_resident_agent_is_strictly_readonly(monkeypatch):
+def test_vault_agent_status_no_resident_agent_is_strictly_readonly(monkeypatch, tmp_path):
     home = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, verified, _staged = _seed_verified_binary(home, monkeypatch, stage=False)
+        _binary, verified, _staged = _seed_verified_binary(tmp_path, monkeypatch, stage=False)
 
         popen_spy = Mock(side_effect=AssertionError("must never spawn a process"))
         stage_spy = Mock(side_effect=AssertionError("must never stage binaries on status read"))
@@ -181,11 +182,11 @@ def test_vault_agent_status_no_resident_agent_is_strictly_readonly(monkeypatch):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def test_vault_agent_status_matches_live_peer_and_staged_binary_across_restart(monkeypatch):
+def test_vault_agent_status_matches_live_peer_and_staged_binary_across_restart(monkeypatch, tmp_path):
     home = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, verified, staged = _seed_verified_binary(home, monkeypatch, stage=True)
+        _binary, verified, staged = _seed_verified_binary(tmp_path, monkeypatch, stage=True)
         assert staged is not None
         socket_path = home / "run" / "avault.sock"
         _write_sidecar(socket_path, staged, fingerprint="fp_upgrade_keep_pid", store_args=["--store", "file"])
@@ -217,16 +218,16 @@ def test_vault_agent_status_matches_live_peer_and_staged_binary_across_restart(m
         shutil.rmtree(home, ignore_errors=True)
 
 
-def test_vault_agent_status_detects_sidecar_and_peer_mismatches_without_mutation(monkeypatch):
+def test_vault_agent_status_detects_sidecar_and_peer_mismatches_without_mutation(monkeypatch, tmp_path):
     home = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, _verified, staged = _seed_verified_binary(home, monkeypatch, version="0.1.18", stage=True)
+        _binary, _verified, staged = _seed_verified_binary(tmp_path, monkeypatch, version="0.1.18", stage=True)
         assert staged is not None
         socket_path = home / "run" / "avault.sock"
 
         # Case 1: Sidecar points to a different (older) binary on disk.
-        older_bin = home / "bin" / "avault-old"
+        older_bin = tmp_path / "bin" / "avault-old"
         older_bin.write_bytes(b"#!/bin/sh\necho old\n")
         older_bin.chmod(0o755)
         sidecar = _write_sidecar(socket_path, older_bin, fingerprint="fp_old", store_args=["--store", "file"])
@@ -350,11 +351,11 @@ def test_vault_agent_status_http_route_is_local_or_owner_only_and_not_on_status(
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_doctor_vault_agent_section_reports_same_facts_without_spawning(monkeypatch, language):
+def test_doctor_vault_agent_section_reports_same_facts_without_spawning(monkeypatch, tmp_path, language):
     home = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, verified, staged = _seed_verified_binary(home, monkeypatch, stage=True)
+        _binary, verified, staged = _seed_verified_binary(tmp_path, monkeypatch, stage=True)
         assert staged is not None
         socket_path = home / "run" / "avault.sock"
         _write_sidecar(socket_path, staged, fingerprint="fp_doc_001", store_args=["--store", "file"])
@@ -424,11 +425,11 @@ def test_vault_agent_status_stale_socket_and_unverified_binary_not_mutated(monke
         shutil.rmtree(home, ignore_errors=True)
 
 
-def test_vault_agent_status_busy_pubkey_reports_probe_failed_not_mismatch(monkeypatch):
+def test_vault_agent_status_busy_pubkey_reports_probe_failed_not_mismatch(monkeypatch, tmp_path):
     home = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, _verified, staged = _seed_verified_binary(home, monkeypatch, stage=True)
+        _binary, _verified, staged = _seed_verified_binary(tmp_path, monkeypatch, stage=True)
         assert staged is not None
         socket_path = home / "run" / "avault.sock"
         _write_sidecar(socket_path, staged, fingerprint="fp_busy_ok", store_args=["--store", "file"])
@@ -491,13 +492,13 @@ def test_vault_agent_status_does_not_trigger_config_recovery_on_malformed_config
         shutil.rmtree(home, ignore_errors=True)
 
 
-def test_find_existing_staged_avault_identity_respects_primary_root_precedence(monkeypatch):
+def test_find_existing_staged_avault_identity_respects_primary_root_precedence(monkeypatch, tmp_path):
     home = _make_short_home()
     fallback_parent = _make_short_home()
     symlink_holder = _make_short_home()
     try:
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, verified, _staged = _seed_verified_binary(home, monkeypatch, stage=False)
+        _binary, verified, _staged = _seed_verified_binary(tmp_path, monkeypatch, stage=False)
         fallback_root = fallback_parent / "fallback-stage"
         fallback_root.mkdir(mode=0o700)
         fallback_root.chmod(0o700)
@@ -550,7 +551,7 @@ def test_find_existing_staged_avault_identity_respects_primary_root_precedence(m
         # (matching macOS /var -> /private/var) when primary is noexec.
         monkeypatch.undo()
         monkeypatch.setenv("AVIBE_HOME", str(home))
-        _binary, verified, _staged = _seed_verified_binary(home, monkeypatch, stage=False)
+        _binary, verified, _staged = _seed_verified_binary(tmp_path, monkeypatch, stage=False)
         anchor_alias = symlink_holder / "var_alias"
         anchor_alias.symlink_to(fallback_parent)
         monkeypatch.setattr(

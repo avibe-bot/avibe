@@ -65,16 +65,17 @@ def _shape(monkeypatch, case):
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
 # 0c0c037758, with fixed inputs, route and clock; repinned in #5507, whose only
-# prompt change is the project-context and bot-memory lines about AGENTS.md.
+# prompt change is the project-context and bot-memory lines about AGENTS.md; repinned again for the one
+# `vibe who` sentence of the roster block (the redesign of `vibe who`).
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "e9b395d641120f79491cdc7049edd23b7b9e486d41dd430b18ea008c81db9c5b",
-     "76d6dfe3223985919d2b9431066435b27de59ea2d972664fe65bfe796d3b0c0a"),
-    ("main", "ea51056883af945932fa72ad9b457445124d904cd4d74c85c6a87b86952e2e6d",
-     "cd40bf8d729ba3bdef01f714c220b00bcd234048dc4923a713adfd666e83b74b"),
-    ("gpt", "8148542401dc94257b343912d0b5757a65db548477123c29cc98c00cf6eeecb1",
-     "cb53d243f35a233f123abbe804527f0690c85283283b964ce8d12f513f7056f8"),
-    ("truncated", "26becaf89d9bc6e47fa1deeb536ceb9e236725e96525f126285c2da87cf08920",
-     "947698e7446731026aad78f269aea81f580fa00401e096e6033704e57c4fe133"),
+    ("web", "4dc10563bc67546cd1893001a860579615f65310148fd58064c12304b582a0d7",
+     "f7bbc6f0824a5f9dbe07d822fc29213599f5d4f7602916f42e76acfbef2f5f3c"),
+    ("main", "d75bc83bb762ad3df0a46b685c4b2b413dda96b2659a3a72346a8bcf982b995d",
+     "32ce148d3d9b2f6c1a52cbd6e9032d46e5b7bf42689e5d1e92b31b825f629b4b"),
+    ("gpt", "4e8d07b88ce74e96de9ae4889f5896344e50dad6e00a833c58d5f112b7e07692",
+     "0970dd5c1ab96224f4de42d79bcfb9bac63915f5bb8178c37b8e266669eab148"),
+    ("truncated", "fa7f4062a1de8fed99e8f5deaaaa4eb1e6f0956575243bfe999f728d6c0c337b",
+     "f2e2825184986a872d75d309cfd1b924468a4864c208add060fbc8d583f93ecb"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -109,7 +110,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "cbf56c4ff4982ee58ed8bc1be565cdd152f8423970fe905e449784e2a30d55f0"
+            "178911ab683a09b79f619a1c95da699cf478e2086171e122a11c762b9c196e31"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -128,12 +129,12 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507
-# for the same two prompt lines.
+# for the same two prompt lines, and again for the `vibe who` sentence.
 @pytest.mark.parametrize("case,digest", [
-    ("web", "2b804921134bc818a550a72579a0bc26ae1c4fd559f66fe684125c7ae2515b5d"),
+    ("web", "ec1625a062fc175e203033ceaddc53a85a13ceaf96f725f7dbb386caeb87455f"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "a0b219813b4ad769e0d3b51f512762864b8f5369e197cc475300d1b153d0925f"),
-    ("truncated", "b8c868d2a6518dd1804da36e082f951b46cdc80c7b25580e208c095bd7777045"),
+    ("main", "21852fe2aedd86ef45f7638571dac1101e92584c4bedee8a3dc1ab795f8ac6f2"),
+    ("truncated", "6ffc96a81c71c16f27eb99215f40d017e37e5578985861df671b06d268c2b7d0"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)

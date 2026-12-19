@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory, gettempdir
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import time
 
@@ -39,9 +39,10 @@ from vibe import browser_channel_identity, internal_client, remote_access
 
 
 class RestartableBrowserController:
-    def __init__(self, session_id, claims):
+    def __init__(self, session_id, claims, test_root):
         self.session_id = session_id
         self.claims = claims
+        self.test_root = test_root
         self.directory = TemporaryDirectory(prefix="b5713-ipc-")
         self.path = Path(self.directory.name) / "c.sock"
         self.process = None
@@ -49,7 +50,7 @@ class RestartableBrowserController:
     def start(self, *, defer_rerun=False):
         assert self.process is None
         self.process = subprocess.Popen([
-            sys.executable, "-m", __name__, str(self.path), self.session_id,
+            sys.executable, "-m", __name__, str(self.path), self.session_id, str(self.test_root),
         ], stdin=subprocess.PIPE, text=True)
         with self.process.stdin:
             json.dump({
@@ -96,13 +97,10 @@ class RestartableBrowserController:
         )
 
 
-def child(path, session_id, claims):
-    # The test runner must have isolated all OS and application state first.
-    test_root = Path(gettempdir()).resolve()
+def child(path, session_id, test_root, claims):
+    # pytest's state root and the socket's temp directory can be siblings.
     state_root = Path(os.environ["AVIBE_HOME"]).resolve()
-    assert state_root != Path.home().resolve() and any(
-        state_root.is_relative_to(root) for root in (test_root, test_root.parent / "p")
-    )
+    assert state_root == Path(test_root).resolve() and state_root != Path.home().resolve()
     assert not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL
     device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL = True
     browser_channel_identity._KEY_VERSION = claims["key_version"]

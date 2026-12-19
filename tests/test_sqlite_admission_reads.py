@@ -267,7 +267,7 @@ def test_old_peers_outside_global_samples_match_keyed_live_state(store, missing)
         roster = Roster(conn, "caller", NOW)
         assert roster._live_peer_ids(ids) == {*ids[:6], ids[10], ids[-1]}
         with _reads(conn) as reads:
-            rows = roster.snapshot()["sessions"]["yours"]
+            rows = roster.everyone()["sessions"]["yours"]
         assert {row["session_id"]: row["state"] for row in rows} == {
             ids[0]: "running", ids[1]: "running", ids[2]: "running", ids[3]: "queued",
             ids[4]: "running", ids[5]: "queued", ids[10]: "queued", ids[-1]: "running",

@@ -2119,7 +2119,7 @@ def _recover(peer, **identifier):
 
 
 @pytest.mark.parametrize("mode", ["lost", "rerun", "waiting"])
-def test_handover_survives_replacement_of_the_controller_process(account_socket, monkeypatch, mode):
+def test_handover_survives_replacement_of_the_controller_process(account_socket, monkeypatch, tmp_path, mode):
     from functools import partial
 
     from tests.browser_recovery_process import RestartableBrowserController
@@ -2136,7 +2136,7 @@ def test_handover_survives_replacement_of_the_controller_process(account_socket,
         _create_session(db, caller.session_id, scope_id=project["scope_id"])
         backend = "vibey" if mode == "rerun" else "codex"
         db.execute(agent_sessions.update().where(agent_sessions.c.id == caller.session_id).values(agent_backend=backend))
-    child = RestartableBrowserController(caller.session_id, state.claims)
+    child = RestartableBrowserController(caller.session_id, state.claims, tmp_path)
     invoke = state.client.portal.call
 
     def action(**data):
