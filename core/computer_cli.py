@@ -428,10 +428,13 @@ def write_desktop_screenshots(
         item for item in (content if isinstance(content, list) else [])
         if isinstance(item, dict) and item.get("type") == "image"
     ]
-    if len(images) != len(displays) or not displays:
+    if not displays:
+        raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")
+    # An all-blanked scene returns zero images while still listing its displays.
+    if len(images) not in (0, len(displays)):
         raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")
     decoded: dict[int, bytes] = {}
-    for display, image in zip(displays, images, strict=True):
+    for display, image in zip(displays, images):
         display_id = display.get("id") if isinstance(display, dict) else None
         if type(display_id) is not int or display_id <= 0 or display_id in decoded:
             raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")

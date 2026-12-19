@@ -141,11 +141,13 @@ While it is on, any active Turn can use it, including requests from another
 chat participant and scheduled runs. The Agent can observe all displays
 (screenshots go to the model provider), move the real pointer, click by screen
 position, and type or press keys in the verified focused window. Avibe's own
-windows are the only ones left out of the screenshots sent to the model: the
-desktop app, the Vault, and Workbench or Vault pages in a browser. Everything
-else on screen is captured, including a password manager if it is open. System
-permission prompts, password fields, and Vault approvals are the Agent's to
-hand to the user rather than to answer itself. Full desktop control does not
+windows are left out of the screenshots sent to the model: the desktop app, the
+Vault, and every `*.avibe.bot` / `*.avibe.tech` page in a browser. Everything
+else on screen is captured, including a password manager if it is open. Blanking
+a browser page is best effort: a page whose URL cannot be identified in time is
+shown. Windows macOS cannot attribute to an app are left out of the image.
+System permission prompts, password fields, and Vault approvals are the Agent's
+to hand to the user rather than to answer itself. Full desktop control does not
 support dragging. You can drag
 manually, or the Agent can use window-scoped Computer Use when both ends are
 in one authorized window. You can turn full desktop control off at any time.

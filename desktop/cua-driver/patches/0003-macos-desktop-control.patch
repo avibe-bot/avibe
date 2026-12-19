@@ -284,14 +284,15 @@ index f79faf9..2242146 100644
  extern "C" {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..54a4c4d
+index 0000000..43ed85c
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,492 @@
+@@ -0,0 +1,526 @@
 +//! Capture-side admission for desktop screenshots. This module creates no
-+//! input events. Capture blanks only Avibe's own windows so their secret
-+//! material never reaches the screenshot sent to the model; every other
-+//! surface is captured as-is.
++//! input events. Capture blanks Avibe's own windows — the desktop app, the
++//! Vault, and every `*.avibe.bot` / `*.avibe.tech` page in a browser — from
++//! the screenshots sent to the model. Blanking a browser page is best effort:
++//! a page whose URL cannot be identified in time is shown.
 +
 +use crate::windows::WindowBounds;
 +use serde::{Deserialize, Serialize};
@@ -618,6 +619,7 @@ index 0000000..54a4c4d
 +    for page in [
 +        "https://a.AVIBE.bot./inbox",
 +        "http://avibe.tech:1234/",
++        "https://sandbox.avibe.bot/",
 +        "http://127.1:5123/vault",
 +        "http://[::ffff:127.0.0.1]:5123",
 +    ] {
@@ -640,6 +642,24 @@ index 0000000..54a4c4d
 +    ));
 +}
 +
++#[test]
++fn browser_capture_blanks_when_any_pane_is_avibe() {
++    assert!(any_avibe_page(
++        &[
++            "https://example.com/".into(),
++            "https://sandbox.avibe.bot/".into(),
++        ],
++        &[],
++        &[]
++    ));
++    assert!(!any_avibe_page(
++        &["https://example.com/".into(), "https://other.example/".into()],
++        &[],
++        &[]
++    ));
++    assert!(!any_avibe_page(&[], &[], &[]));
++}
++
 +struct OwnedElement(crate::ax::bindings::AXUIElementRef);
 +
 +impl Drop for OwnedElement {
@@ -648,35 +668,49 @@ index 0000000..54a4c4d
 +    }
 +}
 +
-+/// Resolve a browser window's page for capture. An unreadable page is blanked
-+/// (fail-closed) because it may be one of Avibe's own pages, and a page on one
-+/// of Avibe's own origins is always blanked.
++/// Resolve a browser window's panes for capture. The window is blanked when
++/// any pane is one of Avibe's own pages; otherwise it is captured. Reading a
++/// pane is best effort: a pane whose URL cannot be identified in time does not
++/// blank the window.
 +pub(super) fn browser_capture_document(
 +    window: &Window,
 +    local_ports: &[u16],
 +    protected_origins: &[String],
 +    deadline: std::time::Instant,
-+) -> Result<String, ()> {
-+    let url = browser_document_url(window, deadline).ok_or(())?;
-+    if avibe_page(&url, local_ports, protected_origins) {
++) -> Result<(), ()> {
++    if any_avibe_page(
++        &browser_document_urls(window, deadline),
++        local_ports,
++        protected_origins,
++    ) {
 +        return Err(());
 +    }
-+    Ok(url)
++    Ok(())
 +}
 +
-+fn browser_document_url(window: &Window, deadline: std::time::Instant) -> Option<String> {
++/// True when any pane URL is one of Avibe's own pages.
++pub(super) fn any_avibe_page(
++    urls: &[String],
++    local_ports: &[u16],
++    blocked_origins: &[String],
++) -> bool {
++    urls.iter()
++        .any(|url| avibe_page(url, local_ports, blocked_origins))
++}
++
++fn browser_document_urls(window: &Window, deadline: std::time::Instant) -> Vec<String> {
 +    use crate::ax::bindings::*;
 +    if std::time::Instant::now() >= deadline {
-+        return None;
++        return Vec::new();
 +    }
 +    let app = unsafe { AXUIElementCreateApplication(window.pid) };
 +    if app.is_null() {
-+        return None;
++        return Vec::new();
 +    }
 +    let app = OwnedElement(app);
 +    unsafe {
 +        AXUIElementSetMessagingTimeout(app.0, 0.15);
-+        let ax = desktop_ax_children(app.0, "AXWindows", 32)
++        let Some(ax) = desktop_ax_children(app.0, "AXWindows", 32)
 +            .into_iter()
 +            .find(|item| {
 +                if std::time::Instant::now() >= deadline {
@@ -684,15 +718,15 @@ index 0000000..54a4c4d
 +                }
 +                AXUIElementSetMessagingTimeout(item.0, 0.15);
 +                ax_get_window_id(item.0) == Some(window.window_id)
-+            })?;
++            })
++        else {
++            return Vec::new();
++        };
 +        let mut pid = 0;
-+        if AXUIElementGetPid(ax.0, &mut pid) != kAXErrorSuccess
-+            || pid != window.pid
-+            || copy_string_attr(ax.0, "AXRole").as_deref() != Some("AXWindow")
-+        {
-+            return None;
++        if AXUIElementGetPid(ax.0, &mut pid) != kAXErrorSuccess || pid != window.pid {
++            return Vec::new();
 +        }
-+        window_document_url(ax.0, window.pid, deadline)
++        window_document_urls(ax.0, window.pid, deadline)
 +    }
 +}
 +
@@ -713,34 +747,34 @@ index 0000000..54a4c4d
 +    }
 +}
 +
-+unsafe fn window_document_url(
++unsafe fn window_document_urls(
 +    window: crate::ax::bindings::AXUIElementRef,
 +    owner: i32,
 +    deadline: std::time::Instant,
-+) -> Option<String> {
++) -> Vec<String> {
 +    use crate::ax::bindings::*;
 +    use std::collections::VecDeque;
 +    const MAX_VISITS: usize = 64;
 +    let mut pending: VecDeque<_> = desktop_ax_children(window, "AXChildren", MAX_VISITS).into();
 +    let mut count = 0;
-+    let mut candidate = None;
++    let mut documents = Vec::new();
 +    while let Some(element) = pending.pop_front() {
 +        count += 1;
 +        if count > MAX_VISITS || std::time::Instant::now() >= deadline {
-+            return None;
++            break;
 +        }
 +        AXUIElementSetMessagingTimeout(element.0, 0.15);
 +        let mut pid = 0;
 +        if AXUIElementGetPid(element.0, &mut pid) != kAXErrorSuccess || pid != owner {
-+            return None;
++            continue;
 +        }
-+        let role = copy_string_attr(element.0, "AXRole")?;
++        let Some(role) = copy_string_attr(element.0, "AXRole") else {
++            continue;
++        };
 +        if matches!(role.as_str(), "AXWebArea" | "AXDocumentWeb") {
-+            if candidate.is_some() {
-+                // Do not silently select an arbitrary page among multiple panes.
-+                return None;
++            if let Some(url) = copy_document_url(element.0) {
++                documents.push(url);
 +            }
-+            candidate = copy_document_url(element.0);
 +        } else if matches!(
 +            role.as_str(),
 +            "AXGroup" | "AXScrollArea" | "AXSplitGroup" | "AXTabGroup"
@@ -749,7 +783,7 @@ index 0000000..54a4c4d
 +            pending.extend(desktop_ax_children(element.0, "AXChildren", limit));
 +        }
 +    }
-+    candidate
++    documents
 +}
 +
 +unsafe fn copy_document_url(element: crate::ax::bindings::AXUIElementRef) -> Option<String> {
@@ -782,7 +816,7 @@ index 0000000..54a4c4d
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..0548bf3
+index 0000000..a81a3ef
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 @@ -0,0 +1,718 @@
@@ -980,7 +1014,7 @@ index 0000000..0548bf3
 +        let expires = Instant::now() + FRAME_LIFETIME;
 +        let focus = captured.scene.focus;
 +        let mut result = ToolResult::text(
-+            "Desktop observation, one filtered image per display in display order.",
++            "Desktop observation; up to one filtered image per display in display order.",
 +        )
 +        .with_structured(json!({
 +            "frame_id": id,
@@ -1506,10 +1540,10 @@ index 0000000..0548bf3
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..be8ea25
+index 0000000..1e6b94b
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,298 @@
 +//! A display capture and its independently validated WindowServer evidence.
 +
 +use super::desktop_admission::{self as admission, Display, Refusal, Window};
@@ -1518,7 +1552,7 @@ index 0000000..be8ea25
 +use core_graphics::display::CGDisplay;
 +use screencapturekit::prelude::{SCContentFilter, SCShareableContent, SCStreamConfiguration};
 +use screencapturekit::screenshot_manager::SCScreenshotManager;
-+use std::collections::{BTreeMap, BTreeSet, HashMap};
++use std::collections::{BTreeSet, HashMap};
 +use std::time::{Duration, Instant};
 +
 +#[derive(Clone, Debug, PartialEq)]
@@ -1620,9 +1654,9 @@ index 0000000..be8ea25
 +
 +fn capture_selection(
 +    scene: &Scene,
-+    mut browser_document: impl FnMut(&Window) -> Result<String, ()>,
-+) -> Result<BTreeMap<u32, Option<String>>, Refusal> {
-+    Ok(scene
++    mut browser_document: impl FnMut(&Window) -> Result<(), ()>,
++) -> BTreeSet<u32> {
++    scene
 +        .windows
 +        .iter()
 +        .filter_map(|window| {
@@ -1630,24 +1664,19 @@ index 0000000..be8ea25
 +            if admission::avibe_native_bundle(bundle) {
 +                return None;
 +            }
-+            let document = if bundle.is_some_and(admission::is_browser) {
-+                match browser_document(window) {
-+                    Ok(url) => Some(url),
-+                    Err(()) => return None,
-+                }
-+            } else {
-+                None
-+            };
-+            Some((window.window_id, document))
++            if bundle.is_some_and(admission::is_browser) && browser_document(window).is_err() {
++                return None;
++            }
++            Some(window.window_id)
 +        })
-+        .collect())
++        .collect()
 +}
 +
 +fn capture_eligible_windows(
 +    scene: &Scene,
 +    local_ports: &[u16],
 +    protected_origins: &[String],
-+) -> Result<BTreeMap<u32, Option<String>>, Refusal> {
++) -> BTreeSet<u32> {
 +    let deadline = Instant::now() + Duration::from_millis(900);
 +    capture_selection(scene, |window| {
 +        admission::browser_capture_document(window, local_ports, protected_origins, deadline)
@@ -1662,7 +1691,7 @@ index 0000000..be8ea25
 +        return Err(Refusal::DesktopSceneUnavailable);
 +    }
 +    let scene = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
-+    let eligible = capture_eligible_windows(&scene, local_ports, protected_origins)?;
++    let eligible = capture_eligible_windows(&scene, local_ports, protected_origins);
 +    let content = SCShareableContent::get().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let displays = content.displays();
 +    let shareable = content.windows();
@@ -1670,7 +1699,7 @@ index 0000000..be8ea25
 +        .iter()
 +        .filter(|candidate| {
 +            candidate.is_on_screen()
-+                && eligible.contains_key(&candidate.window_id())
++                && eligible.contains(&candidate.window_id())
 +                && scene.windows.iter().any(|window| {
 +                    window.window_id == candidate.window_id()
 +                        && window.layer == candidate.window_layer()
@@ -1721,7 +1750,7 @@ index 0000000..be8ea25
 +        );
 +    }
 +    let current = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
-+    let still_eligible = capture_eligible_windows(&current, local_ports, protected_origins)?;
++    let still_eligible = capture_eligible_windows(&current, local_ports, protected_origins);
 +    if current != scene || eligible != still_eligible {
 +        return Err(Refusal::TargetChanged);
 +    }
@@ -1770,15 +1799,14 @@ index 0000000..be8ea25
 +        };
 +        let selection = capture_selection(&scene, |browser| match browser.window_id {
 +            4 => Err(()),
-+            6 => Ok("https://fixture.example/".into()),
++            6 => Ok(()),
 +            other => panic!("unexpected browser {other}"),
-+        })
-+        .unwrap();
-+        assert_eq!(selection.keys().copied().collect::<Vec<_>>(), [1, 5, 6]);
++        });
++        assert_eq!(selection.iter().copied().collect::<Vec<_>>(), [1, 5, 6]);
 +        let captured = Capture {
 +            scene,
 +            images: vec![],
-+            window_ids: selection.into_keys().collect(),
++            window_ids: selection,
 +        };
 +        let public = captured.public_windows();
 +        assert_eq!(public[0].title, "Private marker 1");
@@ -1805,9 +1833,9 @@ index 0000000..be8ea25
 +                windows: vec![window(1, Some(bundle)), window(2, None)],
 +                focus: Some((1, 1)),
 +            };
-+            let selection = capture_selection(&scene, |_| panic!("not a browser")).unwrap();
++            let selection = capture_selection(&scene, |_| panic!("not a browser"));
 +            assert_eq!(
-+                selection.keys().copied().collect::<Vec<_>>(),
++                selection.iter().copied().collect::<Vec<_>>(),
 +                [1, 2],
 +                "{bundle}"
 +            );

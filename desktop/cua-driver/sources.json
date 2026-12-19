@@ -19,7 +19,7 @@
         },
         {
           "file": "patches/0003-macos-desktop-control.patch",
-          "sha256": "2ff37f8360803349f9c9b51f71243cbad19f1c6a25df0a48786957e6ded9d546"
+          "sha256": "d7f0818790b26f0d2796dea34b0f17bb2726a34ca8f8da9ad2400f907ac43782"
         },
         {
           "file": "patches/0004-macos-dialog-evidence.patch",

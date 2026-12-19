@@ -175,9 +175,10 @@ window for keys. Coordinates are local to one image and converted using that
 display's own geometry. The checked input path no longer blocks system
 consent, credential, Avibe, Settings, password, or browser surfaces, and it
 does not stop while secure input is active. Capture admission blanks only
-Avibe's own windows — the desktop app, the Vault, and Workbench or Vault pages
-in a browser — from the screenshots sent to the model; every other window on
-screen is captured.
+Avibe's own windows — the desktop app, the Vault, and every `*.avibe.bot` /
+`*.avibe.tech` page in a browser — from the screenshots sent to the model;
+blanking a browser page is best effort (a page whose URL cannot be identified
+in time is shown), and every other window on screen is captured.
 Window capture and event delivery are separate system operations; the result
 does not claim that dispatch verified the intended UI effect. macOS scene/capture
 failures use `desktop_scene_unavailable`, while `desktop_unavailable` remains
