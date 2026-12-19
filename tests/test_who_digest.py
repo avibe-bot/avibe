@@ -353,3 +353,31 @@ def test_tree_statement_count_does_not_grow_with_the_number_of_children(db):
     small = count(0, 3)
     large = count(3, 11)
     assert large <= small + 2, (small, large)
+
+
+def test_each_sender_is_shown_its_own_request_even_when_one_message_merged_them(db):
+    for sid in ("me", "a", "b"):
+        session(db, sid)
+    # The delivery merged two accepted requests into one Message body; each pair points at it.
+    message(db, "me", "merged", "harness", "Request from A\nRequest from B", "2026-11-29T11:50:00Z")
+    for sender, text in (("a", "Request from A"), ("b", "Request from B")):
+        run(db, f"run-{sender}", "me", "agent_run", "succeeded", sender)
+        db.exec_driver_sql("UPDATE agent_runs SET message=? WHERE id=?", (text, f"run-{sender}"))
+        db.exec_driver_sql(
+            "INSERT INTO session_delegations VALUES(?,'me','merged',?,'open',NULL,?)", (sender, f"run-{sender}", AT)
+        )
+    asks = {r["session_id"]: r["ask"]["text"] for r in Roster(db, "me", NOW, Fake({})).snapshot()["waiting_on_you"]}
+    assert asks == {"a": "Request from A", "b": "Request from B"}
+
+
+def test_an_archived_session_with_an_open_pair_takes_no_row_in_the_tree(db):
+    for sid in ("me", "gone", "boss", "kept"):
+        session(db, sid)
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id IN ('gone','boss')")
+    message(db, "me", "ask", "harness", "Please decide", AT)
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('me','gone','m','r1','open',NULL,?)", (AT,))
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('me','kept','m','r2','open',NULL,?)", (AT,))
+    db.exec_driver_sql("INSERT INTO session_delegations VALUES('boss','me','ask','r3','open',NULL,?)", (AT,))
+    payload = Roster(db, "me", NOW, Fake({})).snapshot()
+    assert [r["session_id"] for r in payload["dispatched"]] == ["kept"] and payload["dispatched_more"] == 0
+    assert payload["waiting_on_you"] == []

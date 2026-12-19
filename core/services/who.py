@@ -1136,20 +1136,30 @@ class Roster:
         asked: dict[str, tuple[str, str, str]] = {}
         pairs = list(
             self.query(
-                "SELECT sender_session_id, message_id FROM session_delegations "
+                "SELECT sender_session_id, message_id, run_id FROM session_delegations "
                 "INDEXED BY ix_delegations_recipient_message WHERE recipient_session_id=? AND state='open' LIMIT ?",
                 self.caller,
                 COUNT_WINDOW + 1,
             )
         )
+        # What a sender asked is the text of the Run it sent. The pair's Message can be
+        # one body several senders' requests were merged into, so it is only the fallback.
+        runs = {}
+        for chunk in _chunks([p["run_id"] for p in pairs if p["run_id"]], _IN_BATCH_SIZE):
+            for row in self.query(
+                "SELECT id, coalesce(message,prompt) content_text, created_at at FROM agent_runs "
+                f"WHERE id IN ({_placeholders(len(chunk))})",
+                *chunk,
+            ):
+                runs[row["id"]] = row
         bodies = {}
-        for chunk in _chunks([p["message_id"] for p in pairs], _IN_BATCH_SIZE):
+        for chunk in _chunks([p["message_id"] for p in pairs if p["run_id"] not in runs], _IN_BATCH_SIZE):
             for row in self.query(
                 f"SELECT {_MSG_FIELDS} FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk
             ):
                 bodies[row["id"]] = row
         for p in pairs:
-            msg = bodies.get(p["message_id"])
+            msg = runs.get(p["run_id"]) or bodies.get(p["message_id"])
             at = msg["at"] if msg else ""
             if msg and at >= asked.get(p["sender_session_id"], ("",))[0]:
                 asked[p["sender_session_id"]] = (at, _snippet(msg), "dispatch")
@@ -1165,7 +1175,10 @@ class Roster:
             sender = row["source_actor"]
             if sender and row["at"] >= asked.get(sender, ("",))[0]:
                 asked[sender] = (row["at"], _snippet(row), "dispatch")
-        asked = {sid: v for sid, v in asked.items() if sid != self.caller and not self.hidden(sid)}
+        # An archived Session keeps its open pair; it no longer waits on anyone.
+        live = {}
+        self._prefetch_active_at(live, list(asked))
+        asked = {sid: v for sid, v in asked.items() if sid != self.caller and live.get(sid) and not self.hidden(sid)}
         ranked = sorted(asked.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)
         return ranked, len(asked) > COUNT_WINDOW
 
@@ -1183,7 +1196,8 @@ class Roster:
         }
         activity: dict[str, str | None] = dict(peers)
         self._prefetch_active_at(activity, [c for c in children if c not in activity])
-        mine = {c for c in children if c != self.caller} | set(peers)
+        # An archived child keeps its open pair; it is not live work and must not take a row.
+        mine = {c for c in children if c != self.caller and activity.get(c)} | set(peers)
         ranked = sorted(((activity.get(sid) or "", sid) for sid in mine), reverse=True)
         dispatched_ids = [sid for _, sid in ranked[:cap]]
         shown_asks = asks[:cap]
