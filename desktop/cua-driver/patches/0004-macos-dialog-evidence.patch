@@ -1,0 +1,745 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver-e2e/tests/bring_to_front_macos_test.rs b/libs/cua-driver/rust/crates/cua-driver-e2e/tests/bring_to_front_macos_test.rs
+index edf4663..c5849b3 100644
+--- a/libs/cua-driver/rust/crates/cua-driver-e2e/tests/bring_to_front_macos_test.rs
++++ b/libs/cua-driver/rust/crates/cua-driver-e2e/tests/bring_to_front_macos_test.rs
+@@ -426,3 +426,60 @@ fn floating_panel_is_typed_nonordinary_without_focus_theft() {
+         "validation stole focus before refusing"
+     );
+ }
++
++/// Read-only contract test for the existing AppKit window fixture. Run only
++/// in an isolated, already authorized GUI session with fixture-owned state.
++#[test]
++#[ignore = "requires an isolated macOS GUI session with existing grants"]
++fn passive_dialog_evidence_distinguishes_modal_and_ordinary_windows() {
++    assert_eq!(
++        std::env::var("CUA_ISOLATED_DIALOG_FIXTURE").as_deref(),
++        Ok("1"),
++        "use an isolated, already authorized GUI session"
++    );
++    for (mode, expected) in [
++        ("sheet", true),
++        ("dialog-evidence-alert", true),
++        ("floating", false),
++        ("two-windows", false),
++    ] {
++        let mut driver =
++            McpDriver::spawn_macos_daemon_proxy_named(&format!("macos-dialog-evidence-{mode}"))
++                .expect("start fixture-owned macOS daemon proxy");
++        let fixture = launch(&mut driver, Some(mode));
++        let names: &[&str] = if mode == "sheet" {
++            &["main", "secondary", "sheet"]
++        } else if mode == "floating" {
++            &["main", "secondary", "floating"]
++        } else {
++            &["main", "secondary"]
++        };
++        wait_for_window_ids(&fixture, names);
++        // Let the fixture enter its event loop; no input or permission request.
++        std::thread::sleep(Duration::from_millis(800));
++        let ordinary = driver.call("list_windows", serde_json::json!({"pid": fixture.pid}));
++        assert!(!ordinary.is_error(), "{}", ordinary.raw);
++        assert!(ordinary.structured().get("blocked_by_dialog").is_none());
++        let observed = driver.call(
++            "list_windows",
++            serde_json::json!({"pid": fixture.pid, "on_screen_only": true}),
++        );
++        assert!(!observed.is_error(), "{}", observed.raw);
++        let payload = observed.structured();
++        if expected {
++            let evidence = &payload["blocked_by_dialog"];
++            assert_eq!(evidence["kind"], "app_dialog", "{}", observed.raw);
++            assert_eq!(evidence["next_action"], "human_action_required");
++            assert!(evidence["screenshot"].is_null());
++            assert!(evidence["title"].is_null());
++            assert!(evidence["buttons"].is_null());
++            assert!(evidence.get("element_token").is_none());
++        } else {
++            assert!(
++                payload.get("blocked_by_dialog").is_none(),
++                "{}",
++                observed.raw
++            );
++        }
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
+new file mode 100644
+index 0000000..7285d22
+--- /dev/null
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
+@@ -0,0 +1,470 @@
++//! Bounded, read-only evidence for a blocked window. Neither an overlapping
++//! surface nor a system owner name alone establishes a modal relationship.
++//! No AX values, input tokens, focus changes, or sensitive pixels are read.
++
++use super::desktop_admission::{credential_owner, system_consent_owner};
++use crate::ax::bindings::*;
++use crate::windows::{self, WindowBounds, WindowInfo};
++use core_foundation::base::{CFRelease, CFTypeRef};
++use serde_json::{json, Value};
++use std::time::{Duration, Instant};
++
++const MAX_CANDIDATES: usize = 6;
++const READ_BUDGET: Duration = Duration::from_millis(450);
++const CALL_TIMEOUT_SECONDS: f32 = 0.03;
++
++#[derive(Debug, PartialEq, Eq)]
++enum Kind {
++    AppDialog,
++    SystemPrivacy,
++    Credential,
++    Unknown,
++}
++
++#[derive(Debug)]
++struct Facts {
++    dialog: bool,
++    system_dialog: bool,
++    sheet: bool,
++    modal: bool,
++    parent_pid: Option<i32>,
++    parent_window: Option<u32>,
++}
++
++#[derive(Debug)]
++pub(super) struct Blocker {
++    kind: Kind,
++    owner: String,
++}
++
++impl Blocker {
++    pub(super) fn wire(&self) -> Value {
++        let kind = match self.kind {
++            Kind::AppDialog => "app_dialog",
++            Kind::SystemPrivacy => "system_privacy",
++            Kind::Credential => "credential",
++            Kind::Unknown => "unknown",
++        };
++        // Protected and unclassified windows expose only a generic category.
++        // Even an ordinary app dialog can display sensitive document contents.
++        json!({
++            "owner": self.owner,
++            "kind": kind,
++            "title": null,
++            "buttons": null,
++            "screenshot": null,
++            "next_action": "human_action_required",
++        })
++    }
++}
++
++fn overlaps(a: &WindowBounds, b: &WindowBounds) -> bool {
++    [a.x, a.y, a.width, a.height, b.x, b.y, b.width, b.height]
++        .into_iter()
++        .all(f64::is_finite)
++        && a.width > 0.0
++        && a.height > 0.0
++        && b.width > 0.0
++        && b.height > 0.0
++        && a.x < b.x + b.width
++        && b.x < a.x + a.width
++        && a.y < b.y + b.height
++        && b.y < a.y + a.height
++}
++
++fn candidate_for(
++    window: &WindowInfo,
++    pid: i32,
++    target: Option<&WindowInfo>,
++    degraded: bool,
++) -> bool {
++    if !window.is_on_screen || window.pid <= 0 || window.window_id == 0 {
++        return false;
++    }
++    match target {
++        Some(target) if window.pid == target.pid && window.window_id == target.window_id => {
++            degraded
++        }
++        Some(target) => window.z_index > target.z_index && overlaps(&window.bounds, &target.bounds),
++        None => window.pid == pid,
++    }
++}
++
++fn prove(
++    window: &WindowInfo,
++    facts: &Facts,
++    pid: i32,
++    target: Option<&WindowInfo>,
++    degraded: bool,
++) -> Option<Blocker> {
++    if !facts.dialog || !candidate_for(window, pid, target, degraded) {
++        return None;
++    }
++    let self_dialog = target
++        .is_some_and(|target| window.pid == target.pid && window.window_id == target.window_id);
++    // AXParent alone establishes attribution. A sheet needs a distinct
++    // parent window, and other dialog roles need explicit modal evidence.
++    let attached_sheet = facts.sheet
++        && facts.parent_pid == Some(pid)
++        && facts.parent_window.is_some_and(|parent| {
++            parent != window.window_id
++                && target.is_none_or(|target| self_dialog || target.window_id == parent)
++        });
++    let parent_matches = facts.parent_pid == Some(pid)
++        && target.is_some_and(|target| {
++            facts
++                .parent_window
++                .is_none_or(|parent| parent == target.window_id)
++        });
++    let modal_dialog = !facts.sheet && facts.modal && (window.pid == pid || parent_matches);
++    if !(attached_sheet || modal_dialog) {
++        return None;
++    }
++    let (kind, owner) = if credential_owner(&window.app_name) {
++        (Kind::Credential, "macOS credential dialog".into())
++    } else if system_consent_owner(&window.app_name) && facts.system_dialog {
++        (Kind::SystemPrivacy, "macOS privacy dialog".into())
++    } else if window.pid == pid && !system_consent_owner(&window.app_name) && !facts.system_dialog {
++        (Kind::AppDialog, window.app_name.clone())
++    } else {
++        (Kind::Unknown, "Unclassified dialog".into())
++    };
++    Some(Blocker { kind, owner })
++}
++
++fn examine(
++    scene: &[WindowInfo],
++    pid: i32,
++    requested: Option<u32>,
++    degraded: bool,
++    mut read: impl FnMut(&WindowInfo) -> Option<Facts>,
++) -> Option<Blocker> {
++    if scene.is_empty() || scene.iter().any(|window| window.app_name == "loginwindow") {
++        return None;
++    }
++    let target = requested.and_then(|id| {
++        scene
++            .iter()
++            .find(|window| window.pid == pid && window.window_id == id)
++    });
++    if requested.is_some() && target.is_none() {
++        return None;
++    }
++    let mut found = None;
++    for (index, window) in scene
++        .iter()
++        .filter(|window| candidate_for(window, pid, target, degraded))
++        .enumerate()
++    {
++        if index >= MAX_CANDIDATES {
++            return None;
++        }
++        let Some(facts) = read(window) else {
++            continue;
++        };
++        if let Some(blocker) = prove(window, &facts, pid, target, degraded) {
++            if found.is_some() {
++                // Two independently plausible blockers cannot be attributed to
++                // one specific window with confidence.
++                return None;
++            }
++            found = Some(blocker);
++        }
++    }
++    found
++}
++
++struct AxRef(AXUIElementRef);
++
++impl Drop for AxRef {
++    fn drop(&mut self) {
++        unsafe {
++            AXUIElementSetMessagingTimeout(self.0, 0.0);
++            CFRelease(self.0 as CFTypeRef);
++        }
++    }
++}
++
++impl AxRef {
++    unsafe fn new(ptr: AXUIElementRef) -> Option<Self> {
++        if ptr.is_null() {
++            return None;
++        }
++        AXUIElementSetMessagingTimeout(ptr, CALL_TIMEOUT_SECONDS);
++        Some(Self(ptr))
++    }
++
++    fn pid(&self) -> Option<i32> {
++        let mut pid = 0;
++        (unsafe { AXUIElementGetPid(self.0, &mut pid) } == kAXErrorSuccess && pid > 0)
++            .then_some(pid)
++    }
++}
++
++fn read_facts(window: &WindowInfo, deadline: Instant) -> Option<Facts> {
++    if Instant::now() >= deadline {
++        return None;
++    }
++    unsafe {
++        let app = AxRef::new(AXUIElementCreateApplication(window.pid))?;
++        let (seeds, diagnostics) = copy_element_list_diagnosed(app.0, "AXWindows", 32);
++        let seeds: Vec<_> = seeds
++            .into_iter()
++            .filter_map(|ptr| AxRef::new(ptr))
++            .collect();
++        if !matches!(diagnostics.status.as_str(), "ok" | "empty") {
++            return None;
++        }
++        let raw_seeds: Vec<_> = seeds.iter().map(|seed| seed.0).collect();
++        let (element, resolution) = crate::ax::window_resolution::copy_observation_window(
++            app.0,
++            &raw_seeds,
++            window.pid,
++            window.window_id,
++            Some(deadline.saturating_duration_since(Instant::now())),
++        );
++        let element = AxRef::new(element?)?;
++        if resolution.truncated || element.pid() != Some(window.pid) || Instant::now() >= deadline {
++            return None;
++        }
++        let role = copy_string_attr(element.0, "AXRole")?;
++        let subrole = copy_string_attr(element.0, "AXSubrole");
++        let sheet = role == "AXSheet";
++        let system_dialog = subrole.as_deref() == Some("AXSystemDialog");
++        let dialog = sheet || system_dialog || subrole.as_deref() == Some("AXDialog");
++        if !dialog && subrole.is_none() {
++            return None;
++        }
++        let modal = dialog && copy_bool_attr(element.0, "AXModal") == Some(true);
++        let parent = if dialog {
++            copy_element_attr(element.0, "AXParent").and_then(|ptr| AxRef::new(ptr))
++        } else {
++            None
++        };
++        let parent_window = resolution
++            .root_window_id
++            .filter(|id| *id != window.window_id)
++            .or_else(|| {
++                parent
++                    .as_ref()
++                    .and_then(|parent| ax_get_window_id(parent.0))
++                    .filter(|id| *id != window.window_id)
++            });
++        let parent_pid = if resolution
++            .root_window_id
++            .is_some_and(|id| id != window.window_id)
++        {
++            Some(window.pid)
++        } else {
++            parent.as_ref().and_then(AxRef::pid)
++        };
++        if Instant::now() >= deadline {
++            return None;
++        }
++        Some(Facts {
++            dialog,
++            system_dialog,
++            sheet,
++            modal,
++            parent_pid,
++            parent_window,
++        })
++    }
++}
++
++fn scan(pid: i32, window_id: Option<u32>, degraded: bool) -> Option<Blocker> {
++    if pid <= 0 || !crate::permissions::current_status().all_granted() {
++        return None;
++    }
++    let scene = windows::desktop_visible_windows();
++    let deadline = Instant::now() + READ_BUDGET;
++    examine(&scene, pid, window_id, degraded, |window| {
++        read_facts(window, deadline)
++    })
++}
++
++pub(super) async fn diagnose(pid: i32, window_id: Option<u32>, degraded: bool) -> Option<Blocker> {
++    tokio::time::timeout(
++        READ_BUDGET + Duration::from_millis(150),
++        tokio::task::spawn_blocking(move || scan(pid, window_id, degraded)),
++    )
++    .await
++    .ok()
++    .and_then(Result::ok)
++    .flatten()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn window(pid: i32, window_id: u32, owner: &str, z_index: usize) -> WindowInfo {
++        WindowInfo {
++            pid,
++            window_id,
++            app_name: owner.into(),
++            title: String::new(),
++            layer: 0,
++            bounds: WindowBounds {
++                x: 0.0,
++                y: 0.0,
++                width: 200.0,
++                height: 100.0,
++            },
++            z_index,
++            is_on_screen: true,
++            current_space_id: None,
++            on_current_space: None,
++            space_ids: None,
++        }
++    }
++
++    fn facts(dialog: bool, modal: bool) -> Facts {
++        Facts {
++            dialog,
++            modal,
++            system_dialog: false,
++            sheet: false,
++            parent_pid: None,
++            parent_window: None,
++        }
++    }
++
++    #[test]
++    fn dialog_evidence_requires_modal_relation_and_front_overlap() {
++        let target = window(7, 1, "Fixture", 1);
++        let alert = window(7, 2, "Fixture", 2);
++        let normal = window(8, 3, "Other", 3);
++        let scene = vec![normal.clone(), alert.clone(), target.clone()];
++        assert!(matches!(
++            examine(&scene, 7, Some(1), false, |w| Some(facts(
++                w.window_id == 2,
++                w.window_id == 2
++            ))),
++            Some(Blocker {
++                kind: Kind::AppDialog,
++                ..
++            })
++        ));
++        assert!(matches!(
++            examine(&[normal.clone(), target.clone()], 7, Some(1), false, |_| {
++                Some(facts(false, false))
++            }),
++            None
++        ));
++        assert!(prove(&normal, &facts(true, true), 7, Some(&target), false).is_none());
++        let mut behind = alert.clone();
++        behind.z_index = 0;
++        assert!(prove(&behind, &facts(true, true), 7, Some(&target), false).is_none());
++        let mut other_display = alert.clone();
++        other_display.bounds.x = 1000.0;
++        assert!(prove(&other_display, &facts(true, true), 7, Some(&target), false).is_none());
++        assert!(matches!(
++            examine(
++                &[alert.clone(), window(7, 4, "Fixture", 3), target],
++                7,
++                Some(1),
++                false,
++                |_| Some(facts(true, true))
++            ),
++            None
++        ));
++    }
++
++    #[test]
++    fn dialog_evidence_sheet_requires_exact_parent_and_issues_no_content() {
++        let target = window(7, 1, "Fixture", 1);
++        let sheet = window(7, 2, "Fixture", 2);
++        let mut f = facts(true, true);
++        f.sheet = true;
++        f.parent_pid = Some(7);
++        f.parent_window = Some(9);
++        assert!(prove(&sheet, &f, 7, Some(&target), false).is_none());
++        f.parent_window = Some(1);
++        let evidence = prove(&sheet, &f, 7, Some(&target), false).unwrap().wire();
++        assert_eq!(evidence["kind"], "app_dialog");
++        assert!(
++            evidence["title"].is_null()
++                && evidence["buttons"].is_null()
++                && evidence["screenshot"].is_null()
++        );
++    }
++
++    #[test]
++    fn dialog_evidence_pid_lookup_requires_more_than_an_ax_parent() {
++        let target = window(7, 1, "Fixture", 1);
++        let dialog = window(7, 2, "Fixture", 2);
++        let scene = [dialog.clone(), target.clone()];
++        let lookup = |sheet, modal, parent_window| {
++            examine(&scene, 7, None, false, |window| {
++                (window.window_id == dialog.window_id).then_some(Facts {
++                    sheet,
++                    modal,
++                    parent_pid: Some(7),
++                    parent_window,
++                    ..facts(true, false)
++                })
++            })
++        };
++        assert!(lookup(false, false, None).is_none());
++        assert!(lookup(false, false, Some(target.window_id)).is_none());
++        assert!(lookup(false, true, None).is_some());
++        assert!(lookup(true, true, None).is_none());
++        assert!(lookup(true, false, Some(dialog.window_id)).is_none());
++        assert!(lookup(true, false, Some(target.window_id)).is_some());
++
++        let modeless = Facts {
++            parent_pid: Some(7),
++            parent_window: Some(target.window_id),
++            ..facts(true, false)
++        };
++        assert!(prove(&dialog, &modeless, 7, Some(&target), false).is_none());
++    }
++
++    #[test]
++    fn dialog_evidence_system_owner_without_relation_is_inconclusive() {
++        let target = window(7, 1, "Fixture", 1);
++        let mut consent = window(8, 2, "UserNotificationCenter", 2);
++        consent.title = "private data".into();
++        let mut f = facts(true, true);
++        f.system_dialog = true;
++        assert!(prove(&consent, &f, 7, Some(&target), false).is_none());
++        f.parent_pid = Some(7);
++        f.parent_window = Some(1);
++        assert_eq!(
++            prove(&consent, &f, 7, Some(&target), false).unwrap().wire()["kind"],
++            "system_privacy"
++        );
++        consent.app_name = "SecurityAgent".into();
++        let evidence = prove(&consent, &f, 7, Some(&target), false).unwrap().wire();
++        assert_eq!(evidence["kind"], "credential");
++        assert!(!evidence.to_string().contains("private data"));
++        assert!(
++            evidence["title"].is_null()
++                && evidence["buttons"].is_null()
++                && evidence["screenshot"].is_null()
++        );
++    }
++
++    #[test]
++    fn dialog_evidence_does_not_claim_a_blocker_on_an_unavailable_desktop() {
++        let target = window(7, 1, "Fixture", 1);
++        assert!(examine(&[], 7, Some(1), false, |_| None).is_none());
++        assert!(examine(
++            &[window(9, 4, "loginwindow", 3), target],
++            7,
++            Some(1),
++            false,
++            |_| panic!("locked desktop reads no AX")
++        )
++        .is_none());
++        assert!(examine(
++            &[window(8, 2, "UserNotificationCenter", 2)],
++            7,
++            Some(1),
++            false,
++            |_| None
++        )
++        .is_none());
++    }
++}
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+index bfef0f1..680de8c 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+@@ -354,6 +354,37 @@ impl Tool for GetWindowStateTool {
+             window_scope.as_ref(),
+             observation_diagnostics.as_ref(),
+         );
++        let tree_empty = tree_result
++            .as_ref()
++            .is_some_and(|tree| tree.nodes.is_empty());
++        if !publishable || tree_empty {
++            if let Some(blocker) =
++                super::dialog_evidence::diagnose(pid, Some(window_id), true).await
++            {
++                if !observation_only {
++                    self.state.snapshots.remove(pid, u64::from(window_id));
++                }
++                let mut result = blocked_observation(pid, window_id, blocker);
++                if let (Some(value), Some(diagnostics)) = (
++                    result.structured_content.as_mut(),
++                    observation_diagnostics.as_ref(),
++                ) {
++                    value["ax_diagnostics"] = serde_json::json!(diagnostics);
++                    value["reason"] = if matches!(
++                        window_scope.as_ref(),
++                        Some(crate::ax::WindowScope::AxUnresolved { .. })
++                    ) {
++                        unresolved_observation_guidance(diagnostics.on_current_space)["reason"]
++                            .clone()
++                    } else if !publishable {
++                        serde_json::json!("ax_recovered_observation_only")
++                    } else {
++                        serde_json::json!("ax_tree_empty")
++                    };
++                }
++                return result;
++            }
++        }
+         let removed = (!publishable && !observation_only)
+             .then(|| self.state.snapshots.remove(pid, u64::from(window_id)))
+             .flatten();
+@@ -565,6 +596,19 @@ impl Tool for GetWindowStateTool {
+         response
+     }
+ }
++fn blocked_observation(
++    pid: i32,
++    window_id: u32,
++    blocker: super::dialog_evidence::Blocker,
++) -> ToolResult {
++    ToolResult::text("A blocking dialog requires the user's attention. Handle it manually, then observe the original window again.")
++        .with_structured(serde_json::json!({
++            "pid": pid, "window_id": window_id, "elements": [], "observation_only": true,
++            "degraded": true, "degraded_reason": "blocked_by_dialog",
++            "blocked_by_dialog": blocker.wire()
++        }))
++}
++
+ // Captured pixels and geometry already validated by the native capture path.
+ type WindowCapture = (
+     Vec<u8>,
+@@ -873,7 +917,7 @@ fn observation_can_publish_snapshot(
+             .is_some_and(|r| r.own_window_id.is_some())
+ }
+ 
+-pub(super) const DIALOG_MANUAL_GUIDANCE: &str = "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.";
++pub(super) const DIALOG_MANUAL_GUIDANCE: &str = "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.";
+ 
+ /// Current-Space visibility is observation evidence, never modal/input proof.
+ fn unresolved_observation_guidance(on_current_space: Option<bool>) -> Value {
+@@ -1204,7 +1248,7 @@ mod window_scope_contract_tests {
+         assert_eq!(structured["escalation"]["recommended"], "manual");
+         assert_eq!(structured["next_action"], "manual");
+         assert_eq!(structured["degraded_reason"],
+-            "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.");
++            "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.");
+         for phrase in ["act by pixel", "visual path", "delivery_mode", "foreground"] {
+             assert!(
+                 !structured.to_string().contains(phrase),
+@@ -1362,7 +1406,7 @@ mod window_scope_contract_tests {
+             assert!(!guidance.to_string().contains("delivery_mode"));
+         }
+         assert_eq!(unresolved_observation_guidance(Some(true))["message"],
+-            "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.");
++            "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.");
+     }
+ 
+     fn panel_mismatch() -> WindowScope {
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs
+index 7a9df62..538c438 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/list_windows.rs
+@@ -70,12 +70,21 @@ impl Tool for ListWindowsTool {
+ 
+         let windows_json: Vec<Value> = windows.iter().map(window_record_json).collect();
+ 
+-        ToolResult::text(format!("Found {} window(s).", windows_json.len())).with_structured(
+-            serde_json::json!({
+-                "windows": windows_json,
+-                "current_space_id": current_space_id
+-            }),
+-        )
++        let mut structured = serde_json::json!({
++            "windows": windows_json,
++            "current_space_id": current_space_id
++        });
++        // An explicit, PID-scoped current-screen query can supplement a failed
++        // ordinary lookup with evidence. The default window enumeration and
++        // all of its existing records remain unchanged.
++        if on_screen_only {
++            if let Some(pid) = pid_filter.filter(|pid| *pid > 0) {
++                if let Some(blocker) = super::dialog_evidence::diagnose(pid, None, false).await {
++                    structured["blocked_by_dialog"] = blocker.wire();
++                }
++            }
++        }
++        ToolResult::text(format!("Found {} window(s).", windows.len())).with_structured(structured)
+     }
+ }
+ 
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
+index 5fc0b87..e40c06c 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/mod.rs
+@@ -7,6 +7,7 @@ mod clipboard;
+ mod desktop_admission;
+ mod desktop_control;
+ mod desktop_frame;
++mod dialog_evidence;
+ mod double_click;
+ mod drag;
+ mod get_window_state;
+@@ -232,12 +233,40 @@ async fn decide_background_window_action(
+             )));
+         }
+     };
+-    finish_background_window_decision(pid, window_id, &facts, action, || {
++    let decision = finish_background_window_decision(pid, window_id, &facts, action, || {
+         tokio::task::spawn_blocking(move || {
+             crate::windows::window_on_current_space_by_id(window_id)
+         })
+     })
+-    .await
++    .await;
++    match decision {
++        Err(mut result) => {
++            let related = result
++                .structured_content
++                .as_ref()
++                .and_then(|value| value.get("code"))
++                .and_then(|value| value.as_str())
++                .is_some_and(|code| {
++                    matches!(
++                        code,
++                        "app_dialog_unresolved"
++                            | "off_space_or_ax_unresolved"
++                            | "same_pid_keyboard_ambiguity"
++                    )
++                });
++            if related {
++                if let Some(blocker) =
++                    dialog_evidence::diagnose(pid, Some(window_id), !facts.ax_window_present).await
++                {
++                    if let Some(value) = result.structured_content.as_mut() {
++                        value["blocked_by_dialog"] = blocker.wire();
++                    }
++                }
++            }
++            Err(result)
++        }
++        Ok(()) => Ok(()),
++    }
+ }
+ 
+ // Optional WindowServer evidence must not hold an established refusal (or its
+diff --git a/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift b/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift
+index f8f0125..bd2d5d2 100644
+--- a/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift
++++ b/libs/cua-driver/tests/fixtures/apps/macos/appkit/main.swift
+@@ -836,6 +836,7 @@ final class BringToFrontMatrixWindows {
+     let secondary: NSWindow
+     var sheet: NSWindow?
+     var floating: NSPanel?
++    var alert: NSAlert?
+ 
+     init(parent: NSWindow, mode: String) {
+         secondary = NSWindow(
+@@ -855,6 +856,15 @@ final class BringToFrontMatrixWindows {
+             candidate.contentView = NSTextField(labelWithString: "modal sheet blocks parent key status")
+             sheet = candidate
+             parent.beginSheet(candidate)
++        } else if mode == "dialog-evidence-alert" {
++            // Harmless fixture-owned modal, only for read-only dialog evidence.
++            let candidate = NSAlert()
++            candidate.messageText = "Fixture modal alert"
++            candidate.addButton(withTitle: "Dismiss fixture alert")
++            alert = candidate
++            DispatchQueue.main.async {
++                _ = candidate.runModal()
++            }
+         } else if mode == "floating" {
+             let candidate = NSPanel(
+                 contentRect: NSRect(x: 180, y: 180, width: 320, height: 140),

@@ -120,10 +120,15 @@ the grant, use the Quit & Reopen recovery above without rebuilding it.
 
 Some app dialogs are visible in screenshots but missing from macOS
 Accessibility. Avibe makes a bounded lookup through explicit app and window
-relationships. Recovered surfaces are observation-only: seeing a dialog does
-not by itself prove where keyboard input will go. If input cannot be confined
-to that window, the agent asks you to handle it manually and observes again
-afterward. This also applies to first-run introduction dialogs.
+relationships. When native evidence correlates a blocking dialog to the
+requested window, the CLI and SDK expose a `blocked_by_dialog` diagnostic. A
+failed SDK window lookup makes one additional PID-scoped current-screen query
+for the same evidence. It
+names its category and requests manual handling. Dialog content, images and
+input tokens are withheld; no new action target is created. If evidence is
+unavailable, the original window diagnostic is retained. Recovered surfaces
+remain observation-only. Handle a blocked window on your Mac, then use a fresh
+ordinary observation before any further input.
 
 Computer Use does not control the Dock. To remove an icon, drag it out of the
 Dock manually.

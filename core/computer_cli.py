@@ -432,6 +432,26 @@ def _render_accessibility(
     return lines
 
 
+def _render_dialog_evidence(
+    payload: Mapping[str, Any], translate: Callable[..., str],
+) -> str | None:
+    blocker = payload.get("blocked_by_dialog")
+    if not isinstance(blocker, Mapping):
+        return None
+    owner, kind = blocker.get("owner"), blocker.get("kind")
+    if not isinstance(kind, str):
+        return None
+    if kind == "app_dialog" and isinstance(owner, str) and owner.strip():
+        message = translate("computer.cli.result.blockingDialog.app", owner=owner)
+    else:
+        key = {
+            "system_privacy": "computer.cli.result.blockingDialog.privacy",
+            "credential": "computer.cli.result.blockingDialog.credential",
+        }.get(kind, "computer.cli.result.blockingDialog.unknown")
+        message = translate(key)
+    return f"{message} {translate('computer.cli.result.blockingDialog.manual')}"
+
+
 def format_human_result(
     tool: str,
     result: Mapping[str, Any],
@@ -443,15 +463,21 @@ def format_human_result(
         error = _error_payload(result)
         code = str(error.get("code") or "computer_use_error")
         message = translate_computer_error(error, translate=translate)
-        return translate(
-            "computer.cli.result.error",
-            code=code,
-            message=message,
-        )
+        lines = [translate("computer.cli.result.error", code=code, message=message)]
+        params = error.get("params")
+        if isinstance(params, Mapping):
+            diagnostic = _render_dialog_evidence(params, translate)
+            if diagnostic:
+                lines.append(diagnostic)
+        return "\n".join(lines)
 
     lines = [translate("computer.cli.result.succeeded", tool=tool)]
     rendered = False
     for payload in _structured_payloads(result):
+        diagnostic = _render_dialog_evidence(payload, translate)
+        if diagnostic:
+            lines.append(diagnostic)
+            rendered = True
         accessibility = _render_accessibility(payload, translate)
         if accessibility:
             lines.extend(accessibility)

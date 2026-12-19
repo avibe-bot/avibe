@@ -1275,7 +1275,7 @@
         "activeTurnRequired": "Computer Use requires the caller's active Avibe Turn.",
         "computerUseUnavailable": "Computer Use is currently unavailable (status={statusCode}: {status}; reason={reasonCode}: {reason}).",
         "targetBusy": "The requested Computer Use target is busy. Try again after the operation finishes.",
-        "appDialogUnresolved": "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.",
+        "appDialogUnresolved": "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.",
         "dockUnsupported": "Computer Use cannot control the Dock. To remove an icon, drag it out of the Dock manually.",
         "systemMenuUnsupported": "Computer Use can't use this system menu through an app window. Select it manually.",
         "menuSourceUnproven": "Could not confirm this menu's source and target. Select the menu item manually.",
@@ -1348,6 +1348,13 @@
           "available": "available",
           "degraded": "degraded ({reason})",
           "partial": "partial"
+        },
+        "blockingDialog": {
+          "privacy": "A macOS privacy dialog is blocking this window.",
+          "credential": "A password prompt from macOS is blocking this window.",
+          "app": "A dialog from {owner} is blocking this window.",
+          "unknown": "A dialog is blocking this window.",
+          "manual": "Ask the user to handle it on this Mac, then observe the original window again."
         },
         "elementTokens": "Element tokens:",
         "apps": "Apps:",

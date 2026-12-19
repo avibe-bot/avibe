@@ -204,6 +204,36 @@ def test_argument_contract_rejects_manual_session_and_maps_screenshot_output(tmp
     )["screenshot_out_file"] == str(output.resolve())
 
 
+@pytest.mark.parametrize("is_error", [False, True])
+@pytest.mark.parametrize(("kind", "english", "chinese"), [
+    ("system_privacy", "A macOS privacy dialog is blocking this window.", "macOS 隐私权限弹窗正挡住这个窗口。"),
+    ("credential", "A password prompt from macOS is blocking this window.", "macOS 的密码输入弹窗正挡住这个窗口。"),
+    ("app_dialog", "A dialog from Fixture is blocking this window.", "Fixture 的弹窗正挡住这个窗口。"),
+    ("unknown", "A dialog is blocking this window.", "有弹窗正挡住这个窗口。"),
+])
+def test_human_result_localizes_positive_blocker(is_error, kind, english, chinese):
+    evidence = {
+        "kind": kind,
+        "owner": "Fixture" if kind == "app_dialog" else "Internal owner label",
+        "next_action": "human_action_required",
+    }
+    payload = {"code": "app_dialog_unresolved", "params": {"blocked_by_dialog": evidence}} if is_error else {
+        "elements": [], "blocked_by_dialog": evidence, "observation_only": True}
+    result = _structured(payload)
+    result["isError"] = is_error
+    for locale, sentence, manual in (
+        ("en", english, "Ask the user to handle it on this Mac, then observe the original window again."),
+        ("zh", chinese, "请告知用户在这台 Mac 上手动处理，然后重新观察原窗口。"),
+    ):
+        output = format_human_result(
+            "get_window_state", result, translate=lambda key, **kwargs: i18n_t(key, locale, **kwargs)
+        )
+        assert f"{sentence} {manual}" in output
+        assert "Internal owner label" not in output
+        assert f"({kind})" not in output
+        assert f"（{kind}）" not in output
+
+
 def test_human_observation_output_surfaces_accessibility_and_tokens() -> None:
     output = format_human_result(
         "get_window_state",
@@ -1374,8 +1404,8 @@ def test_turn_end_does_not_cancel_session_keyed_computer_use_request() -> None:
 @pytest.mark.parametrize("code, english, chinese", [
     (
         "app_dialog_unresolved",
-        "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.",
-        "能看到这个弹窗，但无法确认操作只会作用于它。请手动处理后再继续。",
+        "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.",
+        "电脑操作暂时无法确认窗口不可用的原因，也无法确认输入会作用于该窗口。请手动检查窗口，再重新观察。",
     ),
     (
         "dock_unsupported",

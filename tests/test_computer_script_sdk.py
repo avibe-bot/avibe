@@ -128,6 +128,9 @@ def _fake_controller(
     launch_metadata: dict | None = None,
     interaction_errors: dict[str, str] | None = None,
     observation_screenshot_modes: list[str] | None = None,
+    observation_blocker: dict | None = None,
+    observation_blocker_once: bool = False,
+    window_lookup_blocker: dict | None = None,
 ) -> Iterator[tuple[ThreadingHTTPServer, list[dict]]]:
     requests: list[dict] = []
     observations = 0
@@ -233,6 +236,8 @@ def _fake_controller(
                             ],
                         }
                     )
+                    if window_lookup_blocker is not None and payload["arguments"].get("on_screen_only"):
+                        body = _result({"windows": [], "blocked_by_dialog": window_lookup_blocker})
                 elif tool == "get_window_state":
                     observations += 1
                     elements = [
@@ -377,6 +382,10 @@ def _fake_controller(
                                 "screenshot_height": 600,
                             }
                         )
+                    if observation_blocker is not None and (not observation_blocker_once or observations == 1):
+                        observation = {"pid": 41, "window_id": 9, "elements": [], "observation_only": True,
+                                       "blocked_by_dialog": observation_blocker}
+                        mode = "tree"
                     driver_has_screenshot = mode in {"image", "file"}
                     body = _result(
                         observation,
@@ -518,6 +527,9 @@ def _run_node_script(
     launch_metadata: dict | None = None,
     interaction_errors: dict[str, str] | None = None,
     observation_screenshot_modes: list[str] | None = None,
+    observation_blocker: dict | None = None,
+    observation_blocker_once: bool = False,
+    window_lookup_blocker: dict | None = None,
 ) -> tuple[dict, ThreadingHTTPServer, list[dict]]:
     if NODE is None:
         pytest.skip("Node.js is unavailable")
@@ -552,6 +564,9 @@ def _run_node_script(
         launch_metadata=launch_metadata,
         interaction_errors=interaction_errors,
         observation_screenshot_modes=observation_screenshot_modes,
+        observation_blocker=observation_blocker,
+        observation_blocker_once=observation_blocker_once,
+        window_lookup_blocker=window_lookup_blocker,
     ) as (server, requests):
         request = {
             "script_url": script.resolve().as_uri(),
@@ -2463,7 +2478,7 @@ export default async () => {
         json.dumps(request["payload"]["arguments"], sort_keys=True)
         for request in requests
         if request["payload"].get("tool") == "list_windows"
-    } == {json.dumps({"pid": 41})}
+    } == {json.dumps({"pid": 41}), json.dumps({"on_screen_only": True, "pid": 41}, sort_keys=True)}
 
 
 @pytest.mark.parametrize(
@@ -3544,6 +3559,70 @@ export default async () => {
     assert sequence == ["get_window_state", "drag", "drag"]
 
 
+@pytest.mark.parametrize("method", ["window", "waitFor"])
+def test_sdk_missing_window_asks_only_once_for_passive_evidence(tmp_path, method):
+    blocker = {"kind": "app_dialog", "owner": "Fixture", "next_action": "human_action_required"}
+    payload, _server, requests = _run_node_script(tmp_path, f'''
+import {{ computer }} from "@avibe/computer";
+export default async () => {{
+  const app = await computer.app({{ bundleId: "com.apple.mail" }});
+  try {{ await app.{method}({{title: "Nonexistent"}}, {{timeout: 0}}); }}
+  catch (error) {{ return {{code: error.code, evidence: error.params.blocked_by_dialog}}; }}
+  throw new Error("Expected lookup failure");
+}};
+''', window_lookup_blocker=blocker)
+    assert payload["result"]["evidence"] == blocker
+    assert payload["result"]["code"] in {"not_found", "timeout"}
+    lookups = [args for tool, args in _tool_requests(requests) if tool == "list_windows"]
+    assert len(lookups) == 2
+    assert lookups[0].get("on_screen_only") is None
+    assert lookups[1]["on_screen_only"] is True
+
+
+@pytest.mark.parametrize("kind", ["credential", "system_privacy", "unknown", "app_dialog"])
+def test_sdk_positive_dialog_observation_stops_input(tmp_path, kind):
+    blocker = {"kind": kind, "owner": "Fixture", "next_action": "human_action_required"}
+    payload, _server, requests = _run_node_script(tmp_path, '''
+import { computer } from "@avibe/computer";
+export default async () => {
+  const app = await computer.app({ bundleId: "com.apple.mail" });
+  const win = await app.window({title: "New Message"});
+  const observation = await win.observe({include_screenshot: false});
+  const codes = [];
+  for (const action of [() => win.press("Return"), () => win.click({x: 4, y: 9}),
+                        () => win.element({role: "button"}).click(), () => win.activate()]) {
+    try { await action(); }
+    catch (error) { codes.push(error.code); }
+  }
+  return {observation: observation.blocked_by_dialog, codes};
+};
+''', observation_blocker=blocker)
+    assert payload["result"] == {"observation": blocker, "codes": ["blocked_by_dialog"] * 4}
+    tools = [tool for tool, _args in _tool_requests(requests)]
+    assert set(tools).isdisjoint({"press_key", "click", "bring_to_front"})
+    assert tools.count("get_window_state") == 1
+
+
+@pytest.mark.parametrize("lookup", ["waitFor", "expect"])
+def test_sdk_explicit_read_only_element_lookup_refreshes_blocked_snapshot(tmp_path, lookup):
+    blocker = {"kind": "app_dialog", "owner": "Fixture", "next_action": "human_action_required"}
+    expression = "await win.waitFor(selector, 0);" if lookup == "waitFor" else "await win.expect(selector).toExist(0);"
+    payload, _server, requests = _run_node_script(tmp_path, f'''
+import {{ computer }} from "@avibe/computer";
+export default async () => {{
+  const app = await computer.app({{ bundleId: "com.apple.mail" }});
+  const win = await app.window({{title: "New Message"}});
+  const selector = {{role: "button", label: "Send", index: 0}};
+  const observation = await win.observe({{include_screenshot: false}});
+  {expression}
+  return observation.blocked_by_dialog;
+}};
+''', observation_blocker=blocker, observation_blocker_once=True)
+    assert payload["result"] == blocker
+    tools = [tool for tool, _args in _tool_requests(requests)]
+    assert tools == ["list_apps", "list_windows", "get_window_state", "get_window_state"]
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_ownership_refusal_reaches_sdk_without_replay(tmp_path, nested):
     """CU-TRANSPORT-01: real folding -> HTTP -> SDK retains evidence and guidance."""
@@ -3571,7 +3650,7 @@ export default async () => {
     result = payload["result"]
     assert result["code"] == code
     assert result["message"] == (
-        "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue."
+        "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again."
     )
     evidence = result["params"]["refusal"] if nested else result["params"]
     for key in ("reason", "diagnostics"):
