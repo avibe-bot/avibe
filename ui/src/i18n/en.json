@@ -1081,6 +1081,8 @@
     "startRefused": "Not started: the Avibe running here could not be confirmed as this desktop app's own. It was left running.",
     "configRestartRefused": "Saved, but the service was not restarted: the Avibe running here could not be confirmed as this desktop app's own.",
     "consoleServerTitle": "Console server",
+    "browserLanTitle": "Let the browser extension connect over Wi-Fi",
+    "browserLanDisclosure": "Avibe temporarily stores this instance’s local IP address and port so your signed-in extension can find it. macOS may ask you to allow incoming connections.",
     "consoleServerHint": "Saving these values restarts only the Web UI server.",
     "consoleServerBound": "This Avibe is bound to an account. A network address here does not let other devices in without signing in.",
     "consoleServerInvalidHost": "That is not a usable address. Nothing was saved.",

@@ -4114,6 +4114,8 @@ class UiConfig:
     # person. IM, Tasks, Watches and Agent runs never read it.
     steer_session_messages: bool = False
     trusted_public_origins: List[str] = field(default_factory=list)
+    # Exposes only the account-linked browser channel on private interfaces.
+    browser_lan_enabled: bool = False
     # Display name appended to the browser tab title ("Avibe - <name>"). When
     # blank the UI falls back to the read-only ``default_instance_name`` field
     # in the /api/config payload (remote-access tunnel name when available,

@@ -47,7 +47,9 @@ export default defineConfig({
         permissions: ['identity', 'storage', 'tabGroups', 'offscreen', 'scripting', 'alarms', 'activeTab'],
         host_permissions: [`https://${new URL(origin).hostname}/*`],
         content_security_policy: {
-          extension_pages: `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' ${origin} http://127.0.0.1:*`,
+          // Chrome CSP cannot express private IPv4 ranges. The worker builds
+          // HTTP destinations only from a verified private address and port.
+          extension_pages: `script-src 'self' 'wasm-unsafe-eval'; object-src 'self'; connect-src 'self' ${origin} http:`,
         },
       });
     },

@@ -1081,6 +1081,8 @@
     "startRefused": "未启动：无法确认此处运行的 Avibe 属于这个桌面应用，它仍在运行。",
     "configRestartRefused": "已保存，但未重启服务：无法确认此处运行的 Avibe 属于这个桌面应用。",
     "consoleServerTitle": "控制台服务",
+    "browserLanTitle": "允许浏览器插件通过同一 Wi-Fi 直连",
+    "browserLanDisclosure": "Avibe 会短暂保存这台实例的局域网 IP 和端口，方便你已登录的插件找到它。macOS 可能会询问是否允许传入连接。",
     "consoleServerHint": "保存这些值只会重启 Web UI 服务，不会重启主服务。",
     "consoleServerBound": "这个 Avibe 已绑定账号，改成网络地址也不会让其他设备免登录打开。",
     "consoleServerInvalidHost": "这不是一个可用的地址，没有保存。",

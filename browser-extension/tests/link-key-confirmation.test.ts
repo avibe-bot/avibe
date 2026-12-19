@@ -56,8 +56,8 @@ function fixture(staged = false) {
       { handover: { ...consent, active: { ...offer, holdId: 'old-hold', startedAt: 0 }, waiting: false } }) as unknown,
   };
   let localWriteError = false;
-  const serve = (pin: InstancePin, issued: number) => {
-    account.directory.mockResolvedValue([{ id, origin, available: true, linkable: true, relationship: 'owner', name: offer.instanceName }]);
+  const serve = (pin: InstancePin, issued: number, { available = true, relationship = 'owner' } = {}) => {
+    account.directory.mockResolvedValue([{ id, origin, available, linkable: true, relationship, name: offer.instanceName }]);
     account.manifest.mockResolvedValue({ instances: new Map([[id, pin]]), issued });
   };
   serve(original, 100);
@@ -128,6 +128,35 @@ describe('instance identity confirmation through the background worker', () => {
     expect(view.instances[0]).toMatchObject({ status: 'connected' });
     expect(view.active?.holdId).toBe('old-hold');
     expect(f.old.close).not.toHaveBeenCalled();
+    expect(channel.open).not.toHaveBeenCalled();
+  });
+
+  it('dials a new owner LAN address with the original grant without storing the address or dropping a healthy stream', async () => {
+    const f = fixture();
+    const worker = f.boot();
+    expect((await worker.snapshot()).active?.holdId).toBe('old-hold');
+    const pin = { ...original, lanCandidates: [{ host: '192.168.70.20', port: 49153, expires: session.expiresAt }] };
+    f.serve(pin, 101, { available: false });
+    const view = await worker.refresh();
+    expect(view.instances[0]?.pin).not.toHaveProperty('lanCandidates');
+    expect(f.storage.account.pins[id]?.pin).not.toHaveProperty('lanCandidates');
+    expect(f.old.close).not.toHaveBeenCalled();
+    f.old.close();
+    const moved = { ...pin, lanCandidates: [{ ...pin.lanCandidates[0]!, host: '192.168.70.21' }] };
+    f.serve(moved, 102, { available: false });
+    await worker.refresh();
+    expect(channel.open).toHaveBeenCalledExactlyOnceWith(moved);
+    expect(f.next.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'hold.recover', hold_id: 'old-hold' }));
+    expect(JSON.stringify(f.storage.hold)).not.toContain('192.168.70.');
+  });
+
+  it('does not dial a signed LAN hint for a shared directory member', async () => {
+    const f = fixture();
+    channel.existing.mockResolvedValue([]);
+    f.serve({ ...original, lanCandidates: [{ host: '192.168.70.20', port: 49153, expires: session.expiresAt }] },
+      101, { available: false, relationship: 'shared' });
+    const worker = f.boot();
+    expect((await worker.snapshot()).instances[0]).toMatchObject({ status: 'unavailable' });
     expect(channel.open).not.toHaveBeenCalled();
   });
 

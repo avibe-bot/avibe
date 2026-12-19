@@ -1,5 +1,5 @@
 import { decodeBase64url } from './encoding';
-import { httpsOrigin, loopbackOrigin } from './manifest-trust';
+import { httpsOrigin, lanOrigin, loopbackOrigin } from './manifest-trust';
 
 export const connectionPath = '/api/device/v1/browser/connection';
 export const maxMessageBytes = 65_535;
@@ -25,6 +25,10 @@ export class HttpStream {
 
   static async openLoopback(port: number, signal: AbortSignal, fetcher = fetch) {
     return this.connect(loopbackOrigin(port), fetcher, signal);
+  }
+
+  static async openLan(host: string, port: number, signal: AbortSignal, fetcher = fetch) {
+    return this.connect(lanOrigin(host, port), fetcher, signal);
   }
 
   private static async connect(origin: string, fetcher: typeof fetch, signal?: AbortSignal) {

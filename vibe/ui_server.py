@@ -5765,9 +5765,13 @@ def _config_api_payload_for_context(config: Any, authorization_context: Any) -> 
 
     from config.v2_config import hub_supply_block, is_model_hub_enabled
     from modules.agents.catalog import AGENT_BACKENDS
+    from vibe.browser_loopback import local_browser_channel_enabled
 
     payload = _config_payload_for_context(config, authorization_context)
-    payload["capabilities"] = {"model_hub": {"enabled": is_model_hub_enabled()}}
+    payload["capabilities"] = {
+        "model_hub": {"enabled": is_model_hub_enabled()},
+        "browser_lan": bool(config.remote_access.vibe_cloud.instance_id and local_browser_channel_enabled()),
+    }
     # Read-only, like ``capabilities``: why the Model Hub leaves a backend no model to run on.
     payload["agent_supply_blocks"] = {
         backend: block

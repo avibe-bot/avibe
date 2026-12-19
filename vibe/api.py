@@ -1308,6 +1308,10 @@ def save_config(
         merged_payload = _merge_legacy_discord_guild_scope_fields(merged_payload, payload, base_config)
         sanitized_payload, guild_scope_update = _extract_settings_scopes_from_config_payload(merged_payload)
         config = V2Config.from_payload(sanitized_payload)
+        if not context.is_instance_owner and config.ui.browser_lan_enabled != bool(
+            base_config and base_config.ui.browser_lan_enabled
+        ):
+            raise NetworkSettingsForbidden("browser_lan_change_requires_owner")
         # Validate explicit clears against the new value, not the old sidecar.
         # No unsupported binary may overwrite an existing reference with a
         # plaintext replacement. Deletions need no custody binary.

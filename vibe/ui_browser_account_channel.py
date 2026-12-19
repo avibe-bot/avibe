@@ -11,6 +11,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import asdict
+from ipaddress import IPv4Network
 
 import httpx
 from anyio import (
@@ -33,6 +34,7 @@ from core.browser_credential_ipc import seal_credential
 from core.mobile_health_contract import MobileError, object_fields
 from vibe import internal_client
 from vibe.browser_channel_identity import credential_digest, load_registered_browser_identity, require_current_registration
+from vibe.browser_lan_addresses import direct_peer
 from vibe.browser_noise import BrowserNoise, InvalidBrowserTransport, MAX_MESSAGE_BYTES, MAX_PLAINTEXT_BYTES
 from vibe.connection_settings import suspend_elapsed
 
@@ -45,6 +47,10 @@ _BINARY = "application/octet-stream"
 _DOWNLINK_PREAMBLE = b"AVB2"
 _MAX_STREAMS = 32
 _MAX_PROVISIONAL_STREAMS = 8
+_MAX_PROVISIONAL_PER_LAN_PEER = 2
+_LAN_OPEN_WINDOW = 10
+_MAX_OPENS_PER_LAN_WINDOW = 10
+_MAX_TRACKED_LAN_PEERS = 128
 _QUEUE_SIZE = 8
 _CHUNK_BYTES = MAX_PLAINTEXT_BYTES - 1
 _MORE = 0
@@ -221,9 +227,11 @@ async def _run_stream(stream, ticket, on_ready):
 class _HttpTransport:
     """Own one Noise state and its bounded queues for the lifetime of the GET."""
 
-    def __init__(self, registration, origin: str):
+    def __init__(self, registration, origin: str, endpoint: tuple[str, int] | None = None, peer: str | None = None):
         self.registration = registration
         self.origin = origin
+        self.endpoint = endpoint
+        self.peer = peer
         self.noise = BrowserNoise(self._respond)
         self.uplink, self.incoming = create_memory_object_stream[bytes](_QUEUE_SIZE)
         self.outgoing, self.downlink = create_memory_object_stream[bytes](_QUEUE_SIZE)
@@ -336,10 +344,11 @@ class _HttpTransport:
 
 
 class _DownlinkResponse(StreamingResponse):
-    def __init__(self, stream, streams, token, headers):
+    def __init__(self, stream, streams, token, headers, lan: bool = False):
         self.stream = stream
         self.streams = streams
         self.token = token
+        self.lan = lan
         super().__init__(self.frames(), media_type=_BINARY, headers={
             **headers, STREAM_HEADER: token, "X-Accel-Buffering": "no",
         })
@@ -356,7 +365,7 @@ class _DownlinkResponse(StreamingResponse):
     async def __call__(self, scope, receive, send):
         # Register before sending the response. The client can start the first
         # POST as soon as it verifies the preamble.
-        if _at_stream_capacity(self.streams) or self.token in self.streams:
+        if _at_stream_capacity(self.streams, self.stream.peer if self.lan else None) or self.token in self.streams:
             headers = {name: value for name, value in self.headers.items() if name.lower() != STREAM_HEADER.lower()}
             await Response(status_code=503, headers=headers)(scope, receive, send)
             return
@@ -407,8 +416,35 @@ def _allowed_origin(request: Request) -> str | None:
     return origins[0] if any(origin.strip() == origins[0] for origin in allowed) else None
 
 
-def _at_stream_capacity(streams: dict[str, _HttpTransport]) -> bool:
-    return len(streams) >= _MAX_STREAMS or sum(not stream.ready for stream in streams.values()) >= _MAX_PROVISIONAL_STREAMS
+def _at_stream_capacity(streams: dict[str, _HttpTransport], peer: str | None = None) -> bool:
+    return (
+        len(streams) >= _MAX_STREAMS
+        or sum(not stream.ready for stream in streams.values()) >= _MAX_PROVISIONAL_STREAMS
+        or (peer is not None and
+            sum(not stream.ready and stream.peer == peer for stream in streams.values()) >= _MAX_PROVISIONAL_PER_LAN_PEER)
+    )
+
+
+class _LanAttempts:
+    """Bound the rate and memory used by unsigned stream opens on LAN."""
+
+    def __init__(self):
+        self.recent: dict[str, list[float]] = {}
+
+    def admit(self, peer: str, now: float) -> bool:
+        for host, attempts in tuple(self.recent.items()):
+            fresh = [tick for tick in attempts if tick > now - _LAN_OPEN_WINDOW]
+            if fresh:
+                self.recent[host] = fresh
+            else:
+                del self.recent[host]
+        if peer not in self.recent and len(self.recent) >= _MAX_TRACKED_LAN_PEERS:
+            return False
+        attempts = self.recent.setdefault(peer, [])
+        if len(attempts) >= _MAX_OPENS_PER_LAN_WINDOW:
+            return False
+        attempts.append(now)
+        return True
 
 
 async def _post(request: Request, stream: _HttpTransport) -> int:
@@ -437,24 +473,37 @@ async def _post(request: Request, stream: _HttpTransport) -> int:
         stream.posting = False
 
 
-def register_browser_account_channel(app, *, loopback_port: int | None = None):
+def register_browser_account_channel(
+    app, *, local_bindings: dict[tuple[str, int], IPv4Network | None] | None = None,
+):
     streams: dict[str, _HttpTransport] = {}
+    attempts = _LanAttempts()
 
     async def connect(request: Request):
         if not device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
             return Response(status_code=404)
-        if loopback_port is not None and (
-            request.client is None or request.client.host != "127.0.0.1"
-            or request.headers.getlist("host") != [f"127.0.0.1:{loopback_port}"]
-        ):
-            return Response(status_code=403)
+        endpoint = None
+        peer = None
+        is_lan = False
+        if local_bindings is not None:
+            local = request.scope.get("server")
+            if local not in local_bindings or request.client is None:
+                return Response(status_code=403)
+            host, port = endpoint = local
+            peer = request.client.host
+            network = local_bindings[endpoint]
+            is_lan = network is not None
+            if (request.headers.getlist("host") != [f"{host}:{port}"]
+                    or (network is None and peer != "127.0.0.1")
+                    or (network is not None and not direct_peer(peer, network))):
+                return Response(status_code=403)
         rejected = (
             "cookie" in request.headers or "authorization" in request.headers
-            or request.url.scheme != ("https" if loopback_port is None else "http")
+            or request.url.scheme != ("https" if local_bindings is None else "http")
             or request.scope.get("raw_path") != CONNECTION_PATH.encode("ascii")
             or request.scope.get("query_string")
         )
-        if loopback_port is None and rejected:
+        if local_bindings is None and rejected:
             return Response(status_code=403)
         origin = _allowed_origin(request)
         if origin is None:
@@ -483,20 +532,23 @@ def register_browser_account_channel(app, *, loopback_port: int | None = None):
             if request.method == "POST":
                 tokens = request.headers.getlist(STREAM_HEADER)
                 stream = streams.get(tokens[0]) if len(tokens) == 1 else None
-                if stream is None or stream.closed or stream.origin != origin:
+                if (stream is None or stream.closed or stream.origin != origin
+                        or stream.endpoint != endpoint or stream.peer != peer):
                     return Response(status_code=404)
                 return Response(status_code=await _post(request, stream))
-            if _at_stream_capacity(streams):
+            if ((is_lan and peer is not None and not attempts.admit(peer, time.monotonic())) or
+                    _at_stream_capacity(streams, peer if is_lan else None)):
                 return Response(status_code=503)
             try:
                 registration = await asyncio.to_thread(load_registered_browser_identity)
             except MobileError:
                 return Response(status_code=503)
-            return _DownlinkResponse(_HttpTransport(registration, origin), streams, secrets.token_urlsafe(16), cors)
+            return _DownlinkResponse(_HttpTransport(registration, origin, endpoint, peer),
+                                     streams, secrets.token_urlsafe(16), cors, is_lan)
 
         response = (
             await app.dispatch_native_request(request, handler, parse_json=False)
-            if loopback_port is None else await handler()
+            if local_bindings is None else await handler()
         )
         response.headers.update(cors)
         return response
@@ -505,6 +557,10 @@ def register_browser_account_channel(app, *, loopback_port: int | None = None):
 
 
 def create_loopback_browser_app(port: int) -> FastAPI:
+    return create_local_browser_app({("127.0.0.1", port): None})
+
+
+def create_local_browser_app(bindings: dict[tuple[str, int], IPv4Network | None]) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
-    register_browser_account_channel(app, loopback_port=port)
+    register_browser_account_channel(app, local_bindings=bindings)
     return app

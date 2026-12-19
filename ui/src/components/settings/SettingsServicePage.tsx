@@ -12,6 +12,7 @@ import { SettingsPageShell } from './SettingsPageShell';
 import { CompactField, SettingsPanel, SettingsRow } from './SettingsPrimitives';
 import { ServiceStartButton } from '@/components/ServiceStartButton';
 import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
 import { setConfigField } from '@/lib/configMutations';
 import { consoleOriginAfterSave, formatListenAddress, isListenableHost } from '@/lib/consoleServerOrigin';
 import { applyAppTitle } from '@/lib/documentTitle';
@@ -42,6 +43,8 @@ export const SettingsServicePage: React.FC = () => {
   const [nameSaving, setNameSaving] = useState(false);
   const [nameMessage, setNameMessage] = useState<string | null>(null);
   const [controlMessage, setControlMessage] = useState<string | null>(null);
+  const [browserLanSaving, setBrowserLanSaving] = useState(false);
+  const [browserLanError, setBrowserLanError] = useState(false);
 
   // The console server's host and port as the configuration has them, apart from what is typed.
   const [savedUi, setSavedUi] = useState({ setup_host: '127.0.0.1', setup_port: 5123 });
@@ -63,6 +66,19 @@ export const SettingsServicePage: React.FC = () => {
   const canChangeListener = capabilities.is_instance_owner;
   // Bound to an account: only this computer opens Avibe without signing in, whatever the host.
   const bound = Boolean(config?.remote_access?.vibe_cloud?.instance_id);
+
+  const saveBrowserLan = async (enabled: boolean) => {
+    setBrowserLanSaving(true);
+    setBrowserLanError(false);
+    try {
+      await api.mutateConfig([setConfigField(['ui', 'browser_lan_enabled'], enabled)]);
+      setConfig((current: any) => ({ ...current, ui: { ...current.ui, browser_lan_enabled: enabled } }));
+    } catch {
+      setBrowserLanError(true);
+    } finally {
+      setBrowserLanSaving(false);
+    }
+  };
 
   const handleControlError = (e: unknown) => {
     // The server stopped and started nothing: the Avibe running here is not
@@ -348,6 +364,27 @@ export const SettingsServicePage: React.FC = () => {
             </div>
           )}
         />
+        {canChangeListener && config?.capabilities?.browser_lan === true && (
+          <SettingsRow
+            title={t('settings.browserLanTitle')}
+            description={
+              <>
+                <span id="browser-lan-disclosure">{t('settings.browserLanDisclosure')}</span>
+                {browserLanError && <span className="block" role="alert">{t('common.saveFailed')}</span>}
+              </>
+            }
+            control={
+              <Switch
+                size="md"
+                label={t('settings.browserLanTitle')}
+                aria-describedby="browser-lan-disclosure"
+                checked={config.ui?.browser_lan_enabled === true}
+                onCheckedChange={(enabled) => void saveBrowserLan(enabled)}
+                disabled={browserLanSaving}
+              />
+            }
+          />
+        )}
         <SettingsRow
           title={
             <span className="inline-flex items-center gap-2">

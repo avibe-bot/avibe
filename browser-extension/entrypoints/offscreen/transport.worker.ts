@@ -5,7 +5,7 @@ import { decodeBase64url } from '../../lib/encoding';
 import { HttpStream, TransportUnavailable } from '../../lib/http-stream';
 import { browserRelease } from '../../config';
 import { encodeProtectedFrame, frameChunks, readProtectedFrame } from '../../lib/protected-frame';
-import { loopbackBudgetMs, selectBrowserRoute } from '../../lib/select-browser-route';
+import { lanBudgetMs, loopbackBudgetMs, selectBrowserRoute } from '../../lib/select-browser-route';
 import type { Frame } from '../../lib/secure-frame';
 
 let stream: HttpStream | undefined;
@@ -63,14 +63,15 @@ async function send(frame: Frame) {
 async function open({ pin }: Extract<ChannelCommand, { type: 'open' }>) {
   if (started) { close('invalid_channel'); return; }
   started = true;
-  deadline = setTimeout(() => close('handshake_timeout'), 8_000 + (pin.localCandidate ? loopbackBudgetMs : 0));
+  const localBudget = loopbackBudgetMs + 2 * lanBudgetMs;
+  deadline = setTimeout(() => close('handshake_timeout'), browserRelease ? localBudget + 5_000 : 8_000 + loopbackBudgetMs);
   try {
     await init({ module_or_path: wasmUrl });
-    const selected = await selectBrowserRoute(pin.localCandidate, async (port, signal) => {
+    const selected = await selectBrowserRoute(pin.localCandidate, async (port, signal, host) => {
       if (port === undefined && browserRelease) throw new TransportUnavailable('No local browser route');
       const opened = port === undefined
         ? await HttpStream.open(pin.origin)
-        : await HttpStream.openLoopback(port, signal!);
+        : host === undefined ? await HttpStream.openLoopback(port, signal!) : await HttpStream.openLan(host, port, signal!);
       stream = opened;
       let handshake: Handshake | undefined;
       try {
@@ -87,7 +88,7 @@ async function open({ pin }: Extract<ChannelCommand, { type: 'open' }>) {
         stream = undefined;
         throw error;
       } finally { handshake?.free(); }
-    }, () => stopped);
+    }, () => stopped, undefined, undefined, browserRelease ? pin.lanCandidates : undefined);
     if (stopped) { selected.free(); stream?.close(); return; }
     noise = selected;
     clearTimeout(deadline);
@@ -107,7 +108,10 @@ async function open({ pin }: Extract<ChannelCommand, { type: 'open' }>) {
         if (frame.seq === pong + 1 && pong < ping) { pong++; expectPong(); }
       } else emit({ type: 'frame', frame });
     }
-  } catch (error) { close(error instanceof IdentityFailed ? 'identity_failed' : 'connection_closed'); }
+  } catch (error) {
+    close(error instanceof IdentityFailed ? 'identity_failed'
+      : error instanceof TransportUnavailable ? 'transport_unavailable' : 'connection_closed');
+  }
 }
 
 self.onmessage = ({ data }: MessageEvent<ChannelCommand>) => {
