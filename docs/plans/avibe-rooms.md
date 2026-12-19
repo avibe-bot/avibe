@@ -18,7 +18,9 @@ and closing remain available when off. A closed room cannot be reopened or rebou
   `_.@+~-`); the message must belong to that Bot Session. Only that Bot can be
   named. Text only, up to 30,000 characters in either direction. Returns `room`
   (`avibe::channel::<id>`) and `message_id` (`rmsg_…`). Store `routing.bot_handles`
-  as a singleton, out of IM Settings. `DELETE /{id}` closes the room.
+  as a singleton, out of IM Settings. At 200 open rooms per Bot, new rooms get
+  409 `room_limit`. `DELETE /{id}` moves the disabled binding to `avibe::closed::<id>`;
+  each Turn checks only this Bot's open card keys. Public addresses never change.
 - `GET /{id}/messages?after=…&limit=50` (max 200): capability and chronological
   `messages` (`id`, `direction`, `text`, `created_at`, optional `sender`,
   `in_reply_to`, inbound `state`), `has_more`, `truncated`. Use the last id as
@@ -37,5 +39,5 @@ server time; outbound IDs include a context-sequence hint, verified against the
 actual claim. No backfill: the old version cannot interpret the new binding on
 rollback; avoid saving IM settings on old builds while retaining these rooms.
 
-Verify via real Delivery and tool-call fixtures, adversarial routing/auth cases,
-unchanged IM tests, and an indexed projection test with 5,000 Session rows.
+Verify with Delivery, tool-call and authorization fixtures, existing IM tests,
+5,000 Session rows for projection and 100 vs 10,000 closed cards for Turn cost.

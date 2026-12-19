@@ -15,6 +15,11 @@ def _unique(pairs: list) -> dict:
     return obj
 
 
+def live_room_glob(session_id: str) -> str:
+    """Validated Bot Session ids contain no GLOB metacharacters; dot terminates the handle."""
+    return f"avibe::channel::{session_id}.*"
+
+
 def rooms_enabled(conn: Connection) -> bool:
     try:
         raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == "experimental.session-whiteboard"))

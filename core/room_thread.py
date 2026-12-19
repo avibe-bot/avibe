@@ -156,9 +156,11 @@ def _stats(asked, waits, ended, truncated):
 def summary(conn: Connection) -> dict:
     rooms, waits, asked, ended = {}, [], 0, 0
     s = scope_settings.c
-    rows = conn.execute(select(s.scope_id, s.settings_json).where(s.scope_id.op("GLOB")("avibe::channel::*"))
+    cards = s.scope_id.op("GLOB")("avibe::channel::*") | s.scope_id.op("GLOB")("avibe::closed::*")
+    rows = conn.execute(select(s.scope_id, s.settings_json).where(cards)
                         .order_by(s.updated_at.desc(), s.scope_id).limit(21)).all()
     for room, settings in rows[:20]:
+        room = room.replace("avibe::closed::", "avibe::channel::", 1)
         handles = room_handles(room, json.loads(settings))
         if not handles:
             continue

@@ -23,7 +23,7 @@ from core.session_turns import DeliveryRequest
 from modules.agents.vibey.reply import ReplyTool
 from storage import message_deliveries as deliveries, messages_service, payload_blobs
 from storage.agent_transcript import SQLiteTranscriptStore
-from storage.models import agents, messages, payload_blobs as blobs, scope_settings, state_meta
+from storage.models import agents, messages, payload_blobs as blobs, scope_settings, scopes, state_meta
 from storage.settings_service import StaleScopeAgentBindingError
 from tests.agent_core.fakes import assistant
 from tests.test_im_bot_delivery import accept_start, app, store  # noqa: F401
@@ -232,6 +232,7 @@ async def test_addressed_send_and_thread_projection(app, store, published, monke
     assert (await reply(db, room))["code"] == "rooms_disabled"
     flag(db)
     room_request(db, OWNER, "close", room_id=one, params={})
+    assert not chat_discovery.delete_scope("avibe", one, scope_type="closed")["removed"]
     assert (await reply(db, room))["code"] == "not_bound"
     with pytest.raises(Refused, match="not_bound"):
         ask(db, one)
@@ -271,6 +272,57 @@ async def test_room_offer_refreshes_only_on_first_and_last(engine, bot, tmp_path
     off, a, b, c, last = revisions
     assert off == last != a == b == c
     assert [("reply" in {t.name for t in req.tools}) for req in h.provider.requests] == [False, True, True, True, False]
+
+
+def test_offer_skips_closed_history_and_creation_limits_live_rooms(engine, bot):
+    sid = bot[0].session_id
+    flag(engine)
+    rid = card(engine, sid)
+    ask(engine, rid)
+    room_request(engine, OWNER, "close", room_id=rid, params={})
+    sql = []
+    def capture(conn, cursor, query, params, context, many):
+        if "scope_settings" in query:
+            sql.append((query, params))
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert not has_bound_room(engine, sid)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    costs = []
+    with engine.begin() as conn:
+        # Clone the actual persisted key shape, not an assumed archive prefix.
+        setting = conn.execute(select(scope_settings).where(scope_settings.c.enabled == 0)).mappings().one()
+        scope = conn.execute(select(scopes).where(scopes.c.id == setting["scope_id"])).mappings().one()
+        raw = conn.connection.driver_connection
+        for start, stop in [(1, 100), (100, 10000)]:
+            rows = [dict(scope, id=scope["id"] + str(i), native_id=rid + str(i)) for i in range(start, stop)]
+            conn.execute(scopes.insert(), rows)
+            conn.execute(scope_settings.insert(), [dict(setting, scope_id=row["id"]) for row in rows])
+            conn.exec_driver_sql("ANALYZE scope_settings")
+            steps = []
+            for query, params in sql:
+                plan = [r[-1] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + query, params)]
+                assert any("SEARCH scope_settings" in p and "scope_id" in p for p in plan), plan
+                raw.set_progress_handler(lambda: steps.append(None), 1)
+                try:
+                    assert not conn.exec_driver_sql(query, params).all()
+                finally:
+                    raw.set_progress_handler(None, 0)
+            costs.append(len(steps))
+    print("offer VM steps (100/10000):", costs)
+    assert 0 < costs[1] <= costs[0] + 10
+    rid, extra = card(engine, sid), card(engine, sid)
+    ask(engine, rid)
+    for _ in range(199):
+        ask(engine, card(engine, sid))
+    with pytest.raises(Refused, match="room_limit"):
+        ask(engine, extra)
+    other = BotService(bot[1]).create_bot(handle="researcher", display_name="Other")
+    ask(engine, card(engine, other.session_id))
+    ask(engine, rid)
+    room_request(engine, OWNER, "close", room_id=rid, params={})
+    ask(engine, extra)
 
 
 def test_projection_cost_on_5000_session_rows(store):

@@ -14,9 +14,11 @@ from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.models import messages, scope_settings
-from storage.rooms_setting import rooms_enabled
+from storage.rooms_setting import live_room_glob, rooms_enabled
 from storage.settings_service import SETTINGS_VERSION, make_scope_id, room_handles, upsert_scope
 from vibe.authorization import InstanceAuthorizationError, require_instance_role
+
+_OPEN_ROOM_LIMIT = 200
 
 
 def _capability(conn: Connection, session_id: str) -> dict:
@@ -59,15 +61,20 @@ def room_request(engine: Engine, user_context: Any, action: str, *, room_id: str
             return summary(conn)
         session_id = _card(conn, room_id)
         room = make_scope_id("avibe", "channel", room_id)
-        row = conn.execute(select(scope_settings).where(scope_settings.c.scope_id == room)).first()
+        closed = make_scope_id("avibe", "closed", room_id)
+        key = scope_settings.c.scope_id
+        row = conn.execute(select(scope_settings).where(key.in_((room, closed)))).one_or_none()
         now = deliveries.turn_now_iso()
         if action == "close":
             if not row:
                 raise Refused("not_bound")
-            conn.execute(scope_settings.update().where(scope_settings.c.scope_id == room).values(enabled=0, updated_at=now))
+            # Move only the binding out of the live range. Never delete a scope with history.
+            if row.scope_id == room:
+                upsert_scope(conn, "avibe", "closed", room_id, now=now)
+                conn.execute(scope_settings.update().where(key == room).values(scope_id=closed, enabled=0, updated_at=now))
             return {"room": room, "enabled": False}
         capability = _capability(conn, session_id)
-        if row and (not row.enabled or row.agent_name or
+        if row and (row.scope_id != room or not row.enabled or row.agent_name or
                     room_handles(room, json.loads(row.settings_json)) != [bot_handle_for_session_id(session_id)]):
             capability = {"room_available": False, "reason": "not_bound"}
         if action == "messages":
@@ -87,12 +94,15 @@ def room_request(engine: Engine, user_context: Any, action: str, *, room_id: str
                 or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)):
             raise Refused("invalid_message")
         if not row:
+            live = select(key).where(key.op("GLOB")(live_room_glob(session_id)))
+            if conn.scalar(live.offset(_OPEN_ROOM_LIMIT - 1).limit(1)):
+                raise Refused("room_limit")
             upsert_scope(conn, "avibe", "channel", room_id, now=now)
             conn.execute(scope_settings.insert().values(
                 scope_id=room, enabled=1, settings_version=SETTINGS_VERSION, created_at=now, updated_at=now,
                 settings_json=json.dumps({"routing": {"bot_handles": [handle]}})))
         else:
-            conn.execute(scope_settings.update().where(scope_settings.c.scope_id == room).values(updated_at=now))
+            conn.execute(scope_settings.update().where(key == room).values(updated_at=now))
         message_id = room_message_id()
         origin = {"platform": "avibe", "room": room, "channel_id": room_id, "message_id": message_id,
                   "sender_id": "owner", "sender_name": im_name(display_name) or "Owner", "role": "admin",

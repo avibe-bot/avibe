@@ -16,13 +16,13 @@ from config.v2_settings import make_thread_native_id
 from core.agent_core.tools.base import CallInstance
 from core.bots import bot_handle_for_session_id
 from core.im_input import _NATIVE_ID
-from core.input_source import ROOM_PLATFORMS
+from core.input_source import IM_PLATFORMS, ROOM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
 from storage.models import message_deliveries, messages, scope_settings, scopes
-from storage.rooms_setting import rooms_enabled
+from storage.rooms_setting import live_room_glob, rooms_enabled
 from storage.settings_service import make_scope_id, room_handles
 
 
@@ -101,8 +101,8 @@ def _last_dm_channel(conn: Connection, room: ParsedSessionKey) -> str | None:
 
 # Probe only the room settings ranges of the scope_id primary key, never Session history.
 _ROOM_KEYS = (
-    *(make_scope_id(platform, "user", "*") for platform in sorted(ROOM_PLATFORMS - {"feishu", "avibe"})),
-    *(make_scope_id(platform, "channel", "*") for platform in sorted(ROOM_PLATFORMS - {"feishu", "wechat"})),
+    *(make_scope_id(platform, "user", "*") for platform in sorted(IM_PLATFORMS - {"feishu"})),
+    *(make_scope_id(platform, "channel", "*") for platform in sorted(IM_PLATFORMS - {"feishu", "wechat"})),
     make_scope_id("telegram", "thread", "*"),
 )
 
@@ -117,7 +117,7 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
             return False
         row = scope_settings.c
         settings = case((func.json_valid(row.settings_json), row.settings_json))
-        keys = [key for key in _ROOM_KEYS if not key.startswith("avibe::") or rooms_enabled(conn)]
+        keys = _ROOM_KEYS + (live_room_glob(session_id),) if rooms_enabled(conn) else _ROOM_KEYS
         with conn.execute(select(row.scope_id, row.settings_json).where(
             or_(*(row.scope_id.op("GLOB")(key) for key in keys)),
             row.enabled == 1,

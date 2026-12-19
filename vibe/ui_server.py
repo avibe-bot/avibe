@@ -6251,7 +6251,7 @@ async def _room_endpoint(starlette_request: FastAPIRequest, action: str, room_id
             return jsonify({"error": "instance_access_forbidden"}), 403
         except Refused as exc:
             code = str(exc)
-            status = 409 if code in {"bot_mismatch", "not_bound", "bot_unavailable", "rooms_disabled"} else 400
+            status = 409 if code in {"bot_mismatch", "not_bound", "bot_unavailable", "rooms_disabled", "room_limit"} else 400
             return jsonify({"code": code}), status
         if dispatch := data.pop("dispatch", None):
             # Once admitted, recovery owns delivery even if the controller is restarting.

@@ -1087,7 +1087,7 @@ def delete_scope(
     from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
     context = require_instance_role(user_context, "member")
-    if scope_id.startswith("avibe::channel::"):
+    if scope_id.startswith(("avibe::channel::", "avibe::closed::")):
         return {"removed": False, "dismissed": False}
     with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
