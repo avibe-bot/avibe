@@ -1489,17 +1489,20 @@ def test_agent_initiated_turn_reuses_fsm_bus_lifecycle(resolved_git, monkeypatch
 
 def test_non_show_turn_end_skips_storage_context_lookup(resolved_git, monkeypatch):
     session_id = "ses_non_show_turn_end"
-    monkeypatch.setattr(
-        show_git,
-        "load_turn_checkpoint_context",
-        lambda *_args, **_kwargs: pytest.fail("non-Show turn.end queried storage"),
-    )
+    calls = []
+
+    def record_lookup(*args, **kwargs):
+        calls.append((args, kwargs))
+        return TurnCheckpointContext()
+
+    monkeypatch.setattr(show_git, "load_turn_checkpoint_context", record_lookup)
     service = ShowGitCheckpointService(resolved_git)
     bus = InboxEventBus()
     service.start(bus)
     try:
         bus.publish("turn.end", {"session_id": session_id})
         assert service._worker.drain(5)
+        assert not calls
     finally:
         service.stop()
 
