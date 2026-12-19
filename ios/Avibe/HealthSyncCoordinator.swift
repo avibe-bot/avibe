@@ -813,7 +813,7 @@ final class HealthSyncCoordinator: ObservableObject {
             guard connectionAttempt === attempt else { return "failed" }
             if Self.safeCode(error) == "connection_timed_out" {
                 notice = "health.connection_timed_out"
-            } else if Self.safeCode(error) == "secure_connection_required" {
+            } else if (error as? HealthSyncError)?.code == "secure_connection_required" {
                 notice = "health.waiting_secure_connection"
             } else {
                 notice = Self.safeCode(error) == "contract_unsupported" || Self.httpStatus(error) == 426
@@ -860,7 +860,7 @@ final class HealthSyncCoordinator: ObservableObject {
             // Persisted approval already has a convergence owner: keep its retry
             // timing and any terminal update-required notice.
             guard epoch == attempt.epoch, connectionAttempt === attempt else { return "failed" }
-            if store?.state.suspended != true, notice != "health.waiting_secure_connection" {
+            if store?.state.suspended != true {
                 notice = "health.connection_failed"
             }
             return "failed"
@@ -1650,7 +1650,6 @@ final class HealthSyncCoordinator: ObservableObject {
             // the phone keeps observing; the next wake or refresh reads again.
             notice = "health.connection_failed"
         } else if error.code == "secure_connection_required" {
-            if foreground { notice = "health.waiting_secure_connection" }
             if case .http(_, _, let delay) = error, let delay {
                 retryAfter = now().addingTimeInterval(max(1, delay))
             }
