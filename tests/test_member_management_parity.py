@@ -358,7 +358,10 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only Vault Passkey change routes.
     # + 1 Owner-only live IM account status method.
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
-    assert len(endpoints) == 479
+    # + 1 Member Inbox question read, matching pending Vault requests.
+    assert len(endpoints) == 480
+    assert ("GET", "/api/inbox/questions") in endpoints
+    assert http_authorization_policy("GET", "/api/inbox/questions").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"
