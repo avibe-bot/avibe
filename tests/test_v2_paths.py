@@ -6,9 +6,10 @@ from config import paths
 
 
 @pytest.mark.uses_real_paths
-def test_paths_are_under_home():
+def test_paths_are_under_home(monkeypatch):
+    monkeypatch.delenv("AVIBE_HOME")
     root = paths.get_vibe_remote_dir()
-    assert root.name in {".avibe", ".vibe_remote"}
+    assert root == paths.Path.home() / ".avibe"
     assert paths.get_config_path().parent == paths.get_config_dir()
     assert paths.get_settings_path().parent == paths.get_state_dir()
     assert paths.get_sessions_path().parent == paths.get_state_dir()

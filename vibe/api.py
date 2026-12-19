@@ -5899,7 +5899,9 @@ def get_vault_requests(
 
     engine = _vault_engine()
     with engine.begin() as conn:
-        requests = vault_service.list_requests(conn, status=status, request_type=request_type, limit=limit, session=session)
+        requests = vault_service.list_requests(
+            conn, status=status, request_type=request_type, limit=limit, session=session, user_context=user_context,
+        )
     return {"ok": True, "requests": requests}
 
 

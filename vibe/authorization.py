@@ -715,6 +715,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
     for method, pattern in (
         # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
         ("POST", r"^/api/devices/storage/clear$"),
+        ("GET", r"^/api/inbox/questions$"),
         ("GET", r"^/api/agents$"),
         ("GET", r"^/api/agents/[^/]+$"),
         # MCP Hub reads match Skills; its management routes stay Owner-only.
