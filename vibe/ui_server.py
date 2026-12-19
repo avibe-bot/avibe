@@ -4768,6 +4768,8 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
             code = 1001
     except ShowAccessEnded as exc:
         code = _authorization_websocket_close_code(exc.state)
+    except WebSocketDisconnect:
+        logger.debug("Show HMR peer disconnected")
     except Exception:
         logger.debug("Show runtime HMR websocket unavailable", exc_info=True)
         code = 1011
@@ -4776,7 +4778,11 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     if code is not None:
-        await websocket.close(code=code)
+        try:
+            await websocket.close(code=code)
+        except (WebSocketDisconnect, RuntimeError):
+            # The peer or proxy may have closed first during shutdown.
+            logger.debug("Show HMR peer disconnected before close (code=%s)", code)
 
 
 @app.websocket("/p/{share_id}/__vite_hmr")
