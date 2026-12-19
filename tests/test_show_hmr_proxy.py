@@ -152,6 +152,36 @@ def test_hmr_preserves_protocol_and_closes_both_pumps(page, public, protocol):
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closer", ["proxy", "shutdown"])
+async def test_hmr_peer_gone_during_close(monkeypatch, caplog, closer):
+    class GonePeer(Browser):
+        async def send(self, message):
+            await super().send(message)
+            if message["type"] == "websocket.close":
+                raise BrokenPipeError
+
+    async def proxy(websocket, *args, **kwargs):
+        await websocket.accept()
+        if closer == "proxy":
+            await websocket.close(code=1001)
+        else:
+            await websocket.receive()
+
+    async def shutdown(_fence):
+        if closer == "proxy":
+            await asyncio.Future()
+        await browser.receive()  # Wait for acceptance before ending the monitor.
+
+    browser = GonePeer("/show/ses123/__vite_hmr")
+    monkeypatch.setattr(ui_server, "_proxy_show_runtime_websocket", proxy)
+    monkeypatch.setattr(ui_server, "_monitor_instance_stream", shutdown)
+    with caplog.at_level("DEBUG", logger=ui_server.__name__):
+        await ui_server._serve_show_hmr(browser.socket, SimpleNamespace(session_id="ses123"))
+    assert [m["code"] for m in browser.messages if m["type"] == "websocket.close"] == [1001]
+    assert any(record.levelname == "DEBUG" and "Show HMR peer disconnected" in record.message for record in caplog.records)
+
+
 @pytest.mark.parametrize("public", [False, True])
 @pytest.mark.parametrize("end", ["disconnect", "cancel"])
 def test_hmr_disposal_closes_upstream(page, public, end):
