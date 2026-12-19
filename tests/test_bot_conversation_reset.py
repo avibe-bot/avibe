@@ -651,6 +651,95 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     assert divider["content_text"] == t("error.conversationReset.divider", language) == expected
 
 
+async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp_path, monkeypatch, capsys):
+    from core import inbox_events, internal_server
+    from core.caller_context import CallerContext
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    from vibe import cli, internal_client
+
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+
+    async def reject_old_context(request, _cancel):
+        assert b"old context marker" in _wire_bytes(request)
+        yield ProviderError("invalid_request", "Upstream error: 400", False, status=400)
+
+    async def accept_fresh_context(request, _cancel):
+        assert b"old context marker" not in _wire_bytes(request)
+        yield Done(assistant("recovered reply"))
+
+    bot = _Harness(engine, tmp_path, "avibe", [
+        [Done(assistant("old reply"))], reject_old_context, reject_old_context, accept_fresh_context,
+    ], session_id=bot_id)
+    await bot.agent.handle_message(bot.request("old context marker"))
+    for index in range(2):
+        failed = bot.request(f"failed input {index}")
+        await bot.agent.handle_message(failed)
+        _owner_settled(engine, failed)
+    assert len(bot.provider.requests) == 3
+    assert len(bot.rows("notify")) == 2
+    history = [*bot.rows("user"), *bot.rows("result")]
+    assert any(row["content_text"] == "old reply" for row in history)
+
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    controller.session_turns = SessionTurnManager(controller)
+    controller.session_turns._engine = engine
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", False)
+    app = internal_server.create_app(controller)
+    loop = asyncio.get_running_loop()
+    _pair_instance()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        async def submit(payload):
+            response = await client.post("/internal/control", json=payload)
+            assert response.status_code == 200
+            return response.json()
+
+        def transport(payload, **_kwargs):
+            return asyncio.run_coroutine_threadsafe(submit(payload), loop).result(timeout=30)
+
+        monkeypatch.setattr(internal_client, "control_request_sync", transport)
+        argv = ["session", "reset", "--session-id", bot_id]
+        assert await asyncio.to_thread(cli.cmd_session_reset, cli.build_parser().parse_args(argv)) == 1
+        assert json.loads(capsys.readouterr().err)["code"] == "confirmation_required"
+        args = cli.build_parser().parse_args([*argv, "--yes"])
+        # A Member claiming to be the Bot still lacks Owner authority.
+        for key, value in CallerContext(
+            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("member"),
+        ).to_env().items():
+            monkeypatch.setenv(key, value)
+        assert await asyncio.to_thread(cli.cmd_session_reset, args) == 1
+        denied = json.loads(capsys.readouterr().err)
+        assert denied["details"]["minimum_role"] == "owner"
+        assert [*bot.rows("user"), *bot.rows("result")] == history
+        for key, value in CallerContext(
+            session_id=bot_id, is_remote=True, resource_user_context=_snapshot("owner"),
+        ).to_env().items():
+            monkeypatch.setenv(key, value)
+        controller.config.language = "zh"
+        non_bot_args = cli.build_parser().parse_args(["session", "reset", "--session-id", session, "--yes"])
+        assert await asyncio.to_thread(cli.cmd_session_reset, non_bot_args) == 1
+        non_bot = json.loads(capsys.readouterr().err)
+        from vibe.i18n import t
+
+        assert non_bot["code"] == "session_reset_not_bot"
+        assert non_bot["error"] == t("error.conversationReset.session_reset_not_bot", "en")
+        assert await asyncio.to_thread(cli.cmd_session_reset, args) == 0
+        receipt = json.loads(capsys.readouterr().out)
+    assert receipt["ok"] and receipt["session_id"] == bot_id
+    assert [*bot.rows("user"), *bot.rows("result")] == history
+    assert any(row["id"] == receipt["message_id"] and row["content_text"] == "已重置对话"
+               for row in bot.rows("notify"))
+    assert context_view(await bot.context_rows()).messages == ()
+    await bot.agent.handle_message(bot.request("new input"))
+    with engine.connect() as conn:
+        readable = messages_service.list_session_messages(conn, session_id=bot_id)["messages"]
+    assert any(row["text"] == "recovered reply" for row in readable)
+    assert {row["id"] for row in history} <= {row["id"] for row in readable}
+    controller.cli_control_stores.close()
+
+
 @pytest.fixture
 def reset_web_app(monkeypatch, tmp_path):
     from core.vibe_agents import VibeAgentStore
@@ -678,7 +767,7 @@ def test_web_reset_permissions_and_csrf(monkeypatch, tmp_path, reset_web_app):
     monkeypatch.setattr(internal_client, "reset_bot_conversation", reset)
     path = "/api/sessions/ses_main/reset"
     assert http_authorization_policy("POST", path) == http_authorization_policy("POST", "/api/sessions/ses_main/messages")
-    assert not any("reset" in operation for operation in OPERATIONS)
+    assert OPERATIONS["session.reset"] == ("session", "reset")
     assert local.post(path, json={}).status_code == 403
     assert local.post(path, json={}, headers=csrf_headers(local)).status_code == 200
     assert reset.await_count == 1

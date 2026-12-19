@@ -2338,17 +2338,15 @@ def create_app(
 
     @app.post("/internal/bots/reset-conversation/{session_id}")
     async def _reset_bot_conversation(session_id: str, language: str = "en") -> Any:
-        # The Web adapter owns browser authorization; this is private controller
-        # transport, not part of the versioned CLI/tool control operation table.
+        # The Web adapter owns browser authorization. The CLI control adapter
+        # separately authorizes the same operation before calling the Turn owner.
         from vibe.i18n import t
 
         result = await manager.reset_bot_conversation(
             session_id, notice=t("error.conversationReset.divider", language),
         )
-        if result["ok"]:
-            return result
-        status = 503 if result["code"] == "session_reset_unavailable" else 409
-        return JSONResponse(status_code=status, content=result)
+        status = reset_conversation_status_code(result)
+        return result if status == 200 else JSONResponse(status_code=status, content=result)
 
     @app.post("/internal/cancel/{session_id}")
     async def _cancel(session_id: str, run_id: str | None = None) -> Any:
@@ -2399,6 +2397,13 @@ def cancel_status_code(result: dict) -> int:
     if code in {"stop_failed", "stop_unknown"}:
         return 409
     return 200
+
+
+def reset_conversation_status_code(result: dict) -> int:
+    """Map the shared reset receipt for both the Web and CLI adapters."""
+    if result["ok"]:
+        return 200
+    return 503 if result["code"] == "session_reset_unavailable" else 409
 
 
 def send_now_status_code(result: dict) -> int:

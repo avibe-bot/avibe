@@ -218,6 +218,67 @@ def _session_send_now(args, invocation: _ServiceInvocation):
     return promote
 
 
+def cmd_session_reset(args):
+    from vibe import cli
+
+    return cli._control_command("session.reset", args)
+
+
+def _session_reset(args, invocation: _ServiceInvocation):
+    from core.services import sessions as sessions_service
+    from vibe import cli
+    from vibe.i18n import t
+
+    session_id = args.session_id.strip()
+    if not session_id:
+        raise cli.TaskCliError("A Bot Session ID is required.", code="missing_session_id")
+    if not args.yes:
+        raise cli.TaskCliError(
+            "Reset requires explicit confirmation with --yes.", code="confirmation_required",
+        )
+    try:
+        with invocation.stores.session_engine.connect() as conn:
+            sessions_service.require_session_turn_authority(conn, session_id)
+    except LookupError as exc:
+        raise _session_not_found(session_id) from exc
+
+    turns = invocation.stores.session_turns
+    if turns is None:
+        raise cli.TaskCliError("The live Session controller is unavailable.", code="session_reset_unavailable")
+
+    async def reset() -> dict:
+        from core.internal_server import reset_conversation_status_code
+        from vibe import internal_client
+
+        language = getattr(getattr(turns.controller, "config", None), "language", "en") or "en"
+        try:
+            receipt = await cli._call_session_owner(
+                turns,
+                lambda owner: owner.reset_bot_conversation(
+                    session_id, notice=t("error.conversationReset.divider", language),
+                ),
+                reset_conversation_status_code,
+            )
+        except internal_client.InternalServerUnavailable as exc:
+            raise cli.TaskCliError(
+                "The reset result could not be confirmed.", code="execution_unknown",
+                hint="Inspect the Session history before retrying the reset.",
+                details={"session_id": session_id},
+            ) from exc
+        result = receipt["body"]
+        if not result["ok"]:
+            code = result["code"]
+            raise cli.TaskCliError(
+                t(f"error.conversationReset.{code}", "en"), code=code,
+                details={"session_id": session_id, "controller_status_code": receipt["status_code"]},
+            )
+        return cli._cli_payload(
+            "session_reset", session_id=session_id, message_id=result["message_id"], reset_at=result["reset_at"],
+        )
+
+    return reset
+
+
 def _session_not_found(session_id: Optional[str]) -> TaskCliError:
     from vibe import cli
 
