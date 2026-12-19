@@ -38,7 +38,7 @@ COMPUTER_USE_SCHEMA_VERSION = 1
 # pair. A Desktop shell selects that pair only on this exact marker.
 COMPUTER_USE_TOOL_PROFILE = "session-display-v1"
 COMPUTER_USE_DESKTOP_PROFILE = "mac-desktop-control-v1"
-COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251"
+COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
 # Frozen snapshot digests each released profile marker names. A Desktop shell
 # writes exactly these bytes to a Runtime that advertises the marker, so the
 # current snapshot may change only together with a new marker.

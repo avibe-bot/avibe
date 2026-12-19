@@ -1278,7 +1278,7 @@
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
         "appDialogUnresolved": "电脑操作暂时无法确认窗口不可用的原因，也无法确认输入会作用于该窗口。请手动检查窗口，再重新观察。",
         "desktopAuditUnavailable": "Avibe 无法写入本地桌面操作记录。",
-        "desktopBrowserDragSource": "网页切换时 Avibe 无法安全取消拖拽，因此不能从浏览器开始桌面拖拽。",
+        "desktopDragUnsupported": "跨窗口拖拽暂不支持。",
         "desktopBrowserPageUnverified": "Avibe 无法确认浏览器当前显示的网页。",
         "desktopInputFailed": "桌面操作可能在开始后中断。请先查看发生了什么，再决定下一步。",
         "desktopModeDisabled": "实例所有者可以在「实验性」设置中允许操作整个桌面。",

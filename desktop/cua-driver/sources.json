@@ -19,7 +19,7 @@
         },
         {
           "file": "patches/0003-macos-desktop-control.patch",
-          "sha256": "54c4fcb190c752c6d8d70908c6791daa86f66eeb078865b5a29fb3ead0e576d5"
+          "sha256": "27fa5b7b557f47296f08e80b30d21e76f0d757a08dec941638897836967afc40"
         },
         {
           "file": "patches/0004-macos-dialog-evidence.patch",
@@ -40,7 +40,7 @@
         "policy": "desktop-control/policy.yaml",
         "policy_sha256": "025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9",
         "tool_snapshot": "desktop-control/tools-v0.31.0.json",
-        "tool_snapshot_sha256": "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251"
+        "tool_snapshot_sha256": "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
       }
     },
     "windows": {

@@ -39,7 +39,7 @@ pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
 pub const COMPUTER_USE_TOOL_PROFILE_MARKER: &str = "session-display-v1";
 pub const COMPUTER_USE_DESKTOP_PROFILE_MARKER: &str = "mac-desktop-control-v1";
 pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str =
-    "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251";
+    "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6";
 pub const VERSION_MAPPED_REASON: &str = "version_mapped";
 pub const VERSION_UNMAPPED_REASON: &str = "version_unmapped";
 pub const VERSION_UNAVAILABLE_REASON: &str = "version_unavailable";

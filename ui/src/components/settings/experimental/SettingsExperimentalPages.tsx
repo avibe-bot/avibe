@@ -316,6 +316,18 @@ function desktopControlAvailabilityKey(reason: unknown): TranslationKey | null {
     : null;
 }
 
+function desktopControlAccessReason(
+  status: number,
+  payload: { error?: unknown; code?: unknown } | null,
+): 'local_only' | 'owner_only' | null {
+  if (status !== 403) return null;
+  if (payload?.error === 'direct_loopback_required') return 'local_only';
+  if (payload?.error === 'instance_access_forbidden' || payload?.code === 'not_owner') {
+    return 'owner_only';
+  }
+  return null;
+}
+
 function parseDesktopControlSetting(payload: unknown): DesktopControlSetting {
   const value = payload as Partial<DesktopControlSetting> | null;
   return {
@@ -348,24 +360,13 @@ function DesktopControlExperimentRow() {
           } catch {
             // Keep the generic load failure for responses without a JSON body.
           }
-          if (response.status === 403 && payload?.error === 'direct_loopback_required') {
+          const reason = desktopControlAccessReason(response.status, payload);
+          if (reason && !controller.signal.aborted) {
             setSetting({
               supported: true,
               available: false,
               enabled: null,
-              reason: 'local_only',
-            });
-            setLoadFailed(false);
-            setFailed(false);
-            setErrorKey(null);
-            return;
-          }
-          if (response.status === 403 && payload?.error === 'not_owner') {
-            setSetting({
-              supported: true,
-              available: false,
-              enabled: null,
-              reason: 'owner_only',
+              reason,
             });
             setLoadFailed(false);
             setFailed(false);
@@ -407,7 +408,7 @@ function DesktopControlExperimentRow() {
           // Use the generic save error for responses without a JSON body.
         }
         const code = typeof payload?.code === 'string' ? payload.code : null;
-        const error = typeof payload?.error === 'string' ? payload.error : null;
+        const accessReason = desktopControlAccessReason(response.status, payload);
         const reason = typeof payload?.reason === 'string' ? payload.reason : null;
         if (
           response.status === 409
@@ -418,16 +419,11 @@ function DesktopControlExperimentRow() {
             ? { ...current, available: false, reason }
             : current);
           setErrorKey(desktopControlAvailabilityKey(reason));
-        } else if (response.status === 403 && payload?.error === 'direct_loopback_required') {
+        } else if (accessReason) {
           setSetting((current) => current
-            ? { ...current, available: false, reason: 'local_only' }
+            ? { ...current, available: false, enabled: null, reason: accessReason }
             : current);
-          setErrorKey('settings.experimental.desktopControl.localOnly');
-        } else if (response.status === 403 && (error === 'not_owner' || code === 'not_owner')) {
-          setSetting((current) => current
-            ? { ...current, available: false, reason: 'owner_only' }
-            : current);
-          setErrorKey('settings.experimental.desktopControl.ownerOnly');
+          setErrorKey(desktopControlAvailabilityKey(accessReason));
         } else if (response.status === 400 && code === 'invalid_payload') {
           setErrorKey('settings.experimental.desktopControl.invalidPayload');
         } else if (response.status === 409 && code === 'desktop_control_save_failed') {
@@ -451,11 +447,10 @@ function DesktopControlExperimentRow() {
   if (setting && !setting.supported) return null;
   if (!setting && !loadFailed) return null;
   const enabled = setting?.enabled === true;
-  const availabilityKey: TranslationKey | null = setting?.reason === 'local_only'
-    ? 'settings.experimental.desktopControl.localOnly'
-    : setting?.enabled === null
-    ? 'settings.experimental.desktopControl.availability.computerUseStateUnverified'
-    : desktopControlAvailabilityKey(setting?.reason);
+  const availabilityKey = desktopControlAvailabilityKey(setting?.reason)
+    ?? (setting?.enabled === null
+      ? 'settings.experimental.desktopControl.availability.computerUseStateUnverified'
+      : null);
   const saveMessageKey = errorKey
     ?? 'settings.experimental.desktopControl.saveFailed';
   const unavailable = !setting || !setting.available;
@@ -496,6 +491,7 @@ function DesktopControlExperimentRow() {
         title={t('settings.experimental.desktopControl.confirmTitle')}
         description={t('settings.experimental.desktopControl.confirmDescription')}
         confirmLabel={t('settings.experimental.desktopControl.confirmAction')}
+        confirmDisabled={toggleDisabled}
         children={failed ? (
           <p role="alert" className="text-[12px] text-destructive">
             {t(saveMessageKey)}

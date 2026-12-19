@@ -100,10 +100,11 @@ edit Dock preferences or use another input route to bypass this boundary.
 
 ## Whole desktop on Mac
 
-Use this mode when a task needs a desktop gesture, such as dragging between
-two app windows. It is available only in the local Owner session on this Mac;
-remote sessions cannot use it. The owner must first turn on **Allow full
-desktop control** in Experimental settings. Before the first desktop action,
+Use this mode to observe multiple displays, see what's blocking a target,
+click by screen position, or type in the focused window. Handle an app's own
+dialog only if it is an admitted target; ask the user to handle protected
+dialogs. Only the local Owner session on this Mac can use it. The owner must
+first turn on **Allow full desktop control** in Experimental settings. Before the first desktop action,
 tell the user what you will do, that every display screenshot is sent to the
 model currently in use, and that the action may move the real pointer. Stop if
 the user says to stop. Never turn this mode on yourself, edit Avibe's
@@ -119,11 +120,10 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point });
 
 Each display has its own filtered image and pixel origin at the upper left.
 An excluded window can still block the window behind it; do not act through
-the excluded window's bounds. Supported
-actions are `click`, `double_click`, `right_click`, `move`, `drag` (`from`,
-`to`), `key`, `hotkey`, and `type`. Keyboard input targets the verified focused
-window. A frame is single-use. On a target change, inspect the new frame before
-deciding what to do. An `unverifiable` result may include an interrupted action;
+the excluded window's bounds. Supported actions are `click`, `double_click`,
+`right_click`, `move`, `key`, `hotkey`, and `type`. Keyboard input targets the
+verified focused window. A frame is single-use. On a target change, inspect
+the new frame before deciding what to do. An `unverifiable` result may include an interrupted action;
 check what changed in the app before taking another action.
 
 CLI alternatives are `vibe computer observe desktop --json` and
@@ -132,11 +132,11 @@ Pass `--output` with a new directory to save one image per display.
 
 Browser input must land in the verified webpage, outside browser controls
 such as the address bar and tab strip. If Avibe cannot read the current page
-URL, the browser window is unverified and input is refused. A desktop drag
-cannot start in a browser. Avibe's own windows, Vault and approval surfaces,
-System Settings, login windows, system consent dialogs, SecurityAgent, and
-password or secure-input surfaces are protected. Avibe does not send input to
-them. Tell the user what needs their attention and wait for them to handle it.
+URL, the browser window is unverified and input is refused. Avibe's own windows,
+Vault and approval surfaces, System Settings, login windows, system consent
+dialogs, SecurityAgent, and password or secure-input surfaces are protected.
+Avibe does not send input to them. Tell the user what needs their attention and
+wait for them to handle it.
 
 macOS desktop refusals are terminal for that action:
 
@@ -155,8 +155,12 @@ macOS desktop refusals are terminal for that action:
   and then observe again.
 - `desktop_browser_page_unverified`: Avibe cannot verify the browser's current
   page URL. Do not use pixel clicks or another window to bypass it.
-- `desktop_browser_drag_source_unsupported`: a desktop drag cannot start in a
-  browser. Choose a non-browser source or ask the user.
+- `desktop_drag_unsupported`: cross-window dragging is not supported yet.
+  Dragging holds the real mouse button down between safety checks. An
+  interruption could leave it down, and a cleanup event outside those
+  checks could reach the wrong window. Ask the user to drag manually. Desktop
+  dragging can return only when the full gesture requires no unguarded
+  cleanup event.
 - `desktop_target_changed` or `desktop_target_unverified`: stop, observe again,
   and tell the user before deciding whether to continue.
 - `desktop_audit_unavailable` or `desktop_input_failed`: stop and report the

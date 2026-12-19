@@ -514,10 +514,12 @@ it('confirms before enabling full desktop control and explains all-display scree
   await page('en');
   const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
   expect(screen.getByText(/see all your displays/)).toBeTruthy();
+  expect(screen.getByText(/Cross-window dragging is not supported yet/)).toBeTruthy();
 
   fireEvent.click(toggle);
   const dialog = await screen.findByRole('dialog');
   expect(within(dialog).getByRole('heading', { name: 'Allow Agent to control the entire desktop?' })).toBeTruthy();
+  expect(within(dialog).getByText(/Cross-window dragging is not supported yet/)).toBeTruthy();
   expect(apiFetch.mock.calls.some(([path, init]) =>
     path === '/api/settings/experimental/computer-use-desktop' && (init as RequestInit | undefined)?.method === 'PUT',
   )).toBe(false);
@@ -575,6 +577,7 @@ it('shows an enable failure inside the confirmation dialog', async () => {
   await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
     'Screen Recording permission is missing.',
   ));
+  expect((within(dialog).getByRole('button', { name: 'Enable' }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByRole('dialog')).toBeTruthy();
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
   expect((await screen.findByRole('switch', { name: 'Allow full desktop control' }) as HTMLButtonElement).disabled).toBe(true);
@@ -601,13 +604,16 @@ it('explains a rejected desktop control request from the server', async () => {
   ));
 });
 
-it('explains when enabling is attempted outside the local owner session', async () => {
+it.each([
+  ['direct_loopback_required', 'This can only be turned on in Avibe on this Mac.'],
+  ['instance_access_forbidden', 'Only the instance owner can change full desktop control.'],
+])('explains the server refusal %s in the confirmation dialog', async (error, message) => {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/api/settings/experimental/computer-use-desktop' && !init?.method) {
       return answer({ supported: true, available: true, enabled: false });
     }
     if (path === '/api/settings/experimental/computer-use-desktop' && init?.method === 'PUT') {
-      return answer({ ok: false, error: 'direct_loopback_required' }, 403);
+      return answer({ ok: false, error }, 403);
     }
     return answer({ enabled: false, supported: false });
   });
@@ -617,9 +623,7 @@ it('explains when enabling is attempted outside the local owner session', async 
   const dialog = await screen.findByRole('dialog');
   fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
 
-  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
-    'This can only be turned on in Avibe on this Mac.',
-  ));
+  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(message));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
   expect((await screen.findByRole('switch', { name: 'Allow full desktop control' }) as HTMLButtonElement).disabled).toBe(true);
 });

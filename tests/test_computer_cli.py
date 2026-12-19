@@ -545,7 +545,7 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
         "system_consent_required",
         "desktop_secure_input",
         "desktop_browser_page_unverified",
-        "desktop_browser_drag_source_unsupported",
+        "desktop_drag_unsupported",
         "desktop_target_changed",
         "desktop_target_unverified",
         "desktop_audit_unavailable",
@@ -573,6 +573,7 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     patches = (repo_root / "desktop/cua-driver/PATCHES.md").read_text()
     assert "desktop_scene_unavailable" in patches
     assert "desktop_unavailable" in patches
+    assert "desktop_drag_unsupported" in patches
     assert "desktop_unavailable" not in _COMPUTER_REASON_I18N_KEYS
     assert "`desktop_state_unavailable`" not in skill
 
