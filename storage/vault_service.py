@@ -11081,6 +11081,17 @@ def _new_bitcoin_request_summary(row: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _whiteboard_enabled(conn: Connection) -> bool:
+    raw = conn.scalar(select(state_meta.c.value_json).where(
+        state_meta.c.key == 'experimental.session-whiteboard', func.json_valid(state_meta.c.value_json),
+    ))
+    try:
+        settings = _loads(raw)
+    except RecursionError:
+        return False
+    return isinstance(settings, dict) and settings.get('enabled') is True
+
+
 def list_requests(
     conn: Connection,
     *,
@@ -11105,7 +11116,7 @@ def list_requests(
     requires_post_filter = session is not None or not has_full_runtime_access
     if not requires_post_filter:
         query = query.limit(limit)
-    if status == 'pending' and session and has_full_runtime_access:
+    if status == 'pending' and session and has_full_runtime_access and _whiteboard_enabled(conn):
         from storage import context_visibility, inbox_questions
 
         # Only the Session-filtered pending read offers a second destination.

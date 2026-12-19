@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import event
 
 from storage import context_return, inbox_questions, vault_service
-from storage.models import agent_runs, message_answer_operations, message_deliveries, messages, vault_requests
+from storage.models import agent_runs, message_answer_operations, message_deliveries, messages, state_meta, vault_requests
 from tests.test_context_return import _save, _turn, engine, session, transcript  # noqa: F401
 from tests.test_inbox_perf import _seed_session
 from tests.test_vault_protected_bitcoin import capable_cohort  # noqa: F401
@@ -137,6 +137,26 @@ async def test_abandoned_branch_neither_answers_nor_asks(engine, session, transc
         assert [q['message_id'] for q in inbox_questions.list_questions(conn, OWNER)['questions']] == ['kept']
 
 
+def _whiteboard(conn, value):
+    conn.execute(state_meta.insert().values(key='experimental.session-whiteboard', value_json=value, updated_at=_at(0)))
+
+
+@pytest.mark.parametrize('setting', [None, '{', '[]', '{}', '{"enabled":false}', '{"enabled":1}', '{"enabled":"true"}'])
+def test_vault_ancestor_requires_explicit_whiteboard_opt_in(vault, setting):
+    # A valid dispatch must not change either chat's pending list by default.
+    with vault.begin() as conn:
+        _chat(conn, 'child', 'background')
+        _chat(conn, 'parent')
+        _message(conn, 'parent', 'human', 'user')
+        _run(conn, 'child', 'parent', 'run')
+        request = vault_service.create_provision_request(conn, 'TEST_KEY', requester={'session_id': 'child'})
+        if setting is not None:
+            _whiteboard(conn, setting)
+        origin, = vault_service.list_requests(conn, session='child')
+        assert origin['id'] == request['id'] and 'raised_by_session_id' not in origin
+        assert vault_service.list_requests(conn, session='parent') == []
+
+
 def test_risen_bitcoin_summary_keeps_proof_private_and_explicit_viewer_cannot_inherit_owner(capable_cohort):
     from tests import test_vault_protected_bitcoin as bitcoin
     from vibe import api
@@ -144,6 +164,7 @@ def test_risen_bitcoin_summary_keeps_proof_private_and_explicit_viewer_cannot_in
     bitcoin._create()
     req, _ = bitcoin._request('p2wpkh')
     with api._vault_engine().begin() as conn:
+        _whiteboard(conn, '{"enabled":true}')
         _chat(conn, 'original-test-session', 'background')
         _chat(conn, 'parent')
         _message(conn, 'parent', 'human', 'user')
@@ -162,6 +183,7 @@ def test_risen_bitcoin_summary_keeps_proof_private_and_explicit_viewer_cannot_in
 def test_pending_vault_one_destination_and_original_approval(vault, case, expected):
     _create(vault, name='DELETE_TEST', protection='protected')
     with vault.begin() as conn:
+        _whiteboard(conn, '{"enabled":true}')
         _chat(conn, 'child', 'background')
         _chat(conn, 'root')
         _chat(conn, 'other')
