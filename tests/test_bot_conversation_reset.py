@@ -651,6 +651,66 @@ async def test_internal_reset_writes_localized_divider(engine, session, tmp_path
     assert divider["content_text"] == t("error.conversationReset.divider", language) == expected
 
 
+@pytest.mark.parametrize("same_session", [True, False], ids=["own-turn", "other-session"])
+async def test_cli_reset_protects_only_the_callers_active_turn(engine, session, tmp_path, same_session):
+    from core.caller_context import CallerContext
+    from core.handlers.cli_requests import handle_control_request
+    from tests.test_cli_mutation_control_requests import _request
+
+    bot_id = "ses_main"
+    with engine.begin() as conn:
+        _insert_session(conn, bot_id, _SCOPES["avibe"])
+    bot = _Harness(engine, tmp_path, "avibe", [], session_id=bot_id)
+    current = bot.request("running")
+    turn_id = current.context.platform_specific["turn_token"]
+    bot.controller._native_start(current.context)
+    controller = TurnController()
+    controller.agent_service.agents["vibey"] = bot.agent
+    turns = SessionTurnManager(controller, build_context=_context)
+    controller.session_turns = turns
+    turns._engine = engine
+    stopped = asyncio.Event()
+
+    async def stop(_context):
+        stopped.set()
+        return True
+
+    controller.command_handler.handle_stop = AsyncMock(side_effect=stop)
+
+    async def writer():
+        await stopped.wait()
+        assert await turns.terminalize_turn(turn_id, outcome="canceled")
+        turns.in_flight.pop(bot_id)
+
+    request = _request(
+        "session.reset", ["session", "reset", "--session-id", bot_id, "--yes"],
+        env=CallerContext(session_id=bot_id if same_session else session).to_env(),
+    )
+    running = asyncio.create_task(writer())
+    turns.in_flight[bot_id] = Turn(task=running, context=current.context, logical_turn_id=turn_id)
+    try:
+        reply = await asyncio.wait_for(handle_control_request(controller, request.to_payload()), 5)
+        payload = reply["payload"]
+        with engine.connect() as conn:
+            active = message_deliveries.active_turn(conn, bot_id)
+        if same_session:
+            assert reply["exit_code"] == 1 and payload["code"] == "session_reset_own_turn"
+            assert "another Session" in payload["hint"] and "Web" in payload["hint"]
+            assert active and active["id"] == turn_id and not running.done()
+            controller.command_handler.handle_stop.assert_not_awaited()
+            assert not bot.rows("notify")
+        else:
+            assert reply["exit_code"] == 0 and payload["ok"]
+            assert active is None and running.done()
+            controller.command_handler.handle_stop.assert_awaited_once()
+            divider, = bot.rows("notify")
+            assert divider["id"] == payload["message_id"]
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+        controller.cli_control_stores.close()
+
+
 async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp_path, monkeypatch, capsys):
     from core import inbox_events, internal_server
     from core.caller_context import CallerContext

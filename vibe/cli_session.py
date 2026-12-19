@@ -246,6 +246,8 @@ def _session_reset(args, invocation: _ServiceInvocation):
     if turns is None:
         raise cli.TaskCliError("The live Session controller is unavailable.", code="session_reset_unavailable")
 
+    caller_session_id = cli._default_session_id_from_caller(cli.caller_context_from_env(invocation.caller_env))
+
     async def reset() -> dict:
         from core.internal_server import reset_conversation_status_code
         from vibe import internal_client
@@ -255,7 +257,7 @@ def _session_reset(args, invocation: _ServiceInvocation):
             receipt = await cli._call_session_owner(
                 turns,
                 lambda owner: owner.reset_bot_conversation(
-                    session_id, notice=t("error.conversationReset.divider", language),
+                    session_id, notice=t("error.conversationReset.divider", language), caller_session_id=caller_session_id,
                 ),
                 reset_conversation_status_code,
             )
@@ -268,10 +270,14 @@ def _session_reset(args, invocation: _ServiceInvocation):
         result = receipt["body"]
         if not result["ok"]:
             code = result["code"]
-            raise cli.TaskCliError(
-                t(f"error.conversationReset.{code}", "en"), code=code,
-                details={"session_id": session_id, "controller_status_code": receipt["status_code"]},
-            )
+            details = {"session_id": session_id, "controller_status_code": receipt["status_code"]}
+            if code == "session_reset_own_turn":
+                raise cli.TaskCliError(
+                    "Cannot reset this Session from its own active Turn.", code=code,
+                    hint="Run the reset outside that conversation, from another Session or the Web.",
+                    details=details,
+                )
+            raise cli.TaskCliError(t(f"error.conversationReset.{code}", "en"), code=code, details=details)
         return cli._cli_payload(
             "session_reset", session_id=session_id, message_id=result["message_id"], reset_at=result["reset_at"],
         )
