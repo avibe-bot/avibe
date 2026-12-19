@@ -311,6 +311,15 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
     )
 
 
+def test_desktop_script_tools_are_handle_free_but_still_pass_owner_admission() -> None:
+    from core.computer_script_handles import bind_handle_to_request, script_tool_requires_handle
+    from core.computer_desktop import DESKTOP_TOOLS
+
+    for tool in DESKTOP_TOOLS:
+        assert script_tool_requires_handle(tool) is False
+        bind_handle_to_request(None, tool, {})
+
+
 def test_script_request_body_is_bounded_before_admission(
     monkeypatch,
 ) -> None:
