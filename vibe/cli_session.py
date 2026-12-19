@@ -274,7 +274,10 @@ def _session_reset(args, invocation: _ServiceInvocation):
             if code == "session_reset_own_turn":
                 raise cli.TaskCliError(
                     "Cannot reset this Session from its own active Turn.", code=code,
-                    hint="Run the reset outside that conversation, from another Session or the Web.",
+                    hint=(
+                        "Ask the user to reset it from the Web. Or, with the user's explicit confirmation "
+                        "in this conversation, run the reset from another Session."
+                    ),
                     details=details,
                 )
             raise cli.TaskCliError(t(f"error.conversationReset.{code}", "en"), code=code, details=details)

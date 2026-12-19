@@ -696,6 +696,7 @@ async def test_cli_reset_protects_only_the_callers_active_turn(engine, session, 
         if same_session:
             assert reply["exit_code"] == 1 and payload["code"] == "session_reset_own_turn"
             assert "another Session" in payload["hint"] and "Web" in payload["hint"]
+            assert "explicit confirmation in this conversation" in payload["hint"]
             assert active and active["id"] == turn_id and not running.done()
             controller.command_handler.handle_stop.assert_not_awaited()
             assert not bot.rows("notify")
