@@ -284,15 +284,17 @@ index f79faf9..2242146 100644
  extern "C" {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..43ed85c
+index 0000000..ea04482
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,529 @@
 +//! Capture-side admission for desktop screenshots. This module creates no
-+//! input events. Capture blanks Avibe's own windows — the desktop app, the
-+//! Vault, and every `*.avibe.bot` / `*.avibe.tech` page in a browser — from
-+//! the screenshots sent to the model. Blanking a browser page is best effort:
-+//! a page whose URL cannot be identified in time is shown.
++//! input events. Capture blanks Avibe's own windows — the desktop app and the
++//! Vault, and in a browser the local Workbench (including its Vault and Show
++//! pages), the addresses this Avibe is reached on, and every `*.avibe.bot` /
++//! `*.avibe.tech` page — from the screenshots sent to the model. Blanking a
++//! browser page is best effort: a page whose URL cannot be identified in time
++//! is shown.
 +
 +use crate::windows::WindowBounds;
 +use serde::{Deserialize, Serialize};
@@ -450,10 +452,11 @@ index 0000000..43ed85c
 +    )
 +}
 +
-+/// Capture blanks only Avibe's own native windows (the desktop app and the
-+/// Vault), where our own secret material can be on screen. Every other window
-+/// — System Settings, consent and credential dialogs, password managers, and
-+/// windows without a bundle id — is captured as-is.
++/// Capture blanks Avibe's own native windows (the desktop app and the Vault),
++/// where our own secret material can be on screen. Every other window — System
++/// Settings, consent and credential dialogs, and password managers — is
++/// captured as-is; windows without a bundle id are left out of the image by the
++/// capture filter.
 +pub(super) fn avibe_native_bundle(bundle: Option<&str>) -> bool {
 +    bundle.is_some_and(|id| {
 +        let id = id.to_ascii_lowercase();
