@@ -204,6 +204,31 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --text-titlebar: 13px;
 }
 
+/* 现场, the live board (docs/plans/2026-12-20-live-board.md; ui/design: board/*).
+   The one warm thing on it is the dot of a Session that has stopped for the reader.
+   Its glass is a translucent face with a highlight along the top edge and a little
+   mint refraction along the bottom edge; nothing glows. The shadow belongs to the
+   whole sheet, a strip inside it only draws the hairline to the strip above, and a
+   card is solid. Only a layer that stays still while content passes under it blurs
+   (the phone's strip, the desktop's column heads, the side panel, the handle). A
+   phone column is 85% wide, so the next one shows its edge. These are the light
+   values; the dark set comes with the dark frames. */
+@theme {
+  --color-warm: #ffb224;
+  --spacing-live-column: 85%;
+  --spacing-live-peek: 15%;
+  --shadow-live-sheet: 0 1px 2px rgb(20 40 70 / 0.05), 0 28px 56px -34px rgb(20 40 70 / 0.34);
+  --shadow-live-strip: inset 0 1px 0 rgb(255 255 255 / 0.95), 0 -1px 0 rgb(20 40 70 / 0.06);
+  --shadow-live-foot: inset 0 1px 0 rgb(255 255 255 / 0.95), 0 -1px 0 rgb(20 40 70 / 0.06), inset 0 -22px 30px -24px color-mix(in srgb, var(--mint) 28%, transparent);
+  --shadow-live-lane: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 0 18px 28px -22px rgb(255 255 255 / 0.95), inset 0 -24px 36px -28px color-mix(in srgb, var(--mint) 20%, transparent), 0 1px 2px rgb(20 40 70 / 0.05), 0 30px 60px -36px rgb(20 40 70 / 0.42);
+  --shadow-live-float: inset 0 1px 0 rgb(255 255 255 / 0.95), inset 0 -18px 26px -22px color-mix(in srgb, var(--mint) 20%, transparent), 0 1px 2px rgb(20 40 70 / 0.06), 0 16px 32px -20px rgb(20 40 70 / 0.45);
+  --shadow-live-cell: inset 0 1px 0 rgb(255 255 255), inset 0 -10px 14px -12px color-mix(in srgb, var(--mint) 30%, transparent), 0 0 0 1px rgb(255 255 255 / 0.9), 0 10px 20px -14px rgb(20 40 70 / 0.45);
+  --shadow-live-card: inset 0 1px 0 rgb(255 255 255), 0 1px 2px rgb(20 40 70 / 0.05), 0 14px 26px -18px rgb(20 40 70 / 0.38);
+  --shadow-live-card-quiet: inset 0 1px 0 rgb(255 255 255 / 0.85);
+  --shadow-live-card-open: inset 0 1px 0 rgb(255 255 255), 0 0 0 3px color-mix(in srgb, var(--mint) 16%, transparent), 0 14px 26px -18px rgb(20 40 70 / 0.38);
+  --shadow-live-panel: inset 0 1px 0 rgb(255 255 255), inset 0 -30px 44px -34px color-mix(in srgb, var(--mint) 22%, transparent), 0 0 0 1px rgb(20 40 70 / 0.04), 0 40px 90px -30px rgb(20 40 70 / 0.5);
+}
+
 /* Motion (docs/plans/web-ui-motion.md §4; ui/design: motion/tokens/sheet). A
    moment picks one duration and one curve from here; nothing animates on a
    literal. Durations: `instant` answers a press, `fast` moves small things

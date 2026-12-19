@@ -1,0 +1,223 @@
+// 现场, opened: a situation board, not a task system. Columns are states (等你 | 卡住 | 推进中 | 等待中 |
+// 今天完成), lanes are Bots, a card is a Session; a card changes column by itself when its Session's own
+// self-description changes. Nothing is dragged and nothing is created here.
+//   SessionCard   full (title, what it is doing, what it stopped for, who dispatched it) | dense (two lines,
+//                 the two quiet columns)
+//   Board         desktop: column heads floating over the lanes
+//   BoardPhone    a strip of five counts and dots over one column, the next one showing its edge
+// The 等你 column holds only Sessions that have stopped for the reader; what a Bot itself asks sits on its
+// lane head (N 件找你). Weight comes from position and font weight; nothing glows. Props only.
+import { CornerDownRight } from 'lucide-react';
+import clsx from 'clsx';
+
+import { BotFace } from '@/components/workbench/bots/BotFace';
+
+import { bots } from './cases';
+import { type Lang, t } from './copy';
+import { Asks, HandleWords } from './glance';
+import { type Phase, PhaseDot, PhaseMark, Signature } from './marks';
+import { count, type Lane, PHASES, type Sess, total } from './sessions';
+
+const QUIET: Phase[] = ['wait', 'done'];
+const GRID = 'grid grid-cols-5 gap-x-3.5';
+/** A lane, the phone's strip and the column heads are the same glass; only the last two blur. */
+const GLASS = 'relative bg-linear-to-b from-surface/60 to-surface/35';
+const FLOAT = 'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float backdrop-blur-xl backdrop-saturate-150';
+
+/** A Session as a card. `dense` is the two-line card of the quiet columns; `selected` is the one whose panel is open. */
+export function SessionCard({ session, lang = 'zh', dense = false, selected = false }: { session: Sess; lang?: Lang; dense?: boolean; selected?: boolean }) {
+  const asks = session.asks && session.phase !== 'you' && (
+    <span className="flex shrink-0 items-center gap-1 text-scope-meta font-semibold text-foreground">
+      {t(lang, 'live.card.asksYou')}
+      <Signature types={session.asks} small />
+    </span>
+  );
+  if (dense) {
+    return (
+      <div className={clsx('flex flex-col gap-px rounded-xl border px-3 pb-2 pt-1.75', selected ? 'border-mint/60 bg-surface/90 shadow-live-card-open' : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet')}>
+        <div className="flex min-w-0 items-center gap-2">
+          <PhaseMark phase={session.phase} lang={lang} />
+          <span className={clsx('min-w-0 truncate text-scope-row font-medium', session.phase === 'done' ? 'text-foreground/70' : 'text-foreground')}>{session.title}</span>
+          {asks}
+        </div>
+        <span className="truncate pl-4 text-scope-meta text-muted">{session.phase === 'wait' && session.waits ? t(lang, 'live.card.waitFor', { what: session.waits }) : session.line}</span>
+      </div>
+    );
+  }
+  return (
+    <div className={clsx('flex flex-col gap-1 rounded-xl border bg-surface/90 px-3.25 pb-2.75 pt-2.5', selected ? 'border-mint/60 shadow-live-card-open' : 'border-surface/95 shadow-live-card')}>
+      <div className="flex min-w-0 items-start gap-2">
+        <PhaseMark phase={session.phase} lang={lang} className="mt-1.5" />
+        <span className="line-clamp-2 min-w-0 text-scope-lead font-semibold leading-5 text-foreground">{session.title}</span>
+        <span className="ml-auto flex h-5 shrink-0 items-center gap-2 text-scope-meta tabular-nums text-muted">
+          {asks}
+          {session.age}
+        </span>
+      </div>
+      <p className="line-clamp-2 text-pretty text-scope-row leading-snug text-muted">{session.line}</p>
+      {session.stopped && <p className="text-pretty text-scope-row font-semibold leading-snug text-foreground">{session.stopped}</p>}
+      {session.phase === 'stuck' && session.waits && <p className="text-pretty text-scope-row font-semibold leading-snug text-foreground">{t(lang, 'live.card.stuckOn', { what: session.waits })}</p>}
+      {session.parent && (
+        <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
+          <CornerDownRight className="size-3 shrink-0" />
+          <span className="truncate">{t(lang, 'live.card.from', { who: session.parent })}</span>
+        </span>
+      )}
+    </div>
+  );
+}
+
+const tone = (n: number, phase: Phase) => (n === 0 ? 'text-muted/40' : QUIET.includes(phase) ? 'text-muted' : 'text-foreground');
+
+function ColumnHead({ phase, n, lang }: { phase: Phase; n: number; lang: Lang }) {
+  return (
+    <div className="flex items-baseline gap-3">
+      <span className={clsx('text-scope-title font-bold tabular-nums leading-none tracking-tight', tone(n, phase))}>{n}</span>
+      <span className="flex items-center gap-1.75 text-scope-row font-medium text-muted">
+        <PhaseMark phase={phase} lang={lang} />
+        {t(lang, `live.phase.${phase}`)}
+      </span>
+    </div>
+  );
+}
+
+/** A Bot's lane head: the Bot (its own conversation), its one line, and what it has waiting on the reader. */
+export function LaneHead({ lane, lang, compact = false, asks = true }: { lane: Lane; lang: Lang; compact?: boolean; asks?: boolean }) {
+  const bot = bots[lane.bot];
+  return (
+    <div className={clsx('flex min-w-0 items-center', compact ? 'gap-2' : 'gap-2.75')}>
+      <BotFace avatar={bot.avatar} name={lane.name} size={compact ? 24 : 28} />
+      <b className={clsx('shrink-0 tracking-tight text-foreground', compact ? 'text-scope-row font-semibold' : 'text-base font-bold')}>{lane.name}</b>
+      {!compact && <span className="min-w-0 truncate text-scope-row text-muted">{lane.line}</span>}
+      {asks && <Asks n={lane.asks} lang={lang} className="ml-auto" />}
+    </div>
+  );
+}
+
+/** The board on a desktop. `fold` caps the two quiet columns of each lane; the rest is one line (还有 N). */
+export function Board({ lanes, lang = 'zh', selected, fold = 5 }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number }) {
+  return (
+    <div className="flex flex-col gap-3">
+      <div className={clsx(FLOAT, GRID, 'relative z-10 -mx-2 rounded-3xl px-6.5 pb-3.5 pt-3.25')}>
+        {PHASES.map((phase) => (
+          <ColumnHead key={phase} phase={phase} n={count(lanes, phase)} lang={lang} />
+        ))}
+      </div>
+      {lanes.map((lane) => (
+        <section key={lane.bot} className={clsx(GLASS, 'flex flex-col gap-3 rounded-3xl px-4.5 pb-4 pt-3.25 shadow-live-lane')}>
+          <LaneHead lane={lane} lang={lang} />
+          <div className={GRID}>
+            {PHASES.map((phase) => {
+              const all = lane.sessions.filter((s) => s.phase === phase);
+              const quiet = QUIET.includes(phase);
+              const shown = quiet ? all.slice(0, fold) : all;
+              return (
+                <div key={phase} className="flex min-w-0 flex-col gap-1.75">
+                  {shown.map((session) => (
+                    <SessionCard key={session.id} session={session} lang={lang} dense={quiet} selected={session.id === selected} />
+                  ))}
+                  {all.length > shown.length && <span className="px-3.25 pt-px text-scope-meta text-muted">{t(lang, 'live.more', { n: all.length - shown.length })}</span>}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+/** The handle once the board is open: a small pill of glass floating at the bottom centre. A tap closes the
+ *  board; on a phone a drag up pushes it closed. */
+export function HandlePill({ lang, className }: { lang: Lang; className?: string }) {
+  return (
+    <span className={clsx(FLOAT, 'grid h-11 w-34 place-items-center rounded-full', className)}>
+      <HandleWords open lang={lang} />
+    </span>
+  );
+}
+
+function PageTitle({ lanes, lang, phone = false }: { lanes: Lane[]; lang: Lang; phone?: boolean }) {
+  return (
+    <header className={clsx('flex items-baseline gap-2.5', phone && 'px-5.5 pb-3 pt-4')}>
+      <h1 className="text-3xl font-bold tracking-tight text-foreground">{t(lang, 'live.title')}</h1>
+      <span className="text-scope-lead text-muted">{t(lang, 'live.count', { bots: lanes.length, sessions: total(lanes) })}</span>
+    </header>
+  );
+}
+
+/** The opened board as a desktop page. `panel` is the open card's panel, drawn over the right edge. */
+export function LivePage({ lanes, lang = 'zh', selected, panel }: { lanes: Lane[]; lang?: Lang; selected?: string; panel?: React.ReactNode }) {
+  return (
+    <div className="relative flex h-full w-full flex-col gap-3.5">
+      <PageTitle lanes={lanes} lang={lang} />
+      <Board lanes={lanes} lang={lang} selected={selected} />
+      <HandlePill lang={lang} className="absolute -bottom-4 left-1/2 z-20 -translate-x-1/2" />
+      {panel && <div className="absolute -bottom-2 -right-2 -top-2 z-30 flex w-104">{panel}</div>}
+    </div>
+  );
+}
+
+/** The phone's strip: the whole board as five counts with their dots (one row of dots per Bot). The picked
+ *  column is the raised cell. It stays put while the cards scroll under it. */
+export function Strip({ lanes, lang, picked, className }: { lanes: Lane[]; lang: Lang; picked: Phase; className?: string }) {
+  return (
+    <div className={clsx(FLOAT, 'relative z-10 grid grid-cols-5 gap-0.75 rounded-3xl px-1.5 pb-2 pt-1.5', className)}>
+      {PHASES.map((phase) => {
+        const n = count(lanes, phase);
+        const on = picked === phase;
+        return (
+          <div key={phase} className={clsx('flex min-w-0 flex-col gap-1.25 rounded-2xl pb-2.25 pt-2', lang === 'en' ? 'px-1.25' : 'px-2', on && 'bg-linear-to-b from-surface to-surface/75 shadow-live-cell')}>
+            <span className={clsx('text-2xl font-bold tabular-nums leading-none tracking-tight', tone(n, phase))}>{n}</span>
+            <span className={clsx('overflow-hidden whitespace-nowrap text-scope-meta', on ? 'font-semibold text-foreground' : 'text-muted')}>{t(lang, `live.phase.${phase}`)}</span>
+            <span className="flex flex-col gap-1">
+              {lanes.map((lane) => (
+                <span key={lane.bot} className="flex min-h-1.5 flex-wrap gap-0.75">
+                  {lane.sessions
+                    .filter((s) => s.phase === phase)
+                    .map((s) => (
+                      <PhaseDot key={s.id} phase={phase} />
+                    ))}
+                </span>
+              ))}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The opened board on a phone: the strip, the picked column under it, the next column showing its edge. */
+export function BoardPhone({ lanes, lang = 'zh', picked = 'you', selected }: { lanes: Lane[]; lang?: Lang; picked?: Phase; selected?: string }) {
+  const next = PHASES[PHASES.indexOf(picked) + 1];
+  const column = (phase: Phase) => {
+    const groups = lanes.map((lane) => ({ lane, sessions: lane.sessions.filter((s) => s.phase === phase) })).filter((group) => group.sessions.length > 0);
+    return (
+      <div key={phase} className="flex min-w-0 shrink-0 basis-live-column flex-col gap-4">
+        {groups.length === 0 && <p className="px-1 py-4.5 text-scope-row text-muted">{t(lang, 'live.empty')}</p>}
+        {groups.map(({ lane, sessions }) => (
+          <section key={lane.bot} className="flex flex-col gap-2">
+            <div className="px-0.5 pb-0.5">
+              <LaneHead lane={lane} lang={lang} compact asks={phase === 'you'} />
+            </div>
+            {sessions.map((session) => (
+              <SessionCard key={session.id} session={session} lang={lang} dense={QUIET.includes(phase)} selected={session.id === selected} />
+            ))}
+          </section>
+        ))}
+      </div>
+    );
+  };
+  return (
+    <div className="relative flex h-full flex-col">
+      <PageTitle lanes={lanes} lang={lang} phone />
+      <Strip lanes={lanes} lang={lang} picked={picked} className="mx-2.5" />
+      <div className="flex min-h-0 flex-1 gap-2.5 overflow-hidden px-4 pt-3.5">
+        {column(picked)}
+        {next && column(next)}
+      </div>
+      <HandlePill lang={lang} className="absolute bottom-3.5 left-1/2 z-20 -translate-x-1/2" />
+    </div>
+  );
+}
