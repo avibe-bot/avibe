@@ -79,20 +79,29 @@ once it stops changing or the timeout ends.
 
 ## Unresolved dialogs and Dock targets
 
-Readiness describes observable content. The driver must still prove where an
-input would go. An observation with `observation_only: true` has no action
-tokens or screenshot capture binding. If an observation or an error's
-`params` contains `blocked_by_dialog`, stop acting and end the Turn by asking
-the user to handle the dialog on their Mac. Name the app only when `kind` is
-`app_dialog` and `owner` gives its name. The diagnostic confirms a blocker.
-Its `title`, `buttons`, and `screenshot` are intentionally `null`. Do not
-guess what the dialog says or which buttons it offers. After the user handles
-it, call `win.observe()` on the original window before any action.
+On macOS, `blocked_by_dialog` in an observation or in an error's `params`
+lets the Controller ask the owner in this conversation to handle the dialog.
+Use only the reported evidence. If you have the original window handle, call
+`win.waitForDialog` with a readback check using
+`vibe computer js --code @/tmp/readback.js --timeout-ms 105000`.
+The check receives a fresh observation of that window after the dialog closes.
+Return `"ready"` only if the app shows that the previous step took effect and
+you can proceed, `"denied"` if the app shows a refusal, or `"unknown"` otherwise.
+For example, after allowing access to a folder, look for the newly populated
+document list before opening a document. A closed dialog alone tells you
+nothing about the owner's decision.
 
-The legacy `app_dialog_unresolved` code alone means the window is visible but
-its accessibility surface cannot be resolved. The reason is unconfirmed. Ask
-the user to check it manually. Do not substitute Return/Escape, a pixel click,
-foreground delivery, or a PID-only key for a refused exact-window action.
+After `"ready"`, perform only your next step on this same window. Never replay
+the action that preceded the dialog. If there is no exact window, the driver
+cannot confirm closure, the wait ends, or readback fails, stop and report where
+you left off. Ask the owner to reply when they are ready to continue. Do not
+send input to the reported blocker through another tool or delivery mode.
+
+An observation with `observation_only: true` has no action tokens or screenshot
+capture binding. The legacy `app_dialog_unresolved` code alone means the window
+is visible but its accessibility surface cannot be resolved. Ask the owner to
+check it manually. Do not substitute Return/Escape, a pixel click, foreground
+delivery, or a PID-only key for a refused exact-window action.
 
 An explicit Dock target returns `dock_unsupported`. Computer Use cannot control
 the Dock; ask the user to remove an icon by dragging it out manually. Do not

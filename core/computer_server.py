@@ -31,9 +31,14 @@ if __package__ in {None, ""}:
         sys.path.insert(0, str(_PACKAGE_ROOT))
 
 from core.agent_core.ai.errors import redact_provider_text
-from core.computer_cli import translate_computer_error
+from core.computer_cli import (
+    DIALOG_CROP_PREFIX,
+    MAX_DIALOG_CROP_ENCODED_BYTES,
+    dialog_identity,
+    session_cli_arguments_allowed,
+    translate_computer_error,
+)
 from vibe.i18n import t as i18n_t
-from core.computer_cli import session_cli_arguments_allowed
 from core.computer_desktop import (
     DESKTOP_INPUT,
     DESKTOP_TOOLS,
@@ -114,6 +119,7 @@ _INPUT_TOOLS = frozenset(
 _WINDOW_MUTATION_TOOLS = _INPUT_TOOLS | {"set_window_frame", "bring_to_front"}
 _OBSERVE_TOOLS = frozenset({"get_window_state", "zoom"})
 _ALLOWED_TARGET_KEYS = frozenset({"kind", "pid", "window_id"})
+_DIALOG_PROBE_PREFIX = "avibe:dialog-probe:v1:"
 
 logger = logging.getLogger(__name__)
 
@@ -691,7 +697,7 @@ def _driver_diagnostic_value(value: Any) -> Any:
 
 
 def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
-    """Project the driver's positive evidence onto a content-free contract."""
+    """Keep only the driver's safe notice evidence and read-only correlation."""
     if not isinstance(value, Mapping) or value.get("next_action") != "human_action_required":
         return None
     kind = value.get("kind")
@@ -708,7 +714,7 @@ def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
         owner = owners[kind]
     else:
         return None
-    return {
+    evidence = {
         "owner": owner,
         "kind": kind,
         "title": None,
@@ -716,6 +722,18 @@ def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
         "screenshot": None,
         "next_action": "human_action_required",
     }
+    if (identity := dialog_identity(value)) is not None:
+        pid, window_id, space_id = identity
+        evidence["identity"] = {"pid": pid, "window_id": window_id, "space_id": space_id}
+    image = value.get("screenshot")
+    if (
+        kind == "app_dialog"
+        and isinstance(image, str)
+        and image.startswith(DIALOG_CROP_PREFIX)
+        and len(image) <= MAX_DIALOG_CROP_ENCODED_BYTES
+    ):
+        evidence["screenshot"] = image
+    return evidence
 
 
 def _blocked_observation_payload(value: Mapping[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
@@ -1468,6 +1486,7 @@ class ComputerUseServer:
         arguments: Mapping[str, Any],
         *,
         handle_descriptor: Any = _NO_SCRIPT_HANDLE,
+        dialog_generation: int | None = None,
     ) -> dict[str, Any]:
         session = arguments.get("session")
         if not isinstance(session, str) or not session.strip():
@@ -1514,6 +1533,18 @@ class ComputerUseServer:
             return _error_result("invalid_arguments", "Executable path targets are Windows-only.", dispatched=False)
         launch_path: str | None = None
 
+        dialog_probe = name == "get_window_state" and "dialog_probe" in arguments
+        if dialog_probe and dialog_generation is None:
+            return _error_result("invalid_arguments", dispatched=False)
+        query = arguments.get("query")
+        if (
+            name == "get_window_state"
+            and isinstance(query, str)
+            and query.startswith(_DIALOG_PROBE_PREFIX)
+            and arguments.get("include_accessibility_tree") is False
+            and arguments.get("include_screenshot") is False
+        ):
+            return _error_result("invalid_arguments", dispatched=False)
         lock = self._session_locks.setdefault(session, asyncio.Lock())
         async with lock:
             try:
@@ -1524,7 +1555,7 @@ class ComputerUseServer:
             admission_attempt = 0
             # Revive a driver-retired session at most once per call. A second
             # refusal right after a successful start is returned as-is.
-            revival_available = name not in _SESSION_LIFECYCLE_TOOLS
+            revival_available = dialog_generation is None and name not in _SESSION_LIFECYCLE_TOOLS
             while True:
                 upstream: Upstream | None = None
                 session_state: _SessionState | None = None
@@ -1554,11 +1585,18 @@ class ComputerUseServer:
                         )
                     if name not in surface.names:
                         return _error_result("unknown_tool", dispatched=False, tool=name)
+                    if dialog_generation is not None and (
+                        self.dialog_generation(session) != dialog_generation
+                        or self._upstream_key != surface.key
+                    ):
+                        return _error_result("dialog_runtime_changed", dispatched=False)
                     if launch_path is None and name == "launch_app" and _windows_host():
                         launch_path = await asyncio.to_thread(
                             _windows_executable_path, arguments.get("path")
                         )
                     upstream = await self._ensure_upstream(state)
+                    if dialog_generation is not None and upstream.serial != dialog_generation:
+                        return _error_result("dialog_runtime_changed", dispatched=False)
                     await asyncio.to_thread(
                         self._revalidate_daemon_key,
                         surface.key,
@@ -1621,6 +1659,15 @@ class ComputerUseServer:
                                 return refusal
                     self._require_observation(name, arguments, session_state)
                     forwarded = dict(arguments)
+                    if dialog_probe:
+                        # With both outputs disabled, older drivers refuse the
+                        # read before walking AX or assigning screenshot context.
+                        identity = forwarded.pop("dialog_probe")
+                        forwarded.update(
+                            include_accessibility_tree=False,
+                            include_screenshot=False,
+                            query=_DIALOG_PROBE_PREFIX + json.dumps(identity, separators=(",", ":")),
+                        )
                     if launch_path is not None:
                         forwarded["path"] = launch_path
                     forwarded["session"] = session
@@ -1656,6 +1703,12 @@ class ComputerUseServer:
                             # outcome ambiguous.
                             return _not_dispatched_error_result(result)
 
+                    if dialog_probe:
+                        # Read-only clearance has no observation or input authority.
+                        if result.get("isError"):
+                            return result
+                        payload = result.get("structuredContent") or {}
+                        return {"structuredContent": {"dialog_check": payload.get("dialog_check")}}
                     if driver_validates_handle and result.get("isError") is True:
                         # A failed read-only observation changed nothing. When
                         # the handle no longer names a live window, report it
@@ -1699,7 +1752,7 @@ class ComputerUseServer:
                 except _DaemonGenerationChanged:
                     if upstream is not None:
                         await self._discard_upstream(upstream)
-                    if admission_attempt < _ADMISSION_RETRY_LIMIT:
+                    if dialog_generation is None and admission_attempt < _ADMISSION_RETRY_LIMIT:
                         admission_attempt += 1
                         continue
                     return _error_result(
@@ -1746,6 +1799,16 @@ class ComputerUseServer:
                         dispatched=False if pre_forward else None,
                         error_type=type(exc).__name__,
                     )
+
+    def dialog_generation(self, session: str) -> int | None:
+        """Pin one wait to the proxy that supplied the original evidence."""
+
+        state = self._sessions.get(session)
+        upstream = self._upstream
+        if state is not None and upstream is not None and upstream.alive:
+            if state.active_proxy_serial == upstream.serial:
+                return upstream.serial
+        return None
 
     async def end_session_if_active(self, session: str) -> dict[str, Any]:
         """Retire a session created by an earlier call without creating one."""

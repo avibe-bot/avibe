@@ -1,0 +1,351 @@
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
+@@ -6,6 +6,8 @@
+ use crate::ax::bindings::*;
+ use crate::windows::{self, WindowBounds, WindowInfo};
+ use core_foundation::base::{CFRelease, CFTypeRef};
++use cua_driver_core::protocol::ToolResult;
++use serde::Deserialize;
+ use serde_json::{json, Value};
+ use std::time::{Duration, Instant};
+
+@@ -35,6 +37,9 @@
+ pub(super) struct Blocker {
+     kind: Kind,
+     owner: String,
++    pid: i32,
++    window_id: u32,
++    space_id: Option<u64>,
+ }
+
+ impl Blocker {
+@@ -54,6 +59,11 @@
+             "buttons": null,
+             "screenshot": null,
+             "next_action": "human_action_required",
++            "identity": {
++                "pid": self.pid,
++                "window_id": self.window_id,
++                "space_id": self.space_id,
++            }
+         })
+     }
+ }
+@@ -127,7 +137,13 @@
+     } else {
+         (Kind::Unknown, "Unclassified dialog".into())
+     };
+-    Some(Blocker { kind, owner })
++    Some(Blocker {
++        kind,
++        owner,
++        pid: window.pid,
++        window_id: window.window_id,
++        space_id: None,
++    })
+ }
+
+ fn examine(
+@@ -199,7 +215,7 @@
+     }
+ }
+
+-fn read_facts(window: &WindowInfo, deadline: Instant) -> Option<Facts> {
++fn read_facts(window: &WindowInfo, deadline: Instant, require_exact: bool) -> Option<Facts> {
+     if Instant::now() >= deadline {
+         return None;
+     }
+@@ -222,7 +238,11 @@
+             Some(deadline.saturating_duration_since(Instant::now())),
+         );
+         let element = AxRef::new(element?)?;
+-        if resolution.truncated || element.pid() != Some(window.pid) || Instant::now() >= deadline {
++        if resolution.truncated
++            || (require_exact && resolution.own_window_id != Some(window.window_id))
++            || element.pid() != Some(window.pid)
++            || Instant::now() >= deadline
++        {
+             return None;
+         }
+         let role = copy_string_attr(element.0, "AXRole")?;
+@@ -276,9 +296,14 @@
+     }
+     let scene = windows::desktop_visible_windows();
+     let deadline = Instant::now() + READ_BUDGET;
+-    examine(&scene, pid, window_id, degraded, |window| {
+-        read_facts(window, deadline)
+-    })
++    let mut blocker = examine(&scene, pid, window_id, degraded, |window| {
++        read_facts(window, deadline, false)
++    })?;
++    // A blocker can only clear against a distinct, retained original window.
++    if let Some(target) = window_id.filter(|id| *id != blocker.window_id) {
++        blocker.space_id = active_window_space(target);
++    }
++    Some(blocker)
+ }
+
+ pub(super) async fn diagnose(pid: i32, window_id: Option<u32>, degraded: bool) -> Option<Blocker> {
+@@ -290,6 +315,177 @@
+     .ok()
+     .and_then(Result::ok)
+     .flatten()
++}
++
++#[derive(Clone, Copy, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(super) struct DialogProbe {
++    pid: i32,
++    window_id: u32,
++    space_id: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Clearance {
++    Blocked,
++    Inconclusive,
++    Clear,
++}
++
++fn active_window_space(window_id: u32) -> Option<u64> {
++    let query = crate::input::skylight::SpaceQuery::new()?;
++    let current = query.current_space_for_window(window_id)?;
++    query
++        .window_space_ids(window_id)?
++        .contains(&current)
++        .then_some(current)
++}
++
++fn on_unlocked_console() -> bool {
++    use core_foundation::{
++        base::{CFGetTypeID, TCFType},
++        boolean::CFBoolean,
++        dictionary::{CFDictionary, CFDictionaryRef},
++        string::CFString,
++    };
++    use std::ffi::c_void;
++
++    #[link(name = "CoreGraphics", kind = "framework")]
++    extern "C" {
++        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
++    }
++
++    let session = unsafe { CGSessionCopyCurrentDictionary() };
++    if session.is_null() {
++        return false;
++    }
++    let dictionary: CFDictionary<*const c_void, *const c_void> =
++        unsafe { CFDictionary::wrap_under_create_rule(session) };
++    let value = |key: &str| {
++        let key = CFString::new(key);
++        dictionary
++            .find(key.as_concrete_TypeRef() as *const c_void)
++            .map(|value| unsafe {
++                if CFGetTypeID(*value) == CFBoolean::type_id() {
++                    Some(bool::from(CFBoolean::wrap_under_get_rule(*value as _)))
++                } else {
++                    None
++                }
++            })
++    };
++    value("kCGSessionOnConsoleKey") == Some(Some(true))
++        && value("kCGSessionLoginDoneKey") == Some(Some(true))
++        && matches!(value("CGSSessionScreenIsLocked"), None | Some(Some(false)))
++}
++
++fn evaluate_clearance(
++    scene: &[WindowInfo],
++    pid: i32,
++    target_id: u32,
++    probe: DialogProbe,
++    unlocked: bool,
++    space: Option<u64>,
++    mut read: impl FnMut(&WindowInfo) -> Option<Facts>,
++) -> Clearance {
++    // Use more than on-screen membership. A hidden or covered old window
++    // still exists in the all-layer inventory and cannot count as dismissed.
++    if scene
++        .iter()
++        .any(|window| window.window_id == probe.window_id)
++    {
++        return Clearance::Blocked;
++    }
++    if !unlocked
++        || space != Some(probe.space_id)
++        || scene.iter().any(|window| {
++            window.window_id == 0 || (window.is_on_screen && window.app_name == "loginwindow")
++        })
++    {
++        return Clearance::Inconclusive;
++    }
++    let Some(target) = scene
++        .iter()
++        .find(|window| window.is_on_screen && window.pid == pid && window.window_id == target_id)
++    else {
++        return Clearance::Inconclusive;
++    };
++    if !read(target).is_some_and(|facts| !facts.dialog) {
++        return Clearance::Inconclusive;
++    }
++    for (index, window) in scene
++        .iter()
++        .filter(|window| candidate_for(window, pid, Some(target), false))
++        .enumerate()
++    {
++        if index >= MAX_CANDIDATES {
++            return Clearance::Inconclusive;
++        }
++        let Some(facts) = read(window) else {
++            return Clearance::Inconclusive;
++        };
++        if prove(window, &facts, pid, Some(target), false).is_some() {
++            return Clearance::Blocked;
++        }
++        if facts.dialog {
++            // An unclassified replacement may still block the target.
++            return Clearance::Inconclusive;
++        }
++    }
++    Clearance::Clear
++}
++
++pub(super) async fn probe(pid: i32, target_id: u32, probe: DialogProbe) -> ToolResult {
++    let permission_error = || {
++        ToolResult::error("Computer Use permissions are unavailable.")
++            .with_structured(json!({"code": "computer_use_unavailable", "dispatched": false}))
++    };
++    if !crate::permissions::current_status().all_granted() {
++        return permission_error();
++    }
++    if probe.pid <= 0 || probe.window_id == 0 || probe.space_id == 0 || probe.window_id == target_id
++    {
++        return ToolResult::error(
++            "A dialog probe needs a distinct blocker and exact original window.",
++        )
++        .with_structured(json!({"code": "invalid_arguments", "dispatched": false}));
++    }
++    let status = tokio::time::timeout(
++        READ_BUDGET + Duration::from_millis(150),
++        tokio::task::spawn_blocking(move || {
++            let deadline = Instant::now() + READ_BUDGET;
++            let evidence = evaluate_clearance(
++                &windows::all_windows_any_layer(),
++                pid,
++                target_id,
++                probe,
++                on_unlocked_console(),
++                active_window_space(target_id),
++                |window| read_facts(window, deadline, true),
++            );
++            if evidence == Clearance::Clear
++                && (Instant::now() >= deadline
++                    || active_window_space(target_id) != Some(probe.space_id)
++                    || !on_unlocked_console())
++            {
++                Clearance::Inconclusive
++            } else {
++                evidence
++            }
++        }),
++    )
++    .await
++    .ok()
++    .and_then(Result::ok)
++    .unwrap_or(Clearance::Inconclusive);
++    if !crate::permissions::current_status().all_granted() {
++        return permission_error();
++    }
++    let status = match status {
++        Clearance::Blocked => "blocked",
++        Clearance::Inconclusive => "inconclusive",
++        Clearance::Clear => "clear",
++    };
++    ToolResult::text(status).with_structured(json!({"dialog_check": status}))
+ }
+
+ #[cfg(test)]
+@@ -326,6 +522,42 @@
+             parent_pid: None,
+             parent_window: None,
+         }
++    }
++
++    #[test]
++    fn a_probe_needs_an_absent_blocker_and_the_original_unlocked_space() {
++        let target = window(7, 1, "Fixture", 1);
++        let replacement = window(7, 3, "Fixture", 2);
++        let mut hidden = window(8, 2, "Other", 3);
++        hidden.is_on_screen = false;
++        let probe = DialogProbe {
++            pid: 8,
++            window_id: 2,
++            space_id: 10,
++        };
++        let check = |scene: &[WindowInfo], unlocked, space| {
++            evaluate_clearance(scene, 7, 1, probe, unlocked, space, |row| {
++                Some(facts(row.window_id == 3, row.window_id == 3))
++            })
++        };
++        assert_eq!(
++            check(&[target.clone(), hidden], true, Some(10)),
++            Clearance::Blocked
++        );
++        assert_eq!(
++            check(&[target.clone(), replacement], true, Some(10)),
++            Clearance::Blocked
++        );
++        assert_eq!(
++            check(std::slice::from_ref(&target), false, Some(10)),
++            Clearance::Inconclusive
++        );
++        assert_eq!(
++            check(std::slice::from_ref(&target), true, Some(11)),
++            Clearance::Inconclusive
++        );
++        assert_eq!(check(&[], true, Some(10)), Clearance::Inconclusive);
++        assert_eq!(check(&[target], true, Some(10)), Clearance::Clear);
+     }
+
+     #[test]
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
+@@ -189,6 +189,25 @@
+             Ok(v) => v,
+             Err(e) => return e,
+         };
++        // This Controller-only read uses the previously rejected mode with
++        // both observation outputs disabled. The prefix is reserved only in
++        // that mode, so ordinary literal AX queries are unaffected.
++        if args.get("include_accessibility_tree").and_then(Value::as_bool) == Some(false)
++            && args.get("include_screenshot").and_then(Value::as_bool) == Some(false)
++            && args.get("screenshot_out_file").is_none()
++        {
++            if let Some(probe) = args
++                .get("query")
++                .and_then(Value::as_str)
++                .and_then(|query| query.strip_prefix("avibe:dialog-probe:v1:"))
++            {
++                let probe = match serde_json::from_str(probe) {
++                    Ok(probe) => probe,
++                    Err(_) => return ToolResult::error("Invalid dialog probe."),
++                };
++                return super::dialog_evidence::probe(pid, window_id, probe).await;
++            }
++        }
+
+         // Issue #2237: pre-flight the requested window against WindowServer
+         // BEFORE the (timeout_ms-bounded) AX walk. An id that no window carries, or
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+index af05a42..2ea6094 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/windows.rs
+@@ -103,6 +103,6 @@ pub(crate) fn desktop_visible_windows() -> Vec<WindowInfo> {
+ /// layer filter on enumeration and off identity lookup is what lets
+ /// `get_window_state` tell "no such window" apart from "exists, but is not a
+ /// layer-0 window" (issue #2237).
+-fn all_windows_any_layer() -> Vec<WindowInfo> {
++pub(crate) fn all_windows_any_layer() -> Vec<WindowInfo> {
+     enumerate_windows(kCGWindowListExcludeDesktopElements, LayerFilter::AnyLayer).windows
+ }

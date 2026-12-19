@@ -9,6 +9,7 @@ import {
 
 const DEFAULT_WAIT_MS = 5000;
 const POLL_INTERVAL_MS = 100;
+const DIALOG_REQUEST_BUDGET_MS = 100_000;
 const EFFECT_STATUSES = new Set([
   "confirmed",
   "partial",
@@ -607,6 +608,7 @@ function shouldRetryElementAction(error) {
   return (
     error instanceof ControllerFault &&
     error.dispatched === false &&
+    !error.params?.blocked_by_dialog &&
     STALE_ELEMENT_CODES.has(error.code)
   );
 }
@@ -929,6 +931,35 @@ class WindowHandle {
     );
   }
 
+  async waitForDialog(readBack) {
+    return sdkStep("window.waitForDialog", async () => {
+      if (typeof readBack !== "function") {
+        throw new ControllerError("Provide a readback check for the original window.", {
+          code: "dialog_readback_required",
+        });
+      }
+      const state = windowState.get(this);
+      state.snapshot = undefined;
+      state.snapshotHasScreenshot = false;
+      const result = await callHandleTool(
+        this, "wait_for_dialog", windowArguments(this),
+        performance.now() + DIALOG_REQUEST_BUDGET_MS,
+      );
+      const observation = publicObservation(result);
+      const outcome = readBack(observation);
+      if (outcome !== "ready") {
+        throw new ControllerError(
+          outcome === "denied"
+            ? "The original window shows that the request was denied. Stop at the previous step."
+            : "The original window does not confirm the previous step. Stop and report what you see.",
+          { code: outcome === "denied" ? "dialog_readback_denied" : "dialog_readback_unavailable" },
+        );
+      }
+      cacheWindowObservation(this, result);
+      return observation;
+    });
+  }
+
   // Bring this exact window to the front and leave it there. The previous
   // frontmost window is not restored.
   async activate() {
@@ -1017,10 +1048,15 @@ async function observeWindow(handle, force, options = {}, deadline) {
     windowArguments(handle, options),
     deadline,
   );
-  state.snapshot = observation;
-  state.snapshotKey = key;
-  state.snapshotHasScreenshot = observationHasScreenshot(observation);
+  cacheWindowObservation(handle, observation);
   return observation;
+}
+
+function cacheWindowObservation(handle, observation) {
+  const state = windowState.get(handle);
+  state.snapshot = observation;
+  state.snapshotKey = `${handle.pid}:${handle.windowId}`;
+  state.snapshotHasScreenshot = observationHasScreenshot(observation);
 }
 
 function requireUnblockedObservation(observation) {
