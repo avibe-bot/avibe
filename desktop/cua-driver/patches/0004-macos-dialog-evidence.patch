@@ -65,10 +65,10 @@ index edf4663..c5849b3 100644
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
 new file mode 100644
-index 0000000..1174f2e
+index 0000000..7285d22
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidence.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,470 @@
 +//! Bounded, read-only evidence for a blocked window. Neither an overlapping
 +//! surface nor a system owner name alone establishes a modal relationship.
 +//! No AX values, input tokens, focus changes, or sensitive pixels are read.
@@ -173,20 +173,22 @@ index 0000000..1174f2e
 +    }
 +    let self_dialog = target
 +        .is_some_and(|target| window.pid == target.pid && window.window_id == target.window_id);
-+    let explicit_parent = facts.parent_pid == Some(pid)
-+        && (target.is_none()
-+            || facts.parent_window == target.map(|target| target.window_id)
-+            || (facts.modal && facts.parent_window.is_none()));
-+    // An application-modal alert can block its own app's windows; a sheet
-+    // must prove its parent independently. Foreign windows need an AX edge.
-+    let app_modal = window.pid == pid && facts.modal && !facts.sheet;
-+    let recovered_sheet = self_dialog
-+        && degraded
-+        && facts.sheet
-+        && window.pid == pid
++    // AXParent alone establishes attribution. A sheet needs a distinct
++    // parent window, and other dialog roles need explicit modal evidence.
++    let attached_sheet = facts.sheet
 +        && facts.parent_pid == Some(pid)
-+        && facts.parent_window.is_some();
-+    if !(explicit_parent || app_modal || recovered_sheet) {
++        && facts.parent_window.is_some_and(|parent| {
++            parent != window.window_id
++                && target.is_none_or(|target| self_dialog || target.window_id == parent)
++        });
++    let parent_matches = facts.parent_pid == Some(pid)
++        && target.is_some_and(|target| {
++            facts
++                .parent_window
++                .is_none_or(|parent| parent == target.window_id)
++        });
++    let modal_dialog = !facts.sheet && facts.modal && (window.pid == pid || parent_matches);
++    if !(attached_sheet || modal_dialog) {
 +        return None;
 +    }
 +    let (kind, owner) = if credential_owner(&window.app_name) {
@@ -457,6 +459,37 @@ index 0000000..1174f2e
 +                && evidence["buttons"].is_null()
 +                && evidence["screenshot"].is_null()
 +        );
++    }
++
++    #[test]
++    fn dialog_evidence_pid_lookup_requires_more_than_an_ax_parent() {
++        let target = window(7, 1, "Fixture", 1);
++        let dialog = window(7, 2, "Fixture", 2);
++        let scene = [dialog.clone(), target.clone()];
++        let lookup = |sheet, modal, parent_window| {
++            examine(&scene, 7, None, false, |window| {
++                (window.window_id == dialog.window_id).then_some(Facts {
++                    sheet,
++                    modal,
++                    parent_pid: Some(7),
++                    parent_window,
++                    ..facts(true, false)
++                })
++            })
++        };
++        assert!(lookup(false, false, None).is_none());
++        assert!(lookup(false, false, Some(target.window_id)).is_none());
++        assert!(lookup(false, true, None).is_some());
++        assert!(lookup(true, true, None).is_none());
++        assert!(lookup(true, false, Some(dialog.window_id)).is_none());
++        assert!(lookup(true, false, Some(target.window_id)).is_some());
++
++        let modeless = Facts {
++            parent_pid: Some(7),
++            parent_window: Some(target.window_id),
++            ..facts(true, false)
++        };
++        assert!(prove(&dialog, &modeless, 7, Some(&target), false).is_none());
 +    }
 +
 +    #[test]
