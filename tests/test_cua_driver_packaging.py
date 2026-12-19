@@ -349,15 +349,20 @@ def test_patched_source_manifest_hash_locks_the_divergence() -> None:
     assert snapshot["patch_sha256"] == driver["patch"]["sha256"]
 
 
-def test_desktop_native_patch_is_macos_only_and_does_not_publish_new_tools() -> None:
+def test_macos_native_patches_compose_without_publishing_new_tools() -> None:
     manifest = _SCRIPT["load_manifest"]()
     driver = manifest["driver"]
     macos_chain = _SCRIPT["patch_chain_for_target"](manifest, "aarch64-apple-darwin")
     windows_chain = _SCRIPT["patch_chain_for_target"](manifest, "x86_64-pc-windows-msvc")
-    desktop_patch = "patches/0003-macos-desktop-control.patch"
-    dialog_patch = "patches/0004-macos-dialog-evidence.patch"
-    assert [entry["file"] for entry in macos_chain] == [driver["patch"]["file"], desktop_patch, dialog_patch]
-    assert {desktop_patch, dialog_patch}.isdisjoint(entry["file"] for entry in windows_chain)
+    assert [entry["file"] for entry in macos_chain] == [
+        driver["patch"]["file"],
+        "patches/0003-macos-desktop-control.patch",
+        "patches/0004-macos-dialog-evidence.patch",
+        "patches/0005-macos-dialog-continuation.patch",
+    ]
+    assert {entry["file"] for entry in macos_chain[1:]}.isdisjoint(
+        entry["file"] for entry in windows_chain
+    )
     snapshot = json.loads((Path("desktop/cua-driver") / manifest["tool_snapshot"]).read_text())
     assert {"get_avibe_desktop_state", "avibe_desktop_input"}.isdisjoint(
         entry["name"] for entry in snapshot["tools"]
