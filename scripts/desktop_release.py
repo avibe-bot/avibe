@@ -42,6 +42,7 @@ PATCHED_DRIVER_FIELDS = (
     "version", "tag", "source_commit", "source_archive", "source_archive_sha256",
     "patch_variant", "patch_file", "patch_sha256", "patch_contract", "tool_snapshot_sha256",
 )
+DRIVER_PATCH_CHAIN_FIELDS = ("patch_order", "patch_chain")
 PINNED_KEY = Path(__file__).resolve().parents[1] / 'desktop/updater/public-key.txt'
 CUA_DRIVER_SOURCES = Path(__file__).resolve().parents[1] / "desktop" / "cua-driver" / "sources.json"
 TARGETS = {
@@ -379,6 +380,9 @@ def _driver_source_fields(source: dict, target: str | None = None) -> dict:
     if target == "x86_64-pc-windows-msvc":
         pinned["patch_order"] = source["windows"]["patch_order"]
         pinned["patch_chain"] = source["windows"]["patches"]
+    elif "patches" in source["macos"]:
+        pinned["patch_order"] = source["macos"]["patch_order"]
+        pinned["patch_chain"] = source["macos"]["patches"]
     return pinned
 
 
@@ -492,8 +496,8 @@ def driver_provenance(
     )
     pinned = pinned_driver_source(target)
     patched_fields = PATCHED_DRIVER_FIELDS
-    if windows:
-        patched_fields += ("patch_order", "patch_chain")
+    if "patch_chain" in pinned:
+        patched_fields += DRIVER_PATCH_CHAIN_FIELDS
     if (
         provenance.get("schema_version") != 2
         or any(provenance.get(field) != pinned[field] for field in patched_fields)
@@ -830,12 +834,13 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
                 ):
                     raise ValueError("Desktop Cua Driver provenance mismatch")
             elif driver.get("schema_version") == 2:  # driver provenance schema, not the record's
-                if any(driver.get(field) != pinned[field] for field in patched_fields):
+                fields = patched_fields + DRIVER_PATCH_CHAIN_FIELDS
+                if any(driver.get(field) != pinned.get(field) for field in fields):
                     # Only a profile mismatch enters history. Producers and
                     # the checks below never gain a compatibility fallback.
                     pinned = _historical_driver_source(tag, source_sha)
                 if (
-                    any(driver.get(field) != pinned[field] for field in patched_fields)
+                    any(driver.get(field) != pinned.get(field) for field in fields)
                     or driver.get("target") != target
                     or driver.get("arch")
                     != TARGETS[target][1].replace("aarch64", "arm64")

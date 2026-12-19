@@ -13,6 +13,7 @@ import re
 from runpy import run_path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import urllib.request
@@ -66,30 +67,37 @@ def digest(path: Path) -> str:
     return value.hexdigest()
 
 
-def windows_patch_chain(manifest: dict) -> list[dict[str, str]]:
-    windows = manifest["driver"]["windows"]
-    chain = windows.get("patches")
-    order = windows.get("patch_order")
+def ordered_patch_chain(platform: dict, name: str) -> list[dict[str, str]]:
+    chain = platform.get("patches")
+    order = platform.get("patch_order")
     if not isinstance(chain, list) or not isinstance(order, list) or not chain:
-        raise ValueError("invalid ordered Windows Cua Driver patch chain")
+        raise ValueError(f"invalid ordered {name} Cua Driver patch chain")
     if [item.get("file") for item in chain if isinstance(item, dict)] != order:
-        raise ValueError("Windows Cua Driver patch order does not match its chain")
+        raise ValueError(f"{name} Cua Driver patch order does not match its chain")
     if any(
         not isinstance(item, dict)
         or not isinstance(item.get("file"), str)
+        or re.fullmatch(r"patches/[A-Za-z0-9-]+\.patch", item["file"]) is None
         or not isinstance(item.get("sha256"), str)
         or SHA256.fullmatch(item["sha256"]) is None
         for item in chain
-    ):
-        raise ValueError("invalid Windows Cua Driver patch chain entry")
+    ) or len(set(order)) != len(order):
+        raise ValueError(f"invalid {name} Cua Driver patch chain entry")
     return chain
+
+
+def windows_patch_chain(manifest: dict) -> list[dict[str, str]]:
+    return ordered_patch_chain(manifest["driver"]["windows"], "Windows")
 
 
 def patch_chain_for_target(manifest: dict, target: str) -> list[dict[str, str]]:
     if target == WINDOWS_TARGET:
         return windows_patch_chain(manifest)
-    patch = manifest["driver"]["patch"]
-    return [{"file": patch["file"], "sha256": patch["sha256"]}]
+    driver = manifest["driver"]
+    chain = ordered_patch_chain(driver["macos"], "macOS")
+    if chain[0] != {key: driver["patch"][key] for key in ("file", "sha256")}:
+        raise ValueError("macOS Cua Driver patch chain must begin with the snapshot's base patch")
+    return chain
 
 
 def load_manifest(path: Path = SOURCES) -> dict:
@@ -156,10 +164,11 @@ def load_manifest(path: Path = SOURCES) -> dict:
     if "perception" in json.dumps(payload).lower():
         raise ValueError("Cua perception assets must not enter the Phase 1 package")
     verify_managed_policy_surface()
-    for entry in windows_patch_chain(payload):
-        patch_path = path.parent / entry["file"]
-        if not patch_path.is_file() or digest(patch_path) != entry["sha256"]:
-            raise ValueError("pinned Windows Cua Driver patch chain hash mismatch")
+    for name, target in (("macOS", "aarch64-apple-darwin"), ("Windows", WINDOWS_TARGET)):
+        for entry in patch_chain_for_target(payload, target):
+            patch_path = path.parent / entry["file"]
+            if not patch_path.is_file() or digest(patch_path) != entry["sha256"]:
+                raise ValueError(f"pinned {name} Cua Driver patch chain hash mismatch")
     load_windows_snapshot(payload)
     verify_released_profile_assets()
     return payload
@@ -291,6 +300,9 @@ def extract_driver_source(manifest: dict, archive_path: Path, destination: Path)
     cargo_manifest = source_root / "libs" / "cua-driver" / "rust" / "Cargo.toml"
     if extracted_files == 0 or not cargo_manifest.is_file():
         raise ValueError("Cua Driver source archive is missing the pinned Rust workspace")
+    # Git may find an enclosing checkout when TMPDIR points into one. In
+    # that case git apply can silently skip every path outside its prefix.
+    run_source_git(source_root, "init", "--quiet", "--template=")
     return source_root
 
 
@@ -303,16 +315,18 @@ def run(command: list[str], *, merge_stderr: bool = True, encoding: str | None =
     )
 
 
+def run_source_git(source_root: Path, *arguments: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(source_root), *arguments],
+        check=True,
+        env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    )
+
+
 def apply_driver_patch(manifest: dict, source_root: Path) -> Path:
     patch = ROOT / "cua-driver" / manifest["driver"]["patch"]["file"]
-    subprocess.run(
-        ["git", "-C", str(source_root), "apply", "--check", str(patch)],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(source_root), "apply", str(patch)],
-        check=True,
-    )
+    run_source_git(source_root, "apply", "--check", str(patch))
+    run_source_git(source_root, "apply", str(patch))
     return patch
 
 
@@ -462,10 +476,9 @@ def provenance_record(
         "prepared_binary_sha256": binary_sha256,
         "build_origin": "repository_patch_built",
     }
-    if target == WINDOWS_TARGET:
-        chain = windows_patch_chain(manifest)
-        record["patch_order"] = [entry["file"] for entry in chain]
-        record["patch_chain"] = chain
+    chain = patch_chain_for_target(manifest, target)
+    record["patch_order"] = [entry["file"] for entry in chain]
+    record["patch_chain"] = chain
     return record
 
 
@@ -502,7 +515,10 @@ def reuse_verified(
         )
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
         return False
-    patch = ROOT / "cua-driver" / patch_chain_for_target(manifest, target)[-1]["file"]
+    patch = ROOT / "cua-driver" / (
+        manifest["driver"]["windows"]["patch"]["file"]
+        if target == WINDOWS_TARGET else manifest["driver"]["patch"]["file"]
+    )
     expected = provenance_record(
         manifest,
         target,
@@ -576,7 +592,7 @@ def prepare(
         provenance = provenance_record(
             manifest,
             target,
-            patch_sha256=digest(patches[-1]),
+            patch_sha256=digest(patches[-1] if target == WINDOWS_TARGET else patches[0]),
             binary_sha256=digest(output),
         )
         provenance_output = output.with_name(f"{output.name}.provenance.json")
@@ -589,9 +605,50 @@ def prepare(
     return output
 
 
+def test_macos_desktop_control(source_archive: Path | None = None) -> None:
+    """Test the pinned native code without starting an interactive driver."""
+    if sys.platform != "darwin":
+        raise ValueError("macOS desktop control tests require a macOS build host")
+    manifest = load_manifest()
+    source = manifest["driver"]["source"]
+    # A runner's TMPDIR can make the core tests' Unix socket paths exceed
+    # macOS's sockaddr_un limit. Keep the isolated test tree at a short path.
+    with tempfile.TemporaryDirectory(prefix="avt-", dir="/private/tmp") as temporary:
+        work = Path(temporary)
+        if shutil.disk_usage(work).free < 20 * 1024**3:
+            raise ValueError("the macOS desktop control test build needs at least 20 GiB free")
+        archive = source_archive or work / source["archive"]
+        if source_archive is None:
+            download(source["url"], archive)
+        root = extract_driver_source(manifest, archive, work / "source")
+        apply_driver_patches(manifest, root, "aarch64-apple-darwin")
+        for directory in ("home", "avibe", "tmp"):
+            (work / directory).mkdir()
+        subprocess.run(
+            ["cargo", "test", "--locked", "-p", "platform-macos", "-p", "cua-driver-core", "--lib"],
+            cwd=root / "libs/cua-driver/rust",
+            check=True,
+            env={
+                **os.environ,
+                "CARGO_TARGET_DIR": str(work / "target"),
+                "CARGO_INCREMENTAL": "0",
+                "CARGO_PROFILE_DEV_DEBUG": "0",
+                "CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP": "none",
+                "CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP": "none",
+                "MACOSX_DEPLOYMENT_TARGET": "13.0",
+                "CARGO_HOME": os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+                "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+                "HOME": str(work / "home"),
+                "AVIBE_HOME": str(work / "avibe"),
+                "TMPDIR": str(work / "tmp"),
+            },
+        )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-manifest", action="store_true")
+    parser.add_argument("--test-macos-desktop-control", action="store_true")
     parser.add_argument("--target", choices=TARGET_ARCH)
     parser.add_argument("--source-archive", type=Path)
     parser.add_argument("--output-dir", type=Path)
@@ -608,6 +665,9 @@ def main() -> None:
     parser.add_argument("--keep-arm64-linker-signature", action="store_true",
                         help="unsigned acceptance: verify the existing arm64 signature instead of re-signing")
     args = parser.parse_args()
+    if args.test_macos_desktop_control:
+        test_macos_desktop_control(args.source_archive)
+        return
     if args.check_manifest:
         load_manifest()
         if args.target is None:

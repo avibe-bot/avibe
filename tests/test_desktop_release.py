@@ -78,7 +78,7 @@ def driver_provenance_payload(target, prepared_binary_sha256):
         "prepared_binary_sha256": prepared_binary_sha256,
         "build_origin": "repository_patch_built",
     }
-    if target == "x86_64-pc-windows-msvc":
+    if "patch_chain" in pinned_driver:
         payload["patch_order"] = pinned_driver["patch_order"]
         payload["patch_chain"] = pinned_driver["patch_chain"]
     return payload
