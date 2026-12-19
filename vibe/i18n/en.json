@@ -1282,7 +1282,6 @@
         "desktopBrowserPageUnverified": "Avibe could not verify the current browser page.",
         "desktopInputFailed": "Desktop input may have been interrupted after it started. Observe what changed before deciding what to do.",
         "desktopModeDisabled": "The instance owner can enable full desktop control in Settings → Computer Use.",
-        "desktopOwnerRequired": "Full desktop control requires a Turn from the signed-in instance owner.",
         "desktopProtectedSurface": "Avibe cannot act on this protected window or page.",
         "desktopSecureInput": "Avibe pauses desktop input while secure typing is active.",
         "desktopTargetChanged": "The desktop target changed. Check the new observation before acting.",

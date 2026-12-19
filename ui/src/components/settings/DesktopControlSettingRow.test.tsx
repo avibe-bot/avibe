@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createInstance } from 'i18next';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -25,7 +25,7 @@ afterEach(() => {
   apiFetch.mockReset();
 });
 
-it('confirms before enabling full desktop control and explains all-display screenshots', async () => {
+it('enables directly and explains that screenshots go to the model provider', async () => {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/api/settings/computer-use/full-desktop' && !init?.method) {
       return answer({ supported: true, available: true, enabled: false });
@@ -38,21 +38,10 @@ it('confirms before enabling full desktop control and explains all-display scree
 
   await page('en');
   const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
-  expect(screen.getByText(/content across all your displays/)).toBeTruthy();
-  expect(screen.queryByText(/Experimental:.*all your displays/)).toBeNull();
-
+  expect(screen.getByText(/can see and control the whole desktop/)).toBeTruthy();
+  expect(screen.getByText(/Screenshots are sent to your model provider/)).toBeTruthy();
   fireEvent.click(toggle);
-  const dialog = await screen.findByRole('dialog');
-  expect(within(dialog).getByRole('heading', { name: 'Allow Agent to control the entire desktop?' })).toBeTruthy();
-  const disclosure = within(dialog).getByText(/screenshots are sent to your model provider/);
-  expect(disclosure.textContent).toContain('including when you are away from the computer');
-  expect(disclosure.textContent).toContain('Screen & System Audio Recording');
-  expect(disclosure.textContent).not.toContain('dragging');
-  expect(apiFetch.mock.calls.some(([path, init]) =>
-    path === '/api/settings/computer-use/full-desktop' && (init as RequestInit | undefined)?.method === 'PUT',
-  )).toBe(false);
-
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
   await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(
     '/api/settings/computer-use/full-desktop',
     expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
@@ -70,7 +59,7 @@ it('shows a load failure when the desktop setting cannot be read', async () => {
   expect(await screen.findByText(/Could not read the desktop control setting/)).toBeTruthy();
 });
 
-it('shows an enable failure inside the confirmation dialog', async () => {
+it('shows a permission failure beside the switch once and disables the switch', async () => {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/api/settings/computer-use/full-desktop' && !init?.method) {
       return answer({ supported: true, available: true, enabled: false });
@@ -83,25 +72,12 @@ it('shows an enable failure inside the confirmation dialog', async () => {
 
   await page('en');
   fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
-  const dialog = await screen.findByRole('dialog');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
-
-  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
-    'Screen Recording permission is missing.',
-  ));
+  expect((await screen.findByRole('alert')).textContent).toContain('Screen Recording permission is missing.');
   expect(screen.getAllByText(/Screen Recording permission is missing/)).toHaveLength(1);
-  expect((within(dialog).getByRole('button', { name: 'Enable' }) as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByRole('dialog')).toBeTruthy();
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' }) as HTMLButtonElement;
-  expect(toggle.disabled).toBe(true);
-  const row = toggle.closest('[data-testid="computer-use-full-desktop"]') as HTMLElement;
-  expect(within(row).getByRole('status').textContent).toContain(
-    'Screen Recording permission is missing.',
-  );
+  expect((screen.getByRole('switch') as HTMLButtonElement).disabled).toBe(true);
 });
 
-it('shows a rejected desktop control request once and clears it on reopen', async () => {
+it('shows a rejected request beside the switch and leaves the previous value intact', async () => {
   apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === '/api/settings/computer-use/full-desktop' && !init?.method) {
       return answer({ supported: true, available: true, enabled: false });
@@ -114,21 +90,10 @@ it('shows a rejected desktop control request once and clears it on reopen', asyn
 
   await page('en');
   fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
-  const dialog = await screen.findByRole('dialog');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
-
-  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
-    'The full desktop control request was invalid.',
-  ));
-  expect(screen.getAllByText(/The full desktop control request was invalid/)).toHaveLength(1);
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
-  expect(screen.queryByText(/The full desktop control request was invalid/)).toBeNull();
-  fireEvent.click(toggle);
-  expect(within(await screen.findByRole('dialog')).queryByRole('alert')).toBeNull();
-  expect(apiFetch.mock.calls.filter(([path, init]) =>
-    path === '/api/settings/computer-use/full-desktop' && (init as RequestInit | undefined)?.method === 'PUT',
-  )).toHaveLength(1);
+  expect((await screen.findByRole('alert')).textContent).toContain('The full desktop control request was invalid.');
+  const toggle = screen.getByRole('switch');
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  expect((toggle as HTMLButtonElement).disabled).toBe(false);
 });
 
 it.each([
@@ -147,14 +112,8 @@ it.each([
 
   await page('en');
   fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
-  const dialog = await screen.findByRole('dialog');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
-
-  await waitFor(() => expect(within(dialog).getByRole('alert').textContent).toContain(
-    'Only the instance owner can change full desktop control.',
-  ));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  expect((await screen.findByRole('switch', { name: 'Allow full desktop control' }) as HTMLButtonElement).disabled).toBe(true);
+  expect((await screen.findByRole('alert')).textContent).toContain('Only the instance owner can change full desktop control.');
+  expect((screen.getByRole('switch') as HTMLButtonElement).disabled).toBe(true);
 });
 
 it('keeps an enabled switch visible and explains missing screen recording permission', async () => {

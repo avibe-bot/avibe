@@ -136,16 +136,18 @@ Dock manually.
 ## Full desktop control on Mac
 
 The instance owner can turn on **Allow full desktop control** in
-**Settings → Computer Use**, including when signed in remotely. The Agent can
-use it on a Turn started by the signed-in owner in Avibe on Mac, on the web,
-or from the mobile app. Start a new Turn after enabling the switch.
-The Agent can then observe all displays
-(screenshots go to the current model), move the real pointer, click by screen
-position, and type or press keys in the verified focused window. Protected
-windows, including system permission and credential prompts, still require
-your input. Full desktop control does not support dragging. You can drag
+**Settings → Computer Use**, including from the owner's own remote login.
+While it is on, any active Turn can use it, including requests from another
+chat participant and scheduled runs. The Agent can observe all displays
+(screenshots go to the model provider), move the real pointer, click by screen
+position, and type or press keys in the verified focused window. System
+permission prompts, passwords and Vault approvals stay with the user.
+Avibe, Show and System Settings remain excluded where the driver cannot
+verify a safe surface. Full desktop control does not support dragging. You can drag
 manually, or the Agent can use window-scoped Computer Use when both ends are
 in one authorized window. You can turn full desktop control off at any time.
+The switch prevents accidental activation and unauthorized changes via Avibe's
+remote routes. It does not isolate agents that already run as the Mac user.
 
 ## Stop computer use
 

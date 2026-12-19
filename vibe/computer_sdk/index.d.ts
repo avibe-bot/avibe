@@ -206,7 +206,7 @@ export interface DesktopFrame {
 }
 
 export interface Computer {
-  /** Requires the Mac instance owner's Experimental desktop opt-in. */
+  /** Available to active Turns while the Mac instance's full desktop setting is on. */
   readonly desktop: {
     observe(): Promise<DesktopFrame>;
     /** Frames are single-use. On target change, inspect the new observation before deciding what to do. */

@@ -100,73 +100,29 @@ edit Dock preferences or use another input route to bypass this boundary.
 
 ## Whole desktop on Mac
 
-Use this mode to observe multiple displays, see what's blocking a target,
-click by screen position, or type in the focused window. Handle an app's own
-dialog only if it is an admitted target; ask the user to handle protected
-dialogs. Only a Turn from the signed-in instance Owner can use it, whether
-started in Avibe on the Mac, from the web, or from the mobile app. The owner
-must first turn on **Allow full desktop control** in **Settings → Computer Use**.
-Before the first desktop action,
-tell the user what you will do, that every display screenshot is sent to the
-model currently in use, and that the action may move the real pointer. Stop if
-the user says to stop. Never turn this mode on yourself, edit Avibe's
-configuration or policy files to widen it, or work around any refusal by
-another tool, another route, another window, or a retry.
+When the owner enables **Allow full desktop control** in **Settings → Computer
+Use**, any active Turn on the instance can observe the displays, click by
+screen position, and type into the verified focused window. The switch is the
+owner's to change. The Agent must never turn it on itself or work around a refusal.
 
 ```js
 const frame = await computer.desktop.observe();
-// Read the coordinates from the relevant display image, then use its ID.
 const point = { display_id: frame.displays[0].id, x: 120, y: 80 };
 await computer.desktop.input(frame.frame_id, { kind: "click", point });
 ```
 
-Each display has its own filtered image and pixel origin at the upper left.
-An excluded window can still block the window behind it; do not act through
-the excluded window's bounds. Supported actions are `click`, `double_click`,
-`right_click`, `move`, `key`, `hotkey`, and `type`. Keyboard input targets the
-verified focused window. A frame is single-use. On a target change, inspect
-the new frame before deciding what to do. An `unverifiable` result may include an interrupted action;
-check what changed in the app before taking another action.
-
-CLI alternatives are `vibe computer observe desktop --json` and
+Use pixels from the matching display image. Use a fresh frame for each action;
+if the target changes, observe again before deciding whether to continue.
+The CLI equivalents are `vibe computer observe desktop --json` and
 `vibe computer desktop-input --args-json '{"frame_id":"FRAME_FROM_OBSERVATION","action":{"kind":"click","point":{"display_id":1,"x":120,"y":80}}}' --json`.
-Pass `--output` with a new directory to save one image per display.
 
-Browser input must land in the verified webpage, outside browser controls
-such as the address bar and tab strip. If Avibe cannot read the current page
-URL, the browser window is unverified and input is refused. Avibe's own windows,
-Vault and approval surfaces, System Settings, login windows, system consent
-dialogs, SecurityAgent, and password or secure-input surfaces are protected.
-Avibe does not send input to them. Tell the user what needs their attention and
-wait for them to handle it.
-
-macOS desktop refusals are terminal for that action:
-
-- `desktop_owner_required`: only a Turn started by the signed-in instance Owner
-  can use full desktop control. Do not switch routes to get around the refusal.
-- `desktop_mode_disabled`: the owner must enable full desktop control in
-  **Settings → Computer Use**.
-- `desktop_scene_unavailable`: Avibe cannot read the desktop scene or its
-  existing permissions. Tell the user and stop.
-- `desktop_protected_surface`: the target is an Avibe, Vault, approval,
-  settings, login, credential, or other protected surface. Tell the user and
-  stop.
-- `system_consent_required`: the user must handle the system permission
-  prompt. Do not click it or try another input route.
-- `desktop_secure_input`: secure typing is active. Wait for the user to finish
-  and then observe again.
-- `desktop_browser_page_unverified`: Avibe cannot verify the browser's current
-  page URL. Do not use pixel clicks or another window to bypass it.
-- `desktop_drag_unsupported`: full desktop control does not support dragging.
-  Dragging holds the real mouse button down between safety checks. An
-  interruption could leave it down, and a cleanup event outside those
-  checks could reach the wrong window. Ask the user to drag manually, or use
-  `win.drag` if both ends are in one authorized window. Desktop dragging can
-  return only when the full gesture requires no unguarded cleanup event.
-- `desktop_target_changed` or `desktop_target_unverified`: stop, observe again,
-  and tell the user before deciding whether to continue.
-- `desktop_audit_unavailable` or `desktop_input_failed`: stop and report the
-  refusal; do not retry blindly.
+- `desktop_mode_disabled`: ask the instance owner to enable the switch.
+- `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS permissions.
+- `desktop_protected_surface`, `system_consent_required`, or `desktop_secure_input`:
+  leave the protected surface to the user, including passwords, macOS permission
+  prompts, and Vault approvals.
+- `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
+  points are in one authorized window.
 
 ## SDK cheat-sheet
 

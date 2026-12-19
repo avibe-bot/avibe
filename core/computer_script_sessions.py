@@ -13,7 +13,6 @@ import secrets
 from typing import TYPE_CHECKING, Any, Callable
 
 from core.computer_cli import COMPUTER_SHARED_TOOLS
-from core.computer_desktop import DESKTOP_TOOLS, desktop_caller_verified
 
 if TYPE_CHECKING:
     from core.session_turns import SessionTurnManager, Turn
@@ -42,7 +41,6 @@ class _ScriptBinding:
     deadline: float
     timeout_handle: asyncio.TimerHandle
     turn_done_callback: Any
-    desktop_owner: bool = False
     invalid_code: str | None = None
     cleanup_handle: asyncio.TimerHandle | None = None
 
@@ -64,9 +62,7 @@ class ComputerScriptSessionManager:
         if listener not in self._invalidation_listeners:
             self._invalidation_listeners.append(listener)
 
-    def open(
-        self, caller_session_id: str, timeout_seconds: float, *, desktop_credential: str | None = None,
-    ) -> dict[str, Any]:
+    def open(self, caller_session_id: str, timeout_seconds: float) -> dict[str, Any]:
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
@@ -83,7 +79,6 @@ class ComputerScriptSessionManager:
         )
         if admission is None:
             raise ComputerScriptSessionError(admission_error)
-        desktop_owner = self._desktop_scope(admission, desktop_credential)
 
         loop = asyncio.get_running_loop()
         token = secrets.token_urlsafe(32)
@@ -105,7 +100,6 @@ class ComputerScriptSessionManager:
             deadline=loop.time() + float(timeout_seconds),
             timeout_handle=timeout_handle,
             turn_done_callback=turn_done,
-            desktop_owner=desktop_owner,
         )
         self._bindings[token] = binding
         admission.turn.task.add_done_callback(turn_done)
@@ -115,19 +109,7 @@ class ComputerScriptSessionManager:
             "timeout_ms": int(float(timeout_seconds) * 1000),
         }
 
-    @staticmethod
-    def _desktop_scope(admission, credential: str | None) -> bool:
-        if not admission.desktop_owner:
-            return False
-        if not desktop_caller_verified(admission, credential):
-            raise ComputerScriptSessionError("desktop_owner_required", status_code=403)
-        return True
-
-    def desktop_kernel_scope(self, token: str) -> str | None:
-        binding = self._bindings[token]
-        return binding.turn.desktop_token if binding.desktop_owner else None
-
-    def check_caller(self, caller_session_id: str, *, desktop_credential: str | None = None) -> str:
+    def check_caller(self, caller_session_id: str) -> str:
         """Return the caller's Session when it has a live active Turn."""
 
         admission, admission_error = self._turn_manager.begin_computer_use_request(
@@ -135,7 +117,6 @@ class ComputerScriptSessionManager:
         )
         if admission is None:
             raise ComputerScriptSessionError(admission_error)
-        self._desktop_scope(admission, desktop_credential)
         return admission.session_id
 
     def admit(self, token: str) -> _ScriptBinding:
@@ -160,9 +141,6 @@ class ComputerScriptSessionManager:
         ):
             self._invalidate(token, "script_turn_ended")
             raise ComputerScriptSessionError("script_turn_ended")
-        # A connection outlives individual actions; a lower-authority steer
-        # or remote revocation must take effect on the next dispatch.
-        binding.desktop_owner = binding.desktop_owner and admission.desktop_owner
         return binding
 
     def prepare_tool_request(
@@ -170,33 +148,19 @@ class ComputerScriptSessionManager:
         token: str,
         tool: str,
         arguments: dict[str, Any],
-    ) -> tuple[str, dict[str, Any], Callable[[], bool] | None]:
+    ) -> tuple[str, dict[str, Any]]:
         binding = self.admit(token)
         if tool not in _SCRIPT_TOOLS:
             raise ComputerScriptSessionError(
                 "invalid_computer_script_tool",
                 status_code=400,
             )
-        if tool in DESKTOP_TOOLS and not binding.desktop_owner:
-            raise ComputerScriptSessionError("desktop_owner_required")
         if "session" in arguments:
             raise ComputerScriptSessionError(
                 "session_argument_forbidden",
                 status_code=400,
             )
-
-        def desktop_authorized() -> bool:
-            try:
-                current = self.admit(token)
-            except ComputerScriptSessionError:
-                return False
-            return current is binding and current.desktop_owner
-
-        return (
-            binding.session_id,
-            {**arguments, "session": binding.session_id},
-            desktop_authorized if tool in DESKTOP_TOOLS else None,
-        )
+        return binding.session_id, {**arguments, "session": binding.session_id}
 
     def close(self, token: str) -> bool:
         binding = self._bindings.pop(token, None)

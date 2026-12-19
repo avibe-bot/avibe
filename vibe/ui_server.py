@@ -5887,7 +5887,7 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
         from vibe import api
 
         authority = getattr(g, "authorization_context", None)
-        if not authority or not authority.is_instance_owner:
+        if not authority or not authority.can_change_desktop_control:
             return jsonify({"ok": False, "code": "not_owner"}), 403
         availability = await _desktop_control_setting_availability()
         try:
@@ -14685,17 +14685,8 @@ async def sessions_messages_create(session_id: str):
                     allow_retained_input=allow_retained_input,
                 )
             else:
-                from core.computer_desktop import DESKTOP_INPUT_AUTHORITY, web_desktop_input_authority
-
-                desktop_authority = web_desktop_input_authority(
-                    getattr(g, "authorization_context", None),
-                    getattr(g, "remote_session_identity", None),
-                    workbench_author_id,
-                    direct_local_browser=_is_direct_loopback_browser_request(),
-                )
                 row = admit_input(
                     conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
-                    admission_context={DESKTOP_INPUT_AUTHORITY: desktop_authority} if desktop_authority else None,
                 ).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])

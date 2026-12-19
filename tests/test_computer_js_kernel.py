@@ -50,9 +50,8 @@ class _Driver:
         self.image: bytes | None = None
         self.delay = 0.0
 
-    async def call_tool(self, name: str, arguments: dict, *, handle_descriptor=None, desktop_authorized=None) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, handle_descriptor=None) -> dict:
         del handle_descriptor
-        del desktop_authorized
         self.calls.append((name, arguments))
         await asyncio.sleep(self.delay)
         payload = {"apps": [{"pid": 41, "bundle_id": "com.apple.mail", "name": "Mail"}]}
@@ -83,15 +82,10 @@ class _Harness:
         )
         return task
 
-    async def js(
-        self, code: str, timeout_ms: int = 5000, *, desktop_credential: str | None = None,
-    ) -> dict[str, Any]:
-        from core.computer_desktop import DESKTOP_TOKEN_HEADER
-
+    async def js(self, code: str, timeout_ms: int = 5000) -> dict[str, Any]:
         response = await self.client.post(
             "/internal/computer-js/eval",
             json={"caller_session_id": SESSION, "code": code, "timeout_ms": timeout_ms},
-            headers={DESKTOP_TOKEN_HEADER: desktop_credential} if desktop_credential else None,
         )
         return response.json()
 
@@ -115,21 +109,16 @@ class _Harness:
 
 
 @pytest.mark.asyncio
-async def test_desktop_owner_js_uses_fresh_state_and_requires_the_live_turn_credential(monkeypatch):
+async def test_desktop_sdk_keeps_js_state_across_turns():
     async with _harness() as harness:
-        previous = await harness.js("globalThis.previous = 'ordinary turn'; 1")
+        previous = await harness.js("globalThis.previous = 'kept'; previous")
         assert previous["ok"] is True
-        monkeypatch.setattr(
-            session_turns.SessionTurnManager, "_desktop_turn_owner", lambda *_: True,
-        )
+        process = harness.kernel_process()
         harness.start_turn("turn-2")
-        turn = harness.controller.session_turns.in_flight[SESSION]
-        turn.desktop_token = "authorized-test-token"
-        assert (await harness.js("1"))["error"]["code"] == "desktop_owner_required"
-        assert (await harness.reset())["error"]["code"] == "desktop_owner_required"
-        admitted = await harness.js("typeof globalThis.previous", desktop_credential=turn.desktop_token)
-        assert admitted["ok"] is True and admitted["kernel_fresh"] is True
-        assert admitted["result"] == "undefined"
+        admitted = await harness.js("await computer.desktop.observe(); previous")
+        assert admitted["ok"] is True and admitted["result"] == "kept"
+        assert harness.kernel_process() is process
+        assert harness.driver.calls[-1] == ("get_avibe_desktop_state", {"session": SESSION})
 
 
 @asynccontextmanager

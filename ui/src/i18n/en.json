@@ -1009,10 +1009,7 @@
       "subtitle": "Let Avibe agents see and operate this Mac. Follow the steps in order; each one is marked done as soon as macOS reports it.",
       "desktopControl": {
         "title": "Allow full desktop control",
-        "description": "When this is on, the Agent can see content across all your displays (screenshots are sent to your model provider). It can click by screen position, type in the focused window and move your real pointer, including when you are away from the computer. It blocks recognized Avibe, Vault, Show and System Settings surfaces and macOS permission and password prompts, and stops while secure input is active. It may not recognize every protected surface. It needs the macOS Accessibility and Screen & System Audio Recording permissions. You can turn it off here at any time.",
-        "confirmTitle": "Allow Agent to control the entire desktop?",
-        "confirmDescription": "When this is on, the Agent can see content across all your displays (screenshots are sent to your model provider). It can click by screen position, type in the focused window and move your real pointer, including when you are away from the computer. It blocks recognized Avibe, Vault, Show and System Settings surfaces and macOS permission and password prompts, and stops while secure input is active. It may not recognize every protected surface. It needs the macOS Accessibility and Screen & System Audio Recording permissions. You can turn it off here at any time.",
-        "confirmAction": "Enable",
+        "description": "When on, the Agent can see and control the whole desktop, not just one window. Screenshots are sent to your model provider.",
         "saveFailed": "Could not save the full desktop control setting. Try again.",
         "loadFailed": "Could not read the desktop control setting. Try again.",
         "ownerOnly": "Only the instance owner can change full desktop control.",

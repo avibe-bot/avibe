@@ -334,9 +334,8 @@ def test_public_js_rollback_refuses_windows_prior_enabled_state(monkeypatch):
     async def scenario():
         monkeypatch.setattr(kernels, "os", SimpleNamespace(name="nt"))
         sessions = SimpleNamespace(
-            open=lambda *_, desktop_credential: {"session_id": "prior-enabled", "connection_token": "test-only"},
+            open=lambda *_: {"session_id": "prior-enabled", "connection_token": "test-only"},
             close=lambda *_: None,
-            desktop_kernel_scope=lambda _: None,
         )
         manager = kernels.ComputerJsKernelManager(
             sessions,
@@ -577,10 +576,8 @@ def test_windows_real_kernel_pipe_timeout_and_tree_cleanup(ending, monkeypatch):
         # Admission itself has full Controller tests elsewhere; here it issues
         # no real desktop token and the JS performs no Computer calls.
         sessions = SimpleNamespace(
-            open=lambda *_, desktop_credential: {"session_id": "native-kernel", "connection_token": "test-only"},
-            close=lambda *_: None,
-            check_caller=lambda *_, desktop_credential: "native-kernel",
-            desktop_kernel_scope=lambda _: None,
+            open=lambda *_: {"session_id": "native-kernel", "connection_token": "test-only"},
+            close=lambda *_: None, check_caller=lambda *_: "native-kernel",
         )
         manager = ComputerJsKernelManager(
             sessions, node_resolver=lambda: Path(node),

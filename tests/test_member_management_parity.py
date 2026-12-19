@@ -58,7 +58,7 @@ def management_http(tmp_path, monkeypatch):
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconciled)
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
 
-    def connect(role="member", *, organization_role="member", authenticated=True):
+    def connect(role="member", *, organization_role="member", access_source=None, authenticated=True):
         client = ui_server.app.test_client()
         if authenticated:
             client.set_cookie(
@@ -68,7 +68,7 @@ def management_http(tmp_path, monkeypatch):
                     f"{role}@example.com",
                     role,
                     role=role,
-                    access_source="owner" if role == "owner" else "organization_group",
+                    access_source=access_source or ("owner" if role == "owner" else "organization_group"),
                     organization_id="org-1",
                     organization_member_id=f"membership-{role}",
                     organization_role=organization_role,
@@ -281,10 +281,16 @@ def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
 
 
 @pytest.mark.parametrize(
-    ("role", "csrf", "expected"),
-    [("owner", True, 200), ("owner", False, 403), ("member", True, 403), ("viewer", True, 403)],
+    ("role", "access_source", "csrf", "expected"),
+    [
+        ("owner", "owner", True, 200),
+        ("owner", "owner", False, 403),
+        ("owner", "organization_group", True, 403),
+        ("member", "organization_group", True, 403),
+        ("viewer", "organization_group", True, 403),
+    ],
 )
-def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeypatch, role, csrf, expected):
+def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeypatch, role, access_source, csrf, expected):
     writes = []
 
     def save(payload, *, user_context, desktop_control_choice):
@@ -300,9 +306,12 @@ def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeyp
         ui_server, "_desktop_control_setting_availability",
         lambda: asyncio.sleep(0, result={"supported": True, "available": True, "reason": None}),
     )
-    response = management_http(role)(
-        "PUT", "/api/settings/computer-use/full-desktop", payload={"enabled": True}, csrf=csrf,
-    )
+    request = management_http(role, access_source=access_source)
+    route = "/api/settings/computer-use/full-desktop"
+    if role == "owner" and access_source != "owner":
+        status = request("GET", route)
+        assert status.status_code == 403 and status.get_json()["code"] == "not_owner"
+    response = request("PUT", route, payload={"enabled": True}, csrf=csrf)
     assert response.status_code == expected
     assert writes == ([{"runtime": {"computer_use_desktop_enabled": True}}] if expected == 200 else [])
 

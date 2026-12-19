@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import json
 import os
 from typing import Any, Mapping, Optional
@@ -24,8 +24,6 @@ AVIBE_CALLER_MESSAGE_ID_ENV = "AVIBE_CALLER_MESSAGE_ID"
 AVIBE_CALLER_WORKSPACE_ID_ENV = "AVIBE_CALLER_WORKSPACE_ID"
 AVIBE_CALLER_REMOTE_ENV = "AVIBE_CALLER_REMOTE"
 AVIBE_CALLER_RESOURCE_CONTEXT_ENV = "AVIBE_CALLER_RESOURCE_CONTEXT"
-# Live Computer Use credential, never part of forwarded caller provenance.
-AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV = "AVIBE_COMPUTER_USE_DESKTOP_TOKEN"
 
 CALLER_CONTEXT_ENV_NAMES = frozenset(
     {
@@ -88,7 +86,6 @@ class CallerContext:
     workspace_id: Optional[str] = None
     is_remote: bool = False
     resource_user_context: Optional[Mapping[str, Any]] = None
-    computer_use_desktop_token: Optional[str] = field(default=None, repr=False)
 
     def session_stable(self) -> "CallerContext":
         """This context minus every origin field that changes from turn to turn.
@@ -125,8 +122,6 @@ class CallerContext:
 
         A DM is the case where nothing is lost: its session key is
         ``<platform>::user::<id>``, so the person is carried by the scope itself.
-        A full-desktop token remains so an enabled Owner Turn gets its own
-        backend environment. No token is issued when the feature is off.
         """
 
         if not any((self.user_id, self.message_id, self.turn_id, self.run_id, self.source)):
@@ -135,8 +130,6 @@ class CallerContext:
 
     def to_env(self) -> dict[str, str]:
         env = {AVIBE_SESSION_ID_ENV: self.session_id}
-        if self.computer_use_desktop_token:
-            env[AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV] = self.computer_use_desktop_token
         if self.run_id:
             env[AVIBE_RUN_ID_ENV] = self.run_id
         if self.source:
@@ -286,7 +279,7 @@ def environment_without_caller_context(env: Optional[Mapping[str, str]] = None) 
     source = os.environ if env is None else env
     return {
         key: value for key, value in source.items()
-        if key not in CALLER_CONTEXT_ENV_NAMES and key != AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV
+        if key not in CALLER_CONTEXT_ENV_NAMES
     }
 
 
@@ -570,7 +563,6 @@ def caller_context_from_platform_payload(
         workspace_id=workspace_id,
         is_remote=is_remote,
         resource_user_context=resource_user_context,
-        computer_use_desktop_token=getattr(message, "computer_use_desktop_token", None),
     )
 
 

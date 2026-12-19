@@ -538,7 +538,6 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
         )
     )
     macos_codes = {
-        "desktop_owner_required",
         "desktop_mode_disabled",
         "desktop_scene_unavailable",
         "desktop_protected_surface",
@@ -559,7 +558,6 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     }
 
     for code in macos_codes:
-        assert f"`{code}`" in skill
         assert code in macos_driver or code in service_sources
         assert code in _COMPUTER_ERROR_I18N_KEYS
     for code in windows_codes:
@@ -567,6 +565,9 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
         assert code in windows_driver
         assert code in _COMPUTER_ERROR_I18N_KEYS
 
+    for code in ("desktop_mode_disabled", "desktop_scene_unavailable", "desktop_protected_surface",
+                 "system_consent_required", "desktop_secure_input", "desktop_drag_unsupported"):
+        assert f"`{code}`" in skill
     assert macos_codes.isdisjoint(windows_codes)
     assert "desktop_unavailable" not in macos_driver
     assert "desktop_scene_unavailable" not in windows_driver

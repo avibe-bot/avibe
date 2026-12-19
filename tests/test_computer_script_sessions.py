@@ -35,103 +35,6 @@ def _context(turn_id: str) -> MessageContext:
     )
 
 
-@pytest.mark.asyncio
-async def test_desktop_admission_does_not_let_a_member_steer_reuse_an_owner_script():
-    from core.computer_desktop import DESKTOP_INPUT_AUTHORITY, DESKTOP_OBSERVE, DESKTOP_TOKEN_HEADER
-    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-    from storage import message_deliveries as deliveries, workbench_sessions_service
-    from storage.db import get_cached_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-
-    ensure_sqlite_state()
-    engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        session_id = workbench_sessions_service.create_session(conn, scope_id=None, agent_backend="codex")["id"]
-
-        def reserve(author, authority):
-            return admit_input(
-                conn,
-                InputEnvelope(session_id, None, InputSender("user", author), "user",
-                              InputProvenance("web_composer"), text="Observe the fixture"),
-                delivery_id=deliveries.new_delivery_id(), admission_context=authority,
-            ).delivery
-
-        owner = reserve("local", {DESKTOP_INPUT_AUTHORITY: {"author_id": "local"}})
-        member = reserve("remote:member", None)
-        deliveries.claim_start_batch(conn, turn_id="turn-1", session_id=session_id, backend="codex",
-                                     deliveries=[owner], dispatch_text="Observe the fixture")
-
-    calls = []
-    dispatch_lock = asyncio.Lock()
-    queued = asyncio.Queue()
-
-    async def fake_driver(tool, args, *, desktop_authorized=None, **kwargs):
-        if desktop_authorized is not None and dispatch_lock.locked():
-            await queued.put(tool)
-        async with dispatch_lock:
-            if desktop_authorized is None or not desktop_authorized():
-                return _structured({"code": "desktop_owner_required", "dispatched": False}, is_error=True)
-            calls.append(tool)
-            return _structured({"ok": True})
-
-    controller = SimpleNamespace(
-        controller_id="controller-test",
-        computer_use_server=SimpleNamespace(call_tool=fake_driver),
-        _session_id_from_context=lambda context: context.platform_specific["agent_session_id"],
-    )
-    manager = controller.session_turns = session_turns.SessionTurnManager(controller)
-    task = asyncio.create_task(asyncio.sleep(60))
-    manager.in_flight[session_id] = session_turns.Turn(
-        task=task, context=MessageContext("local", session_id, platform="avibe",
-                                          platform_specific={"agent_session_id": session_id}),
-        logical_turn_id="turn-1", delivery_id=owner["id"], desktop_token="authorized-test-token",
-    )
-    app = internal_server.create_app(controller)
-    transport = httpx.ASGITransport(app=app)
-    headers = {DESKTOP_TOKEN_HEADER: "authorized-test-token"}
-    try:
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            cli_payload = {"caller_session_id": session_id, "tool": DESKTOP_OBSERVE, "arguments": {}}
-            opened_payload = {"caller_session_id": session_id, "timeout_seconds": 30}
-            assert not (await client.post("/internal/computer-use", json=cli_payload)).json()["ok"]
-            for path, payload in (
-                ("/internal/computer-script/open", opened_payload),
-                ("/internal/computer-js/eval", {"caller_session_id": session_id, "code": "1", "timeout_ms": 100}),
-                ("/internal/computer-js/reset", {"caller_session_id": session_id}),
-            ):
-                response = await client.post(path, json=payload)
-                assert not response.json()["ok"], path
-            assert (await client.post("/internal/computer-use", json=cli_payload, headers=headers)).json()["ok"]
-            opened = (await client.post("/internal/computer-script/open", json=opened_payload, headers=headers)).json()
-            token = opened["connection_token"]
-            request = {"connection_token": token, "tool": DESKTOP_OBSERVE, "arguments": {}, "descriptor": None}
-            assert (await client.post("/internal/computer-script/request", json=request)).json()["ok"]
-            async with dispatch_lock:
-                pending = [
-                    asyncio.create_task(client.post("/internal/computer-use", json=cli_payload, headers=headers)),
-                    asyncio.create_task(client.post("/internal/computer-script/request", json=request)),
-                ]
-                for _ in pending:
-                    assert await asyncio.wait_for(queued.get(), 2) == DESKTOP_OBSERVE
-                with engine.begin() as conn:
-                    assert deliveries.open_steer_attempt(
-                        conn, member["id"], expected_version=member["version"], turn_id="turn-1",
-                        attempt_id=deliveries.new_attempt_id(), expected_native_turn_id="native-turn-1",
-                    )
-            for response in await asyncio.gather(*pending):
-                assert response.json()["result"]["structuredContent"] == {
-                    "code": "desktop_owner_required", "dispatched": False,
-                }
-            assert not (await client.post("/internal/computer-use", json=cli_payload, headers=headers)).json()["ok"]
-            refused = (await client.post("/internal/computer-script/request", json=request)).json()
-            assert refused["error"] == "desktop_owner_required" and refused["dispatched"] is False
-            assert calls == [DESKTOP_OBSERVE, DESKTOP_OBSERVE]
-    finally:
-        controller.computer_script_sessions.close_all()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-
-
 def test_script_manager_binds_to_the_exact_turn_and_retains_terminal_code() -> None:
     async def exercise() -> tuple[str, str]:
         controller = SimpleNamespace(
@@ -300,13 +203,12 @@ def test_script_manager_enforces_one_total_deadline() -> None:
 
 def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_binding() -> None:
     from core.computer_cli import COMPUTER_CLI_TOOLS, COMPUTER_SHARED_TOOLS
-    from core.computer_desktop import DESKTOP_TOOLS
 
     cli_only = set(COMPUTER_CLI_TOOLS.values()) - set(COMPUTER_SHARED_TOOLS.values())
     assert {"get_session_state", "set_agent_cursor_theme"} <= cli_only
     assert "set_agent_cursor_enabled" not in cli_only
 
-    async def exercise() -> tuple[str, str, str, bool]:
+    async def exercise() -> tuple[str, str, str]:
         controller = SimpleNamespace(
             _session_id_from_context=lambda context: context.platform_specific[
                 "agent_session_id"
@@ -326,12 +228,8 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
                 with pytest.raises(ComputerScriptSessionError) as refusal:
                     manager.prepare_tool_request(token, tool, {})
                 assert refusal.value.code == "invalid_computer_script_tool", tool
-            for tool in sorted(DESKTOP_TOOLS):
-                with pytest.raises(ComputerScriptSessionError) as refusal:
-                    manager.prepare_tool_request(token, tool, {})
-                assert refusal.value.code == "desktop_owner_required", tool
             assert manager.prepare_tool_request(token, "list_apps", {}) == (
-                "ses-script", {"session": "ses-script"}, None,
+                "ses-script", {"session": "ses-script"},
             )
             try:
                 manager.prepare_tool_request(token, "start_session", {})
@@ -345,7 +243,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
                 )
             except ComputerScriptSessionError as exc:
                 session_code = exc.code
-            prepared_session, prepared_arguments, desktop_owner = manager.prepare_tool_request(
+            prepared_session, prepared_arguments = manager.prepare_tool_request(
                 token,
                 "double_click",
                 {
@@ -356,7 +254,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
             )
             return tool_code, session_code, (
                 f"{prepared_session}:{prepared_arguments['element_token']}"
-            ), desktop_owner
+            )
         finally:
             manager.close_all()
             task.cancel()
@@ -369,17 +267,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
         "invalid_computer_script_tool",
         "session_argument_forbidden",
         "ses-script:el-1",
-        None,
     )
-
-
-def test_desktop_script_tools_are_handle_free_but_still_pass_owner_admission() -> None:
-    from core.computer_script_handles import bind_handle_to_request, script_tool_requires_handle
-    from core.computer_desktop import DESKTOP_TOOLS
-
-    for tool in DESKTOP_TOOLS:
-        assert script_tool_requires_handle(tool) is False
-        bind_handle_to_request(None, tool, {})
 
 
 def test_script_request_body_is_bounded_before_admission(
@@ -451,10 +339,8 @@ def test_script_routes_reject_an_old_turn_before_reaching_computer_server() -> N
                 name: str,
                 arguments: dict,
                 *,
-                desktop_authorized=None,
                 handle_descriptor=None,
             ) -> dict:
-                del desktop_authorized
                 calls.append((name, arguments, handle_descriptor))
                 return _structured({"windows": []})
 

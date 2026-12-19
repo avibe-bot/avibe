@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import { Monitor } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { TranslationKey } from '@/i18n/types';
 import { apiFetch } from '@/lib/apiFetch';
 import { SettingsPanel, ToggleSwitch } from './SettingsPrimitives';
@@ -64,7 +63,6 @@ export function DesktopControlSettingRow() {
   const [saving, setSaving] = useState(false);
   const [errorKey, setErrorKey] = useState<TranslationKey | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
   const savingRef = useRef(false);
 
   useEffect(() => {
@@ -103,8 +101,8 @@ export function DesktopControlSettingRow() {
     return () => controller.abort();
   }, []);
 
-  async function save(nextEnabled: boolean): Promise<boolean> {
-    if (!setting || savingRef.current) return false;
+  async function save(nextEnabled: boolean): Promise<void> {
+    if (!setting || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setErrorKey(null);
@@ -145,22 +143,15 @@ export function DesktopControlSettingRow() {
           messageKey = 'settings.computerUse.desktopControl.saveFailed';
         }
         setErrorKey(messageKey);
-        return false;
+        return;
       }
       setSetting(parseDesktopControlSetting(await response.json()));
-      return true;
     } catch {
       setErrorKey('settings.computerUse.desktopControl.saveFailed');
-      return false;
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
-  }
-
-  function changeConfirmation(open: boolean) {
-    setErrorKey(null);
-    setConfirmOpen(open);
   }
 
   if (setting && !setting.supported) return null;
@@ -189,35 +180,15 @@ export function DesktopControlSettingRow() {
             <span role="status" className="text-[12px] leading-relaxed text-muted">{t(availabilityKey)}</span>
           )}
           {loadFailed && <span role="alert" className="text-[12px] text-destructive">{t('settings.computerUse.desktopControl.loadFailed')}</span>}
-          {!confirmOpen && errorKey && <span role="alert" className="text-[12px] text-destructive">{t(errorKey)}</span>}
+          {errorKey && <span role="alert" className="text-[12px] text-destructive">{t(errorKey)}</span>}
         </span>
         <ToggleSwitch
           enabled={enabled}
           disabled={toggleDisabled}
           label={t('settings.computerUse.desktopControl.title')}
-          onClick={() => {
-            const nextEnabled = !enabled;
-            if (nextEnabled) changeConfirmation(true);
-            else void save(false);
-          }}
+          onClick={() => { void save(!enabled); }}
         />
       </div>
-      <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={changeConfirmation}
-        title={t('settings.computerUse.desktopControl.confirmTitle')}
-        description={t('settings.computerUse.desktopControl.confirmDescription')}
-        confirmLabel={t('settings.computerUse.desktopControl.confirmAction')}
-        confirmDisabled={toggleDisabled}
-        children={errorKey ? (
-          <p role="alert" className="text-[12px] text-destructive">
-            {t(errorKey)}
-          </p>
-        ) : null}
-        onConfirm={async () => {
-          if (await save(true)) changeConfirmation(false);
-        }}
-      />
     </SettingsPanel>
   );
 }
