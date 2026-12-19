@@ -118,14 +118,14 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
         row = scope_settings.c
         settings = case((func.json_valid(row.settings_json), row.settings_json))
         keys = [key for key in _ROOM_KEYS if not key.startswith("avibe::") or rooms_enabled(conn)]
-        candidates = conn.execute(select(row.scope_id, row.settings_json).where(
+        with conn.execute(select(row.scope_id, row.settings_json).where(
             or_(*(row.scope_id.op("GLOB")(key) for key in keys)),
             row.enabled == 1,
             or_(row.agent_name.is_(None), row.agent_name == ""),
             or_(func.json_extract(settings, "$.routing.bot_handle") == handle,
                 func.json_extract(settings, "$.routing.bot_handles[0]") == handle),
-        ))
-        return any(room_handles(r.scope_id, json.loads(r.settings_json)) == [handle] for r in candidates)
+        )) as candidates:
+            return any(room_handles(r.scope_id, json.loads(r.settings_json)) == [handle] for r in candidates)
 
 
 def room_message_id(seq: int = 0) -> str:
