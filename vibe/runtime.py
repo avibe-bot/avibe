@@ -1688,7 +1688,35 @@ def _owned_python_options(argv, env):
     return {'executable': str(base), 'env': {**(os.environ if env is None else env), '__PYVENV_LAUNCHER__': str(python)}}
 
 
+def _reset_resident_temp(child_env: dict[str, str]) -> None:
+    """A caller's scratch directory can disappear while the daemon is still running."""
+    windows = sys.platform == "win32"
+    names = [key for key in child_env if (key.upper() if windows else key) in ("TMPDIR", "TMP", "TEMP")]
+    if not names:
+        return
+    for name in names:
+        del child_env[name]
+    # Let the child use its platform fallback, preferring the private user
+    # directory where available. tempfile.gettempdir() caches the caller's choice.
+    if sys.platform == "darwin":
+        try:
+            temp = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR
+        except (OSError, ValueError):
+            return
+        if temp:
+            child_env["TMPDIR"] = temp
+    elif windows:
+        # Node otherwise falls back to the system-wide Windows Temp directory.
+        local = child_env.get("LOCALAPPDATA")
+        if local:
+            user_temp = Path(local) / "Temp"
+            if user_temp.is_absolute() and user_temp.is_dir():
+                child_env["TEMP"] = child_env["TMP"] = str(user_temp)
+
+
 def _spawn_runtime_log_sink(path: Path) -> subprocess.Popen:
+    env = os.environ.copy()
+    _reset_resident_temp(env)
     return subprocess.Popen(
         [
             sys.executable,
@@ -1705,7 +1733,7 @@ def _spawn_runtime_log_sink(path: Path) -> subprocess.Popen:
         stderr=subprocess.DEVNULL,
         cwd=str(get_working_dir()),
         close_fds=True,
-        **_owned_python_options([sys.executable], None),
+        **_owned_python_options([sys.executable], env),
         **isolated_subprocess_kwargs(console=False),
     )
 
@@ -1748,6 +1776,7 @@ def independent_process_env(
     from core.watch_protocol import WATCH_CYCLE_ENV_NAMES
 
     child_env = environment_without_caller_context(env)
+    _reset_resident_temp(child_env)
     for name in WATCH_CYCLE_ENV_NAMES:
         child_env.pop(name, None)
     return child_env

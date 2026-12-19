@@ -71,11 +71,14 @@ def test_background_spawn_and_all_its_helpers_are_windowless_without_desktop_mar
         return child
 
     monkeypatch.setattr(runtime.subprocess, "Popen", popen)
-    child = runtime._spawn_owned_process([str(python), '-m', 'fixture'], "stdout.log", "stderr.log", {})
+    scratch = str(tmp_path / "install")
+    monkeypatch.setenv("TMPDIR", scratch)
+    child = runtime._spawn_owned_process([str(python), '-m', 'fixture'], "stdout.log", "stderr.log", None)
 
     assert len(spawned) == 3, 'two log sinks and the owned worker'
     assert child is spawned[-1][0]
     for _, argv, kwargs in spawned:
+        assert kwargs["env"].get("TMPDIR") != scratch
         assert argv[0] == kwargs['env']['__PYVENV_LAUNCHER__'] == str(python)
         assert kwargs['executable'] == str(base)
         assert kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
@@ -314,6 +317,27 @@ def test_a_child_that_could_not_be_confirmed_dead_keeps_its_record(spawned, monk
     assert len(spawned) == 1
     assert spawned[0].poll() is None
     assert pid_path.read_text(encoding="utf-8") == str(spawned[0].pid)
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_owned_process_does_not_depend_on_caller_temp_directory(monkeypatch, tmp_path, platform):
+    scratch = str(tmp_path / "install")
+    user_temp = tmp_path / "Temp"
+    user_temp.mkdir()
+    keep = {"AVIBE_HOME": "isolated", "PATH": "tools", "HTTPS_PROXY": "proxy", "LOCALAPPDATA": str(tmp_path)}
+    overrides = {"TMPDIR": scratch, "TEMP": scratch, "TMP": scratch}
+    expected = keep.copy()
+    monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform=platform))
+    if platform == "darwin":
+        monkeypatch.setattr(runtime.os, "confstr", lambda key: str(user_temp) if key == 65537 else None, raising=False)
+        expected["TMPDIR"] = str(user_temp)
+    elif platform == "win32":
+        overrides["Temp"] = scratch
+        expected.update(TEMP=str(user_temp), TMP=str(user_temp))
+
+    caller = {**keep, **overrides}
+    assert runtime.independent_process_env(caller) == expected
+    assert caller == {**keep, **overrides}
 
 
 def test_a_process_avibe_owns_is_not_told_it_is_the_watch_that_started_it():
