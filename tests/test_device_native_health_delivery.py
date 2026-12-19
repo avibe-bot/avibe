@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from core import device_channel_release, device_poll_wake, inbox_events, scheduled_tasks
 from core.handlers import device_schedule as schedule, device_schedule_recovery as recovery, devices
@@ -202,7 +203,11 @@ def test_old_health_offer_cannot_settle_or_disclose_the_replacement(delivery, ph
     assert submit(old, other) == (404, {'ok': False, 'code': 'request_not_found', 'device_channel': 1})
 
 
-def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch, delivery_pair):
+@pytest.mark.asyncio
+async def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkeypatch, delivery_pair):
+    from vibe.direct_ingress import DirectIngressGuard
+    from vibe.ui_compat import CompatApp
+
     store, add = phones
     monkeypatch.setattr(inbox_events, 'is_controller_process', lambda: True)
     p = add('owner', 'legacy')
@@ -210,11 +215,25 @@ def test_adoption_uses_indexed_prior_and_returns_existing_history(phones, monkey
     store.upload(store.authenticate(old['credential'],identity), dict(upload_payload(names=['steps'],seq=5), stream='recent'))
     index(store)
     raw, code = p.admission()
-    native, _ = delivery_pair
-    reply = native.post(routes.REDEEM_PATH, headers={'Authorization':'Bearer '+old['credential']},
-                        json={'code':code,'credential':raw})
+
+    async def ticket():
+        return 'fixture'
+
+    monkeypatch.setattr(ui_server, 'device_listener_ticket', ticket)
+    app = CompatApp()
+    routes.register_device_channel_routes(app)
+    guard = DirectIngressGuard(app, hostname='instance.example.invalid')
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=guard), base_url='https://instance.example.invalid') as direct:
+        reply = await direct.post(routes.REDEEM_PATH, headers={'Authorization':'Bearer '+old['credential']},
+                                  json={'code':code,'credential':raw})
     assert reply.status_code == 200
     assert reply.json()['device_id'] == p.device
+    registry = devices.registry
+    with get_cached_sqlite_engine().connect() as db:
+        assert db.scalar(select(registry.digests.c.secure_issued_at).where(
+            registry.digests.c.digest == registry.digest(raw),
+        )) > 0
+    native, _ = delivery_pair
     reported = native.put(routes.MANIFEST_PATH, headers={'Authorization':'Bearer '+raw}, json=MANIFEST)
     assert reported.status_code == 200
     manifest = reported.json()

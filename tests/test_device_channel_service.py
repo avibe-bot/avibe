@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from core.handlers import devices
 from core.mobile_health_contract import MobileError
@@ -270,7 +271,8 @@ def test_unknown_bootstrap_neither_prepares_proof_nor_opens_private_store(enroll
 
 
 @pytest.mark.asyncio
-async def test_guarded_credential_rotation_preserves_the_link(enrollment, monkeypatch):
+@pytest.mark.parametrize('secure_issue, enforce_on_rotation', [(False, True), (True, False)])
+async def test_redemption_records_ingress_for_each_credential(enrollment, monkeypatch, secure_issue, enforce_on_rotation):
     import httpx
     from core import device_channel_release
     from vibe.direct_ingress import DirectIngressGuard
@@ -283,26 +285,57 @@ async def test_guarded_credential_rotation_preserves_the_link(enrollment, monkey
     app = CompatApp()
     routes.register_device_channel_routes(app)
     guard = DirectIngressGuard(app, hostname='instance.example.invalid')
+    registry = devices.registry
+
+    def issuance(token):
+        with get_cached_sqlite_engine().connect() as db:
+            return db.execute(select(registry.digests.c.state, registry.digests.c.secure_issued_at).where(
+                registry.digests.c.digest == registry.digest(token),
+            )).one()
+
     async with (
         httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='https://instance.example.invalid') as ordinary,
         httpx.AsyncClient(transport=httpx.ASGITransport(app=guard), base_url='https://instance.example.invalid') as direct,
     ):
         old, challenge = candidate()
         code = devices.issue_link(enrollment, 'instance', {'challenge': challenge})['code']
-        legacy = await ordinary.post(routes.REDEEM_PATH, json={'code': code, 'credential': old})
-        assert legacy.status_code == 200, legacy.text
-        linked = legacy.json()
+        assert issuance(old) == ('open', None)
+        issued = await (direct if secure_issue else ordinary).post(
+            routes.REDEEM_PATH, headers={'vibe-direct-ingress': 'true'},
+            json={'code': code, 'credential': old},
+        )
+        assert issued.status_code == 200, issued.text
+        linked = issued.json()
+        state, issued_at = issuance(old)
+        assert state == 'installed'
+        assert (issued_at is not None) is secure_issue
 
         new, challenge = candidate()
         code = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
-        monkeypatch.setattr(device_channel_release, 'REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL', True)
+        monkeypatch.setattr(device_channel_release, 'REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL', enforce_on_rotation)
         rotated = await direct.post(routes.REDEEM_PATH, headers={'Authorization': 'Bearer ' + old},
                                     json={'code': code, 'credential': new})
         assert rotated.status_code == 200, rotated.text
         assert rotated.json() == linked
+        assert issuance(old)[0] == 'retired'
+        state, rotated_at = issuance(new)
+        assert state == 'installed' and rotated_at > 0
 
-        registry = devices.registry
+        monkeypatch.setattr(device_channel_release, 'REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL', False)
+        manifest = {'contract': 1, 'app_version': '1', 'os_version': '1', 'timezone': 'UTC', 'capabilities': {}}
+        reported = await ordinary.put(routes.MANIFEST_PATH, headers={'Authorization': 'Bearer ' + new}, json=manifest)
+        assert reported.status_code == 200, reported.text
+        assert issuance(new) == ('installed', rotated_at)
+
+        replacement, challenge = candidate()
+        code = devices.issue_link(enrollment, 'instance', {'challenge': challenge, 'mode': 'rotate'})['code']
+        rotated = await ordinary.post(routes.REDEEM_PATH, headers={'Authorization': 'Bearer ' + new},
+                                      json={'code': code, 'credential': replacement})
+        assert rotated.status_code == 200, rotated.text
+        assert rotated.json() == linked
+        assert issuance(replacement) == ('installed', None)
         with get_cached_sqlite_engine().connect() as db:
-            with pytest.raises(MobileError, match='link_revoked'):
-                registry.known_device(db, old, int(time.time()))
-            assert registry.known_device(db, new, int(time.time()))['epoch'] == linked['link_epoch']
+            for retired in (old, new):
+                with pytest.raises(MobileError, match='link_revoked'):
+                    registry.known_device(db, retired, int(time.time()))
+            assert registry.known_device(db, replacement, int(time.time()))['epoch'] == linked['link_epoch']

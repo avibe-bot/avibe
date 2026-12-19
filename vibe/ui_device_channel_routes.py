@@ -171,8 +171,9 @@ def register_device_channel_routes(app):
                 from storage.device_cutover import open_paired_source
                 if request.scope.get('raw_path') != path.encode('ascii') or request.scope.get('query_string'):
                     raise MobileError('device_unauthorized', 401)
+                direct_ingress = request.scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None
                 if (native and device_channel_release.REQUIRE_DIRECT_INGRESS_FOR_NATIVE_DEVICE_CHANNEL
-                        and request.scope.get(DIRECT_INGRESS_SCOPE_KEY) is None):
+                        and not direct_ingress):
                     # The ingress supplies this ASGI scope value after terminating TLS.
                     # Refuse before reading the credential or the request body.
                     return reply({'ok': False, 'code': 'secure_connection_required'}, 503,
@@ -198,7 +199,9 @@ def register_device_channel_routes(app):
                 elif path == REDEEM_PATH:
                     prior = credential(request) if 'authorization' in request.headers else None
                     data = await body(request, limit=4096)
-                    result = await asyncio.to_thread(devices.redeem_link, data, prior, open_source=open_paired_source)
+                    result = await asyncio.to_thread(
+                        devices.redeem_link, data, prior, open_source=open_paired_source, direct_ingress=direct_ingress,
+                    )
                 elif path in {MANIFEST_PATH, CONSENT_PATH, DAYS_PATH}:
                     token = credential(request)
                     data = await body(request, limit=256 * 1024 if path == DAYS_PATH else 16384)
