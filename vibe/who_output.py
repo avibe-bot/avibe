@@ -125,7 +125,8 @@ def _brief(row, *, lead=None, facts=None):
         parts.append(f"digest {_digest_age(digest)}")
         parts.append(_doing(row))
     else:
-        said = digest["tags"].get("doing")
+        # An answer that did not follow the format has no `doing`; its prose is all there is to show.
+        said = digest["tags"].get("doing") or digest["tags"].get("notes")
         holding = _holding_up(digest["tags"].get("refs"))
         parts.append(
             f"digest {_digest_age(digest)}: {_verdict(digest)}"
@@ -140,6 +141,7 @@ _WARNING_LABELS = {
     "rule:R1": "healthy-wait without a waits-on ref",
     "rule:R2": "stuck without a blocked-on ref",
     "rule:R3": "needs-owner without an owner ref or ask",
+    "unparsed": "the answer did not follow the digest format; its prose is in notes",
 }
 
 

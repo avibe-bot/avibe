@@ -465,3 +465,15 @@ def test_the_digest_of_an_archived_session_is_never_read(db):
     row = roster.detail("gone")
     assert row["digest"] is None and "gone" not in source.asked
     assert "digest" not in render(Roster(db, "lead", NOW, source).snapshot(session_id="gone")).lower()
+
+
+def test_an_unparsed_digest_still_shows_its_prose_in_the_line_and_in_full(db):
+    tree(db, odd="vibey")
+    unparsed = digest(3, doing="", state="unknown", notes="I am partway through the migration and unsure of the order.")
+    unparsed["warnings"] = ["unparsed"]
+    roster = lambda **kw: render(Roster(db, "lead", NOW, Fake({"odd": record("ready", unparsed)})).snapshot(**kw))
+    line = lines_of(roster(), "odd")[0]
+    assert 'digest 3m old: unknown "I am partway through the migration and unsure of the order."' in line
+    full = roster(session_id="odd")
+    assert "  > doing: none" in full and "partway through the migration" in full
+    assert "Checks it did not pass: the answer did not follow the digest format" in full
