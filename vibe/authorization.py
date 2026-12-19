@@ -433,6 +433,15 @@ def require_instance_role(
     return resolved
 
 
+def require_room_owner(context: AuthorizationContext | Mapping[str, Any] | None) -> None:
+    """Rooms speak for the Owner, not a delegated administrator or an ambient caller."""
+    if context is None:
+        raise InstanceAuthorizationError("owner")
+    owner = require_instance_role(context, "owner")
+    if owner.is_remote and (owner.instance_access_source != "owner" or not _optional_string(owner.subject)):
+        raise InstanceAuthorizationError("owner")
+
+
 def require_instance_read(context: AuthorizationContext) -> None:
     if not context.can_read_instance:
         raise InstanceAuthorizationError("viewer")
@@ -445,6 +454,8 @@ def required_workbench_event_role(event_type: str) -> str:
     not exposed to remote Members or Viewers before their policy is defined.
     """
 
+    if event_type == "room.message":
+        return "owner"
     if event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
     if event_type in _MEMBER_WORKBENCH_EVENTS:
@@ -459,7 +470,10 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        require_instance_role(context, required_workbench_event_role(event_type))
+        if event_type == "room.message":
+            require_room_owner(context)
+        else:
+            require_instance_role(context, required_workbench_event_role(event_type))
     except InstanceAuthorizationError:
         return False
     return True
@@ -797,6 +811,8 @@ def http_authorization_policy(
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.
+    if _path_in_namespaces(path, ("/api/rooms",)):
+        return HttpAuthorizationPolicy("owner")
     if path == "/api/platforms/connected-accounts":
         # Live IM identities are not part of the Viewer-readable platform catalog.
         return HttpAuthorizationPolicy("owner")

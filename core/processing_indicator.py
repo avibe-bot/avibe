@@ -192,6 +192,8 @@ async def bot_im_indicators(controller, context: MessageContext):
             resume = spec.get("vibey_resume")
             origins = [spec["im_origin"]] if resume and spec.get("im_origin") else spec.get("bot_im_origins", ())
             for origin in origins:
+                if origin.get("platform") == "avibe":
+                    continue  # Card rooms have no native reactions or typing indicator.
                 try:
                     native = im_receipt_context(origin)
                     if resume:

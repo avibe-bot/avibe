@@ -332,7 +332,7 @@ def remember_chat(
 ) -> None:
     platform = str(platform)
     chat_id = str(chat_id).strip()
-    if not platform or not chat_id:
+    if not platform or platform == "avibe" or not chat_id:
         return
 
     normalized_metadata = normalize_metadata(metadata)
@@ -417,7 +417,7 @@ def remember_thread(
     platform = str(platform)
     channel_id = str(channel_id).strip()
     thread_id = str(thread_id).strip()
-    if not platform or not channel_id or not thread_id:
+    if not platform or platform == "avibe" or not channel_id or not thread_id:
         return
 
     native_id = make_thread_native_id(channel_id, thread_id)
@@ -530,6 +530,8 @@ def list_chats(
     auth_context: str | None = None,
     db_path: Path | None = None,
 ) -> list[ChannelInfo]:
+    if platform == "avibe":
+        return []
     with _engine_scope(db_path) as engine:
         with engine.connect() as conn:
             conditions = [scopes.c.platform == platform, scopes.c.scope_type == CHANNEL_SCOPE_TYPE]
@@ -1085,6 +1087,8 @@ def delete_scope(
     from vibe.authorization import InstanceAuthorizationError, require_instance_role
 
     context = require_instance_role(user_context, "member")
+    if scope_id.startswith(("avibe::channel::", "avibe::closed::")):
+        return {"removed": False, "dismissed": False}
     with _engine_scope(db_path) as engine:
         with engine.begin() as conn:
             reserve_write_lock(conn)

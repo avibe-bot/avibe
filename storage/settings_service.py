@@ -171,6 +171,18 @@ def _require_preserved_access_policy(
         raise InstanceAuthorizationError("owner")
 
 
+def room_handles(scope_id: str, settings: dict) -> list[str]:
+    """Do not allow either edge to borrow the other's route representation."""
+    routing = settings.get("routing") or {}
+    if not isinstance(routing, dict):
+        return []
+    if scope_id.startswith("avibe::channel::"):
+        handles = routing.get("bot_handles")
+        return handles if isinstance(handles, list) and len(handles) == 1 and not routing.get("bot_handle") else []
+    handle = routing.get("bot_handle")
+    return [handle] if handle is not None else []
+
+
 def scope_agent_for_background_run(conn: Connection, target) -> tuple[str | None, str | None]:
     """Resolve implicit task/watch placement. A Bot is never the default Agent."""
     from config.v2_settings import BotRoute
@@ -188,7 +200,7 @@ def scope_agent_for_background_run(conn: Connection, target) -> tuple[str | None
     for scope_id in ids:
         row = by_id.get(scope_id)
         if row is not None:
-            if (_json_loads(row.settings_json, {}).get("routing") or {}).get("bot_handle") is not None:
+            if room_handles(scope_id, _json_loads(row.settings_json, {})):
                 raise BotRoute(BotRoute.agent_required)
             return row.agent_name, row.agent_id
     return None, None
@@ -229,6 +241,8 @@ def _check_bot_bindings(
         ("user", current.users, candidate.users),
     ):
         for key in before.keys() | after.keys():
+            if _split_scoped_key(key)[0] == "avibe":
+                raise StaleScopeAgentBindingError(scope_id=key)
             old, new = before.get(key), after.get(key)
             default_handle = None
             if explicit_owner and old is None and new is default_room and isinstance(new, ChannelSettings) and new.enabled:
@@ -650,7 +664,7 @@ class SQLiteSettingsService:
         the same table.
         """
         managed_scope_ids = select(scopes.c.id).where(
-            scopes.c.scope_type.in_(RUNTIME_SETTINGS_SCOPE_TYPES)
+            scopes.c.scope_type.in_(RUNTIME_SETTINGS_SCOPE_TYPES), scopes.c.platform != "avibe",
         )
         stmt = scope_settings.delete().where(scope_settings.c.scope_id.in_(managed_scope_ids))
         if kept:
@@ -868,7 +882,7 @@ def _settings_rows(conn: Connection, scope_type: str):
             scope_settings,
         )
         .join(scope_settings, scope_settings.c.scope_id == scopes.c.id)
-        .where(scopes.c.scope_type == scope_type)
+        .where(scopes.c.scope_type == scope_type, scopes.c.platform != "avibe")
     ).mappings()
 
 

@@ -1770,6 +1770,15 @@ def create_app(
                     "queued": delivery["state"] == "queued",
                 },
             )
+        # A card POST is a wake-up only. Do not rebuild a human composer request
+        # (or trust any provenance on the socket) for an admitted room Delivery.
+        source = message_deliveries.scheduled_delivery_provenance(delivery_payload) or {}
+        origin = (source.get("platform_specific") or {}).get("im_origin")
+        if isinstance(origin, dict) and origin.get("platform") == "avibe":
+            from core.handlers.im_delivery import deliver_bot_input
+
+            result = await deliver_bot_input(manager, delivery)
+            return JSONResponse(status_code=202, content={"ok": True, "delivery_state": result.state})
         # The HTTP request only wakes the durable owner. Prompt, provenance, and
         # attachments always come from the reservation, never from a stale caller.
         dispatch_payload = {

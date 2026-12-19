@@ -21,7 +21,7 @@ from storage import media_service, message_deliveries
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 from storage.models import scope_settings
-from storage.settings_service import make_scope_id
+from storage.settings_service import make_scope_id, room_handles
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +130,14 @@ def _still_bound(conn: Connection, context: MessageContext, handle: str) -> bool
     settings = json.loads(route.settings_json)
     if not dm and settings.get("require_bind") and not (sender in rows and rows[sender].enabled):
         return False
-    return (settings.get("routing") or {}).get("bot_handle") == handle
+    return room_handles(route.scope_id, settings) == [handle]
+
+
+async def deliver_bot_input(manager, row: dict, *, has_attachments: bool = False):
+    """Only the durable reservation supplies facts to the permanent Session."""
+    request = manager._request_from_delivery(row, has_attachments=has_attachments)
+    execution = await asyncio.to_thread(manager._delivery_context, row["session_id"])
+    return await manager.deliver(request, context=execution)
 
 
 def reserve_bot_input(

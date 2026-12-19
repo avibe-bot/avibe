@@ -57,7 +57,7 @@ def management_http(tmp_path, monkeypatch):
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconciled)
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
 
-    def connect(role="member", *, organization_role="member", authenticated=True):
+    def connect(role="member", *, organization_role="member", authenticated=True, access_source=None):
         client = ui_server.app.test_client()
         if authenticated:
             client.set_cookie(
@@ -67,7 +67,7 @@ def management_http(tmp_path, monkeypatch):
                     f"{role}@example.com",
                     role,
                     role=role,
-                    access_source="owner" if role == "owner" else "organization_group",
+                    access_source=access_source if access_source is not None else ("owner" if role == "owner" else "organization_group"),
                     organization_id="org-1",
                     organization_member_id=f"membership-{role}",
                     organization_role=organization_role,
@@ -193,6 +193,11 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/rooms/capability"),
+    ("GET", "/api/rooms/summary"),
+    ("GET", "/api/rooms/{room_id}/messages"),
+    ("POST", "/api/rooms/{room_id}/messages"),
+    ("DELETE", "/api/rooms/{room_id}"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -362,7 +367,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
     # + 1 Member Inbox question read, matching pending Vault requests.
     # + 2 Owner-only Session whiteboard setting methods.
-    assert len(endpoints) == 482
+    # + 5 Owner-only card room methods.
+    assert len(endpoints) == 487
     assert ("GET", "/api/inbox/questions") in endpoints
     assert http_authorization_policy("GET", "/api/inbox/questions").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints

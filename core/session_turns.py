@@ -10307,7 +10307,7 @@ class SessionTurnManager:
         target = self._delivery_ack_target(delivery)
         provenance = delivery_store.scheduled_delivery_provenance(payload)
         if provenance and (origin := provenance["platform_specific"].get("im_origin")):
-            return im_receipt_context(origin)
+            return None if origin.get("platform") == "avibe" else im_receipt_context(origin)
         if not platform or platform == "avibe" or not target:
             # Nothing to decorate: only an IM input has a reaction target, and
             # the Workbench composer is P3 (it never reaches a pending steer).

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import re
+import time
+import uuid
 
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection, Engine
@@ -13,13 +16,14 @@ from config.v2_settings import make_thread_native_id
 from core.agent_core.tools.base import CallInstance
 from core.bots import bot_handle_for_session_id
 from core.im_input import _NATIVE_ID
-from core.input_source import IM_PLATFORMS
+from core.input_source import IM_PLATFORMS, ROOM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
-from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
 from storage.models import message_deliveries, messages, scope_settings, scopes
-from storage.settings_service import make_scope_id
+from storage.rooms_setting import rooms_enabled
+from storage.settings_service import make_scope_id, room_handles
 
 
 class Refused(Exception):
@@ -33,7 +37,8 @@ def parse_room(room: str) -> ParsedSessionKey:
         key = parse_session_key(room)
     except ValueError:
         raise Refused("invalid_room") from None
-    if (key.to_key() != room or key.platform not in IM_PLATFORMS - {"feishu"}
+    if (key.to_key() != room or key.platform not in ROOM_PLATFORMS - {"feishu"}
+            or (key.platform == "avibe" and (key.is_dm or key.thread_id))
             or not _NATIVE_ID.fullmatch(key.scope_id) or (key.thread_id and not _NATIVE_ID.fullmatch(key.thread_id))
             or (key.platform == "wechat" and not key.is_dm)
             or (key.thread_id and key.is_dm and key.platform not in {"slack", "lark"})
@@ -110,6 +115,8 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
     with engine.connect() as conn:
         if not visible_bot_session_agent_id(conn, session_id):
             return False
+        if rooms_enabled(conn):
+            return True  # Offer at Turn start, not authority to send. A first card may steer this Turn.
         row = scope_settings.c
         settings = case((func.json_valid(row.settings_json), row.settings_json))
         return conn.scalar(select(row.scope_id).where(
@@ -120,14 +127,36 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
         ).limit(1)) is not None
 
 
-def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
+def room_message_id(seq: int = 0) -> str:
+    # Sortable across both directions. The sequence is only a lookup hint, not a witness.
+    return f"rmsg_{time.time_ns():019d}_{seq}_{uuid.uuid4().hex}"
+
+
+def _sent_here(conn: Connection, session_id: str, room: str, message_id: str) -> bool:
+    match = re.fullmatch(r"rmsg_[0-9]{19}_([1-9][0-9]{0,17})_[a-f0-9]{32}", message_id)
+    if not match:
+        return False
+    metadata = conn.scalar(select(messages.c.metadata_json).where(
+        messages.c.session_id == session_id, messages.c.context_seq == int(match[1]), messages.c.author == "agent"))
+    for key, value in json.loads(metadata or "{}").items():
+        if key.startswith("im_send_"):
+            saved = json.loads(value)
+            if saved.get("ok") is True and saved.get("message_id") == message_id and saved.get("room") == room:
+                return True
+    return False
+
+
+def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None,
+                *, transaction: Connection | None = None) -> MessageContext:
     """Read through to the persisted route, including General (even if the suffix was omitted)."""
     platform = room.platform
     thread = room.thread_id
     ids = [room.session_scope]
     if platform == "telegram" and not room.is_dm:
         ids.insert(0, make_scope_id(platform, "thread", make_thread_native_id(room.scope_id, thread or "1")))
-    with engine.connect() as conn:
+    with (nullcontext(transaction) if transaction is not None else engine.connect()) as conn:
+        if platform == "avibe" and not rooms_enabled(conn):
+            raise Refused("rooms_disabled")
         handle = bot_handle_for_session_id(session_id)
         if not handle or not visible_bot_session_agent_id(conn, session_id):
             raise Refused("bot_unavailable")
@@ -136,8 +165,11 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
         if not row or not row.enabled or row.agent_name:
             raise Refused("not_bound")
         settings = json.loads(row.settings_json)
-        if (settings.get("routing") or {}).get("bot_handle") != handle:
+        if room_handles(row.scope_id, settings) != [handle]:
             raise Refused("not_bound")
+        if platform == "avibe" and reply_to and not _witness(conn, room, reply_to):
+            if not _sent_here(conn, session_id, room.to_key(), reply_to):
+                raise Refused("unknown_reply_to")
         channel = settings.get("dm_chat_id") if room.is_dm else room.scope_id
         # WeChat QR pairing stores no separate chat id: the DM channel is the user.
         if room.is_dm and channel in (None, ""):
@@ -172,7 +204,7 @@ def recorded_send(engine: Engine, call: CallInstance) -> dict | None:
     return json.loads(saved) if saved else None
 
 
-def claim(engine: Engine, call: CallInstance, receipt: dict | None = None) -> dict | None:
+def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, reply_to: str | None = None) -> dict | None:
     """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
 
     Provider ids can repeat across responses. Keep the claim on the committed
@@ -183,8 +215,13 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None) -> di
     owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
              messages.c.context_seq == call.response_seq, messages.c.author == "agent")
     previous = func.json_extract(meta, path)
-    value = json.dumps(receipt or {"ok": False, "code": "uncertain"})
     with engine.begin() as conn:
+        if receipt and receipt.get("ok") and receipt["room"].startswith("avibe::channel::"):
+            # The receipt IS the send. Serialize it with close, flag and Bot changes.
+            reserve_write_lock(conn)
+            destination(engine, call.session_id, parse_room(receipt["room"]), reply_to, transaction=conn)
+            receipt["message_id"] = room_message_id(call.response_seq)
+        value = json.dumps(receipt or {"ok": False, "code": "uncertain"})
         write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
         if receipt is None:
             write = write.where(previous.is_(None))
