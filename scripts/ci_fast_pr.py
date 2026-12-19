@@ -158,6 +158,7 @@ MIGRATION_GUARD_PREFIXES = (
 )
 MIGRATION_GUARD_FILES = frozenset({
     'core/__init__.py',
+    'core/avault_verification.py',
     'core/control_ipc.py',
     'core/handlers/__init__.py',
     'core/handlers/cli_requests.py',
@@ -193,6 +194,7 @@ MIGRATION_GUARD_FILES = frozenset({
     'tests/__init__.py',
     'tests/cli_control_support.py',
     'tests/conftest.py',
+    'tests/credential_guard.py',
     'tests/fake_pid_helpers.py',
     'tests/fixtures/cutover_admission.py',
     'tests/fixtures/device_evidence_oracle.py',

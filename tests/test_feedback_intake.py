@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -103,11 +102,13 @@ class FakeGitHub(BaseHTTPRequestHandler):
 @pytest.fixture
 def github(tmp_path, monkeypatch):
     # Strip inherited production/caller credentials from every subprocess.
-    safe = {key: os.environ[key] for key in ("PATH", "HOME", "AVIBE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")}
-    for key in tuple(os.environ):
+    safe = {
+        "PATH", "HOME", "AVIBE_HOME", "AVAULT_HOME", "TMPDIR", "TMP", "TEMP",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+        "AVIBE_TEST_AVAULT_FEEDBACK_BINARY",
+    }
+    for key in os.environ.keys() - safe:
         monkeypatch.delenv(key, raising=False)
-    for key, value in safe.items():
-        monkeypatch.setenv(key, value)
     monkeypatch.setenv("AVIBE_ALLOW_DEV_STATE_MIGRATION", "1")
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGitHub)
     server.actor = dict(login="cs-agent-bot", id=272811739)
@@ -282,9 +283,10 @@ def real_vault(github, tmp_path, monkeypatch):
     from storage import vault_service
     from storage.vault_crypto import Sealed
     from vibe import cli
-    binary = shutil.which("avault")
+    binary = os.environ.get("AVIBE_TEST_AVAULT_FEEDBACK_BINARY")
     if not binary:
-        pytest.skip("Set PATH to a real avault custody binary for CLI integration")
+        pytest.skip("requires an explicit test avault (AVIBE_TEST_AVAULT_FEEDBACK_BINARY)")
+    assert Path(binary).is_absolute() and Path(binary).is_file()
     sealed = subprocess.run([binary, "--store", "file", "seal", "--name", "AVIBE_FEEDBACK_GITHUB_TOKEN"],
                             input=b"synthetic-feedback-pat", capture_output=True, check=True)
     value = json.loads(sealed.stdout)

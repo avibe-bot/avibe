@@ -1150,14 +1150,14 @@ int main(void) {
     env_fake = {**os.environ, "TEST_FORGE_COMM": "1", "TEST_READY_FILE": str(ready_fake)}
 
     real_child = subprocess.Popen(
-        [str(avault_bin), "agent", "--store", "file", "--socket", str(socket_path)],
+        [str(avault_bin), "--store", "file", "agent", "--socket", str(socket_path)],
         env=env_real,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     wrong_comm_child = subprocess.Popen(
-        [str(avault_bin), "agent", "--store", "file", "--socket", str(socket_path)],
+        [str(avault_bin), "--store", "file", "agent", "--socket", str(socket_path)],
         executable=str(lookalike_bin),
         env=env_wrong_comm,
         stdin=subprocess.DEVNULL,
@@ -1165,7 +1165,7 @@ int main(void) {
         stderr=subprocess.DEVNULL,
     )
     fake_child = subprocess.Popen(
-        [str(avault_bin), "agent", "--store", "file", "--socket", str(socket_path)],
+        [str(avault_bin), "--store", "file", "agent", "--socket", str(socket_path)],
         executable=str(lookalike_bin),
         env=env_fake,
         stdin=subprocess.DEVNULL,

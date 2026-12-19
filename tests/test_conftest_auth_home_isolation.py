@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -129,3 +130,80 @@ def test_apply_auth_writes_land_under_isolated_home() -> None:
     assert opencode_auth != (
         REAL_USER_HOME / ".local" / "share" / "opencode" / "auth.json"
     )
+
+
+@pytest.mark.parametrize("attempt", ["discovery", "exec", "home", "child_home"])
+def test_pytest_isolates_ambient_avault_before_collection(tmp_path, attempt):
+    # Model a developer home without involving any part of the real account.
+    ambient = tmp_path / "ambient"
+    bin_dir = ambient / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = bin_dir / ("avault.exe" if os.name == "nt" else "avault")
+    sentinel = ambient / "executed"
+    binary.write_text('#!/bin/sh\nprintf ran > "${0%/*}/../../executed"\n', encoding="utf-8")
+    binary.chmod(0o700)
+    other_bin = tmp_path / "ambient-tools"
+    other_bin.mkdir()
+    other_binary = other_bin / binary.name
+    other_binary.write_bytes(binary.read_bytes())
+    other_binary.chmod(0o700)
+    startup_temp = tmp_path / "startup-temp"
+    startup_temp.mkdir()
+    probe = tmp_path / "test_probe.py"
+    probe.write_text(textwrap.dedent(f"""\
+        import os
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from core.avault_verification import iter_passive_avault_candidates
+
+        ambient = Path({str(ambient)!r})
+        binary = Path({str(binary)!r})
+        assert Path.home() != ambient
+        assert os.environ["HOME"] == str(Path.home())
+        assert Path(os.environ["AVIBE_HOME"]).is_relative_to(Path.home())
+        assert Path(os.environ["AVAULT_HOME"]).is_relative_to(Path.home())
+        assert Path(tempfile.gettempdir()) == Path(os.environ["TMPDIR"]) == Path.home()
+        assert shutil.which(binary.name) is None
+        assert {str(other_bin)!r} not in os.get_exec_path()
+        assert not iter_passive_avault_candidates(str(binary), path_env=str(binary.parent))
+        assert not iter_passive_avault_candidates()
+
+        def test_probe():
+            code = "import shutil, sys; assert shutil.which(sys.argv[1]) is None"
+            subprocess.run([sys.executable, "-c", code, binary.name], check=True)
+            if {attempt!r} == "exec":
+                subprocess.run([str(binary), "system", "seal"], check=True)
+            if {attempt!r} == "home":
+                os.environ["HOME"] = str(ambient)
+            if {attempt!r} == "child_home":
+                subprocess.run([sys.executable, "-c", "pass"], env={{"HOME": str(ambient)}}, check=True)
+        """), encoding="utf-8")
+
+    env = {
+        name: os.environ[name]
+        for name in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+        if name in os.environ
+    }
+    env.update(
+        HOME=str(ambient), USERPROFILE=str(ambient),
+        AVIBE_HOME=str(ambient / ".avibe"), AVAULT_HOME=str(ambient / ".avault"),
+        PATH=os.pathsep.join((str(bin_dir), str(other_bin), os.environ["PATH"])),
+        TMPDIR=str(startup_temp), TMP=str(startup_temp), TEMP=str(startup_temp),
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+    )
+    child = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "tests.conftest", str(probe)],
+        cwd=Path(__file__).resolve().parents[1], env=env, capture_output=True, text=True, timeout=45,
+    )
+    output = child.stdout + child.stderr
+    assert not sentinel.exists()
+    if attempt == "discovery":
+        assert child.returncode == 0, output
+    else:
+        assert child.returncode == pytest.ExitCode.TESTS_FAILED, output
+        assert "refused access to ambient credentials" in output
+        assert "test_probe.py" in output

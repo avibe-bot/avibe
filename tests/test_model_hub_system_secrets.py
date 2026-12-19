@@ -228,7 +228,11 @@ def test_confirmed_stop_scrubs_config_then_restart_renders_with_fresh_secrets(tm
         supervisor.stop()
 
 
-@pytest.mark.skipif(not os.getenv("AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY"), reason="explicit real avault binary required")
+@pytest.mark.skipif(
+    os.getenv("AVIBE_TEST_ALLOW_SYSTEM_CREDENTIALS") != "1"
+    or not os.getenv("AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY"),
+    reason="requires AVIBE_TEST_ALLOW_SYSTEM_CREDENTIALS=1 and an explicit avault test binary",
+)
 @pytest.mark.reap_processes
 def test_real_file_store_custody_through_model_hub(tmp_path, monkeypatch):
     import tempfile
