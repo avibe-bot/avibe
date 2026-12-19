@@ -36,6 +36,12 @@ MAX_COMMITS = 500
 MIN_CHECKPOINTS = 5
 MAX_GITDIR_BYTES = 200 * 1024 * 1024
 MAX_LOOSE_OBJECTS_BEFORE_PACK = 256
+MIN_LOOSE_BYTES_FOR_DENSITY = 32 * 1024 * 1024
+MAX_LOOSE_BYTES_PER_OBJECT = 2 * 1024 * 1024
+SHOW_GIT_DORMANT_SECONDS = 24 * 60 * 60
+SHOW_GIT_SWEEP_INITIAL_DELAY_SECONDS = 10 * 60
+SHOW_GIT_SWEEP_INTERVAL_SECONDS = 60 * 60
+SHOW_GIT_PACK_NICE = 10
 STALE_INDEX_LOCK_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 60
 MAINTENANCE_QUIET_SECONDS = 10 * 60
@@ -611,7 +617,7 @@ class ShowGitRepository:
             return False
         raise ShowGitError(result.stderr.strip() or result.stdout.strip() or "failed to commit Show Page checkpoint")
 
-    def maintain(self) -> None:
+    def maintain(self, *, force_pack: bool = False) -> None:
         """Run after a completed turn, with exclusive access to this page's checkpoints."""
         if not self.gitdir.is_dir() or not self._has_commits():
             return
@@ -621,11 +627,21 @@ class ShowGitRepository:
         except ValueError:
             commit_count = 0
         stats = self._gitdir_stats()
-        if stats is None:
+        loose_stats = self._loose_object_stats()
+        if stats is None or loose_stats is None:
             return
         size, loose_objects = stats
+        loose_bytes, loose_count, _oldest_loose = loose_stats
+        loose_objects = max(loose_objects, loose_count)
         under_limits = commit_count <= MAX_COMMITS and size <= MAX_GITDIR_BYTES
-        needs_loose_pack = loose_objects >= MAX_LOOSE_OBJECTS_BEFORE_PACK
+        needs_loose_pack = (
+            loose_objects >= MAX_LOOSE_OBJECTS_BEFORE_PACK
+            or force_pack and loose_objects > 0
+            or (
+                loose_bytes >= MIN_LOOSE_BYTES_FOR_DENSITY
+                and loose_bytes // max(loose_objects, 1) >= MAX_LOOSE_BYTES_PER_OBJECT
+            )
+        )
         if under_limits and not needs_loose_pack and not self.cleanup_tip:
             return
         # Old and new packs can coexist. If we cannot establish headroom,
@@ -694,13 +710,20 @@ class ShowGitRepository:
         return bool(tracking.stdout)
 
     def _collect_history(self, *, prune: bool) -> None:
+        if not prune:
+            self._run_checked(
+                ["repack", "-d"],
+                timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
+                nice=SHOW_GIT_PACK_NICE,
+            )
+            return
         self._run_checked(
             [
                 "-c", "gc.reflogExpire=never",
                 "-c", "gc.reflogExpireUnreachable=never",
                 "-c", "gc.worktreePruneExpire=never",
                 "-c", "pack.threads=1",
-                "gc", "--prune=now" if prune else "--no-prune",
+                "gc", "--prune=now",
             ],
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
         )
@@ -806,6 +829,30 @@ class ShowGitRepository:
         except OSError:
             return None
 
+    def _loose_object_stats(self) -> tuple[int, int, float] | None:
+        """Return loose bytes, loose object count, and the oldest loose mtime."""
+        try:
+            size = 0
+            count = 0
+            oldest = time.time()
+            objects = self.gitdir / "objects"
+            with os.scandir(objects) as fanouts:
+                for fanout in fanouts:
+                    if not fanout.is_dir(follow_symlinks=False) or not _LOOSE_FANOUT_PATTERN.fullmatch(fanout.name):
+                        continue
+                    with os.scandir(fanout.path) as entries:
+                        for entry in entries:
+                            self._check_interrupted()
+                            if not entry.is_file(follow_symlinks=False) or not _LOOSE_OBJECT_NAME_PATTERN.fullmatch(entry.name):
+                                continue
+                            stat = entry.stat(follow_symlinks=False)
+                            size += stat.st_size
+                            count += 1
+                            oldest = min(oldest, stat.st_mtime)
+            return size, count, oldest
+        except OSError:
+            return None
+
     def _base_command(self) -> list[str]:
         return [
             str(self.git.path),
@@ -882,9 +929,12 @@ class ShowGitRepository:
         commit_env: dict[str, str] | None = None,
         interruptible: bool = False,
         packing: bool = False,
+        nice: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self._check_interrupted()
         command = [*self._base_command(), *args]
+        if nice is not None and os.name == "posix":
+            command = ["nice", "-n", str(nice), *command]
         env = {**_git_environment(), "LC_ALL": "C", **(commit_env or {})}
         try:
             # Never signal a ref transaction. Yield between the short writes;
@@ -914,6 +964,7 @@ class ShowGitRepository:
         timeout: int = GIT_COMMAND_TIMEOUT_SECONDS,
         input_text: str | None = None,
         commit_env: dict[str, str] | None = None,
+        nice: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         result = self._run_raw(
             [f"--git-dir={self.gitdir}", f"--work-tree={self.workspace}", *args],
@@ -921,7 +972,8 @@ class ShowGitRepository:
             input_text=input_text,
             commit_env=commit_env,
             interruptible=args[0] in {"rev-list", "log", "count-objects", "merge-base"},
-            packing=args[-2:-1] == ["gc"],
+            packing=args[0] == "repack" or args[-2:-1] == ["gc"],
+            nice=nice,
         )
         if check and result.returncode != 0:
             detail = result.stderr.strip() or result.stdout.strip() or f"git {' '.join(args)} failed"
@@ -934,11 +986,26 @@ class ShowGitRepository:
         *,
         timeout: int = GIT_COMMAND_TIMEOUT_SECONDS,
         input_text: str | None = None,
+        nice: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        return self._run(args, check=True, timeout=timeout, input_text=input_text)
+        return self._run(args, check=True, timeout=timeout, input_text=input_text, nice=nice)
 
 
 _UNSET = object()
+
+
+def _workspace_has_content(workspace: Path) -> bool:
+    """Return whether a Show workspace has content beyond its user Git pointer."""
+    try:
+        return any(child.name != ".git" for child in workspace.iterdir())
+    except OSError:
+        return False
+
+
+def _show_workspace_is_checkpointable(session_id: str) -> bool:
+    workspace = paths.get_show_page_dir(session_id)
+    gitdir = paths.get_show_git_dir(session_id)
+    return gitdir.is_dir() or _workspace_has_content(workspace)
 
 
 def _bot_directory_for_session(session_id: str) -> Path | None:
@@ -991,6 +1058,8 @@ class ShowGitCheckpointService:
         # The same worker orders inbound linking before checkpoint reads. Its
         # outcome is retained for the dispatch waiter, even without a Show page.
         self._message_link_jobs: dict[str, Future[None]] = {}
+        self._sweep_stop = threading.Event()
+        self._sweep_thread: threading.Thread | None = None
 
     @property
     def enabled(self) -> bool:
@@ -1009,6 +1078,13 @@ class ShowGitCheckpointService:
         self._bus = event_bus
         self._subscription_id = event_bus.subscribe_callback(self._handle_event)
         _record_checkpoint_service_state(True)
+        self._sweep_stop.clear()
+        self._sweep_thread = threading.Thread(
+            target=self._dormant_sweep_loop,
+            name="show-git-dormant-sweep",
+            daemon=True,
+        )
+        self._sweep_thread.start()
 
     def stop(self) -> None:
         global _checkpoint_service_active
@@ -1017,6 +1093,7 @@ class ShowGitCheckpointService:
             self._bus.unsubscribe(self._subscription_id)
         self._bus = None
         self._subscription_id = None
+        self._sweep_stop.set()
         # Skip pending maintenance and give snapshots one shared shutdown budget.
         deadline = time.monotonic() + CHECKPOINT_DRAIN_SECONDS
         with self._admission:
@@ -1064,7 +1141,7 @@ class ShowGitCheckpointService:
                         deadline = time.monotonic() + MAINTENANCE_QUIET_SECONDS
                         self._maintenance.submit(self._maintain, result, deadline)
 
-    def _maintain(self, repo: ShowGitRepository, deadline: float) -> None:
+    def _maintain(self, repo: ShowGitRepository, deadline: float, force_pack: bool = False) -> None:
         # Equal quiet intervals mean FIFO submission is already deadline order.
         # A cancelled slot wakes immediately; no per-page timers or loop waits.
         if repo.interrupted.wait(max(0, deadline - time.monotonic())):
@@ -1076,7 +1153,7 @@ class ShowGitCheckpointService:
             self._maintaining = session_id
         repo.cleanup_tip = self._cleanup_tips.pop(session_id, None)
         try:
-            repo.maintain()
+            repo.maintain(force_pack=True) if force_pack else repo.maintain()
         except _MaintenanceInterrupted:
             pass  # The next successful POST schedules a fresh attempt.
         except Exception:
@@ -1091,6 +1168,69 @@ class ShowGitCheckpointService:
                 for pending, fn, args in self._deferred:
                     self._worker.submit(self._run_job, session_id, pending, fn, args, future=pending)
                 self._deferred.clear()
+
+    def _dormant_sweep_loop(self) -> None:
+        if self._sweep_stop.wait(SHOW_GIT_SWEEP_INITIAL_DELAY_SECONDS):
+            return
+        while not self._sweep_stop.is_set():
+            self._queue_dormant_pack()
+            if self._sweep_stop.wait(SHOW_GIT_SWEEP_INTERVAL_SECONDS):
+                return
+
+    def _read_sweep_cursor(self) -> str | None:
+        try:
+            payload = json.loads(paths.get_show_git_maintenance_cursor_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        cursor = payload.get("session_id") if isinstance(payload, dict) else None
+        return cursor if isinstance(cursor, str) else None
+
+    def _write_sweep_cursor(self, session_id: str) -> None:
+        path = paths.get_show_git_maintenance_cursor_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps({"version": 1, "session_id": session_id}, separators=(",", ":")) + "\n")
+
+    @staticmethod
+    def _dormant_gitdir(gitdir: Path, now: float) -> bool:
+        try:
+            return now - (gitdir / "refs" / "heads" / "main").stat().st_mtime >= SHOW_GIT_DORMANT_SECONDS
+        except OSError:
+            return False
+
+    def _queue_dormant_pack(self) -> None:
+        parent = paths.get_show_git_dir("ses_sweep").parent
+        try:
+            gitdirs = sorted(
+                (path for path in parent.iterdir() if path.is_dir() and path.name.endswith(".git")),
+                key=lambda path: path.name,
+            )
+        except OSError:
+            return
+        if not gitdirs:
+            return
+        names = [path.name[:-4] for path in gitdirs]
+        cursor = self._read_sweep_cursor()
+        start = (names.index(cursor) + 1) % len(names) if cursor in names else 0
+        now = time.time()
+        for offset in range(len(gitdirs)):
+            path = gitdirs[(start + offset) % len(gitdirs)]
+            session_id = path.name[:-4]
+            if not _SESSION_ID_PATTERN.fullmatch(session_id) or not self._dormant_gitdir(path, now):
+                continue
+            repo = ShowGitRepository(session_id, self.git, gitdir=path)
+            with self._admission:
+                if (
+                    self._stopping
+                    or session_id in self._open_bus_turns
+                    or session_id in self._latest
+                    or session_id in self._scheduled
+                    or self._maintaining == session_id
+                ):
+                    continue
+                self._scheduled[session_id] = repo
+            self._write_sweep_cursor(session_id)
+            self._maintenance.submit(self._maintain, repo, time.monotonic(), True)
+            return
 
     @staticmethod
     def _turn_state(context: Any) -> dict[str, Any] | None:
@@ -1252,7 +1392,7 @@ class ShowGitCheckpointService:
             self._open_bus_turns.add(session_id)
         else:
             self._open_bus_turns.discard(session_id)
-        if not paths.get_show_page_dir(session_id).is_dir() and _bot_directory_for_session(session_id) is None:
+        if not _show_workspace_is_checkpointable(session_id) and _bot_directory_for_session(session_id) is None:
             if event_type == "turn.end":
                 self._submit(session_id, self._active_turns.pop, session_id, None)
             return
@@ -1278,7 +1418,7 @@ class ShowGitCheckpointService:
                 turn_id=turn_id or context.turn_id,
             )
             self._checkpoint_bot_directory(session_id, PRE_TURN, run_id=context.run_id)
-            if paths.get_show_page_dir(session_id).is_dir():
+            if _show_workspace_is_checkpointable(session_id):
                 self._repository(session_id).checkpoint(PRE_TURN, run_id=context.run_id)
         except Exception:
             logger.exception("Show Page checkpoint failed at turn.start for session=%s", session_id)
@@ -1311,7 +1451,7 @@ class ShowGitCheckpointService:
             run_id = start_context.run_id or context.run_id
             message = start_context.message if start_context.message_id is not None else context.message
             self._checkpoint_bot_directory(session_id, POST_TURN, message=message, run_id=run_id)
-            if paths.get_show_page_dir(session_id).is_dir():
+            if _show_workspace_is_checkpointable(session_id):
                 repo = self._repository(session_id)
                 repo.checkpoint(POST_TURN, message=message, run_id=run_id)
                 return repo

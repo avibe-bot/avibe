@@ -432,7 +432,8 @@ def test_low_space_defers_pack_and_retries_without_losing_a_checkpoint(resolved_
 
 def test_maintenance_quiet_period_wakes_on_new_turn_and_stop(resolved_git, monkeypatch):
     sid = "ses_not_idle"
-    _workspace(sid)
+    workspace = _workspace(sid)
+    (workspace / "page.txt").write_text("content\n")
     calls = []
     monkeypatch.setattr(ShowGitRepository, "maintain", lambda repo: calls.append(repo.session_id))
     monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
@@ -481,7 +482,12 @@ async def test_maintenance_yields_to_its_page_then_retries_when_quiet(resolved_g
     attempts = []
 
     def hold_first_pack(command, *args, **kwargs):
-        if "gc" in command:
+        if "repack" in command:
+            attempts.append("repack")
+            if len(attempts) == 1:
+                command = [sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)",
+                           sys.executable, str(child), str(owned)]
+        elif "gc" in command:
             attempts.append(command[-1])
             if len(attempts) == 1:
                 command = [sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[1:], check=True)",
@@ -514,7 +520,7 @@ async def test_maintenance_yields_to_its_page_then_retries_when_quiet(resolved_g
         bus.publish("turn.end", {"session_id": sid})
         assert await asyncio.to_thread(service._worker.drain, 5)
         assert await asyncio.to_thread(service._maintenance.drain, 5)
-        expected = ["--prune=now"] * 2 if after_publish else ["--no-prune", "--no-prune", "--prune=now"]
+        expected = ["--prune=now"] * 2 if after_publish else ["repack", "repack", "--prune=now"]
         assert attempts == expected
         assert _commit_count(repo) == 5
         assert target.read_text() == "5"
@@ -529,6 +535,7 @@ async def test_maintenance_holds_only_its_own_page_and_preserves_turn_order(reso
     target = _workspace(slow) / "page.txt"
     target.write_text("before")
     _workspace(other)
+    (_workspace(other) / "page.txt").write_text("other\n")
     entered, release = threading.Event(), threading.Event()
     calls = []
     links = []
@@ -1023,19 +1030,19 @@ def test_non_utf8_remote_preserves_ancestry_and_tags(resolved_git, monkeypatch):
     assert _platform_git(repo, "rev-parse", "before").stdout == _platform_git(repo, "rev-parse", "HEAD^").stdout
 
 
-@pytest.mark.parametrize("failure", ["config", "gc"])
+@pytest.mark.parametrize("failure", ["config", "repack"])
 def test_maintenance_failure_still_anchors_committed_main(resolved_git, monkeypatch, failure):
     monkeypatch.setattr(show_git, "MAX_COMMITS", 1)
     workspace = _workspace()
     repo = _repo("ses_show_git", resolved_git)
     repo.checkpoint(PRE_TURN)
-    if failure == "gc":
+    if failure == "repack":
         _platform_git(repo, "config", "remote.backup.url", "backup")
     (workspace / "page.txt").write_text("new content")
     run = repo._run_raw
 
     def fail_maintenance(args, **kwargs):
-        if failure in args and (failure == "gc" or "--get-regexp" in args):
+        if failure in args and (failure == "repack" or "--get-regexp" in args):
             return subprocess.CompletedProcess(args, 128, "", "maintenance failed")
         return run(args, **kwargs)
 
@@ -1135,7 +1142,8 @@ def test_platform_git_scrubs_environment_and_ignores_global_hooks(resolved_git, 
 
 def test_turn_event_subscriber_uses_storage_context_without_payload_changes(resolved_git, monkeypatch):
     session_id = "ses_bus"
-    _workspace(session_id)
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("content\n")
     calls = []
 
     class FakeRepository:
@@ -1179,7 +1187,8 @@ def test_turn_event_subscriber_uses_storage_context_without_payload_changes(reso
 
 def test_turn_event_subscriber_keeps_start_message_when_next_pending_can_arrive(resolved_git, monkeypatch):
     session_id = "ses_bus_cached"
-    _workspace(session_id)
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("content\n")
     calls = []
 
     class FakeRepository:
@@ -1249,7 +1258,8 @@ def test_turn_checkpoints_run_off_the_publishing_thread_in_event_order(resolved_
     holding the loop, and POST_TURN still follows PRE_TURN."""
 
     session_id = "ses_bus_off_loop"
-    _workspace(session_id)
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("content\n")
     release = threading.Event()
     calls = []
 
@@ -1325,6 +1335,7 @@ def test_shared_turn_hooks_reuse_path_owned_bus_lifecycle(resolved_git, monkeypa
         bus.publish("turn.start", {"session_id": session_id})
         service.begin_turn(controller, context)
         _workspace(session_id)
+        (paths.get_show_page_dir(session_id) / "page.txt").write_text("content\n")
         service.end_turn(context)
         bus.publish("turn.end", {"session_id": session_id})
     finally:
@@ -1340,7 +1351,8 @@ def test_shared_turn_hooks_reuse_path_owned_bus_lifecycle(resolved_git, monkeypa
 
 def test_agent_initiated_turn_reuses_fsm_bus_lifecycle(resolved_git, monkeypatch):
     session_id = "ses_agent_initiated"
-    _workspace(session_id)
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("content\n")
     calls = []
 
     class FakeRepository:
@@ -1411,7 +1423,81 @@ def test_agent_initiated_turn_reuses_fsm_bus_lifecycle(resolved_git, monkeypatch
     ]
 
 
-def test_history_status_uses_startup_latched_checkpoint_service_state(resolved_git, monkeypatch):
+def test_empty_workspace_waits_for_real_content_before_creating_show_git(resolved_git, monkeypatch):
+    session_id = "ses_lazy_shell"
+    workspace = _workspace(session_id)
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    monkeypatch.setattr(show_git, "load_turn_checkpoint_context", lambda *a, **kw: TurnCheckpointContext())
+    service.start(bus)
+    try:
+        bus.publish("turn.start", {"session_id": session_id})
+        bus.publish("turn.end", {"session_id": session_id})
+        assert service._worker.drain(5)
+        assert not paths.get_show_git_dir(session_id).exists()
+
+        (workspace / "page.txt").write_text("first page\n", encoding="utf-8")
+        bus.publish("turn.start", {"session_id": session_id})
+        assert service._worker.drain(5)
+        bus.publish("turn.end", {"session_id": session_id})
+        assert service._worker.drain(5)
+    finally:
+        service.stop()
+    assert paths.get_show_git_dir(session_id).is_dir()
+
+
+def test_small_large_loose_object_repo_packs_by_density(resolved_git, monkeypatch):
+    session_id = "ses_density_pack"
+    workspace = _workspace(session_id)
+    repo = _repo(session_id, resolved_git)
+    for index in range(4):
+        (workspace / "page.txt").write_text(f"version {index}\n", encoding="utf-8")
+        repo.checkpoint(POST_TURN)
+    head = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
+    monkeypatch.setattr(show_git, "MAX_LOOSE_OBJECTS_BEFORE_PACK", 10_000)
+    monkeypatch.setattr(show_git, "MIN_LOOSE_BYTES_FOR_DENSITY", 1)
+    monkeypatch.setattr(show_git, "MAX_LOOSE_BYTES_PER_OBJECT", 1)
+
+    repo.maintain()
+
+    assert _count_loose_via_git(repo) == 0
+    assert list((repo.gitdir / "objects/pack").glob("*.pack"))
+    assert _platform_git(repo, "rev-parse", "HEAD").stdout.strip() == head
+
+
+def test_dormant_sweep_packs_one_repo_per_cursor_step_and_skips_open_turn(
+    resolved_git, monkeypatch,
+):
+    sessions = ("ses_sweep_a", "ses_sweep_b")
+    repos = []
+    for session_id in sessions:
+        workspace = _workspace(session_id)
+        (workspace / "page.txt").write_text(session_id, encoding="utf-8")
+        repo = _repo(session_id, resolved_git)
+        repo.checkpoint(POST_TURN)
+        old = time.time() - 2 * show_git.SHOW_GIT_DORMANT_SECONDS - 1
+        os.utime(repo.gitdir / "refs" / "heads" / "main", (old, old))
+        repos.append(repo)
+    monkeypatch.setattr(show_git, "SHOW_GIT_DORMANT_SECONDS", 0)
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    service.start(bus)
+    try:
+        service._queue_dormant_pack()
+        assert service._maintenance.drain(5)
+        assert _count_loose_via_git(repos[0]) == 0
+        assert json.loads(paths.get_show_git_maintenance_cursor_path().read_text()) == {
+            "version": 1, "session_id": sessions[0],
+        }
+
+        service._open_bus_turns.add(sessions[1])
+        service._queue_dormant_pack()
+        assert service._maintenance.drain(5)
+        assert _count_loose_via_git(repos[1]) > 0
+    finally:
+        service.stop()
+
+
     bus = InboxEventBus()
     unavailable_service = ShowGitCheckpointService(None)
     unavailable_service.start(bus)

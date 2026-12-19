@@ -185,6 +185,10 @@ def get_show_git_runtime_status_path() -> Path:
     return get_runtime_dir() / "show-git-checkpoints.json"
 
 
+def get_show_git_maintenance_cursor_path() -> Path:
+    return get_runtime_dir() / "show-git-maintenance-cursor.json"
+
+
 def get_runtime_pid_path() -> Path:
     return get_runtime_dir() / "vibe.pid"
 
