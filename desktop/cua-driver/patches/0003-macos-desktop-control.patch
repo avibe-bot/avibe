@@ -1329,7 +1329,7 @@ index 0000000..8c5ccde
 +        Refusal::BrowserPageUnverified => {
 +            "The driver could not link the target to the current browser page."
 +        }
-+        Refusal::DesktopDragUnsupported => "Cross-window dragging is not supported yet.",
++        Refusal::DesktopDragUnsupported => "Full desktop control does not support dragging.",
 +    })
 +    .with_structured(json!({"code":reason.code(), "dispatched":dispatched}))
 +}

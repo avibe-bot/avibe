@@ -471,8 +471,8 @@ boundary.
 
 On a Mac with **Allow full desktop control** enabled, a local Owner session
 can use `vibe computer observe desktop --json` and `vibe computer desktop-input`
-for verified clicks, pointer movement and keyboard input. Cross-window
-dragging is not supported yet (`desktop_drag_unsupported`). The window-scoped
+for verified clicks, pointer movement and keyboard input. Full desktop control
+does not support dragging (`desktop_drag_unsupported`). The window-scoped
 `vibe computer drag` command above is unchanged.
 
 ### `vibe data query`

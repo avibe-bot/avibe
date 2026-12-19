@@ -1572,3 +1572,12 @@ def test_ownership_refusal_has_actionable_localized_guidance(code, english, chin
             {"code": code, "detail": "untrusted driver prose"},
             translate=lambda key, **params: i18n_t(key, language, **params),
         ) == expected
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_released_desktop_busy_alias_uses_localized_target_busy_guidance(language):
+    def translate(key, **params):
+        return i18n_t(key, language, **params)
+
+    message = translate_computer_error({"code": "desktop_busy"}, translate=translate)
+    assert message == translate("computer.cli.error.targetBusy")

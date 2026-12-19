@@ -224,6 +224,8 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "controller_unavailable": "computer.cli.error.scriptControllerUnavailable",
     "desktop_audit_unavailable": "computer.cli.error.desktopAuditUnavailable",
     "desktop_browser_page_unverified": "computer.cli.error.desktopBrowserPageUnverified",
+    # Keep the released wire alias aligned with the JavaScript SDK.
+    "desktop_busy": "computer.cli.error.targetBusy",
     "desktop_drag_unsupported": "computer.cli.error.desktopDragUnsupported",
     "desktop_input_failed": "computer.cli.error.desktopInputFailed",
     "desktop_mode_disabled": "computer.cli.error.desktopModeDisabled",

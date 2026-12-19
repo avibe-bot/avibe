@@ -155,12 +155,12 @@ macOS desktop refusals are terminal for that action:
   and then observe again.
 - `desktop_browser_page_unverified`: Avibe cannot verify the browser's current
   page URL. Do not use pixel clicks or another window to bypass it.
-- `desktop_drag_unsupported`: cross-window dragging is not supported yet.
+- `desktop_drag_unsupported`: full desktop control does not support dragging.
   Dragging holds the real mouse button down between safety checks. An
   interruption could leave it down, and a cleanup event outside those
-  checks could reach the wrong window. Ask the user to drag manually. Desktop
-  dragging can return only when the full gesture requires no unguarded
-  cleanup event.
+  checks could reach the wrong window. Ask the user to drag manually, or use
+  `win.drag` if both ends are in one authorized window. Desktop dragging can
+  return only when the full gesture requires no unguarded cleanup event.
 - `desktop_target_changed` or `desktop_target_unverified`: stop, observe again,
   and tell the user before deciding whether to continue.
 - `desktop_audit_unavailable` or `desktop_input_failed`: stop and report the

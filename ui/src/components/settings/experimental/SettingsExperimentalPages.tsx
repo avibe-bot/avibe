@@ -342,7 +342,6 @@ function DesktopControlExperimentRow() {
   const { t } = useTranslation();
   const [setting, setSetting] = useState<DesktopControlSetting | null>(null);
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState(false);
   const [errorKey, setErrorKey] = useState<TranslationKey | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -369,8 +368,6 @@ function DesktopControlExperimentRow() {
               reason,
             });
             setLoadFailed(false);
-            setFailed(false);
-            setErrorKey(null);
             return;
           }
           throw new Error('Desktop control settings could not be loaded');
@@ -378,8 +375,6 @@ function DesktopControlExperimentRow() {
         if (!controller.signal.aborted) {
           setSetting(parseDesktopControlSetting(await response.json()));
           setLoadFailed(false);
-          setFailed(false);
-          setErrorKey(null);
         }
       } catch {
         if (!controller.signal.aborted) setLoadFailed(true);
@@ -392,7 +387,6 @@ function DesktopControlExperimentRow() {
     if (!setting || savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
-    setFailed(false);
     setErrorKey(null);
     try {
       const response = await apiFetch(DESKTOP_CONTROL_SETTING, {
@@ -410,6 +404,8 @@ function DesktopControlExperimentRow() {
         const code = typeof payload?.code === 'string' ? payload.code : null;
         const accessReason = desktopControlAccessReason(response.status, payload);
         const reason = typeof payload?.reason === 'string' ? payload.reason : null;
+        let messageKey = desktopControlAvailabilityKey(reason)
+          ?? 'settings.experimental.desktopControl.saveFailed';
         if (
           response.status === 409
           && code === 'desktop_control_unavailable'
@@ -418,30 +414,33 @@ function DesktopControlExperimentRow() {
           setSetting((current) => current
             ? { ...current, available: false, reason }
             : current);
-          setErrorKey(desktopControlAvailabilityKey(reason));
         } else if (accessReason) {
           setSetting((current) => current
             ? { ...current, available: false, enabled: null, reason: accessReason }
             : current);
-          setErrorKey(desktopControlAvailabilityKey(accessReason));
+          messageKey = DESKTOP_CONTROL_AVAILABILITY_KEYS[accessReason];
         } else if (response.status === 400 && code === 'invalid_payload') {
-          setErrorKey('settings.experimental.desktopControl.invalidPayload');
+          messageKey = 'settings.experimental.desktopControl.invalidPayload';
         } else if (response.status === 409 && code === 'desktop_control_save_failed') {
-          setErrorKey('settings.experimental.desktopControl.saveFailed');
-        } else if (reason !== null) {
-          setErrorKey(desktopControlAvailabilityKey(reason));
+          messageKey = 'settings.experimental.desktopControl.saveFailed';
         }
-        throw new Error('Desktop control settings update rejected');
+        setErrorKey(messageKey);
+        return false;
       }
       setSetting(parseDesktopControlSetting(await response.json()));
       return true;
     } catch {
-      setFailed(true);
+      setErrorKey('settings.experimental.desktopControl.saveFailed');
       return false;
     } finally {
       savingRef.current = false;
       setSaving(false);
     }
+  }
+
+  function changeConfirmation(open: boolean) {
+    setErrorKey(null);
+    setConfirmOpen(open);
   }
 
   if (setting && !setting.supported) return null;
@@ -451,8 +450,6 @@ function DesktopControlExperimentRow() {
     ?? (setting?.enabled === null
       ? 'settings.experimental.desktopControl.availability.computerUseStateUnverified'
       : null);
-  const saveMessageKey = errorKey
-    ?? 'settings.experimental.desktopControl.saveFailed';
   const unavailable = !setting || !setting.available;
   const needsAvailabilityMessage = unavailable || setting?.enabled === null;
   const toggleDisabled = saving || !setting || setting.enabled === null || (unavailable && !enabled);
@@ -468,11 +465,11 @@ function DesktopControlExperimentRow() {
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
           <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
-          {availabilityKey && needsAvailabilityMessage && (
+          {availabilityKey && needsAvailabilityMessage && availabilityKey !== errorKey && (
             <span role="status" className="text-[12px] leading-relaxed text-muted">{t(availabilityKey)}</span>
           )}
           {loadFailed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.loadFailed')}</span>}
-          {failed && <span role="alert" className="text-[12px] text-destructive">{t(saveMessageKey)}</span>}
+          {!confirmOpen && errorKey && <span role="alert" className="text-[12px] text-destructive">{t(errorKey)}</span>}
         </span>
         <ToggleSwitch
           enabled={enabled}
@@ -480,25 +477,25 @@ function DesktopControlExperimentRow() {
           label={t('settings.experimental.desktopControl.title')}
           onClick={() => {
             const nextEnabled = !enabled;
-            if (nextEnabled) setConfirmOpen(true);
+            if (nextEnabled) changeConfirmation(true);
             else void save(false);
           }}
         />
       </div>
       <ConfirmDialog
         open={confirmOpen}
-        onOpenChange={setConfirmOpen}
+        onOpenChange={changeConfirmation}
         title={t('settings.experimental.desktopControl.confirmTitle')}
         description={t('settings.experimental.desktopControl.confirmDescription')}
         confirmLabel={t('settings.experimental.desktopControl.confirmAction')}
         confirmDisabled={toggleDisabled}
-        children={failed ? (
+        children={errorKey ? (
           <p role="alert" className="text-[12px] text-destructive">
-            {t(saveMessageKey)}
+            {t(errorKey)}
           </p>
         ) : null}
         onConfirm={async () => {
-          if (await save(true)) setConfirmOpen(false);
+          if (await save(true)) changeConfirmation(false);
         }}
       />
     </>
