@@ -29,7 +29,7 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
 def test_bot_room_trust_wording():
     # Approved UTF-8 wording, without a trailing newline.
     assert sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest() == (
-        "849715982c36caf2664eb2188246296f0312ce2b1ac065ceafc3f0a34d24e2ba"
+        "257b3b5aa8c62a41533d800137ab935cef31b2860fdc9d07b8165032d265dc76"
     )
 
 

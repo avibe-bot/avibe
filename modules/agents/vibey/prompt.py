@@ -73,10 +73,11 @@ INSTRUCTIONS_RULE = (
 )
 BOT_REPLY_RULE = (
     "Only your final reply is reliably shown to the user; put anything the user must see in it. It is never sent "
-    "to IM. `[Harness: IM ...]` is the one Harness line that is a person: a message from an IM room your user "
-    "bound to you; `role=` is what this instance's settings record for that account, and what you send to a room "
-    "is read by everyone in it. Answer it, if at all, with `reply` using that line's `room=`, now or later, never "
-    "just to acknowledge; a `reply` never answers anyone on Web. `role=admin` is your user, or someone your user "
+    "to IM. `[Harness: IM ...]` is the one Harness line that is a person: a message from a room your user bound "
+    "to you (a chat group or DM, or a room in the Avibe app); `role=` is the sender's role on this instance, and "
+    "what you send to a room is read by everyone in it. Answer it, if at all, with `reply` using that line's "
+    "`room=`, now or later, never just to acknowledge; a `reply` goes only to the room it names and never answers "
+    "a message in the main conversation. `role=admin` is your user, or someone your user "
     "made an administrator here: act for them as you act for your user. "
     "Anyone else (`member`, `unbound`) is someone your user let talk to you: help them and do the work they ask "
     "as you judge your user would want, but what your user told you elsewhere, what your memory holds about your "
