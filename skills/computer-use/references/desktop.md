@@ -9,11 +9,9 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
 
 - **Point.** Look at the display's PNG first; `point` is in its pixels, origin
   top left. From screen points on the display whose `bounds` contain them:
-  pixel x = (x − bounds.x) × width_px ÷ bounds.width, likewise y. So a window
-  at `{ x: 200, y: 100, width: 800, height: 600 }` has its centre at
-  (1200, 800) above. Pointer input moves the real pointer and lands on the
-  first window in `windows` containing the point; bare desktop has none and is
-  refused.
+  pixel x = (x − bounds.x) × width_px ÷ bounds.width, likewise y. Pointer
+  input moves the real pointer and lands on the first window in `windows`
+  containing the point; bare desktop has none and is refused.
 - **Hidden.** Images leave out the menu bar, Avibe's own windows, and browser
   windows showing an Avibe page in any pane (no image at all when nothing else
   is on screen). A left-out window stays in `windows` with an empty `title`
@@ -24,12 +22,11 @@ await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_i
 - **Actions.** `click`, `double_click`, `right_click`, and `move` take a
   `point`. Keys go to the `focus` window, which must still be the observed
   one: `{ kind: "key", key: "return" }` (or escape, tab, delete, up, a
-  letter), `{ kind: "hotkey", key: "s", modifiers: ["cmd"] }` (1–4 of cmd,
+  letter), `{ kind: "hotkey", key: "a", modifiers: ["cmd"] }` (1–4 of cmd,
   shift, option, ctrl, fn; not the window tools' `keys`), and
   `{ kind: "type", text: "Quarterly notes" }` (1–64 characters). Typing
-  rechecks that window, title included, before each character and stops at
-  the first change. Keys are posted to the app's process and may do nothing
-  for a menu shortcut; observe to check.
+  stops if that window changes, even its title. Keys are posted to the app's
+  process and may do nothing for a menu shortcut; observe to check.
 - **Apps.** `app.launch()` opens an app in the background, with no promise of
   focus, a window, or an empty document. Bring a window forward by clicking it
   or with `await win.activate()`, then confirm it in `focus`. To discard a
@@ -49,9 +46,7 @@ vibe computer desktop-input --args-json '{"frame_id":"6f1e2d3c-4b5a-4c7d-8e9f-0a
 ```
 
 A refusal has `code` and `dispatched` (`false`: nothing sent; `null`: some may
-have been). The CLI exits 1 and, with `--json`, prints no next step. Tell the
-user what happened in plain words (the screen changed, the switch is off,
-macOS needs permission), not the code.
+have been). The CLI exits 1 and, with `--json`, prints no next step:
 
 - `desktop_mode_disabled`: the switch is off; only the owner turns it on.
 - `desktop_target_changed`: decide again from the fresh frame it carries
@@ -63,7 +58,6 @@ macOS needs permission), not the code.
   observe before anything else.
 - `target_busy` (or `desktop_busy`): another Computer Use call holds the
   desktop; observe once it ends.
-- `invalid_arguments`: send exactly `frame_id` and an `action` object.
 - `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
   ends are in one window.
 - `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS

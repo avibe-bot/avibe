@@ -111,12 +111,12 @@ const frame = await computer.desktop.observe();
 await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_id: 1, x: 1200, y: 800 } });
 ```
 
-`point` is in the display image's pixels. One frame, one input: observe before
-every action. There is no drag. `desktop_mode_disabled` means the owner has
-not turned the switch on. Before your first desktop action, read
-`references/desktop.md` in this Skill's directory for the rest, including each
-refusal's next step. Tell the user about a refusal in plain words, not the
-code.
+Look at the display's image first: `point` is in its pixels. One frame, one
+input: observe before every action. There is no drag. `desktop_mode_disabled`
+means the owner has not turned the switch on. Before your first desktop
+action, read `references/desktop.md` in this Skill's directory for the rest,
+including each refusal's next step. Tell the user about a refusal in plain
+words, not the code.
 
 ## SDK cheat-sheet
 
