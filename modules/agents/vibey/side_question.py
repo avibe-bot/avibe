@@ -28,6 +28,7 @@ class Prefix:
     context_seq: int
     projection: str
     model: str
+    input_tokens: int | None = None
 
 
 class SentRequests:
@@ -41,10 +42,12 @@ class SentRequests:
         if old := self.latest.pop(sid, None):
             self.size -= len(old.wire)
 
-    def capture(self, sid: str, model: str, request: ModelRequest, seq: int, projection: str) -> Callable:
+    def capture(self, sid: str, model: str, request: ModelRequest, seq: int, projection: str) -> tuple[Callable, Callable]:
         ep = request.endpoint
+        captured = None
 
         async def uploaded(body: bytes, source: str | None) -> None:
+            nonlocal captured
             if not source or source != ep.source_id or not ep.source_identity or len(body) > 16 * 1024**2:
                 self.forget(sid)
                 return
@@ -57,12 +60,17 @@ class SentRequests:
                                native_responses_grant=None, native_responses_refusal=None)
             tail = replace(request, endpoint=endpoint, system='', tools=(), messages=(), cache='none',
                            thread_observation=None, successful_wires=None, on_upload=None)
-            self.latest[sid] = Prefix(tail, body, address, seq, projection, model)
+            self.latest[sid] = captured = Prefix(tail, body, address, seq, projection, model)
             self.size += len(body)
             while len(self.latest) > 256 or self.size > 64 * 1024**2:
                 self.forget(next(iter(self.latest)))
 
-        return uploaded
+        def measured(input_tokens: int) -> None:
+            # Parent usage arrives after the upload, possibly after eviction or reset.
+            if captured is not None and self.latest.get(sid) is captured:
+                self.latest[sid] = replace(captured, input_tokens=input_tokens)
+
+        return uploaded, measured
 
 
 def _append(parent: bytes, tail: bytes, protocol: str, guards: Guards) -> dict:
@@ -108,6 +116,10 @@ class _Body(httpx.AsyncByteStream):
         )
 
 
+# Only route ids, never a request or credential. Survives settings toggles until process exit.
+_no_tool_misses: set[tuple[str, str]] = set()
+
+
 class SideTransport(httpx.AsyncBaseTransport):
     """Adapter codec, but direct to Hub admission: no gateway Turn, buffered replay or recovery walk."""
 
@@ -118,6 +130,7 @@ class SideTransport(httpx.AsyncBaseTransport):
         self.attempted = False
         self.cut = False
         self.guards = Guards()
+        self.choice_sent = False
 
     def _admitted(self, *_):
         self.admitted = True
@@ -132,6 +145,7 @@ class SideTransport(httpx.AsyncBaseTransport):
         self.attempted = True
         ep = self.prefix.request.endpoint
         payload = await asyncio.to_thread(_append, self.prefix.wire, request.content, ep.protocol, self.guards)
+        self.choice_sent = self.guards.disable_tools and bool(payload.get('tools'))
         origin = HopOrigin(ep.provider, ep.protocol, ep.model_id, ep.source_id, ep.source_identity)
         result = await self.service.resolve(
             backend='vibey', model_id=self.prefix.model, stream=True, supply_channel='hub',
@@ -150,7 +164,10 @@ class SideTransport(httpx.AsyncBaseTransport):
 
     async def send(self, tail: tuple, guards: Guards):
         self.attempted = False
-        self.guards = guards
+        self.choice_sent = False
+        ep = self.prefix.request.endpoint
+        route = (ep.source_id, ep.model_id)
+        self.guards = replace(guards, disable_tools=False) if route in _no_tool_misses else guards
         request = replace(self.prefix.request, messages=tail)
         token = hosted_start.set(self._cut if guards.cut_hosted else None)
         try:
@@ -161,6 +178,13 @@ class SideTransport(httpx.AsyncBaseTransport):
                         if self.cut:
                             break
                         if isinstance(event, Done):
+                            # Compare just the first send, not usage inflated by a tool refusal.
+                            # Missing most of the parent is a conservative signal, not proof
+                            # of causation: expiry can disable this optional guard too.
+                            usage = event.message.usage
+                            if (self.choice_sent and len(tail) == 1 and usage is not None and self.prefix.input_tokens
+                                    and 2 * usage.cache_read_tokens < self.prefix.input_tokens):
+                                _no_tool_misses.add(route)
                             return event.message
                         if isinstance(event, ProviderError):
                             break

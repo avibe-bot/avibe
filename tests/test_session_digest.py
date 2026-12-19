@@ -379,7 +379,8 @@ async def test_local_refusal_withdraws_but_cancellation_after_admission_leaves_a
     ep = ModelEndpoint('anthropic', 'http://local.invalid', 'm', 'unbound', provider='anthropic',
                        source_id='src_abcdefgh', source_identity='identity', via_hub=True)
     request = ModelRequest(ep, '', (), (), 100)
-    await service.sent.capture('parent', 'm', request, 7, '')(b'{"messages":[{"role":"user","content":"Old"}]}', ep.source_id)
+    uploaded, _ = service.sent.capture('parent', 'm', request, 7, '')
+    await uploaded(b'{"messages":[{"role":"user","content":"Old"}]}', ep.source_id)
     refresh = service.refresh('parent', None, True, authority=instance_owner_context())
     if admitted:
         with pytest.raises(asyncio.CancelledError):
@@ -395,9 +396,9 @@ async def test_local_refusal_withdraws_but_cancellation_after_admission_leaves_a
             assert row is None
 
 
-def _events(hosted=False):
+def _events(hosted=False, cache_read=0):
     frames = [dict(type='message_start', message=dict(type='message', role='assistant', model='m', id='1',
-        content=[], usage=dict(input_tokens=123, output_tokens=1)))]
+        content=[], usage=dict(input_tokens=123, cache_read_input_tokens=cache_read, output_tokens=1)))]
     if hosted:
         frames.append(dict(type='content_block_start', index=0,
                            content_block=dict(type='server_tool_use', name='web_search', id='srvtoolu_1', input={})))
@@ -412,9 +413,11 @@ def _events(hosted=False):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('hosted', [False, True])
-async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_hosted_cut(engine, hosted):
+@pytest.mark.parametrize('hosted,cache_read', [(True, 0), (False, 49), (False, 50)])
+async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_hosted_cut(engine, hosted, cache_read, monkeypatch):
     # A regenerated request would adopt pending bytes. A live Agent would append transcript/audit rows.
+    from modules.agents.vibey import side_question
+    monkeypatch.setattr(side_question, '_no_tool_misses', set())
     parent, side, reads = [], [], []
     endpoint = ModelEndpoint('anthropic', 'http://local.invalid', 'm', 'unbound', provider='anthropic',
                              source_id='src_abcdefgh', source_identity='identity', via_hub=True)
@@ -433,7 +436,7 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
                                     outcome_available=False, observed=None), source_id='src_abcdefgh', model_id='m', outcome=None)
 
         async def stream(self):
-            for frame in _events(hosted):
+            for frame in _events(hosted, cache_read):
                 yield frame
             reads.append('exhausted')
 
@@ -455,17 +458,20 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
     request = ModelRequest(endpoint, 'actually sent', (UserMessage((TextBlock('Parent input'),)),),
                            (ToolSpec('bash', 'description', pending),), 8192)
     from dataclasses import replace
-    request = replace(request, on_upload=service.sent.capture('parent', 'm', request, 7, ''))
+    uploaded, measured = service.sent.capture('parent', 'm', request, 7, '')
+    request = replace(request, on_upload=uploaded)
     async with httpx.AsyncClient(transport=httpx.MockTransport(upload)) as client:
         adapter = create_adapter('anthropic', client=client, gateway=True)
         async for _ in adapter.stream(request, CancelToken()):
             pass
+    measured(100)
     pending['properties']['not_sent'] = {'type': 'boolean'}
     writes = []
     event.listen(engine, 'before_cursor_execute', lambda c, cur, sql, *_: writes.append(sql) if sql.upper().startswith(('INSERT', 'UPDATE', 'DELETE')) else None)
     result = await service.refresh('parent', None, True, authority=instance_owner_context())
     assert result['code'] == ('vendor_cut' if hosted else 'done'), (result, reads, len(side))
     assert len(side) == 1
+    assert side[0]['tool_choice'] == {'type': 'none'}  # Unknown model id 'm', not an allowlist.
     assert side[0]['tools'] == parent[0]['tools'] and side[0]['system'] == parent[0]['system']
     assert side[0]['messages'][:-1] == parent[0]['messages']
     assert side[0]['messages'][-1]['role'] == 'user'
@@ -477,3 +483,15 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
         assert result['digest']['usage']['output_tokens'] == 7
     await asyncio.sleep(0)
     assert (await service.refresh('parent', None, True, authority=instance_owner_context()))['code'] == ('cooling_none' if hosted else 'cooling')
+    if not hosted:
+        # A fresh transport for the same route learns from the first send only. The
+        # half-prefix boundary is inclusive, and a different Source is unaffected.
+        prefix = service.sent.latest['parent']
+        guards = Guards(lock_prefix=True, disable_tools=True)
+        tail = (UserMessage((TextBlock('Aside?'),)),)
+        await side_question.SideTransport(Hub(), prefix).send(tail, guards)
+        assert (side[-1].get('tool_choice') == {'type': 'none'}) is (cache_read >= 50)
+        for other in (replace(endpoint, source_id='src_ijklmnop'), replace(endpoint, model_id='future-generation')):
+            new_prefix = replace(prefix, request=replace(prefix.request, endpoint=other))
+            await side_question.SideTransport(Hub(), new_prefix).send(tail, guards)
+            assert side[-1]['tool_choice'] == {'type': 'none'}

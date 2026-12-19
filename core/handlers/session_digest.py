@@ -162,9 +162,9 @@ class Digests:
                 return store.finish(conn, sid, started, digest=digest,
                                     error=error if valid else 'stale_request') and valid
 
-        # Only this route preserved every cached token with tool_choice=none in paired trials.
-        endpoint = prefix.request.endpoint
-        disable = (endpoint.protocol, endpoint.model_id) == ('anthropic', 'claude-opus-5-5')
+        # The paired cache trials support the Anthropic protocol; the transport drops
+        # the optional hint for a route if a measured side request loses most of its prefix.
+        disable = prefix.request.endpoint.protocol == 'anthropic'
         guards = Guards(admit=admit, lock_prefix=True, cut_hosted=True, disable_tools=disable)
         try:
             transport = SideTransport(self.controller.model_hub_runtime.service, prefix)
