@@ -32,7 +32,8 @@ class Prefix:
 
 
 _MAX_SESSIONS = 256
-_MAX_REQUEST_BYTES = 16 * 1024**2
+_MAX_REQUEST_BYTES = 32 * 1024**2
+_MAX_TOTAL_BYTES = 128 * 1024**2
 
 
 @dataclass(frozen=True)
@@ -86,7 +87,7 @@ class SentRequests:
                            thread_observation=None, successful_wires=None, on_upload=None)
             self.latest[sid] = captured = Prefix(tail, body, address, seq, projection, model)
             self.size += len(body)
-            while len(self.latest) > _MAX_SESSIONS or self.size > 64 * 1024**2:
+            while len(self.latest) > _MAX_SESSIONS or self.size > _MAX_TOTAL_BYTES:
                 self._discard(next(iter(self.latest)), 'evicted')
 
         def measured(input_tokens: int) -> None:

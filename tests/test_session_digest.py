@@ -340,7 +340,7 @@ def _capture(service, sid='parent', identity='identity'):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('code,source,identity,detail', [
-    ('too_large', 'src_abcdefgh', 'identity', '17 MB, over the 16 MB'),
+    ('too_large', 'src_abcdefgh', 'identity', '33 MB, over the 32 MB'),
     ('source_changed', None, 'identity', 'model connection'),
     ('source_changed', 'src_ijklmnop', 'identity', 'model connection'),
     ('source_changed', 'src_abcdefgh', None, 'model connection'),
@@ -361,7 +361,7 @@ async def test_refresh_explains_discarded_upload_instead_of_reusing_old_input_or
             await upload(b'new', source)
     else:
         upload, _ = _capture(service, identity=identity)
-        await upload(b'x' * (16 * 1024**2 + 1) if code == 'too_large' else b'new', source)
+        await upload(b'x' * (32 * 1024**2 + 1) if code == 'too_large' else b'new', source)
     measured(42)  # Late usage cannot reinstate a discarded prefix.
     assert 'parent' not in service.sent.latest
     reply = await service.refresh('parent', None, False, authority=instance_owner_context())
@@ -369,11 +369,28 @@ async def test_refresh_explains_discarded_upload_instead_of_reusing_old_input_or
     assert reply['ok'] is False and reply['session_id'] == 'parent'
     assert detail in reply['message'] and reply['message'].splitlines() == [reply['message']]
     if code == 'too_large':
-        assert (reply['size_bytes'], reply['cap_bytes']) == (16777217, 16777216)
+        assert (reply['size_bytes'], reply['cap_bytes']) == (33_554_433, 33_554_432)
     else:
         assert 'size_bytes' not in reply and 'cap_bytes' not in reply
     with engine.connect() as conn:
         assert store.read(conn, 'parent') is None
+
+
+@pytest.mark.asyncio
+async def test_four_32_mib_uploads_fit_and_one_more_byte_evicts_only_the_oldest(engine):
+    service = Digests(engine, None)
+    service.configure(True)
+    body = b'x' * (32 * 1024**2)  # Share one buffer; capacity counts each Session's wire.
+    for sid in ('parent', 'b', 'c', 'd'):
+        upload, _ = _capture(service, sid)
+        await upload(body, 'src_abcdefgh')
+    assert service.sent.size == 128 * 1024**2
+    assert list(service.sent.latest) == ['parent', 'b', 'c', 'd']
+    upload, _ = _capture(service, 'e')
+    await upload(b'x', 'src_abcdefgh')
+    assert list(service.sent.latest) == ['b', 'c', 'd', 'e']
+    assert service.sent.size == 96 * 1024**2 + 1
+    assert service.sent.misses == {'parent': 'evicted'}
 
 
 @pytest.mark.asyncio
