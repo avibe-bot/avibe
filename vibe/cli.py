@@ -4563,13 +4563,19 @@ def cmd_who(args) -> int:
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
         if args.who_command == 'refresh':
+            from core.handlers.request_preview import ipc_caller
             from core.services.digest_question import COPY
             from vibe import internal_client
 
+            help_command = 'vibe who refresh --help'
             caller = _default_session_id_from_caller(caller_context_from_env())
-            result = asyncio.run(internal_client.session_digest({
-                'session_id': args.session_id or caller, 'caller': caller, 'wait': args.wait,
-            }))
+            sid = caller if args.session_id is None else args.session_id
+            if sid is None:
+                result = dict(ok=False, code='need_session_id', message=COPY['refresh.need_session_id'])
+            else:
+                result = asyncio.run(internal_client.session_digest({
+                    'authority': ipc_caller(None, 'member'), 'session_id': sid, 'caller': caller, 'wait': args.wait,
+                }))
             if args.json:
                 _print_cli_payload('who_refresh', **result)
             else:
@@ -17001,7 +17007,8 @@ def build_parser():
     from core.services.digest_question import COPY as digest_copy
     who_commands = who.add_subparsers(dest='who_command')
     refresh = who_commands.add_parser('refresh', help=digest_copy['refresh.help.short'],
-                                      description=digest_copy['refresh.help.command'])
+                                      description=digest_copy['refresh.help.command'],
+                                      error_help_command='vibe who refresh --help')
     refresh.add_argument('--session-id', default=argparse.SUPPRESS, help=digest_copy['refresh.help.session_id'])
     refresh.add_argument('--wait', action='store_true', help=digest_copy['refresh.help.wait'])
     refresh.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=digest_copy['refresh.help.json'])
@@ -18791,7 +18798,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
-    ("who", "refresh"): "viewer",
+    ("who", "refresh"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",

@@ -10,13 +10,15 @@ import httpx
 import pytest
 from sqlalchemy import create_engine, event
 
-from core.agent_core.agent.side_question import Question, Rejected, ask
+from core.agent_core.agent.side_question import Guards, Question, Rejected, ask
 from core.agent_core.ai.provider import ModelEndpoint, ModelRequest
 from core.agent_core.ai.registry import create_adapter
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import AssistantMessage, Origin, TextBlock, ToolCallBlock, UserMessage
 from core.agent_core.tools.base import ToolSpec
-from core.handlers.session_digest import Digests
+from core.handlers.session_digest import Digests, handle
+from modules.agents.vibey.side_question import _append
+from vibe.authorization import instance_owner_context
 from core.services.digest_question import validate
 from storage import migrations, session_digest as store
 from storage.models import agent_sessions, metadata
@@ -53,25 +55,140 @@ async def test_general_side_question_without_guards_denies_a_batch_and_never_sen
     assert [(x.tool_call_id, x.tool_name, x.is_error) for x in requests[1][2:]] == [('a', 'bash', True), ('b', 'write', True)]
 
 
-VALID = '<digest><doing>Reading</doing><state>advancing | none</state></digest>'
+VALID = '{"doing":"Reading","state":"advancing","attention":"none"}'
 
 
-@pytest.mark.parametrize('bad', ['extra' + VALID, VALID * 2, '<digest><doing>X</doing></digest>',
-    VALID.replace('advancing', 'bad'), VALID.replace('</digest>', '<alien>x</alien></digest>'),
-    VALID.replace('Reading', 'X' * 241), VALID.replace('</digest>', '<refs>asks | bad id | Why?</refs></digest>')])
-def test_invalid_report_never_becomes_a_partial_status(bad):
-    with pytest.raises(Rejected, match='invalid'):
-        validate(bad)
+# The eight contract examples cover output variations seen on actual providers.
+@pytest.mark.parametrize("answer,expected", [
+    # J1: mid-PR waiting on CI
+    ('{"doing": "Fixing the cooldown check in PR #5821; the fix is pushed and CI is running.",\n'
+     ' "state": "healthy-wait", "attention": "none",\n'
+     ' "refs": [{"relation": "holds", "ref": "#5821", "text": "PR open at head 3f9c2ab41d"},\n'
+     '          {"relation": "waits-on", "ref": "external", "text": "required checks on 3f9c2ab41d"},\n'
+     '          {"relation": "waits-on", "ref": "avibe-bot/avibe#5847", "text": "the Codex re-review"}],\n'
+     ' "changed": ["Pushed 3f9c2ab41d with the cooldown fix", "Asked for the Codex re-read"],\n'
+     ' "notes": "Low risk: the clock stub in the cooldown test may be flaky on CI."}',
+     {'state': 'healthy-wait',
+      'attention': 'none',
+      'doing': 'Fixing the cooldown check in PR #5821; the fix is pushed and CI is running.',
+      'refs': [{'relation': 'holds', 'ref': '#5821', 'text': 'PR open at head 3f9c2ab41d'},
+               {'relation': 'waits-on', 'ref': 'external', 'text': 'required checks on 3f9c2ab41d'},
+               {'relation': 'waits-on', 'ref': 'avibe-bot/avibe#5847', 'text': 'the Codex re-review'}],
+      'changed': ['Pushed 3f9c2ab41d with the cooldown fix', 'Asked for the Codex re-read'],
+      'notes': 'Low risk: the clock stub in the cooldown test may be flaky on CI.',
+      'warnings': []}),
+    # J2: blocked on the owner; a copied mention in a ref and in a text; arrow and comparison in text
+    ('{"doing": "Publishing the release notes; the signing step needs an approval -> waiting for @<bot:product> '
+     'to relay it.",\n'
+     ' "state": "needs-owner", "attention": "soon",\n'
+     ' "refs": [{"relation": "blocked-on", "ref": "vrq_8f2c1d9a", "text": "signing request pending since '
+     '13:10"},\n'
+     '          {"relation": "waits-on", "ref": "owner", "text": "approval of vrq_8f2c1d9a"},\n'
+     '          {"relation": "asks", "ref": "#<ses4m8k2q9x1a>", "text": "should I ship if n > 1 notes fail?"}],\n'
+     ' "changed": [], "notes": "Medium risk if not approved today (guess)."}',
+     {'state': 'needs-owner',
+      'attention': 'soon',
+      'doing': 'Publishing the release notes; the signing step needs an approval -> waiting for bot:product to '
+               'relay it.',
+      'refs': [{'relation': 'blocked-on', 'ref': 'vrq_8f2c1d9a', 'text': 'signing request pending since 13:10'},
+               {'relation': 'waits-on', 'ref': 'owner', 'text': 'approval of vrq_8f2c1d9a'},
+               {'relation': 'asks', 'ref': 'ses4m8k2q9x1a', 'text': 'should I ship if n > 1 notes fail?'}],
+      'notes': 'Medium risk if not approved today (guess).',
+      'warnings': []}),
+    # J3: quiet and finished; empty lists; refs a number-like value stays as given
+    ('{"doing": "Finished the docs fix and delivered the final report.", "state": "done", "attention": "none",\n'
+     ' "refs": [], "changed": [], "notes": ""}',
+     {'state': 'done', 'attention': 'none', 'refs': [], 'changed': [], 'notes': '', 'warnings': []}),
+    # J4: unknown state and attention values map to unknown / none, raw kept, warnings
+    ('{"doing": "Waiting for the build.", "state": "blocked", "attention": "high", "refs": [], "changed": [], '
+     '"notes": ""}',
+     {'state': 'unknown',
+      'attention': 'none',
+      'raw': {'state': 'blocked', 'attention': 'high'},
+      'warnings': ['bad_state', 'bad_attention']}),
+    # J5: prose before and after, a code fence, `needs_owner` spelling, a bare number as ref
+    ('Here is my digest:\n'
+     '```json\n'
+     '{"doing": "Reviewing the migration PR.", "state": "Needs_Owner", "attention": "Soon",\n'
+     ' "refs": [{"relation": "asks", "ref": "owner", "text": "which schema version to target"},\n'
+     '          {"relation": "holds", "ref": 5822, "text": "open PR"}]}\n'
+     '```\n'
+     'Let me know if you need more.',
+     {'state': 'needs-owner',
+      'attention': 'soon',
+      'refs': [{'relation': 'asks', 'ref': 'owner', 'text': 'which schema version to target'},
+               {'relation': 'holds', 'ref': '5822', 'text': 'open PR'}],
+      'warnings': []}),
+    # J6: over-long doing, 14 refs, 5 changed items: cut and warn
+    ('{"doing": '
+     '"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", '
+     '"state": "advancing", "attention": "none", "refs": [{"relation": "holds", "ref": "#1", "text": "pr 1"}, '
+     '{"relation": "holds", "ref": "#2", "text": "pr 2"}, {"relation": "holds", "ref": "#3", "text": "pr 3"}, '
+     '{"relation": "holds", "ref": "#4", "text": "pr 4"}, {"relation": "holds", "ref": "#5", "text": "pr 5"}, '
+     '{"relation": "holds", "ref": "#6", "text": "pr 6"}, {"relation": "holds", "ref": "#7", "text": "pr 7"}, '
+     '{"relation": "holds", "ref": "#8", "text": "pr 8"}, {"relation": "holds", "ref": "#9", "text": "pr 9"}, '
+     '{"relation": "holds", "ref": "#10", "text": "pr 10"}, {"relation": "holds", "ref": "#11", "text": "pr '
+     '11"}, {"relation": "holds", "ref": "#12", "text": "pr 12"}, {"relation": "holds", "ref": "#13", "text": '
+     '"pr 13"}, {"relation": "holds", "ref": "#14", "text": "pr 14"}], "changed": ["a", "b", "c", "d", "e"], '
+     '"notes": ""}',
+     {'state': 'advancing', 'warnings': ['too_long:doing', 'too_many:refs', 'too_many:changed']}),
+    # J7: repairable: trailing commas and a raw line break inside a string
+    ('{"doing": "Rebasing the branch.", "state": "stuck", "attention": "notice",\n'
+     ' "refs": [{"relation": "blocked-on", "ref": "external", "text": "the CI queue",},],\n'
+     ' "changed": ["rebased",],\n'
+     ' "notes": "The queue is long,\n'
+     'so this may take an hour.",}',
+     {'state': 'stuck',
+      'attention': 'notice',
+      'refs': [{'relation': 'blocked-on', 'ref': 'external', 'text': 'the CI queue'}],
+      'changed': ['rebased'],
+      'notes': 'The queue is long,\nso this may take an hour.',
+      'warnings': ['repaired']}),
+    # J8: plain text with no object (single-quoted pseudo-object): lands as prose in notes
+    ("{'doing': 'Waiting for CI.', 'state': 'stuck', 'attention': 'none'}",
+     {'doing': '',
+      'state': 'unknown',
+      'attention': 'none',
+      'refs': [],
+      'changed': [],
+      'notes': "{'doing': 'Waiting for CI.', 'state': 'stuck', 'attention': 'none'}",
+      'warnings': ['unparsed']}),
+])
+def test_json_digest_lands_fields_even_if_the_wire_format_is_broken(answer, expected):
+    from core.services.digest_question import _read
+    fields = _read(answer)
+    assert {key: fields[key] for key in expected} == expected
 
 
-def test_order_fences_and_cross_tag_warnings_do_not_waste_a_valid_answer():
-    result = validate('```xml\n<digest><STATE>stuck | soon</STATE><doing>Waiting</doing>\n'
-                      '<refs>asks | spoken | Which build?</refs></digest>\n```')
-    assert result['tags'] == dict(doing='Waiting', state='stuck', refs='asks | spoken | Which build?',
-                                  changed='', notes='')
+def test_record_preserves_roster_lines_without_exposing_control_characters_or_active_mentions(engine):
+    result = validate('```json\n{"doing":"Reading #<ses123>","state":"stuck","attention":"soon",'
+                      '"refs":[{"relation":"asks","ref":"spoken","text":"Which build?"}]}\n```')
+    assert result['tags'] == dict(doing='Reading ses123', state='stuck', changed='', notes='')
+    result['refs'][0].update(ref='one|two', text='Which | build?')
+    with engine.begin() as conn:
+        now = datetime.now(timezone.utc)
+        store.update_settings(conn, {'enabled': True})
+        assert store.reserve(conn, 'parent', now)
+        assert store.finish(conn, 'parent', now, digest=result, error=None)
+        stored = json.loads(conn.exec_driver_sql('SELECT digest_json FROM session_status').scalar_one())
+        assert 'refs' not in stored['tags'] and stored['refs'] == result['refs']
+        record = store.read(conn, 'parent')['digest']
+        assert record['refs_items'] == stored['refs']
+        assert record['tags']['refs'] == 'asks | one two | Which   build?'
     assert result['warnings'] == ['rule:R2'] and not result['ids_verified']
-    empty = VALID.replace('</digest>', '<refs>none | none | none</refs></digest>')
-    assert validate(empty)['tags']['refs'] == ''
+    assert validate('prose\r\nreason\rspoof\x1b')['text'] == 'prose\nreasonspoof'
+    assert validate('unstructured text')['tags']['notes'] == 'unstructured text'
+    assert validate('{"doing":"\\u001bunsafe"}')['tags']['doing'] == 'unsafe'
+
+
+def test_chat_codec_cannot_insert_a_second_system_message_in_the_middle_of_history():
+    # Chat inserts a system role even when rendering a tail alone. Other adapters don't.
+    from core.agent_core.ai.openai_chat import build_chat_payload
+    endpoint = ModelEndpoint('openai_chat', 'http://local.invalid', 'm', 'unbound')
+    req = ModelRequest(endpoint, '', (UserMessage((TextBlock('Aside?'),)),), (), 100)
+    parent = b'{"messages":[{"role":"system","content":"Original"},{"role":"user","content":"Old"}]}'
+    payload = _append(parent, json.dumps(build_chat_payload(req, req.messages)).encode(), 'openai_chat', Guards())
+    assert [m['role'] for m in payload['messages']] == ['system', 'user', 'user']
 
 
 def test_older_settings_writer_preserves_future_sections_and_enforces_integer_period(engine):
@@ -113,7 +230,7 @@ def test_indexed_reservation_survives_restart_and_only_the_latest_attempt_can_fi
             assert any('SEARCH ' in step and 'INDEX' in step for step in plan), plan
 
 
-def test_additive_upgrade_replay_downgrade_and_cascade_leave_the_parent_intact(tmp_path):
+def test_additive_upgrade_replay_and_downgrade_leave_the_parent_intact(tmp_path):
     path = tmp_path / 'test.sqlite'
     old, new = '20261219_0124', '20261219_0125'
     migrations.run_migrations(path, revision=old)
@@ -126,15 +243,25 @@ def test_additive_upgrade_replay_downgrade_and_cascade_leave_the_parent_intact(t
     command.stamp(migrations.alembic_config(path), old)
     migrations.run_migrations(path, revision=new)
     with sqlite3.connect(path) as db:
-        db.execute('PRAGMA foreign_keys=ON')
         assert db.execute('SELECT session_id FROM session_status').fetchone() == ('old',)
-        db.execute("DELETE FROM agent_sessions WHERE id='old'")
-        assert not db.execute('SELECT * FROM session_status').fetchall()
-        db.rollback()
     command.downgrade(migrations.alembic_config(path), old)
     with sqlite3.connect(path) as db:
         assert db.execute('SELECT id FROM agent_sessions').fetchone() == ('old',)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='session_status'").fetchone()
+
+
+def test_session_reclamation_deletes_the_ledger_and_late_completion_cannot_recreate_it(engine):
+    from sqlalchemy import select
+    from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
+
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        store.update_settings(conn, {'enabled': True})
+        assert store.reserve(conn, 'parent', now)
+        target = select(agent_sessions.c.id).where(agent_sessions.c.id == 'parent')
+        assert _delete_agent_session_rows(conn, target, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None) == 1
+        assert not store.finish(conn, 'parent', now, digest={'text': 'late'}, error=None)
+        assert store.read(conn, 'parent') is None
 
 
 @pytest.mark.asyncio
@@ -142,13 +269,76 @@ async def test_no_upload_or_no_permission_never_opens_a_window(engine):
     service = Digests(engine, None)
     await service.initialize()
     assert service.sent is None
-    assert (await service.refresh('parent', None, True))['code'] == 'switch_off'
+    assert (await service.refresh('parent', None, True, authority=instance_owner_context()))['code'] == 'switch_off'
     with engine.begin() as conn:
         store.update_settings(conn, {'enabled': True})
     for sid, code in [('parent', 'no_request'), ('other', 'not_vibey'), ('invisible', 'not_visible')]:
-        assert (await service.refresh(sid, None, True))['code'] == code
+        assert (await service.refresh(sid, None, True, authority=instance_owner_context()))['code'] == code
     with engine.connect() as conn:
         assert not store.read_many(conn, ['parent', 'other', 'invisible'])
+
+
+@pytest.mark.asyncio
+async def test_controller_rechecks_ipc_role_and_hides_inaccessible_targets_before_backend_or_window(engine):
+    # Roster visibility alone never looked at Project or Owner-only Bot access. Neither a
+    # supplied caller Session id nor this controller's ambient Owner may confer authority.
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+    _pair_instance()
+    service = Digests(engine, None)
+    controller = SimpleNamespace(agent_service=SimpleNamespace(agents={'vibey': SimpleNamespace(digests=service)}))
+    local = {'kind': 'local'}
+    member = {'kind': 'remote', 'resource_user_context': _snapshot('member')}
+    viewer = {'kind': 'remote', 'resource_user_context': _snapshot('viewer')}
+    for authority in [None, {}, viewer, member]:
+        assert (await handle(controller, {'authority': authority, 'settings': {'enabled': True}}))['code'] == 'not_owner'
+    assert (await handle(controller, {'authority': local, 'settings': {'enabled': True}}))['enabled']
+    assert (await handle(controller, dict(authority=member, session_id='parent')))['code'] == 'no_request'
+    assert (await handle(controller, dict(authority=viewer, session_id='parent')))['code'] == 'not_visible'
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='other'")
+        conn.exec_driver_sql("UPDATE agent_sessions SET id='ses_main' WHERE id='parent'")
+    for authority, sid in [(None, 'ses_main'), ({}, 'ses_main'), (viewer, 'ses_main'), (member, 'ses_main'),
+                           (local, 'other'), (local, 'missing'), (local, ''), (local, 'bad\rid')]:
+        reply = await handle(controller, dict(authority=authority, caller='ses_main', session_id=sid))
+        assert reply['code'] == 'not_visible' and '  ' not in reply['message']
+    assert (await handle(None, dict(authority=local, session_id='x')))['code'] == 'unavailable'
+    assert (await handle(None, dict(authority=local, settings={})))['code'] == 'unavailable'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('admitted', [False, True])
+async def test_local_refusal_withdraws_but_cancellation_after_admission_leaves_a_failed_window(engine, admitted):
+    # A pre-admission Hub error used to turn into 'stale'; a cancelled provider call wrote
+    # ready with no report. Exercise settlement across both sides of the admission signal.
+    async def resolve(**kwargs):
+        if admitted:
+            kwargs['attempt_observer']()
+            raise asyncio.CancelledError
+        return SimpleNamespace(outcome='refused')
+
+    controller = SimpleNamespace(model_hub_runtime=SimpleNamespace(service=SimpleNamespace(resolve=resolve)),
+                                 config=SimpleNamespace(language='en'))
+    service = Digests(engine, controller)
+    with engine.begin() as conn:
+        store.update_settings(conn, {'enabled': True})
+    await service.initialize()
+    ep = ModelEndpoint('anthropic', 'http://local.invalid', 'm', 'unbound', provider='anthropic',
+                       source_id='src_abcdefgh', source_identity='identity', via_hub=True)
+    request = ModelRequest(ep, '', (), (), 100)
+    await service.sent.capture('parent', 'm', request, 7, '')(b'{"messages":[{"role":"user","content":"Old"}]}', ep.source_id)
+    refresh = service.refresh('parent', None, True, authority=instance_owner_context())
+    if admitted:
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+    else:
+        result = await refresh
+        assert 'provider returned an error' in result['message']
+    with engine.connect() as conn:
+        row = store.read(conn, 'parent')
+        if admitted:
+            assert row['status'] == 'failed' and row['error'] == 'interrupted' and not row['digest']
+        else:
+            assert row is None
 
 
 def _events(hosted=False):
@@ -219,7 +409,7 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
     pending['properties']['not_sent'] = {'type': 'boolean'}
     writes = []
     event.listen(engine, 'before_cursor_execute', lambda c, cur, sql, *_: writes.append(sql) if sql.upper().startswith(('INSERT', 'UPDATE', 'DELETE')) else None)
-    result = await service.refresh('parent', None, True)
+    result = await service.refresh('parent', None, True, authority=instance_owner_context())
     assert result['code'] == ('vendor_cut' if hosted else 'done'), (result, reads, len(side))
     assert len(side) == 1
     assert side[0]['tools'] == parent[0]['tools'] and side[0]['system'] == parent[0]['system']
@@ -232,4 +422,4 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
     else:
         assert result['digest']['usage']['output_tokens'] == 7
     await asyncio.sleep(0)
-    assert (await service.refresh('parent', None, True))['code'] == ('cooling_none' if hosted else 'cooling')
+    assert (await service.refresh('parent', None, True, authority=instance_owner_context()))['code'] == ('cooling_none' if hosted else 'cooling')

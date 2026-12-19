@@ -72,7 +72,10 @@ def _append(parent: bytes, tail: bytes, protocol: str, guards: Guards) -> dict:
         raise Rejected('stale_request')
     # The adapter renders only the new messages. Preserve the original history, including cache
     # breakpoints, image bytes, opaque blocks and the leading developer/system message.
-    body[key].extend(extra[key])
+    added = extra[key]
+    if protocol == 'openai_chat' and added and added[0] == {'role': 'system', 'content': ''}:
+        added = added[1:]
+    body[key].extend(added)
     if not guards.lock_prefix:
         body.pop('tools', None)
         body.pop('tool_choice', None)
@@ -125,7 +128,7 @@ class SideTransport(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self.attempted:
-            raise Rejected('model')  # No adapter-internal retry, continuation or portable repair.
+            raise Rejected('model', 'refused')  # No adapter-internal retry, continuation or portable repair.
         self.attempted = True
         ep = self.prefix.request.endpoint
         payload = await asyncio.to_thread(_append, self.prefix.wire, request.content, ep.protocol, self.guards)
@@ -141,7 +144,7 @@ class SideTransport(httpx.AsyncBaseTransport):
             ),
         )
         if result.outcome is not None or not result.handle or result.handle.stream is None:
-            raise Rejected('model')
+            raise Rejected('model', 'refused')
         return httpx.Response(200, headers={**origin.response_headers(), 'content-type': 'text/event-stream'},
                               stream=_Body(self.service, result))
 
@@ -163,4 +166,6 @@ class SideTransport(httpx.AsyncBaseTransport):
                             break
         finally:
             hosted_start.reset(token)
-        raise Rejected('vendor_cut' if self.cut else 'model')
+        if self.cut:
+            raise Rejected('vendor_cut')
+        raise Rejected('model', 'refused')

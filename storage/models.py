@@ -292,7 +292,7 @@ session_who_lines = Table(
 
 session_status = Table(
     "session_status", metadata,
-    Column("session_id", String, ForeignKey("agent_sessions.id", ondelete="CASCADE"), primary_key=True),
+    Column("session_id", String, primary_key=True),
     Column("last_attempt_at", String, nullable=False),
     Column("status", String, nullable=False),
     Column("error", String),

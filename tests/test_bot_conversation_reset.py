@@ -63,8 +63,23 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     await bot.agent.handle_message(bot.request("old user conversation"))
     before = [*bot.rows("user"), *bot.rows("result")]
 
+    # A conversation reset must clear both the upload and the previous answer, not just
+    # the projected transcript. Preserve the cooldown and fence an in-flight completion.
+    from datetime import timezone
+    from storage import session_digest
+    from modules.agents.vibey.side_question import Prefix
+    now = datetime.now(timezone.utc)
+    with engine.begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        assert session_digest.reserve(conn, bot_id, now)
+    bot.agent.digests.configure(True)
+    bot.agent.digests.sent.latest[bot_id] = Prefix(bot.provider.requests[-1], b'', b'', 1, '', 'm')
     result = await bot.agent.reset_conversation(bot_id, notice="Conversation reset")
     assert result["ok"]
+    assert bot_id not in bot.agent.digests.sent.latest
+    with engine.begin() as conn:
+        assert not session_digest.finish(conn, bot_id, now, digest={'text': 'old'}, error=None)
+        assert session_digest.read(conn, bot_id)['status'] == 'failed'
     reset_at = result["message"]["created_at"]
     assert [*bot.rows("user"), *bot.rows("result")] == before
     assert memory.read_text() == "memory stays\n"

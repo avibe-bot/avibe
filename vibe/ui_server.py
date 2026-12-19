@@ -5848,9 +5848,13 @@ async def session_whiteboard_setting(starlette_request: FastAPIRequest):
         if not authority or not authority.is_instance_owner:
             return jsonify({"ok": False, "code": "not_owner"}), 403
         if request.method == "PUT":
-            body = request.json
-            result = await internal_client.session_digest({"authority": preview_caller(authority), "settings": body})
-            return jsonify(result), 200 if "enabled" in result else 400 if result.get('code') == 'invalid_payload' else 503
+            try:
+                result = await internal_client.session_digest({'authority': preview_caller(authority), 'settings': request.json})
+            except Exception as exc:
+                logger.warning('Session whiteboard unavailable: %s', type(exc).__name__)
+                return _editor_refusal('unavailable')
+            code = result.get('code')
+            return jsonify(result), 200 if 'enabled' in result else {'invalid_payload': 400, 'not_owner': 403}.get(code, 503)
         data = await _session_db(lambda: _projects_engine().connect(), session_digest.settings)
         return jsonify(data)
 

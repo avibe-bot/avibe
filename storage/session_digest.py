@@ -66,7 +66,15 @@ def read_many(conn: Connection, session_ids: Iterable[str]) -> dict[str, dict]:
             f"SELECT * FROM session_status WHERE session_id IN ({','.join('?' for _ in batch)})", batch,
         ).mappings():
             data = dict(row)
-            data['digest'] = json.loads(data.pop('digest_json') or 'null')
+            data['digest'] = digest = json.loads(data.pop('digest_json') or 'null')
+            if digest and 'refs' in digest:
+                # Only older roster readers want delimited lines. Never round-trip this
+                # lossy view into the stored fields or the next model request.
+                digest['refs_items'] = digest['refs']
+                digest['tags']['refs'] = '\n'.join(
+                    ' | '.join(r[k].replace('|', ' ') for k in ('relation', 'ref', 'text'))
+                    for r in digest['refs']
+                )
             started = datetime.fromisoformat(row['last_attempt_at'])
             data['cooldown_until'] = (started + cooldown).isoformat()
             # A controller crash cannot leave a permanent spinner. Calls time out after 120s.
@@ -95,7 +103,15 @@ def reserve(conn: Connection, sid: str, now: datetime) -> bool:
     ).rowcount)
 
 
+def invalidate(conn: Connection, sid: str) -> None:
+    """Drop the old conversation's answer and fence pending finishes, keeping the paid window."""
+    conn.exec_driver_sql("UPDATE session_status SET digest_json=NULL, status='failed', error='stale_request' "
+                         "WHERE session_id=?", (sid,))
+
+
 def finish(conn: Connection, sid: str, started: datetime, *, digest: dict | None, error: str | None) -> bool:
+    if not digest and not error:
+        error = 'interrupted'
     return bool(conn.exec_driver_sql(
         "UPDATE session_status SET status=?,error=?,digest_json=COALESCE(?,digest_json) "
         "WHERE session_id=? AND status='refreshing' AND last_attempt_at=?",

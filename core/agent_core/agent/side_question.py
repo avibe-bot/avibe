@@ -39,7 +39,7 @@ async def ask(question: Question, send: Callable[[tuple, Guards], Awaitable[Assi
                 usage[key] += getattr(answer.usage, key)
         if not answer.tool_calls:
             if answer.stop_reason != 'stop':
-                raise Rejected('model')
+                raise Rejected('model', 'interrupted')
             text = ''.join(block.text for block in answer.content if isinstance(block, TextBlock))
             return question.validate(text), usage
         # Even calls on the second response get paired errors, but never a third send.

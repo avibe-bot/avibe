@@ -14,7 +14,7 @@ MIGRATION_COMPATIBILITY = "additive"
 def upgrade() -> None:
     op.create_table(
         "session_status",
-        sa.Column("session_id", sa.String(), sa.ForeignKey("agent_sessions.id", ondelete="CASCADE"), primary_key=True),
+        sa.Column("session_id", sa.String(), primary_key=True),
         sa.Column("last_attempt_at", sa.String(), nullable=False),
         sa.Column("status", sa.String(), nullable=False),
         sa.Column("error", sa.String()),

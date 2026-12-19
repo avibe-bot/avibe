@@ -171,7 +171,6 @@ PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
     "session_delegations",
     "agent_events",
     "session_who_lines",
-    "session_status",
     "configured_assistants",
     "session_digests",
     "session_cache_state",
@@ -238,6 +237,7 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
+        "session_status",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {

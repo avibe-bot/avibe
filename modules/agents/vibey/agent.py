@@ -734,7 +734,10 @@ class VibeyAgent(BaseAgent):
                 # Finish T3 under the lock so recovery cannot admit both copies.
                 for item in await self._recovered_inputs(session_id, turn_id=stopped_turn_id):
                     await self.store.consume_input(session_id, item.message_id, item.message)
-            return await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+            result = await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+            if result.get('ok'):
+                self.digests.forget(session_id)
+            return result
 
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
