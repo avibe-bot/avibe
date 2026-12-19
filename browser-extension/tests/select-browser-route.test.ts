@@ -74,4 +74,14 @@ describe('browser route selection', () => {
     await expect(selectBrowserRoute(candidate, connect, running, now, undefined, lan)).rejects.toBe(failure);
     expect(connect).toHaveBeenCalledTimes(2);
   });
+
+  it('does not follow a LAN redirect or treat it as a reason to fall back', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, {
+      status: 302, headers: { Location: 'http://192.168.70.25:49153/' },
+    }));
+    const connect = vi.fn((port?: number, signal?: AbortSignal, host?: string) => HttpStream.openLan(host!, port!, signal!, fetcher));
+    await expect(selectBrowserRoute(undefined, connect, running, now, undefined, lan)).rejects.toBeInstanceOf(InvalidTransportResponse);
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ credentials: 'omit', redirect: 'manual' });
+  });
 });

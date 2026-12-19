@@ -72,7 +72,9 @@ export const SettingsServicePage: React.FC = () => {
     setBrowserLanError(false);
     try {
       await api.mutateConfig([setConfigField(['ui', 'browser_lan_enabled'], enabled)]);
-      setConfig((current: any) => ({ ...current, ui: { ...current.ui, browser_lan_enabled: enabled } }));
+      setConfig((current: { ui?: Record<string, unknown> } | null) => current && ({
+        ...current, ui: { ...current.ui, browser_lan_enabled: enabled },
+      }));
     } catch {
       setBrowserLanError(true);
     } finally {
@@ -364,6 +366,7 @@ export const SettingsServicePage: React.FC = () => {
             </div>
           )}
         />
+        {/* ui/design: settings/service/browser-lan */}
         {canChangeListener && config?.capabilities?.browser_lan === true && (
           <SettingsRow
             title={t('settings.browserLanTitle')}

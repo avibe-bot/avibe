@@ -1,8 +1,14 @@
 """Select directly attached private IPv4 addresses for the browser listener."""
 
+import json
+import os
 import re
 import socket
+import subprocess
+import sys
+from collections.abc import Callable
 from ipaddress import IPv4Address, IPv4Interface, IPv4Network
+from pathlib import Path
 from typing import TypedDict
 
 import psutil
@@ -40,15 +46,41 @@ def _default_source() -> str | None:
         return None
 
 
+def _windows_physical_adapters() -> set[str]:
+    # Friendly names can be localized or renamed. Query the physical adapter
+    # inventory rather than guessing from "Ethernet", "Wi-Fi", or VPN names.
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    try:
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+             "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+             "ConvertTo-Json -Compress -InputObject @((Get-NetAdapter -Physical -ErrorAction Stop).Name)"],
+            capture_output=True, encoding="utf-8-sig", timeout=4, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        names = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return set()
+    return {name.casefold() for name in names if isinstance(name, str)} if isinstance(names, list) else set()
+
+
+def _physical_interfaces() -> Callable[[str], bool]:
+    if sys.platform == "win32":
+        physical = _windows_physical_adapters()
+        return lambda name: name.casefold() in physical
+    return lambda name: _PHYSICAL.fullmatch(name) is not None
+
+
 def lan_interfaces() -> list[IPv4Interface]:
     try:
         stats = psutil.net_if_stats()
         addresses = psutil.net_if_addrs()
     except (OSError, psutil.Error):
         return []
+    physical = _physical_interfaces()
     result: list[IPv4Interface] = []
     for name, entries in sorted(addresses.items()):
-        if not _PHYSICAL.fullmatch(name) or name not in stats or not stats[name].isup:
+        if not physical(name) or name not in stats or not stats[name].isup:
             continue
         flags = getattr(stats[name], "flags", "").split(",")
         if "loopback" in flags or "pointopoint" in flags:

@@ -826,6 +826,28 @@ def test_browser_lan_prefers_the_default_private_interface_and_excludes_virtual_
     assert addresses.lan_interfaces() == [IPv4Interface("192.168.70.20/24"), IPv4Interface("10.22.4.20/24")]
 
 
+def test_browser_lan_windows_uses_the_os_physical_inventory_not_english_or_virtual_adapter_names(monkeypatch):
+    from vibe import browser_lan_addresses as addresses
+
+    interfaces = {"Wi-Fi": "192.168.70.20", "Réseau bureau": "10.22.4.20", "Ethernet 5": "172.16.5.20"}
+    monkeypatch.setattr(addresses, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(addresses, "_default_source", lambda: "192.168.70.20")
+    monkeypatch.setattr(addresses.psutil, "net_if_stats",
+                        lambda: {name: SimpleNamespace(isup=True, flags="") for name in interfaces})
+    monkeypatch.setattr(addresses.psutil, "net_if_addrs", lambda: {
+        name: [SimpleNamespace(family=socket.AF_INET, address=host, netmask="255.255.255.0", ptp=None)]
+        for name, host in interfaces.items()
+    })
+
+    def list_physical(command, **kwargs):
+        assert "Get-NetAdapter -Physical" in command[-1]
+        assert "-NoProfile" in command
+        return SimpleNamespace(stdout='["Wi-Fi","Réseau Bureau"]')
+
+    monkeypatch.setattr(addresses.subprocess, "run", list_physical)
+    assert addresses.lan_interfaces() == [IPv4Interface("192.168.70.20/24"), IPv4Interface("10.22.4.20/24")]
+
+
 @pytest.mark.asyncio
 async def test_lan_channel_uses_socket_peer_and_endpoint_not_forwarded_headers(account_socket):
     from vibe.ui_browser_account_channel import create_local_browser_app

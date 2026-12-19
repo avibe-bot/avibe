@@ -49,6 +49,7 @@ CID = "avibe-browser-fixture"
 ACCOUNT = {"id": "linked-account", "email": "linked@example.test"}
 LAN_HOSTS = ("192.168.81.10", "192.168.81.11")
 LAN_NETWORK = IPv4Network("192.168.81.0/24")
+LAN_CLIENT = "192.168.81.20"
 
 
 def encode(value):
@@ -60,8 +61,9 @@ def encode(value):
 def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mode):
     assert os.environ.get("AVIBE_HOME") == str(tmp_path)
     staging = build_mode == "staging"
-    lan_exec = os.environ.get("AVIBE_LINK_FIXTURE_LAN_EXEC") if staging else None
-    if lan_exec:
+    lan_fixture = staging and os.environ.get("AVIBE_LINK_FIXTURE_LAN") == "1"
+    lan_exec = os.environ.get("AVIBE_LINK_FIXTURE_LAN_EXEC") if lan_fixture else None
+    if lan_fixture:
         assert sys.platform == "linux"
         netns = os.environ.get("AVIBE_LAN_INSTANCE_NS", "")
         assert re.fullmatch(r"avibe-instance-[A-Za-z0-9]{6}", netns)
@@ -192,10 +194,11 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
         bindings = {("127.0.0.1", loopback_port): None}
         lan_sockets = []
         lan_candidates = []
-        if lan_exec:
-            account_bridge = sockets.enter_context(socket.socket())
-            account_bridge.bind((LAN_HOSTS[0], port))
-            account_sockets.append(account_bridge)
+        if lan_fixture:
+            if lan_exec:
+                account_bridge = sockets.enter_context(socket.socket())
+                account_bridge.bind((LAN_HOSTS[0], port))
+                account_sockets.append(account_bridge)
             for host in LAN_HOSTS:
                 test_socket = sockets.enter_context(socket.socket())
                 test_socket.bind((host, 0))
@@ -331,7 +334,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                 return JSONResponse({
                     "connections": len(state.service._by_device), "gets": stream_gets, "local_gets": local_gets,
                     "posts": posts, "loopback_port": loopback_port, "lan_gets": lan_gets,
-                    "lan_candidate": lan_candidates[lan_index] if lan_exec else None,
+                    "lan_candidate": lan_candidates[lan_index] if lan_fixture else None,
                     "active": [row["id"] for row in rows if row["ended_reason"] is None],
                     "attached": [connection.recovered_hold_id for connection in state.service._by_device.values()
                                  if connection.recovered_hold_id is not None],
@@ -397,8 +400,11 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
                                          "binding_id": claims["binding_id"], "key_version": claims["key_version"],
                                          "public_key": encode(state.key),
                                          "local_candidate": {"port": loopback_port, "exp": now + 180}}]}
-                if lan_exec:
-                    fields["instances"][0]["lan_candidates"] = [{**lan_candidates[lan_index], "exp": now + 180}]
+                if lan_fixture:
+                    working = {**lan_candidates[lan_index], "exp": now + 180}
+                    # No host occupies this address in the test network.
+                    unreachable = {"host": "192.168.81.12", "port": working["port"], "exp": now + 180}
+                    fields["instances"][0]["lan_candidates"] = [unreachable, working] if lan_index == 0 else [working]
                 head = {"typ": "avibe-browser-manifest+jwt", "alg": "EdDSA", "kid": client_id}
                 signed = ".".join(encode(json.dumps(part).encode()) for part in (head, fields))
                 return JSONResponse({"manifest": signed + "." + encode(manifest_signer.sign(signed.encode()))})
@@ -424,6 +430,8 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
             trace = {"method": method, "cookie": b"cookie" in headers, "authorization": b"authorization" in headers,
                      "origin": headers.get(b"origin", b"").decode(), "query": bool(scope["query_string"]),
                      "loopback": loopback, "lan": lan is not None}
+            if lan is not None:
+                trace["expected_peer"] = scope["client"][0] == LAN_CLIENT
             if method == "OPTIONS":
                 trace["preflight_method"] = headers.get(b"access-control-request-method", b"").decode()
             requests.append(trace)
@@ -532,7 +540,7 @@ def test_extension_with_instance(account_socket, monkeypatch, tmp_path, build_mo
             env["AVIBE_LINK_FIXTURE_BUILD_MODE"] = build_mode
             launcher = [lan_exec, str(port), LAN_HOSTS[0]] if lan_exec else []
             subprocess.run([*launcher, "node", "tests/instance-link-chromium.mjs"], cwd=ROOT / "browser-extension",
-                           env=env, check=True, timeout=120)
+                           env=env, check=True, timeout=220 if lan_exec else 120)
         finally:
             server.should_exit = True
             local_server.should_exit = True

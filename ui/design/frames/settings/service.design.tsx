@@ -18,6 +18,11 @@ const boundConfig = {
     vibe_cloud: { ...settingsConfig.remote_access.vibe_cloud, instance_id: 'inst_demo' },
   },
 };
+const browserLanConfig = {
+  ...boundConfig,
+  ui: { ...boundConfig.ui, browser_lan_enabled: false },
+  capabilities: { ...boundConfig.capabilities, browser_lan: true },
+};
 
 const diskSpaceRefusal = {
   kind: 'insufficient_disk_space' as const,
@@ -75,6 +80,26 @@ const designFrames = frames([
     status: 'shipped',
     route,
     fixtures: settingsFixtures({ '/api/config': boundConfig }),
+    render: page,
+  },
+  {
+    name: 'browser-lan',
+    title: 'Settings · Service · Browser LAN consent',
+    width: 1440,
+    height: 900,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({ '/api/config': browserLanConfig }),
+    render: page,
+  },
+  {
+    name: 'browser-lan-phone',
+    title: 'Settings · Service · Browser LAN consent · Phone',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route,
+    fixtures: settingsFixtures({ '/api/config': browserLanConfig }),
     render: page,
   },
   {

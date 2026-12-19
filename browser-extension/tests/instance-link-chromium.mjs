@@ -11,7 +11,8 @@ const { AVIBE_LINK_FIXTURE_ACCOUNT_ORIGIN: account, AVIBE_LINK_FIXTURE_INSTANCE_
   AVIBE_LINK_FIXTURE_DIALOG_CHECK: dialogCheck, AVIBE_LINK_FIXTURE_EVIDENCE: evidence,
   AVIBE_LINK_FIXTURE_TEST_SNAPSHOT: snapshotMode, AVIBE_LINK_FIXTURE_BUILD_MODE: buildMode } = process.env;
 const staging = buildMode === 'staging';
-const lan = staging && Boolean(process.env.AVIBE_LINK_FIXTURE_LAN_EXEC);
+const lanFixture = staging && process.env.AVIBE_LINK_FIXTURE_LAN === '1';
+const lan = lanFixture && Boolean(process.env.AVIBE_LINK_FIXTURE_LAN_EXEC);
 assert.ok(account && instance && site && pem && controlKey && scratch);
 if (process.platform === 'darwin') assert.ok(dialogCheck, 'Set a macOS system dialog check before starting Chromium');
 const checkDialogs = () => {
@@ -34,7 +35,7 @@ const browser = await chromium.launchPersistentContext(profile, {
   channel: 'chromium', headless: true, locale: 'en-US',
   args: [...flags, `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
     `--ignore-certificate-errors-spki-list=${trust}`, '--disable-background-networking', '--disable-sync', '--no-proxy-server',
-    `--host-resolver-rules=${resolver}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1${lan ? ', EXCLUDE 192.168.81.10, EXCLUDE 192.168.81.11' : ''}`],
+    `--host-resolver-rules=${resolver}, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1${lanFixture ? ', EXCLUDE 192.168.81.10, EXCLUDE 192.168.81.11, EXCLUDE 192.168.81.12' : ''}`],
 });
 let dialogFailure;
 const dialogTimer = setInterval(() => {
@@ -71,12 +72,17 @@ async function verifyLink() {
   const localOrigin = lan ? `http://${candidates.lan_candidate.host}:${candidates.lan_candidate.port}` :
     `http://127.0.0.1:${candidates.loopback_port}`;
   const channelUrl = account + '/api/device/v1/browser/connection';
-  for (const endpoint of [channelUrl, localOrigin + '/api/device/v1/browser/connection']) {
-    for (const headers of [
-      { Origin: `chrome-extension://${'a'.repeat(32)}` },
-      { Origin: extensionOrigin, Cookie: '__Host-vibe_remote_session=synthetic-lax' },
-      { Origin: extensionOrigin, Authorization: 'Bearer synthetic-denied' },
-    ]) assert.equal((await api.get(endpoint, { headers })).status(), 403);
+  const directChannelUrl = localOrigin + '/api/device/v1/browser/connection';
+  // The two-node TLS bridge serves the test account and page; from that peer,
+  // the workbench's remote-access gate runs before its tunnel channel handler.
+  const transportChecks = [['direct listener', directChannelUrl]];
+  if (!lan) transportChecks.unshift(['TLS fixture', channelUrl]);
+  for (const [route, endpoint] of transportChecks) {
+    for (const [caseName, headers] of [
+      ['wrong extension origin', { Origin: `chrome-extension://${'a'.repeat(32)}` }],
+      ['cookie', { Origin: extensionOrigin, Cookie: '__Host-vibe_remote_session=synthetic-lax' }],
+      ['authorization', { Origin: extensionOrigin, Authorization: 'Bearer synthetic-denied' }],
+    ]) assert.equal((await api.get(endpoint, { headers })).status(), 403, `${route} must reject ${caseName}`);
   }
   assert.equal((await api.get(localOrigin + '/api/session')).status(), 404);
   const page = browser.pages()[0] ?? await browser.newPage();
@@ -103,7 +109,7 @@ async function verifyLink() {
   await expect.poll(async () => (await control()).connections, { timeout: 20_000 }).toBe(1);
   await expect(popup.getByText('Connected', { exact: true })).toBeVisible();
   assert.equal((await control()).local_gets, lan ? 0 : 1);
-  if (lan) assert.deepEqual((await control()).lan_gets, [1, 0]);
+  if (lanFixture) assert.deepEqual((await control()).lan_gets, lan ? [1, 0] : [0, 0]);
   assert.equal((await control()).gets, 0);
   console.log(`Signed manifest, ${lan ? 'LAN' : 'loopback'} Noise handshake, and authenticated link passed`);
   async function stopBackground() {
@@ -186,10 +192,23 @@ async function verifyLink() {
     const original = await snapshot(hold);
     assert.equal(original.code, 'ok');
     assert.match(original.snapshot, /Example invoice café/);
+    let idleMs;
+    if (lan) {
+      const idleStart = Date.now();
+      const oldStream = (await control()).lan_gets;
+      await popup.close();
+      await new Promise((resolve) => setTimeout(resolve, 92_000));
+      assert.equal((await snapshot(hold)).snapshot, original.snapshot);
+      idleMs = Date.now() - idleStart;
+      assert.deepEqual((await control()).lan_gets, oldStream, 'Idle or renewed LAN manifests must not replace a healthy stream');
+      popup = await openPopup();
+    }
     const before = await control();
     if (lan) {
       assert.deepEqual(await control({ snapshot: hold, cut_snapshot_result: true }), { code: 'connection_interrupted' });
       await control({ move_lan: true });
+      await stopBackground();
+      await popup.reload();
     } else await control({ route_offline: true, replace_connection: true });
     await expect.poll(async () => (await control()).attached).toEqual([]);
     assert.deepEqual((await control()).active, [hold]);
@@ -206,16 +225,21 @@ async function verifyLink() {
       assert.equal(after.local_gets, 0);
       assert.equal(after.lan_gets[0], before.lan_gets[0]);
       assert.ok(after.lan_gets[1] >= 1, 'A different LAN address recovered the same hold');
-    } else assert.ok(after.local_gets > before.local_gets, 'A different loopback stream recovered the same hold');
+    } else {
+      assert.ok(after.local_gets > before.local_gets, 'A different loopback stream recovered the same hold');
+      if (lanFixture) assert.deepEqual(after.lan_gets, [0, 0], 'Loopback wins when both candidates are available');
+    }
     assert.equal(after.gets, 0, 'Staging never opened the managed HTTPS channel');
     const local = after.requests.filter((request) => (lan ? request.lan : request.loopback) && (request.status === 200 || request.status === 204));
     assert.ok(local.some(({ preamble }) => preamble));
     assert.ok(local.every((row) => row.origin === extensionOrigin && !row.cookie && !row.authorization && !row.query));
+    if (lan) assert.ok(local.every(({ expected_peer }) => expected_peer), 'LAN peer is the separate Chrome node');
     await takeBack({ capture: () => photo('taken-back') });
     assert.deepEqual(await snapshot(hold), { code: 'hold_inactive' });
     const log = { build: 'staging', chrome: browser.browser().version(), oauth: true, signedManifest: true, route: lan ? 'lan' : 'loopback',
       activeTab: true, paused: true, sameHoldRecovered: true, takenBack: true, tunnelGets: after.gets,
-      localGets: after.local_gets, ...(lan && { lanGets: after.lan_gets, noInFlightReplay: true, addressChange: true }) };
+      localGets: after.local_gets, ...(lanFixture && { lanGets: after.lan_gets }),
+      ...(lan && { noInFlightReplay: true, addressChange: true, idleMs, isolatedSocketPeer: true }) };
     console.log(JSON.stringify(log));
     if (evidence) writeFileSync(join(evidence, 'staging-link.json'), JSON.stringify(log, null, 2) + '\n');
   }

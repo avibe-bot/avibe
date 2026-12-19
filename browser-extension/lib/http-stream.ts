@@ -28,16 +28,17 @@ export class HttpStream {
   }
 
   static async openLan(host: string, port: number, signal: AbortSignal, fetcher = fetch) {
-    return this.connect(lanOrigin(host, port), fetcher, signal);
+    // Observe a redirect as an invalid protocol response without following it.
+    return this.connect(lanOrigin(host, port), fetcher, signal, 'manual');
   }
 
-  private static async connect(origin: string, fetcher: typeof fetch, signal?: AbortSignal) {
+  private static async connect(origin: string, fetcher: typeof fetch, signal?: AbortSignal, redirect: RequestRedirect = options.redirect) {
     const url = new URL(connectionPath, origin);
     const abort = new AbortController();
     const deadline = setTimeout(() => abort.abort(), 5_000);
     try {
       const streamSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-      const response = await fetcher(url, { ...options, cache: 'no-store', signal: streamSignal }).catch(() => {
+      const response = await fetcher(url, { ...options, redirect, cache: 'no-store', signal: streamSignal }).catch(() => {
         throw new TransportUnavailable('Stream unavailable');
       });
       if (response.status === 404 || response.status === 503) throw new TransportUnavailable('Endpoint unavailable');
