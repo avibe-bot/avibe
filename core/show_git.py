@@ -1,4 +1,9 @@
-"""Native Git checkpoints for existing Show Page workspaces."""
+"""Native Git checkpoints for existing Show Page workspaces.
+
+Dormant repository packing runs in a bounded background sweep by default. Set
+``AVIBE_SHOW_GIT_DORMANT_SWEEP=0`` before service startup to disable that sweep
+without disabling turn-boundary checkpoints.
+"""
 
 from __future__ import annotations
 
@@ -42,6 +47,8 @@ SHOW_GIT_DORMANT_SECONDS = 24 * 60 * 60
 SHOW_GIT_SWEEP_INITIAL_DELAY_SECONDS = 10 * 60
 SHOW_GIT_SWEEP_INTERVAL_SECONDS = 60 * 60
 SHOW_GIT_PACK_NICE = 10
+SHOW_GIT_PACK_WINDOW_MEMORY = "128m"
+SHOW_GIT_DORMANT_SWEEP_ENV = "AVIBE_SHOW_GIT_DORMANT_SWEEP"
 STALE_INDEX_LOCK_SECONDS = 5 * 60
 GIT_COMMAND_TIMEOUT_SECONDS = 60
 MAINTENANCE_QUIET_SECONDS = 10 * 60
@@ -728,7 +735,11 @@ class ShowGitRepository:
         self._pack_loose_objects(consolidate=consolidate)
 
     def _pack_loose_objects(self, *, consolidate: bool) -> None:
-        command = ["repack"]
+        command = [
+            "-c", "pack.threads=1",
+            "-c", f"pack.windowMemory={SHOW_GIT_PACK_WINDOW_MEMORY}",
+            "repack",
+        ]
         if consolidate:
             command.append("-A")
         command.append("-d")
@@ -744,6 +755,7 @@ class ShowGitRepository:
                 "-c", "gc.reflogExpireUnreachable=never",
                 "-c", "gc.worktreePruneExpire=never",
                 "-c", "pack.threads=1",
+                "-c", f"pack.windowMemory={SHOW_GIT_PACK_WINDOW_MEMORY}",
                 "gc", "--prune=now",
             ],
             timeout=GIT_MAINTENANCE_TIMEOUT_SECONDS,
@@ -987,13 +999,14 @@ class ShowGitRepository:
         commit_env: dict[str, str] | None = None,
         nice: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
+        git_subcommand = next((arg for arg in args if arg in {"repack", "gc"}), "")
         result = self._run_raw(
             [f"--git-dir={self.gitdir}", f"--work-tree={self.workspace}", *args],
             timeout=timeout,
             input_text=input_text,
             commit_env=commit_env,
             interruptible=args[0] in {"rev-list", "log", "count-objects", "merge-base"},
-            packing=args[0] == "repack" or args[-2:-1] == ["gc"],
+            packing=git_subcommand in {"repack", "gc"},
             nice=nice,
         )
         if check and result.returncode != 0:
@@ -1013,6 +1026,11 @@ class ShowGitRepository:
 
 
 _UNSET = object()
+
+
+def _dormant_sweep_enabled_from_env() -> bool:
+    value = os.environ.get(SHOW_GIT_DORMANT_SWEEP_ENV, "1").strip().lower()
+    return value not in {"0", "false", "no", "off"}
 
 
 def _workspace_has_content(workspace: Path) -> bool:
@@ -1038,6 +1056,14 @@ def _bot_directory_for_session(session_id: str) -> Path | None:
         return None
     directory = bot_directory(handle)
     return directory if directory.is_dir() else None
+
+
+def _show_checkpoint_source_exists(session_id: str) -> bool:
+    return (
+        paths.get_show_page_dir(session_id).is_dir()
+        or paths.get_show_git_dir(session_id).is_dir()
+        or _bot_directory_for_session(session_id) is not None
+    )
 
 
 class ShowGitCheckpointService:
@@ -1081,6 +1107,7 @@ class ShowGitCheckpointService:
         self._message_link_jobs: dict[str, Future[None]] = {}
         self._sweep_stop = threading.Event()
         self._sweep_thread: threading.Thread | None = None
+        self._dormant_sweep_enabled = True
 
     @property
     def enabled(self) -> bool:
@@ -1100,6 +1127,9 @@ class ShowGitCheckpointService:
         self._subscription_id = event_bus.subscribe_callback(self._handle_event)
         _record_checkpoint_service_state(True)
         self._sweep_stop.clear()
+        self._dormant_sweep_enabled = _dormant_sweep_enabled_from_env()
+        if not self._dormant_sweep_enabled:
+            return
         self._sweep_thread = threading.Thread(
             target=self._dormant_sweep_loop,
             name="show-git-dormant-sweep",
@@ -1432,9 +1462,7 @@ class ShowGitCheckpointService:
         turn_id = str(data.get("turn_id") or "").strip() or None
         if (
             event_type == "turn.start"
-            and not paths.get_show_page_dir(session_id).is_dir()
-            and not paths.get_show_git_dir(session_id).is_dir()
-            and _bot_directory_for_session(session_id) is None
+            and not _show_checkpoint_source_exists(session_id)
         ):
             # A first path-owned lifecycle event can precede workspace creation.
             # Avoid queuing a PRE_TURN job that would observe files created later
@@ -1469,6 +1497,8 @@ class ShowGitCheckpointService:
     def _checkpoint_turn_end(self, session_id: str, turn_id: str | None) -> ShowGitRepository | None:
         try:
             active = self._active_turns.pop(session_id, None)
+            if active is None and not _show_checkpoint_source_exists(session_id):
+                return None
             if active is None:
                 context = (
                     load_turn_checkpoint_context(session_id, turn_id=turn_id)

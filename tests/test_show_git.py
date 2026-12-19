@@ -91,6 +91,41 @@ def _head_message(repo: ShowGitRepository) -> str:
     return _platform_git(repo, "log", "-1", "--format=%B").stdout.rstrip()
 
 
+
+
+def test_repack_with_config_prefix_is_detected_as_packing(resolved_git, monkeypatch):
+    repo = _repo("ses_repack_detection", resolved_git)
+    captured = {}
+
+    def fake_run_raw(args, **kwargs):
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(repo, "_run_raw", fake_run_raw)
+    repo._run(
+        ["-c", "pack.threads=1", "-c", "pack.windowMemory=128m", "repack", "-d"],
+        check=True,
+    )
+
+    assert captured["packing"] is True
+
+
+def test_pack_loose_objects_bounds_threads_and_window_memory(resolved_git, monkeypatch):
+    repo = _repo("ses_repack_limits", resolved_git)
+    commands = []
+    monkeypatch.setattr(
+        repo,
+        "_run_checked",
+        lambda args, **_kwargs: commands.append(args) or subprocess.CompletedProcess(args, 0, "", ""),
+    )
+
+    repo._pack_loose_objects(consolidate=True)
+
+    assert commands == [[
+        "-c", "pack.threads=1", "-c", "pack.windowMemory=128m", "repack", "-A", "-d",
+    ]]
+
+
 def test_missing_workspace_never_creates_checkpoint_paths(resolved_git):
     repo = _repo("ses_missing", resolved_git)
 
@@ -750,13 +785,17 @@ def test_consolidation_keeps_unreachable_objects_loose(resolved_git, monkeypatch
         check=True,
         capture_output=True,
     ).stdout.strip()
+    _platform_git(repo, "update-ref", "refs/avibe/test-orphan", orphan_oid)
+    _platform_git(repo, "repack", "-a", "-d")
+    _platform_git(repo, "update-ref", "-d", "refs/avibe/test-orphan")
+    orphan_path = repo.gitdir / "objects" / orphan_oid[:2] / orphan_oid[2:]
+    assert not orphan_path.exists()
     monkeypatch.setattr(show_git, "MAX_GITDIR_BYTES", 1)
 
     repo.maintain()
 
     assert _platform_git(repo, "cat-file", "-p", orphan_oid).stdout == "unreachable restore artifact\n"
-    orphan_path = repo.gitdir / "objects" / orphan_oid[:2] / orphan_oid[2:]
-    assert orphan_path.is_file()
+    assert _platform_git(repo, "cat-file", "-e", orphan_oid).returncode == 0
     assert _commit_count(repo) == 4
 
 
@@ -1446,6 +1485,25 @@ def test_agent_initiated_turn_reuses_fsm_bus_lifecycle(resolved_git, monkeypatch
     ]
 
 
+
+
+def test_non_show_turn_end_skips_storage_context_lookup(resolved_git, monkeypatch):
+    session_id = "ses_non_show_turn_end"
+    monkeypatch.setattr(
+        show_git,
+        "load_turn_checkpoint_context",
+        lambda *_args, **_kwargs: pytest.fail("non-Show turn.end queried storage"),
+    )
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    service.start(bus)
+    try:
+        bus.publish("turn.end", {"session_id": session_id})
+        assert service._worker.drain(5)
+    finally:
+        service.stop()
+
+
 def test_empty_workspace_waits_for_real_content_before_creating_show_git(resolved_git, monkeypatch):
     session_id = "ses_lazy_shell"
     workspace = _workspace(session_id)
@@ -1496,6 +1554,20 @@ def test_workspace_content_probe_runs_on_checkpoint_worker(resolved_git, monkeyp
 
     assert probe_threads
     assert all(name == "show-git-checkpoints" for name in probe_threads)
+
+
+
+
+def test_dormant_sweep_can_be_disabled_at_service_start(resolved_git, monkeypatch):
+    monkeypatch.setenv(show_git.SHOW_GIT_DORMANT_SWEEP_ENV, "0")
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    service.start(bus)
+    try:
+        assert service._dormant_sweep_enabled is False
+        assert service._sweep_thread is None
+    finally:
+        service.stop()
 
 
 def test_small_large_loose_object_repo_packs_by_density(resolved_git, monkeypatch):
@@ -1550,6 +1622,33 @@ def test_dormant_sweep_packs_one_repo_per_cursor_step_and_skips_open_turn(
         service.stop()
 
 
+
+
+
+
+def test_turn_end_releases_dormant_sweep_admission(resolved_git, monkeypatch):
+    session_id = "ses_turn_end_releases_sweep"
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("content\n", encoding="utf-8")
+    repo = _repo(session_id, resolved_git)
+    repo.checkpoint(POST_TURN)
+    old = time.time() - 2 * show_git.SHOW_GIT_DORMANT_SECONDS - 1
+    os.utime(repo.gitdir / "refs" / "heads" / "main", (old, old))
+    monkeypatch.setattr(show_git, "SHOW_GIT_DORMANT_SECONDS", 0)
+    monkeypatch.setattr(ShowGitCheckpointService, "_submit", lambda *_args, **_kwargs: None)
+    queued = []
+    service = ShowGitCheckpointService(resolved_git)
+    monkeypatch.setattr(service._maintenance, "submit", lambda fn, *args, **kwargs: queued.append((fn, args, kwargs)))
+
+    service._handle_event("turn.start", {"session_id": session_id})
+    service._handle_event("turn.end", {"session_id": session_id})
+
+    assert session_id not in service._open_bus_turns
+    service._queue_dormant_pack()
+    assert queued
+    assert json.loads(paths.get_show_git_maintenance_cursor_path().read_text()) == {
+        "version": 1, "session_id": session_id,
+    }
 
 
 def test_dormant_sweep_recognizes_main_in_packed_refs(resolved_git, monkeypatch):
