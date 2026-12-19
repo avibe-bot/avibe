@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.6.0
+version: 1.7.0
 requires: computer-use-runtime
 ---
 
@@ -100,29 +100,77 @@ edit Dock preferences or use another input route to bypass this boundary.
 
 ## Whole desktop on Mac
 
-When the owner enables **Allow full desktop control** in **Settings → Computer
-Use**, any active Turn on the instance can observe the displays, click by
-screen position, and type into the verified focused window. The switch is the
-owner's to change. The Agent must never turn it on itself or work around a refusal.
+When the owner turns on **Allow full desktop control** in **Settings →
+Computer Use**, any active Turn on the instance can see every display and act
+on whatever is on screen. Only the owner changes that switch; never work
+around a refusal. Password fields, system permission prompts, and Vault
+approvals stay the user's to answer.
 
 ```js
 const frame = await computer.desktop.observe();
-const point = { display_id: frame.displays[0].id, x: 120, y: 80 };
-await computer.desktop.input(frame.frame_id, { kind: "click", point });
+// displays: [{ id: 1, bounds: { x: 0, y: 0, width: 1512, height: 982 }, width_px: 3024, height_px: 1964, screenshot_path }]
+// windows: front to back, bounds in screen points; focus: [pid, window_id] that gets keys, or null
+await computer.desktop.input(frame.frame_id, { kind: "click", point: { display_id: 1, x: 1200, y: 800 } });
 ```
 
-Use pixels from the matching display image. Use a fresh frame for each action;
-if the target changes, observe again before deciding whether to continue.
-The CLI equivalents are `vibe computer observe desktop --json` and
-`vibe computer desktop-input --args-json '{"frame_id":"FRAME_FROM_OBSERVATION","action":{"kind":"click","point":{"display_id":1,"x":120,"y":80}}}' --json`.
+- **Point.** Look at the display's PNG first; `point` is in its pixels, origin
+  top left. From screen points on the display whose `bounds` contain them:
+  pixel x = (x − bounds.x) × width_px ÷ bounds.width, likewise y. So a window
+  at `{ x: 200, y: 100, width: 800, height: 600 }` has its centre at
+  (1200, 800) above. Pointer input moves the real pointer and lands on the
+  first window in `windows` containing the point; bare desktop has none and is
+  refused.
+- **Hidden.** Images leave out the menu bar, Avibe's own windows, and browser
+  pages that are Avibe's or not identified (no image at all when nothing else
+  is on screen). A left-out window stays in `windows` with an empty `title`
+  and still takes input inside its bounds, whatever the image shows there.
+- **One frame, one input.** A frame lasts 60 seconds, only the Session's latest
+  counts, and an input spends it: observe before every action, also after a
+  refusal. `effect: "unverifiable"` means sent, not done; observe to check.
+- **Actions.** `click`, `double_click`, `right_click`, and `move` take a
+  `point`. Keys go to the `focus` window, which must still be the observed
+  one: `{ kind: "key", key: "return" }` (or escape, tab, delete, up, a
+  letter), `{ kind: "hotkey", key: "w", modifiers: ["cmd"] }` (1–4 of cmd,
+  shift, option, ctrl, fn; not the window tools' `keys`), and
+  `{ kind: "type", text: "Quarterly notes" }` (1–64 characters). Typing
+  rechecks that window, title included, before each character and stops at
+  the first change. There is no drag.
+- **Apps.** `app.launch()` opens an app in the background, with no promise of
+  focus, a window, or an empty document. Bring a window forward by clicking it
+  or with `await win.activate()`, then confirm it in `focus`. To discard a
+  document you created, click its close button or send Cmd+W, observe, and
+  click **Delete** or **Don't Save** where the image shows it. After an app's
+  last window closes, the next key (Cmd+Q too) goes to whichever app has focus
+  then: check `focus` first.
 
-- `desktop_mode_disabled`: ask the instance owner to enable the switch.
-- `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS permissions.
+The CLI takes the same objects. `--output` needs a new directory each call (an
+existing file fails it); it writes one `display-<id>.png` per display, listed
+in `screenshot_paths`. Without it the JSON carries the images as base64.
+
+```text
+vibe computer observe desktop --output /tmp/desk-1 --json
+vibe computer desktop-input --args-json '{"frame_id":"6f1e2d3c-4b5a-4c7d-8e9f-0a1b2c3d4e5f","action":{"kind":"hotkey","key":"w","modifiers":["cmd"]}}' --output /tmp/desk-2 --json
+```
+
+A refusal has `code` and `dispatched` (`false`: nothing sent; `null`: some may
+have been). The CLI exits 1 and, with `--json`, prints no next step:
+
+- `desktop_mode_disabled`: the switch is off; only the owner turns it on.
+- `desktop_target_changed`: decide again from the fresh frame it carries
+  (`observation` in JS), or observe again if it has none.
+- `desktop_target_unverified`: malformed action, text too long, point off the
+  image or on bare desktop, or no focus; fix it and observe again.
+- `desktop_input_failed`, `desktop_worker_failed`: input may be partly sent;
+  observe before anything else.
+- `target_busy` (or `desktop_busy`): another Computer Use call holds the
+  desktop; observe once it ends.
+- `invalid_arguments`: send exactly `frame_id` and an `action` object.
 - `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
-  points are in one authorized window.
-
-System permission prompts, password fields, and Vault approvals are the user's
-to answer.
+  ends are in one window.
+- `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS
+  permissions.
+- `desktop_audit_unavailable`: Avibe cannot record the input; stop and tell
+  the user.
 
 ## SDK cheat-sheet
 
