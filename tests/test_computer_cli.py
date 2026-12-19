@@ -123,7 +123,11 @@ def test_desktop_cli_commands_follow_the_computer_use_member_floor(command) -> N
 
 
 def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> None:
-    skill = Path("skills/computer-use/SKILL.md").read_text(encoding="utf-8")
+    # The desktop examples live in a reference the Skill ships with SKILL.md.
+    skill = "\n".join(
+        Path(path).read_text(encoding="utf-8")
+        for path in ("skills/computer-use/SKILL.md", "skills/computer-use/references/desktop.md")
+    )
     commands = [
         line.strip()
         for line in skill.splitlines()
@@ -532,7 +536,10 @@ def test_computer_cli_error_translations_exist_in_all_supported_languages() -> N
 
 def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> None:
     repo_root = Path(__file__).parents[1]
-    skill = (repo_root / "skills/computer-use/SKILL.md").read_text()
+    skill = "\n".join(
+        (repo_root / path).read_text()
+        for path in ("skills/computer-use/SKILL.md", "skills/computer-use/references/desktop.md")
+    )
     windows_driver = (
         repo_root / "desktop/cua-driver/patches/0002-windows-security-boundary.patch"
     ).read_text()
