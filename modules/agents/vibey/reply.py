@@ -50,7 +50,7 @@ def receipt_result(receipt: dict) -> ToolResult:
 class ReplyTool:
     spec = ToolSpec(
         "reply",
-        "Send plain text into an IM room bound to you: `room` is an IM line's `room=` verbatim (thread included), "
+        "Send plain text into a room bound to you: `room` is an IM line's `room=` verbatim (thread included), "
         "`reply_to` its `message=` id; never invent either. Not for acknowledging. After `uncertain`, or `failed` with "
         "`parts_sent`, some text may have arrived: do not resend. After `not_bound`, `unknown_thread`, "
         "`unknown_reply_to` or `invalid_room`, do not guess another address.",
