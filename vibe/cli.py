@@ -16974,11 +16974,15 @@ def build_parser():
     model_requests_export_parser.add_argument("--to", required=True, metavar="DIR", help="Directory to export into")
     _add_json_noop(model_requests_export_parser)
 
-    who = subparsers.add_parser('who', help='Who is doing what right now', error_help_command='vibe who --help')
-    who.add_argument('--all', action='store_true', help='Include Sessions active in the last 24 hours (at most 100)')
+    who = subparsers.add_parser(
+        'who',
+        help='What waits on you, what you dispatched, what you wait on',
+        error_help_command='vibe who --help',
+    )
+    who.add_argument('--all', action='store_true', help='Also list the Bots and every other Session live or active in the last 24 hours (at most 100)')
     lookup = who.add_mutually_exclusive_group()
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
-    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field')
+    lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field (and its digest when the session-whiteboard switch is on)')
     _add_json_flag(who)
     who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
                                                                 error_help_command='vibe who set --help')

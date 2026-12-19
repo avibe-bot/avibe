@@ -18,6 +18,7 @@ from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id
 from storage.messages_service import normalize_transcript_text
+from core.services import who_digest
 
 ROW_LIMIT = 12
 ALL_LIMIT = 100
@@ -167,7 +168,7 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
         raise WhoNotFound(f"No Session {session_id}.")
 
 
-_SESSION_PREFIX = """SELECT s.id, s.status, s.scope_id, substr(s.title,1,200) title, s.created_at,
+_SESSION_PREFIX = """SELECT s.id, s.status, s.agent_backend backend, s.scope_id, substr(s.title,1,200) title, s.created_at,
  s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
  FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
  LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'"""
@@ -210,11 +211,14 @@ class _DetailBatch:
         self.watches: dict[str, list[tuple[str, str]]] = {}
         self.tasks: dict[str, list[str]] = {}
         self.children: dict[str, tuple[list[str], bool]] = {}
+        self.digests: dict[str, dict | None] = {}
 
 
 class Roster:
-    def __init__(self, conn: Connection, caller: str | None, now: datetime):
+    def __init__(self, conn: Connection, caller: str | None, now: datetime, digests=None):
         self.conn, self.caller, self.now = conn, caller, now
+        # Where digests come from: anything with ``enabled()`` and ``read_many(ids)``.
+        self.digest_source = digests if digests is not None else who_digest.StoreDigests(conn)
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
         self._hidden_bots = None
@@ -698,12 +702,33 @@ class Roster:
             ids = ids_by_sid[sid]
             batch.children[sid] = ([c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW)
 
+    def _prefetch_digests(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.digests]
+        for sid in wanted:
+            # None says nothing about digests (switch off, or not a Vibey Session);
+            # {} is a Vibey Session nobody has tried to digest.
+            batch.digests[sid] = None
+        # Only for a Session that is active and Vibey: an archived Session's digest is never read.
+        vibey = [
+            sid
+            for sid in wanted
+            if (self._sessions.get(sid) or {}).get("backend") == "vibey"
+            and (self._sessions.get(sid) or {}).get("status") == "active"
+        ]
+        if not vibey or not self.digest_source.enabled():
+            return
+        for chunk in _chunks(vibey, _IN_BATCH_SIZE):
+            found = self.digest_source.read_many(chunk)
+            for sid in chunk:
+                batch.digests[sid] = found.get(sid) or {}
+
     def _prefetch_details(self, sids, batch: _DetailBatch) -> None:
         self._prefetch_sessions(sids)
         valid = [sid for sid in dict.fromkeys(sids) if not self.hidden(sid) and self._sessions.get(sid)]
         if not valid:
             return
         self._prefetch_states(valid, batch)
+        self._prefetch_digests(valid, batch)
         self._prefetch_own([self._sessions[sid] for sid in valid], batch)
         fresh_sids = set()
         for sid in valid:
@@ -967,6 +992,12 @@ class Roster:
         )
         if sid in self.bots or self.hidden(parent):
             parent = from_label = None
+        record = _batch.digests.get(sid)
+        digest = (
+            None
+            if record is None
+            else who_digest.view(record, now=self.now, session_state=state, state_since=since)
+        )
         return dict(
             session_id=sid,
             ref=self.ref(sid),
@@ -985,6 +1016,8 @@ class Roster:
             project=row["project"],
             started_at=row["created_at"],
             last_active_at=row["last_active_at"] or row["created_at"],
+            backend=row["backend"],
+            digest=digest,
         )
 
     def dispatch_peers(self, sender, *, active_since=None):
@@ -1046,18 +1079,8 @@ class Roster:
             )
         return out
 
-    @track_read_op("who_snapshot")
-    def snapshot(self, *, session_id=None, handle=None, all_rows=False):
-        if session_id is not None:
-            return {"session": self.detail(session_id)}
-        if handle is not None:
-            bot = next((b for b in self.bots.values() if b.handle == handle), None)
-            if not bot:
-                raise WhoNotFound(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
-            return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
-        cap = ALL_LIMIT if all_rows else ROW_LIMIT
-        hours = 24 if all_rows else 6
-        cutoff = _stamp(self.now - timedelta(hours=hours))
+    def _activity_sets(self, cutoff: str):
+        """``(activity, recent, live)``: lightweight ids only, never a history scan."""
         # Rank only lightweight identities. A full Session (including its own
         # line and Project) is needed only for the caller or for a displayed row.
         activity = {
@@ -1091,6 +1114,140 @@ class Roster:
                     ALL_LIMIT + len(self.bots) + 1,
                 )
             )
+        return activity, recent, live
+
+    @track_read_op("who_snapshot")
+    def snapshot(self, *, session_id=None, handle=None, all_rows=False):
+        if session_id is not None:
+            return {"session": self.detail(session_id)}
+        if handle is not None:
+            bot = next((b for b in self.bots.values() if b.handle == handle), None)
+            if not bot:
+                raise WhoNotFound(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
+            return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
+        if self.caller and self.session(self.caller):
+            out = self.tree(all_rows=all_rows)
+            tree_ids = out.pop("_ids")
+            if all_rows:
+                out.update(self.everyone(all_rows=True, exclude=tree_ids))
+            return out
+        return self.everyone(all_rows=all_rows)
+
+    def _waiting_on_caller(self):
+        """Senders that wait on the caller, each with the latest thing it asked.
+
+        The same two edges ``yours`` reads (an open pair; a live reverse request
+        the pair does not yet show), seeked by recipient, one row per sender.
+        """
+        asked: dict[str, tuple[str, str, str]] = {}
+        pairs = list(
+            self.query(
+                "SELECT sender_session_id, message_id, run_id FROM session_delegations "
+                "INDEXED BY ix_delegations_recipient_message WHERE recipient_session_id=? AND state='open' LIMIT ?",
+                self.caller,
+                COUNT_WINDOW + 1,
+            )
+        )
+        # What a sender asked is the text of the Run it sent. The pair's Message can be
+        # one body several senders' requests were merged into, so it is only the fallback.
+        runs = {}
+        for chunk in _chunks([p["run_id"] for p in pairs if p["run_id"]], _IN_BATCH_SIZE):
+            for row in self.query(
+                "SELECT id, coalesce(message,prompt) content_text, created_at at FROM agent_runs "
+                f"WHERE id IN ({_placeholders(len(chunk))})",
+                *chunk,
+            ):
+                runs[row["id"]] = row
+        bodies = {}
+        for chunk in _chunks([p["message_id"] for p in pairs if p["run_id"] not in runs], _IN_BATCH_SIZE):
+            for row in self.query(
+                f"SELECT {_MSG_FIELDS} FROM messages WHERE id IN ({_placeholders(len(chunk))})", *chunk
+            ):
+                bodies[row["id"]] = row
+        for p in pairs:
+            msg = runs.get(p["run_id"]) or bodies.get(p["message_id"])
+            at = msg["at"] if msg else ""
+            if msg and at >= asked.get(p["sender_session_id"], ("",))[0]:
+                asked[p["sender_session_id"]] = (at, _snippet(msg), "dispatch")
+            else:
+                asked.setdefault(p["sender_session_id"], (at, "", "dispatch"))
+        for row in self.query(
+            "SELECT r.source_actor, coalesce(r.message,r.prompt) content_text, r.created_at at FROM agent_runs r "
+            f"INDEXED BY ix_who_runs_incoming WHERE r.session_id=? AND r.status IN ({_LIVE_STATUSES_SQL}) "
+            f"AND {_DISPATCH_WAIT} LIMIT ?",
+            self.caller,
+            COUNT_WINDOW + 1,
+        ):
+            sender = row["source_actor"]
+            if sender and row["at"] >= asked.get(sender, ("",))[0]:
+                asked[sender] = (row["at"], _snippet(row), "dispatch")
+        # An archived Session keeps its open pair; it no longer waits on anyone.
+        live = {}
+        self._prefetch_active_at(live, list(asked))
+        asked = {sid: v for sid, v in asked.items() if sid != self.caller and live.get(sid) and not self.hidden(sid)}
+        ranked = sorted(asked.items(), key=lambda kv: (kv[1][0], kv[0]), reverse=True)
+        return ranked, len(asked) > COUNT_WINDOW
+
+    def tree(self, *, all_rows):
+        """The caller's own tree: what waits on it, what it dispatched, what it waits on."""
+        hours = 24 if all_rows else 6
+        cap = ALL_LIMIT if all_rows else ROW_LIMIT
+        cutoff = _stamp(self.now - timedelta(hours=hours))
+        asks, asks_lower = self._waiting_on_caller()
+        children, more_children = self.children(self.caller)
+        peers = {
+            r["id"]: r["last_active_at"] or r["created_at"]
+            for r in self.dispatch_peers(self.caller, active_since=cutoff)
+            if r["id"] != self.caller and not self.hidden(r["id"])
+        }
+        activity: dict[str, str | None] = dict(peers)
+        self._prefetch_active_at(activity, [c for c in children if c not in activity])
+        # An open pair outlives the work: an archived child is not live, and an idle one older than
+        # the window is not recent. Like the old ranking, keep a child only if it is live or recent.
+        open_kids = [c for c in children if c != self.caller and activity.get(c) and c not in peers]
+        old_kids = [c for c in open_kids if activity[c] < cutoff]
+        live_old = self._live_peer_ids(old_kids) if old_kids else set()
+        mine = {c for c in open_kids if activity[c] >= cutoff or c in live_old} | set(peers)
+        ranked = sorted(((activity.get(sid) or "", sid) for sid in mine), reverse=True)
+        dispatched_ids = [sid for _, sid in ranked[:cap]]
+        shown_asks = asks[:cap]
+        batch = _DetailBatch()
+        wanted = [*dispatched_ids, *(sid for sid, _ in shown_asks), self.caller]
+        self._prefetch_sessions(wanted)
+        self._prefetch_states([sid for sid in wanted if self._sessions.get(sid)], batch)
+        self._prefetch_details(wanted, batch)
+        ask_rows = []
+        for sid, (at, text, kind) in shown_asks:
+            if self.session(sid):
+                ask_rows.append(
+                    {**self.detail(sid, _batch=batch), "ask": dict(text=text or None, age_seconds=_seconds(self.now, at), kind=kind)}
+                )
+        you = self.detail(self.caller, _batch=batch)
+        dispatched = [self.detail(sid, _batch=batch) for sid in dispatched_ids if self.session(sid)]
+        others = None
+        if not all_rows:
+            _, recent, live = self._activity_sets(cutoff)
+            known = set(self.bots) | mine | {sid for sid, _ in asks} | {self.caller}
+            others = len((recent | live) - known)
+        return dict(
+            you=you,
+            waiting_on_you=ask_rows,
+            waiting_on_you_more=max(0, min(len(asks), COUNT_WINDOW) - len(ask_rows)),
+            waiting_on_you_is_lower_bound=asks_lower,
+            dispatched=dispatched,
+            dispatched_more=max(0, len(mine) - len(dispatched)),
+            dispatched_is_lower_bound=more_children,
+            waiting_on=you["waits_detail"] | dict(waits=you["waits"]),
+            others=others,
+            hours=hours,
+            _ids=set(mine) | {sid for sid, _ in asks},
+        )
+
+    def everyone(self, *, all_rows=False, exclude=frozenset()):
+        cap = ALL_LIMIT if all_rows else ROW_LIMIT
+        hours = 24 if all_rows else 6
+        cutoff = _stamp(self.now - timedelta(hours=hours))
+        activity, recent, live = self._activity_sets(cutoff)
         yours = set()
         batch = _DetailBatch()
         caller = self.session(self.caller) if self.caller else None
@@ -1142,6 +1299,7 @@ class Roster:
             live.update(self._live_peer_ids(old_yours))
         excluded = set(self.bots) | {sid for sid in recent | live | yours if self.hidden(sid)}
         excluded.add(self.caller)
+        excluded.update(exclude)
         section_ids = {"yours": [], "live": [], "recent": []}
         seen = set(excluded)
         for group, ids in [("yours", yours), ("live", live), ("recent", recent if all_rows else [])]:
