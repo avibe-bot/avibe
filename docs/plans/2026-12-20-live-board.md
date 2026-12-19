@@ -55,14 +55,17 @@ English, and it looks right standing still. Motion is extra.
 ## 3. Marks
 
 Shape says what kind of thing it is. Colour says only how pressing it is.
-Nothing glows, pulses or rings to show state, and there is no accent bar on any
-edge; weight comes from position (first) and font weight.
+Nothing carries a lasting glow, halo or ring around it to mark a state, and
+there is no accent bar on any edge; weight comes from position (first) and font
+weight. Two things move, and neither is a lasting light: the working dot pulses
+slowly, and a card gives one short cue when it moves to a new column (section
+3.1).
 
 | Mark | Meaning | Token |
 | --- | --- | --- |
 | Flat warm dot | A Session stopped for the reader | `--color-warm` (`#ffb224`, the owner's pick) |
 | Red dot | Stuck | `destructive` |
-| Mint dot | Working | `mint` |
+| Mint dot, pulsing slowly | Working | `mint` |
 | Mint ring | Waiting on someone or something else | `mint` at 80% |
 | Grey dot | Done today | `muted` at 35% |
 | Mint outline on a card | This card's panel is open (selection, not state) | `shadow-live-card-open` |
@@ -76,6 +79,27 @@ a square is pick several, a line is write something, a fingerprint is approve
 with Passkey, a hand is something only the reader can do. A shape is ringed in
 ink while it is the open question and filled mint once answered. A row of
 shapes (`Signature`) says how much is asked and how far along the reader is.
+
+### 3.1 What moves
+
+Both motions were in the prototype the owner approved. The numbers are that
+prototype's.
+
+| | The working dot's slow pulse | The cue on arrival |
+| --- | --- | --- |
+| What | The mint dot of a Session in 推进中, on its card and in a dot field | A band of colour that spreads outward from the edge of a card and fades |
+| When | All the time the Session is working. It is the only thing on 现场 that moves while nothing changes | Once, when a card moves to a new column because its Session's state changed while 现场 is open (the prototype shows it by replaying a day) |
+| Motion | Opacity 0.45 → 1 → 0.45 in 3.2 s, ease-in-out, endless | The band widens from 0 to 14 px outside the card while it fades to nothing, in 1.8 s, ease-out. It follows the card's corner radius and takes no pointer events |
+| Colour | `mint`, unchanged | Starts at `mint` 55% for a card landing in 推进中, 等待中 or 今天完成, and at ink (`foreground`) 30% for one landing in 等你 or 卡住 |
+| Detail | Each Session's dot starts at its own fixed point in the cycle (from its id), so a column of dots does not blink in step | Full and two-line cards alike. The card itself travels to its new place on a spring (190 / 26, mass 0.95), and so does its dot in a dot field. The cue starts with the move and outlasts it, so most of it plays at the new place |
+| Reduced motion | Still, at full opacity | None |
+
+- The dot has no glow and no ring, and the card around a working dot does not
+  light up.
+- The cue is over in under two seconds and leaves nothing behind. A state is
+  never marked by a light that stays around a card.
+- The warm dot, the red dot, the waiting ring and the grey dot do not move.
+- Frames are stills: they draw the working dot at full opacity and no cue.
 
 ## 4. Components and their states
 

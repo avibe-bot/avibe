@@ -24,7 +24,9 @@ const GRID = 'grid grid-cols-5 gap-x-3.5';
 const GLASS = 'relative bg-linear-to-b from-surface/60 to-surface/35';
 const FLOAT = 'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float backdrop-blur-xl backdrop-saturate-150';
 
-/** A Session as a card. `dense` is the two-line card of the quiet columns; `selected` is the one whose panel is open. */
+/** A Session as a card. `dense` is the two-line card of the quiet columns; `selected` is the one whose panel is open.
+ *  Built, a card that moves to a new column gives one short cue (docs/plans/2026-12-20-live-board.md §3.1); a
+ *  frame draws it at rest. */
 export function SessionCard({ session, lang = 'zh', dense = false, selected = false }: { session: Sess; lang?: Lang; dense?: boolean; selected?: boolean }) {
   const asks = session.asks && session.phase !== 'you' && (
     <span className="flex shrink-0 items-center gap-1 text-scope-meta font-semibold text-foreground">
