@@ -6,6 +6,7 @@ from typing import Any
 TERMINALS = frozenset({"iphone_app", "mac_app", "browser", "unknown"})
 SURFACES = frozenset({"main", "mini", "notification_reply", "ask_vibey"})
 IM_PLATFORMS = frozenset({"slack", "discord", "telegram", "feishu", "lark", "wechat"})
+ROOM_PLATFORMS = IM_PLATFORMS | {"avibe"}
 
 
 def source_label(metadata: Any, platform: str | None = None) -> str:

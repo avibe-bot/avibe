@@ -14,6 +14,7 @@ from core.agent_core.messages import text
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 from core.im_input import _NATIVE_ID
 from core.im_reply import Refused, claim, destination, parse_room
+from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
 from modules.im.base import RoomNotBound, SendRejected
 
@@ -74,6 +75,17 @@ class ReplyTool:
         sent = []
         try:
             receipt = await self._send(arguments, ctx, sent)
+            if receipt["room"].startswith("avibe::channel::"):
+                from core.inbox_events import bus
+
+                failure = await asyncio.to_thread(claim, self.engine, call, receipt, reply_to=arguments.get("reply_to"))
+                if failure:
+                    return receipt_result(failure)
+                try:
+                    bus.publish("room.message", {"room": receipt["room"], "message_id": receipt["message_id"], "direction": "out"})
+                except Exception:
+                    pass  # Never overwrite a committed send if its refetch hint was lost.
+                return receipt_result(receipt)
         except Refused as exc:
             receipt = {"ok": False, "code": str(exc)}
             if str(exc) in {"unknown_thread", "unknown_reply_to"}:
@@ -95,6 +107,12 @@ class ReplyTool:
         if not body or parsed.files or parsed.buttons or parsed.secret_requests or parsed.visible_text.strip() != body:
             raise Refused("unsupported")
         platform = room.platform
+        if platform == "avibe":
+            if len(body) > DEFAULT_RESULT_MAX_CHARS:
+                raise Refused("failed")
+            if ctx.cancel.cancelled or not self.live():
+                raise Refused("bot_unavailable")
+            return {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to)}
         body = _without_broadcast(platform, body)
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
         # Validate the requested message above, but send and report the same native

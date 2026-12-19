@@ -39,6 +39,7 @@ from storage.agent_session_rows import (
 )
 from storage.configured_assistants import configured_id
 from storage.models import agent_sessions, configured_assistants, scope_settings, scopes
+from storage.settings_service import room_handles
 
 logger = logging.getLogger(__name__)
 
@@ -171,10 +172,10 @@ def resolve_agent_run_target(
         scope_row = _scope_for_context(conn, context, platform, settings_key)
         # A Bot route is terminal even when the Bot has since disappeared.
         # Never resume an older Agent anchor or create a default Agent Session.
-        if _scope_routing_payload(scope_row).get("bot_handle") is not None:
+        scope_id = scope_row.get("scope_id") if scope_row else None
+        if room_handles(scope_id or "", {"routing": _scope_routing_payload(scope_row)}):
             if source == "human" or implicit_scheduled_agent(context):
                 raise BotRoute(BotRoute.agent_required)
-        scope_id = scope_row.get("scope_id") if scope_row else None
 
         anchor_candidates = (anchor,)
         thread_id = resolve_context_thread_id(context) or context.thread_id

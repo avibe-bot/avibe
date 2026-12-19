@@ -11,7 +11,7 @@ from sqlalchemy.engine import Connection
 
 from core.agent_input import im_dispatch_text, im_name
 from core.input_admission import AdmittedInput, InputEnvelope, InputProvenance, InputSender, admit_input
-from core.input_source import IM_PLATFORMS
+from core.input_source import IM_PLATFORMS, ROOM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_context
 from modules.im import MessageContext
 from storage import message_deliveries
@@ -119,6 +119,28 @@ def admit_bot_im_input(
     origin = im_origin(conn, context, address, sender_name=sender_name, channel_name=channel_name, text=text)
     if not origin:
         raise ValueError("Invalid IM origin")
+    delivery_id = delivery_id or message_deliveries.new_delivery_id()
+    admitted = admit_room_input(conn, session_id, origin, native_id, text, delivery_id, attachments)
+    if address.is_dm and admitted.delivery["id"] == delivery_id:
+        fill_dm_display_name(conn, address.platform, context.user_id, sender_name)
+        if address.platform == "wechat":
+            return admitted
+        # Index the latest admitted DM across threads, not a replay or the newest
+        # lexical message id. The immutable origin remains the source of the chat id.
+        conn.execute(scopes.update().where(scopes.c.id == address.session_scope).values(
+            metadata_json=func.json_set(scopes.c.metadata_json, "$.last_bot_dm",
+                                        func.json_object("room", origin["room"], "message_id", origin["message_id"])),
+        ))
+    return admitted
+
+
+def admit_room_input(
+    conn: Connection, session_id: str, origin: dict, native_id: str, text: str, delivery_id: str,
+    attachments: list[dict[str, Any]] | None = None,
+) -> AdmittedInput:
+    """The adapter and Web edge supply trusted facts, never an execution route."""
+    if origin["platform"] not in ROOM_PLATFORMS:
+        raise ValueError("Invalid room platform")
     envelope = InputEnvelope(
         session_id=session_id,
         scope_id=None,
@@ -131,22 +153,10 @@ def admit_bot_im_input(
         metadata={"scheduled_provenance": {"platform_specific": {"im_origin": origin}}},
         to_bot=True,
     )
-    delivery_id = delivery_id or message_deliveries.new_delivery_id()
-    admitted = admit_input(
+    return admit_input(
         conn,
         envelope,
         delivery_id=delivery_id,
         dedupe_key=message_deliveries.native_dedupe_key(envelope.provenance.platform, native_id),
         reuse_existing=True,
     )
-    if address.is_dm and admitted.delivery["id"] == delivery_id:
-        fill_dm_display_name(conn, address.platform, context.user_id, sender_name)
-        if address.platform == "wechat":
-            return admitted
-        # Index the latest admitted DM across threads, not a replay or the newest
-        # lexical message id. The immutable origin remains the source of the chat id.
-        conn.execute(scopes.update().where(scopes.c.id == address.session_scope).values(
-            metadata_json=func.json_set(scopes.c.metadata_json, "$.last_bot_dm",
-                                        func.json_object("room", origin["room"], "message_id", origin["message_id"])),
-        ))
-    return admitted

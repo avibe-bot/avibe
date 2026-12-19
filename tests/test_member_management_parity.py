@@ -191,6 +191,11 @@ _RETAINED_OWNER_ROUTES = {
     ("POST", "/api/lark/temp_ws/start"),
     ("POST", "/api/lark/temp_ws/stop"),
     ("GET", "/api/platforms/connected-accounts"),
+    ("GET", "/api/rooms/capability"),
+    ("GET", "/api/rooms/summary"),
+    ("GET", "/api/rooms/{room_id}/messages"),
+    ("POST", "/api/rooms/{room_id}/messages"),
+    ("DELETE", "/api/rooms/{room_id}"),
     ("GET", "/api/bind-codes"),
     ("POST", "/api/bind-codes"),
     ("DELETE", "/api/bind-codes/{code}"),
@@ -358,7 +363,8 @@ def test_complete_registered_api_management_inventory():
     # + 5 Owner-only Vault Passkey change routes.
     # + 1 Owner-only live IM account status method.
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
-    assert len(endpoints) == 479
+    # + 5 Owner-only card room methods.
+    assert len(endpoints) == 484
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints
     assert ("POST", "/api/sessions/{session_id}/browser-handovers/{hold_id}/take-back") in endpoints
     assert http_authorization_policy("GET", "/api/sessions/ses_test/browser-handovers").minimum_role == "member"

@@ -6233,6 +6233,63 @@ def platforms_get():
     return jsonify(api.get_platform_catalog())
 
 
+async def _room_endpoint(starlette_request: FastAPIRequest, action: str, room_id: str = ""):
+    async def handler():
+        from core.handlers.avibe_rooms import Refused, room_request
+        from vibe import internal_client
+        from vibe.authorization import InstanceAuthorizationError
+        from vibe.sse_broker import broker
+
+        principal = getattr(g, "remote_session_payload", None) or {}
+        try:
+            data = await asyncio.to_thread(
+                room_request, _projects_engine(), _request_authorization_context(), action,
+                room_id=room_id, params=dict(request.args), body=request.json if action == "post" else None,
+                display_name=principal.get("display_name") or principal.get("name"),
+            )
+        except InstanceAuthorizationError:
+            return jsonify({"error": "instance_access_forbidden"}), 403
+        except Refused as exc:
+            code = str(exc)
+            status = 409 if code in {"bot_mismatch", "not_bound", "bot_unavailable", "rooms_disabled"} else 400
+            return jsonify({"code": code}), status
+        if dispatch := data.pop("dispatch", None):
+            # Once admitted, recovery owns delivery even if the controller is restarting.
+            broker.publish("room.message", {**data, "direction": "in"})
+            try:
+                result = await internal_client.dispatch_async(dispatch)
+                if result["body"].get("delivery_state") == "retired" or result["status_code"] == 409:
+                    return jsonify({"code": "bot_unavailable"}), 409
+            except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+                logger.debug("Room delivery pending controller recovery")
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get("/api/rooms/capability", include_in_schema=False)
+async def room_capability(starlette_request: FastAPIRequest):
+    return await _room_endpoint(starlette_request, "capability")
+
+
+@app.get("/api/rooms/summary", include_in_schema=False)
+async def rooms_summary(starlette_request: FastAPIRequest):
+    return await _room_endpoint(starlette_request, "summary")
+
+
+@app.get("/api/rooms/{room_id}/messages", include_in_schema=False)
+@app.post("/api/rooms/{room_id}/messages", include_in_schema=False)
+async def room_messages(starlette_request: FastAPIRequest, room_id: str):
+    return await _room_endpoint(starlette_request, "post" if starlette_request.method == "POST" else "messages", room_id)
+
+
+@app.delete("/api/rooms/{room_id}", include_in_schema=False)
+async def room_close(starlette_request: FastAPIRequest, room_id: str):
+    return await _room_endpoint(starlette_request, "close", room_id)
+
+
 @app.get("/api/platforms/connected-accounts", include_in_schema=False)
 async def platform_accounts_get(starlette_request: FastAPIRequest):
     async def handler():
