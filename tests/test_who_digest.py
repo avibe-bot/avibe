@@ -441,3 +441,27 @@ def test_counts_of_one_are_singular_and_an_ask_without_text_has_no_dangling_colo
     asked = [ln for ln in out.splitlines() if "asked " in ln]
     assert len(asked) == 1 and not asked[0].rstrip().endswith(":")
     assert "1 other Session live or active in the last 6 h" in out and "1 other Sessions" not in out
+
+
+def test_an_idle_open_child_older_than_the_window_takes_no_row_but_a_live_one_does(db):
+    for sid in ("me", "idle_old", "live_old", "recent"):
+        session(db, sid)
+    old = "2026-11-28T00:00:00Z"
+    db.exec_driver_sql("UPDATE agent_sessions SET last_active_at=?,created_at=? WHERE id IN ('idle_old','live_old')", (old, old))
+    for sid in ("idle_old", "live_old", "recent"):
+        db.exec_driver_sql("INSERT INTO session_delegations VALUES('me',?,'m','r','open',NULL,?)", (sid, AT))
+    run(db, "r-live", "live_old", "agent_run", "running", "me")
+    payload = Roster(db, "me", NOW, Fake({})).snapshot()
+    assert {r["session_id"] for r in payload["dispatched"]} == {"live_old", "recent"}
+    # --all widens the window to 24 h, not to forever.
+    assert "idle_old" not in {r["session_id"] for r in Roster(db, "me", NOW, Fake({})).snapshot(all_rows=True)["dispatched"]}
+
+
+def test_the_digest_of_an_archived_session_is_never_read(db):
+    tree(db, live1="vibey", gone="vibey")
+    db.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id='gone'")
+    source = Fake({"live1": record("ready", digest(3)), "gone": record("ready", digest(3))})
+    roster = Roster(db, "lead", NOW, source)
+    row = roster.detail("gone")
+    assert row["digest"] is None and "gone" not in source.asked
+    assert "digest" not in render(Roster(db, "lead", NOW, source).snapshot(session_id="gone")).lower()

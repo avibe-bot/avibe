@@ -708,7 +708,13 @@ class Roster:
             # None says nothing about digests (switch off, or not a Vibey Session);
             # {} is a Vibey Session nobody has tried to digest.
             batch.digests[sid] = None
-        vibey = [sid for sid in wanted if (self._sessions.get(sid) or {}).get("backend") == "vibey"]
+        # Only for a Session that is active and Vibey: an archived Session's digest is never read.
+        vibey = [
+            sid
+            for sid in wanted
+            if (self._sessions.get(sid) or {}).get("backend") == "vibey"
+            and (self._sessions.get(sid) or {}).get("status") == "active"
+        ]
         if not vibey or not self.digest_source.enabled():
             return
         for chunk in _chunks(vibey, _IN_BATCH_SIZE):
@@ -1196,8 +1202,12 @@ class Roster:
         }
         activity: dict[str, str | None] = dict(peers)
         self._prefetch_active_at(activity, [c for c in children if c not in activity])
-        # An archived child keeps its open pair; it is not live work and must not take a row.
-        mine = {c for c in children if c != self.caller and activity.get(c)} | set(peers)
+        # An open pair outlives the work: an archived child is not live, and an idle one older than
+        # the window is not recent. Like the old ranking, keep a child only if it is live or recent.
+        open_kids = [c for c in children if c != self.caller and activity.get(c) and c not in peers]
+        old_kids = [c for c in open_kids if activity[c] < cutoff]
+        live_old = self._live_peer_ids(old_kids) if old_kids else set()
+        mine = {c for c in open_kids if activity[c] >= cutoff or c in live_old} | set(peers)
         ranked = sorted(((activity.get(sid) or "", sid) for sid in mine), reverse=True)
         dispatched_ids = [sid for _, sid in ranked[:cap]]
         shown_asks = asks[:cap]
