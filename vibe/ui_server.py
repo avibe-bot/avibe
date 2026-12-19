@@ -5877,7 +5877,7 @@ _POINTS = "/api/sessions/{session_id}/restore-points"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
-_DESKTOP_CONTROL_SETTING = "/api/settings/experimental/computer-use-desktop"
+_DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
 
 
 @app.get(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
@@ -14685,7 +14685,18 @@ async def sessions_messages_create(session_id: str):
                     allow_retained_input=allow_retained_input,
                 )
             else:
-                row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
+                from core.computer_desktop import DESKTOP_INPUT_AUTHORITY, web_desktop_input_authority
+
+                desktop_authority = web_desktop_input_authority(
+                    getattr(g, "authorization_context", None),
+                    getattr(g, "remote_session_identity", None),
+                    workbench_author_id,
+                    direct_local_browser=_is_direct_loopback_browser_request(),
+                )
+                row = admit_input(
+                    conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
+                    admission_context={DESKTOP_INPUT_AUTHORITY: desktop_authority} if desktop_authority else None,
+                ).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
             if not (answer_action or retry_for or keep_draft):

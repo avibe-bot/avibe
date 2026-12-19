@@ -383,6 +383,17 @@ def record_skill_observation_sync(
         raise InternalServerUnavailable("Skill observation transport unavailable") from exc
 
 
+def _computer_caller_headers(endpoint: control_ipc.ControlIpcClientEndpoint) -> dict[str, str]:
+    from core.caller_context import AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV
+    from core.computer_desktop import DESKTOP_TOKEN_HEADER
+
+    headers = endpoint.headers
+    token = os.environ.get(AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV, "")
+    if token and token.replace("-", "").replace("_", "").isalnum() and token.isascii():
+        headers[DESKTOP_TOKEN_HEADER] = token
+    return headers
+
+
 def computer_use_sync(
     *,
     caller_session_id: str,
@@ -409,7 +420,7 @@ def computer_use_sync(
         with httpx.Client(
             transport=_sync_transport(endpoint),
             base_url=endpoint.base_url,
-            headers=endpoint.headers,
+            headers=_computer_caller_headers(endpoint),
             timeout=httpx.Timeout(timeout, connect=5.0),
         ) as client:
             response = client.post("/internal/computer-use", json=payload)
@@ -546,7 +557,7 @@ def _computer_script_post_sync(
         with httpx.Client(
             transport=_sync_transport(endpoint),
             base_url=endpoint.base_url,
-            headers=endpoint.headers,
+            headers=_computer_caller_headers(endpoint),
             timeout=httpx.Timeout(timeout, connect=5.0),
         ) as client:
             response = client.post(path, json=payload)

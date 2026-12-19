@@ -656,3 +656,22 @@ def test_processing_indicator_projection_excludes_execution_env():
         "opencode_caller_context_env": {"AVIBE_CALLER_SESSION_PROOF": "private-proof"},
     })
     assert "opencode_caller_context_env" not in handle.to_snapshot()
+def test_desktop_turn_credential_reaches_fixed_environment_without_becoming_provenance():
+    from core.caller_context import (
+        AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV,
+        caller_context_from_platform_payload,
+        caller_env_for_platform_payload,
+    )
+    from modules.im import MessageContext
+
+    payload = {"agent_session_id": "owner-session", "turn_token": "owner-turn"}
+    message = MessageContext(
+        "local", "owner-session", platform="avibe", computer_use_desktop_token="fixture-live-token",
+    )
+    caller = caller_context_from_platform_payload(payload, message=message)
+    assert caller is not None
+    assert "fixture-live-token" not in repr(caller)
+    assert "fixture-live-token" not in str(caller.to_metadata())
+    for stable in (False, True):
+        env = caller_env_for_platform_payload(payload, message=message, session_stable_only=stable)
+        assert env[AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV] == "fixture-live-token"

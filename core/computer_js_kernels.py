@@ -194,6 +194,7 @@ class _Slot:
     # Set once by _invalidate_slot. An invalidated slot is never reused: it
     # refuses any later lock holder and never starts a kernel.
     invalidated: str | None = None
+    desktop_scope: str | None = field(default=None, repr=False)
 
 
 class ComputerJsKernelManager:
@@ -232,6 +233,8 @@ class ComputerJsKernelManager:
         caller_session_id: str,
         code: Any,
         timeout_ms: Any,
+        *,
+        desktop_credential: str | None = None,
     ) -> dict[str, Any]:
         """Run one call in the caller Session's kernel and return its report."""
 
@@ -264,14 +267,20 @@ class ComputerJsKernelManager:
         # is bound to the Turn that issued it, never to whichever Turn is live
         # when the lock frees up.
         try:
-            opened = self._script_sessions.open(caller_session_id, _CONNECTION_LEASE_SECONDS)
+            opened = self._script_sessions.open(
+                caller_session_id, _CONNECTION_LEASE_SECONDS, desktop_credential=desktop_credential,
+            )
         except ComputerScriptSessionError as exc:
             return _failed(_envelope(exc.code, exc.code))
         session_id = opened["session_id"]
         token = opened["connection_token"]
         call = _Admitted(cancel=asyncio.get_running_loop().create_future())
         self._in_flight[token] = call.cancel
-        slot = self._slots.setdefault(session_id, _Slot())
+        desktop_scope = self._script_sessions.desktop_kernel_scope(token)
+        previous = self._slots.get(session_id)
+        if previous is not None and previous.desktop_scope != desktop_scope:
+            self._invalidate_slot(session_id, "desktop_authority_changed")
+        slot = self._slots.setdefault(session_id, _Slot(desktop_scope=desktop_scope))
         try:
             if sum(not admitted.executing for admitted in slot.calls) >= self._queue_limit:
                 return _failed(
@@ -296,13 +305,13 @@ class ComputerJsKernelManager:
             self._in_flight.pop(token, None)
             self._script_sessions.close(token)
 
-    async def reset(self, caller_session_id: str) -> dict[str, Any]:
+    async def reset(self, caller_session_id: str, *, desktop_credential: str | None = None) -> dict[str, Any]:
         """Discard the caller Session's kernel and every binding in it."""
 
         from core.computer_script_sessions import ComputerScriptSessionError
 
         try:
-            session_id = self._script_sessions.check_caller(caller_session_id)
+            session_id = self._script_sessions.check_caller(caller_session_id, desktop_credential=desktop_credential)
         except ComputerScriptSessionError as exc:
             return {"ok": False, "error": _envelope(exc.code, exc.code)}
         # Invalidate on the owning loop before yielding: a delayed probe must

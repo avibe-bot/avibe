@@ -263,6 +263,7 @@ def create_app(
         )
         controller.computer_script_interactions = computer_script_interactions
     from core.computer_js_kernels import MAX_CODE_BYTES, ComputerJsKernelManager
+    from core.computer_desktop import DESKTOP_TOKEN_HEADER, desktop_caller_verified
 
     computer_js_kernels = getattr(controller, "computer_js_kernels", None)
     if not isinstance(computer_js_kernels, ComputerJsKernelManager):
@@ -1132,7 +1133,7 @@ def create_app(
                 **arguments,
                 "session": admission.session_id,
             },
-            desktop_owner=admission.desktop_owner,
+            desktop_owner=desktop_caller_verified(admission, request.headers.get(DESKTOP_TOKEN_HEADER)),
         )
         return {
             "ok": result.get("isError") is not True,
@@ -1198,6 +1199,7 @@ def create_app(
             opened = computer_script_sessions.open(
                 caller_session_id.strip(),
                 payload.get("timeout_seconds"),
+                desktop_credential=request.headers.get(DESKTOP_TOKEN_HEADER),
             )
         except ComputerScriptSessionError as exc:
             return _computer_script_error(exc)
@@ -1420,6 +1422,7 @@ def create_app(
             caller_session_id.strip(),
             payload.get("code"),
             payload.get("timeout_ms"),
+            desktop_credential=request.headers.get(DESKTOP_TOKEN_HEADER),
         )
 
     @app.post("/internal/computer-js/reset")
@@ -1432,7 +1435,9 @@ def create_app(
             or not caller_session_id.strip()
         ):
             return _computer_js_request_error("invalid_computer_js_request", 400)
-        return await computer_js_kernels.reset(caller_session_id.strip())
+        return await computer_js_kernels.reset(
+            caller_session_id.strip(), desktop_credential=request.headers.get(DESKTOP_TOKEN_HEADER),
+        )
 
     @app.post("/internal/show-access/settings-read")
     async def _show_access_settings_read(request: Request) -> Any:

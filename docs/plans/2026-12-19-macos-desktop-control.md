@@ -1,10 +1,12 @@
 # macOS desktop control
 
-An owner can opt in to desktop control from Experimental Settings. Ordinary Computer Use remains window scoped by default. Existing desktop capture policy and previously shipped tool profiles keep their original meaning.
+The signed-in instance Owner can opt in to desktop control from Settings → Computer Use, including remotely. The first product change admits the Owner's native desktop, web and mobile messages. Chat and scheduled definitions need their own verified origin and are separate. Ordinary Computer Use remains window scoped by default. Existing desktop capture policy and previously shipped tool profiles keep their original meaning.
 
 ## Change contract
 
 The native driver owns coordinate conversion, window attributions, focus verification and event dispatch. The controller owns instance configuration, caller identity and policy admission. CLI and SDK callers use the same controller path. They cannot assert that they have enabled the setting, supply a protected origin list, or identify their own session.
+
+The authenticated Workbench admission records the Owner's authority in private metadata on the immutable Delivery. The Controller requires every initial or possibly written input to prove the same Owner, and rechecks the remote session and role against the local authorization state. It gives only the eligible live Turn a desktop IPC credential. Script connections stay bound to that exact Turn and lose desktop access on an authority change. The JS kernel does not reuse state across desktop credentials.
 
 A desktop observation contains the current visible window stack and a filtered screenshot for every active display. Only windows that pass capture admission enter the display image. Excluded windows keep their bounds and stack position, with their titles removed, so that they can still block a target behind them. The driver rechecks the stack, browser page evidence, secure input and the owner policy before returning any images; a stale-frame refresh follows the same path. Each image records its display ID, pixel dimensions and global bounds in logical points. Positions are pixels in a particular image.
 

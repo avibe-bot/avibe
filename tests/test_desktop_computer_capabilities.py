@@ -139,7 +139,7 @@ def test_desktop_setting_keeps_an_enabled_switch_visible_when_runtime_is_down(
     )
 
     response = app.test_client().get(
-        "/api/settings/experimental/computer-use-desktop",
+        "/api/settings/computer-use/full-desktop",
         base_url="http://127.0.0.1:5123",
     )
 
@@ -191,27 +191,13 @@ def test_desktop_setting_reports_unavailable_and_invalid_payload_paths(
     client = app.test_client()
     response = client.request(
         method,
-        "/api/settings/experimental/computer-use-desktop",
+        "/api/settings/computer-use/full-desktop",
         json=payload,
         headers=csrf_headers(client, base_url="http://127.0.0.1:5123"),
         base_url="http://127.0.0.1:5123",
     )
     assert response.status_code == expected_status
     assert response.get_json() == expected_body
-
-
-def test_desktop_setting_refuses_non_loopback_before_handler() -> None:
-    response = app.test_client().put(
-        "/api/settings/experimental/computer-use-desktop",
-        json={"enabled": True},
-        base_url="http://192.0.2.10:5123",
-        environ_base={"REMOTE_ADDR": "192.0.2.10"},
-    )
-    assert response.status_code == 403
-    assert response.get_json() == {
-        "ok": False,
-        "error": "direct_loopback_required",
-    }
 
 
 def test_desktop_policy_protects_configured_cloud_origins(monkeypatch) -> None:

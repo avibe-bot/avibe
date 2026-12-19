@@ -135,8 +135,11 @@ Dock manually.
 
 ## Full desktop control on Mac
 
-The local instance owner can turn on **Allow full desktop control** in
-**Settings → Experimental**. The Agent can then observe all displays
+The instance owner can turn on **Allow full desktop control** in
+**Settings → Computer Use**, including when signed in remotely. The Agent can
+use it on a Turn started by the signed-in owner in Avibe on Mac, on the web,
+or from the mobile app. Start a new Turn after enabling the switch.
+The Agent can then observe all displays
 (screenshots go to the current model), move the real pointer, click by screen
 position, and type or press keys in the verified focused window. Protected
 windows, including system permission and credential prompts, still require

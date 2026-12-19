@@ -103,8 +103,10 @@ edit Dock preferences or use another input route to bypass this boundary.
 Use this mode to observe multiple displays, see what's blocking a target,
 click by screen position, or type in the focused window. Handle an app's own
 dialog only if it is an admitted target; ask the user to handle protected
-dialogs. Only the local Owner session on this Mac can use it. The owner must
-first turn on **Allow full desktop control** in Experimental settings. Before the first desktop action,
+dialogs. Only a Turn from the signed-in instance Owner can use it, whether
+started in Avibe on the Mac, from the web, or from the mobile app. The owner
+must first turn on **Allow full desktop control** in **Settings → Computer Use**.
+Before the first desktop action,
 tell the user what you will do, that every display screenshot is sent to the
 model currently in use, and that the action may move the real pointer. Stop if
 the user says to stop. Never turn this mode on yourself, edit Avibe's
@@ -140,10 +142,10 @@ wait for them to handle it.
 
 macOS desktop refusals are terminal for that action:
 
-- `desktop_owner_required`: use a local Owner session on this Mac; do not
-  switch to another route.
+- `desktop_owner_required`: only a Turn started by the signed-in instance Owner
+  can use full desktop control. Do not switch routes to get around the refusal.
 - `desktop_mode_disabled`: the owner must enable full desktop control in
-  Experimental settings.
+  **Settings → Computer Use**.
 - `desktop_scene_unavailable`: Avibe cannot read the desktop scene or its
   existing permissions. Tell the user and stop.
 - `desktop_protected_surface`: the target is an Avibe, Vault, approval,

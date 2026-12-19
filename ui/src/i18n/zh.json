@@ -1007,6 +1007,30 @@
     "computerUse": {
       "title": "电脑操作",
       "subtitle": "让 Avibe Agent 查看并操作这台 Mac。请按顺序完成以下步骤，macOS 一确认，对应步骤就会自动标记为完成。",
+      "desktopControl": {
+        "title": "允许操作整个桌面",
+        "description": "开启后，Agent 能看到你所有显示器上的画面（截图会发给你的模型服务商），可以按屏幕位置点击、在当前窗口输入，也会移动你的鼠标；你不在电脑前时也一样。它会避开已识别的 Avibe、保险库、Show、系统设置界面和 macOS 权限、密码弹窗，在安全输入启用时会停下，但不保证能识别所有受保护的界面。需要 macOS 的「辅助功能」和「屏幕与系统音频录制」权限。可随时在这里关闭。",
+        "confirmTitle": "允许 Agent 操作整个桌面？",
+        "confirmDescription": "开启后，Agent 能看到你所有显示器上的画面（截图会发给你的模型服务商），可以按屏幕位置点击、在当前窗口输入，也会移动你的鼠标；你不在电脑前时也一样。它会避开已识别的 Avibe、保险库、Show、系统设置界面和 macOS 权限、密码弹窗，在安全输入启用时会停下，但不保证能识别所有受保护的界面。需要 macOS 的「辅助功能」和「屏幕与系统音频录制」权限。可随时在这里关闭。",
+        "confirmAction": "开启",
+        "saveFailed": "无法保存整个桌面操作设置，请重试。",
+        "loadFailed": "无法读取桌面操作设置，请重试。",
+        "ownerOnly": "只有实例所有者可以修改整个桌面操作设置。",
+        "invalidPayload": "整个桌面操作请求无效。请重新加载页面后再试。",
+        "availability": {
+          "desktopRuntimeUnavailable": "Avibe Desktop 当前没有运行。打开它后才能启用整个桌面操作。",
+          "desktopProfileUnavailable": "当前 Avibe Desktop 不提供整个桌面操作。请更新或重新打开 Avibe Desktop。",
+          "controllerUnavailable": "Avibe 服务当前没有响应，恢复后才能启用整个桌面操作。",
+          "computerUseOff": "电脑操作尚未开启。先开启电脑操作，才能允许操作整个桌面。",
+          "computerUseStateUnverified": "Avibe 无法验证这台 Mac 上的电脑操作状态。",
+          "accessibility": "缺少辅助功能权限。请在系统设置中允许 Avibe，然后回到这里。",
+          "screenRecording": "缺少屏幕录制权限。请在系统设置中允许 Avibe，然后回到这里。",
+          "permissionRequired": "缺少 macOS 权限。请在系统设置中允许 Avibe，然后回到这里。",
+          "unavailable": "整个桌面操作暂时不可用。"
+        }
+      },
+      "subtitle": "这些功能还在试用，可能随版本调整。",
+      "loadFailed": "读取信息茧房失败，请重试。",
       "recheck": "重新检查",
       "checking": "检查中…",
       "loading": "正在检查电脑操作状态…",
@@ -3682,31 +3706,6 @@
       "desktopSaveFailed": "无法保存通知开关，请稍后重试。"
     },
     "experimental": {
-      "desktopControl": {
-        "title": "允许操作整个桌面",
-        "description": "实验中：开启后，Agent 能看到你所有显示器上的画面（截图会发给当前使用的模型），能按屏幕位置点击、在当前窗口输入，也会移动你的鼠标。整桌面操作不支持拖拽。可随时在这里关闭。",
-        "confirmTitle": "允许 Agent 操作整个桌面？",
-        "confirmDescription": "开启后，Agent 能看到你所有显示器上的画面（截图会发给当前使用的模型），能按屏幕位置点击、在当前窗口输入，也会移动你的鼠标。整桌面操作不支持拖拽。可随时在这里关闭。",
-        "confirmAction": "开启",
-        "saveFailed": "无法保存整个桌面操作设置，请重试。",
-        "loadFailed": "无法读取桌面操作设置，请重试。",
-        "localOnly": "只能在这台 Mac 的 Avibe 里开启。",
-        "ownerOnly": "只有实例所有者可以修改整个桌面操作设置。",
-        "invalidPayload": "整个桌面操作请求无效。请重新加载页面后再试。",
-        "availability": {
-          "desktopRuntimeUnavailable": "Avibe Desktop 当前没有运行。打开它后才能启用整个桌面操作。",
-          "desktopProfileUnavailable": "当前 Avibe Desktop 不提供整个桌面操作。请更新或重新打开 Avibe Desktop。",
-          "controllerUnavailable": "Avibe 服务当前没有响应，恢复后才能启用整个桌面操作。",
-          "computerUseOff": "电脑操作尚未开启。先开启电脑操作，才能允许操作整个桌面。",
-          "computerUseStateUnverified": "Avibe 无法验证这台 Mac 上的电脑操作状态。",
-          "accessibility": "缺少辅助功能权限。请在系统设置中允许 Avibe，然后回到这里。",
-          "screenRecording": "缺少屏幕录制权限。请在系统设置中允许 Avibe，然后回到这里。",
-          "permissionRequired": "缺少 macOS 权限。请在系统设置中允许 Avibe，然后回到这里。",
-          "unavailable": "整个桌面操作暂时不可用。"
-        }
-      },
-      "subtitle": "这些功能还在试用，可能随版本调整。",
-      "loadFailed": "读取信息茧房失败，请重试。",
       "restorePoints": {
         "title": "存档点",
         "description": "实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。回到过存档点的对话在旧版 Avibe 里不能继续，升级后恢复，内容不丢。",

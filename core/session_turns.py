@@ -20,6 +20,7 @@ import itertools
 import json
 import logging
 import re
+import secrets
 import time
 import uuid
 import weakref
@@ -33,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iter
 
 from sqlalchemy import and_, bindparam, exists, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
@@ -603,6 +605,7 @@ class Turn:
     terminal_is_error: bool = False
     computer_use_admission_closed: bool = False
     finishing: bool = False
+    desktop_token: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -7377,17 +7380,28 @@ class SessionTurnManager:
         bound_session_id = self.controller._session_id_from_context(context)
         if bound_session_id != normalized_session_id:
             return None, "active_turn_required"
-        from core.computer_desktop import desktop_owner_admitted
-
         return (
             ComputerUseAdmission(
                 session_id=normalized_session_id,
                 turn=turn,
                 logical_turn_id=turn.logical_turn_id,
-                desktop_owner=desktop_owner_admitted(context),
+                desktop_owner=bool(turn.desktop_token) and self._desktop_turn_owner(
+                    turn.logical_turn_id, turn.delivery_id,
+                ),
             ),
             "",
         )
+
+    def _desktop_turn_owner(self, turn_id: str | None, delivery_id: str | None) -> bool:
+        if not turn_id or not delivery_id:
+            return False
+        from core.computer_desktop import desktop_owner_admitted
+
+        try:
+            with self._sqlite_engine().connect() as conn:
+                return desktop_owner_admitted(conn, turn_id, delivery_id)
+        except (OSError, SQLAlchemyError):
+            return False
 
     def _close_turn_computer_use_admission(self, turn: Turn) -> None:
         turn.computer_use_admission_closed = True
@@ -13499,6 +13513,15 @@ class SessionTurnManager:
                     if status_cancelled:
                         rearm_caught_cancellation()
                     return
+            from core.computer_desktop import desktop_control_enabled
+
+            desktop_token = (
+                secrets.token_urlsafe(32)
+                if context.platform == "avibe" and desktop_control_enabled()
+                and self._desktop_turn_owner(logical_turn_id, delivery_id)
+                else None
+            )
+            context.computer_use_desktop_token = desktop_token
             task = asyncio.create_task(_runner(), name="internal-dispatch-async")
             self.in_flight[session_id] = Turn(
                 task=task,
@@ -13506,6 +13529,7 @@ class SessionTurnManager:
                 started_at=_utc_now_iso(),
                 logical_turn_id=logical_turn_id,
                 delivery_id=delivery_id,
+                desktop_token=desktop_token,
             )
             bus.publish(
                 "turn.start",

@@ -13,7 +13,7 @@ import secrets
 from typing import TYPE_CHECKING, Any, Callable
 
 from core.computer_cli import COMPUTER_SHARED_TOOLS
-from core.computer_desktop import DESKTOP_TOOLS
+from core.computer_desktop import DESKTOP_TOOLS, desktop_caller_verified
 
 if TYPE_CHECKING:
     from core.session_turns import SessionTurnManager, Turn
@@ -64,7 +64,9 @@ class ComputerScriptSessionManager:
         if listener not in self._invalidation_listeners:
             self._invalidation_listeners.append(listener)
 
-    def open(self, caller_session_id: str, timeout_seconds: float) -> dict[str, Any]:
+    def open(
+        self, caller_session_id: str, timeout_seconds: float, *, desktop_credential: str | None = None,
+    ) -> dict[str, Any]:
         if (
             isinstance(timeout_seconds, bool)
             or not isinstance(timeout_seconds, (int, float))
@@ -81,6 +83,7 @@ class ComputerScriptSessionManager:
         )
         if admission is None:
             raise ComputerScriptSessionError(admission_error)
+        desktop_owner = self._desktop_scope(admission, desktop_credential)
 
         loop = asyncio.get_running_loop()
         token = secrets.token_urlsafe(32)
@@ -102,7 +105,7 @@ class ComputerScriptSessionManager:
             deadline=loop.time() + float(timeout_seconds),
             timeout_handle=timeout_handle,
             turn_done_callback=turn_done,
-            desktop_owner=admission.desktop_owner,
+            desktop_owner=desktop_owner,
         )
         self._bindings[token] = binding
         admission.turn.task.add_done_callback(turn_done)
@@ -112,7 +115,19 @@ class ComputerScriptSessionManager:
             "timeout_ms": int(float(timeout_seconds) * 1000),
         }
 
-    def check_caller(self, caller_session_id: str) -> str:
+    @staticmethod
+    def _desktop_scope(admission, credential: str | None) -> bool:
+        if not admission.desktop_owner:
+            return False
+        if not desktop_caller_verified(admission, credential):
+            raise ComputerScriptSessionError("desktop_owner_required", status_code=403)
+        return True
+
+    def desktop_kernel_scope(self, token: str) -> str | None:
+        binding = self._bindings[token]
+        return binding.turn.desktop_token if binding.desktop_owner else None
+
+    def check_caller(self, caller_session_id: str, *, desktop_credential: str | None = None) -> str:
         """Return the caller's Session when it has a live active Turn."""
 
         admission, admission_error = self._turn_manager.begin_computer_use_request(
@@ -120,6 +135,7 @@ class ComputerScriptSessionManager:
         )
         if admission is None:
             raise ComputerScriptSessionError(admission_error)
+        self._desktop_scope(admission, desktop_credential)
         return admission.session_id
 
     def admit(self, token: str) -> _ScriptBinding:
@@ -144,6 +160,9 @@ class ComputerScriptSessionManager:
         ):
             self._invalidate(token, "script_turn_ended")
             raise ComputerScriptSessionError("script_turn_ended")
+        # A connection outlives individual actions; a lower-authority steer
+        # or remote revocation must take effect on the next dispatch.
+        binding.desktop_owner = binding.desktop_owner and admission.desktop_owner
         return binding
 
     def prepare_tool_request(

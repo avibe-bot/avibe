@@ -35,39 +35,85 @@ def _context(turn_id: str) -> MessageContext:
     )
 
 
-def test_computer_use_admission_marks_only_local_owner_turns_for_desktop() -> None:
-    async def exercise() -> tuple[bool, bool]:
-        controller = SimpleNamespace(
-            _session_id_from_context=lambda context: context.platform_specific[
-                "agent_session_id"
-            ],
-        )
-        manager = session_turns.SessionTurnManager(controller)
-        tasks = [asyncio.create_task(asyncio.sleep(60)) for _ in range(2)]
-        try:
-            local = MessageContext(
-                user_id="local",
-                channel_id="channel",
-                platform="avibe",
-                platform_specific={"agent_session_id": "local-session"},
-            )
-            remote = MessageContext(
-                user_id="remote:owner",
-                channel_id="channel",
-                platform="avibe",
-                platform_specific={"agent_session_id": "remote-session"},
-            )
-            manager.in_flight["local-session"] = session_turns.Turn(task=tasks[0], context=local)
-            manager.in_flight["remote-session"] = session_turns.Turn(task=tasks[1], context=remote)
-            local_admission, _ = manager.begin_computer_use_request("local-session")
-            remote_admission, _ = manager.begin_computer_use_request("remote-session")
-            return local_admission.desktop_owner, remote_admission.desktop_owner
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+@pytest.mark.asyncio
+async def test_desktop_admission_does_not_let_a_member_steer_reuse_an_owner_script():
+    from core.computer_desktop import DESKTOP_INPUT_AUTHORITY, DESKTOP_OBSERVE, DESKTOP_TOKEN_HEADER
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+    from storage import message_deliveries as deliveries, workbench_sessions_service
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
 
-    assert asyncio.run(exercise()) == (True, False)
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        session_id = workbench_sessions_service.create_session(conn, scope_id=None, agent_backend="codex")["id"]
+
+        def reserve(author, authority):
+            return admit_input(
+                conn,
+                InputEnvelope(session_id, None, InputSender("user", author), "user",
+                              InputProvenance("web_composer"), text="Observe the fixture"),
+                delivery_id=deliveries.new_delivery_id(), admission_context=authority,
+            ).delivery
+
+        owner = reserve("local", {DESKTOP_INPUT_AUTHORITY: {"author_id": "local"}})
+        member = reserve("remote:member", None)
+        deliveries.claim_start_batch(conn, turn_id="turn-1", session_id=session_id, backend="codex",
+                                     deliveries=[owner], dispatch_text="Observe the fixture")
+
+    calls = []
+
+    async def fake_driver(tool, args, *, desktop_owner=False, **kwargs):
+        if not desktop_owner:
+            return _structured({"code": "desktop_owner_required"}, is_error=True)
+        calls.append(tool)
+        return _structured({"ok": True})
+
+    controller = SimpleNamespace(
+        controller_id="controller-test",
+        computer_use_server=SimpleNamespace(call_tool=fake_driver),
+        _session_id_from_context=lambda context: context.platform_specific["agent_session_id"],
+    )
+    manager = controller.session_turns = session_turns.SessionTurnManager(controller)
+    task = asyncio.create_task(asyncio.sleep(60))
+    manager.in_flight[session_id] = session_turns.Turn(
+        task=task, context=MessageContext("local", session_id, platform="avibe",
+                                          platform_specific={"agent_session_id": session_id}),
+        logical_turn_id="turn-1", delivery_id=owner["id"], desktop_token="authorized-test-token",
+    )
+    app = internal_server.create_app(controller)
+    transport = httpx.ASGITransport(app=app)
+    headers = {DESKTOP_TOKEN_HEADER: "authorized-test-token"}
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            cli_payload = {"caller_session_id": session_id, "tool": DESKTOP_OBSERVE, "arguments": {}}
+            opened_payload = {"caller_session_id": session_id, "timeout_seconds": 30}
+            assert not (await client.post("/internal/computer-use", json=cli_payload)).json()["ok"]
+            for path, payload in (
+                ("/internal/computer-script/open", opened_payload),
+                ("/internal/computer-js/eval", {"caller_session_id": session_id, "code": "1", "timeout_ms": 100}),
+                ("/internal/computer-js/reset", {"caller_session_id": session_id}),
+            ):
+                response = await client.post(path, json=payload)
+                assert not response.json()["ok"], path
+            assert (await client.post("/internal/computer-use", json=cli_payload, headers=headers)).json()["ok"]
+            opened = (await client.post("/internal/computer-script/open", json=opened_payload, headers=headers)).json()
+            token = opened["connection_token"]
+            request = {"connection_token": token, "tool": DESKTOP_OBSERVE, "arguments": {}, "descriptor": None}
+            assert (await client.post("/internal/computer-script/request", json=request)).json()["ok"]
+            with engine.begin() as conn:
+                assert deliveries.open_steer_attempt(
+                    conn, member["id"], expected_version=member["version"], turn_id="turn-1",
+                    attempt_id=deliveries.new_attempt_id(), expected_native_turn_id="native-turn-1",
+                )
+            assert not (await client.post("/internal/computer-use", json=cli_payload, headers=headers)).json()["ok"]
+            refused = (await client.post("/internal/computer-script/request", json=request)).json()
+            assert refused["error"] == "desktop_owner_required" and refused["dispatched"] is False
+            assert calls == [DESKTOP_OBSERVE, DESKTOP_OBSERVE]
+    finally:
+        controller.computer_script_sessions.close_all()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 def test_script_manager_binds_to_the_exact_turn_and_retains_terminal_code() -> None:

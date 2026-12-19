@@ -1007,6 +1007,28 @@
     "computerUse": {
       "title": "Computer Use",
       "subtitle": "Let Avibe agents see and operate this Mac. Follow the steps in order; each one is marked done as soon as macOS reports it.",
+      "desktopControl": {
+        "title": "Allow full desktop control",
+        "description": "When this is on, the Agent can see content across all your displays (screenshots are sent to your model provider). It can click by screen position, type in the focused window and move your real pointer, including when you are away from the computer. It blocks recognized Avibe, Vault, Show and System Settings surfaces and macOS permission and password prompts, and stops while secure input is active. It may not recognize every protected surface. It needs the macOS Accessibility and Screen & System Audio Recording permissions. You can turn it off here at any time.",
+        "confirmTitle": "Allow Agent to control the entire desktop?",
+        "confirmDescription": "When this is on, the Agent can see content across all your displays (screenshots are sent to your model provider). It can click by screen position, type in the focused window and move your real pointer, including when you are away from the computer. It blocks recognized Avibe, Vault, Show and System Settings surfaces and macOS permission and password prompts, and stops while secure input is active. It may not recognize every protected surface. It needs the macOS Accessibility and Screen & System Audio Recording permissions. You can turn it off here at any time.",
+        "confirmAction": "Enable",
+        "saveFailed": "Could not save the full desktop control setting. Try again.",
+        "loadFailed": "Could not read the desktop control setting. Try again.",
+        "ownerOnly": "Only the instance owner can change full desktop control.",
+        "invalidPayload": "The full desktop control request was invalid. Reload the page and try again.",
+        "availability": {
+          "desktopRuntimeUnavailable": "Avibe Desktop is not running. Open it to enable full desktop control.",
+          "desktopProfileUnavailable": "This Avibe Desktop does not provide full desktop control. Update or reopen Avibe Desktop.",
+          "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
+          "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
+          "screenRecording": "Screen Recording permission is missing. Allow Avibe in System Settings, then return here.",
+          "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
+          "unavailable": "Full desktop control is temporarily unavailable."
+        }
+      },
       "recheck": "Recheck",
       "checking": "Checking…",
       "loading": "Checking Computer Use status…",
@@ -3684,29 +3706,6 @@
     "experimental": {
       "subtitle": "These features are on trial and may change between versions.",
       "loadFailed": "Could not load the information cocoon. Try again.",
-      "desktopControl": {
-        "title": "Allow full desktop control",
-        "description": "Experimental: when enabled, the Agent can see all your displays (screenshots are sent to the model currently in use), click by screen position, type in the focused window, and move your mouse. Full desktop control does not support dragging. You can turn it off here at any time.",
-        "confirmTitle": "Allow Agent to control the entire desktop?",
-        "confirmDescription": "When enabled, the Agent can see all your displays (screenshots are sent to the model currently in use), click by screen position, type in the focused window, and move your mouse. Full desktop control does not support dragging. You can turn it off here at any time.",
-        "confirmAction": "Enable",
-        "saveFailed": "Could not save the full desktop control setting. Try again.",
-        "loadFailed": "Could not read the desktop control setting. Try again.",
-        "localOnly": "This can only be turned on in Avibe on this Mac.",
-        "ownerOnly": "Only the instance owner can change full desktop control.",
-        "invalidPayload": "The full desktop control request was invalid. Reload the page and try again.",
-        "availability": {
-          "desktopRuntimeUnavailable": "Avibe Desktop is not running. Open it to enable full desktop control.",
-          "desktopProfileUnavailable": "This Avibe Desktop does not provide full desktop control. Update or reopen Avibe Desktop.",
-          "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
-          "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
-          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
-          "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
-          "screenRecording": "Screen Recording permission is missing. Allow Avibe in System Settings, then return here.",
-          "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
-          "unavailable": "Full desktop control is temporarily unavailable."
-        }
-      },
       "restorePoints": {
         "title": "Restore points",
         "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",

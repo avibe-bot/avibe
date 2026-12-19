@@ -6,18 +6,15 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, Monitor, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, TriangleAlert } from 'lucide-react';
 import clsx from 'clsx';
 
-import type { TranslationKey } from '@/i18n/types';
 import { useAppLaunch } from '@/apps/useAppLaunch';
 import { FilesApiError, fileBrowserErrorMessage, fileMeta, joinPath } from '@/lib/filesApi';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { copyTextToClipboard } from '@/lib/utils';
 import { useIsDesktop } from '@/lib/useIsDesktop';
-import { apiFetch } from '@/lib/apiFetch';
 import { formatDayTime } from '../models/format';
 import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
@@ -285,223 +282,6 @@ function useContextRewriteSetting(owner: boolean) {
   return { enabled, errorKind, saving, setEnabled };
 }
 
-const DESKTOP_CONTROL_SETTING = '/api/settings/experimental/computer-use-desktop';
-
-type DesktopControlSetting = {
-  supported: boolean;
-  available: boolean;
-  enabled: boolean | null;
-  reason: string | null;
-};
-
-const DESKTOP_CONTROL_AVAILABILITY_KEYS: Record<string, TranslationKey> = {
-  local_only: 'settings.experimental.desktopControl.localOnly',
-  owner_only: 'settings.experimental.desktopControl.ownerOnly',
-  desktop_runtime_unavailable: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
-  desktop_profile_unavailable: 'settings.experimental.desktopControl.availability.desktopProfileUnavailable',
-  controller_unavailable: 'settings.experimental.desktopControl.availability.controllerUnavailable',
-  computer_use_off: 'settings.experimental.desktopControl.availability.computerUseOff',
-  computer_use_state_unverified: 'settings.experimental.desktopControl.availability.computerUseStateUnverified',
-  shell_not_running: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
-  daemon_unreachable: 'settings.experimental.desktopControl.availability.desktopRuntimeUnavailable',
-  accessibility: 'settings.experimental.desktopControl.availability.accessibility',
-  screen_recording: 'settings.experimental.desktopControl.availability.screenRecording',
-  permission_required: 'settings.experimental.desktopControl.availability.permissionRequired',
-};
-
-function desktopControlAvailabilityKey(reason: unknown): TranslationKey | null {
-  return typeof reason === 'string'
-    ? DESKTOP_CONTROL_AVAILABILITY_KEYS[reason]
-      ?? 'settings.experimental.desktopControl.availability.unavailable'
-    : null;
-}
-
-function desktopControlAccessReason(
-  status: number,
-  payload: { error?: unknown; code?: unknown } | null,
-): 'local_only' | 'owner_only' | null {
-  if (status !== 403) return null;
-  if (payload?.error === 'direct_loopback_required') return 'local_only';
-  if (payload?.error === 'instance_access_forbidden' || payload?.code === 'not_owner') {
-    return 'owner_only';
-  }
-  return null;
-}
-
-function parseDesktopControlSetting(payload: unknown): DesktopControlSetting {
-  const value = payload as Partial<DesktopControlSetting> | null;
-  return {
-    supported: value?.supported === true,
-    available: value?.available === true,
-    enabled: typeof value?.enabled === 'boolean' ? value.enabled : null,
-    reason: typeof value?.reason === 'string' ? value.reason : null,
-  };
-}
-
-function DesktopControlExperimentRow() {
-  const { t } = useTranslation();
-  const [setting, setSetting] = useState<DesktopControlSetting | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [errorKey, setErrorKey] = useState<TranslationKey | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const savingRef = useRef(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const response = await apiFetch(DESKTOP_CONTROL_SETTING, { signal: controller.signal });
-        if (!response.ok) {
-          let payload: { error?: unknown; code?: unknown; reason?: unknown } | null = null;
-          try {
-            payload = await response.json();
-          } catch {
-            // Keep the generic load failure for responses without a JSON body.
-          }
-          const reason = desktopControlAccessReason(response.status, payload);
-          if (reason && !controller.signal.aborted) {
-            setSetting({
-              supported: true,
-              available: false,
-              enabled: null,
-              reason,
-            });
-            setLoadFailed(false);
-            return;
-          }
-          throw new Error('Desktop control settings could not be loaded');
-        }
-        if (!controller.signal.aborted) {
-          setSetting(parseDesktopControlSetting(await response.json()));
-          setLoadFailed(false);
-        }
-      } catch {
-        if (!controller.signal.aborted) setLoadFailed(true);
-      }
-    })();
-    return () => controller.abort();
-  }, []);
-
-  async function save(nextEnabled: boolean): Promise<boolean> {
-    if (!setting || savingRef.current) return false;
-    savingRef.current = true;
-    setSaving(true);
-    setErrorKey(null);
-    try {
-      const response = await apiFetch(DESKTOP_CONTROL_SETTING, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: nextEnabled }),
-      });
-      if (!response.ok) {
-        let payload: { error?: unknown; code?: unknown; reason?: unknown } | null = null;
-        try {
-          payload = await response.json();
-        } catch {
-          // Use the generic save error for responses without a JSON body.
-        }
-        const code = typeof payload?.code === 'string' ? payload.code : null;
-        const accessReason = desktopControlAccessReason(response.status, payload);
-        const reason = typeof payload?.reason === 'string' ? payload.reason : null;
-        let messageKey = desktopControlAvailabilityKey(reason)
-          ?? 'settings.experimental.desktopControl.saveFailed';
-        if (
-          response.status === 409
-          && code === 'desktop_control_unavailable'
-          && reason !== null
-        ) {
-          setSetting((current) => current
-            ? { ...current, available: false, reason }
-            : current);
-        } else if (accessReason) {
-          setSetting((current) => current
-            ? { ...current, available: false, enabled: null, reason: accessReason }
-            : current);
-          messageKey = DESKTOP_CONTROL_AVAILABILITY_KEYS[accessReason];
-        } else if (response.status === 400 && code === 'invalid_payload') {
-          messageKey = 'settings.experimental.desktopControl.invalidPayload';
-        } else if (response.status === 409 && code === 'desktop_control_save_failed') {
-          messageKey = 'settings.experimental.desktopControl.saveFailed';
-        }
-        setErrorKey(messageKey);
-        return false;
-      }
-      setSetting(parseDesktopControlSetting(await response.json()));
-      return true;
-    } catch {
-      setErrorKey('settings.experimental.desktopControl.saveFailed');
-      return false;
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-    }
-  }
-
-  function changeConfirmation(open: boolean) {
-    setErrorKey(null);
-    setConfirmOpen(open);
-  }
-
-  if (setting && !setting.supported) return null;
-  if (!setting && !loadFailed) return null;
-  const enabled = setting?.enabled === true;
-  const availabilityKey = desktopControlAvailabilityKey(setting?.reason)
-    ?? (setting?.enabled === null
-      ? 'settings.experimental.desktopControl.availability.computerUseStateUnverified'
-      : null);
-  const unavailable = !setting || !setting.available;
-  const needsAvailabilityMessage = unavailable || setting?.enabled === null;
-  const toggleDisabled = saving || !setting || setting.enabled === null || (unavailable && !enabled);
-  return (
-    <>
-      <div
-        data-experiment="computer-use-desktop"
-        className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
-      >
-        <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
-          <Monitor className="size-4 text-mint-ink" />
-        </span>
-        <span className="flex min-w-0 flex-1 flex-col gap-1">
-          <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
-          <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
-          {availabilityKey && needsAvailabilityMessage && availabilityKey !== errorKey && (
-            <span role="status" className="text-[12px] leading-relaxed text-muted">{t(availabilityKey)}</span>
-          )}
-          {loadFailed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.loadFailed')}</span>}
-          {!confirmOpen && errorKey && <span role="alert" className="text-[12px] text-destructive">{t(errorKey)}</span>}
-        </span>
-        <ToggleSwitch
-          enabled={enabled}
-          disabled={toggleDisabled}
-          label={t('settings.experimental.desktopControl.title')}
-          onClick={() => {
-            const nextEnabled = !enabled;
-            if (nextEnabled) changeConfirmation(true);
-            else void save(false);
-          }}
-        />
-      </div>
-      <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={changeConfirmation}
-        title={t('settings.experimental.desktopControl.confirmTitle')}
-        description={t('settings.experimental.desktopControl.confirmDescription')}
-        confirmLabel={t('settings.experimental.desktopControl.confirmAction')}
-        confirmDisabled={toggleDisabled}
-        children={errorKey ? (
-          <p role="alert" className="text-[12px] text-destructive">
-            {t(errorKey)}
-          </p>
-        ) : null}
-        onConfirm={async () => {
-          if (await save(true)) changeConfirmation(false);
-        }}
-      />
-    </>
-  );
-}
-
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
@@ -543,7 +323,6 @@ export const SettingsExperimentalPage: React.FC = () => {
           </span>
           <ChevronRight className="size-4 shrink-0 text-muted" />
         </Link>
-        {owner && <DesktopControlExperimentRow />}
         {owner && (
           <div
             data-experiment="restore-points"

@@ -469,11 +469,12 @@ session and observation state are keyed by Avibe Session and are retired when
 the Session is explicitly ended or archived, rather than at every Turn
 boundary.
 
-On a Mac with **Allow full desktop control** enabled, a local Owner session
-can use `vibe computer observe desktop --json` and `vibe computer desktop-input`
+On a Mac with **Allow full desktop control** enabled, a Turn started by the
+signed-in instance Owner can use `vibe computer observe desktop --json` and `vibe computer desktop-input`
 for verified clicks, pointer movement and keyboard input. Full desktop control
 does not support dragging (`desktop_drag_unsupported`). The window-scoped
-`vibe computer drag` command above is unchanged.
+`vibe computer drag` command above is unchanged. JavaScript state in a
+desktop-enabled Turn is scoped to that Turn.
 
 ### `vibe data query`
 

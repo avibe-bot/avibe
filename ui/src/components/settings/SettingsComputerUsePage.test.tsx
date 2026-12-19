@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { capabilitiesFor } from '@/lib/testing/instanceRoleCapabilities';
 import {
   COMPUTER_USE_GUIDE_STEPS,
   computerUseGuideProgress,
@@ -112,6 +114,30 @@ describe('computerUseGuideProgress', () => {
 });
 
 describe('SettingsComputerUsePage', () => {
+  it.each(['owner', 'member'] as const)('shows the full-desktop row only to a remote Owner (%s)', async (role) => {
+    apiFetch.mockImplementation(async (path: string) => statusResponse(
+      path === '/api/settings/computer-use/full-desktop'
+        ? { supported: true, available: true, enabled: false }
+        : { supported: true, host_platform: 'macos', status: 'ready' },
+    ));
+    render(
+      <InstanceAuthorizationContext.Provider value={{
+        remote: true, instanceKind: 'personal', instanceRole: role, capabilities: capabilitiesFor(role),
+      }}>
+        <SettingsComputerUsePage />
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('computer-use-guide-status').getAttribute('data-computer-use-status'))
+      .toBe('ready'));
+    if (role === 'owner') {
+      expect((await screen.findByRole('switch', { name: 'settings.computerUse.desktopControl.title' }))
+        .getAttribute('aria-checked')).toBe('false');
+    } else {
+      expect(screen.queryByTestId('computer-use-full-desktop')).toBeNull();
+      expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/computer-use/full-desktop')).toBe(false);
+    }
+  });
+
   it('renders the numbered guide inside the desktop shell, driven by the status API', async () => {
     enterDesktopShell();
     apiFetch.mockResolvedValue(statusResponse({

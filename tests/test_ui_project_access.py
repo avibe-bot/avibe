@@ -951,12 +951,64 @@ def test_remote_member_message_persists_authoritative_identity_and_dispatches(
             )["messages"]
         }
     assert stored is not None
+    from core.computer_desktop import DESKTOP_INPUT_AUTHORITY
+
+    assert DESKTOP_INPUT_AUTHORITY not in message_deliveries.delivery_admission_context(stored)
     stored_metadata = message_deliveries.delivery_payload(stored)["metadata"]
     assert stored_metadata["resource_user_context"]["sub"] == expected_subject
     assert stored_metadata["resource_user_context"]["vibe_instance_role"] == "member"
     assert stored_metadata["_web_push_authorization_contexts"][0]["sub"] == expected_subject
     assert "spoofed" not in json.dumps(stored_metadata)
     assert after_ids == before_ids
+
+
+@pytest.mark.parametrize("origin", ["desktop", "web", "iphone_app"])
+def test_owner_composer_delivery_proves_desktop_authority(monkeypatch, tmp_path, origin):
+    from core.computer_desktop import DESKTOP_INPUT_AUTHORITY, desktop_owner_admitted
+    from storage import remote_access_authorization_service
+    import time
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr("core.computer_desktop.desktop_control_enabled", lambda: True)
+    config, ids = _setup_state(tmp_path)
+    session_id = ids["session_a"]
+    if origin == "desktop":
+        client = app.test_client()
+        base_url, peer = "http://127.0.0.1:5123", {}
+    else:
+        client = _remote_client(config, role="owner", email="owner@example.com", active_org=False)
+        base_url, peer = REMOTE_ORIGIN, REMOTE_PEER
+
+    async def dispatch_async(_payload):
+        return {"status_code": 202, "body": {"delivery_state": "queued"}}
+
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch_async)
+    response = client.post(
+        f"/api/sessions/{session_id}/messages",
+        base_url=base_url, environ_base=peer,
+        headers={**csrf_headers(client, base_url), "X-Avibe-Input-Source": origin},
+        json={"text": "Inspect fixture", "metadata": {DESKTOP_INPUT_AUTHORITY: {"author_id": "ignored"}}},
+    )
+    assert response.status_code == 202
+    delivery_id = response.get_json()["id"]
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        delivery = message_deliveries.get_delivery(conn, delivery_id)
+        context = message_deliveries.delivery_admission_context(delivery)
+        authority = context[DESKTOP_INPUT_AUTHORITY]
+        expected = "local" if origin == "desktop" else "remote:user-owner-owner@example.com"
+        assert authority["author_id"] == expected
+        message_deliveries.claim_start_batch(
+            conn, turn_id="turn-desktop-test", session_id=session_id, backend="codex",
+            deliveries=[delivery], dispatch_text="Inspect fixture",
+        )
+        assert desktop_owner_admitted(conn, "turn-desktop-test", delivery_id)
+    if origin != "desktop":
+        remote_access_authorization_service.revoke_browser_session(
+            authority["browser_session_id"], expires_at=authority["exp"], now=int(time.time()),
+        )
+        with engine.connect() as conn:
+            assert not desktop_owner_admitted(conn, "turn-desktop-test", delivery_id)
 
 
 def test_lsync_023_session_access_digest_changes_when_the_reader_loses_a_project(monkeypatch, tmp_path) -> None:

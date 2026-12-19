@@ -1317,7 +1317,7 @@ def save_config(
             base_config and base_config.runtime.computer_use_desktop_enabled
         ):
             if not desktop_control_choice or not context.is_instance_owner:
-                raise ValueError("Desktop control can only be changed by the instance owner in Experimental settings")
+                raise ValueError("Desktop control can only be changed by the instance owner in Computer Use settings")
         # Validate explicit clears against the new value, not the old sidecar.
         # No unsupported binary may overwrite an existing reference with a
         # plaintext replacement. Deletions need no custody binary.
