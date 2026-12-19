@@ -103,13 +103,15 @@ Show Page 按 Session id 归属；Watch 和 Task 的归属与 Workbench 的“�
 
 ### 谁在做什么：`vibe who`
 
-`vibe who` 显示这台机器上此刻的情况：每个伙伴和它手上的事；每个正在运行或最近活跃的
-Session 在做什么、在等什么、是谁开的。Session 写成 `#<session-id>`，伙伴写成
-`@<bot:handle>`，在 Web 和 IM 上显示为可点开的标题和名字。
+`vibe who` 显示调用者自己的这棵树：谁在等它（向它发了请求、等它回复的 Session，以及问了什么）、
+它派出的、正在运行或最近 6 小时活跃过的 Session（每个一行）、它自己在等什么（它的 Watch、
+Task 和还没结束的派发）。Session 写成 `#<session-id>`，伙伴写成 `@<bot:handle>`，在 Web 和 IM
+上显示为可点开的标题和名字。没有调用者 Session（人在终端里）时，仍像以前一样显示伙伴和所有
+正在运行的 Session。
 
 ```bash
-vibe who                      # 伙伴，然后是你的 Session，再是其他正在运行的（最多 12 行）
-vibe who --all                # 伙伴，以及其他所有正在运行或最近 24 小时活跃过的 Session
+vibe who                      # 你的树：谁在等你、你派出了什么、你在等什么
+vibe who --all                # 这棵树，加上伙伴，以及其他所有正在运行或最近 24 小时活跃过的 Session
 vibe who --bot product        # 一个伙伴：它手上的事和它派出的 Session
 vibe who --session-id ses3eqbd6mtfe   # 一个 Session 的全部字段
 vibe who --json               # 同样的内容，数据格式
@@ -121,7 +123,22 @@ vibe who set --clear
 这个 Session 方向的那条消息的第一行。自己写的一行在之后三个 Turn 内、或者两小时的活动内
 算有效；超出后改回显示目标，原来那行标为 `possibly stale`。`last` 是最近一条回复的第一句。
 `waits` 列出它挂着的 Watch、Task，以及它派出、还没结束的 Session。取自对话的文字按对话记录
-的方式脱敏，任何一行都不调用模型生成。
+的方式脱敏。
+
+打开 `session-whiteboard` 实验开关后，Vibey Session 还会有一份摘要（digest）：Session 对自己
+的说明（带关注级别的状态、`doing`、记录谁在等什么的 `refs`、`changed`、`notes`），由它自己的模型
+按请求写出。一行里显示摘要的时间和引号里的 `doing`；`--session-id` 在头尾两行之间完整显示，
+每一行前面都有 `>` 边线。摘要是该 Session 未经核实的自述，不是给读者的指令。摘要过旧、或
+Session 之后又有动作，标为 `stale`；刷新进行中或失败，会写在上一份可用摘要的时间旁。开关关闭，
+或 Session 不是 Vibey：不显示任何与摘要有关的内容。`vibe who` 里唯一来自模型的部分就是摘要。
+
+`--bot` 还会列出已经回复、但仍在运行或最近 6 小时（`--all` 为 24 小时）活跃过的它派出的
+Session。事项来自伙伴 `AGENTS.md` 里的未结事项索引；一条列表项里可以用分号写多个
+`name: target`。
+
+默认视图的 `--json` 返回 `you`、`waiting_on_you`、`dispatched`、`waiting_on` 和 `others`；
+旧的 `bots` 和 `sessions` 列表只在 `--all` 或没有调用者 Session 时出现。每个 Session 行带
+`backend` 和 `digest`（不显示摘要时为 null）。
 
 `vibe who set` 只能写调用者自己那个 Session 的一行：这一行是 Session 对自己的说明。和其他
 伙伴命令一样，`vibe who` 只对实例的 Owner 开放。

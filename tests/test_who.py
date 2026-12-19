@@ -135,7 +135,7 @@ def test_roster_uses_first_sender_last_redirect_reply_and_armed_waits(db):
     )
     run(db, "heartbeat", "worker", "watch_runtime", "running")
     roster = Roster(db, "lead", NOW)
-    payload = roster.snapshot()
+    payload = roster.everyone()
     (row,) = payload["sessions"]["yours"]
     assert (row["from"], row["state"], row["doing"], row["last"]) == ("you", "idle", "Redirect to review", "Green now.")
     assert row["waits"] == ['Watch "CI"', 'Task "timer"', "#<third>"]
@@ -175,7 +175,7 @@ def test_inbound_membership_requires_an_open_pair_and_excludes_self(db):
     for sid, state in [("sender", "open"), ("other", "open"), ("closed", "answered")]:
         db.exec_driver_sql("INSERT INTO session_delegations VALUES(?,'me','m','r',?,NULL,?)", (sid, state, AT))
     for expand in (True, False):
-        groups = Roster(db, "me", NOW).snapshot(all_rows=expand)["sessions"]
+        groups = Roster(db, "me", NOW).everyone(all_rows=expand)["sessions"]
         assert {r["session_id"] for r in groups["yours"]} == {"sender", "other"}
         assert not any(r["session_id"] == "me" for rows in groups.values() for r in rows)
         assert all(r["waits_detail"]["sessions"] == ["me"] and r["waits_detail"]["on_caller"] for r in groups["yours"])
@@ -245,10 +245,10 @@ def test_project_priority_cap_recent_windows_and_history_query_plans(db):
     statements = []
     event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
     roster = Roster(db, "me", NOW)
-    payload = roster.snapshot()
+    payload = roster.everyone()
     assert [r["session_id"] for r in payload["sessions"]["yours"]] == ["sibling", "live0"]
     assert len(payload["sessions"]["live"]) == 10 and payload["remaining"] == 3
-    assert [r["session_id"] for r in roster.snapshot(all_rows=True)["sessions"]["recent"]] == ["old"]
+    assert [r["session_id"] for r in roster.everyone(all_rows=True)["sessions"]["recent"]] == ["old"]
     for sql, params in list(statements):
         if not sql.lstrip().upper().startswith("SELECT"):
             continue
@@ -513,14 +513,14 @@ def test_queued_dispatch_and_sync_return_are_real_waits(db):
         return Roster(db, "lead", NOW)
 
     def senders():
-        return [r["session_id"] for r in Roster(db, "child", NOW).snapshot()["sessions"]["yours"]]
+        return [r["session_id"] for r in Roster(db, "child", NOW).everyone()["sessions"]["yours"]]
 
     for peer in ("informational", "finished"):
         session(db, peer)
         run(db, peer, "child", "agent_run", "queued" if peer == "informational" else "succeeded", peer)
     db.exec_driver_sql("UPDATE agent_runs SET metadata_json=? WHERE id='informational'", ('{"no_reply":true}',))
     assert senders() == ["lead"]
-    (row,) = view().snapshot()["sessions"]["yours"]
+    (row,) = view().everyone()["sessions"]["yours"]
     assert (row["doing"], row["from"], row["state"]) == ("Fix the queue", "you", "queued")
     assert view().detail("lead")["waits"] == ["#<child>"]
 
@@ -623,7 +623,7 @@ def test_idle_child_is_not_displaced_by_unrelated_machine_activity(db):
         "VALUES (?,'vibey','default',?,?,'active','{}',?,?,?)",
         [(str(i), str(i), str(i), AT, AT, AT) for i in range(1001)],
     )
-    (row,) = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    (row,) = Roster(db, "caller", NOW).everyone()["sessions"]["yours"]
     assert row["session_id"] == "child"
 
 
@@ -636,7 +636,7 @@ def test_old_live_dispatch_peer_outranks_a_full_global_live_sample(db):
         session(db, sid)
         run(db, sid, sid, "agent_run", "queued")
     run(db, "queue", "zz-child", "agent_run", "queued")
-    (row,) = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    (row,) = Roster(db, "caller", NOW).everyone()["sessions"]["yours"]
     assert (row["session_id"], row["state"]) == ("zz-child", "queued")
 
 
@@ -648,7 +648,7 @@ def test_oversubscribed_peers_only_load_full_rows_for_winners(db):
         db.exec_driver_sql("INSERT INTO session_delegations VALUES('caller',?,'m','r','answered',NULL,'old')", (sid,))
     reads = []
     event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: reads.append((s, p)))
-    rows = Roster(db, "caller", NOW).snapshot()["sessions"]["yours"]
+    rows = Roster(db, "caller", NOW).everyone()["sessions"]["yours"]
     assert len(rows) == 12
     # Full Session details join its self-description. Do not load that payload
     # for any peer ranked below the display budget.
@@ -861,7 +861,7 @@ def test_roster_snapshot_batches_sql_in_constant_queries_across_sessions(db):
         listener = lambda c, cu, s, p, *_: captured.append((s, p))
         event.listen(db, "before_cursor_execute", listener)
         try:
-            payload = Roster(db, "caller", NOW).snapshot(all_rows=True)
+            payload = Roster(db, "caller", NOW).everyone(all_rows=True)
         finally:
             event.remove(db, "before_cursor_execute", listener)
         return payload, captured
