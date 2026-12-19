@@ -1473,7 +1473,6 @@ def test_production_security_binding_cf_smoke_without_security_item_access() -> 
     )
     security = ctypes.CDLL(security_path)
     foundation = ctypes.CDLL(foundation_path)
-    bindings = store._SecurityBindings(security, foundation)
 
     def forbidden_sec_call(*_args):
         raise AssertionError("CoreFoundation smoke called a Sec* API")
@@ -1486,7 +1485,8 @@ def test_production_security_binding_cf_smoke_without_security_item_access() -> 
         "SecKeychainGetUserInteractionAllowed",
         "SecKeychainSetUserInteractionAllowed",
     ):
-        setattr(bindings.security, name, forbidden_sec_call)
+        setattr(security, name, forbidden_sec_call)
+    bindings = store._SecurityBindings(security, foundation)
 
     unicode_ref = store._cf_string(bindings, "服务🚀")
     data_ref = store._cf_data(bindings, "opaque-test-data")

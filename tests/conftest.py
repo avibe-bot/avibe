@@ -36,12 +36,9 @@ no dedicated config-home env var in our helper layer and resolves
 patched home is its isolation boundary. We pin all three to per-test tmp
 dirs for the same reason.
 
-Path-resolution tests (e.g. ``tests/test_v2_paths.py::test_paths_are_under_home``)
-intentionally cover the env-var-unset branch where ``get_vibe_remote_dir``
-falls back to the default home. Those opt out with
-``@pytest.mark.uses_real_paths``, run against the real environment, and
-must remain read-only (they may not call ``cfg.save()`` or otherwise
-write to ``~/.avibe/`` or legacy ``~/.vibe_remote/``).
+Path-resolution tests can unset ``AVIBE_HOME`` to exercise fallback to the
+isolated ``HOME``. Tests using ``uses_real_paths`` bypass fixture substitutes
+for path resolution but still use isolated homes and credentials.
 """
 
 from __future__ import annotations
@@ -73,7 +70,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from tests import network_guard, process_reaper
+from tests import credential_guard, network_guard, process_reaper
 from tests.fake_pid_helpers import PID_LIMIT
 from tests.fixtures.post_cut_graph import successor  # noqa: F401 -- pytest fixture
 from tests.fixtures.process_cleanup_api import cleanup as _cleanup_psutil
@@ -98,16 +95,6 @@ _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 # pytest inherits from the live conversation. Tests must opt in to that context
 # explicitly, or unrelated Harness/session assertions bind themselves to the
 # live Agent session.
-_HOME_ENV = (
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_STATE_HOME",
-    "AVIBE_HOME",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-)
 _CALLER_ENV = (
     "AVIBE_SESSION_ID",
     "AVIBE_CALLER_SESSION_PROOF",
@@ -146,23 +133,32 @@ _CALLER_ENV = (
     "AVIBE_WATCH_ID",
     "AVIBE_WATCH_LAST_DELIVERY",
 )
-# What the run started with, for `uses_real_paths` tests and the tripwire.
-_AMBIENT_ENV = {name: os.environ.get(name) for name in (*_HOME_ENV, *_CALLER_ENV)}
+# What the run started with, for the write tripwire.
+_AMBIENT_AVIBE_HOME = os.path.expanduser(os.environ["AVIBE_HOME"]) if os.environ.get("AVIBE_HOME") else None
 _REAL_PATH_HOME = inspect.getattr_static(Path, "home")
 
 
 def _home_env(home: Path) -> dict[str, str]:
-    return {
+    env = {
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "XDG_CACHE_HOME": str(home / ".cache"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "XDG_RUNTIME_DIR": str(home / ".run"),
         "AVIBE_HOME": str(home / ".avibe"),
+        "AVAULT_HOME": str(home / ".avault"),
         # Codex and Claude Code keep credentials under these, not under HOME.
         "CODEX_HOME": str(home / ".codex"),
         "CLAUDE_CONFIG_DIR": str(home / ".claude"),
     }
+    if os.name == "nt":
+        env.update(
+            USERPROFILE=str(home),
+            APPDATA=str(home / "AppData" / "Roaming"),
+            LOCALAPPDATA=str(home / "AppData" / "Local"),
+        )
+    return env
 
 
 # Isolation by construction: from here on the run's own home is a throwaway one,
@@ -170,14 +166,14 @@ def _home_env(home: Path) -> dict[str, str]:
 # and the gaps between tests. Per-test isolation swaps a test's home in and back
 # to this one, never to the real one, so work that outlives its test -- the
 # delayed Web Push thread that once migrated a developer's real database --
-# resolves this home. Only `uses_real_paths` tests see the real values, for their
-# own duration. Removed at `pytest_unconfigure`.
-_SESSION_HOME = Path(tempfile.mkdtemp(prefix="avibe-pytest-home-")).resolve()
-# Expanded against the real HOME while it is still the ambient one.
-_AMBIENT_AVIBE_HOME = os.path.expanduser(_AMBIENT_ENV["AVIBE_HOME"]) if _AMBIENT_ENV["AVIBE_HOME"] else None
+# resolves this home. Keep the Darwin root short enough for Unix sockets.
+# Removed at `pytest_unconfigure`.
+_SESSION_HOME = Path(tempfile.mkdtemp(prefix="avt-", dir="/tmp" if sys.platform == "darwin" else None)).resolve()
+_credential_guard = credential_guard.Guard(_SESSION_HOME, REAL_USER_HOME)
 for _name in _CALLER_ENV:
     os.environ.pop(_name, None)
 os.environ.update(_home_env(_SESSION_HOME))
+_credential_guard.isolate_environment()
 Path.home = classmethod(lambda cls: _SESSION_HOME)
 
 
@@ -189,6 +185,8 @@ def pytest_configure(config):
     # would act as that live Runtime.
     from vibe.desktop_runtime import _desktop_tree_runtime_id
 
+    if config.option.basetemp:
+        _credential_guard.test_roots.append(Path(config.option.basetemp).resolve())
     if _desktop_tree_runtime_id(sys.executable) is not None:
         raise pytest.UsageError(
             f"{sys.executable} is a desktop Runtime's private interpreter; run the tests with another Python"
@@ -743,22 +741,13 @@ def sqlite_schema_db_factory(sqlite_db_factory, _sqlite_schema_template_factory)
 
 @pytest.fixture(autouse=True)
 def _isolate_vibe_remote_home(request, tmp_path, monkeypatch):
-    if request.node.get_closest_marker("uses_real_paths"):
-        # The real values, for this test only; it must stay read-only.
-        monkeypatch.setattr(Path, "home", _REAL_PATH_HOME)
-        for name, value in _AMBIENT_ENV.items():
-            if value is None:
-                monkeypatch.delenv(name, raising=False)
-            else:
-                monkeypatch.setenv(name, value)
-        return
     isolated_home = tmp_path / "home"
-    monkeypatch.setattr(Path, "home", lambda: isolated_home)
-    # Tests that manage these themselves (e.g. the ``get_codex_home``
-    # env-precedence tests) override them with their own monkeypatch calls,
-    # which run after this fixture.
     for name, value in _home_env(isolated_home).items():
         monkeypatch.setenv(name, value)
+    if request.node.get_closest_marker("uses_real_paths"):
+        monkeypatch.setattr(Path, "home", _REAL_PATH_HOME)
+        return
+    monkeypatch.setattr(Path, "home", lambda: isolated_home)
     monkeypatch.setenv("AVIBE_ALLOW_DEV_STATE_MIGRATION", "1")
 
 
@@ -1495,7 +1484,11 @@ def _foreign_signal_guard(request, tmp_path):
 # resolves exactly these. The SQLite migration guard cannot stand in for this:
 # every test runs with its opt-in flag set and with `Path.home` naming the test's
 # own home, so under pytest neither of its checks can recognise the real database.
-_REAL_STATE_HOMES = [REAL_USER_HOME / ".avibe", REAL_USER_HOME / ".vibe_remote"]
+_REAL_STATE_HOMES = [
+    home / name
+    for home in _credential_guard.ambient_homes
+    for name in (".avibe", ".vibe_remote")
+]
 if _AMBIENT_AVIBE_HOME:
     _REAL_STATE_HOMES.append(Path(_AMBIENT_AVIBE_HOME))
 _REAL_STATE_ROOTS = tuple(
@@ -1611,14 +1604,14 @@ def _real_state_writes(event: str, args: tuple) -> list[str]:
     return [target for target in targets if target is not None]
 
 
-def _describe_real_home_write(event: str, written: list[str]) -> str:
+def _describe_guard_refusal(event: str, targets: list[str]) -> str:
     frames = [
         f"{frame.filename}:{frame.lineno} in {frame.name}"
         for frame in traceback.extract_stack()
         if frame.filename.startswith(_REPO_ROOT) and frame.filename != __file__
     ]
     return (
-        f"{event} {', '.join(written)} from thread {threading.current_thread().name} during "
+        f"{event} {', '.join(targets)} from thread {threading.current_thread().name} during "
         f"{os.environ.get('PYTEST_CURRENT_TEST', 'no test')}: {'; '.join(frames[-6:]) or 'no repository frame'}"
     )
 
@@ -1647,7 +1640,7 @@ def _real_home_tripwire(event: str, args: tuple) -> None:
             return  # not a path this hook can name, such as a cwd that no longer exists
         if not written:
             return
-        message = _describe_real_home_write(event, written)
+        message = _describe_guard_refusal(event, written)
         _real_home_writes.append(message)
         _fail_running_session()
     finally:
@@ -1660,10 +1653,12 @@ def _real_home_tripwire(event: str, args: tuple) -> None:
 sys.addaudithook(_real_home_tripwire)
 # Installed here, before any product module is imported, for the same reasons.
 sys.addaudithook(network_guard.audit)
+_credential_guard.install(_describe_guard_refusal)
 
 
 _REPORTED_WRITES = pytest.StashKey[int]()
 _REPORTED_NETWORK_REFUSALS = pytest.StashKey[int]()
+_REPORTED_CREDENTIAL_REFUSALS = pytest.StashKey[int]()
 _running_session: pytest.Session | None = None
 
 
@@ -1698,6 +1693,11 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.section("network access past loopback was refused outside any test", red=True)
         for message in refused:
             terminalreporter.line(message, red=True)
+    terminalreporter.config.stash[_REPORTED_CREDENTIAL_REFUSALS] = len(_credential_guard.refusals)
+    if _credential_guard.refusals:
+        terminalreporter.section("access to ambient credentials was refused", red=True)
+        for message in _credential_guard.refusals:
+            terminalreporter.line(message, red=True)
     helpers = sys.modules.get("tests.fixtures.device_test_helpers")
     if helpers is not None:
         helpers.emit_recorded_timings(terminalreporter.write_line)
@@ -1716,7 +1716,9 @@ def pytest_unconfigure(config: pytest.Config) -> None:
         sys.stderr.write(f"refused a write under the real Avibe home: {message}\n")
     for message in network_guard.refused_outside_tests[config.stash.get(_REPORTED_NETWORK_REFUSALS, 0) :]:
         sys.stderr.write(f"refused network access past loopback outside any test: {message}\n")
-    if _real_home_writes or network_guard.refused_outside_tests:
+    for message in _credential_guard.refusals[config.stash.get(_REPORTED_CREDENTIAL_REFUSALS, 0) :]:
+        sys.stderr.write(f"refused access to ambient credentials: {message}\n")
+    if _real_home_writes or network_guard.refused_outside_tests or _credential_guard.refusals:
         _fail_running_session()
 
 

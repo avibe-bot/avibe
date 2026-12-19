@@ -114,8 +114,9 @@ def test_short_values_do_not_escape_mask():
 
 
 @pytest.mark.skipif(
-    not __import__("os").environ.get("AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY"),
-    reason="requires an explicit avault system-secret binary",
+    __import__("os").environ.get("AVIBE_TEST_ALLOW_SYSTEM_CREDENTIALS") != "1"
+    or not __import__("os").environ.get("AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY"),
+    reason="requires AVIBE_TEST_ALLOW_SYSTEM_CREDENTIALS=1 and an explicit avault test binary",
 )
 def test_real_system_custody(tmp_path, monkeypatch):
     import os
