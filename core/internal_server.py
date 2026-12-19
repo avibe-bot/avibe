@@ -59,6 +59,26 @@ _COMPUTER_SCRIPT_REQUEST_MAX_BYTES = 8 * 1024 * 1024
 # `{"source_id": ..., "selection": {"kind": ..., "count": ...}}`: a Source id, one short word and a number.
 _RESET_CARD_REQUEST_MAX_BYTES = 1024
 _FAST_CLI_REQUEST_MAX_BYTES = 64 * 1024
+_COMPUTER_USE_RUNTIME_LOG_INTERVAL = 60.0
+_last_computer_use_runtime_log = 0.0
+
+
+def _computer_use_runtime_unavailable_response(*, dispatched: bool = False) -> JSONResponse:
+    global _last_computer_use_runtime_log
+    now = time.monotonic()
+    if now - _last_computer_use_runtime_log >= _COMPUTER_USE_RUNTIME_LOG_INTERVAL:
+        _last_computer_use_runtime_log = now
+        logger.info(
+            "Computer Use unavailable: Avibe Desktop / the computer-use runtime is not available on this host"
+        )
+    content: dict[str, Any] = {
+        "ok": False,
+        "error": "computer_use_unavailable",
+        "params": {"status": "unavailable", "reason": "runtime_unavailable"},
+    }
+    if dispatched:
+        content["dispatched"] = False
+    return JSONResponse(status_code=503, content=content)
 
 
 class _RequestBodyTooLarge(RuntimeError):
@@ -1074,10 +1094,12 @@ def create_app(
 
         computer_server = getattr(controller, "computer_use_server", None)
         if computer_server is None:
-            from core.computer_server import ComputerUseServer
+            from core.computer_server import ComputerUseRuntimeUnavailable, ComputerUseServer
 
             try:
                 computer_server = ComputerUseServer()
+            except ComputerUseRuntimeUnavailable:
+                return _computer_use_runtime_unavailable_response()
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(
@@ -1232,10 +1254,12 @@ def create_app(
 
         computer_server = getattr(controller, "computer_use_server", None)
         if computer_server is None:
-            from core.computer_server import ComputerUseServer
+            from core.computer_server import ComputerUseRuntimeUnavailable, ComputerUseServer
 
             try:
                 computer_server = ComputerUseServer()
+            except ComputerUseRuntimeUnavailable:
+                return _computer_use_runtime_unavailable_response(dispatched=True)
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(

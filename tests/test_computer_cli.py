@@ -587,6 +587,35 @@ def test_human_unavailable_error_localizes_structured_status_and_reason(
     assert "permission is required" not in output
 
 
+def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses-cli")
+    monkeypatch.setattr(
+        "vibe.internal_client.computer_use_sync",
+        lambda **_kwargs: {
+            "status_code": 503,
+            "body": {
+                "ok": False,
+                "error": "computer_use_unavailable",
+                "params": {"status": "unavailable", "reason": "runtime_unavailable"},
+            },
+        },
+    )
+
+    args = cli.build_parser().parse_args(["computer", "observe", "apps"])
+    assert cli.cmd_computer(args) == 1
+
+    output = capsys.readouterr().out
+    assert output.count("\n") == 1
+    assert output.strip() == (
+        "Computer Use error [computer_use_unavailable]: "
+        "Avibe Desktop / the computer-use runtime is not available on this host. "
+        "Install or start Avibe Desktop, then retry."
+    )
+
+
 def test_json_unavailable_error_keeps_code_and_params(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
@@ -1081,6 +1110,63 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
     assert response["params"] == {}
     assert "message" not in response
     assert calls == []
+
+
+def test_internal_route_refuses_missing_computer_use_runtime_structured(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+) -> None:
+    from core.computer_server import ComputerUseRuntimeUnavailable
+
+    async def exercise() -> tuple[int, dict]:
+        controller = SimpleNamespace(
+            computer_use_server=None,
+            controller_id="controller-test",
+            _session_id_from_context=lambda context: (
+                (getattr(context, "platform_specific", None) or {}).get("agent_session_id")
+            ),
+        )
+        app = internal_server.create_app(controller)
+        task = asyncio.create_task(asyncio.sleep(60))
+        context = MessageContext(
+            user_id="user",
+            channel_id="channel",
+            platform="avibe",
+            platform_specific={"agent_session_id": "ses-cli", "turn_token": "turn-1"},
+        )
+        controller.session_turns.in_flight["ses-cli"] = session_turns.Turn(task=task, context=context)
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/internal/computer-use",
+                    json={
+                        "caller_session_id": "ses-cli",
+                        "tool": "list_windows",
+                        "arguments": {},
+                    },
+                )
+            return response.status_code, response.json()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    monkeypatch.setattr(
+        "core.computer_server.ComputerUseServer",
+        lambda: (_ for _ in ()).throw(ComputerUseRuntimeUnavailable("missing")),
+    )
+    with caplog.at_level("INFO", logger="core.internal_server"):
+        status, body = asyncio.run(exercise())
+
+    assert status == 503
+    assert body == {
+        "ok": False,
+        "error": "computer_use_unavailable",
+        "params": {"status": "unavailable", "reason": "runtime_unavailable"},
+    }
+    assert "Traceback" not in caplog.text
+    assert caplog.text.count("Computer Use unavailable:") == 1
 
 
 def test_archive_lifecycle_fences_computer_use_admission() -> None:

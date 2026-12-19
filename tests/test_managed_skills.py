@@ -2241,6 +2241,46 @@ def test_builtin_skill_with_an_unknown_requirement_is_hidden_but_loadable_and_us
     assert "future-only" not in render_skill_catalog_prompt(skills)
 
 
+def test_computer_use_requirement_tracks_runtime_without_catalog_cache(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    builtin_root = tmp_path / "builtin"
+    _write_requiring_skill(builtin_root, "computer-use", "computer-use", "computer-use-runtime")
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+
+    monkeypatch.setattr("core.computer_use.desktop_computer_use_shell_is_live", lambda: False)
+    unavailable = _isolated_resolve(
+        cwd,
+        tmp_path,
+        project_base=cwd,
+        builtin_catalog_root=builtin_root,
+    )
+    assert [skill.name for skill in catalog_page(unavailable, 1)[0]] == []
+    assert "computer-use" in {skill.name for skill in unavailable}
+
+    monkeypatch.setattr("core.computer_use.desktop_computer_use_shell_is_live", lambda: True)
+    available = _isolated_resolve(
+        cwd,
+        tmp_path,
+        project_base=cwd,
+        builtin_catalog_root=builtin_root,
+    )
+    assert [skill.name for skill in catalog_page(available, 1)[0]] == ["computer-use"]
+    assert "- computer-use: Needs computer-use-runtime." in render_skill_catalog_prompt(available)
+
+    baseline_root = tmp_path / "baseline"
+    _write_skill(baseline_root, "computer-use", "computer-use", "Needs computer-use-runtime.")
+    baseline = _isolated_resolve(
+        cwd,
+        tmp_path / "baseline-case",
+        project_base=cwd,
+        builtin_catalog_root=baseline_root,
+    )
+    assert render_skill_catalog_prompt(available) == render_skill_catalog_prompt(baseline)
+
+
 def test_packaged_builtin_requirements_are_known_capabilities() -> None:
     from core.managed_skills import BUILTIN_SKILL_REQUIREMENTS, builtin_skills_source, parse_skill_file
 
@@ -2250,5 +2290,5 @@ def test_packaged_builtin_requirements_are_known_capabilities() -> None:
         assert skill is not None
         if skill.requires:
             declared[skill.name] = skill.requires
-    assert declared == {}
-    assert set(BUILTIN_SKILL_REQUIREMENTS) == {"source-filter"}
+    assert declared == {"computer-use": "computer-use-runtime"}
+    assert set(BUILTIN_SKILL_REQUIREMENTS) == {"source-filter", "computer-use-runtime"}

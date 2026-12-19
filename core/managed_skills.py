@@ -1052,12 +1052,21 @@ def _source_filter_enabled() -> bool:
     return web_search.get("source_filter") is True
 
 
+def _computer_use_runtime_available() -> bool:
+    """Whether the local Avibe Desktop shell owns the Computer Use runtime."""
+    from core.computer_use import desktop_computer_use_shell_is_live
+
+    return desktop_computer_use_shell_is_live()
+
+
 #: Capabilities a built-in Skill may declare with ``requires:``. An unmet or unknown
 #: requirement keeps the Skill loadable by name but out of every advertised catalog;
 #: the check runs whenever a catalog is resolved, so a prompt built for the next Turn
-#: reflects configuration changes.
+#: reflects configuration changes. Availability checks are intentionally uncached:
+#: installing or starting a provider is visible on the next catalog resolution.
 BUILTIN_SKILL_REQUIREMENTS: dict[str, Callable[[], bool]] = {
     "source-filter": _source_filter_enabled,
+    "computer-use-runtime": _computer_use_runtime_available,
 }
 
 

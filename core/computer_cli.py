@@ -338,6 +338,8 @@ def translate_computer_error(
                 else "computer.cli.reason.unknown"
             ),
         )
+        if reason_code == "runtime_unavailable":
+            return translate(reason_key)
         return translate(
             key,
             statusCode=status_code,
