@@ -4555,6 +4555,34 @@ scenarios:
     layer: scenario
     backend: shared
     test: tests/test_session_delivery_fsm.py::test_watch_notice_unknown_start_owes_one_fallback_without_replay
+  - id: HFR-507
+    name: a failed Bot has an independent Owner receipt with a bounded deduplication window
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_harness_failure_owner.py::test_failed_main_bot_reports_outside_itself_and_deduplicates_receipts
+  - id: HFR-508
+    name: a self-bound task failure is independently visible and a changed incident reports again
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_harness_failure_owner.py::test_self_bound_task_failure_reaches_owner_and_policy_change_closes_old_incident
+  - id: HFR-509
+    name: a failed callback target retains local history and receives a separate Owner receipt
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_harness_failure_owner.py::test_failed_callback_target_has_a_separate_owner_receipt
+  - id: HFR-510
+    name: a visible custom Bot failure reaches main without exposing project-private Session identities
+    status: covered
+    kind: failure_recovery
+    layer: scenario
+    backend: shared
+    test: tests/test_harness_failure_owner.py::test_visible_bot_failure_reaches_main_without_a_model_turn
 manual_evidence:
   - local Incus backend process death after prompt acceptance
   - local Incus controller restart with persisted queued successor

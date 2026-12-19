@@ -144,7 +144,7 @@ def test_watch_owner_report_restarts_before_admission_and_retries_fallback(tmp_p
     assert not requests.list_pending()
 
 
-def test_failure_after_the_agent_accepted_a_report_does_not_notify_workspace(tmp_path):
+def test_failure_after_the_agent_accepted_a_report_notifies_workspace(tmp_path):
     from core.scheduled_tasks import TaskExecutionStore
     from storage import message_deliveries as deliveries
     from storage.background import attach_agent_run_delivery_in_connection
@@ -170,8 +170,11 @@ def test_failure_after_the_agent_accepted_a_report_does_not_notify_workspace(tmp
     requests.complete(claimed, ok=False, error='backend disconnected after accepting the report')
     service = _execution_service(tmp_path, _live_turn_dispatcher()[0], store, requests)
     asyncio.run(service._drain_failure_notices())
-    assert store.owed_failure_notice(report.id)['skip_reason'] == 'owner_accepted'
-    assert not any(m['session_id'] == WORKSPACE_NOTICE_SESSION_ID for m in _persisted_messages())
+    assert store.owed_failure_notice(report.id)['ack_evidence'] == 'receipt'
+    rows = _persisted_messages()
+    assert any(m['session_id'] == WORKSPACE_NOTICE_SESSION_ID and m['type'] == 'notify' for m in rows)
+    assert any(m['session_id'] == owner and m['type'] == 'notify' for m in rows)
+    assert not requests.list_pending()
 
 
 @pytest.mark.parametrize(('source', 'remote', 'after'), [
@@ -270,7 +273,7 @@ def test_pre_snapshot_task_cannot_borrow_a_local_definition_at_drain(tmp_path):
     assert notice['session_id'] == WORKSPACE_NOTICE_SESSION_ID
 
 
-def test_steered_runs_delivered_callback_does_not_report_the_origin_watch_failure(tmp_path):
+def test_steered_callback_does_not_substitute_for_independent_origin_watch_notice(tmp_path):
     """The fallback election decides who delivers, not which Session owns the failure."""
     from tests.test_harness_failure_visibility import _callback_session, _persist_callback_receipt
 
@@ -308,12 +311,142 @@ def test_steered_runs_delivered_callback_does_not_report_the_origin_watch_failur
     service = _real_translator(_drain_service(tmp_path, controller, sqlite, requests), 'en')
     asyncio.run(service._drain_failure_notices())
     asyncio.run(service._drain_failure_notices())
+    assert not requests.list_pending()
+    assert sqlite.owed_failure_notice(steered.id)['ack_evidence'] == 'receipt'
+    assert all(sent[0] == WORKSPACE_NOTICE_SESSION_ID for sent in controller.im_client.sent)
+    rows = _persisted_messages()
+    assert any(m['session_id'] == 'sesWatchOwner' and 'event processor disconnected' in m['content_text'] for m in rows)
+    [owner_notice] = [m for m in rows if m['session_id'] == WORKSPACE_NOTICE_SESSION_ID]
+    with get_cached_sqlite_engine().connect() as conn:
+        assert get_message(conn, owner_notice['id'])['content']['failure_source']['session_id'] == 'sesWatchOwner'
+    assert 'event processor disconnected' not in owner_notice['content_text']
+
+
+def test_failed_main_bot_reports_outside_itself_and_deduplicates_receipts(tmp_path):
+    """HFR-507: a failed Bot retains its history and shares a recent Owner receipt."""
+    from sqlalchemy import update
+    from storage.models import messages
+
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    _workbench_session('ses_main', project='proj-main')
+    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), 'en')
+
+    def fail(error):
+        request = requests.enqueue_agent_run(session_id='ses_main', message='work', source_kind='agent')
+        requests.complete(requests.claim(request.id), ok=False, error=error)
+        asyncio.run(service._drain_failure_notices())
+        assert sqlite.owed_failure_notice(request.id)['ack_evidence'] == 'receipt'
+        assert not requests.list_pending()
+        return request.id
+
+    def owner_notices():
+        return [m for m in _persisted_messages() if m['session_id'] == WORKSPACE_NOTICE_SESSION_ID]
+
+    first = fail('Upstream error: 400')
+    second = fail('Upstream error: 400')
+    assert len(owner_notices()) == 1
+    assert sqlite.owed_failure_notice(first)['owner_notice_message_id'] == owner_notices()[0]['id']
+    assert sqlite.owed_failure_notice(second)['owner_notice_message_id'] == owner_notices()[0]['id']
+    assert len([m for m in _persisted_messages() if m['session_id'] == 'ses_main']) == 2
+    fail('thread recovery failed: invalid_request')
+    assert len(owner_notices()) == 2
+    # A prior visible receipt has a time bound, while every Run keeps its own history.
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(update(messages).where(messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID)
+                     .values(created_at='2026-01-01T00:00:00+00:00'))
+    fail('Upstream error: 400')
+    assert len(owner_notices()) == 3
+
+
+def test_self_bound_task_failure_reaches_owner_and_policy_change_closes_old_incident(tmp_path):
+    """HFR-508: a self-bound task redirects failure, and changed incidents report again."""
+    from storage.background import OWED_FAILURE_NOTICE_KEY
+
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    _workbench_session('ses_main', project='proj-main')
+    _workbench_session('sesOwner', project='proj-owner')
+    _workbench_session('sesCreator', project='proj-creator')
+    _task(sqlite, 'daily', name='Digest', session_id='sesOwner', session_policy='existing',
+          metadata={'created_by': {'caller': {'session_id': 'sesCreator'}}})
+    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), 'en')
+    fire = requests.enqueue_task_run('daily', task=service.store.get_task('daily'))
+    assert requests.claim(fire.id)
+    sqlite.record_turn_run_outputs([fire.id], output_id='terminal', text='', terminal_status='failed',
+                                    error='Upstream error: 400', provenance={
+                                        'turn_id': 'old-turn', 'turn_failure_notification': {
+                                            'failure_id': 'turn:old-turn', 'delivered': False,
+                                            'fallback_run_id': fire.id,
+                                        },
+                                    })
+    asyncio.run(service._drain_failure_notices())
+    assert sqlite.owed_failure_notice(fire.id)['ack_evidence'] == 'receipt'
+    assert not requests.list_pending()
+    rows = _persisted_messages()
+    assert not any(m['session_id'] == 'ses_main' for m in rows)
+    [owner_notice] = [m for m in rows if m['session_id'] == WORKSPACE_NOTICE_SESSION_ID]
+    with get_cached_sqlite_engine().connect() as conn:
+        assert get_message(conn, owner_notice['id'])['content']['failure_source']['session_id'] == 'sesOwner'
+    assert any(m['session_id'] == 'sesOwner' for m in rows)
+
+    # A released row could have called its own enqueue a sent notice; it must
+    # not suppress a newly bound per-run task with a different failure class.
+    sqlite.update_owed_failure_notice(fire.id, state='sent', ack_evidence='session_run')
+    _task(sqlite, 'daily', name='Digest', session_policy='create_per_run',
+          metadata={'created_by': {'caller': {'session_id': 'sesCreator'}}})
+    service.store.load()
+    next_fire = requests.enqueue_task_run('daily', task=service.store.get_task('daily'))
+    requests.complete(requests.claim(next_fire.id), ok=False, error='Agent Run Delivery binding was refused', task_id='daily')
+    assert not sqlite.failure_streak_decision('daily', next_fire.id, match_incident=True)['has_sent_elsewhere']
+    asyncio.run(service._drain_failure_notices())
     [report] = requests.list_pending()
-    assert (report.source_kind, report.parent_run_id, report.session_id) == (
-        'harness_failure_report', origin.id, 'sesWatchOwner',
-    )
-    assert not report.deliver_key and not report.post_to
-    assert 'event processor disconnected' in report.prompt
-    assert sqlite.owed_failure_notice(steered.id)['state'] == 'sent'
-    assert not controller.im_client.sent
-    assert not _persisted_messages()
+    assert report.session_id == 'sesCreator' and report.parent_run_id == next_fire.id
+    assert sqlite.get_run(next_fire.id)['metadata'][OWED_FAILURE_NOTICE_KEY]['ack_evidence'] == 'session_run'
+
+
+def test_failed_callback_target_has_a_separate_owner_receipt(tmp_path):
+    """HFR-509: a failed callback does not require another model Turn to report it."""
+    _migrated_state_db()
+    sqlite, requests = _store(tmp_path)
+    _workbench_session('ses_main', project='proj-main')
+    _workbench_session('sesCallback', project='proj-callback')
+    parent = requests.enqueue_agent_run(session_id='sesCallback', message='result', callback_session_id='sesCallback')
+    requests.complete(requests.claim(parent.id), ok=True)
+    callback = requests.enqueue_agent_run(session_id='sesCallback', message='deliver result',
+                                          source_kind='callback', parent_run_id=parent.id)
+    sqlite.update_callback_status(parent.id, status='sent', callback_run_id=callback.id)
+    requests.complete(requests.claim(callback.id), ok=False, error='private callback diagnostic')
+    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), 'en')
+    asyncio.run(service._drain_failure_notices())
+    assert not requests.list_pending()
+    assert sqlite.owed_failure_notice(callback.id)['ack_evidence'] == 'receipt'
+    rows = _persisted_messages()
+    assert any(m['session_id'] == 'sesCallback' for m in rows)
+    assert not any(m['session_id'] == 'ses_main' for m in rows)
+    [owner_notice] = [m for m in rows if m['session_id'] == WORKSPACE_NOTICE_SESSION_ID]
+    with get_cached_sqlite_engine().connect() as conn:
+        assert get_message(conn, owner_notice['id'])['content']['failure_source']['session_id'] == 'sesCallback'
+    assert 'private callback diagnostic' not in owner_notice['content_text']
+
+
+def test_visible_bot_failure_reaches_main_without_a_model_turn(tmp_path):
+    """HFR-510: only a public Bot is named in the public main conversation."""
+    from core.bots import BotService
+
+    _migrated_state_db()
+    with BotService() as bots:
+        bots.ensure_main_bot()
+        bot = bots.create_bot(display_name='Worker', handle='worker')
+    sqlite, requests = _store(tmp_path)
+    request = requests.enqueue_agent_run(session_id=bot.session_id, message='work', source_kind='agent')
+    requests.complete(requests.claim(request.id), ok=False, error='private provider diagnostic')
+    service = _real_translator(_drain_service(tmp_path, _live_turn_dispatcher()[0], sqlite, requests), 'en')
+    asyncio.run(service._drain_failure_notices())
+    assert not requests.list_pending()
+    rows = _persisted_messages()
+    [owner_notice] = [m for m in rows if m['session_id'] == 'ses_main']
+    assert bot.session_id in owner_notice['content_text']
+    assert 'private provider diagnostic' not in owner_notice['content_text']
+    assert any(m['session_id'] == bot.session_id for m in rows)
+    assert sqlite.owed_failure_notice(request.id)['owner_notice_message_id'] == owner_notice['id']

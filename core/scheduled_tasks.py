@@ -23,7 +23,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED, JobExecutionEvent
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.date import DateTrigger
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from config import paths
 from config.v2_config import (
@@ -68,7 +68,11 @@ from core.session_activities import activity_completion_output
 from modules.im import MessageContext
 from storage.agent_session_rows import (
     INBOX_SESSION_VISIBILITIES,
+    MAIN_BOT_SESSION_ID,
     WORKSPACE_NOTICE_SESSION_ID,
+    is_bot_session,
+    is_bot_session_id,
+    visible_bot_session_agent_id,
 )
 from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, sqlite_engine_scope
 from core import failure_notices
@@ -3180,6 +3184,127 @@ class ScheduledTaskService:
             except Exception:
                 logger.exception("owed failure notice drain failed for run=%s", run_id)
 
+    @staticmethod
+    def _definition_failure_owner(run: dict[str, Any]) -> tuple[str | None, Any]:
+        """Resolve the report owner from the original execution snapshot."""
+        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, RESOURCE_USER_CONTEXT_METADATA_KEY
+
+        metadata = run.get("metadata") or {}
+        kind = str(run.get("run_type") or run.get("request_type") or "")
+        if kind in {"scheduled", "task_run"}:
+            snapshot = metadata.get(TASK_FAILURE_OWNER_KEY)
+            owner = auth = None
+            if (isinstance(snapshot, dict) and snapshot.get("run_id") == run["id"]
+                    and RESOURCE_USER_CONTEXT_METADATA_KEY in snapshot):
+                auth = snapshot[RESOURCE_USER_CONTEXT_METADATA_KEY]
+                if (auth is None or isinstance(auth, dict)) and isinstance(snapshot.get("session_id"), str):
+                    owner = snapshot["session_id"]
+        else:
+            owner = failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata)
+            auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+        if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
+            owner = None
+        return owner, auth
+
+    @staticmethod
+    def _independent_failure_source(run: dict[str, Any], notice: dict[str, Any]) -> str | None:
+        """A failed Session must not be the only consumer of its own failure."""
+        if failure_notices.is_binding_change(notice) or failure_notices.is_interruption(notice):
+            return None
+        session_id = str(run.get("session_id") or "").strip()
+        if not session_id:
+            return None
+        if is_bot_session_id(session_id):
+            with get_cached_sqlite_engine().connect() as conn:
+                if is_bot_session(conn, session_id):
+                    return session_id
+        kind = str(run.get("run_type") or run.get("request_type") or "")
+        if run.get("source_kind") == "callback":
+            return session_id
+        # A dispatch failure before a Session received anything is still work
+        # its owner can handle. A failed Turn in that same Session is different.
+        if kind in {"scheduled", "task_run", "watch", "watch_runtime"} and failure_notices.notice_turn_id(notice):
+            owner, _ = ScheduledTaskService._definition_failure_owner(run)
+            if owner == session_id:
+                return session_id
+        return None
+
+    @staticmethod
+    def _main_can_receive_bot_failure(source: str) -> bool:
+        # The main Bot conversation is visible to instance readers. Only name
+        # another publicly visible Bot there; project-private Sessions use the
+        # existing system-notification surface with its source-link contract.
+        if source == MAIN_BOT_SESSION_ID or not is_bot_session_id(source):
+            return False
+        with get_cached_sqlite_engine().connect() as conn:
+            return bool(visible_bot_session_agent_id(conn, source) and visible_bot_session_agent_id(conn, MAIN_BOT_SESSION_ID))
+
+    @staticmethod
+    def _recent_independent_failure_receipt(prefix: str) -> dict[str, Any] | None:
+        from storage.models import agent_sessions, messages
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=failure_notices.OWNER_NOTICE_DEDUP_SECONDS)).isoformat()
+        metadata = case((func.json_valid(messages.c.metadata_json) == 1, messages.c.metadata_json), else_="{}")
+        failure_id = func.json_extract(metadata, "$.failure_id")
+        with get_cached_sqlite_engine().connect() as conn:
+            row = conn.execute(select(messages).join(agent_sessions, agent_sessions.c.id == messages.c.session_id).where(
+                messages.c.session_id.in_((MAIN_BOT_SESSION_ID, WORKSPACE_NOTICE_SESSION_ID)),
+                agent_sessions.c.status == "active",
+                agent_sessions.c.visibility.in_(INBOX_SESSION_VISIBILITIES),
+                messages.c.type == "notify",
+                messages.c.author == "agent",
+                messages.c.created_at >= cutoff,
+                func.json_extract(metadata, "$.event") == "backend_failure",
+                func.coalesce(func.json_extract(metadata, "$.delivery_suppressed"), 0) != 1,
+                failure_id.startswith(prefix),
+            ).order_by(messages.c.created_at.desc()).limit(1)).mappings().first()
+            return dict(row) if row else None
+
+    async def _emit_independent_failure_notice(self, run, notice, evidence, source: str) -> bool:
+        # Retain a local failure record without asking the failed Session's model
+        # to process a new message. The ordinary live notification already does
+        # this for some Turns; the shared failure identity deduplicates that row.
+        if source != run.get("session_id") or not failure_notices.turn_notification_delivered(notice):
+            try:
+                target = ParsedSessionKey(platform="avibe", scope_type="project", scope_id=source)
+                context = await self._build_context(
+                    target, delivery_target=target, execution_id=str(run["id"]), session_id=source,
+                )
+                context.platform_specific["suppress_delivery"] = True
+                same_session = source == run.get("session_id")
+                body = (await self._store_step(self._failure_notice_body, run, notice) if same_session
+                        else self._t("harness.notice.sessionFailedFallback"))
+                await emit_replayed_backend_failure(
+                    self.controller, context, str(run.get("agent_backend") or "harness"),
+                    body, failure_id=str(notice.get("failure_id") or run["id"]),
+                    turn_id=failure_notices.notice_turn_id(notice) if same_session else None,
+                    display_text=body,
+                )
+            except Exception:
+                logger.warning("Could not retain local failure notice for %s", source, exc_info=True)
+
+        metadata = run.get("metadata") or {}
+        fingerprint = str(notice.get("independent_failure_fingerprint")
+                          or metadata.get("failure_code") or run.get("error") or "unknown")
+        key = hashlib.sha256(json.dumps([source, fingerprint]).encode()).hexdigest()
+        prefix = f"owner-failure:{key}:"
+        previous = await self._store_step(self._recent_independent_failure_receipt, prefix)
+        if previous is not None:
+            evidence.persisted_row = previous
+            return True
+        owner_notice = {**notice, "failure_id": prefix + str(notice.get("failure_id") or run["id"])}
+        targets = []
+        body = self._t("harness.notice.sessionFailedFallback")
+        if await self._store_step(self._main_can_receive_bot_failure, source):
+            targets.append((ParsedSessionKey(platform="avibe", scope_type="project", scope_id=MAIN_BOT_SESSION_ID),
+                            MAIN_BOT_SESSION_ID))
+            body = self._t("harness.notice.botSessionFailedFallback", session=source)
+        targets.append((ParsedSessionKey(platform="avibe", scope_type="project", scope_id=WORKSPACE_NOTICE_SESSION_ID),
+                        WORKSPACE_NOTICE_SESSION_ID))
+        return await self._emit_notice_to_targets(
+            run, owner_notice, evidence, body, targets, workspace_creator_session_id=source,
+        )
+
     async def _deliver_one_failure_notice(self, store: Any, run: dict[str, Any]) -> None:
         run_id = str(run["id"])
         definition_id = str(run.get("task_id") or run.get("definition_id") or "") or None
@@ -3200,25 +3325,35 @@ class ScheduledTaskService:
         # service-lock handoff can leave this coroutine writing behind the new owner's
         # completed delivery. The expectation makes the loser a no-op instead.
         expect = notice_write_expectation(notice)
+        # Managed model outages already owe a separate episode summary. Keep
+        # that episode's existing suppression for its own internal report Runs.
         if is_failure_notice_run(run.get("source_kind"), run.get("source_actor")) and (
             await self._failure_notice_waits_for_model(run.get("session_id"), run_id)
         ):
             await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
                                          state=NOTICE_SKIPPED, skip_reason="internal_failure_notice")
             return
-
         origin_id = notice.get("harness_failure_origin_run_id")
         origin = None
         if origin_id and origin_id != run_id:
             origin = await self._run_runtime_sync(store.get_run, origin_id)
         origin_run = origin or run
         origin_kind = origin_run.get("run_type") or origin_run.get("request_type")
-        if (origin_run.get("delivery_id") and (
+        independent_source = (
+            await self._run_runtime_sync(self._independent_failure_source, origin_run, notice)
+            if not origin_id or origin_id == run_id or origin is not None else None
+        )
+        report_accepted = (origin_run.get("delivery_id") and (
             origin_kind == "task_escalation" or origin_run.get("source_kind") == "harness_failure_report"
             or is_watch_failure_report(origin_kind, origin_run.get("metadata"))
-        ) and await self._run_runtime_sync(store.failure_report_accepted, origin_run["delivery_id"])):
-            # A failed subsequent Turn is not a failed handoff. The Agent already
-            # received this report; neither notify the user nor start another Turn.
+        ) and await self._run_runtime_sync(store.failure_report_accepted, origin_run["delivery_id"]))
+        if report_accepted and origin_run.get("status") == "failed" and not (
+            failure_notices.is_binding_change(notice) or failure_notices.is_interruption(notice)
+        ):
+            # Acceptance proved delivery to the model, but the report Run itself
+            # ended in failure. It needs an independent human-visible receipt.
+            independent_source = independent_source or origin_run.get("session_id")
+        if report_accepted and independent_source is None:
             await self._run_runtime_sync(store.update_owed_failure_notice, run_id, expect=expect,
                                          state=NOTICE_SKIPPED, skip_reason="owner_accepted")
             return
@@ -3246,7 +3381,7 @@ class ScheduledTaskService:
         # can have no intervening Run (quiet cycles have no hook).
         watch_report = is_watch_failure_report(origin_kind, origin_run.get("metadata"))
         streak_definition_id = (
-            None if watch_report or action or policy in {"agent", "auto"} or run_type == "task_escalation"
+            None if independent_source or watch_report or action or policy in {"agent", "auto"} or run_type == "task_escalation"
             else definition_id
         )
         if streak_definition_id and not failure_notices.bypasses_suppression(notice):
@@ -3267,6 +3402,7 @@ class ScheduledTaskService:
                     store.failure_streak_decision,
                     definition_id,
                     run_id,
+                    match_incident=run_type in {"scheduled", "task_run"} and policy is None,
                 )
 
         # The callback's status is read FRESH, not taken from the listed row: the
@@ -3296,6 +3432,21 @@ class ScheduledTaskService:
                 store.run_callback_state,
                 run_id,
             )
+        if independent_source is None and callback_status == "failed" and not (
+            failure_notices.is_binding_change(notice) or failure_notices.is_interruption(notice)
+        ):
+            # Missing or hidden delivery receipts can make a successful callback
+            # ineffective too. Only a failed callback Run is a failed Session.
+            callback_id = run.get("callback_run_id")
+            callback = await self._run_runtime_sync(store.get_run, callback_id) if callback_id else None
+            if callback and callback.get("status") == "failed":
+                independent_source = callback.get("session_id") or run.get("callback_session_id")
+                callback_metadata = callback.get("metadata") or {}
+                notice = {**notice, "independent_failure_fingerprint": (
+                    callback_metadata.get("failure_code") or callback.get("error") or "unknown"
+                )}
+        if independent_source:
+            notice = {**notice, "independent_failure_source": independent_source}
         decision = failure_notices.decide(
             run_id=run_id,
             definition_id=streak_definition_id,
@@ -3303,6 +3454,7 @@ class ScheduledTaskService:
             streak_facts=streak_facts,
             earlier_unsettled=earlier_unsettled,
             callback_status=callback_status,
+            independent_owner_notice=bool(independent_source),
         )
         if decision.action == failure_notices.ACTION_DEFER:
             # No attempt consumed — this row has not been tried. But the deferral is
@@ -3482,6 +3634,8 @@ class ScheduledTaskService:
                 # of leaving that to be inferred from an earlier row version.
                 attempts=attempt,
                 ack_evidence=evidence.ack_evidence,
+                **({"owner_notice_message_id": evidence.persisted_row["id"]}
+                   if independent_source and isinstance(evidence.persisted_row, dict) and evidence.persisted_row.get("id") else {}),
                 # A post-delivery error (the SSE fan-out raised) is recorded for
                 # diagnosis and must NOT trigger a resend.
                 error=evidence.error_text,
@@ -3579,6 +3733,9 @@ class ScheduledTaskService:
         answers.
         """
 
+        if source := notice.get("independent_failure_source"):
+            return await self._emit_independent_failure_notice(run, notice, evidence, source)
+
         # Definition failures are work for their owner, not outbound results. In
         # particular a deliver_key is not authority to send failure diagnostics to IM.
         kind = str(run.get("run_type") or run.get("request_type") or "")
@@ -3603,23 +3760,9 @@ class ScheduledTaskService:
                 kind = str(run.get("run_type") or run.get("request_type") or "")
         definition_id = run.get("task_id") or run.get("definition_id")
         name, _ = await self._store_step(self._definition_display_fields, definition_id)
-        from storage.resource_access_service import HARNESS_ACCESS_FORBIDDEN_CODE, RESOURCE_USER_CONTEXT_METADATA_KEY
+        from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
-        if kind in {"scheduled", "task_run"}:
-            # No current definition can prove the authority of an earlier fire. A
-            # legacy Run without this snapshot therefore only owes a plain notice.
-            snapshot = metadata.get(TASK_FAILURE_OWNER_KEY)
-            owner = auth = None
-            if (isinstance(snapshot, dict) and snapshot.get("run_id") == run["id"]
-                    and RESOURCE_USER_CONTEXT_METADATA_KEY in snapshot):
-                auth = snapshot[RESOURCE_USER_CONTEXT_METADATA_KEY]
-                if (auth is None or isinstance(auth, dict)) and isinstance(snapshot.get("session_id"), str):
-                    owner = snapshot["session_id"]
-        else:
-            owner = failure_owner_session_id(run.get("session_id"), run.get("session_policy"), metadata)
-            auth = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
-        if HARNESS_ACCESS_FORBIDDEN_CODE in (run.get("error"), metadata.get("failure_code")):
-            owner = None
+        owner, auth = self._definition_failure_owner(run)
         if owner and not is_report and kind != "task_escalation" and not is_watch_failure_report(kind, metadata):
             report_id = hashlib.sha256(f"harness-failure:{run['id']}".encode()).hexdigest()[:32]
             # Recover a committed enqueue even if its Session was archived before

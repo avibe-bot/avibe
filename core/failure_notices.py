@@ -84,6 +84,10 @@ BACKOFF_SECONDS: tuple[float, ...] = (2.0, 8.0, 32.0, 128.0, 512.0)
 #: sequence one rung shorter than it declared and pushed the whole mapping off by one.
 MAX_ATTEMPTS = len(BACKOFF_SECONDS) + 1
 
+#: Independent Owner notices are suppressed only while a receipt for the same
+#: Session and failure class is recent. Original Run/Turn evidence is retained.
+OWNER_NOTICE_DEDUP_SECONDS = 600.0
+
 #: How long a claimed notice is reserved to the owner performing its delivery.
 #:
 #: The drain's single-flight authority is a CLAIM taken before the external send: one
@@ -455,6 +459,7 @@ def decide(
     streak_facts: Optional[dict[str, Any]],
     earlier_unsettled: Optional[dict[str, Any]],
     callback_status: Optional[str] = None,
+    independent_owner_notice: bool = False,
 ) -> NoticeDecision:
     """What to do with one pending owed notice.
 
@@ -476,6 +481,15 @@ def decide(
     are answered where the rows are. The outcomes are unchanged, reason strings
     included.
     """
+
+    if independent_owner_notice:
+        # Delivery to the failed Session (or acceptance of its report Turn) is
+        # not evidence that its Owner received the independent notice. Keep the
+        # existing elected Turn owner so linked Runs cannot report it twice.
+        fallback_run_id = str((notice or {}).get("turn_fallback_run_id") or "").strip()
+        if notice_turn_id(notice) and fallback_run_id and fallback_run_id != run_id:
+            return NoticeDecision(ACTION_SKIP, f"turn_fallback_owned:{fallback_run_id}")
+        return NoticeDecision(ACTION_DELIVER, "independent_owner_notice")
 
     # The backend's ordinary failure notification is the primary report for a
     # terminal Turn. All Runs accepted by that Turn still owe durable notices, but
