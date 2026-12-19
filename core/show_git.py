@@ -1427,12 +1427,6 @@ class ShowGitCheckpointService:
             return
         if event_type == "turn.start":
             self._open_bus_turns.add(session_id)
-        else:
-            self._open_bus_turns.discard(session_id)
-        if not _show_workspace_is_checkpointable(session_id) and _bot_directory_for_session(session_id) is None:
-            if event_type == "turn.end":
-                self._submit(session_id, self._active_turns.pop, session_id, None)
-            return
         turn_id = str(data.get("turn_id") or "").strip() or None
         if event_type == "turn.start":
             started_at = datetime.now(timezone.utc).isoformat()

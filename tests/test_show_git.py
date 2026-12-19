@@ -1469,6 +1469,35 @@ def test_empty_workspace_waits_for_real_content_before_creating_show_git(resolve
     assert paths.get_show_git_dir(session_id).is_dir()
 
 
+
+
+def test_workspace_content_probe_runs_on_checkpoint_worker(resolved_git, monkeypatch):
+    session_id = "ses_worker_content_probe"
+    _workspace(session_id)
+    probe_threads = []
+    real_probe = show_git._show_workspace_is_checkpointable
+    monkeypatch.setattr(
+        show_git,
+        "_show_workspace_is_checkpointable",
+        lambda loaded_session_id: (
+            probe_threads.append(threading.current_thread().name),
+            real_probe(loaded_session_id),
+        )[1],
+    )
+    service = ShowGitCheckpointService(resolved_git)
+    bus = InboxEventBus()
+    service.start(bus)
+    try:
+        bus.publish("turn.start", {"session_id": session_id})
+        bus.publish("turn.end", {"session_id": session_id})
+        assert service._worker.drain(5)
+    finally:
+        service.stop()
+
+    assert probe_threads
+    assert all(name == "show-git-checkpoints" for name in probe_threads)
+
+
 def test_small_large_loose_object_repo_packs_by_density(resolved_git, monkeypatch):
     session_id = "ses_density_pack"
     workspace = _workspace(session_id)
