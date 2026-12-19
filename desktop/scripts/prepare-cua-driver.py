@@ -611,7 +611,9 @@ def test_macos_desktop_control(source_archive: Path | None = None) -> None:
         raise ValueError("macOS desktop control tests require a macOS build host")
     manifest = load_manifest()
     source = manifest["driver"]["source"]
-    with tempfile.TemporaryDirectory(prefix="avibe-cua-desktop-test-") as temporary:
+    # A runner's TMPDIR can make the core tests' Unix socket paths exceed
+    # macOS's sockaddr_un limit. Keep the isolated test tree at a short path.
+    with tempfile.TemporaryDirectory(prefix="avt-", dir="/private/tmp") as temporary:
         work = Path(temporary)
         if shutil.disk_usage(work).free < 20 * 1024**3:
             raise ValueError("the macOS desktop control test build needs at least 20 GiB free")
