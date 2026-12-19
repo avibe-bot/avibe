@@ -72,8 +72,8 @@ it('shows a permission failure beside the switch once and disables the switch', 
 
   await page('en');
   fireEvent.click(await screen.findByRole('switch', { name: 'Allow full desktop control' }));
-  expect((await screen.findByRole('alert')).textContent).toContain('Screen Recording permission is missing.');
-  expect(screen.getAllByText(/Screen Recording permission is missing/)).toHaveLength(1);
+  expect((await screen.findByRole('alert')).textContent).toContain('Screen & System Audio Recording permission is missing.');
+  expect(screen.getAllByText(/Screen & System Audio Recording permission is missing/)).toHaveLength(1);
   expect((screen.getByRole('switch') as HTMLButtonElement).disabled).toBe(true);
 });
 
@@ -134,7 +134,7 @@ it('keeps an enabled switch visible and explains missing screen recording permis
   const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
   expect(toggle.getAttribute('aria-checked')).toBe('true');
   expect((toggle as HTMLButtonElement).disabled).toBe(false);
-  expect(screen.getByText(/Screen Recording permission is missing/)).toBeTruthy();
+  expect(screen.getByText(/Screen & System Audio Recording permission is missing/)).toBeTruthy();
 });
 
 it('shows Avibe Desktop runtime unavailability and prevents enabling it', async () => {

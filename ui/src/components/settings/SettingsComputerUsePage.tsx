@@ -290,8 +290,6 @@ export const SettingsComputerUsePage: FC = () => {
         </SettingsPanel>
       )}
 
-      {read?.host === 'macos' && capabilities.is_instance_owner && !provisional && <DesktopControlSettingRow />}
-
       {windows && (
         <SettingsPanel
           title={t('settings.computerUse.windows.title')}
@@ -424,6 +422,8 @@ export const SettingsComputerUsePage: FC = () => {
         </ol>
       </SettingsPanel>
       )}
+
+      {read?.host === 'macos' && capabilities.is_instance_owner && !provisional && <DesktopControlSettingRow />}
     </SettingsPageShell>
   );
 };

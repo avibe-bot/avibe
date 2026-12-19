@@ -139,7 +139,7 @@
       "ready": "Computer Use — ready",
       "needsPermission": "Computer Use — permission needed",
       "needsPermissionAccessibility": "Computer Use — Accessibility permission needed",
-      "needsPermissionScreenRecording": "Computer Use — Screen Recording needed; add Avibe in System Settings",
+      "needsPermissionScreenRecording": "Computer Use — Screen & System Audio Recording needed; add Avibe in System Settings",
       "needsRuntime": "Computer Use — restart the Avibe service",
       "runtimeUnavailable": "Computer Use — waiting for the Avibe service",
       "runtimeTooOld": "Computer Use — restart the Avibe service",
@@ -1021,7 +1021,7 @@
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
           "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
           "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
-          "screenRecording": "Screen Recording permission is missing. Allow Avibe in System Settings, then return here.",
+          "screenRecording": "Screen & System Audio Recording permission is missing. Allow Avibe in System Settings, then return here.",
           "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
           "unavailable": "Full desktop control is temporarily unavailable."
         }
@@ -1062,7 +1062,7 @@
         "subtitle": "Let Avibe agents see and operate this Windows PC.",
         "title": "Computer Use on Windows",
         "limitations": "Display scaling, multiple monitors, and input methods may not work as expected.",
-        "apps": "Agents can operate ordinary apps running under your Windows account. No Accessibility or Screen Recording setting is needed.",
+        "apps": "Agents can operate ordinary apps running under your Windows account. No Accessibility or Screen & System Audio Recording setting is needed.",
         "elevated": "App windows running as administrator are refused. Avibe never raises its own rights; the Agent tells you it cannot control that window. To let it help, reopen the app without “Run as administrator”.",
         "launch": "The Agent starts desktop apps it can reliably locate on this PC. Store apps, and apps it cannot reliably locate, need you to open them first: the Agent asks, then continues in that window.",
         "stop": "Turning Computer Use off, quitting Avibe, or Avibe closing unexpectedly stops the driver and ends any action in progress; apps you opened stay open.",
@@ -4831,7 +4831,7 @@
         },
         "computer_use": {
           "title": "Allow Computer Use",
-          "why": "Grant Accessibility and Screen Recording.",
+          "why": "Grant Accessibility and Screen & System Audio Recording.",
           "action": "Grant"
         },
         "computer_use_windows": {

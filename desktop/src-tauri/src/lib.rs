@@ -3642,7 +3642,7 @@ mod tests {
         let unknown_error_label = computer_use_label(&catalog, &unknown_error);
 
         assert!(accessibility_label.contains("Accessibility"));
-        assert!(screen_recording_label.contains("Screen Recording"));
+        assert!(screen_recording_label.contains("Screen & System Audio Recording"));
         assert_ne!(accessibility_label, screen_recording_label);
         assert!(!known_error_label.contains("state_unwritable"));
         for reason in [

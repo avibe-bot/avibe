@@ -194,7 +194,7 @@ name. Save a flow as a reusable Skill only after the owner approves.
 - `force-quit` sends SIGKILL and can lose unsaved work; close cooperatively first.
 
 Report these states and stop or wait instead of retrying: `off`,
-`needs_permission` (Accessibility or Screen Recording on macOS), `needs_runtime` (the
+`needs_permission` (Accessibility or Screen & System Audio Recording on macOS), `needs_runtime` (the
 owner must restart the service), `starting`, `error`, `unavailable`,
 `target_busy` (another call holds the target), and `observe_first` (observe it
 in this Session first).
@@ -207,7 +207,7 @@ monitors, and input methods may not work as expected on Windows.
 
 - Windows apps have no bundle IDs: select them by `name` or `nameContains`,
   using the names that `observe apps` reports.
-- Windows asks for no Accessibility or Screen Recording grant. Never tell the
+- Windows asks for no Accessibility or Screen & System Audio Recording grant. Never tell the
   owner to open System Settings; report the state you received instead.
 - Avibe refuses some Windows actions on purpose. The error's `code` says
   which; its `message` explains the refusal and the next step. Tell the user
