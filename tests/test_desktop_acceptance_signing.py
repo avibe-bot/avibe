@@ -119,6 +119,13 @@ def test_admit_computer_use_profiles(profile_app, tmp_path):
     acceptance.admit_app(make_tar(profile_app), tmp_path / "work", VERSION)
 
 
+def test_admit_desktop_control_profile(package, tmp_path):
+    app, _ = package
+    for profile in ("legacy", "menu", "desktop-control"):
+        put_profile(app, profile)
+    acceptance.admit_app(make_tar(app), tmp_path / "work", VERSION)
+
+
 @pytest.mark.parametrize("profile", ["legacy", "menu"])
 @pytest.mark.parametrize("complete", [False, True], ids=["empty", "complete"])
 def test_refuse_single_computer_use_profile(package, tmp_path, profile, complete):
