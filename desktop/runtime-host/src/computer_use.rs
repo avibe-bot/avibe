@@ -38,7 +38,7 @@ pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
 /// The capability marker a Runtime emits when it approves the current pair.
 pub const COMPUTER_USE_TOOL_PROFILE_MARKER: &str = "session-display-v1";
 pub const COMPUTER_USE_DESKTOP_PROFILE_MARKER: &str = "mac-desktop-control-v1";
-pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str = "58f72db52f90305314075e411cd28e64a64e01d1b340ec64e18e1aeb9cfeb35f";
+pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str = "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251";
 pub const VERSION_MAPPED_REASON: &str = "version_mapped";
 pub const VERSION_UNMAPPED_REASON: &str = "version_unmapped";
 pub const VERSION_UNAVAILABLE_REASON: &str = "version_unavailable";
@@ -1145,7 +1145,7 @@ mod tests {
         use crate::hashing::lower_hex;
         use sha2::{Digest, Sha256};
         let digest = |bytes: &[u8]| Some(lower_hex(&Sha256::digest(bytes)));
-        let pairs: [(ToolProfile, bool, &[u8], &[u8]); 5] = [
+        let pairs: [(ToolProfile, bool, &[u8], &[u8]); 6] = [
             (
                 ToolProfile::Legacy,
                 false,
@@ -1175,6 +1175,12 @@ mod tests {
                 true,
                 include_bytes!("../../cua-driver/policy.yaml"),
                 include_bytes!("../../cua-driver/tools-windows-v0.31.0.json"),
+            ),
+            (
+                ToolProfile::MacDesktopControlV1,
+                false,
+                include_bytes!("../../cua-driver/desktop-control/policy.yaml"),
+                include_bytes!("../../cua-driver/desktop-control/tools-v0.31.0.json"),
             ),
         ];
         assert_eq!(ToolProfile::MenuV1.policy_sha256(true), None);
@@ -1211,7 +1217,12 @@ mod tests {
             std::fs::write(&policy_path, policy).unwrap();
             std::fs::write(&snapshot_path, snapshot).unwrap();
         }
-        let profiles = [ToolProfile::Legacy, ToolProfile::MenuV1, ToolProfile::SessionDisplayV1];
+        let profiles = [
+            ToolProfile::Legacy,
+            ToolProfile::MenuV1,
+            ToolProfile::SessionDisplayV1,
+            ToolProfile::MacDesktopControlV1,
+        ];
         for (profile, windows, _, _) in pairs {
             let (policy, snapshot) = layout(windows);
             assert!(profile.assets_valid(&profile.asset_path(&policy), &profile.asset_path(&snapshot), windows));

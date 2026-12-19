@@ -1,7 +1,87 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/cli.rs b/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
+index 8cac848..fa193b8 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
+@@ -4368,6 +4368,7 @@ pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc
+     let doc = match doc_type {
+         "cli" => cli_docs,
+         "mcp" => mcp,
++        "mcp-wire" => tools_list.clone(),
+         _ => serde_json::json!({ "cli": cli_docs, "mcp": mcp }),
+     };
+     let out = if pretty {
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/main.rs b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+index e1af27a..2cefb79 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/main.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+@@ -326,13 +326,17 @@ fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
+ /// sessions, while `serve`, MCP, and direct SDK creation still fail closed
+ /// before accepting desktop actions.
+ fn inspect_tools_without_runtime() -> serde_json::Value {
++    #[cfg(target_os = "macos")]
++    let embedded = cua_driver_core::embedded_mode();
++    #[cfg(not(target_os = "macos"))]
++    let embedded = false;
+     cua_driver_sdk::CuaDriver::inspect_host_tools(cua_driver_sdk::DriverHostOptions {
+         cursor: cursor_overlay::CursorConfig {
+             enabled: false,
+             ..cursor_overlay::CursorConfig::default()
+         },
+-        host_owns_permission_ux: false,
+-        host_bundle_id: None,
++        host_owns_permission_ux: embedded,
++        host_bundle_id: embedded.then(|| std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok()).flatten(),
+         claude_code_compatibility: false,
+         prepare_desktop_environment: false,
+         register_host_tools: Some(register_host_tools),
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+index d7a826e..fcb2fd6 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
+@@ -132,6 +132,8 @@ pub(super) fn is_browser(bundle: &str) -> bool {
+             | "com.google.Chrome.beta"
+             | "com.google.Chrome.dev"
+             | "com.google.Chrome.canary"
++            | "com.google.Chrome.forTesting"
++            | "com.google.chrome.for.testing"
+             | "org.chromium.Chromium"
+             | "org.mozilla.firefox"
+             | "org.mozilla.firefoxdeveloperedition"
+@@ -286,7 +288,13 @@ pub(super) fn check_page_url(
+     blocked_origins: &[String],
+ ) -> Result<(), Refusal> {
+     use url::Host;
+-    let address = url::Url::parse(url).map_err(|_| Refusal::BrowserPageUnverified)?;
++    let mut address = url::Url::parse(url).map_err(|_| Refusal::BrowserPageUnverified)?;
++    if let Some(Host::Domain(host)) = address.host() {
++        if let Some(unqualified) = host.strip_suffix('.') {
++            let unqualified = unqualified.to_owned();
++            address.set_host(Some(&unqualified)).map_err(|_| Refusal::BrowserPageUnverified)?;
++        }
++    }
+     if !matches!(address.scheme(), "https" | "http") {
+         return Err(Refusal::BrowserPageUnverified);
+     }
+@@ -361,6 +369,14 @@ fn page_gate_checks_canonical_origin_and_requires_a_web_document() {
+         check_page_url("http://localhost:5124/", &[5123], &[]),
+         Ok(())
+     );
++    assert_eq!(
++        check_page_url(
++            "http://fixture.local.:5123/",
++            &[5123],
++            &["http://fixture.local:5123".into()]
++        ),
++        Err(Refusal::ProtectedSurface)
++    );
+ }
+ 
+ struct OwnedElement(crate::ax::bindings::AXUIElementRef);
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+index 4ae16ee..40d836c 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-@@ -27,8 +27,22 @@
+@@ -27,10 +27,32 @@ const CONFIG_LIMIT: u64 = 64 * 1024;
  struct DesktopPolicy {
      enabled: bool,
      revision: String,
@@ -9,9 +89,9 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_contro
 +    configuration_stamp: ConfigStamp,
      protected_local_ports: Vec<u16>,
      protected_origins: Vec<String>,
-+}
-+
-+type ConfigStamp = (u64, u64, u64, i64, i64);
+ }
+ 
++type ConfigStamp = (u64, u64, u64, i64, i64, i64, i64);
 +
 +fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
 +    let file = OpenOptions::new()
@@ -20,11 +100,21 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_contro
 +        .open(path)?;
 +    private_regular_file(&file)?;
 +    let meta = file.metadata()?;
-+    Ok((meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec()))
- }
- 
++    Ok((
++        meta.dev(),
++        meta.ino(),
++        meta.size(),
++        meta.mtime(),
++        meta.mtime_nsec(),
++        meta.ctime(),
++        meta.ctime_nsec(),
++    ))
++}
++
  fn private_regular_file(file: &File) -> std::io::Result<()> {
-@@ -59,6 +73,8 @@
+     let stat = file.metadata()?;
+     if !stat.is_file() || stat.uid() != unsafe { libc::geteuid() } || stat.mode() & 0o077 != 0 {
+@@ -59,6 +81,8 @@ impl DesktopPolicy {
          }
          let policy: Self = serde_json::from_slice(&data).map_err(|_| Refusal::DesktopDisabled)?;
          if !policy.enabled
@@ -33,7 +123,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_contro
              || policy.revision.is_empty()
              || policy.revision.len() > 128
              || policy.protected_local_ports.is_empty()
-@@ -681,8 +697,13 @@
+@@ -746,8 +770,13 @@ mod tests {
          use std::os::unix::fs::PermissionsExt;
          let directory = tempfile::tempdir().unwrap();
          let path = directory.path().join("desktop-policy.json");
@@ -47,7 +137,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_contro
              "protected_origins":["https://avibe-fixture.example:4430"],
          });
          let write = |document: &Value| std::fs::write(&path, document.to_string()).unwrap();
-@@ -706,6 +727,11 @@
+@@ -771,6 +800,11 @@ mod tests {
          assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
          updated["enabled"] = json!(true);
          write(&updated);
@@ -59,12 +149,12 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_contro
          std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
          assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
      }
-@@ -739,6 +765,8 @@
+@@ -804,6 +838,8 @@ mod tests {
                  policy: DesktopPolicy {
                      enabled: true,
                      revision: "test".into(),
 +                    configuration_path: PathBuf::from("/instance-owned-placeholder"),
-+                    configuration_stamp: (0, 0, 0, 0, 0),
++                    configuration_stamp: (0, 0, 0, 0, 0, 0, 0),
                      protected_local_ports: vec![5000],
                      protected_origins: vec![],
                  },

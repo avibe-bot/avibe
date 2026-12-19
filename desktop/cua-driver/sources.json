@@ -24,13 +24,24 @@
         {
           "file": "patches/0004-macos-dialog-evidence.patch",
           "sha256": "82b244ce3dce32131189c148323d6b3b91b681bced5c680266736c9d539372b6"
+        },
+        {
+          "file": "patches/0005-macos-desktop-instance-consent.patch",
+          "sha256": "b539de00c608bf644e2cbec649f711968d043905bfb8caf8568cbb2e5b343caf"
         }
       ],
       "patch_order": [
         "patches/0001-macos-raw-single-click.patch",
         "patches/0003-macos-desktop-control.patch",
-        "patches/0004-macos-dialog-evidence.patch"
-      ]
+        "patches/0004-macos-dialog-evidence.patch",
+        "patches/0005-macos-desktop-instance-consent.patch"
+      ],
+      "desktop_control_profile": {
+        "policy": "desktop-control/policy.yaml",
+        "policy_sha256": "025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9",
+        "tool_snapshot": "desktop-control/tools-v0.31.0.json",
+        "tool_snapshot_sha256": "8f5ad87a6b7d8653f8ef7850e415d496afa8bae3011aa5bb06459ac809882251"
+      }
     },
     "windows": {
       "target": "x86_64-pc-windows-msvc",

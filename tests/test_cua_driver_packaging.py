@@ -349,19 +349,46 @@ def test_patched_source_manifest_hash_locks_the_divergence() -> None:
     assert snapshot["patch_sha256"] == driver["patch"]["sha256"]
 
 
-def test_desktop_native_patch_is_macos_only_and_does_not_publish_new_tools() -> None:
+def test_desktop_control_uses_a_separate_macos_profile_and_patch_chain() -> None:
     manifest = _SCRIPT["load_manifest"]()
     driver = manifest["driver"]
     macos_chain = _SCRIPT["patch_chain_for_target"](manifest, "aarch64-apple-darwin")
     windows_chain = _SCRIPT["patch_chain_for_target"](manifest, "x86_64-pc-windows-msvc")
     desktop_patch = "patches/0003-macos-desktop-control.patch"
     dialog_patch = "patches/0004-macos-dialog-evidence.patch"
-    assert [entry["file"] for entry in macos_chain] == [driver["patch"]["file"], desktop_patch, dialog_patch]
-    assert {desktop_patch, dialog_patch}.isdisjoint(entry["file"] for entry in windows_chain)
-    snapshot = json.loads((Path("desktop/cua-driver") / manifest["tool_snapshot"]).read_text())
+    consent_patch = "patches/0005-macos-desktop-instance-consent.patch"
+    assert [entry["file"] for entry in macos_chain if entry["file"] in {desktop_patch, consent_patch}] == [
+        desktop_patch, consent_patch
+    ]
+    assert {desktop_patch, dialog_patch, consent_patch}.isdisjoint(
+        entry["file"] for entry in windows_chain
+    )
+    base = Path("desktop/cua-driver")
+    snapshot = json.loads((base / manifest["tool_snapshot"]).read_text())
     assert {"get_avibe_desktop_state", "avibe_desktop_input"}.isdisjoint(
         entry["name"] for entry in snapshot["tools"]
     )
+    desktop = json.loads((base / driver["macos"]["desktop_control_profile"]["tool_snapshot"]).read_text())
+    assert desktop["tools"][:-2] == snapshot["tools"]
+    assert {entry["name"] for entry in desktop["tools"][-2:]} == {
+        "get_avibe_desktop_state", "avibe_desktop_input",
+    }
+ 
+def test_desktop_control_contract_checks_hosted_metadata_without_running_a_tool(monkeypatch, tmp_path):
+    snapshot = json.loads(_SCRIPT["DESKTOP_CONTROL_SNAPSHOT"].read_text())
+
+    def output(command, *, env, **_):
+        assert command[1:] == ["dump-docs", "--type", "mcp-wire"]
+        assert env["CUA_DRIVER_EMBEDDED"] == "1"
+        assert Path(env["HOME"]).is_dir()
+        assert not Path(env["AVIBE_MAC_DESKTOP_CONTROL_POLICY"]).exists()
+        return json.dumps(snapshot)
+
+    monkeypatch.setattr(_SCRIPT["subprocess"], "check_output", output)
+    _SCRIPT["verify_desktop_control_contract"](tmp_path / "cua-driver")
+    snapshot["tools"][-1]["annotations"]["openWorldHint"] = False
+    with pytest.raises(ValueError, match="hosted metadata"):
+        _SCRIPT["verify_desktop_control_contract"](tmp_path / "cua-driver")
 
 
 def test_built_contract_reads_dump_docs_input_schema_without_stderr_contamination(
@@ -446,6 +473,7 @@ def test_prepared_helper_is_a_signed_code_object(
     monkeypatch.setitem(script, "apply_driver_patch", lambda *_args: patch.resolve())
     monkeypatch.setitem(script, "build_driver", lambda *_args: built)
     monkeypatch.setitem(script, "verify_built_contract", verify_contract)
+    monkeypatch.setitem(script, "verify_desktop_control_contract", verify_contract)
 
     output = _SCRIPT["prepare"](
         "x86_64-apple-darwin",
@@ -453,7 +481,7 @@ def test_prepared_helper_is_a_signed_code_object(
         output_dir=tmp_path / "binaries",
     )
 
-    assert contract_checked == [str(built)]
+    assert contract_checked == [str(built), str(built)]
     subprocess.run(["codesign", "--verify", "--strict", str(output)], check=True)
     details = subprocess.run(
         ["codesign", "-dv", str(output)], capture_output=True, text=True, check=True
@@ -520,6 +548,7 @@ def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
     monkeypatch.setitem(script, "verify_architecture", check("architecture"))
     monkeypatch.setitem(script, "verify_code_signature", check("signature"))
     monkeypatch.setitem(script, "verify_built_contract", check("contract"))
+    monkeypatch.setitem(script, "verify_desktop_control_contract", check("desktop_contract"))
     monkeypatch.setitem(script, "sign_adhoc", check("sign"))
     monkeypatch.setitem(script, "extract_driver_source", lambda *_args: tmp_path / "source")
     monkeypatch.setitem(script, "apply_driver_patch", lambda *_args: patch.resolve())
@@ -546,13 +575,19 @@ def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
             ("architecture", b"restored helper"),
             ("signature", b"restored helper"),
             ("contract", b"restored helper"),
+            ("desktop_contract", b"restored helper"),
         ]
     else:
         assert builds == [target]
         assert output.read_bytes() == b"rebuilt helper"
         assert ("contract", b"rebuilt helper") in checked
+        assert ("desktop_contract", b"rebuilt helper") in checked
         if case == "unsigned-arm64":
-            assert checked == [("signature", b"rebuilt helper"), ("contract", b"rebuilt helper")]
+            assert checked == [
+                ("signature", b"rebuilt helper"),
+                ("contract", b"rebuilt helper"),
+                ("desktop_contract", b"rebuilt helper"),
+            ]
         else:
             assert ("sign", b"rebuilt helper") in checked
     # The release verifier accepts whichever helper was kept.

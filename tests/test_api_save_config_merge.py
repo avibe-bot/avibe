@@ -181,6 +181,7 @@ def test_save_config_merges_partial_payload(monkeypatch, tmp_path, sqlite_schema
 
 
 def test_desktop_control_requires_the_owner_settings_action(monkeypatch, tmp_path, sqlite_schema_db_factory):
+    from vibe.authorization import AuthorizationContext, instance_owner_context
     from vibe.system_secrets import SystemSecretStore
 
     def no_credentials(_store, edits):
@@ -195,12 +196,18 @@ def test_desktop_control_requires_the_owner_settings_action(monkeypatch, tmp_pat
 
     update = {"runtime": {"computer_use_desktop_enabled": True}}
     with pytest.raises(ValueError, match="instance owner in Experimental settings"):
-        api.save_config(update)
-    assert api.save_config(update, desktop_control_choice=True).runtime.computer_use_desktop_enabled
+        api.save_config(update, user_context=instance_owner_context())
+    with pytest.raises(ValueError, match="instance owner in Experimental settings"):
+        api.save_config(
+            update, desktop_control_choice=True, user_context=AuthorizationContext(instance_role="member"),
+        )
+    assert api.save_config(
+        update, desktop_control_choice=True, user_context=instance_owner_context(),
+    ).runtime.computer_use_desktop_enabled
     assert api.save_config({"show_duration": False}).runtime.computer_use_desktop_enabled
     assert not api.save_config(
         {"runtime": {"computer_use_desktop_enabled": False}},
-        desktop_control_choice=True,
+        desktop_control_choice=True, user_context=instance_owner_context(),
     ).runtime.computer_use_desktop_enabled
 
 

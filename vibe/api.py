@@ -1622,6 +1622,12 @@ def config_to_payload(
             "agent_events_trace_retention_enabled": config.runtime.agent_events_trace_retention_enabled,
             "agent_events_trace_retention_days": config.runtime.agent_events_trace_retention_days,
             "skill_observability_enabled": config.runtime.skill_observability_enabled,
+            # Preserve the owner choice in the save merge base. Only the
+            # dedicated settings endpoint exposes it to browser clients.
+            **(
+                {"computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled}
+                if include_internal else {}
+            ),
         },
         "agents": {
             "opencode": config.agents.opencode.__dict__,
