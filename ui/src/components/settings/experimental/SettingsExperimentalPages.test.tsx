@@ -499,3 +499,32 @@ it('normalizes missing last_block to null and preserves valid last_block payload
   expect(normalized.hooks.after_read.last_block).toBeNull();
   expect(normalized.hooks.after_bash.last_block).toBeNull();
 });
+
+it('confirms before enabling full desktop control and explains all-display screenshots', async () => {
+  apiFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path === '/api/settings/experimental/computer-use-desktop' && !init?.method) {
+      return answer({ supported: true, enabled: false });
+    }
+    if (path === '/api/settings/experimental/computer-use-desktop' && init?.method === 'PUT') {
+      return answer({ supported: true, enabled: true });
+    }
+    return answer({ enabled: false, supported: false });
+  });
+
+  await page('en');
+  const toggle = await screen.findByRole('switch', { name: 'Allow full desktop control' });
+  expect(screen.getByText(/see all your displays/)).toBeTruthy();
+
+  fireEvent.click(toggle);
+  const dialog = await screen.findByRole('dialog');
+  expect(within(dialog).getByRole('heading', { name: 'Allow Agent to control the entire desktop?' })).toBeTruthy();
+  expect(apiFetch.mock.calls.some(([path, init]) =>
+    path === '/api/settings/experimental/computer-use-desktop' && (init as RequestInit | undefined)?.method === 'PUT',
+  )).toBe(false);
+
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Enable' }));
+  await waitFor(() => expect(apiFetch).toHaveBeenCalledWith(
+    '/api/settings/experimental/computer-use-desktop',
+    expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: true }) }),
+  ));
+});

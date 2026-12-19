@@ -35,6 +35,41 @@ def _context(turn_id: str) -> MessageContext:
     )
 
 
+def test_computer_use_admission_marks_only_local_owner_turns_for_desktop() -> None:
+    async def exercise() -> tuple[bool, bool]:
+        controller = SimpleNamespace(
+            _session_id_from_context=lambda context: context.platform_specific[
+                "agent_session_id"
+            ],
+        )
+        manager = session_turns.SessionTurnManager(controller)
+        tasks = [asyncio.create_task(asyncio.sleep(60)) for _ in range(2)]
+        try:
+            local = MessageContext(
+                user_id="local",
+                channel_id="channel",
+                platform="avibe",
+                platform_specific={"agent_session_id": "local-session"},
+            )
+            remote = MessageContext(
+                user_id="remote:owner",
+                channel_id="channel",
+                platform="avibe",
+                platform_specific={"agent_session_id": "remote-session"},
+            )
+            manager.in_flight["local-session"] = session_turns.Turn(task=tasks[0], context=local)
+            manager.in_flight["remote-session"] = session_turns.Turn(task=tasks[1], context=remote)
+            local_admission, _ = manager.begin_computer_use_request("local-session")
+            remote_admission, _ = manager.begin_computer_use_request("remote-session")
+            return local_admission.desktop_owner, remote_admission.desktop_owner
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert asyncio.run(exercise()) == (True, False)
+
+
 def test_script_manager_binds_to_the_exact_turn_and_retains_terminal_code() -> None:
     async def exercise() -> tuple[str, str]:
         controller = SimpleNamespace(
@@ -208,7 +243,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
     assert {"get_session_state", "set_agent_cursor_theme"} <= cli_only
     assert "set_agent_cursor_enabled" not in cli_only
 
-    async def exercise() -> tuple[str, str, str]:
+    async def exercise() -> tuple[str, str, str, bool]:
         controller = SimpleNamespace(
             _session_id_from_context=lambda context: context.platform_specific[
                 "agent_session_id"
@@ -229,7 +264,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
                     manager.prepare_tool_request(token, tool, {})
                 assert refusal.value.code == "invalid_computer_script_tool", tool
             assert manager.prepare_tool_request(token, "list_apps", {}) == (
-                "ses-script", {"session": "ses-script"},
+                "ses-script", {"session": "ses-script"}, False,
             )
             try:
                 manager.prepare_tool_request(token, "start_session", {})
@@ -243,7 +278,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
                 )
             except ComputerScriptSessionError as exc:
                 session_code = exc.code
-            prepared_session, prepared_arguments = manager.prepare_tool_request(
+            prepared_session, prepared_arguments, desktop_owner = manager.prepare_tool_request(
                 token,
                 "double_click",
                 {
@@ -254,7 +289,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
             )
             return tool_code, session_code, (
                 f"{prepared_session}:{prepared_arguments['element_token']}"
-            )
+            ), desktop_owner
         finally:
             manager.close_all()
             task.cancel()
@@ -267,6 +302,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
         "invalid_computer_script_tool",
         "session_argument_forbidden",
         "ses-script:el-1",
+        False,
     )
 
 
@@ -339,8 +375,10 @@ def test_script_routes_reject_an_old_turn_before_reaching_computer_server() -> N
                 name: str,
                 arguments: dict,
                 *,
+                desktop_owner=False,
                 handle_descriptor=None,
             ) -> dict:
+                del desktop_owner
                 calls.append((name, arguments, handle_descriptor))
                 return _structured({"windows": []})
 

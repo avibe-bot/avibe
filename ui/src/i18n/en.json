@@ -3686,7 +3686,10 @@
       "loadFailed": "Could not load the information cocoon. Try again.",
       "desktopControl": {
         "title": "Allow full desktop control",
-        "description": "The agent can click, type, and drag on the desktop. This will move your mouse pointer.",
+        "description": "When enabled, the Agent can see all your displays (screenshots are sent to the model currently in use), click, type, and drag by screen position, and move your mouse. You can turn it off here at any time.",
+        "confirmTitle": "Allow Agent to control the entire desktop?",
+        "confirmDescription": "When enabled, the Agent can see all your displays (screenshots are sent to the model currently in use), click, type, and drag by screen position, and move your mouse. You can turn it off here at any time.",
+        "confirmAction": "Enable",
         "saveFailed": "Could not save the desktop control setting. Try again."
       },
       "restorePoints": {

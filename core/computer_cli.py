@@ -228,6 +228,7 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "desktop_busy": "computer.cli.error.targetBusy",
     "desktop_input_failed": "computer.cli.error.desktopInputFailed",
     "desktop_mode_disabled": "computer.cli.error.desktopModeDisabled",
+    "desktop_owner_required": "computer.cli.error.desktopOwnerRequired",
     "desktop_protected_surface": "computer.cli.error.desktopProtectedSurface",
     "desktop_secure_input": "computer.cli.error.desktopSecureInput",
     "desktop_target_changed": "computer.cli.error.desktopTargetChanged",
@@ -295,6 +296,7 @@ _COMPUTER_REASON_I18N_KEYS = {
     "screen_recording": "computer.cli.reason.screenRecording",
     "runtime_unavailable": "computer.cli.reason.runtimeUnavailable",
     "desktop_unavailable": "computer.cli.reason.desktopUnavailable",
+    "desktop_runtime_unavailable": "computer.cli.reason.desktopRuntimeUnavailable",
     "runtime_too_old": "computer.cli.reason.runtimeTooOld",
     "state_unwritable": "computer.cli.reason.stateUnwritable",
     "assets_invalid": "computer.cli.reason.assetsInvalid",
@@ -354,7 +356,7 @@ def translate_computer_error(
                 else "computer.cli.reason.unknown"
             ),
         )
-        if reason_code == "desktop_unavailable":
+        if reason_code == "desktop_runtime_unavailable":
             return translate(reason_key)
         return translate(
             key,

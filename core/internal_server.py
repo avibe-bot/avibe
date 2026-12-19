@@ -72,7 +72,7 @@ async def _computer_use_runtime_unavailable_response(*, include_dispatched: bool
         status, reason = "off", "never_enabled"
         log_message = "Computer Use unavailable: Desktop is live but Computer Use has never been enabled"
     else:
-        status, reason = "unavailable", "desktop_unavailable"
+        status, reason = "unavailable", "desktop_runtime_unavailable"
         log_message = "Computer Use unavailable: Avibe Desktop is not running on this host"
     now = time.monotonic()
     if now - _last_computer_use_runtime_log >= _COMPUTER_USE_RUNTIME_LOG_INTERVAL:
@@ -1132,6 +1132,7 @@ def create_app(
                 **arguments,
                 "session": admission.session_id,
             },
+            desktop_owner=admission.desktop_owner,
         )
         return {
             "ok": result.get("isError") is not True,
@@ -1256,7 +1257,7 @@ def create_app(
                 },
             )
         try:
-            caller_session_id, forwarded = (
+            caller_session_id, forwarded, desktop_owner = (
                 computer_script_sessions.prepare_tool_request(
                     connection_token,
                     tool,
@@ -1290,6 +1291,7 @@ def create_app(
         result = await computer_server.call_tool(
             tool,
             forwarded,
+            desktop_owner=desktop_owner,
             handle_descriptor=descriptor,
         )
         return {

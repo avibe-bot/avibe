@@ -1223,21 +1223,23 @@ class ComputerUseServer:
             surface = self._surface = _load_snapshot(state)
         return surface
 
-    def _published_tools(self) -> list[dict[str, Any]]:
+    def _published_tools(self, *, desktop_owner: bool = False) -> list[dict[str, Any]]:
         """Blocking. Discovery reads the published file, not a live proxy."""
         try:
             state = read_computer_use_state(self._state_path)
             if state is None:
                 return []
             surface = self._surface_for(state)
-            if DESKTOP_TOOLS.isdisjoint(surface.names) or desktop_control_enabled():
+            if DESKTOP_TOOLS.isdisjoint(surface.names) or (
+                desktop_owner and desktop_control_enabled()
+            ):
                 return deepcopy(surface.tools)
             return [deepcopy(tool) for tool in surface.tools if tool["name"] not in DESKTOP_TOOLS]
         except (OSError, RuntimeError, ComputerUseStateError):
             return []
 
-    async def tools(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._published_tools)
+    async def tools(self, *, desktop_owner: bool = False) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._published_tools, desktop_owner=desktop_owner)
 
     def _revalidate_daemon_key(self, expected: _SurfaceKey) -> None:
         status = self._status_reader()
@@ -1455,6 +1457,7 @@ class ComputerUseServer:
         name: str,
         arguments: Mapping[str, Any],
         *,
+        desktop_owner: bool = False,
         handle_descriptor: Any = _NO_SCRIPT_HANDLE,
     ) -> dict[str, Any]:
         session = arguments.get("session")
@@ -1468,8 +1471,11 @@ class ComputerUseServer:
         # Snapshot membership is checked per admission attempt below.
         if name == "invoke_menu" and _windows_host():
             return _error_result("unknown_tool", dispatched=False, tool=name)
-        if name in DESKTOP_TOOLS and not await asyncio.to_thread(desktop_control_enabled):
-            return _error_result("desktop_mode_disabled", dispatched=False)
+        if name in DESKTOP_TOOLS:
+            if not desktop_owner:
+                return _error_result("desktop_owner_required", dispatched=False)
+            if not await asyncio.to_thread(desktop_control_enabled):
+                return _error_result("desktop_mode_disabled", dispatched=False)
         if not isinstance(arguments, dict):
             return _error_result(
                 "invalid_arguments",

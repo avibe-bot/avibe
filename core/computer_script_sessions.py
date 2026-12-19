@@ -41,6 +41,7 @@ class _ScriptBinding:
     deadline: float
     timeout_handle: asyncio.TimerHandle
     turn_done_callback: Any
+    desktop_owner: bool = False
     invalid_code: str | None = None
     cleanup_handle: asyncio.TimerHandle | None = None
 
@@ -100,6 +101,7 @@ class ComputerScriptSessionManager:
             deadline=loop.time() + float(timeout_seconds),
             timeout_handle=timeout_handle,
             turn_done_callback=turn_done,
+            desktop_owner=admission.desktop_owner,
         )
         self._bindings[token] = binding
         admission.turn.task.add_done_callback(turn_done)
@@ -148,7 +150,7 @@ class ComputerScriptSessionManager:
         token: str,
         tool: str,
         arguments: dict[str, Any],
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any], bool]:
         binding = self.admit(token)
         if tool not in _SCRIPT_TOOLS:
             raise ComputerScriptSessionError(
@@ -160,7 +162,11 @@ class ComputerScriptSessionManager:
                 "session_argument_forbidden",
                 status_code=400,
             )
-        return binding.session_id, {**arguments, "session": binding.session_id}
+        return (
+            binding.session_id,
+            {**arguments, "session": binding.session_id},
+            binding.desktop_owner,
+        )
 
     def close(self, token: str) -> bool:
         binding = self._bindings.pop(token, None)

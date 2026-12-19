@@ -612,6 +612,7 @@ class ComputerUseAdmission:
     session_id: str
     turn: Turn = field(repr=False, compare=False)
     logical_turn_id: str | None = None
+    desktop_owner: bool = False
 
 
 @dataclass(frozen=True)
@@ -7376,11 +7377,14 @@ class SessionTurnManager:
         bound_session_id = self.controller._session_id_from_context(context)
         if bound_session_id != normalized_session_id:
             return None, "active_turn_required"
+        from core.computer_desktop import desktop_owner_admitted
+
         return (
             ComputerUseAdmission(
                 session_id=normalized_session_id,
                 turn=turn,
                 logical_turn_id=turn.logical_turn_id,
+                desktop_owner=desktop_owner_admitted(context),
             ),
             "",
         )

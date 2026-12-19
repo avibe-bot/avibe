@@ -538,6 +538,46 @@ async def test_advertised_surface_requires_session_and_drops_output_schema(
 
 
 @pytest.mark.asyncio
+async def test_desktop_tools_require_local_owner_admission_and_are_hidden_by_default(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    snapshot = Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    state_path, state = _state(tmp_path, snapshot_source=snapshot)
+    upstream = FakeUpstream()
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
+    monkeypatch.setattr(computer_server, "publish_desktop_policy", lambda _path: True)
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+
+    hidden = {tool["name"] for tool in await server.tools()}
+    owner_surface = {tool["name"] for tool in await server.tools(desktop_owner=True)}
+    assert "get_avibe_desktop_state" not in hidden
+    assert "avibe_desktop_input" not in hidden
+    assert {"get_avibe_desktop_state", "avibe_desktop_input"} <= owner_surface
+
+    refused = await server.call_tool(
+        "get_avibe_desktop_state",
+        {"session": "ses-member"},
+    )
+    assert refused["structuredContent"] == {
+        "code": "desktop_owner_required",
+        "dispatched": False,
+        "params": {},
+    }
+    accepted = await server.call_tool(
+        "get_avibe_desktop_state",
+        {"session": "ses-owner"},
+        desktop_owner=True,
+    )
+    assert accepted.get("isError") is not True
+    assert upstream.calls[-1][1]["name"] == "get_avibe_desktop_state"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("snapshot_source, windows, count", [
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-28.json"), False, 28),
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-29.json"), False, 29),

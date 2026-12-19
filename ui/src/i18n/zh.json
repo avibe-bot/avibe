@@ -3684,7 +3684,10 @@
     "experimental": {
       "desktopControl": {
         "title": "允许操作整个桌面",
-        "description": "开启后 Agent 可以按屏幕位置点击、输入和拖拽，会移动你的鼠标。",
+        "description": "开启后，Agent 能看到你所有显示器上的画面（截图会发给当前使用的模型），并能按屏幕位置点击、输入和拖拽，会移动你的鼠标。可随时在这里关闭。",
+        "confirmTitle": "允许 Agent 操作整个桌面？",
+        "confirmDescription": "开启后，Agent 能看到你所有显示器上的画面（截图会发给当前使用的模型），并能按屏幕位置点击、输入和拖拽，会移动你的鼠标。可随时在这里关闭。",
+        "confirmAction": "开启",
         "saveFailed": "无法保存桌面操作设置，请重试。"
       },
       "subtitle": "这些功能还在试用，可能随版本调整。",

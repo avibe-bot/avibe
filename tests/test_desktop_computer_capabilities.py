@@ -52,6 +52,23 @@ def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatc
     assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == "mac-desktop-control-v1")
 
 
+def test_desktop_policy_protects_configured_cloud_origins(monkeypatch) -> None:
+    from config.v2_config import V2Config
+    from core.computer_desktop import _protected_origins
+
+    config = V2Config.default()
+    config.ui.setup_host = "localhost"
+    config.remote_access.vibe_cloud.public_url = "https://custom.example.test/"
+    config.remote_access.vibe_cloud.backend_url = "https://backend.example.test/api"
+    monkeypatch.setattr("core.computer_desktop.socket.gethostname", lambda: "fixture")
+    monkeypatch.setattr("core.computer_desktop.psutil.net_if_addrs", lambda: {})
+
+    origins = _protected_origins(config, [5123])
+
+    assert "https://custom.example.test" in origins
+    assert "https://backend.example.test" in origins
+
+
 def test_old_controller_unknown_endpoint_maps_to_schema_zero(monkeypatch) -> None:
     """A released pre-feature Controller is definitively unsupported."""
 

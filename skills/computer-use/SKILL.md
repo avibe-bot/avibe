@@ -101,9 +101,10 @@ edit Dock preferences or use another input route to bypass this boundary.
 ## Whole desktop on Mac
 
 Use this mode when a task needs a desktop gesture, such as dragging between
-two app windows. The owner must first turn on **Allow control of the entire
-desktop** in Experimental settings. Desktop input can move the owner's real
-pointer; keep using the exact window path for ordinary window tasks.
+two app windows. The owner must first turn on **Allow full desktop control** in
+Experimental settings. Before the first desktop action, tell the user what you
+will do and that it may move their real pointer. Stop immediately if the user
+starts moving the Mac's mouse or asks you to stop.
 
 ```js
 const frame = await computer.desktop.observe();
@@ -129,7 +130,9 @@ Browser input must land in the verified webpage, outside browser controls
 such as the address bar and tab strip. A desktop drag cannot start in a
 browser. System consent and credential windows can block both observation and
 input. System consent, credential, and Avibe approval surfaces require the
-owner's own input; do not switch routes to reach them.
+owner's own input; do not switch routes, use another tool, or otherwise bypass
+a refusal to reach them. If one is visible, tell the user what needs their
+attention and wait for them to handle it.
 
 ## SDK cheat-sheet
 
@@ -233,7 +236,7 @@ monitors, and input methods may not work as expected on Windows.
   - `unverified_window`: Avibe could not confirm which app owns the window.
     Observe the app once more and act only on a window from that new
     observation; if it is refused again, stop and tell the user.
-  - `desktop_unavailable`: the desktop is locked or not available. Ask the
+  - `desktop_state_unavailable`: the desktop is locked or not available. Ask the
     user to unlock or reconnect, and stop until they say it is ready; do not
     wait or poll in a loop.
   - `administrator_runtime_refused`: Avibe itself runs as administrator, so

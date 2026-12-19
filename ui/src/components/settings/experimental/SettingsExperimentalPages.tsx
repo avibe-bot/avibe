@@ -13,6 +13,7 @@ import { useAppLaunch } from '@/apps/useAppLaunch';
 import { FilesApiError, fileBrowserErrorMessage, fileMeta, joinPath } from '@/lib/filesApi';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import { copyTextToClipboard } from '@/lib/utils';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { apiFetch } from '@/lib/apiFetch';
@@ -290,6 +291,7 @@ function DesktopControlExperimentRow() {
   const [setting, setSetting] = useState<{ supported: boolean; enabled: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const savingRef = useRef(false);
 
   useEffect(() => {
@@ -305,8 +307,8 @@ function DesktopControlExperimentRow() {
     return () => controller.abort();
   }, []);
 
-  async function toggle() {
-    if (!setting || savingRef.current) return;
+  async function save(nextEnabled: boolean): Promise<boolean> {
+    if (!setting || savingRef.current) return false;
     savingRef.current = true;
     setSaving(true);
     setFailed(false);
@@ -314,12 +316,14 @@ function DesktopControlExperimentRow() {
       const response = await apiFetch(DESKTOP_CONTROL_SETTING, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: !setting.enabled }),
+        body: JSON.stringify({ enabled: nextEnabled }),
       });
       if (!response.ok) throw new Error('Desktop control settings update rejected');
       setSetting(await response.json());
+      return true;
     } catch {
       setFailed(true);
+      return false;
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -328,25 +332,41 @@ function DesktopControlExperimentRow() {
 
   if (!setting?.supported) return null;
   return (
-    <div
-      data-experiment="computer-use-desktop"
-      className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
-    >
-      <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
-        <Monitor className="size-4 text-mint-ink" />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col gap-1">
-        <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
-        <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
-        {failed && <span role="alert" className="text-[12px] text-danger">{t('settings.experimental.desktopControl.saveFailed')}</span>}
-      </span>
-      <ToggleSwitch
-        enabled={setting.enabled}
-        disabled={saving}
-        label={t('settings.experimental.desktopControl.title')}
-        onClick={() => void toggle()}
+    <>
+      <div
+        data-experiment="computer-use-desktop"
+        className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
+      >
+        <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
+          <Monitor className="size-4 text-mint-ink" />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
+          <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
+          {failed && <span role="alert" className="text-[12px] text-destructive">{t('settings.experimental.desktopControl.saveFailed')}</span>}
+        </span>
+        <ToggleSwitch
+          enabled={setting.enabled}
+          disabled={saving}
+          label={t('settings.experimental.desktopControl.title')}
+          onClick={() => {
+            const nextEnabled = !setting.enabled;
+            if (nextEnabled) setConfirmOpen(true);
+            else void save(false);
+          }}
+        />
+      </div>
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={setConfirmOpen}
+        title={t('settings.experimental.desktopControl.confirmTitle')}
+        description={t('settings.experimental.desktopControl.confirmDescription')}
+        confirmLabel={t('settings.experimental.desktopControl.confirmAction')}
+        onConfirm={async () => {
+          if (await save(true)) setConfirmOpen(false);
+        }}
       />
-    </div>
+    </>
   );
 }
 

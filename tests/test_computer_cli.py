@@ -631,7 +631,7 @@ def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
             "body": {
                 "ok": False,
                 "error": "computer_use_unavailable",
-                "params": {"status": "unavailable", "reason": "desktop_unavailable"},
+                "params": {"status": "unavailable", "reason": "desktop_runtime_unavailable"},
             },
         },
     )
@@ -1048,7 +1048,7 @@ def test_internal_route_binds_computer_use_to_the_active_session() -> None:
         calls: list[tuple[str, dict]] = []
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 return _structured({"windows": []})
 
@@ -1140,7 +1140,7 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
         calls: list[tuple[str, dict]] = []
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 return _structured({"windows": []})
 
@@ -1174,7 +1174,7 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
 @pytest.mark.parametrize(
     ("shell_live", "expected_params"),
     [
-        (False, {"status": "unavailable", "reason": "desktop_unavailable"}),
+        (False, {"status": "unavailable", "reason": "desktop_runtime_unavailable"}),
         (True, {"status": "off", "reason": "never_enabled"}),
     ],
 )
@@ -1271,7 +1271,7 @@ def test_archive_lifecycle_fences_computer_use_admission() -> None:
         release_archive = asyncio.Event()
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 return _structured({"windows": []})
 
@@ -1351,7 +1351,7 @@ def test_turn_end_does_not_cancel_session_keyed_computer_use_request() -> None:
         release = asyncio.Event()
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 started.set()
                 await release.wait()

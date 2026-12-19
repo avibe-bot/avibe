@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+from urllib.parse import urlsplit
 
 import psutil
 
@@ -21,6 +22,22 @@ DESKTOP_OBSERVE = "get_avibe_desktop_state"
 DESKTOP_INPUT = "avibe_desktop_input"
 DESKTOP_TOOLS = frozenset({DESKTOP_OBSERVE, DESKTOP_INPUT})
 DESKTOP_POLICY_FILE = "desktop-control-policy.json"
+
+
+def desktop_owner_admitted(context: object) -> bool:
+    """Return whether a Controller-owned Turn is the local instance Owner.
+
+    The desktop capability is deliberately narrower than ordinary instance
+    ownership: a remote Owner may manage this instance but must not be able to
+    move the host's real pointer. The context comes from the Controller's
+    admitted Turn, never from a request field.
+    """
+
+    if getattr(context, "platform", None) != "avibe":
+        return False
+    if getattr(context, "user_id", None) == "local":
+        return True
+    return False
 
 
 def _config_stamp(path: Path) -> list[int]:
@@ -50,6 +67,19 @@ def _protected_origins(config: V2Config, ports: list[int]) -> list[str]:
         origin for entry in origin_entries(config, os.environ.get(ORIGINS_ENV, ""))
         if (origin := normalize_origin(entry)) is not None
     }
+    cloud = config.remote_access.vibe_cloud
+    for value in (getattr(cloud, "public_url", ""), getattr(cloud, "backend_url", "")):
+        if not isinstance(value, str):
+            continue
+        raw = value.strip().rstrip("/")
+        parsed = urlsplit(raw)
+        candidate = (
+            f"{parsed.scheme}://{parsed.netloc}"
+            if parsed.scheme and parsed.netloc
+            else raw
+        )
+        if (origin := normalize_origin(candidate)) is not None:
+            normalized.add(origin)
     hostname = socket.gethostname().strip().removesuffix(".")
     hosts = {hostname, config.ui.setup_host.strip().strip("[]")}
     if hostname and "." not in hostname:

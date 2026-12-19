@@ -50,8 +50,9 @@ class _Driver:
         self.image: bytes | None = None
         self.delay = 0.0
 
-    async def call_tool(self, name: str, arguments: dict, *, handle_descriptor=None) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, handle_descriptor=None, desktop_owner=False) -> dict:
         del handle_descriptor
+        del desktop_owner
         self.calls.append((name, arguments))
         await asyncio.sleep(self.delay)
         payload = {"apps": [{"pid": 41, "bundle_id": "com.apple.mail", "name": "Mail"}]}
@@ -350,7 +351,7 @@ def test_js_reset_probes_missing_desktop_off_loop() -> None:
 
         def read_status() -> ComputerUseStatus:
             probes.append(threading.get_ident())
-            return ComputerUseStatus("unavailable", "desktop_unavailable")
+            return ComputerUseStatus("unavailable", "desktop_runtime_unavailable")
 
         h.kernels._status_reader = read_status
         result = await h.reset()
@@ -363,7 +364,7 @@ def test_js_reset_probes_missing_desktop_off_loop() -> None:
     assert result["error"]["code"] == "computer_use_unavailable"
     assert result["error"]["params"] == {
         "status": "unavailable",
-        "reason": "desktop_unavailable",
+        "reason": "desktop_runtime_unavailable",
     }
 
 
@@ -382,7 +383,7 @@ def test_default_js_status_distinguishes_missing_desktop_from_live_never_enabled
         lambda: False,
     )
     assert computer_js_kernels._default_status() == ComputerUseStatus(
-        "unavailable", "desktop_unavailable"
+        "unavailable", "desktop_runtime_unavailable"
     )
 
     monkeypatch.setattr(
