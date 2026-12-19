@@ -7,7 +7,7 @@ from contextlib import aclosing
 from dataclasses import dataclass, replace
 import hashlib
 import json
-from typing import Callable
+from typing import Callable, Literal
 
 import httpx
 
@@ -31,16 +31,39 @@ class Prefix:
     input_tokens: int | None = None
 
 
+_MAX_SESSIONS = 256
+_MAX_REQUEST_BYTES = 32 * 1024**2
+_MAX_TOTAL_BYTES = 128 * 1024**2
+
+
+@dataclass(frozen=True)
+class TooLarge:
+    size_bytes: int
+    cap_bytes: int
+
+
+CaptureMiss = TooLarge | Literal['source_changed', 'evicted']
+
+
 class SentRequests:
     """Controller-local, bounded by bytes AND Session count. No second serialization or disk write."""
 
     def __init__(self):
         self.latest: OrderedDict[str, Prefix] = OrderedDict()
+        # Bound misses separately so a refused upload never evicts a usable prefix.
+        self.misses: OrderedDict[str, CaptureMiss] = OrderedDict()
         self.size = 0
 
     def forget(self, sid: str) -> None:
+        self.misses.pop(sid, None)
         if old := self.latest.pop(sid, None):
             self.size -= len(old.wire)
+
+    def _discard(self, sid: str, reason: CaptureMiss) -> None:
+        self.forget(sid)
+        self.misses[sid] = reason
+        if len(self.misses) > _MAX_SESSIONS:
+            self.misses.popitem(last=False)
 
     def capture(self, sid: str, model: str, request: ModelRequest, seq: int, projection: str) -> tuple[Callable, Callable]:
         ep = request.endpoint
@@ -48,22 +71,24 @@ class SentRequests:
 
         async def uploaded(body: bytes, source: str | None) -> None:
             nonlocal captured
-            if not source or source != ep.source_id or not ep.source_identity or len(body) > 16 * 1024**2:
-                self.forget(sid)
+            if not source or source != ep.source_id or not ep.source_identity:
+                self._discard(sid, 'source_changed')
+                return
+            if len(body) > _MAX_REQUEST_BYTES:
+                self._discard(sid, TooLarge(len(body), _MAX_REQUEST_BYTES))
                 return
             address = (await asyncio.to_thread(hashlib.sha256, body)).digest()
-            if old := self.latest.get(sid):
-                if old.address == address:
-                    body = old.wire
-                self.forget(sid)
+            if (old := self.latest.get(sid)) and old.address == address:
+                body = old.wire
+            self.forget(sid)
             endpoint = replace(ep, request_headers={}, token='unbound', base_url='http://side.invalid',
                                native_responses_grant=None, native_responses_refusal=None)
             tail = replace(request, endpoint=endpoint, system='', tools=(), messages=(), cache='none',
                            thread_observation=None, successful_wires=None, on_upload=None)
             self.latest[sid] = captured = Prefix(tail, body, address, seq, projection, model)
             self.size += len(body)
-            while len(self.latest) > 256 or self.size > 64 * 1024**2:
-                self.forget(next(iter(self.latest)))
+            while len(self.latest) > _MAX_SESSIONS or self.size > _MAX_TOTAL_BYTES:
+                self._discard(next(iter(self.latest)), 'evicted')
 
         def measured(input_tokens: int) -> None:
             # Parent usage arrives after the upload, possibly after eviction or reset.
