@@ -41,6 +41,17 @@ def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_pl
     assert response.json() == expected
 
 
+@pytest.mark.parametrize("profile", [None, "session-display-v1", "mac-desktop-control-v1"])
+def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatch, profile) -> None:
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {} if profile is None else {"computer_use_desktop_profile": profile}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == "mac-desktop-control-v1")
+
+
 def test_old_controller_unknown_endpoint_maps_to_schema_zero(monkeypatch) -> None:
     """A released pre-feature Controller is definitively unsupported."""
 

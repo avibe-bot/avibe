@@ -218,6 +218,21 @@ def _desktop_computer_use_supported() -> bool:
     return desktop_computer_use_shell_is_live()
 
 
+async def _desktop_control_setting_supported() -> bool:
+    """Require both a live shell and the Controller's desktop tool profile."""
+
+    if not await asyncio.to_thread(_desktop_computer_use_supported):
+        return False
+    from vibe import internal_client
+    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
+
+    try:
+        capabilities = await internal_client.desktop_capabilities()
+    except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
+        return False
+    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+
+
 class _ShowEventDispatchOutcome(str, Enum):
     ACCEPTED = "accepted"
     IN_FLIGHT = "in_flight"
@@ -5806,9 +5821,7 @@ async def desktop_control_setting(starlette_request: FastAPIRequest):
         authority = getattr(g, "authorization_context", None)
         if not authority or not authority.is_instance_owner:
             return jsonify({"ok": False, "code": "not_owner"}), 403
-        supported = _desktop_host_platform() == "macos" and await asyncio.to_thread(
-            _desktop_computer_use_supported
-        )
+        supported = _desktop_host_platform() == "macos" and await _desktop_control_setting_supported()
         if request.method == "GET":
             if not supported:
                 return jsonify({"supported": False, "enabled": False})
