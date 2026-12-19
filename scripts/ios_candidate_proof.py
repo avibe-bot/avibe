@@ -81,17 +81,7 @@ IOS_GATE_TRIGGER_PATHS: tuple[str, ...] = (
     "ios/**",
     "packaging/iroh-apple/**",
     "scripts/cargo_notices.py",
-    "scripts/ci_desktop_bootstrap_paths.py",
-    "scripts/ci_docs_only.py",
-    "scripts/ci_fast_pr.py",
-    "scripts/ci_native_pr_tests.py",
-    "scripts/ci_python_tia.py",
     "scripts/ci_release_backstop.py",
-    "scripts/ci_scope.py",
-    "scripts/ci_targeted_paths.py",
-    "scripts/ci_ui_browser_tia.py",
-    "scripts/ci_ui_vitest_tia.py",
-    "scripts/ci_unit_test_shards.py",
     "scripts/ios_candidate_proof.py",
     "scripts/ios_rc_stall_ledger.py",
     "scripts/release_asset_download.py",
@@ -106,6 +96,10 @@ IOS_GATE_TRIGGER_PATHS: tuple[str, ...] = (
     "vibe/data/media_types.json",
     "vibe/data/vault_sandbox_release.json",
     "vibe/message_types.json",
+)
+IOS_GATE_TRIGGER_EXCLUDES: tuple[str, ...] = (
+    "ui/**/*.test.*",
+    "ui/design/**",
 )
 LEGACY_IOS_JOB = "ios-shell / simulator"
 LEGACY_JOB_TOPOLOGIES = frozenset({
@@ -165,8 +159,15 @@ IOS_GATE_RUNS_PATH = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, 
 
 
 def trigger_list_sha256() -> str:
-    """Return the canonical SHA-256 digest of ``IOS_GATE_TRIGGER_PATHS``."""
-    canonical = "\n".join(sorted(IOS_GATE_TRIGGER_PATHS)) + "\n"
+    """Return the canonical SHA-256 digest of trigger paths and explicit exclusions."""
+    patterns = (*IOS_GATE_TRIGGER_PATHS, *IOS_GATE_TRIGGER_EXCLUDES)
+    for pattern in patterns:
+        if not isinstance(pattern, str) or "\n" in pattern or pattern.startswith("!"):
+            raise IosCandidateProofError(f"Invalid trigger or exclusion pattern: {pattern!r}")
+    canonical = "\n".join([
+        *sorted(IOS_GATE_TRIGGER_PATHS),
+        *(f"!{pattern}" for pattern in sorted(IOS_GATE_TRIGGER_EXCLUDES)),
+    ]) + "\n"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -183,18 +184,28 @@ def _validate_repo_relative_posix_path(path: Any, *, label: str = "path") -> str
 
 
 def _path_matches_trigger(path: str) -> bool:
-    """Return True iff repo-relative POSIX ``path`` matches ``IOS_GATE_TRIGGER_PATHS`` (strict, no fnmatch quirks)."""
-    # A differently cased Git path can still replace a build input on macOS.
-    normalized = _validate_repo_relative_posix_path(path, label="compare file path").casefold()
-    for pattern in IOS_GATE_TRIGGER_PATHS:
-        pattern = pattern.casefold()
-        if pattern.endswith("/**"):
-            prefix = pattern[:-2]  # e.g. "ios/"
-            if normalized == prefix[:-1] or normalized.startswith(prefix):
-                return True
-        elif normalized == pattern:
-            return True
-    return False
+    """Return True iff repo-relative POSIX ``path`` matches a trigger and no exclusion."""
+    validated = _validate_repo_relative_posix_path(path, label="compare file path")
+    normalized = validated.casefold()
+
+    def matches(pattern: str, value: str) -> bool:
+        if pattern == "ui/**/*.test.*":
+            if not value.startswith("ui/"):
+                return False
+            basename = value.rsplit("/", 1)[-1]
+            return re.fullmatch(r".+\.test\..+", basename) is not None
+        if pattern.endswith("/**") and not any(char in pattern[:-3] for char in "*?"):
+            prefix = pattern[:-2]
+            return value == prefix[:-1] or value.startswith(prefix)
+        if "*" in pattern or "?" in pattern:
+            raise IosCandidateProofError(f"Unrecognized trigger glob: {pattern!r}")
+        return value == pattern
+
+    # A case variant can replace a build input on macOS, but only the exact
+    # spellings excluded by Tailwind and TypeScript are safe to prune.
+    included = any(matches(pattern.casefold(), normalized) for pattern in IOS_GATE_TRIGGER_PATHS)
+    excluded = any(matches(pattern, validated) for pattern in IOS_GATE_TRIGGER_EXCLUDES)
+    return included and not excluded
 
 
 class IosCandidateProofError(RuntimeError):

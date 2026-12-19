@@ -598,6 +598,12 @@ def test_real_repo_ui_tree_guards_have_no_drift_and_real_graph_builds_cleanly() 
         # Walks ui/e2e/ only (Playwright suite bases). A changed ui/e2e/ path is a
         # non-src UI path, which already routes the whole Vitest suite.
         "src/lib/e2eVoiceWorkletBase.test.ts",
+        # ui/vite.mobile.config.ts, ui/src/index.css, ui/package.json, ui/tsconfig*.json,
+        # ui/scripts/** and scripts/ios_candidate_proof.py already force mode="full".
+        # build_ui_reverse_dependency_graph(..., verify_no_src_design_imports=True)
+        # blocks src -> design imports. master-full-backstop runs all three shards,
+        # so keep the dual build off the latency-sensitive fast-PR guard lists.
+        "scripts/mobileBundleTriggerExclusions.test.mjs",
     }
     unregistered: list[str] = []
     for rel in sorted(discovered):

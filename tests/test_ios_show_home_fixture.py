@@ -166,7 +166,7 @@ def test_selected_fixture_owns_lifecycle_and_cleans_every_exit(
 def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, destination, dependencies_ready):
     from contextlib import contextmanager
     from ios.scripts import pr_xctest_shards as shards
-    from scripts import ci_native_pr_tests as native
+    from ios.scripts import xctest_support as native
 
     monkeypatch.chdir(tmp_path)
     if dependencies_ready:
@@ -215,7 +215,7 @@ def test_shard_prepares_companion_on_fixture_destination(tmp_path, monkeypatch, 
 def test_shard_prepackaged_node_fixture_verifies_before_context_and_prepares_inside(tmp_path, monkeypatch, destination):
     from contextlib import contextmanager
     from ios.scripts import pr_xctest_shards as shards
-    from scripts import ci_native_pr_tests as native
+    from ios.scripts import xctest_support as native
 
     monkeypatch.chdir(tmp_path)
     fake_bin = tmp_path / "node-bin"
@@ -276,7 +276,7 @@ def test_shard_prepackaged_node_fixture_verifies_before_context_and_prepares_ins
 def test_shard_prepackaged_node_fixture_fails_closed_before_entering_fixture_context(tmp_path, monkeypatch):
     from contextlib import contextmanager
     from ios.scripts import pr_xctest_shards as shards
-    from scripts import ci_native_pr_tests as native
+    from ios.scripts import xctest_support as native
 
     monkeypatch.chdir(tmp_path)
     fake_bin = tmp_path / "node-bin"
