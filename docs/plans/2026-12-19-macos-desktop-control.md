@@ -1,0 +1,20 @@
+# macOS desktop control
+
+An owner can opt in to desktop control from Experimental Settings. Ordinary Computer Use remains window scoped by default. Existing desktop capture policy and previously shipped tool profiles keep their original meaning.
+
+## Change contract
+
+The native driver owns coordinate conversion, window attributions, focus verification and event dispatch. The controller owns instance configuration, caller identity and policy admission. CLI and SDK callers use the same controller path. They cannot assert that they have enabled the setting, supply a protected origin list, or identify their own session.
+
+A desktop observation contains the current visible window stack and a screenshot for every active display. Each image records its display ID, pixel dimensions and global bounds in logical points. Positions are pixels in a particular image. The frame belongs to the calling session. Desktop input uses a recent frame from that session and verifies each implicated point, including both ends of a drag, or the focused window for keyboard input. A change causes refusal and fresh observation; a refused input is never replayed. Multiple display layouts, independently scaled images and negative origins use the same conversion. WindowServer and event delivery do not offer a single atomic operation with capture. The driver checks at capture boundaries and again adjacent to dispatch and never reports successful dispatch as verified UI effect.
+
+The native admission step refuses system consent, credential and Avibe windows. Keyboard input additionally refuses when Secure Event Input is active. Browser content requires a readable, verified AX page URL. Avibe cloud, local Workbench and Show origins, Vault pages and browser-owned authentication surfaces are excluded. When a browser hit or focus cannot be linked to the page, refuse without falling back to the address bar or a rendered title. The server supplies the protected local origins through a trusted channel. System consent and credential refusals have stable codes so later recovery can ask the owner to handle them.
+
+Audit a desktop input locally with timestamp, session, action and the attributable window and position, where available. Do not log text being typed, URLs, screenshots or accessibility content. Turning off the setting removes desktop input admission from subsequent requests. Any action in progress is bounded and stops when admission or target changes can be observed.
+
+## Delivery
+
+1. Land the macOS native frame, attribution, input safety and isolated fixture validation without exposing desktop control in the existing managed tool profile.
+2. Add a new macOS tool profile and default-off owner setting, wire CLI and SDK, and document the desktop and window paths. Prior profiles and Windows retain their existing contracts.
+
+Validation uses an isolated AppKit fixture and synthetic window and display facts to exercise overlap, changed targets, focus changes, protected windows, mixed scale and negative origin displays. Browser URL attribution needs isolated Chrome and Safari verification. The real opt-in, event dispatch and audit record also require an isolated GUI session that already has the needed permissions. The production desktop is not a test fixture. System privacy and credential cases use fake facts and harmless windows.

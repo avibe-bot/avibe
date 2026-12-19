@@ -52,6 +52,8 @@ jobs:
         working-directory: desktop
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
 
       - name: Report pinned Apple toolchain
         if: runner.os == 'macOS'
@@ -293,6 +295,19 @@ jobs:
           python -m py_compile desktop/scripts/build-runtime-bundle.py
           python -m py_compile desktop/scripts/prepare-cua-driver.py
           python desktop/scripts/prepare-cua-driver.py --check-manifest
+
+      - name: Verify the pinned macOS desktop driver
+        if: matrix.os == 'xcode-27' && github.event_name == 'pull_request'
+        timeout-minutes: 25
+        working-directory: .
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet HEAD^1 HEAD -- desktop/cua-driver/sources.json \
+              desktop/cua-driver/patches desktop/scripts/prepare-cua-driver.py; then
+            exit 0
+          fi
+          python desktop/scripts/prepare-cua-driver.py --test-macos-desktop-control
 
       # Must precede every cargo step: `tauri::generate_context!` embeds
       # `frontendDist` (`desktop/dist`) at compile time, and DSMOKE-001..004

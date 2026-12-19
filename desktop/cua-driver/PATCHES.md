@@ -144,6 +144,43 @@ patch onto the next pinned source commit, rerun the fixture and lifecycle
 acceptance, refresh the source and snapshot hashes, and review the Avibe
 forwarding admission again.
 
+## macOS desktop control foundation
+
+Patch: `patches/0003-macos-desktop-control.patch`, applied after `0001` on
+macOS only. The package records and verifies both files and their hashes in
+order. The base patch and the released policy/snapshot digests retain their
+previous meaning. This patch does not expose either desktop tool in any
+shipped managed policy.
+
+The driver takes one visible WindowServer inventory with all layers and stores
+display geometry, input focus and a screenshot per active display. Desktop
+input uses single-use, session-owned frames. The driver checks a current
+WindowServer inventory against the observed target, corroborates pointer
+targets against the system accessibility hit test, and verifies the focused
+window for keys. Coordinates are local to one image and converted using that
+display's own geometry. The checked input path excludes Avibe, credential and
+system permission surfaces and refuses while secure input is active. Browser
+input requires a readable AX web document URL with an allowed origin. Window
+capture and event delivery are separate system operations; the result does not
+claim that dispatch verified the intended UI effect.
+
+The future host integration must provide a managed ceiling listing both
+tools and the absolute `AVIBE_MAC_DESKTOP_CONTROL_POLICY` path. The file must
+be owner-private and contain `enabled`, `revision`, `protected_local_ports`
+and canonical `protected_origins`. Only the controller supplies these
+values. It must rotate `revision` when opt-in or origin protection changes,
+remove or replace the file to revoke access, and use the actual Workbench,
+Show and Vault endpoints. The driver appends an owner-private
+`desktop-input-audit.jsonl` alongside it before dispatch and refuses when an
+audit record cannot be written. The audit contains session, time, action,
+window title and pointer position, without typed text, URLs or screenshots.
+
+`prepare-cua-driver.py --test-macos-desktop-control` verifies the archive and
+ordered patches and runs the noninteractive native tests in a temporary
+home. The suite does not launch apps or synthesize input. Enablement, GUI
+delivery, display layouts and Chrome/Safari accessibility still need a
+disposable macOS GUI session that already has the required permissions.
+
 Foreground delivery is the unpatched driver's own `delivery_mode:
 "foreground"` rung, and window activation is its `bring_to_front` tool. Both
 are forwarded unchanged since #3050; neither is an implicit fallback for this

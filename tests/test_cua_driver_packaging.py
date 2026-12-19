@@ -349,6 +349,21 @@ def test_patched_source_manifest_hash_locks_the_divergence() -> None:
     assert snapshot["patch_sha256"] == driver["patch"]["sha256"]
 
 
+def test_desktop_native_patch_is_macos_only_and_does_not_publish_new_tools() -> None:
+    manifest = _SCRIPT["load_manifest"]()
+    driver = manifest["driver"]
+    macos_chain = _SCRIPT["patch_chain_for_target"](manifest, "aarch64-apple-darwin")
+    windows_chain = _SCRIPT["patch_chain_for_target"](manifest, "x86_64-pc-windows-msvc")
+    desktop_patch = "patches/0003-macos-desktop-control.patch"
+    assert macos_chain[0]["file"] == driver["patch"]["file"]
+    assert macos_chain[-1]["file"] == desktop_patch
+    assert desktop_patch not in {entry["file"] for entry in windows_chain}
+    snapshot = json.loads((Path("desktop/cua-driver") / manifest["tool_snapshot"]).read_text())
+    assert {"get_avibe_desktop_state", "avibe_desktop_input"}.isdisjoint(
+        entry["name"] for entry in snapshot["tools"]
+    )
+
+
 def test_built_contract_reads_dump_docs_input_schema_without_stderr_contamination(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -457,7 +472,8 @@ def test_prepared_helper_is_a_signed_code_object(
 
 @pytest.mark.parametrize(
     "case",
-    ["match", "binary-changed", "other-target", "other-patch", "contract-fails", "missing-provenance", "unsigned-arm64"],
+    ["match", "binary-changed", "other-target", "other-patch", "missing-desktop-patch",
+     "contract-fails", "missing-provenance", "unsigned-arm64"],
 )
 def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
@@ -477,6 +493,8 @@ def test_restored_helper_is_reused_only_when_it_passes_a_fresh_builds_checks(
         patch_sha256="0" * 64 if case == "other-patch" else _SCRIPT["digest"](patch),
         binary_sha256=_SCRIPT["digest"](restored),
     )
+    if case == "missing-desktop-patch":
+        provenance["patch_chain"].pop()
     if case != "missing-provenance":
         restored.with_name(f"{restored.name}.provenance.json").write_text(
             json.dumps(provenance, indent=2, sort_keys=True) + "\n"

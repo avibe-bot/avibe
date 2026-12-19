@@ -11,7 +11,21 @@
     "release_checksums_sha256": "b9e0f7a45a49f25de4824e53ae498d5d228d7bd1a80a746a06809707e9490275",
     "macos": {
       "asset": "cua-driver-rs-0.31.0-darwin-universal-binary.tar.gz",
-      "sha256": "06cd80b153bdf046dc067fb593e0fc648e780afa37a902ca0515ac25f32f9a4f"
+      "sha256": "06cd80b153bdf046dc067fb593e0fc648e780afa37a902ca0515ac25f32f9a4f",
+      "patches": [
+        {
+          "file": "patches/0001-macos-raw-single-click.patch",
+          "sha256": "97748ab12fd39a2a5ee0f254bc1876fe86d7ce34459b0ab6b0d4c63ece67bc0d"
+        },
+        {
+          "file": "patches/0003-macos-desktop-control.patch",
+          "sha256": "f0c27cc0fd399d81e2d6a5ad2ee7996fb07cddbfc0796e5488d40f1903e2a1ce"
+        }
+      ],
+      "patch_order": [
+        "patches/0001-macos-raw-single-click.patch",
+        "patches/0003-macos-desktop-control.patch"
+      ]
     },
     "windows": {
       "target": "x86_64-pc-windows-msvc",
