@@ -22,7 +22,7 @@ from modules.im import MessageContext
 from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
 from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
 from storage.models import message_deliveries, messages, scope_settings, scopes
-from storage.rooms_setting import live_room_glob, rooms_enabled
+from storage.rooms_setting import rooms_enabled
 from storage.settings_service import make_scope_id, room_handles
 
 
@@ -115,17 +115,16 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
     with engine.connect() as conn:
         if not visible_bot_session_agent_id(conn, session_id):
             return False
+        if rooms_enabled(conn):
+            return True  # Offer at Turn start, not authority to send. A first card may steer this Turn.
         row = scope_settings.c
         settings = case((func.json_valid(row.settings_json), row.settings_json))
-        keys = _ROOM_KEYS + (live_room_glob(session_id),) if rooms_enabled(conn) else _ROOM_KEYS
-        with conn.execute(select(row.scope_id, row.settings_json).where(
-            or_(*(row.scope_id.op("GLOB")(key) for key in keys)),
+        return conn.scalar(select(row.scope_id).where(
+            or_(*(row.scope_id.op("GLOB")(key) for key in _ROOM_KEYS)),
             row.enabled == 1,
             or_(row.agent_name.is_(None), row.agent_name == ""),
-            or_(func.json_extract(settings, "$.routing.bot_handle") == handle,
-                func.json_extract(settings, "$.routing.bot_handles[0]") == handle),
-        )) as candidates:
-            return any(room_handles(r.scope_id, json.loads(r.settings_json)) == [handle] for r in candidates)
+            func.json_extract(settings, "$.routing.bot_handle") == handle,
+        ).limit(1)) is not None
 
 
 def room_message_id(seq: int = 0) -> str:

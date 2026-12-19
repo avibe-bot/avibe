@@ -3,7 +3,7 @@
 import json
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import im_name
@@ -104,7 +104,11 @@ def room_request(engine: Engine, user_context: Any, action: str, *, room_id: str
         else:
             conn.execute(scope_settings.update().where(key == room).values(updated_at=now))
         message_id = room_message_id()
+        # Include the last persisted response: its reply tool may run after this admission.
+        m = messages.c
+        floor = conn.scalar(select(func.max(m.context_seq)).where(m.session_id == session_id, m.context_seq.is_not(None)))
         origin = {"platform": "avibe", "room": room, "channel_id": room_id, "message_id": message_id,
+                  "context_floor": floor or 0,
                   "sender_id": "owner", "sender_name": im_name(display_name) or "Owner", "role": "admin",
                   "is_reply": False, "body_chars": len(text)}
         native_id = deliveries.native_dedupe_key("avibe", message_id, scope_id=room)

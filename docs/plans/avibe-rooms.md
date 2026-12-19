@@ -1,43 +1,15 @@
-# Avibe rooms on decision cards
+# Avibe card rooms
 
-A question belongs to one card, not a new Session. Reuse the IM Harness input,
-steering/FIFO and `reply` claim on the visible Bot's permanent Session. No IM
-adapter, new transcript, fallback answer, direct-reply obligation or migration.
-The existing shared Bot transcript still includes the question, even for a Viewer.
+An Owner's question and optional answer stay on a Bot card without a fork, second store or Web reply debt. Use the existing IM Harness delivery, steering, queue and `reply` claim in the permanent Session. The shared transcript remains visible as for IM. No prompt wording or schema change.
 
 ## Contract
 
-All `/api/rooms` requests require an explicit instance Owner. Only literal `true`
-at both `enabled` and `rooms.enabled` in `experimental.session-whiteboard` enables
-admission, tool offer and sends. That setting is managed separately. Read history
-and closing remain available when off. A closed room cannot be reopened or rebound.
+All `/api/rooms` methods require an explicit Owner. Both `enabled` and `rooms.enabled` in `experimental.session-whiteboard` must be literal true to post or send. Every available visible Bot then offers `reply` from its next Turn; otherwise only an IM binding enables it. A running Turn keeps its tools. Actual sends always recheck the live binding.
 
 - `GET /capability?session_id=…`: `room_available` with `bot` or `reason`.
-- `POST /{id}/messages` with `{text, bot?}` creates on first use. `id` is
-  `<session_id>.<message_id>` (one native id, 1–256 ASCII letters, digits or
-  `_.@+~-`); the message must belong to that Bot Session. Only that Bot can be
-  named. Text only, up to 30,000 characters in either direction. Returns `room`
-  (`avibe::channel::<id>`) and `message_id` (`rmsg_…`). Store `routing.bot_handles`
-  as a singleton, out of IM Settings. At 200 open rooms per Bot, new rooms get
-  409 `room_limit`. `DELETE /{id}` moves the disabled binding to `avibe::closed::<id>`;
-  each Turn checks only this Bot's open card keys. Public addresses never change.
-- `GET /{id}/messages?after=…&limit=50` (max 200): capability and chronological
-  `messages` (`id`, `direction`, `text`, `created_at`, optional `sender`,
-  `in_reply_to`, inbound `state`), `has_more`, `truncated`. Use the last id as
-  cursor; refetch on Owner-only `room.message` (`room`, `message_id`, `direction`).
-- `GET /summary`: per-room and pooled counts and seconds to first reply. A
-  question is `delivered` until `answered` by an explicit reply or the first
-  untargeted reply after it. Only unanswered questions in terminal Turns count
-  as ended without an answer. Silence isn't failure. Median averages the middle
-  pair; p90 is nearest-rank. Empty samples have null times.
+- `POST /{id}/messages` with `{text, bot?}`: existing `<session_id>.<message_id>` in that Bot Session, 1–256 native-id characters. Bind `routing.bot_handles` as a singleton on first use. Text only, 30,000 characters each way. Returns `room` (`avibe::channel::<id>`) and opaque `message_id`. At 200 open rooms per Bot a new one gets 409 `room_limit`.
+- `DELETE /{id}` closes permanently, moving the disabled binding to `avibe::closed::<id>`. History and close work while off.
+- `GET /{id}/messages?after=…&limit=50` (max 200): capability and chronological messages. Start at the first question's stored Session position; scan up to 200 Deliveries and 1,000 context rows forward. While `has_more`, pass `next_after` even after an empty page. `truncated` flags a partial window. Refetch on Owner-only `room.message` hints.
+- `GET /summary`: counts and first-answer wait seconds (median, nearest-rank p90, max) over the first window for the 20 most recently posted/closed rooms. This on-demand read scans the room settings. Only known terminal silence counts. A successful targeted reply answers its parent; untargeted replies cover earlier pending questions approximately.
 
-Reads cover up to 200 latest inbound reservations per room and the last 1,000
-context-bearing Session messages. Older questions outside the reply window are
-excluded rather than counted as silent. Summary covers 20 most recently posted
-or closed rooms. `truncated` marks a partial window, not another page. IDs encode
-server time; outbound IDs include a context-sequence hint, verified against the
-actual claim. No backfill: the old version cannot interpret the new binding on
-rollback; avoid saving IM settings on old builds while retaining these rooms.
-
-Verify with Delivery, tool-call and authorization fixtures, existing IM tests,
-5,000 Session rows for projection and 100 vs 10,000 closed cards for Turn cost.
+Verify admission, rendering, gate transitions, cursor isolation and history cost with the real Delivery and tool fixtures. Older builds cannot interpret these bindings; avoid saving IM settings there on rollback.

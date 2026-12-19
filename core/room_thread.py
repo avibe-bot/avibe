@@ -3,14 +3,16 @@
 from datetime import datetime, timezone
 import json
 import math
+import re
 from statistics import median
+from zlib import crc32
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection
 
 from core.agent_core.tools.base import CallInstance
 from core.bots import bot_session_id
-from core.im_reply import Refused, _claim_path
+from core.im_reply import Refused, _claim_path, _sent_here
 from storage import message_deliveries as deliveries
 from storage.models import message_deliveries, messages, scope_settings, session_turns
 from storage.payload_blobs import hydrate_tool_result
@@ -35,20 +37,23 @@ def _question_member(payload, room, mid):
         return None
     index = ids.index(payload["id"])
     origin = origins[index]
+    floor = origin.get("context_floor", 0)
+    if type(floor) is not int or not 0 <= floor < 2**63:
+        return None
     if origin.get("room") == room and origin.get("message_id") == mid:
         start = sum(n + 1 for n in sizes[:index] if n)
-        return {"id": mid, "direction": "in", "sender": origin["sender_name"],
+        return {"id": mid, "direction": "in", "sender": origin["sender_name"], "floor": floor,
                 "text": text[start:start + sizes[index]], "state": "delivered"}
 
 
-def _questions(conn, session_id, room):
+def _questions(conn, session_id, room, after):
     native = deliveries.native_dedupe_key("avibe", "x", scope_id=room)
     key = deliveries.native_dedupe_key("avibe", native)
     d = message_deliveries.c
     rows = conn.execute(select(message_deliveries, session_turns.c.state.label("turn_state"))
                         .outerjoin(session_turns, session_turns.c.id == d.turn_id)
-                        .where(d.dedupe_key >= key[:-1], d.dedupe_key < key[:-2] + ";")
-                        .order_by(d.dedupe_key.desc()).limit(_INBOUND + 1)).mappings().all()
+                        .where(d.dedupe_key >= key[:-1] + after, d.dedupe_key < key[:-2] + ";")
+                        .order_by(d.dedupe_key).limit(_INBOUND + 1)).mappings().all()
     items, ended, truncated = [], set(), len(rows) > _INBOUND
     for row in rows[:_INBOUND]:
         if row["session_id"] != session_id or row["state"] == "retired":
@@ -61,19 +66,20 @@ def _questions(conn, session_id, room):
         items.append(item)
         if row["turn_state"] == "terminal":
             ended.add(mid)
-    return items, ended, truncated
+    stop = rows[-1]["dedupe_key"].removeprefix(key[:-1]) if len(rows) > _INBOUND else None
+    return items, ended, truncated, stop
 
 
-def _responses(conn, session_id, room):
+def _responses(conn, session_id, room, floor):
     # Apply the cap BEFORE checking metadata; don't read unrelated model payloads.
     m = messages.c
     candidate = ((m.author == "agent") & (func.instr(m.metadata_json, '"im_send_') > 0)
                  & (func.instr(m.metadata_json, room) > 0))
-    return conn.execute(select(m.id, m.context_seq, m.created_at,
+    return conn.execute(select(m.id, m.context_seq,
                                case((candidate, m.metadata_json)).label("claims"),
                                case((candidate, m.content_json)).label("content"))
-                        .where(m.session_id == session_id, m.context_seq.is_not(None))
-                        .order_by(m.context_seq.desc()).limit(_CONTEXT + 1)).all()
+                        .where(m.session_id == session_id, m.context_seq >= floor)
+                        .order_by(m.context_seq).limit(_CONTEXT + 1)).all()
 
 
 def _replies(conn, session_id, room, row):
@@ -96,22 +102,37 @@ def _instant(mid: str) -> datetime:
     return datetime.fromtimestamp(int(mid.split("_")[1]) / 1e9, timezone.utc)
 
 
-def _project(conn, room, session_id):
-    items, ended, truncated = _questions(conn, session_id, room)
-    rows = _responses(conn, session_id, room)
-    if len(rows) > _CONTEXT:
-        # The excluded response may have sent after it was saved. Drop ties at stored precision.
-        rows = rows[:_CONTEXT]
-        stamp = rows[-1].created_at
-        oldest = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        if "." not in stamp:
-            oldest = oldest.replace(microsecond=999999)
-        recent = [item for item in items if _instant(item["id"]) > oldest]
-        truncated |= len(recent) < len(items)
-        items = recent
+def _cursor(room, mid, seq):
+    # Typo detection only. The stored question or receipt below is the room witness.
+    return f"{mid}:{seq}:{crc32(f'{room}:{mid}:{seq}'.encode()):08x}"
+
+
+def _project(conn, room, session_id, cursor=None):
+    after, sep, tail = (cursor or "").partition(":")
+    if cursor is not None and not re.fullmatch(r"rmsg_[0-9]{19}_[0-9]{1,18}_[a-f0-9]{32}", after):
+        raise Refused("invalid_cursor")
+    items, ended, truncated, stop = _questions(conn, session_id, room, after)
+    if after and (not items or items[0]["id"] != after):
+        if not _sent_here(conn, session_id, room, after):
+            raise Refused("invalid_cursor")
+        floor = int(after.split("_")[2])
+    elif items:
+        floor = items[0]["floor"]
+    else:
+        return [], [], 0, truncated, None
+    if sep:
+        seq = tail.partition(":")[0]
+        if not re.fullmatch(r"[0-9]{1,18}", seq) or cursor != _cursor(room, after, int(seq)) or int(seq) < floor:
+            raise Refused("invalid_cursor")
+        floor = int(seq)
+    rows = _responses(conn, session_id, room, floor)
+    more = rows.pop().context_seq if len(rows) > _CONTEXT else None
+    # Keep only questions within this forward window. Never count ambiguous silence.
+    items = [q for q in items if q.pop("floor") < (more or 2**63) and q["id"] > after]
     for row in rows:
         if row.claims:
-            items.extend(_replies(conn, session_id, room, row))
+            replies = _replies(conn, session_id, room, row)
+            items.extend(r for r in replies if r["id"] > after and (not stop or r["id"] < stop))
     items.sort(key=lambda item: item["id"])
     pending, waits = {}, []
     for item in items:
@@ -125,7 +146,12 @@ def _project(conn, room, session_id):
                 if question := pending.pop(mid, None):
                     question["state"] = "answered"
                     waits.append((now - _instant(mid)).total_seconds())
-    return items, waits, len(ended.intersection(pending)), truncated
+    last = items[-1]["id"] if items else after
+    # If both limits hit, do not advance past replies fenced off by the next inbound.
+    continuation = _cursor(room, last, more) if more else None
+    if stop and items:
+        continuation = last
+    return items, waits, 0 if continuation else len(ended.intersection(pending)), truncated or bool(more), continuation
 
 
 def thread(conn: Connection, room: str, session_id: str, params: dict) -> dict:
@@ -135,14 +161,10 @@ def thread(conn: Connection, room: str, session_id: str, params: dict) -> dict:
             raise ValueError
     except ValueError:
         raise Refused("invalid_limit") from None
-    items, _, _, truncated = _project(conn, room, session_id)
-    if "after" in params:
-        try:
-            start = [item["id"] for item in items].index(params["after"]) + 1
-        except ValueError:
-            raise Refused("invalid_cursor") from None
-        items = items[start:]
-    return {"messages": items[:limit], "has_more": len(items) > limit, "truncated": truncated}
+    items, _, _, truncated, token = _project(conn, room, session_id, params.get("after"))
+    if len(items) > limit:
+        token = items[limit - 1]["id"]
+    return {"messages": items[:limit], "has_more": bool(token), "truncated": truncated, "next_after": token}
 
 
 def _stats(asked, waits, ended, truncated):
@@ -156,7 +178,7 @@ def _stats(asked, waits, ended, truncated):
 def summary(conn: Connection) -> dict:
     rooms, waits, asked, ended = {}, [], 0, 0
     s = scope_settings.c
-    cards = s.scope_id.op("GLOB")("avibe::channel::*") | s.scope_id.op("GLOB")("avibe::closed::*")
+    cards = or_(s.scope_id.op("GLOB")("avibe::channel::*"), s.scope_id.op("GLOB")("avibe::closed::*"))
     rows = conn.execute(select(s.scope_id, s.settings_json).where(cards)
                         .order_by(s.updated_at.desc(), s.scope_id).limit(21)).all()
     for room, settings in rows[:20]:
@@ -164,7 +186,7 @@ def summary(conn: Connection) -> dict:
         handles = room_handles(room, json.loads(settings))
         if not handles:
             continue
-        items, times, silent, cut = _project(conn, room, bot_session_id(handles[0]))
+        items, times, silent, cut, _ = _project(conn, room, bot_session_id(handles[0]))
         count = sum(item["direction"] == "in" for item in items)
         rooms[room] = _stats(count, times, silent, cut)
         asked += count

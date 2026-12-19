@@ -241,7 +241,7 @@ def _check_bot_bindings(
         ("user", current.users, candidate.users),
     ):
         for key in before.keys() | after.keys():
-            if kind in {"channel", "thread"} and _split_scoped_key(key)[0] == "avibe":
+            if _split_scoped_key(key)[0] == "avibe":
                 raise StaleScopeAgentBindingError(scope_id=key)
             old, new = before.get(key), after.get(key)
             default_handle = None
