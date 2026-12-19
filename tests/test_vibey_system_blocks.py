@@ -129,11 +129,11 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507
-# for the same two prompt lines, again for the `vibe who` sentence, and for the room wording of the reply rule (main only).
+# for the same two prompt lines, again for the `vibe who` sentence, and for the room wording of the reply rule and tool description (main only).
 @pytest.mark.parametrize("case,digest", [
     ("web", "ec1625a062fc175e203033ceaddc53a85a13ceaf96f725f7dbb386caeb87455f"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "63c73bdb387d63a217da8329259017c500e7598bb516b7d0ec43a98528ae257c"),
+    ("main", "1260bf306c8836b4abe5b23ab1d4ea1331ca8004ef8dddc62219d0eaf7039c11"),
     ("truncated", "6ffc96a81c71c16f27eb99215f40d017e37e5578985861df671b06d268c2b7d0"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
