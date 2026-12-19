@@ -11066,6 +11066,8 @@ def _new_bitcoin_request_summary(row: dict[str, Any]) -> dict[str, Any]:
         "requester": None, "delivery": None,
         "message_id": None, "card": None, "session": None,
     }
+    if row.get('_raised_by_session_id'):
+        summary['raised_by_session_id'] = row['_raised_by_session_id']
     encoded = json.dumps(summary, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(encoded) > 1024 and summary["secret_name"] is not None:
         # Legal names have no global length cap. Keep the whole name or the
@@ -11103,6 +11105,21 @@ def list_requests(
     requires_post_filter = session is not None or not has_full_runtime_access
     if not requires_post_filter:
         query = query.limit(limit)
+    if status == 'pending' and session and has_full_runtime_access:
+        from storage import context_visibility, inbox_questions
+
+        # Only the Session-filtered pending read offers a second destination.
+        # No proof, requester or delivery object is needed to follow its Run.
+        run = func.json_extract(_safe_request_json(vault_requests.c.requester), '$.run_id')
+        query = query.add_columns(case((func.typeof(run) == 'text', run)).label('_run_id'))
+        with context_visibility.scope(conn) as mask:
+            destination = inbox_questions.vault_destination(conn, context, mask)
+            return _request_list(conn, query, context, session, limit, destination)
+    return _request_list(conn, query, context, session, limit)
+
+
+def _request_list(conn, query, context, session, limit, destination=None):
+    has_full_runtime_access = context.has_role('member')
     rows = []
     for batch in conn.execute(query).mappings().partitions(128):
         for raw in batch:
@@ -11111,7 +11128,11 @@ def list_requests(
             if session is not None:
                 session_id = _summary_request_session_id(row) if new_bitcoin else _request_session_id(row)
                 if session_id != session:
-                    continue
+                    if not destination or not session_id or len(session_id) > 128:
+                        continue
+                    if destination(session_id, row['_run_id']) != session:
+                        continue
+                    row['_raised_by_session_id'] = session_id
             if not has_full_runtime_access:
                 try:
                     if new_bitcoin:
@@ -11121,12 +11142,18 @@ def list_requests(
                 except VaultSecretAccessError:
                     continue
             rows.append(row)
-    if requires_post_filter:
+    if session is not None or not has_full_runtime_access:
         rows = rows[:limit]
-    return [
-        _new_bitcoin_request_summary(row) if row["_bitcoin_summary"] else _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI)
-        for row in rows
-    ]
+    requests = []
+    for row in rows:
+        if row['_bitcoin_summary']:
+            requests.append(_new_bitcoin_request_summary(row))
+        else:
+            payload = _request_row_payload(row, conn=conn, audience=REQUEST_AUDIENCE_UI)
+            if '_raised_by_session_id' in row:
+                payload['raised_by_session_id'] = row['_raised_by_session_id']
+            requests.append(payload)
+    return requests
 
 
 def resolve_pending_provision_request_by_name(
