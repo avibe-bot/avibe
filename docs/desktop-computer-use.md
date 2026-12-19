@@ -140,10 +140,13 @@ The instance owner can turn on **Allow full desktop control** in
 While it is on, any active Turn can use it, including requests from another
 chat participant and scheduled runs. The Agent can observe all displays
 (screenshots go to the model provider), move the real pointer, click by screen
-position, and type or press keys in the verified focused window. System
-permission prompts, passwords and Vault approvals stay with the user.
-Vault and other protected windows stay blanked in the screenshots sent to the
-model. Full desktop control does not support dragging. You can drag
+position, and type or press keys in the verified focused window. Avibe's own
+windows are the only ones left out of the screenshots sent to the model: the
+desktop app, the Vault, and Workbench or Vault pages in a browser. Everything
+else on screen is captured, including a password manager if it is open. System
+permission prompts, password fields, and Vault approvals are the Agent's to
+hand to the user rather than to answer itself. Full desktop control does not
+support dragging. You can drag
 manually, or the Agent can use window-scoped Computer Use when both ends are
 in one authorized window. You can turn full desktop control off at any time.
 The switch prevents accidental activation and unauthorized changes via Avibe's

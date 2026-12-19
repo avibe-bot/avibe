@@ -549,8 +549,6 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
     macos_codes = {
         "desktop_mode_disabled",
         "desktop_scene_unavailable",
-        "desktop_protected_surface",
-        "desktop_browser_page_unverified",
         "desktop_drag_unsupported",
         "desktop_target_changed",
         "desktop_target_unverified",
