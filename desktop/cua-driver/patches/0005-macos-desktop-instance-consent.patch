@@ -34,51 +34,8 @@ index e1af27a..2cefb79 100644
          claude_code_compatibility: false,
          prepare_desktop_environment: false,
          register_host_tools: Some(register_host_tools),
-diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-index d7a826e..fcb2fd6 100644
---- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-+++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -132,6 +132,8 @@ pub(super) fn is_browser(bundle: &str) -> bool {
-             | "com.google.Chrome.beta"
-             | "com.google.Chrome.dev"
-             | "com.google.Chrome.canary"
-+            | "com.google.Chrome.forTesting"
-+            | "com.google.chrome.for.testing"
-             | "org.chromium.Chromium"
-             | "org.mozilla.firefox"
-             | "org.mozilla.firefoxdeveloperedition"
-@@ -286,7 +288,13 @@ pub(super) fn check_page_url(
-     blocked_origins: &[String],
- ) -> Result<(), Refusal> {
-     use url::Host;
--    let address = url::Url::parse(url).map_err(|_| Refusal::BrowserPageUnverified)?;
-+    let mut address = url::Url::parse(url).map_err(|_| Refusal::BrowserPageUnverified)?;
-+    if let Some(Host::Domain(host)) = address.host() {
-+        if let Some(unqualified) = host.strip_suffix('.') {
-+            let unqualified = unqualified.to_owned();
-+            address.set_host(Some(&unqualified)).map_err(|_| Refusal::BrowserPageUnverified)?;
-+        }
-+    }
-     if !matches!(address.scheme(), "https" | "http") {
-         return Err(Refusal::BrowserPageUnverified);
-     }
-@@ -361,6 +369,14 @@ fn page_gate_checks_canonical_origin_and_requires_a_web_document() {
-         check_page_url("http://localhost:5124/", &[5123], &[]),
-         Ok(())
-     );
-+    assert_eq!(
-+        check_page_url(
-+            "http://fixture.local.:5123/",
-+            &[5123],
-+            &["http://fixture.local:5123".into()]
-+        ),
-+        Err(Refusal::ProtectedSurface)
-+    );
- }
- 
- struct OwnedElement(crate::ax::bindings::AXUIElementRef);
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-index 4ae16ee..40d836c 100644
+index ee3e82c..f0c5fc8 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 @@ -27,10 +27,32 @@ const CONFIG_LIMIT: u64 = 64 * 1024;
@@ -114,16 +71,17 @@ index 4ae16ee..40d836c 100644
  fn private_regular_file(file: &File) -> std::io::Result<()> {
      let stat = file.metadata()?;
      if !stat.is_file() || stat.uid() != unsafe { libc::geteuid() } || stat.mode() & 0o077 != 0 {
-@@ -59,6 +81,8 @@ impl DesktopPolicy {
+@@ -59,6 +81,9 @@ impl DesktopPolicy {
          }
          let policy: Self = serde_json::from_slice(&data).map_err(|_| Refusal::DesktopDisabled)?;
          if !policy.enabled
 +            || !policy.configuration_path.is_absolute()
-+            || config_stamp(&policy.configuration_path).map_err(disabled)? != policy.configuration_stamp
++            || config_stamp(&policy.configuration_path).map_err(disabled)?
++                != policy.configuration_stamp
              || policy.revision.is_empty()
              || policy.revision.len() > 128
              || policy.protected_local_ports.is_empty()
-@@ -746,8 +770,13 @@ mod tests {
+@@ -763,7 +788,12 @@ mod tests {
          use std::os::unix::fs::PermissionsExt;
          let directory = tempfile::tempdir().unwrap();
          let path = directory.path().join("desktop-policy.json");
@@ -132,12 +90,11 @@ index 4ae16ee..40d836c 100644
 +        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
 +        let stamp = config_stamp(&config).unwrap();
          let original = json!({
-             "enabled":true, "revision":"a", "protected_local_ports":[5123],
 +            "configuration_path":config, "configuration_stamp":stamp,
+             "enabled":true, "revision":"a", "protected_local_ports":[5123],
              "protected_origins":["https://avibe-fixture.example:4430"],
          });
-         let write = |document: &Value| std::fs::write(&path, document.to_string()).unwrap();
-@@ -771,6 +800,11 @@ mod tests {
+@@ -788,6 +818,11 @@ mod tests {
          assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
          updated["enabled"] = json!(true);
          write(&updated);
@@ -149,7 +106,7 @@ index 4ae16ee..40d836c 100644
          std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
          assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
      }
-@@ -804,6 +838,8 @@ mod tests {
+@@ -822,6 +857,8 @@ mod tests {
                  policy: DesktopPolicy {
                      enabled: true,
                      revision: "test".into(),

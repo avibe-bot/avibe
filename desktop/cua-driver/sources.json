@@ -27,7 +27,7 @@
         },
         {
           "file": "patches/0005-macos-desktop-instance-consent.patch",
-          "sha256": "b539de00c608bf644e2cbec649f711968d043905bfb8caf8568cbb2e5b343caf"
+          "sha256": "c29d8d6fe6b10ca299feea4682ca817becf6f456d020401b9c75423a5393e2bc"
         }
       ],
       "patch_order": [

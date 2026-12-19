@@ -112,7 +112,9 @@ const point = { display_id: frame.displays[0].id, x: 120, y: 80 };
 await computer.desktop.input(frame.frame_id, { kind: "click", point });
 ```
 
-Each display has its own image and pixel origin at the upper left. Supported
+Each display has its own filtered image and pixel origin at the upper left.
+An excluded window can still block the window behind it; do not act through
+the excluded window's bounds. Supported
 actions are `click`, `double_click`, `right_click`, `move`, `drag` (`from`,
 `to`), `key`, `hotkey`, and `type`. Keyboard input targets the verified focused
 window. A frame is single-use. On a target change, inspect the new frame before
@@ -123,9 +125,11 @@ CLI alternatives are `vibe computer observe desktop --json` and
 `vibe computer desktop-input --args-json '{"frame_id":"FRAME_FROM_OBSERVATION","action":{"kind":"click","point":{"display_id":1,"x":120,"y":80}}}' --json`.
 Pass `--output` with a new directory to save one image per display.
 
-Ordinary browser pages require a verified current page. A desktop drag cannot
-start in a browser. System consent, credential, and Avibe approval surfaces
-require the owner's own input; do not switch routes to reach them.
+Browser input must land in the verified webpage, outside browser controls
+such as the address bar and tab strip. A desktop drag cannot start in a
+browser. System consent and credential windows can block both observation and
+input. System consent, credential, and Avibe approval surfaces require the
+owner's own input; do not switch routes to reach them.
 
 ## SDK cheat-sheet
 
