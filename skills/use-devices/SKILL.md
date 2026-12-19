@@ -26,7 +26,8 @@ vibe device list
    Agent working later ("check the build tomorrow and tell me"): load
    `use-avibe-harness`.
 7. On a Mac that lists no `alarm` or `reminder`, Clock and Reminders can
-   still be used there through `computer-use`, if the user wants it there.
+   still be used there through `computer-use` while Avibe Desktop is running,
+   if the user wants it there.
 8. No iPhone linked: say so, and say how to link one, in the user's language.
    For example: "To set it from here, open the Avibe App on your iPhone, sign
    in and open this instance, then tell me; or I can set it on this MacBook

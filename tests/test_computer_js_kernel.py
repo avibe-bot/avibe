@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 import json
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator
@@ -228,7 +229,7 @@ def test_startup_failure_or_cancellation_reaps_the_child(tmp_path, monkeypatch, 
         elif ending == "turn":
             h.controller.session_turns.in_flight[SESSION].task.cancel()
         elif ending == "reset":
-            h.kernels.reset(SESSION)
+            await h.kernels.reset(SESSION)
         elif ending == "archive":
             h.kernels.discard_session(SESSION)
         elif ending == "off":
@@ -338,6 +339,59 @@ def test_js_reset_discards_bindings_and_the_next_call_is_fresh() -> None:
     assert reset == {"ok": True, "discarded": True}
     assert after["result"] == "undefined" and after["kernel_fresh"] is True
     assert again == {"ok": True, "discarded": True}
+
+
+def test_js_reset_probes_missing_desktop_off_loop() -> None:
+    from core.computer_use import ComputerUseStatus
+
+    async def scenario(h: _Harness) -> dict:
+        controller_thread = threading.get_ident()
+        probes = []
+
+        def read_status() -> ComputerUseStatus:
+            probes.append(threading.get_ident())
+            return ComputerUseStatus("unavailable", "desktop_unavailable")
+
+        h.kernels._status_reader = read_status
+        result = await h.reset()
+        assert probes and controller_thread not in probes
+        return result
+
+    result = _run(scenario)
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "computer_use_unavailable"
+    assert result["error"]["params"] == {
+        "status": "unavailable",
+        "reason": "desktop_unavailable",
+    }
+
+
+def test_default_js_status_distinguishes_missing_desktop_from_live_never_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import computer_js_kernels
+    from core.computer_use import ComputerUseStatus
+
+    monkeypatch.setattr(
+        "core.computer_use.effective_computer_use_status",
+        lambda: ComputerUseStatus("off", "never_enabled"),
+    )
+    monkeypatch.setattr(
+        "core.computer_use.desktop_computer_use_shell_is_live",
+        lambda: False,
+    )
+    assert computer_js_kernels._default_status() == ComputerUseStatus(
+        "unavailable", "desktop_unavailable"
+    )
+
+    monkeypatch.setattr(
+        "core.computer_use.desktop_computer_use_shell_is_live",
+        lambda: True,
+    )
+    assert computer_js_kernels._default_status() == ComputerUseStatus(
+        "off", "never_enabled"
+    )
 
 
 def test_timeout_cancels_the_call_and_keeps_the_kernel() -> None:

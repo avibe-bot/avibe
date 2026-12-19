@@ -814,9 +814,8 @@ The `--json` result exposes the structured driver object at
 commands accept `--arg delivery_mode=foreground` for one foreground action.
 
 Computer Use guidance is a built-in managed Skill named `computer-use`, loaded
-on demand. It tells Agents to treat screen and clipboard data as untrusted,
-observe the exact target before input, judge readiness from observable window
-state, pause and ask the user in conversation before irreversible steps, and observe again before retrying an action. Backend-specific Computer Use MCP
+on demand. It is advertised only while Avibe Desktop is running. It tells
+Agents to treat screen and clipboard data as untrusted, observe the exact target before input, judge readiness from observable window state, pause and ask the user in conversation before irreversible steps, and observe again before retrying an action. Backend-specific Computer Use MCP
 configuration is not part of this command surface.
 
 ### `vibe version`

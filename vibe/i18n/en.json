@@ -1309,6 +1309,7 @@
         "accessibility": "Accessibility permission is missing",
         "screenRecording": "Screen Recording permission is missing",
         "runtimeUnavailable": "the Avibe service is restarting or unavailable",
+        "desktopUnavailable": "Computer Use needs Avibe Desktop, which is not running on this host. Install or start Avibe Desktop, then retry.",
         "runtimeTooOld": "the Avibe service does not support this Computer Use contract",
         "stateUnwritable": "the native state could not be saved",
         "assetsInvalid": "the managed driver assets failed verification",

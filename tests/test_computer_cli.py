@@ -587,6 +587,62 @@ def test_human_unavailable_error_localizes_structured_status_and_reason(
     assert "permission is required" not in output
 
 
+def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses-cli")
+    monkeypatch.setattr(
+        "vibe.internal_client.computer_use_sync",
+        lambda **_kwargs: {
+            "status_code": 503,
+            "body": {
+                "ok": False,
+                "error": "computer_use_unavailable",
+                "params": {"status": "unavailable", "reason": "desktop_unavailable"},
+            },
+        },
+    )
+
+    args = cli.build_parser().parse_args(["computer", "observe", "apps"])
+    assert cli.cmd_computer(args) == 1
+
+    output = capsys.readouterr().out
+    assert output.count("\n") == 1
+    assert output.strip() == (
+        "Computer Use error [computer_use_unavailable]: "
+        "Computer Use needs Avibe Desktop, which is not running on this host. "
+        "Install or start Avibe Desktop, then retry."
+    )
+
+
+def test_runtime_unavailable_keeps_status_and_reason_context() -> None:
+    result = {
+        "isError": True,
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {
+                        "code": "computer_use_unavailable",
+                        "params": {
+                            "status": "needs_runtime",
+                            "reason": "runtime_unavailable",
+                        },
+                    }
+                ),
+            }
+        ],
+    }
+
+    output = format_human_result("list_apps", result, translate=_translate)
+
+    assert "status=needs_runtime" in output
+    assert "reason=runtime_unavailable" in output
+    assert "the Avibe service is restarting or unavailable" in output
+    assert "Install or start Avibe Desktop" not in output
+
+
 def test_json_unavailable_error_keeps_code_and_params(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
@@ -1081,6 +1137,99 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
     assert response["params"] == {}
     assert "message" not in response
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("shell_live", "expected_params"),
+    [
+        (False, {"status": "unavailable", "reason": "desktop_unavailable"}),
+        (True, {"status": "off", "reason": "never_enabled"}),
+    ],
+)
+def test_internal_route_refuses_missing_computer_use_runtime_structured(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog,
+    shell_live: bool,
+    expected_params: dict[str, str],
+) -> None:
+    from core.computer_server import ComputerUseRuntimeUnavailable
+
+    async def exercise() -> tuple[int, dict]:
+        controller = SimpleNamespace(
+            computer_use_server=None,
+            controller_id="controller-test",
+            _session_id_from_context=lambda context: (
+                (getattr(context, "platform_specific", None) or {}).get("agent_session_id")
+            ),
+        )
+        app = internal_server.create_app(controller)
+        task = asyncio.create_task(asyncio.sleep(60))
+        context = MessageContext(
+            user_id="user",
+            channel_id="channel",
+            platform="avibe",
+            platform_specific={"agent_session_id": "ses-cli", "turn_token": "turn-1"},
+        )
+        controller.session_turns.in_flight["ses-cli"] = session_turns.Turn(task=task, context=context)
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                response = await client.post(
+                    "/internal/computer-use",
+                    json={
+                        "caller_session_id": "ses-cli",
+                        "tool": "list_windows",
+                        "arguments": {},
+                    },
+                )
+            return response.status_code, response.json()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    monkeypatch.setattr(
+        "core.computer_use.desktop_computer_use_shell_is_live",
+        lambda: shell_live,
+    )
+    monkeypatch.setattr(
+        "core.computer_server.ComputerUseServer",
+        lambda: (_ for _ in ()).throw(ComputerUseRuntimeUnavailable("missing")),
+    )
+    monkeypatch.setattr(internal_server, "_last_computer_use_runtime_log", float("-inf"))
+    with caplog.at_level("INFO", logger="core.internal_server"):
+        status, body = asyncio.run(exercise())
+
+    assert status == 503
+    assert body == {
+        "ok": False,
+        "error": "computer_use_unavailable",
+        "params": expected_params,
+    }
+    assert "Traceback" not in caplog.text
+    assert caplog.text.count("Computer Use unavailable:") == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="real Unix flock")
+def test_missing_state_with_live_desktop_lock_keeps_never_enabled_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+
+    from core.computer_use import COMPUTER_USE_LOCK_FILE, COMPUTER_USE_STATE_DIR_ENV
+
+    monkeypatch.setenv(COMPUTER_USE_STATE_DIR_ENV, str(tmp_path))
+    lock_path = tmp_path / COMPUTER_USE_LOCK_FILE
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        response = asyncio.run(internal_server._computer_use_runtime_unavailable_response())
+
+    assert json.loads(response.body) == {
+        "ok": False,
+        "error": "computer_use_unavailable",
+        "params": {"status": "off", "reason": "never_enabled"},
+    }
 
 
 def test_archive_lifecycle_fences_computer_use_admission() -> None:

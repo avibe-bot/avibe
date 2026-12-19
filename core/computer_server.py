@@ -120,6 +120,10 @@ class ComputerServerError(RuntimeError):
         super().__init__(message)
 
 
+class ComputerUseRuntimeUnavailable(RuntimeError):
+    """The optional Avibe Desktop / Computer Use runtime is not installed or live."""
+
+
 def _windows_host() -> bool:
     return os.name == "nt"
 
@@ -533,7 +537,7 @@ class _ToolSurface:
 def _require_state(state_path: Path) -> ComputerUseState:
     state = read_computer_use_state(state_path)
     if state is None:
-        raise RuntimeError("computer-use state is missing")
+        raise ComputerUseRuntimeUnavailable("computer-use runtime state is missing")
     return state
 
 

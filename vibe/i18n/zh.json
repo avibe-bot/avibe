@@ -1309,6 +1309,7 @@
         "accessibility": "缺少辅助功能权限",
         "screenRecording": "缺少屏幕录制权限",
         "runtimeUnavailable": "Avibe 服务正在重启或不可用",
+        "desktopUnavailable": "Computer Use 需要 Avibe Desktop，但它在这台电脑上未安装或未运行。请安装或启动 Avibe Desktop 后重试。",
         "runtimeTooOld": "Avibe 服务不支持当前电脑操作协议",
         "stateUnwritable": "无法保存原生状态",
         "assetsInvalid": "受管理的驱动资源验证失败",

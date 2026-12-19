@@ -59,6 +59,32 @@ _COMPUTER_SCRIPT_REQUEST_MAX_BYTES = 8 * 1024 * 1024
 # `{"source_id": ..., "selection": {"kind": ..., "count": ...}}`: a Source id, one short word and a number.
 _RESET_CARD_REQUEST_MAX_BYTES = 1024
 _FAST_CLI_REQUEST_MAX_BYTES = 64 * 1024
+_COMPUTER_USE_RUNTIME_LOG_INTERVAL = 60.0
+_last_computer_use_runtime_log = 0.0
+
+
+async def _computer_use_runtime_unavailable_response(*, include_dispatched: bool = False) -> JSONResponse:
+    from core.computer_use import desktop_computer_use_shell_is_live
+
+    global _last_computer_use_runtime_log
+    if await asyncio.to_thread(desktop_computer_use_shell_is_live):
+        status, reason = "off", "never_enabled"
+        log_message = "Computer Use unavailable: Desktop is live but Computer Use has never been enabled"
+    else:
+        status, reason = "unavailable", "desktop_unavailable"
+        log_message = "Computer Use unavailable: Avibe Desktop is not running on this host"
+    now = time.monotonic()
+    if now - _last_computer_use_runtime_log >= _COMPUTER_USE_RUNTIME_LOG_INTERVAL:
+        _last_computer_use_runtime_log = now
+        logger.info(log_message)
+    content: dict[str, Any] = {
+        "ok": False,
+        "error": "computer_use_unavailable",
+        "params": {"status": status, "reason": reason},
+    }
+    if include_dispatched:
+        content["dispatched"] = False
+    return JSONResponse(status_code=503, content=content)
 
 
 class _RequestBodyTooLarge(RuntimeError):
@@ -1074,10 +1100,12 @@ def create_app(
 
         computer_server = getattr(controller, "computer_use_server", None)
         if computer_server is None:
-            from core.computer_server import ComputerUseServer
+            from core.computer_server import ComputerUseRuntimeUnavailable, ComputerUseServer
 
             try:
                 computer_server = ComputerUseServer()
+            except ComputerUseRuntimeUnavailable:
+                return await _computer_use_runtime_unavailable_response()
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(
@@ -1232,10 +1260,12 @@ def create_app(
 
         computer_server = getattr(controller, "computer_use_server", None)
         if computer_server is None:
-            from core.computer_server import ComputerUseServer
+            from core.computer_server import ComputerUseRuntimeUnavailable, ComputerUseServer
 
             try:
                 computer_server = ComputerUseServer()
+            except ComputerUseRuntimeUnavailable:
+                return await _computer_use_runtime_unavailable_response(include_dispatched=True)
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(
@@ -1392,7 +1422,7 @@ def create_app(
             or not caller_session_id.strip()
         ):
             return _computer_js_request_error("invalid_computer_js_request", 400)
-        return computer_js_kernels.reset(caller_session_id.strip())
+        return await computer_js_kernels.reset(caller_session_id.strip())
 
     @app.post("/internal/show-access/settings-read")
     async def _show_access_settings_read(request: Request) -> Any:

@@ -3,6 +3,7 @@ name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
 version: 1.5.0
+requires: computer-use-runtime
 ---
 
 # Computer Use

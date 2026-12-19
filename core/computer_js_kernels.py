@@ -134,6 +134,8 @@ def _kernel_platform_supported() -> bool:
 
 
 def _status_invalidation_reason(status: Any) -> str | None:
+    if getattr(status, "reason", None) == "desktop_unavailable":
+        return "desktop_unavailable"
     if getattr(status, "status", None) == "off":
         return "computer_use_off"
     if os.name == "nt" and (
@@ -147,9 +149,20 @@ def _status_invalidation_reason(status: Any) -> str | None:
 
 
 def _default_status() -> Any:
-    from core.computer_use import effective_computer_use_status
+    from core.computer_use import (
+        ComputerUseStatus,
+        desktop_computer_use_shell_is_live,
+        effective_computer_use_status,
+    )
 
-    return effective_computer_use_status()
+    status = effective_computer_use_status()
+    if (
+        status.status == "off"
+        and status.reason == "never_enabled"
+        and not desktop_computer_use_shell_is_live()
+    ):
+        return ComputerUseStatus("unavailable", "desktop_unavailable")
+    return status
 
 
 @dataclass
@@ -283,7 +296,7 @@ class ComputerJsKernelManager:
             self._in_flight.pop(token, None)
             self._script_sessions.close(token)
 
-    def reset(self, caller_session_id: str) -> dict[str, Any]:
+    async def reset(self, caller_session_id: str) -> dict[str, Any]:
         """Discard the caller Session's kernel and every binding in it."""
 
         from core.computer_script_sessions import ComputerScriptSessionError
@@ -292,9 +305,21 @@ class ComputerJsKernelManager:
             session_id = self._script_sessions.check_caller(caller_session_id)
         except ComputerScriptSessionError as exc:
             return {"ok": False, "error": _envelope(exc.code, exc.code)}
+        # Invalidate on the owning loop before yielding: a delayed probe must
+        # never discard a kernel admitted by a later Turn.
         slot = self._slots.get(session_id)
         discarded = bool(slot and slot.kernel and slot.kernel.alive)
         self._invalidate_slot(session_id, "reset")
+        status = await self._computer_use_status()
+        if _status_invalidation_reason(status) == "desktop_unavailable":
+            return {
+                "ok": False,
+                "error": _envelope(
+                    "computer_use_unavailable",
+                    "Computer Use needs Avibe Desktop.",
+                    params={"status": "unavailable", "reason": "desktop_unavailable"},
+                ),
+            }
         return {"ok": True, "discarded": discarded}
 
     def on_token_invalidated(self, token: str, code: str) -> None:
@@ -394,6 +419,8 @@ class ComputerJsKernelManager:
                 _envelope(
                     "computer_use_unavailable",
                     "Computer Use is off." if invalidation == "computer_use_off"
+                    else "Computer Use needs Avibe Desktop."
+                    if invalidation == "desktop_unavailable"
                     else "Computer Use needs a compatible Runtime.",
                     params={"status": getattr(status, "status", None), "reason": getattr(status, "reason", None)},
                 )
