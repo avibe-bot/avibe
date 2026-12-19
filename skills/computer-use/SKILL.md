@@ -80,13 +80,18 @@ once it stops changing or the timeout ends.
 
 Readiness describes observable content. The driver must still prove where an
 input would go. An observation with `observation_only: true` has no action
-tokens or screenshot capture binding. If the result contains `blocked_by_dialog`,
-tell the user to handle the reported dialog on their Mac. This is passive
-correlation evidence, not an input target. The legacy `app_dialog_unresolved`
-code alone means the window is visible but its accessibility surface cannot be
-resolved; the reason is unconfirmed. Ask the user to check it manually. Do not
-substitute Return/Escape, a pixel click, foreground delivery, or a PID-only key
-for a refused exact-window action.
+tokens or screenshot capture binding. If an observation or an error's
+`params` contains `blocked_by_dialog`, stop acting and end the Turn by asking
+the user to handle the dialog on their Mac. Name the app only when `kind` is
+`app_dialog` and `owner` gives its name. The diagnostic confirms a blocker.
+Its `title`, `buttons`, and `screenshot` are intentionally `null`. Do not
+guess what the dialog says or which buttons it offers. After the user handles
+it, call `win.observe()` on the original window before any action.
+
+The legacy `app_dialog_unresolved` code alone means the window is visible but
+its accessibility surface cannot be resolved. The reason is unconfirmed. Ask
+the user to check it manually. Do not substitute Return/Escape, a pixel click,
+foreground delivery, or a PID-only key for a refused exact-window action.
 
 An explicit Dock target returns `dock_unsupported`. Computer Use cannot control
 the Dock; ask the user to remove an icon by dragging it out manually. Do not

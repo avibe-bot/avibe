@@ -205,15 +205,33 @@ def test_argument_contract_rejects_manual_session_and_maps_screenshot_output(tmp
 
 
 @pytest.mark.parametrize("is_error", [False, True])
-def test_human_result_surfaces_positive_blocker(is_error):
-    evidence = {"kind": "credential", "owner": "macOS credential dialog", "next_action": "human_action_required"}
+@pytest.mark.parametrize(("kind", "english", "chinese"), [
+    ("system_privacy", "A macOS privacy dialog is blocking this window.", "macOS 隐私权限弹窗正挡住这个窗口。"),
+    ("credential", "A password prompt from macOS is blocking this window.", "macOS 的密码输入弹窗正挡住这个窗口。"),
+    ("app_dialog", "A dialog from Fixture is blocking this window.", "Fixture 的弹窗正挡住这个窗口。"),
+    ("unknown", "A dialog is blocking this window.", "有弹窗正挡住这个窗口。"),
+])
+def test_human_result_localizes_positive_blocker(is_error, kind, english, chinese):
+    evidence = {
+        "kind": kind,
+        "owner": "Fixture" if kind == "app_dialog" else "Internal owner label",
+        "next_action": "human_action_required",
+    }
     payload = {"code": "app_dialog_unresolved", "params": {"blocked_by_dialog": evidence}} if is_error else {
         "elements": [], "blocked_by_dialog": evidence, "observation_only": True}
     result = _structured(payload)
     result["isError"] = is_error
-    output = format_human_result("get_window_state", result, translate=_translate)
-    assert "Blocking dialog: macOS credential dialog (credential)" in output
-    assert "Handle it on your Mac" in output
+    for locale, sentence, manual in (
+        ("en", english, "Ask the user to handle it on this Mac, then observe the original window again."),
+        ("zh", chinese, "请告知用户在这台 Mac 上手动处理，然后重新观察原窗口。"),
+    ):
+        output = format_human_result(
+            "get_window_state", result, translate=lambda key, **kwargs: i18n_t(key, locale, **kwargs)
+        )
+        assert f"{sentence} {manual}" in output
+        assert "Internal owner label" not in output
+        assert f"({kind})" not in output
+        assert f"（{kind}）" not in output
 
 
 def test_human_observation_output_surfaces_accessibility_and_tokens() -> None:

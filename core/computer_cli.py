@@ -436,9 +436,17 @@ def _render_dialog_evidence(
     if not isinstance(blocker, Mapping):
         return None
     owner, kind = blocker.get("owner"), blocker.get("kind")
-    if not isinstance(owner, str) or not isinstance(kind, str):
+    if not isinstance(kind, str):
         return None
-    return translate("computer.cli.result.blockingDialog", owner=owner, kind=kind)
+    if kind == "app_dialog" and isinstance(owner, str) and owner.strip():
+        message = translate("computer.cli.result.blockingDialog.app", owner=owner)
+    else:
+        key = {
+            "system_privacy": "computer.cli.result.blockingDialog.privacy",
+            "credential": "computer.cli.result.blockingDialog.credential",
+        }.get(kind, "computer.cli.result.blockingDialog.unknown")
+        message = translate(key)
+    return f"{message} {translate('computer.cli.result.blockingDialog.manual')}"
 
 
 def format_human_result(

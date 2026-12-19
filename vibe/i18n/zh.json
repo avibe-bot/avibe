@@ -1348,7 +1348,13 @@
           "degraded": "降级（{reason}）",
           "partial": "部分可用"
         },
-        "blockingDialog": "阻塞弹窗：{owner}（{kind}）。请在 Mac 上手动处理，再重新观察原窗口。",
+        "blockingDialog": {
+          "privacy": "macOS 隐私权限弹窗正挡住这个窗口。",
+          "credential": "macOS 的密码输入弹窗正挡住这个窗口。",
+          "app": "{owner} 的弹窗正挡住这个窗口。",
+          "unknown": "有弹窗正挡住这个窗口。",
+          "manual": "请告知用户在这台 Mac 上手动处理，然后重新观察原窗口。"
+        },
         "elementTokens": "元素 token：",
         "apps": "应用：",
         "windows": "窗口：",

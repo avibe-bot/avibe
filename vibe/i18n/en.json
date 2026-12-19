@@ -1348,7 +1348,13 @@
           "degraded": "degraded ({reason})",
           "partial": "partial"
         },
-        "blockingDialog": "Blocking dialog: {owner} ({kind}). Handle it on your Mac, then observe the original window again.",
+        "blockingDialog": {
+          "privacy": "A macOS privacy dialog is blocking this window.",
+          "credential": "A password prompt from macOS is blocking this window.",
+          "app": "A dialog from {owner} is blocking this window.",
+          "unknown": "A dialog is blocking this window.",
+          "manual": "Ask the user to handle it on this Mac, then observe the original window again."
+        },
         "elementTokens": "Element tokens:",
         "apps": "Apps:",
         "windows": "Windows:",
