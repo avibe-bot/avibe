@@ -256,7 +256,7 @@ function OptionRow({ option, many, on, rewrite, rewritable }: { option: Option; 
               <p className="rounded-lg border border-mint/40 bg-surface px-3 py-2 text-scope-row leading-relaxed text-foreground shadow-elevation-0">
                 {rewrite.text}
                 {rewrite.added && <span className="rounded-sm bg-mint/16 text-foreground">{rewrite.added}</span>}
-                <span className="ml-px inline-block h-4 w-px translate-y-0.5 animate-pulse bg-mint" />
+                <span className="ml-px inline-block h-4 w-px translate-y-0.5 bg-mint" />
               </p>
               <span className="flex items-center gap-3 text-scope-meta text-muted">
                 你加了一句
@@ -300,8 +300,8 @@ function OwnWords({ speaking, value }: { speaking?: boolean; value?: { own: stri
           {value?.voice && (
             <span className="flex items-center gap-1">
               <span className="flex items-end gap-px">
-                {[2, 4, 3, 5, 2, 4].map((h, i) => (
-                  <span key={i} className="w-0.5 rounded-full bg-mint" style={{ height: h * 2 }} />
+                {['h-1', 'h-2', 'h-1.5', 'h-2.5', 'h-1', 'h-2'].map((height, i) => (
+                  <span key={i} className={clsx('w-0.5 rounded-full bg-mint', height)} />
                 ))}
               </span>
               {value.voice}
