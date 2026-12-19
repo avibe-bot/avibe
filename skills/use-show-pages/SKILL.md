@@ -66,8 +66,8 @@ the declaration does not publish a page or install/start its Runtime.
 
 These rules apply only to this Session's Show Page workspace and Avibe history.
 Auto-checkpointed; do not version manually. Files over 10 MiB and build outputs
-(dist/, node_modules/, ...) are not versioned in new restore points; older
-restore points restore what they recorded. Linear local history trims to 500
+(dist/, node_modules/, ...) are not saved in new checkpoints; older checkpoints
+restore what they recorded. Linear local history trims to 500
 checkpoints or ~200 MiB (keeping >=5) and may change commit IDs; remotes or
 non-linear history skip trimming. Restore via Git: if an ID is missing, recheck
 log by time/message and confirm a match—never silently substitute. Explain
@@ -77,8 +77,8 @@ over 10 MiB, so Avibe never saved it; your current copy is untouched.").
 
 Run `vibe show status` first (read-only; never inits a repo) for `path`
 (`<show-workspace>`), `history.mode`, `history.checkpointing_active`,
-`history.git_dir`. If inactive, do not assume new edits save or manage history;
-existing history stays readable/restorable.
+`history.git_dir`. If inactive, do not assume new edits are saved, and do not
+manage history yourself; existing history stays readable/restorable.
 
 When `history.mode` is `managed`:
 - Confirm `git -C <show-workspace> rev-parse --absolute-git-dir` equals
@@ -86,7 +86,7 @@ When `history.mode` is `managed`:
 - Inspect: `git -C <show-workspace> status / log / diff / show`.
 - Restore: `git -C <show-workspace> restore --source=<ref> -- <path>` (forward
   checkpoint when active). Restore only the paths the user named; a file over
-  10 MiB may come back as an older, smaller version. Never move HEAD, switch
+  10 MiB may come back as an older version. Never move HEAD, switch
   branches, rewrite history, gc, or commit.
 - Remotes, push, or publish need user authorization.
 
