@@ -654,6 +654,7 @@ class OpenAIChatAdapter(ProviderAdapter):
                 gateway=self._gateway,
                 translate=translate,
                 successful_wires=request.successful_wires,
+                on_upload=request.on_upload,
             )
             try:
                 async for event in driver:

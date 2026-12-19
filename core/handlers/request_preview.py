@@ -31,7 +31,11 @@ from vibe.authorization import (
 
 def preview_caller(context: AuthorizationContext | None = None) -> dict[str, Any]:
     """Carry the invocation's explicit Web or ambient CLI authority, never the target Session's."""
-    authority = require_instance_role(context, "owner")
+    return ipc_caller(context, 'owner')
+
+
+def ipc_caller(context: AuthorizationContext | None, minimum: str) -> dict[str, Any]:
+    authority = require_instance_role(context, minimum)
     if not authority.is_remote:
         return {"kind": "local"}
     metadata = metadata_with_resource_user_context({}, authority)
@@ -39,18 +43,22 @@ def preview_caller(context: AuthorizationContext | None = None) -> dict[str, Any
 
 
 def require_preview_owner(caller: object) -> AuthorizationContext:
+    return require_ipc_role(caller, 'owner')
+
+
+def require_ipc_role(caller: object, minimum: str) -> AuthorizationContext:
     """Recheck mandatory provenance across IPC. Missing/invalid remote provenance never means local."""
     if caller == {"kind": "local"}:
         # The existing host-local Owner path, behind owner-private control IPC.
-        return require_instance_role(instance_owner_context(), "owner")
+        return require_instance_role(instance_owner_context(), minimum)
     if not isinstance(caller, dict) or set(caller) != {"kind", RESOURCE_USER_CONTEXT_METADATA_KEY}:
-        raise InstanceAuthorizationError("owner")
+        raise InstanceAuthorizationError(minimum)
     if caller.get("kind") != "remote" or not isinstance(caller.get(RESOURCE_USER_CONTEXT_METADATA_KEY), dict):
-        raise InstanceAuthorizationError("owner")
+        raise InstanceAuthorizationError(minimum)
     authority = resource_user_context_from_metadata(caller)
     if authority is None:
-        raise InstanceAuthorizationError("owner")
-    return require_instance_role(authority, "owner")
+        raise InstanceAuthorizationError(minimum)
+    return require_instance_role(authority, minimum)
 
 
 def build_preview_request(controller: Any, context: Any) -> AgentRequest:
