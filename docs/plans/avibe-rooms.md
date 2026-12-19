@@ -4,7 +4,9 @@ An Owner's question and optional answer stay on a Bot card without a fork, secon
 
 ## Contract
 
-All `/api/rooms` methods require an explicit Owner. Both `enabled` and `rooms.enabled` in `experimental.session-whiteboard` must be literal true to post or send. Every available visible Bot then offers `reply` from its next Turn; otherwise only an IM binding enables it. A running Turn keeps its tools. Actual sends always recheck the live binding.
+All `/api/rooms` methods and `room.message` delivery require an explicit Owner. Remote access requires the Owner's own login (Owner role, `owner` access source and a subject), not a delegated Owner role. Local Owner access is unchanged.
+
+Both `enabled` and `rooms.enabled` in `experimental.session-whiteboard` must be literal true to post or send. Every available visible Bot then offers `reply` from its next Turn; otherwise only an IM binding enables it. A running Turn keeps its tools. Actual sends always recheck the live binding.
 
 - `GET /capability?session_id=…`: `room_available` with `bot` or `reason`.
 - `POST /{id}/messages` with `{text, bot?}`: existing `<session_id>.<message_id>` in that Bot Session, 1–256 native-id characters. Bind `routing.bot_handles` as a singleton on first use. Text only, 30,000 characters each way. Returns `room` (`avibe::channel::<id>`) and opaque `message_id`. At 200 open rooms per Bot a new one gets 409 `room_limit`.

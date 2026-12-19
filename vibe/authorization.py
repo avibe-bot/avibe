@@ -433,6 +433,15 @@ def require_instance_role(
     return resolved
 
 
+def require_room_owner(context: AuthorizationContext | Mapping[str, Any] | None) -> None:
+    """Rooms speak for the Owner, not a delegated administrator or an ambient caller."""
+    if context is None:
+        raise InstanceAuthorizationError("owner")
+    owner = require_instance_role(context, "owner")
+    if owner.is_remote and (owner.instance_access_source != "owner" or not _optional_string(owner.subject)):
+        raise InstanceAuthorizationError("owner")
+
+
 def require_instance_read(context: AuthorizationContext) -> None:
     if not context.can_read_instance:
         raise InstanceAuthorizationError("viewer")
@@ -461,7 +470,10 @@ def can_receive_workbench_event(
     """Return whether an SSE subscriber may receive a workbench event."""
 
     try:
-        require_instance_role(context, required_workbench_event_role(event_type))
+        if event_type == "room.message":
+            require_room_owner(context)
+        else:
+            require_instance_role(context, required_workbench_event_role(event_type))
     except InstanceAuthorizationError:
         return False
     return True

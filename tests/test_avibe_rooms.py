@@ -1,5 +1,6 @@
 """Card rooms share real Delivery, IM send claims and the Bot prompt cache."""
 
+from dataclasses import replace
 import hashlib
 import json
 import time
@@ -36,9 +37,11 @@ from tests.agent_core.fakes import assistant
 from tests.test_im_bot_delivery import accept_start, app, store  # noqa: F401
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.test_vibey_bot_reply import _Harness, _as_agent, _turn, bind, bot, engine, published, session  # noqa: F401
-from vibe import api, internal_client
+from tests.ui_server_test_helpers import csrf_headers
+from vibe import api, internal_client, ui_server
 from vibe.authorization import (
-    InstanceAuthorizationError, instance_owner_context, invocation_authority, required_workbench_event_role,
+    INSTANCE_ACCESS_SOURCES, AuthorizationContext, InstanceAuthorizationError, can_receive_workbench_event,
+    instance_owner_context, invocation_authority, required_workbench_event_role,
 )
 
 OWNER = instance_owner_context()
@@ -64,7 +67,11 @@ def ask(db, rid, text="why?", **kwargs):
     return room_request(db, OWNER, "post", params={}, room_id=rid, body={"text": text}, **kwargs)
 
 
-def test_only_explicit_owner_can_use_card_routes(management_http, monkeypatch):
+@pytest.mark.parametrize(("role", "source", "status"), [
+    ("member", None, 403), ("viewer", None, 403), (None, None, 401), ("owner", "owner", 200), ("owner", "local", 200),
+    *(("owner", source, 403) for source in sorted(INSTANCE_ACCESS_SOURCES - {"owner"})),
+])
+def test_only_explicit_owner_can_use_card_routes(management_http, monkeypatch, role, source, status):
     with BotService() as bots:
         bots.ensure_main_bot()
     db = api.SettingsStore.get_instance()._service.engine
@@ -75,19 +82,43 @@ def test_only_explicit_owner_can_use_card_routes(management_http, monkeypatch):
     path = f"/api/rooms/{rid}"
     routes = [("GET", f"/api/rooms/capability?session_id={SID}"), ("POST", path + "/messages"),
               ("GET", path + "/messages"), ("GET", "/api/rooms/summary"), ("DELETE", path)]
-    for role, status in [("member", 403), ("viewer", 403), (None, 401), ("owner", 200)]:
-        request = management_http(role, authenticated=bool(role))
-        for method, url in routes:
-            payload = {"text": "question"} if role == "owner" else {"text": "fake", "role": "owner"}
-            response = request(method, url, payload=payload if method == "POST" else None)
-            assert response.status_code == status, (url, response.get_json())
-    dispatch.assert_awaited_once()
-    assert set(dispatch.await_args.args[0]) == {"session_id", "user_message_id"}
+    if source == "local":
+        client = ui_server.app.test_client()
+        headers = csrf_headers(client, "http://127.0.0.1")
+
+        def request(method, url, *, payload=None):
+            return client.request(method, url, json=payload, headers=headers, base_url="http://127.0.0.1")
+    else:
+        request = management_http(role, authenticated=bool(role), access_source=source)
+    payload = {"text": "question", "role": "owner"}
+    if role == "owner":
+        for key in ("instance_access_source", "vibe_instance_access_source"):
+            invalid = request("POST", path + "/messages", payload={**payload, key: "owner"})
+            assert invalid.status_code == (400 if status == 200 else 403)
+    for method, url in routes:
+        response = request(method, url, payload=payload if method == "POST" else None)
+        assert response.status_code == status, (method, url, response.get_json())
+    if status == 200:
+        dispatch.assert_awaited_once()
+        assert set(dispatch.await_args.args[0]) == {"session_id", "user_message_id"}
+    else:
+        dispatch.assert_not_awaited()
+
+
+def test_room_event_and_handler_require_direct_owner(store):
+    direct = AuthorizationContext(instance_role="owner", is_remote=True, instance_access_source="owner", subject="alice")
     assert required_workbench_event_role("room.message") == "owner"
+    assert can_receive_workbench_event(OWNER, "room.message")
+    for source in INSTANCE_ACCESS_SOURCES:
+        context = replace(direct, instance_access_source=source)
+        assert can_receive_workbench_event(context, "room.message") == (source == "owner")
+        assert can_receive_workbench_event(context, "future.management.event")
     with invocation_authority(OWNER):
-        for action in ("summary", "messages", "post", "close", "capability"):
-            with pytest.raises(InstanceAuthorizationError):
-                room_request(db, None, action, params={}, room_id=rid)
+        for context in (None, replace(direct, subject=None), replace(direct, subject=" "), replace(direct, instance_role="member")):
+            assert not can_receive_workbench_event(context, "room.message")
+            for action in ("summary", "messages", "post", "close", "capability"):
+                with pytest.raises(InstanceAuthorizationError):
+                    room_request(store._service.engine, context, action, params={})
 
 
 def test_card_capability_creation_and_settings_isolation(store):

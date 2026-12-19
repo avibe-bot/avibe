@@ -16,7 +16,7 @@ from storage.agent_session_rows import reserve_write_lock, visible_bot_session_a
 from storage.models import messages, scope_settings
 from storage.rooms_setting import live_room_glob, rooms_enabled
 from storage.settings_service import SETTINGS_VERSION, make_scope_id, room_handles, upsert_scope
-from vibe.authorization import InstanceAuthorizationError, require_instance_role
+from vibe.authorization import require_room_owner
 
 _OPEN_ROOM_LIMIT = 200
 
@@ -48,9 +48,7 @@ def _card(conn: Connection, room_id: str) -> str:
 def room_request(engine: Engine, user_context: Any, action: str, *, room_id: str = "", params: dict,
                  body: Any = None, display_name: str | None = None) -> dict:
     """No ambient authority, including when invoked outside an HTTP request."""
-    if user_context is None:
-        raise InstanceAuthorizationError("owner")
-    require_instance_role(user_context, "owner")
+    require_room_owner(user_context)
     with engine.begin() as conn:
         if action in {"post", "close"}:
             reserve_write_lock(conn)

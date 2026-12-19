@@ -57,7 +57,7 @@ def management_http(tmp_path, monkeypatch):
     monkeypatch.setattr(internal_client, "reconcile_agent_backends", reconciled)
     monkeypatch.setattr(ui_server, "_ensure_remote_access_monitoring", lambda *args: None)
 
-    def connect(role="member", *, organization_role="member", authenticated=True):
+    def connect(role="member", *, organization_role="member", authenticated=True, access_source=None):
         client = ui_server.app.test_client()
         if authenticated:
             client.set_cookie(
@@ -67,7 +67,7 @@ def management_http(tmp_path, monkeypatch):
                     f"{role}@example.com",
                     role,
                     role=role,
-                    access_source="owner" if role == "owner" else "organization_group",
+                    access_source=access_source if access_source is not None else ("owner" if role == "owner" else "organization_group"),
                     organization_id="org-1",
                     organization_member_id=f"membership-{role}",
                     organization_role=organization_role,
