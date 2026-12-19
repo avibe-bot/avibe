@@ -54,20 +54,23 @@ def _questions(conn, session_id, room, after):
                         .outerjoin(session_turns, session_turns.c.id == d.turn_id)
                         .where(d.dedupe_key >= key[:-1] + after, d.dedupe_key < key[:-2] + ";")
                         .order_by(d.dedupe_key).limit(_INBOUND + 1)).mappings().all()
-    items, ended, truncated = [], set(), len(rows) > _INBOUND
+    items, ended, positions = [], set(), {}
     for row in rows[:_INBOUND]:
-        if row["session_id"] != session_id or row["state"] == "retired":
+        if row["session_id"] != session_id:
             continue
-        payload = deliveries.execution_delivery_payload(conn, dict(row))
         mid = row["dedupe_key"].removeprefix(key[:-1])
-        if not (item := _question_member(payload, room, mid)):
-            truncated = True
+        payload = deliveries.execution_delivery_payload(conn, dict(row))
+        item = _question_member(payload, room, mid)
+        # A Session-matched, room-prefixed key is a scan position even when there is
+        # no displayable body. Only the verified origin can supply a nonzero floor.
+        positions[mid] = item["floor"] if item else 0
+        if not item or row["state"] == "retired":
             continue
         items.append(item)
         if row["turn_state"] == "terminal":
             ended.add(mid)
     stop = rows[-1]["dedupe_key"].removeprefix(key[:-1]) if len(rows) > _INBOUND else None
-    return items, ended, truncated, stop
+    return items, ended, positions, stop
 
 
 def _responses(conn, session_id, room, floor):
@@ -111,15 +114,15 @@ def _project(conn, room, session_id, cursor=None):
     after, sep, tail = (cursor or "").partition(":")
     if cursor is not None and not re.fullmatch(r"rmsg_[0-9]{19}_[0-9]{1,18}_[a-f0-9]{32}", after):
         raise Refused("invalid_cursor")
-    items, ended, truncated, stop = _questions(conn, session_id, room, after)
-    if after and (not items or items[0]["id"] != after):
+    items, ended, positions, stop = _questions(conn, session_id, room, after)
+    if after and after not in positions:
         if not _sent_here(conn, session_id, room, after):
             raise Refused("invalid_cursor")
         floor = int(after.split("_")[2])
-    elif items:
-        floor = items[0]["floor"]
+    elif positions:
+        floor = next(iter(positions.values()))
     else:
-        return [], [], 0, truncated, None
+        return [], [], 0, False, None
     if sep:
         seq = tail.partition(":")[0]
         if not re.fullmatch(r"[0-9]{1,18}", seq) or cursor != _cursor(room, after, int(seq)) or int(seq) < floor:
@@ -146,12 +149,15 @@ def _project(conn, room, session_id, cursor=None):
                 if question := pending.pop(mid, None):
                     question["state"] = "answered"
                     waits.append((now - _instant(mid)).total_seconds())
-    last = items[-1]["id"] if items else after
-    # If both limits hit, do not advance past replies fenced off by the next inbound.
+    # Advance through filtered Deliveries too, but not beyond the reply scan.
+    covered = (mid for mid, pos in positions.items() if more is None or pos < more)
+    last = max(items[-1]["id"] if items else after, max(covered, default=after))
     continuation = _cursor(room, last, more) if more else None
-    if stop and items:
-        continuation = last
-    return items, waits, 0 if continuation else len(ended.intersection(pending)), truncated or bool(more), continuation
+    if stop and last > after:
+        # Restart at the inclusive floor: replies beyond the Delivery fence may
+        # already be in this response window. The id excludes anything emitted.
+        continuation = _cursor(room, last, positions[last]) if last in positions else last
+    return items, waits, 0 if continuation else len(ended.intersection(pending)), bool(continuation), continuation
 
 
 def thread(conn: Connection, room: str, session_id: str, params: dict) -> dict:

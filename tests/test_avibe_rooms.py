@@ -396,6 +396,40 @@ def test_offer_skips_closed_history_and_creation_limits_live_rooms(engine, bot):
     ask(engine, extra)
 
 
+@pytest.mark.parametrize(("count", "middle", "pages"), [
+    (200, False, 2), (399, False, 3), (450, False, 3), (450, True, 3),
+])
+async def test_room_cursor_crosses_retired_deliveries(app, store, published, count, middle, pages):
+    db = store._service.engine
+    flag(db)
+    rid, other = card(db), card(db)
+    if middle:
+        first = ask(db, rid, "first")
+        await wake(app, first)
+        turn, _, _ = accept_start(app.session_turns)
+    for i in range(count):
+        delivery = ask(db, rid)["dispatch"]["user_message_id"]
+        with db.begin() as conn:
+            assert deliveries.retire_not_written(conn, SID, delivery, reason="canceled")
+        if middle and i == 275:
+            assert (await reply(db, first["room"], "earlier reply", turn=turn))["ok"]
+    ask(db, rid, "last")
+    ask(db, other, "another card")
+    seen, params = [], {}
+    for page in range(1, pages + 1):
+        result = room_request(db, OWNER, "messages", room_id=rid, params=params)
+        seen.extend(m["text"] for m in result["messages"])
+        token = result["next_after"]
+        assert result["truncated"] == result["has_more"] == bool(token) == (page < pages)
+        if token:
+            assert token != params.get("after")
+            params = {"after": token}
+            for foreign in (token, token.partition(":")[0]):
+                with pytest.raises(Refused, match="invalid_cursor"):
+                    room_request(db, OWNER, "messages", room_id=other, params={"after": foreign})
+    assert seen == (["first", "earlier reply", "last"] if middle else ["last"])
+
+
 async def test_projection_cost_on_5000_session_rows(app, store, published):
     db = store._service.engine
     flag(db)
