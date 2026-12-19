@@ -300,6 +300,9 @@ def extract_driver_source(manifest: dict, archive_path: Path, destination: Path)
     cargo_manifest = source_root / "libs" / "cua-driver" / "rust" / "Cargo.toml"
     if extracted_files == 0 or not cargo_manifest.is_file():
         raise ValueError("Cua Driver source archive is missing the pinned Rust workspace")
+    # Git may find an enclosing checkout when TMPDIR points into one. In
+    # that case git apply can silently skip every path outside its prefix.
+    run_source_git(source_root, "init", "--quiet", "--template=")
     return source_root
 
 
@@ -312,16 +315,18 @@ def run(command: list[str], *, merge_stderr: bool = True, encoding: str | None =
     )
 
 
+def run_source_git(source_root: Path, *arguments: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(source_root), *arguments],
+        check=True,
+        env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    )
+
+
 def apply_driver_patch(manifest: dict, source_root: Path) -> Path:
     patch = ROOT / "cua-driver" / manifest["driver"]["patch"]["file"]
-    subprocess.run(
-        ["git", "-C", str(source_root), "apply", "--check", str(patch)],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(source_root), "apply", str(patch)],
-        check=True,
-    )
+    run_source_git(source_root, "apply", "--check", str(patch))
+    run_source_git(source_root, "apply", str(patch))
     return patch
 
 

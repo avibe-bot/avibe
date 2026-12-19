@@ -689,7 +689,10 @@ def test_restored_windows_helper_reuses_verified_and_fails_closed(
     desktop_release.driver_provenance(target, output, provenance_path)
 
 
-def test_source_extraction_is_scoped_to_the_driver_subtree(tmp_path: Path) -> None:
+def test_source_extraction_and_patch_are_isolated_from_the_parent_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     archive = tmp_path / "source.tar.gz"
     root = "cua-fixture"
     with tarfile.open(archive, "w:gz") as output:
@@ -722,6 +725,22 @@ def test_source_extraction_is_scoped_to_the_driver_subtree(tmp_path: Path) -> No
         extracted / "libs/cua-driver/rust/Cargo.toml"
     ).read_text() == "[workspace]\n"
     assert not (extracted / "owner-data.txt").exists()
+    assert (extracted / ".git").is_dir()
+
+    patch = tmp_path / "cua-driver" / "fixture.patch"
+    patch.parent.mkdir()
+    patch.write_text(
+        "--- a/libs/cua-driver/rust/src/lib.rs\n"
+        "+++ b/libs/cua-driver/rust/src/lib.rs\n"
+        "@@ -1 +1 @@\n"
+        "-pub fn fixture() {}\n"
+        "+pub fn patched() {}\n"
+    )
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
+    apply_patch = _SCRIPT["apply_driver_patch"]
+    monkeypatch.setitem(apply_patch.__globals__, "ROOT", tmp_path)
+    apply_patch({"driver": {"patch": {"file": patch.name}}}, extracted)
+    assert (extracted / "libs/cua-driver/rust/src/lib.rs").read_text() == "pub fn patched() {}\n"
 
 
 def test_source_extraction_rejects_non_regular_driver_members(tmp_path: Path) -> None:
