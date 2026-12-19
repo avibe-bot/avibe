@@ -676,7 +676,7 @@ def _workflow_value(expression, fields, names=None):
 def test_only_serialized_notes_job_can_create_a_draft():
     notes = _job("release_ai.yml", "release")
     lock = notes["concurrency"]
-    assert not lock["cancel-in-progress"] and lock["queue"] == "max"
+    assert not lock["cancel-in-progress"]
     for tag in ("v3.2.14", "v3.2.15"):
         for ref, input_tag in ((tag, ""), ("master", tag)):
             assert _workflow_value(lock["group"].split("${{", 1)[1], {

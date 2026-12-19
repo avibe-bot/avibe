@@ -649,7 +649,6 @@ jobs:
     concurrency:
       group: avibe-gh-release-${{ github.event.inputs.tag || github.ref_name }}
       cancel-in-progress: false
-      queue: max
     # GitHub holds this job without a runner while RC assets build. Stable
     # release notes use publish.yml's assets; their Stage 1 build is skipped.
     if: >-
