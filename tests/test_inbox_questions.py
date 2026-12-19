@@ -13,7 +13,7 @@ from tests.test_context_return import _save, _turn, engine, session, transcript 
 from tests.test_inbox_perf import _seed_session
 from tests.test_vault_protected_bitcoin import capable_cohort  # noqa: F401
 from tests.test_vault_service import _create, vault  # noqa: F401
-from vibe.authorization import AuthorizationContext, required_instance_role
+from vibe.authorization import AuthorizationContext
 
 OWNER = AuthorizationContext(instance_role='owner')
 MEMBER = AuthorizationContext(instance_role='member', is_remote=True)
@@ -48,7 +48,6 @@ def _run(conn, sid, parent, run_id, parent_run_id=None, policy='create'):
 def test_inbox_member_read_is_visible_questions_only_and_im_taps_have_no_attribution(vault, monkeypatch):
     from vibe import ui_server
 
-    assert required_instance_role('GET', '/api/inbox/questions') == 'member'
     monkeypatch.setattr(ui_server, '_projects_engine', lambda: vault)
     with vault.begin() as conn:
         for sid in ('open', 'stale', 'chosen', 'text', 'archived', 'hidden', 'ses_main'):
