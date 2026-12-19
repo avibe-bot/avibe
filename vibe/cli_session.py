@@ -269,7 +269,7 @@ def _session_reset(args, invocation: _ServiceInvocation):
         if not result["ok"]:
             code = result["code"]
             raise cli.TaskCliError(
-                t(f"error.conversationReset.{code}", language), code=code,
+                t(f"error.conversationReset.{code}", "en"), code=code,
                 details={"session_id": session_id, "controller_status_code": receipt["status_code"]},
             )
         return cli._cli_payload(

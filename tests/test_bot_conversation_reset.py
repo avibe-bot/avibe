@@ -717,11 +717,20 @@ async def test_cli_reset_recovers_a_repeatedly_rejected_bot(engine, session, tmp
             session_id=bot_id, is_remote=True, resource_user_context=_snapshot("owner"),
         ).to_env().items():
             monkeypatch.setenv(key, value)
+        controller.config.language = "zh"
+        non_bot_args = cli.build_parser().parse_args(["session", "reset", "--session-id", session, "--yes"])
+        assert await asyncio.to_thread(cli.cmd_session_reset, non_bot_args) == 1
+        non_bot = json.loads(capsys.readouterr().err)
+        from vibe.i18n import t
+
+        assert non_bot["code"] == "session_reset_not_bot"
+        assert non_bot["error"] == t("error.conversationReset.session_reset_not_bot", "en")
         assert await asyncio.to_thread(cli.cmd_session_reset, args) == 0
         receipt = json.loads(capsys.readouterr().out)
     assert receipt["ok"] and receipt["session_id"] == bot_id
     assert [*bot.rows("user"), *bot.rows("result")] == history
-    assert any(row["id"] == receipt["message_id"] for row in bot.rows("notify"))
+    assert any(row["id"] == receipt["message_id"] and row["content_text"] == "已重置对话"
+               for row in bot.rows("notify"))
     assert context_view(await bot.context_rows()).messages == ()
     await bot.agent.handle_message(bot.request("new input"))
     with engine.connect() as conn:
