@@ -550,8 +550,6 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
         "desktop_mode_disabled",
         "desktop_scene_unavailable",
         "desktop_protected_surface",
-        "system_consent_required",
-        "desktop_secure_input",
         "desktop_browser_page_unverified",
         "desktop_drag_unsupported",
         "desktop_target_changed",
@@ -574,8 +572,7 @@ def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> 
         assert code in windows_driver
         assert code in _COMPUTER_ERROR_I18N_KEYS
 
-    for code in ("desktop_mode_disabled", "desktop_scene_unavailable", "desktop_protected_surface",
-                 "system_consent_required", "desktop_secure_input", "desktop_drag_unsupported"):
+    for code in ("desktop_mode_disabled", "desktop_scene_unavailable", "desktop_drag_unsupported"):
         assert f"`{code}`" in skill
     assert macos_codes.isdisjoint(windows_codes)
     assert "desktop_unavailable" not in macos_driver

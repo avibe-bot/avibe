@@ -284,10 +284,10 @@ index f79faf9..2242146 100644
  extern "C" {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..cf7c32c
+index 0000000..e1c1ca8
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,695 @@
 +//! Attribution for desktop input. This module creates no input events.
 +
 +use crate::windows::WindowBounds;
@@ -334,8 +334,6 @@ index 0000000..cf7c32c
 +    TargetChanged,
 +    TargetUnverified,
 +    ProtectedSurface,
-+    SystemConsentRequired,
-+    SecureInput,
 +    BrowserPageUnverified,
 +    DesktopDragUnsupported,
 +}
@@ -349,8 +347,6 @@ index 0000000..cf7c32c
 +            Self::TargetChanged => "desktop_target_changed",
 +            Self::TargetUnverified => "desktop_target_unverified",
 +            Self::ProtectedSurface => "desktop_protected_surface",
-+            Self::SystemConsentRequired => "system_consent_required",
-+            Self::SecureInput => "desktop_secure_input",
 +            Self::BrowserPageUnverified => "desktop_browser_page_unverified",
 +            Self::DesktopDragUnsupported => "desktop_drag_unsupported",
 +        }
@@ -482,29 +478,12 @@ index 0000000..cf7c32c
 +        })
 +}
 +
-+/// System dialogs can block input or expose private content even without
-+/// becoming the OS frontmost app. Use the identity from the same scene.
-+pub(super) fn check_desktop_blockers(windows: &[Window]) -> Result<(), Refusal> {
-+    if windows
-+        .iter()
-+        .any(|w| system_consent_surface(w.bundle_id.as_deref(), &w.app_name))
-+    {
-+        return Err(Refusal::SystemConsentRequired);
-+    }
-+    if windows
-+        .iter()
-+        .any(|w| credential_surface(w.bundle_id.as_deref(), &w.app_name))
-+    {
-+        return Err(Refusal::ProtectedSurface);
-+    }
-+    Ok(())
-+}
-+
++/// Capture blanks system, credential, Avibe and Settings surfaces so their
++/// private content never reaches the screenshot sent to the model. Input
++/// attribution no longer blocks these surfaces.
 +pub(super) fn check_owner(bundle: Option<&str>, owner: &str) -> Result<(), Refusal> {
-+    if system_consent_surface(bundle, owner) {
-+        return Err(Refusal::SystemConsentRequired);
-+    }
-+    if credential_surface(bundle, owner)
++    if system_consent_surface(bundle, owner)
++        || credential_surface(bundle, owner)
 +        || bundle.is_some_and(|id| {
 +            let id = id.to_ascii_lowercase();
 +            id == "bot.avibe.desktop"
@@ -594,7 +573,7 @@ index 0000000..cf7c32c
 +    }
 +
 +    #[test]
-+    fn protected_owners_cannot_be_used_as_desktop_targets() {
++    fn capture_masks_protected_and_unproven_owners() {
 +        for name in [
 +            "SecurityAgent",
 +            "authorizationhost",
@@ -612,7 +591,7 @@ index 0000000..cf7c32c
 +                Some("com.apple.UserNotificationCenter"),
 +                "Notification Center"
 +            ),
-+            Err(Refusal::SystemConsentRequired)
++            Err(Refusal::ProtectedSurface)
 +        );
 +        assert_eq!(check_owner(None, "Unknown"), Err(Refusal::TargetUnverified));
 +        assert_eq!(check_owner(Some("com.apple.Keynote"), "Keynote"), Ok(()));
@@ -747,18 +726,6 @@ index 0000000..cf7c32c
 +    }
 +}
 +
-+#[link(name = "Carbon", kind = "framework")]
-+extern "C" {
-+    fn IsSecureEventInputEnabled() -> bool;
-+}
-+
-+pub(super) fn check_secure_input() -> Result<(), Refusal> {
-+    if unsafe { IsSecureEventInputEnabled() } {
-+        return Err(Refusal::SecureInput);
-+    }
-+    Ok(())
-+}
-+
 +pub(super) fn check_input_surface(
 +    window: &Window,
 +    point: Option<(f64, f64)>,
@@ -772,10 +739,7 @@ index 0000000..cf7c32c
 +        Some((x, y)) => unsafe {
 +            crate::ax::bindings::system_element_at_screen_position(x, y).map(OwnedElement)
 +        },
-+        None => {
-+            check_secure_input()?;
-+            focus_element(window.pid)
-+        }
++        None => focus_element(window.pid),
 +    };
 +    let Some(element) = element else {
 +        return Err(if browser {
@@ -1021,10 +985,10 @@ index 0000000..cf7c32c
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..8c5ccde
+index 0000000..f5eab88
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-@@ -0,0 +1,759 @@
+@@ -0,0 +1,726 @@
 +//! Mac desktop operations for the managed Avibe driver. The packaged tool
 +//! policy, not this registry, decides whether a caller can reach these tools.
 +
@@ -1036,7 +1000,7 @@ index 0000000..8c5ccde
 +use cua_driver_core::tool::{Tool, ToolDef};
 +use serde::Deserialize;
 +use serde_json::{json, Value};
-+use std::collections::{BTreeSet, HashMap};
++use std::collections::HashMap;
 +use std::fs::{File, OpenOptions};
 +use std::io::{Read, Write};
 +use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1147,7 +1111,6 @@ index 0000000..8c5ccde
 +struct Frame {
 +    id: String,
 +    scene: Scene,
-+    window_ids: BTreeSet<u32>,
 +    policy: DesktopPolicy,
 +    expires: Instant,
 +}
@@ -1216,9 +1179,6 @@ index 0000000..8c5ccde
 +        if DesktopPolicy::read(policy_path).ok().as_ref() != Some(&policy) {
 +            return refusal(Refusal::DesktopDisabled);
 +        }
-+        if let Err(reason) = admission::check_secure_input() {
-+            return refusal(reason);
-+        }
 +        let id = uuid::Uuid::new_v4().to_string();
 +        let expires = Instant::now() + FRAME_LIFETIME;
 +        let focus = captured
@@ -1246,7 +1206,6 @@ index 0000000..8c5ccde
 +            Frame {
 +                id,
 +                scene: captured.scene,
-+                window_ids: captured.window_ids,
 +                policy,
 +                expires,
 +            },
@@ -1324,8 +1283,6 @@ index 0000000..8c5ccde
 +        }
 +        Refusal::TargetUnverified => "The driver could not verify the desktop input target.",
 +        Refusal::ProtectedSurface => "Avibe cannot act on this protected window or page.",
-+        Refusal::SystemConsentRequired => "Handle this system permission prompt on the Mac.",
-+        Refusal::SecureInput => "Avibe does not send desktop input while secure typing is active.",
 +        Refusal::BrowserPageUnverified => {
 +            "The driver could not link the target to the current browser page."
 +        }
@@ -1342,9 +1299,6 @@ index 0000000..8c5ccde
 +    if seen.displays != live.displays {
 +        return Err(Refusal::TargetChanged);
 +    }
-+    // Consent and credential dialogs can be active while the application's
-+    // apparent focus remains unchanged. Use bundle IDs and owner names.
-+    admission::check_desktop_blockers(&live.windows)?;
 +    if points.is_empty() {
 +        return Ok(vec![admission::same_target(
 +            seen.focused(),
@@ -1373,26 +1327,11 @@ index 0000000..8c5ccde
 +        return Err(Refusal::TargetChanged);
 +    }
 +    let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
-+    let targets = checked_targets(scene, &live, points)?;
-+    for (index, target) in targets.iter().enumerate() {
-+        if !frame.window_ids.contains(&target.window_id) {
-+            admission::check_owner(target.bundle_id.as_deref(), &target.app_name)?;
-+            return Err(Refusal::TargetUnverified);
-+        }
-+        admission::check_input_surface(
-+            target,
-+            points.get(index).copied(),
-+            &policy.protected_local_ports,
-+            &policy.protected_origins,
-+        )?;
-+    }
-+    // The AX read can race a desktop change. Recheck WindowServer and the
-+    // secure keyboard state at the tail of attribution, next to dispatch.
++    checked_targets(scene, &live, points)?;
++    // Recheck WindowServer immediately before dispatch; a live read can race
++    // the capture's layout.
 +    let latest = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    checked_targets(scene, &latest, points)?;
-+    // A password field can receive a submit/cancel click too. Avoid any
-+    // desktop dispatch while the system's secure-input state is active.
-+    admission::check_secure_input()?;
 +    if DesktopPolicy::read(policy_path)? != *policy {
 +        return Err(Refusal::TargetChanged);
 +    }
@@ -1653,16 +1592,9 @@ index 0000000..8c5ccde
 +    }
 +
 +    #[test]
-+    fn credential_panel_blocks_keyboard_even_without_taking_workspace_focus() {
++    fn keyboard_target_follows_the_observed_focus() {
 +        let seen = scene();
 +        let mut live = seen.clone();
-+        live.windows
-+            .insert(0, window(7, 70, 8, "SecurityAgent", 100.0));
-+        assert_eq!(
-+            checked_targets(&seen, &live, &[]),
-+            Err(Refusal::ProtectedSurface)
-+        );
-+        live.windows.remove(0);
 +        live.focus = Some((2, 20));
 +        assert_eq!(
 +            checked_targets(&seen, &live, &[]),
@@ -1768,7 +1700,6 @@ index 0000000..8c5ccde
 +            Frame {
 +                id: "frame-a".into(),
 +                scene: scene(),
-+                window_ids: [10, 20].into_iter().collect(),
 +                policy: DesktopPolicy {
 +                    enabled: true,
 +                    revision: "test".into(),
@@ -1786,10 +1717,10 @@ index 0000000..8c5ccde
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..0e523ba
+index 0000000..83291a6
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_frame.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,297 @@
 +//! A display capture and its independently validated WindowServer evidence.
 +
 +use super::desktop_admission::{self as admission, Display, Refusal, Window};
@@ -1902,7 +1833,6 @@ index 0000000..0e523ba
 +    scene: &Scene,
 +    mut browser_document: impl FnMut(&Window) -> Result<String, Refusal>,
 +) -> Result<BTreeMap<u32, Option<String>>, Refusal> {
-+    admission::check_desktop_blockers(&scene.windows)?;
 +    Ok(scene
 +        .windows
 +        .iter()
@@ -1943,7 +1873,6 @@ index 0000000..0e523ba
 +    if !crate::permissions::status::screen_recording_granted() {
 +        return Err(Refusal::DesktopSceneUnavailable);
 +    }
-+    admission::check_secure_input()?;
 +    let scene = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let eligible = capture_eligible_windows(&scene, local_ports, protected_origins)?;
 +    let content = SCShareableContent::get().map_err(|_| Refusal::DesktopSceneUnavailable)?;
@@ -1973,7 +1902,6 @@ index 0000000..0e523ba
 +    // Use an inclusion filter, not a complete display minus a snapshot of
 +    // known protected windows. A newly appearing window was never admitted.
 +    for record in &scene.displays {
-+        admission::check_secure_input()?;
 +        let display = displays
 +            .iter()
 +            .find(|candidate| candidate.display_id() == record.id)
@@ -1998,10 +1926,8 @@ index 0000000..0e523ba
 +                .map_err(|_| Refusal::DesktopSceneUnavailable)?,
 +        );
 +    }
-+    admission::check_secure_input()?;
 +    let current = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let still_eligible = capture_eligible_windows(&current, local_ports, protected_origins)?;
-+    admission::check_secure_input()?;
 +    if current != scene || eligible != still_eligible {
 +        return Err(Refusal::TargetChanged);
 +    }
@@ -2071,30 +1997,24 @@ index 0000000..0e523ba
 +    }
 +
 +    #[test]
-+    fn desktop_capture_refuses_system_or_credential_windows_by_bundle_even_without_focus() {
-+        for (bundle, refusal) in [
-+            (
-+                "com.apple.coreservices.uiagent",
-+                Refusal::SystemConsentRequired,
-+            ),
-+            (
-+                "com.apple.LocalAuthentication.UIAgent",
-+                Refusal::ProtectedSurface,
-+            ),
-+            ("com.apple.Passwords", Refusal::ProtectedSurface),
-+            ("com.apple.keychainaccess", Refusal::ProtectedSurface),
++    fn desktop_capture_masks_system_and_credential_windows_by_bundle() {
++        for bundle in [
++            "com.apple.coreservices.uiagent",
++            "com.apple.LocalAuthentication.UIAgent",
++            "com.apple.Passwords",
++            "com.apple.keychainaccess",
 +        ] {
 +            let scene = Scene {
 +                displays: vec![],
 +                windows: vec![window(1, Some("com.apple.Safari")), window(2, Some(bundle))],
 +                focus: Some((1, 1)),
 +            };
-+            assert_eq!(
-+                capture_selection(&scene, |_| panic!(
-+                    "do not inspect a browser during this refusal"
-+                )),
-+                Err(refusal),
-+            );
++            let selection = capture_selection(&scene, |browser| {
++                assert_eq!(browser.window_id, 1);
++                Ok("https://fixture.example/".into())
++            })
++            .unwrap();
++            assert_eq!(selection.keys().copied().collect::<Vec<_>>(), [1]);
 +        }
 +    }
 +}

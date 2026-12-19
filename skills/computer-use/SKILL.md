@@ -118,11 +118,11 @@ The CLI equivalents are `vibe computer observe desktop --json` and
 
 - `desktop_mode_disabled`: ask the instance owner to enable the switch.
 - `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS permissions.
-- `desktop_protected_surface`, `system_consent_required`, or `desktop_secure_input`:
-  leave the protected surface to the user, including passwords, macOS permission
-  prompts, and Vault approvals.
 - `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
   points are in one authorized window.
+
+System permission prompts, password fields, and Vault approvals are the user's
+to answer.
 
 ## SDK cheat-sheet
 
