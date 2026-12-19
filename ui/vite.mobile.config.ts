@@ -12,12 +12,22 @@ const notices = bundleNotices({
   uiRoot: fileURLToPath(new URL('.', import.meta.url)),
 });
 
+const mobileUiInputExclusions = {
+  postcssPlugin: 'avibe-mobile-ui-input-exclusions',
+  Once(root: { source?: { input?: { file?: string } }; prepend: (node: { name: string; params: string }) => void }) {
+    const file = root.source?.input?.file?.replaceAll('\\', '/') ?? '';
+    if (!file.endsWith('/src/index.css')) return;
+    root.prepend({ name: 'source', params: 'not "../design"' });
+    root.prepend({ name: 'source', params: 'not "../**/*.test.*"' });
+  },
+};
+
 export default defineConfig(({ mode }) => ({
   base: './',
   publicDir: false,
   plugins: [react(), notices.vite],
   // postcss.config.js's plugin, then the recorder of what each stylesheet inlined.
-  css: { postcss: { plugins: [tailwindcss(), notices.postcss] } },
+  css: { postcss: { plugins: [mobileUiInputExclusions, tailwindcss(), notices.postcss] } },
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

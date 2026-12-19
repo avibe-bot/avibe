@@ -286,7 +286,7 @@ def test_worker_invokes_only_the_assigned_methods_on_the_prebuilt_spec(tmp_path,
     spec = shards.runfile(tmp_path, TARGET)
     monkeypatch.setenv('SIMULATOR_ID', 'pinned-device')
     calls = []
-    monkeypatch.setattr(native, 'run_logged', lambda cmd, env, log: calls.append((cmd, log)))
+    monkeypatch.setattr(shards.native, 'run_logged', lambda cmd, env, log: calls.append((cmd, log)))
     shards.run_methods(tmp_path, TARGET, {'runfile': spec}, sorted(METHODS), tmp_path / 'real.xcresult', tmp_path / 'driver.log', tmp_path)
     assert calls == [(['xcodebuild', '-xctestrun', str(tmp_path / spec), '-destination', 'platform=iOS Simulator,id=pinned-device',
                        '-parallel-testing-enabled', 'NO', '-resultBundlePath', str(tmp_path / 'real.xcresult'),

@@ -30,7 +30,7 @@ from ios.scripts import method_gate as gate
 from ios.scripts import method_gate_plan as gate_plan
 from ios.scripts import pr_xctest_shards as transport
 from ios.scripts import show_home_fixture
-from scripts import ci_native_pr_tests as native
+from ios.scripts import xctest_support as native
 
 OPTIONAL_PR_WORKFLOW_PATH = '.github/workflows/ios-optional-pr.yml'
 OPTIONAL_FIXTURE_MODE = 'optional-pr-fixture'

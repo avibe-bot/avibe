@@ -17,7 +17,7 @@ import sys
 import time
 
 from ios.scripts.xctest_stall_retry import record_rerun, stalled_failures
-from scripts import ci_native_pr_tests as native
+from ios.scripts import xctest_support as native
 
 PRODUCTS = 'AvibeDerivedData/Build/Products'
 SCHEDULE_VECTORS = Path('tests/fixtures/system_schedule_contract_vectors.json')
