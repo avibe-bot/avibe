@@ -58,6 +58,7 @@ async def test_link_write_is_ordered_before_checkpoint_and_waiter_observes_exhau
             agent_backend="claude", workdir=str(tmp_path),
         )
     paths.get_show_page_dir(session_id).mkdir(parents=True)
+    (paths.get_show_page_dir(session_id) / "page.txt").write_text("content\n", encoding="utf-8")
     service = ShowGitCheckpointService(ResolvedGit(path=tmp_path / "git", source="system"))
     ordered, publications, observed_links = [], [], []
     entered, release = threading.Event(), threading.Event()

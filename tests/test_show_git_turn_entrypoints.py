@@ -279,7 +279,9 @@ def test_all_turn_entrypoints_reach_checkpoint_subscriber(monkeypatch, tmp_path)
         else None
     )
     for context in contexts.values():
-        paths.get_show_page_dir(context.platform_specific["agent_session_id"]).mkdir(parents=True)
+        workspace = paths.get_show_page_dir(context.platform_specific["agent_session_id"])
+        workspace.mkdir(parents=True)
+        (workspace / "page.txt").write_text("content\n", encoding="utf-8")
 
     scheduled = ScheduledTaskService(
         controller=controller,
