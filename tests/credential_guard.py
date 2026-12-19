@@ -13,6 +13,10 @@ import pytest
 
 _AVAULT_NAMES = {"avault", "avault.exe"}
 _which = shutil.which
+# Tests can simulate another platform by patching os.name or sys.platform.
+# The audit hook still observes launches on the actual host.
+_HostPath = type(Path())
+_IS_MACOS = sys.platform == "darwin"
 _FILE_STORE_BINARIES = (
     "AVIBE_TEST_AVAULT_SYSTEM_SECRET_BINARY",
     "AVIBE_TEST_AVAULT_GENERATE_BINARY",
@@ -83,7 +87,7 @@ class Guard:
         def test_candidates(configured_path=None, *, path_env=None, target=None):
             return [
                 path for path in candidates(configured_path, path_env=path_env, target=target)
-                if self._is_test_candidate(Path(path))
+                if self._is_test_candidate(_HostPath(path))
             ]
 
         avault._passive_search_dirs = test_search_dirs
@@ -114,7 +118,7 @@ class Guard:
         sys.addaudithook(audit)
 
     def _is_ambient_home(self, home: str | bytes | None) -> bool:
-        return home is not None and Path(os.fsdecode(home)).resolve() in self.ambient_homes
+        return home is not None and _HostPath(os.fsdecode(home)).resolve() in self.ambient_homes
 
     def _blocked_executable(self, executable, argv, cwd, env) -> Path | None:
         # Windows' subprocess audit event can supply a command line in place of argv.
@@ -123,12 +127,13 @@ class Guard:
             head = argv.lstrip()
             executable = head[1:].partition('"')[0] if head.startswith('"') else head.partition(" ")[0]
         command = os.fsdecode(executable or (argv[0] if argv else ""))
-        name = Path(command).name.lower()
-        directory = Path(os.fsdecode(cwd or os.curdir))
-        resolved = (directory / command).resolve() if command != Path(command).name else None
-        names = {name, resolved.name.lower()} if resolved else {name}
-        if sys.platform == "darwin" and "security" in names:
-            return None if self.allow_system_credentials else Path(command)
+        command_path = _HostPath(command)
+        name = command_path.name
+        directory = _HostPath(os.fsdecode(cwd or os.curdir))
+        resolved = (directory / command_path).resolve() if command != name else None
+        names = {name.lower(), resolved.name.lower()} if resolved else {name.lower()}
+        if _IS_MACOS and "security" in names:
+            return None if self.allow_system_credentials else command_path
         if not names & _AVAULT_NAMES:
             return None
         if isinstance(argv, str):
@@ -138,7 +143,7 @@ class Guard:
             path = _which(command, path=path_env)
             if path is None:
                 return None  # The OS will also fail to find the command.
-            resolved = Path(path).resolve()
+            resolved = _HostPath(path).resolve()
         words = [os.fsdecode(word) for word in argv[1:]]
         launch_env = os.environ if env is None else env
         store = launch_env.get("AVAULT_HOME", launch_env.get("HOME"))
