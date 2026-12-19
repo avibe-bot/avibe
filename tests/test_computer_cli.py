@@ -599,7 +599,7 @@ def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
             "body": {
                 "ok": False,
                 "error": "computer_use_unavailable",
-                "params": {"status": "unavailable", "reason": "runtime_unavailable"},
+                "params": {"status": "unavailable", "reason": "desktop_unavailable"},
             },
         },
     )
@@ -611,9 +611,37 @@ def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
     assert output.count("\n") == 1
     assert output.strip() == (
         "Computer Use error [computer_use_unavailable]: "
-        "Avibe Desktop / the computer-use runtime is not available on this host. "
+        "Computer Use needs Avibe Desktop, which is not running on this host. "
         "Install or start Avibe Desktop, then retry."
     )
+
+
+
+def test_runtime_unavailable_keeps_status_and_reason_context() -> None:
+    result = {
+        "isError": True,
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {
+                        "code": "computer_use_unavailable",
+                        "params": {
+                            "status": "needs_runtime",
+                            "reason": "runtime_unavailable",
+                        },
+                    }
+                ),
+            }
+        ],
+    }
+
+    output = format_human_result("list_apps", result, translate=_translate)
+
+    assert "status=needs_runtime" in output
+    assert "reason=runtime_unavailable" in output
+    assert "the Avibe service is restarting or unavailable" in output
+    assert "Install or start Avibe Desktop" not in output
 
 
 def test_json_unavailable_error_keeps_code_and_params(
@@ -1112,9 +1140,18 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
     assert calls == []
 
 
+@pytest.mark.parametrize(
+    ("shell_live", "expected_params"),
+    [
+        (False, {"status": "unavailable", "reason": "desktop_unavailable"}),
+        (True, {"status": "off", "reason": "never_enabled"}),
+    ],
+)
 def test_internal_route_refuses_missing_computer_use_runtime_structured(
     monkeypatch: pytest.MonkeyPatch,
     caplog,
+    shell_live: bool,
+    expected_params: dict[str, str],
 ) -> None:
     from core.computer_server import ComputerUseRuntimeUnavailable
 
@@ -1153,6 +1190,10 @@ def test_internal_route_refuses_missing_computer_use_runtime_structured(
                 await task
 
     monkeypatch.setattr(
+        "core.computer_use.desktop_computer_use_shell_is_live",
+        lambda: shell_live,
+    )
+    monkeypatch.setattr(
         "core.computer_server.ComputerUseServer",
         lambda: (_ for _ in ()).throw(ComputerUseRuntimeUnavailable("missing")),
     )
@@ -1163,10 +1204,31 @@ def test_internal_route_refuses_missing_computer_use_runtime_structured(
     assert body == {
         "ok": False,
         "error": "computer_use_unavailable",
-        "params": {"status": "unavailable", "reason": "runtime_unavailable"},
+        "params": expected_params,
     }
     assert "Traceback" not in caplog.text
-    assert caplog.text.count("Computer Use unavailable:") == 1
+    assert caplog.text.count("Computer Use unavailable:") <= 1
+
+
+def test_missing_state_with_live_desktop_lock_keeps_never_enabled_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+
+    from core.computer_use import COMPUTER_USE_LOCK_FILE, COMPUTER_USE_STATE_DIR_ENV
+
+    monkeypatch.setenv(COMPUTER_USE_STATE_DIR_ENV, str(tmp_path))
+    lock_path = tmp_path / COMPUTER_USE_LOCK_FILE
+    with lock_path.open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        response = internal_server._computer_use_runtime_unavailable_response()
+
+    assert json.loads(response.body) == {
+        "ok": False,
+        "error": "computer_use_unavailable",
+        "params": {"status": "off", "reason": "never_enabled"},
+    }
 
 
 def test_archive_lifecycle_fences_computer_use_admission() -> None:

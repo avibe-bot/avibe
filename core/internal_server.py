@@ -63,20 +63,26 @@ _COMPUTER_USE_RUNTIME_LOG_INTERVAL = 60.0
 _last_computer_use_runtime_log = 0.0
 
 
-def _computer_use_runtime_unavailable_response(*, dispatched: bool = False) -> JSONResponse:
+def _computer_use_runtime_unavailable_response(*, include_dispatched: bool = False) -> JSONResponse:
+    from core.computer_use import desktop_computer_use_shell_is_live
+
     global _last_computer_use_runtime_log
+    if desktop_computer_use_shell_is_live():
+        status, reason = "off", "never_enabled"
+        log_message = "Computer Use unavailable: Desktop is live but Computer Use has never been enabled"
+    else:
+        status, reason = "unavailable", "desktop_unavailable"
+        log_message = "Computer Use unavailable: Avibe Desktop is not running on this host"
     now = time.monotonic()
     if now - _last_computer_use_runtime_log >= _COMPUTER_USE_RUNTIME_LOG_INTERVAL:
         _last_computer_use_runtime_log = now
-        logger.info(
-            "Computer Use unavailable: Avibe Desktop / the computer-use runtime is not available on this host"
-        )
+        logger.info(log_message)
     content: dict[str, Any] = {
         "ok": False,
         "error": "computer_use_unavailable",
-        "params": {"status": "unavailable", "reason": "runtime_unavailable"},
+        "params": {"status": status, "reason": reason},
     }
-    if dispatched:
+    if include_dispatched:
         content["dispatched"] = False
     return JSONResponse(status_code=503, content=content)
 
@@ -1259,7 +1265,7 @@ def create_app(
             try:
                 computer_server = ComputerUseServer()
             except ComputerUseRuntimeUnavailable:
-                return _computer_use_runtime_unavailable_response(dispatched=True)
+                return _computer_use_runtime_unavailable_response(include_dispatched=True)
             except Exception:
                 logger.exception("Computer Use server initialization failed")
                 return JSONResponse(

@@ -187,7 +187,8 @@ on Windows asks to turn Computer Use on instead of granting permissions.
 ## Agent CLI and Skill
 
 Agents use Computer Use through the Controller-owned CLI and the built-in
-on-demand `computer-use` Skill:
+on-demand `computer-use` Skill. The Skill is advertised only while Avibe
+Desktop is running:
 
 ```text
 vibe computer observe session

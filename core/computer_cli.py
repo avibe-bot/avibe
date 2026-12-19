@@ -279,6 +279,7 @@ _COMPUTER_REASON_I18N_KEYS = {
     "accessibility": "computer.cli.reason.accessibility",
     "screen_recording": "computer.cli.reason.screenRecording",
     "runtime_unavailable": "computer.cli.reason.runtimeUnavailable",
+    "desktop_unavailable": "computer.cli.reason.desktopUnavailable",
     "runtime_too_old": "computer.cli.reason.runtimeTooOld",
     "state_unwritable": "computer.cli.reason.stateUnwritable",
     "assets_invalid": "computer.cli.reason.assetsInvalid",
@@ -338,7 +339,7 @@ def translate_computer_error(
                 else "computer.cli.reason.unknown"
             ),
         )
-        if reason_code == "runtime_unavailable":
+        if reason_code == "desktop_unavailable":
             return translate(reason_key)
         return translate(
             key,

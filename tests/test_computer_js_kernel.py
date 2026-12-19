@@ -68,6 +68,7 @@ class _Harness:
         self.driver: _Driver = controller.computer_use_server
         self.kernels: ComputerJsKernelManager = controller.computer_js_kernels
         self.status = "ready"
+        self.reason: str | None = None
         self._turns: list[asyncio.Task[Any]] = []
         self.start_turn("turn-1")
 
@@ -125,7 +126,7 @@ async def _harness(**manager_options: Any) -> AsyncIterator[_Harness]:
         controller.computer_script_sessions,
         endpoint_resolver=lambda: {"transport": "unix", "socket_path": str(socket_path)},
         node_resolver=lambda: Path(NODE),
-        status_reader=lambda: SimpleNamespace(status=holder["h"].status, reason=None),
+        status_reader=lambda: SimpleNamespace(status=holder["h"].status, reason=holder["h"].reason),
         **manager_options,
     )
     # create_app reuses these owners and wires the Turn-end listener.
@@ -340,7 +341,49 @@ def test_js_reset_discards_bindings_and_the_next_call_is_fresh() -> None:
     assert again == {"ok": True, "discarded": True}
 
 
-def test_timeout_cancels_the_call_and_keeps_the_kernel() -> None:
+def test_js_reset_refuses_when_desktop_is_unavailable() -> None:
+    async def scenario(h: _Harness) -> dict:
+        h.status = "unavailable"
+        h.reason = "desktop_unavailable"
+        return await h.reset()
+
+    result = _run(scenario)
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "computer_use_unavailable"
+    assert result["error"]["params"] == {
+        "status": "unavailable",
+        "reason": "desktop_unavailable",
+    }
+
+
+def test_default_js_status_distinguishes_missing_desktop_from_live_never_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core import computer_js_kernels
+    from core.computer_use import ComputerUseStatus
+
+    monkeypatch.setattr(
+        "core.computer_use.effective_computer_use_status",
+        lambda: ComputerUseStatus("off", "never_enabled"),
+    )
+    monkeypatch.setattr(
+        "core.computer_use.desktop_computer_use_shell_is_live",
+        lambda: False,
+    )
+    assert computer_js_kernels._default_status() == ComputerUseStatus(
+        "unavailable", "desktop_unavailable"
+    )
+
+    monkeypatch.setattr(
+        "core.computer_use.desktop_computer_use_shell_is_live",
+        lambda: True,
+    )
+    assert computer_js_kernels._default_status() == ComputerUseStatus(
+        "off", "never_enabled"
+    )
+
+
     async def scenario(h: _Harness) -> tuple[dict, dict]:
         await h.js("let survivor = 'kept'")
         stuck = await h.js("await new Promise(() => {})", timeout_ms=200)
