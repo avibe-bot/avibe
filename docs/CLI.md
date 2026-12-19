@@ -26,6 +26,11 @@ and one output rule.
   Session from `AVIBE_SESSION_ID`, as the [Session-owned lists](#session-owned-lists)
   do. Outside an Avibe Agent shell there is no default, and the command fails
   with `missing_caller_session`.
+- **Creating a Show Page.** Run `vibe show new --title 'Family budget'` from an
+  Avibe Agent shell to create a private Show Page in its own background Session.
+  It uses the calling Session's Agent, working directory, and project without
+  starting an Agent turn. Edit the returned `path` and pass the returned
+  `session_id` to later `vibe show` commands for that page.
 - **Naming anything else.** Agent names, run, task, watch, and Vault secret
   ids, and a queued message id are positional:
   `vibe session queue remove <message-id> --session-id <id>`.

@@ -2264,6 +2264,7 @@ def _show_examples_text() -> str:
 
         Examples:
           vibe show path
+          vibe show new --title 'Family budget'
           vibe show update --visibility public
           vibe show annotate --on --mode screenshot
         """
@@ -14452,6 +14453,12 @@ def cmd_show_list(args):
     return _impl(args)
 
 
+def cmd_show_new(args):
+    from vibe.cli_show import cmd_show_new as _impl
+
+    return _impl(args)
+
+
 def cmd_show_path(args):
     from vibe.cli_show import cmd_show_path as _impl
 
@@ -17624,6 +17631,7 @@ def build_parser():
         help="Create, inspect, and publish session Show Pages",
         description=(
             "Manage the one visual Show Page attached to an Agent Session. "
+            "Use `new` to create an independent Show Page in its own session. "
             "Use it when an agent needs a web page for diagrams, reports, dashboards, or visual explanations."
         ),
         epilog=_show_examples_text(),
@@ -17634,7 +17642,7 @@ def build_parser():
     show_parser.set_defaults(show_help_parser=show_parser)
     show_subparsers = show_parser.add_subparsers(
         dest="show_command",
-        metavar="{list,path,status,update,mark,reply,marks,unmark,event,annotate}",
+        metavar="{list,new,path,status,update,mark,reply,marks,unmark,event,annotate}",
     )
     show_subparsers.required = False
 
@@ -17802,6 +17810,15 @@ def build_parser():
         help="Maximum number of write batches to run in this pass.",
     )
     _add_json_flag(data_slim_parser)
+
+    show_new_parser = show_subparsers.add_parser(
+        "new",
+        help="Create an independent Show Page in its own session.",
+        description="Create a private Show Page in a new background session from an Avibe Agent shell.",
+        error_help_command="vibe show new --help",
+    )
+    show_new_parser.add_argument("--title", required=True, help="Name of the new Show Page.")
+    _add_json_noop(show_new_parser)
 
     show_path_parser = show_subparsers.add_parser(
         "path",
@@ -18782,6 +18799,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("show", "path"): "viewer",
     ("show", "status"): "viewer",
     ("show", "marks"): "viewer",
+    ("show", "new"): "member",
     ("show", "update"): "member",
     ("show", "mark"): "member",
     ("show", "unmark"): "member",

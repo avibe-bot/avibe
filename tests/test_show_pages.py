@@ -3,7 +3,9 @@ import vibe.runtime
 
 import json
 import os
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -117,7 +119,7 @@ def test_show_without_subcommand_prints_help(capsys):
     captured = capsys.readouterr()
     assert "Manage the one visual Show Page attached to an Agent Session." in captured.out
     assert "usage: vibe show [-h]" in captured.out
-    assert "{list,path,status,update,mark,reply,marks,unmark,event,annotate} ..." in " ".join(captured.out.split())
+    assert "{list,new,path,status,update,mark,reply,marks,unmark,event,annotate} ..." in " ".join(captured.out.split())
     assert "  vibe show path\n" in captured.out
     assert "Accept: text/markdown" in captured.out
 
@@ -133,6 +135,123 @@ def test_show_path_help_uses_explicit_session_id(capsys):
     assert "Run: vibe show path --session-id sesk8m4q2p7x" in captured.out
     assert "`vibe show update --session-id sesk8m4q2p7x --visibility public`" in captured.out
     assert "Run: vibe show path\n" not in captured.out
+
+
+def _seed_show_creator(tmp_path, *, scoped):
+    from core.services import sessions
+    from core.vibe_agents import VibeAgentStore
+    from storage.importer import ensure_sqlite_state
+
+    ensure_sqlite_state()
+    agents = VibeAgentStore()
+    try:
+        agent = agents.create(name="show-author", backend="codex")
+    finally:
+        agents.close()
+    workdir = tmp_path / "author"
+    workdir.mkdir()
+    reservation = {
+        "agent_name": agent.name,
+        "agent_backend": agent.backend,
+        "agent_id": agent.id,
+        "session_anchor": "show-author",
+        "workdir": str(workdir),
+        "visibility": "foreground",
+    }
+    if scoped:
+        return sessions.reserve_agent_session(scope_key="avibe::project::proj_show", **reservation)
+    return sessions.reserve_standalone_agent_session(**reservation)
+
+
+@pytest.fixture
+def show_new_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "avibe"))
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    monkeypatch.setattr(vibe.runtime, "read_status", lambda: {})
+    paths.ensure_data_dirs()
+    _save_config()
+    return tmp_path
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["standalone", "project"])
+def test_show_new_reserves_an_independent_background_page(monkeypatch, show_new_home, capsys, scoped):
+    from core.scheduled_tasks import resolve_session_id_target
+    from core.services import sessions
+    from sqlalchemy import func, select
+    from storage.db import sqlite_engine_scope
+    from storage.models import agent_runs, session_turns
+
+    creator_id = _seed_show_creator(show_new_home, scoped=scoped)
+    monkeypatch.setenv("AVIBE_SESSION_ID", creator_id)
+    assert cli.cmd_show(cli.build_parser().parse_args(["show", "path"])) == 0
+    original = json.loads(capsys.readouterr().out)
+    original_index = (Path(original["path"]) / "index.html").read_bytes()
+    creator = resolve_session_id_target(creator_id)
+    assert bool(creator.scope_id) == scoped
+
+    args = cli.build_parser().parse_args(["show", "new", "--title", " Café Budget "])
+    assert cli.cmd_show(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    host_id = payload["session_id"]
+    assert host_id != creator_id
+    assert payload["title"] == "Café Budget"
+    assert payload["visibility"] == "private"
+    assert payload["active_url"] == f"https://alex.avibe.bot/show/{host_id}/"
+    assert Path(payload["path"]) == paths.get_show_page_dir(host_id)
+    assert (Path(payload["path"]) / "index.html").is_file()
+    assert any(f"--session-id {host_id}" in action for action in payload["next_actions"])
+    assert payload["share_id"] != original["share_id"]
+    assert (Path(original["path"]) / "index.html").read_bytes() == original_index
+
+    host = resolve_session_id_target(host_id)
+    assert (host.agent_id, host.workdir, host.scope_id) == (creator.agent_id, creator.workdir, creator.scope_id)
+    assert host.metadata["show_host"] == {"created_by": creator_id}
+    assert host.visibility == "background"
+    assert host.native_session_id == ""
+    with sqlite_engine_scope(paths.get_sqlite_state_path(), read_only=True) as engine, engine.connect() as conn:
+        session = sessions.get_session(conn, host_id)
+        assert session["title"] == payload["title"]
+        assert conn.scalar(select(func.count()).select_from(agent_runs)) == 0
+        assert conn.scalar(select(func.count()).select_from(session_turns)) == 0
+
+
+def test_show_new_requires_a_title_and_caller(show_new_home, capsys):
+    parser = cli.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["show", "new"])
+    assert "--title" in capsys.readouterr().err
+
+    assert cli.cmd_show(parser.parse_args(["show", "new", "--title", " "])) == 1
+    assert json.loads(capsys.readouterr().err)["code"] == "invalid_arguments"
+    assert cli.cmd_show(parser.parse_args(["show", "new", "--title", "Budget"])) == 1
+    assert json.loads(capsys.readouterr().err)["code"] == "missing_caller_session"
+
+
+def test_show_new_releases_reservation_if_scaffolding_fails(monkeypatch, show_new_home, capsys):
+    from core.scheduled_tasks import resolve_session_id_target
+    from core.show_pages import show_page_dir
+
+    creator_id = _seed_show_creator(show_new_home, scoped=False)
+    monkeypatch.setenv("AVIBE_SESSION_ID", creator_id)
+    failed_ids = []
+
+    def fail_scaffolding(session_id):
+        failed_ids.append(session_id)
+        show_page_dir(session_id).mkdir()
+        raise OSError("write failed")
+
+    monkeypatch.setattr("core.show_pages.ensure_show_page_dir", fail_scaffolding)
+    args = cli.build_parser().parse_args(["show", "new", "--title", "Budget"])
+    assert cli.cmd_show(args) == 1
+    assert json.loads(capsys.readouterr().err)["error"] == "write failed"
+    (failed_id,) = failed_ids
+    with pytest.raises(ValueError, match="session id not found"):
+        resolve_session_id_target(failed_id)
+    assert not show_page_dir(failed_id).exists()
+    with closing(ShowPageStore(read_only=True)) as store:
+        assert store.get(failed_id) is None
+    assert resolve_session_id_target(creator_id).workdir == str(show_new_home / "author")
 
 
 def test_runtime_prepare_cli_reports_warning_only_failure(monkeypatch, capsys):

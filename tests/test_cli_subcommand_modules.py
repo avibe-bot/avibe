@@ -40,6 +40,7 @@ EXTRACTED_COMMANDS: dict[str, tuple[str, ...]] = {
     "vibe.cli_show": (
         "cmd_show",
         "cmd_show_list",
+        "cmd_show_new",
         "cmd_show_path",
         "cmd_show_status",
         "cmd_show_update",

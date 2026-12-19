@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import sys
 from typing import TYPE_CHECKING, Mapping
 from uuid import uuid4
@@ -161,26 +162,115 @@ def cmd_show_list(args):
         store.close()
 
 
+def _show_workspace_result(page, page_dir: Path, *, title: str | None = None) -> dict:
+    from vibe import cli
+    from core.show_runtime import ShowRuntimeContext
+
+    cli._prewarm_show_page_session_best_effort(page.session_id, context=ShowRuntimeContext.PRIVATE.value)
+    payload = _show_page_result(
+        page,
+        message=f"Show Page workspace is ready at {page_dir}.",
+        extra={"title": title} if title is not None else None,
+        include_annotation_guidance=True,
+    )
+    if title is not None:
+        payload["next_actions"].insert(
+            0, f"Use --session-id {page.session_id} in later vibe show commands for this page.",
+        )
+    return payload
+
+
+def cmd_show_new(args):
+    from core.scheduled_tasks import resolve_session_id_target
+    from core.services import sessions as sessions_service
+    from core.show_pages import ensure_show_page_dir, show_page_dir
+    from storage.db import sqlite_engine_scope
+    from vibe import cli
+    from vibe.cli_agent import _reserve_cli_session
+
+    help_command = "vibe show new --help"
+    reserved_session_id = None
+    try:
+        title = _read_cli_text_argument(
+            value=args.title, file_path=None, field_name="--title", help_command=help_command,
+        )
+        caller = cli.caller_context_from_env()
+        if caller is None:
+            raise cli.TaskCliError(
+                "Run vibe show new from an Avibe Agent shell.",
+                code="missing_caller_session",
+                help_command=help_command,
+            )
+        cli._ensure_cli_sqlite_state()
+        target = cli._require_cli_turn_authority(caller.session_id, help_command=help_command)
+        if not target.session_id:
+            raise cli.TaskCliError(
+                "The caller session could not be found.",
+                code="session_not_found",
+                help_command=help_command,
+            )
+        source = resolve_session_id_target(target.session_id, read_only=True)
+        agent = cli._resolve_agent_for_target(
+            agent_name=None, session_id=source.session_id, session_key="", help_command=help_command,
+        )
+        if agent is None:
+            raise cli.TaskCliError(
+                "The caller session has no assigned Agent.",
+                code="missing_agent",
+                help_command=help_command,
+            )
+        authorization = cli.caller_resource_user_context(caller)
+        session_id = _reserve_cli_session(
+            agent=agent,
+            scope_key=source.scope_id if source.session_key.scope_type == "project" else None,
+            workdir=source.workdir,
+            visibility="background",
+            metadata={"show_host": {"created_by": source.session_id}},
+            authorization_context=authorization,
+        )
+        reserved_session_id = session_id
+        with sqlite_engine_scope(cli.paths.get_sqlite_state_path()) as engine:
+            with engine.begin() as conn:
+                sessions_service.update_session(
+                    conn, session_id, title=title, title_source="agent", authorization_context=authorization,
+                )
+
+        # Write the scaffold before publishing a page row, so a filesystem
+        # failure leaves only a reservation to release.
+        page_dir = ensure_show_page_dir(session_id)
+        store = _load_show_page_store()
+        try:
+            page, _ = store.ensure_active(session_id, user_context=authorization)
+            reserved_session_id = None
+        finally:
+            store.close()
+        cli._print_json(_show_workspace_result(page, page_dir, title=title))
+        return 0
+    except Exception as exc:
+        if reserved_session_id and cli._release_cli_session_reservation(
+            reserved_session_id, reason="Show Page creation failed",
+        ):
+            workspace = show_page_dir(reserved_session_id)
+            try:
+                shutil.rmtree(workspace)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                cli.logger.exception("Could not remove the incomplete Show Page workspace %s", workspace)
+        _print_show_page_error(exc)
+        return 1
+
+
 def cmd_show_path(args):
     from vibe import cli
     from core.show_pages import ensure_show_page_dir
-    from core.show_runtime import ShowRuntimeContext
 
     store = _load_show_page_store()
     try:
         session_id = cli._resolve_caller_session_id(args, help_command="vibe show path --help")
         page = store.ensure(session_id)
         page_dir = ensure_show_page_dir(session_id)
-        cli._prewarm_show_page_session_best_effort(
-            session_id,
-            context=ShowRuntimeContext.PRIVATE.value,
-        )
-        payload = _show_page_result(
-            page,
-            message=f"Show Page workspace is ready at {page_dir}.",
-            include_annotation_guidance=True,
-        )
-        cli._print_json(payload)
+        cli._print_json(_show_workspace_result(page, page_dir))
         return 0
     except Exception as exc:
         _print_show_page_error(exc)
@@ -1011,6 +1101,8 @@ def cmd_show(args):
         return 0
     if args.show_command == "list":
         return cli.cmd_show_list(args)
+    if args.show_command == "new":
+        return cli.cmd_show_new(args)
     if args.show_command == "path":
         return cli.cmd_show_path(args)
     if args.show_command == "status":
