@@ -133,7 +133,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 @pytest.mark.parametrize("case,digest", [
     ("web", "ec1625a062fc175e203033ceaddc53a85a13ceaf96f725f7dbb386caeb87455f"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "1260bf306c8836b4abe5b23ab1d4ea1331ca8004ef8dddc62219d0eaf7039c11"),
+    ("main", "3de656372f911be7332d07cf9ae7c3c13238734a4d3aa19021aa6229dad8ad20"),
     ("truncated", "6ffc96a81c71c16f27eb99215f40d017e37e5578985861df671b06d268c2b7d0"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):

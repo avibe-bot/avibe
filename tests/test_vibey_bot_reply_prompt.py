@@ -29,7 +29,7 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
 def test_bot_room_rule_wording():
     # Approved UTF-8 wording, without a trailing newline.
     assert sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest() == (
-        "ed395922b132a906ebbf23ab4c452304e07824ccdff1d5c912ff37a4cef5590c"
+        "7065e47b0d2ca6939b7afaeba5b8e92d2a1c6a6020df7cfd924023da42314624"
     )
 
 
@@ -37,7 +37,7 @@ def test_bot_room_rule_wording():
 def test_non_bot_prompt_has_no_room_guidance(builtin_agent):
     system = prompt.system_prompt(("read", "bash"), "", builtin_agent=builtin_agent, rg=True)
     assert "[Harness: IM" not in system
-    assert "`role=admin`" not in system
+    assert prompt.BOT_REPLY_RULE not in system
     assert "`role=` says who is speaking" not in system
 
 
