@@ -5742,6 +5742,132 @@ final class HealthSyncTests: XCTestCase {
         XCTAssertEqual(sent.count, 4)
     }
 
+    // MARK: Secure-connection retry notice policy
+
+    @MainActor
+    func testForegroundSecureConnectionRetriesNeverRaiseNoticeAndStillRetry() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.client.claims = []
+        fixture.reader.holdQueries = true
+        defer {
+            fixture.reader.holdQueries = false
+            fixture.reader.releaseQuery()
+        }
+        fixture.client.manifestErrors = [
+            HealthSyncError.http(503, "secure_connection_required", 1),
+            HealthSyncError.code("secure_connection_required"),
+        ]
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: Color(uiColor: .systemGroupedBackground)
+            .modifier(HealthConsentHost(health: fixture.coordinator)))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        let resuming = Task { await fixture.coordinator.resume(foreground: true) }
+        try await eventually { fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count == 1 }
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+
+        // Foreground retry timer fires automatically (~5 s, past the 1 s retry floor) without raising any alert.
+        try await eventually(timeout: .seconds(10)) {
+            fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count == 2
+        }
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+
+        // Upload retries failing with secure_connection_required also stay silent and keep the entry queued.
+        fixture.reader.holdQueries = false
+        fixture.reader.releaseQuery()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
+        await fixture.uploader.fail(upload, HealthSyncError.code("secure_connection_required"))
+        await resuming.value
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
+
+        fixture.reader.holdQueries = true
+        let second = Task { await fixture.coordinator.resume(foreground: true) }
+        try await eventually { fixture.uploader.uploads.filter { $0.id == upload.id }.count >= 2 }
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+        await fixture.uploader.fail(
+            try XCTUnwrap(fixture.uploader.uploads.last { $0.id == upload.id }),
+            HealthSyncError.code("secure_connection_required")
+        )
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+
+        // A later success completes queued work and leaves notice nil.
+        fixture.uploader.autoAcknowledge = true
+        fixture.reader.holdQueries = false
+        fixture.reader.releaseQuery()
+        await fixture.coordinator.resume(foreground: true)
+        await second.value
+        try await eventually { (try? HealthDeviceStore(directory: fixture.directory).state.uploads.isEmpty) == true }
+        XCTAssertGreaterThanOrEqual(fixture.client.calls.filter { $0.path.hasSuffix("/manifest") }.count, 3)
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+    }
+
+    @MainActor
+    func testBackgroundWakeSecureConnectionFailureNeverRaisesNotice() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: true)
+        fixture.client.manifestErrors = [HealthSyncError.code("secure_connection_required")]
+        await fixture.coordinator.resume(foreground: false)
+        XCTAssertNil(fixture.coordinator.notice)
+
+        await fixture.reader.observer?()
+        try await eventually { fixture.uploader.uploads.count == 1 }
+        let upload = try XCTUnwrap(fixture.uploader.uploads.first)
+        await fixture.uploader.fail(upload, HealthSyncError.code("secure_connection_required"))
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertEqual(try HealthDeviceStore(directory: fixture.directory).state.uploads, [upload.id])
+    }
+
+    @MainActor
+    func testUserInitiatedConnectSecureConnectionFailureRaisesNoticeOnce() async throws {
+        let fixture = try coordinatorFixture(savedIdentity: false)
+        fixture.client.pairErrors = [HealthSyncError.code("secure_connection_required")]
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: Color(uiColor: .systemGroupedBackground)
+            .modifier(HealthConsentHost(health: fixture.coordinator)))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+
+        let operation = fixture.connect()
+        try await eventually {
+            guard let sheet = host.presentedViewController else { return false }
+            return sheet.view.window != nil && !sheet.isBeingPresented
+        }
+        fixture.coordinator.answerConsent(true, afterDismissal: true)
+        let result = await operation.value
+        XCTAssertEqual(result, "failed")
+        XCTAssertNil(fixture.credentials.identity)
+        XCTAssertEqual(fixture.coordinator.notice, "health.waiting_secure_connection")
+
+        try await eventually { host.presentedViewController is UIAlertController }
+        let alert = try XCTUnwrap(host.presentedViewController as? UIAlertController)
+        try await eventually {
+            alert.view.window != nil && !alert.isBeingPresented && alert.transitionCoordinator == nil
+        }
+        XCTAssertEqual(alert.message, String(localized: "health.waiting_secure_connection"))
+        XCTAssertEqual(alert.actions.count, 1)
+
+        fixture.coordinator.dismissNotice()
+        try await eventually { host.presentedViewController == nil }
+        XCTAssertNil(fixture.coordinator.notice)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(fixture.coordinator.notice)
+        XCTAssertNil(host.presentedViewController)
+    }
+
     private func pendingResult() -> HealthPendingResult {
         HealthPendingResult(id: "request-1", claimToken: "claim-1", outcome: "failed",
                             states: ["steps": "internal"], error: "internal", uploadID: nil)
@@ -6161,6 +6287,7 @@ final class HealthFakeClient: HealthDeviceRequesting {
         return ["supported_metrics": HealthQueryWindow.metrics,
                 "confirmed_metrics": serverConfirmedMetrics!]
     }
+    var pairErrors: [Error] = []
     var manifestErrors: [Error] = []
     var claimErrors: [Error] = []
     var resultContinuation: CheckedContinuation<[String: Any], Error>?
@@ -6201,6 +6328,7 @@ final class HealthFakeClient: HealthDeviceRequesting {
             return response
         }
         if path.hasSuffix("/pair") {
+            if !pairErrors.isEmpty { throw pairErrors.removeFirst() }
             if holdPair {
                 return try await withCheckedThrowingContinuation { pairContinuation = $0 }
             }
