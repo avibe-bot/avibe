@@ -359,9 +359,12 @@ async def test_refresh_explains_discarded_upload_instead_of_reusing_old_input_or
         for i in range(256):
             upload, _ = _capture(service, str(i))
             await upload(b'new', source)
+        assert len(service.sent.latest) == 256 and '0' in service.sent.latest
     else:
         upload, _ = _capture(service, identity=identity)
-        await upload(b'x' * (32 * 1024**2 + 1) if code == 'too_large' else b'new', source)
+        # An unverified source takes precedence even when the body is also too large.
+        oversized = code == 'too_large' or source is None
+        await upload(b'x' * (32 * 1024**2 + 1) if oversized else b'new', source)
     measured(42)  # Late usage cannot reinstate a discarded prefix.
     assert 'parent' not in service.sent.latest
     reply = await service.refresh('parent', None, False, authority=instance_owner_context())
