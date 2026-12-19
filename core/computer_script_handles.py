@@ -54,6 +54,8 @@ _GLOBAL_SCRIPT_TOOLS = frozenset(
         "list_apps",
         "clipboard_read",
         "clipboard_write",
+        "get_avibe_desktop_state",
+        "avibe_desktop_input",
     }
 )
 # Window observations whose driver refuses a window_id that is closed or not

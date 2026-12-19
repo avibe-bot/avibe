@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import socket
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,7 +72,7 @@ async def _computer_use_runtime_unavailable_response(*, include_dispatched: bool
         status, reason = "off", "never_enabled"
         log_message = "Computer Use unavailable: Desktop is live but Computer Use has never been enabled"
     else:
-        status, reason = "unavailable", "desktop_unavailable"
+        status, reason = "unavailable", "desktop_runtime_unavailable"
         log_message = "Computer Use unavailable: Avibe Desktop is not running on this host"
     now = time.monotonic()
     if now - _last_computer_use_runtime_log >= _COMPUTER_USE_RUNTIME_LOG_INTERVAL:
@@ -1022,13 +1023,20 @@ def create_app(
 
     @app.get("/internal/desktop/capabilities")
     async def _desktop_capabilities() -> dict[str, Any]:
-        from core.computer_use import COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported
+        from core.computer_use import (
+            COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
+            COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported,
+        )
 
         result = {
             "computer_use_schema": COMPUTER_USE_SCHEMA_VERSION,
             "computer_use_tool_profile": COMPUTER_USE_TOOL_PROFILE,
             "controller_id": str(controller.controller_id),
         }
+        # The marker negotiates compatible binaries. The live owner choice
+        # gates discovery and every request independently of the daemon cycle.
+        if sys.platform == "darwin":
+            result["computer_use_desktop_profile"] = COMPUTER_USE_DESKTOP_PROFILE
         if os.name == "nt":
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.

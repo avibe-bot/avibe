@@ -50,7 +50,10 @@ BASE_INFO = {
 RESOURCES = {"icon.icns", "runtime/.keep", "runtime/runtime.zip", "runtime/runtime-manifest.json",
              *(f"computer-use/{f}" for f in ("sources.json", "policy.yaml", "tools-v0.31.0.json", "LICENSE.md", "driver-provenance.json")),
              *(f"{lang}.lproj/{f}.strings" for lang in ("en", "zh-Hans") for f in ("InfoPlist", "ServicesMenu"))}
-PROFILE_DIRS = {f"Contents/Resources/computer-use/{profile}" for profile in ("legacy", "menu")}
+PROFILE_DIRS = {
+    f"Contents/Resources/computer-use/{profile}"
+    for profile in ("legacy", "menu", "desktop-control")
+}
 PROFILE_FILES = {f"{directory}/{name}" for directory in PROFILE_DIRS for name in ("policy.yaml", "tools-v0.31.0.json")}
 APP_FILES = {MAIN, HELPER, "Contents/Info.plist", signing.EMBEDDED_PROFILE, "Contents/_CodeSignature/CodeResources",
              *PROFILE_FILES, *(f"Contents/Resources/{r}" for r in RESOURCES)}
@@ -151,6 +154,16 @@ def inspect_app(app: Path, version: str) -> None:
     # Older bundles have neither profile directory. Require both complete pairs otherwise.
     if seen.isdisjoint(PROFILE_DIRS):
         missing -= PROFILE_FILES
+    elif not any(
+        path.startswith("Contents/Resources/computer-use/desktop-control/")
+        for path in seen
+    ):
+        # Acceptance bundles produced before the full-desktop profile shipped
+        # contain the legacy and menu pairs only.
+        missing -= {
+            f"Contents/Resources/computer-use/desktop-control/{name}"
+            for name in ("policy.yaml", "tools-v0.31.0.json")
+        }
     if missing:
         raise AdmissionError(f"missing app file: {min(missing)}")
     # Discard the old seal and any supplied profile; sign-app will recreate both.

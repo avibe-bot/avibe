@@ -538,6 +538,192 @@ async def test_advertised_surface_requires_session_and_drops_output_schema(
 
 
 @pytest.mark.asyncio
+async def test_desktop_tools_require_the_switch_and_stay_off_standalone_mcp(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    snapshot = Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    state_path, state = _state(tmp_path, snapshot_source=snapshot)
+    upstream = FakeUpstream()
+    enabled = False
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: enabled)
+    monkeypatch.setattr(computer_server, "publish_desktop_policy", lambda _path: True)
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+
+    hidden = {tool["name"] for tool in await server.tools()}
+    assert "get_avibe_desktop_state" not in hidden
+    assert "avibe_desktop_input" not in hidden
+
+    refused = await server.call_tool(
+        "get_avibe_desktop_state",
+        {"session": "ses-member"},
+    )
+    assert refused["structuredContent"] == {
+        "code": "desktop_mode_disabled",
+        "dispatched": False,
+        "params": {},
+    }
+    assert upstream.calls == []
+    enabled = True
+    standalone = await server.handle({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "get_avibe_desktop_state", "arguments": {"session": "ses-member"}},
+    })
+    assert standalone["result"]["structuredContent"]["code"] == "unknown_tool"
+    assert upstream.calls == []
+    accepted = await server.call_tool(
+        "get_avibe_desktop_state",
+        {"session": "ses-member"},
+    )
+    assert accepted.get("isError") is not True
+    assert upstream.calls[-1][1]["name"] == "get_avibe_desktop_state"
+
+
+@pytest.mark.asyncio
+async def test_desktop_cli_and_script_admit_active_turns_independent_of_source(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import httpx
+
+    from core import internal_server, session_turns
+    from modules.im import MessageContext
+
+    snapshot = Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    state_path, state = _state(tmp_path, snapshot_source=snapshot)
+    upstream = FakeUpstream()
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
+    monkeypatch.setattr(computer_server, "publish_desktop_policy", lambda _path: True)
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+    controller = SimpleNamespace(
+        controller_id="controller-test",
+        computer_use_server=server,
+        _session_id_from_context=lambda context: context.platform_specific["agent_session_id"],
+    )
+    manager = controller.session_turns = session_turns.SessionTurnManager(controller)
+    app = internal_server.create_app(controller)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        session_id = "ses-instance"
+        tool = "get_avibe_desktop_state"
+        call = {"caller_session_id": session_id, "tool": tool, "arguments": {}}
+        assert (await client.post("/internal/computer-use", json=call)).status_code == 409
+        for platform, sender in (("avibe", "remote:member"), ("slack", "chat-member"), ("avibe", "scheduled")):
+            task = asyncio.create_task(asyncio.sleep(60))
+            manager.in_flight[session_id] = session_turns.Turn(
+                task=task,
+                context=MessageContext(sender, "fixture", platform=platform,
+                                       platform_specific={"agent_session_id": session_id}),
+                logical_turn_id=f"turn-{sender}",
+            )
+            try:
+                assert (await client.post("/internal/computer-use", json=call)).json()["ok"], platform
+                opened = (await client.post("/internal/computer-script/open", json={
+                    "caller_session_id": session_id, "timeout_seconds": 10,
+                })).json()
+                result = await client.post("/internal/computer-script/request", json={
+                    "connection_token": opened["connection_token"],
+                    "tool": tool, "arguments": {}, "descriptor": None,
+                })
+                assert result.json()["ok"], result.text
+            finally:
+                controller.computer_script_sessions.close_all()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    assert sum(params["name"] == tool for _, params in upstream.calls) == 6
+
+
+@pytest.mark.asyncio
+async def test_desktop_switch_is_checked_at_the_driver_pipe(tmp_path: Path, monkeypatch) -> None:
+    state_path, state = _state(
+        tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    )
+    stdout = asyncio.StreamReader()
+
+    class ReplyingStdin(_TestStdin):
+        def write(self, payload: bytes) -> None:
+            super().write(payload)
+            request = json.loads(payload)
+            stdout.feed_data(json.dumps({
+                "jsonrpc": "2.0", "id": request["id"],
+                "result": {"content": [], "structuredContent": {"ok": True}},
+            }).encode() + b"\n")
+
+    stdin = ReplyingStdin()
+    upstream = JsonRpcUpstream(_TransportProcess(stdout, stdin=stdin))  # type: ignore[arg-type]
+    enabled = True
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: enabled)
+    monkeypatch.setattr(computer_server, "publish_desktop_policy", lambda _path: True)
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+
+    def observe():
+        return server.call_tool("get_avibe_desktop_state", {"session": "ses-instance"})
+
+    try:
+        assert not (await observe()).get("isError")
+        writes = list(stdin.writes)
+        assert json.loads(writes[-1])["params"]["name"] == "get_avibe_desktop_state"
+        async with upstream._write_lock:
+            pending = asyncio.create_task(observe())
+            # The request passed both outer locks and is now waiting to write.
+            await _wait_until(lambda: bool(upstream._pending))
+            enabled = False
+        result = await asyncio.wait_for(pending, 2)
+        assert result["structuredContent"] == {
+            "code": "desktop_mode_disabled", "dispatched": False, "params": {},
+        }
+        assert stdin.writes == writes
+        assert upstream.alive and not upstream._pending
+    finally:
+        await upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_desktop_drag_never_reaches_the_driver(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(computer_server, "desktop_control_enabled", lambda: True)
+    state_path, _ = _state(
+        tmp_path, snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    )
+
+    def unexpected_driver_lookup():
+        pytest.fail("refused drag attempted to look up the driver")
+
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=unexpected_driver_lookup,
+    )
+    refused = await server.call_tool(
+        "avibe_desktop_input",
+        {
+            "session": "ses-owner",
+            "frame_id": "unused",
+            "action": {
+                "kind": "drag",
+                "from": {"display_id": 1, "x": 3, "y": 4},
+                "to": {"display_id": 2, "x": 5, "y": 6},
+            },
+        },
+        handle_descriptor=None,
+    )
+    assert refused["isError"] is True
+    assert refused["structuredContent"] == {
+        "code": "desktop_drag_unsupported",
+        "dispatched": False,
+        "params": {},
+    }
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("snapshot_source, windows, count", [
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-28.json"), False, 28),
     (Path("tests/fixtures/computer_use/released-tools-v0.31.0-29.json"), False, 29),

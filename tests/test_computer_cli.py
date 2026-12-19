@@ -19,10 +19,12 @@ import pytest
 from core import internal_server, session_turns
 from core.computer_cli import (
     _COMPUTER_ERROR_I18N_KEYS,
+    _COMPUTER_REASON_I18N_KEYS,
     COMPUTER_CLI_TOOLS,
     build_driver_arguments,
     format_human_result,
     prepare_arguments_for_output,
+    redact_desktop_image_data,
     tool_for_command,
     translate_computer_error,
     write_screenshot,
@@ -67,6 +69,7 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         (["computer", "observe", "windows"], ("observe", "windows")),
         (["computer", "observe", "window"], ("observe", "window")),
         (["computer", "observe", "session"], ("observe", "session")),
+        (["computer", "observe", "desktop"], ("observe", "desktop")),
         (["computer", "cursor", "theme"], ("cursor", "theme")),
         (["computer", "zoom"], ("zoom",)),
         (["computer", "activate"], ("activate",)),
@@ -76,6 +79,7 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         (["computer", "hotkey"], ("hotkey",)),
         (["computer", "scroll"], ("scroll",)),
         (["computer", "drag"], ("drag",)),
+        (["computer", "desktop-input"], ("desktop-input",)),
         (["computer", "set-value"], ("set-value",)),
         (["computer", "clipboard", "read"], ("clipboard", "read")),
         (["computer", "clipboard", "write"], ("clipboard", "write")),
@@ -104,6 +108,20 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         parser.parse_args(["computer", "quit"])
 
 
+@pytest.mark.parametrize("command", [("observe", "desktop"), ("desktop-input",)])
+def test_desktop_cli_commands_follow_the_computer_use_member_floor(command) -> None:
+    from vibe.authorization import AuthorizationContext, invocation_authority
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["computer", *command])
+    with invocation_authority(AuthorizationContext(instance_role="member", is_remote=True)):
+        cli._require_command_admission(parser, args)
+    with invocation_authority(AuthorizationContext(instance_role="viewer", is_remote=True)):
+        with pytest.raises(SystemExit) as denied:
+            cli._require_command_admission(parser, args)
+        assert denied.value.code == 1
+
+
 def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> None:
     skill = Path("skills/computer-use/SKILL.md").read_text(encoding="utf-8")
     commands = [
@@ -114,7 +132,7 @@ def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> N
     commands.extend(re.findall(r"`(vibe computer [^`]+)`", skill))
     commands = list(dict.fromkeys(commands))
     snapshot = json.loads(
-        Path("desktop/cua-driver/tools-v0.31.0.json").read_text(encoding="utf-8")
+        Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json").read_text(encoding="utf-8")
     )
     schemas = {
         tool["name"]: tool["inputSchema"]
@@ -274,6 +292,40 @@ def test_screenshot_outputs_write_both_file_and_embedded_images(tmp_path: Path) 
     assert zoom_target.read_bytes() == b"png-bytes"
 
 
+def test_desktop_json_output_replaces_png_base64_with_auditable_paths() -> None:
+    result = {
+        "structuredContent": {
+            "displays": [{"id": 1}, {"id": 2}],
+        },
+        "content": [
+            {"type": "image", "data": "first", "mimeType": "image/png"},
+            {"type": "image", "data": "second", "mimeType": "image/png"},
+            {"type": "text", "text": "desktop snapshot"},
+        ],
+    }
+
+    redact_desktop_image_data(
+        result,
+        {"1": "/tmp/capture/display-1.png", "2": "/tmp/capture/display-2.png"},
+    )
+
+    assert result["content"] == [
+        {
+            "type": "image",
+            "mimeType": "image/png",
+            "display_id": 1,
+            "path": "/tmp/capture/display-1.png",
+        },
+        {
+            "type": "image",
+            "mimeType": "image/png",
+            "display_id": 2,
+            "path": "/tmp/capture/display-2.png",
+        },
+        {"type": "text", "text": "desktop snapshot"},
+    ]
+
+
 def test_cmd_computer_binds_the_caller_session_and_prints_structured_result(
     monkeypatch: pytest.MonkeyPatch,
     capsys,
@@ -306,6 +358,43 @@ def test_cmd_computer_binds_the_caller_session_and_prints_structured_result(
     assert payload["session_id"] == "ses-cli"
     assert payload["result"]["structuredContent"]["apps"][0]["name"] == "Fixture"
     assert payload["result"]["content"][0]["type"] == "text"
+
+
+def test_cmd_computer_desktop_output_json_does_not_echo_png_base64(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses-cli")
+    encoded = base64.b64encode(b"png-bytes").decode("ascii")
+
+    def fake_computer_use_sync(**_kwargs):
+        return {
+            "status_code": 200,
+            "body": {
+                "ok": True,
+                "tool": "get_avibe_desktop_state",
+                "session_id": "ses-cli",
+                "result": {
+                    "isError": False,
+                    "structuredContent": {"displays": [{"id": 1}]},
+                    "content": [{"type": "image", "data": encoded, "mimeType": "image/png"}],
+                },
+            },
+        }
+
+    with patch("vibe.internal_client.computer_use_sync", fake_computer_use_sync):
+        args = cli.build_parser().parse_args(
+            ["computer", "observe", "desktop", "--output", str(tmp_path), "--json"]
+        )
+        assert cli.cmd_computer(args) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    image = payload["result"]["content"][0]
+    assert "data" not in image
+    assert image["path"] == str((tmp_path / "display-1.png").resolve())
+    assert payload["screenshot_paths"] == {"1": str((tmp_path / "display-1.png").resolve())}
+    assert (tmp_path / "display-1.png").read_bytes() == b"png-bytes"
 
 
 def test_cmd_computer_run_passes_string_arguments_and_prints_json(
@@ -439,6 +528,64 @@ def test_computer_cli_error_translations_exist_in_all_supported_languages() -> N
             assert isinstance(value, str) and value.strip(), (
                 f"{catalog_path.stem} has an empty translation for {key}"
             )
+
+
+def test_desktop_refusal_codes_match_driver_surfaces_and_platform_meanings() -> None:
+    repo_root = Path(__file__).parents[1]
+    skill = (repo_root / "skills/computer-use/SKILL.md").read_text()
+    windows_driver = (
+        repo_root / "desktop/cua-driver/patches/0002-windows-security-boundary.patch"
+    ).read_text()
+    macos_driver = (
+        repo_root / "desktop/cua-driver/patches/0003-macos-desktop-control.patch"
+    ).read_text()
+    service_sources = "\n".join(
+        (repo_root / path).read_text()
+        for path in (
+            "core/computer_server.py",
+            "core/computer_script_sessions.py",
+        )
+    )
+    macos_codes = {
+        "desktop_mode_disabled",
+        "desktop_scene_unavailable",
+        "desktop_protected_surface",
+        "system_consent_required",
+        "desktop_secure_input",
+        "desktop_browser_page_unverified",
+        "desktop_drag_unsupported",
+        "desktop_target_changed",
+        "desktop_target_unverified",
+        "desktop_audit_unavailable",
+        "desktop_input_failed",
+    }
+    windows_codes = {
+        "protected_window",
+        "unverified_window",
+        "desktop_unavailable",
+        "administrator_runtime_refused",
+    }
+
+    for code in macos_codes:
+        assert code in macos_driver or code in service_sources
+        assert code in _COMPUTER_ERROR_I18N_KEYS
+    for code in windows_codes:
+        assert f"`{code}`" in skill
+        assert code in windows_driver
+        assert code in _COMPUTER_ERROR_I18N_KEYS
+
+    for code in ("desktop_mode_disabled", "desktop_scene_unavailable", "desktop_protected_surface",
+                 "system_consent_required", "desktop_secure_input", "desktop_drag_unsupported"):
+        assert f"`{code}`" in skill
+    assert macos_codes.isdisjoint(windows_codes)
+    assert "desktop_unavailable" not in macos_driver
+    assert "desktop_scene_unavailable" not in windows_driver
+    patches = (repo_root / "desktop/cua-driver/PATCHES.md").read_text()
+    assert "desktop_scene_unavailable" in patches
+    assert "desktop_unavailable" in patches
+    assert "desktop_drag_unsupported" in patches
+    assert "desktop_unavailable" not in _COMPUTER_REASON_I18N_KEYS
+    assert "`desktop_state_unavailable`" not in skill
 
 
 def test_cmd_computer_reports_missing_screenshot_error(
@@ -629,7 +776,7 @@ def test_cmd_computer_missing_runtime_prints_one_line_actionable_error(
             "body": {
                 "ok": False,
                 "error": "computer_use_unavailable",
-                "params": {"status": "unavailable", "reason": "desktop_unavailable"},
+                "params": {"status": "unavailable", "reason": "desktop_runtime_unavailable"},
             },
         },
     )
@@ -1046,7 +1193,7 @@ def test_internal_route_binds_computer_use_to_the_active_session() -> None:
         calls: list[tuple[str, dict]] = []
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 return _structured({"windows": []})
 
@@ -1138,7 +1285,7 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
         calls: list[tuple[str, dict]] = []
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 return _structured({"windows": []})
 
@@ -1172,7 +1319,7 @@ def test_internal_route_requires_a_server_side_active_turn() -> None:
 @pytest.mark.parametrize(
     ("shell_live", "expected_params"),
     [
-        (False, {"status": "unavailable", "reason": "desktop_unavailable"}),
+        (False, {"status": "unavailable", "reason": "desktop_runtime_unavailable"}),
         (True, {"status": "off", "reason": "never_enabled"}),
     ],
 )
@@ -1269,7 +1416,7 @@ def test_archive_lifecycle_fences_computer_use_admission() -> None:
         release_archive = asyncio.Event()
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 return _structured({"windows": []})
 
@@ -1349,7 +1496,7 @@ def test_turn_end_does_not_cancel_session_keyed_computer_use_request() -> None:
         release = asyncio.Event()
 
         class ComputerServer:
-            async def call_tool(self, name: str, arguments: dict) -> dict:
+            async def call_tool(self, name: str, arguments: dict, **_kwargs) -> dict:
                 calls.append((name, arguments))
                 started.set()
                 await release.wait()
@@ -1435,3 +1582,12 @@ def test_ownership_refusal_has_actionable_localized_guidance(code, english, chin
             {"code": code, "detail": "untrusted driver prose"},
             translate=lambda key, **params: i18n_t(key, language, **params),
         ) == expected
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_released_desktop_busy_alias_uses_localized_target_busy_guidance(language):
+    def translate(key, **params):
+        return i18n_t(key, language, **params)
+
+    message = translate_computer_error({"code": "desktop_busy"}, translate=translate)
+    assert message == translate("computer.cli.error.targetBusy")

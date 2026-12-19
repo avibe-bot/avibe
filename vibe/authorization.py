@@ -195,6 +195,11 @@ class AuthorizationContext:
     def can_manage_access_members(self) -> bool:
         return self.has_role("owner")
 
+    @property
+    def can_change_desktop_control(self) -> bool:
+        """Remote delegation of the Owner role does not grant this setting."""
+        return self.is_instance_owner and (not self.is_remote or self.instance_access_source == "owner")
+
     def can_use_resource(self, resource_kind: str) -> bool:
         """Return whether the Instance role may use this resource kind.
 
@@ -803,11 +808,17 @@ def http_authorization_policy(
         return HttpAuthorizationPolicy(None)
     if not path.startswith("/api/"):
         return HttpAuthorizationPolicy(None)
-    if (path in {"/api/desktop/local-instance", "/api/desktop/local-instance/prepare", "/api/desktop/claim/v1/admit"}
+    if (path in {
+            "/api/desktop/local-instance",
+            "/api/desktop/local-instance/prepare",
+            "/api/desktop/claim/v1/admit",
+        }
             or _path_in_namespaces(path, ("/api/remote-access/rebind",))):
         # Owner policy alone is insufficient: the handlers additionally enforce
         # direct loopback, and prepare requires exact Origin plus shared CSRF.
         return HttpAuthorizationPolicy("owner", direct_loopback_only=True)
+    if path == "/api/settings/computer-use/full-desktop":
+        return HttpAuthorizationPolicy("owner")
     if (normalized_method == 'POST' and device_channel_release.SHIPS_V1
             and path in {'/api/devices/self/link', '/api/devices/self/health-approval'}):
         return HttpAuthorizationPolicy('viewer')  # Signed SID/installation checked by the handler.

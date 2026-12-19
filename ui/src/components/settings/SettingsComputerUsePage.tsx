@@ -5,6 +5,7 @@ import type { LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
 
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { computerUseShellActions, isDesktopShell, type ComputerUsePermissionPane } from '@/lib/desktopShell';
@@ -21,6 +22,7 @@ import {
 } from '../workbench/computerUseStatus';
 import { computerUseStatusCopy, type ComputerUseCopyKey } from '../workbench/computerUseStatusCopy';
 import { SettingsPageShell } from './SettingsPageShell';
+import { DesktopControlSettingRow } from './DesktopControlSettingRow';
 import { SettingsPanel } from './SettingsPrimitives';
 import { useWindowsComputerUseSwitch } from './WindowsComputerUseSwitch';
 
@@ -112,6 +114,7 @@ const GuideNote: FC<{ testId: string; tone?: 'muted' | 'destructive'; children: 
 export const SettingsComputerUsePage: FC = () => {
   const { t } = useTranslation();
   const desktopShell = isDesktopShell();
+  const { capabilities, provisional } = useInstanceAuthorization();
   const actions = useMemo(() => computerUseShellActions(), []);
   const [read, setRead] = useState<ComputerUseStatusRead | null>(null);
   // Which read produced `read`, numbered by when each read started, so a
@@ -286,6 +289,8 @@ export const SettingsComputerUsePage: FC = () => {
           </div>
         </SettingsPanel>
       )}
+
+      {read?.host === 'macos' && capabilities.is_instance_owner && !provisional && <DesktopControlSettingRow />}
 
       {windows && (
         <SettingsPanel

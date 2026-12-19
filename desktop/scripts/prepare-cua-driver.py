@@ -34,6 +34,8 @@ POLICY = ROOT / "cua-driver" / "policy-macos.yaml"
 WINDOWS_POLICY = ROOT / "cua-driver" / "policy.yaml"
 TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-v0.31.0.json"
 WINDOWS_TOOL_SNAPSHOT = ROOT / "cua-driver" / "tools-windows-v0.31.0.json"
+DESKTOP_CONTROL_POLICY = ROOT / "cua-driver" / "desktop-control" / "policy.yaml"
+DESKTOP_CONTROL_SNAPSHOT = ROOT / "cua-driver" / "desktop-control" / "tools-v0.31.0.json"
 # Released policy/snapshot pairs the shell selects for a Runtime that does not
 # advertise the current profile. Bytes are frozen: these digests are what the
 # released Runtimes approve, so a change here can never be compatible.
@@ -171,7 +173,21 @@ def load_manifest(path: Path = SOURCES) -> dict:
                 raise ValueError(f"pinned {name} Cua Driver patch chain hash mismatch")
     load_windows_snapshot(payload)
     verify_released_profile_assets()
+    verify_desktop_control_assets(macos.get("desktop_control_profile"))
     return payload
+
+
+def verify_desktop_control_assets(profile: dict | None) -> None:
+    if not isinstance(profile, dict) or profile != {
+        "policy": "desktop-control/policy.yaml",
+        "policy_sha256": digest(DESKTOP_CONTROL_POLICY),
+        "tool_snapshot": "desktop-control/tools-v0.31.0.json",
+        "tool_snapshot_sha256": digest(DESKTOP_CONTROL_SNAPSHOT),
+    }:
+        raise ValueError("invalid macOS desktop control profile assets")
+    verify_managed_policy_surface(
+        policy_path=DESKTOP_CONTROL_POLICY, snapshot_path=DESKTOP_CONTROL_SNAPSHOT
+    )
 
 
 def verify_released_profile_assets() -> None:
@@ -439,6 +455,41 @@ def verify_windows_built_contract(binary: Path) -> None:
         raise ValueError("patched Windows Cua Driver dump-docs does not match the pinned tool snapshot")
 
 
+def verify_desktop_control_contract(binary: Path) -> None:
+    """Read full host metadata without a daemon, permissions, or GUI."""
+    with tempfile.TemporaryDirectory(prefix="avibe-cua-desktop-contract-") as state:
+        base = Path(state)
+        for name in ("home", "avibe", "tmp"):
+            (base / name).mkdir()
+        env = {key: value for key, value in os.environ.items() if not key.startswith("CUA_DRIVER_")}
+        env.update({
+            "HOME": str(base / "home"),
+            "AVIBE_HOME": str(base / "avibe"),
+            "TMPDIR": str(base / "tmp"),
+            "CUA_DRIVER_RS_HOME": str(base / "avibe"),
+            "CUA_DRIVER_RS_TELEMETRY_ENABLED": "false",
+            "CUA_DRIVER_RS_UPDATE_CHECK": "false",
+            "CUA_DRIVER_EMBEDDED": "1",
+            "CUA_DRIVER_HOST_BUNDLE_ID": "bot.avibe.desktop",
+            "CUA_DRIVER_MANAGED_POLICY_FILE": str(DESKTOP_CONTROL_POLICY),
+            "AVIBE_MAC_DESKTOP_CONTROL_POLICY": str(base / "unused-desktop-policy.json"),
+        })
+        try:
+            metadata = subprocess.check_output(
+                [str(binary), "dump-docs", "--type", "mcp-wire"],
+                env=env, encoding="utf-8", timeout=30,
+            )
+            actual = json.loads(metadata)["tools"]
+            expected = json.loads(DESKTOP_CONTROL_SNAPSHOT.read_text(encoding="utf-8"))["tools"]
+            by_name = {tool["name"]: tool for tool in actual}
+            if len(by_name) != len(actual) or any(by_name.get(tool["name"]) != tool for tool in expected):
+                raise ValueError("tool definitions differ")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            raise ValueError(
+                "patched Cua Driver hosted metadata does not match the macOS desktop control profile"
+            ) from exc
+
+
 def sign_adhoc(binary: Path) -> None:
     """Sign the built helper ad hoc, as Apple's linker already does for arm64 output.
 
@@ -535,6 +586,7 @@ def reuse_verified(
         else:
             verify_code_signature(output)
             verify_built_contract(output)
+            verify_desktop_control_contract(output)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"::warning::Rebuilding the Cua Driver; the prepared helper failed verification: {exc}")
         return False
@@ -585,6 +637,7 @@ def prepare(
             else:
                 sign_adhoc(prepared)
             verify_built_contract(prepared)
+            verify_desktop_control_contract(prepared)
         temporary_output = destination / f".{output.name}.{os.getpid()}.tmp"
         shutil.copyfile(prepared, temporary_output)
         temporary_output.chmod(0o755)

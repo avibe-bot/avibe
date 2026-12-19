@@ -108,6 +108,19 @@ class _Harness:
         await asyncio.sleep(0.05)
 
 
+@pytest.mark.asyncio
+async def test_desktop_sdk_keeps_js_state_across_turns():
+    async with _harness() as harness:
+        previous = await harness.js("globalThis.previous = 'kept'; previous")
+        assert previous["ok"] is True
+        process = harness.kernel_process()
+        harness.start_turn("turn-2")
+        admitted = await harness.js("await computer.desktop.observe(); previous")
+        assert admitted["ok"] is True and admitted["result"] == "kept"
+        assert harness.kernel_process() is process
+        assert harness.driver.calls[-1] == ("get_avibe_desktop_state", {"session": SESSION})
+
+
 @asynccontextmanager
 async def _harness(**manager_options: Any) -> AsyncIterator[_Harness]:
     import uvicorn
@@ -350,7 +363,7 @@ def test_js_reset_probes_missing_desktop_off_loop() -> None:
 
         def read_status() -> ComputerUseStatus:
             probes.append(threading.get_ident())
-            return ComputerUseStatus("unavailable", "desktop_unavailable")
+            return ComputerUseStatus("unavailable", "desktop_runtime_unavailable")
 
         h.kernels._status_reader = read_status
         result = await h.reset()
@@ -363,7 +376,7 @@ def test_js_reset_probes_missing_desktop_off_loop() -> None:
     assert result["error"]["code"] == "computer_use_unavailable"
     assert result["error"]["params"] == {
         "status": "unavailable",
-        "reason": "desktop_unavailable",
+        "reason": "desktop_runtime_unavailable",
     }
 
 
@@ -382,7 +395,7 @@ def test_default_js_status_distinguishes_missing_desktop_from_live_never_enabled
         lambda: False,
     )
     assert computer_js_kernels._default_status() == ComputerUseStatus(
-        "unavailable", "desktop_unavailable"
+        "unavailable", "desktop_runtime_unavailable"
     )
 
     monkeypatch.setattr(

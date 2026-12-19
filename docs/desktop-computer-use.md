@@ -133,6 +133,22 @@ ordinary observation before any further input.
 Computer Use does not control the Dock. To remove an icon, drag it out of the
 Dock manually.
 
+## Full desktop control on Mac
+
+The instance owner can turn on **Allow full desktop control** in
+**Settings → Computer Use**, including from the owner's own remote login.
+While it is on, any active Turn can use it, including requests from another
+chat participant and scheduled runs. The Agent can observe all displays
+(screenshots go to the model provider), move the real pointer, click by screen
+position, and type or press keys in the verified focused window. System
+permission prompts, passwords and Vault approvals stay with the user.
+Avibe, Show and System Settings are excluded from full desktop control.
+Full desktop control does not support dragging. You can drag
+manually, or the Agent can use window-scoped Computer Use when both ends are
+in one authorized window. You can turn full desktop control off at any time.
+The switch prevents accidental activation and unauthorized changes via Avibe's
+remote routes. It does not isolate agents that already run as the Mac user.
+
 ## Stop computer use
 
 Turn off **Computer Use** in the native Avibe application or tray menu. This

@@ -15,8 +15,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use avibe_runtime_host::computer_use::{
     CapabilityCache, CapabilityProbe, CapabilityVerdict, ComputerUseLifecycle, ComputerUsePhase, ComputerUseRecord,
     ComputerUseShellLock, ComputerUseStateStore, Grants, HealthResult, LifecycleDirective, RuntimeSupport,
-    StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE,
-    COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE, COMPUTER_USE_STATE_FILE,
+    StoredComputerUseState, ToolProfile, ToolSnapshot, COMPUTER_USE_DESKTOP_PROFILE_MARKER,
+    COMPUTER_USE_DRIVER_VERSION, COMPUTER_USE_LOCK_FILE, COMPUTER_USE_SCHEMA_VERSION, COMPUTER_USE_SOCKET_FILE,
+    COMPUTER_USE_STATE_FILE,
 };
 #[cfg(test)]
 use avibe_runtime_host::computer_use::{
@@ -1363,7 +1364,15 @@ async fn start_driver_once(
     if !profile.assets_valid(&policy, &profile.asset_path(&paths.snapshot), false) {
         return HealthResult::Unhealthy("assets_invalid".to_owned());
     }
-    *daemon = match spawn_daemon(&paths.driver, &paths.socket, host_bundle_id, &policy) {
+    let desktop_policy =
+        (profile == ToolProfile::MacDesktopControlV1).then(|| paths.state_dir.join("desktop-control-policy.json"));
+    *daemon = match spawn_daemon(
+        &paths.driver,
+        &paths.socket,
+        host_bundle_id,
+        &policy,
+        desktop_policy.as_deref(),
+    ) {
         Ok(child) => Some(child),
         Err(_) => return HealthResult::Unhealthy("spawn_failed".to_owned()),
     };
@@ -1605,7 +1614,16 @@ async fn probe_capabilities(origin: &LoopbackOrigin, version: &UnmarkedVersion) 
         .as_ref()
         .and_then(|value| value.get("computer_use_tool_profile"))
         .and_then(Value::as_str);
-    let verdict = classify_capability_payload(controller_id.as_deref(), schema, marker);
+    let mut verdict = classify_capability_payload(controller_id.as_deref(), schema, marker);
+    if verdict == CapabilityVerdict::SupportedSessionDisplayV1
+        && payload
+            .as_ref()
+            .and_then(|value| value.get("computer_use_desktop_profile"))
+            .and_then(Value::as_str)
+            == Some(COMPUTER_USE_DESKTOP_PROFILE_MARKER)
+    {
+        verdict = CapabilityVerdict::SupportedMacDesktopControlV1;
+    }
     if verdict != CapabilityVerdict::Supported {
         return CapabilityProbe { controller_id, verdict };
     }
@@ -1764,8 +1782,17 @@ fn daemon_command(driver: &Path, socket: &Path, host_bundle_id: &str, policy: &P
     command
 }
 
-fn spawn_daemon(driver: &Path, socket: &Path, host_bundle_id: &str, policy: &Path) -> io::Result<Daemon> {
+fn spawn_daemon(
+    driver: &Path,
+    socket: &Path,
+    host_bundle_id: &str,
+    policy: &Path,
+    desktop_policy: Option<&Path>,
+) -> io::Result<Daemon> {
     let mut command = daemon_command(driver, socket, host_bundle_id, policy);
+    if let Some(desktop_policy) = desktop_policy {
+        command.env("AVIBE_MAC_DESKTOP_CONTROL_POLICY", desktop_policy);
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -2854,7 +2881,7 @@ mod tests {
         let driver = write_environment_driver(&root);
 
         let mut daemon =
-            spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy).expect("spawn daemon fixture");
+            spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy, None).expect("spawn daemon fixture");
         assert!(daemon.child.wait().await.expect("daemon fixture exit").success());
 
         let (cancel, cancelled) = oneshot::channel();
@@ -3192,8 +3219,8 @@ esac
         std::fs::write(&policy, "version: 1\n").expect("policy fixture");
         let ready = tokio::net::UnixDatagram::bind(temporary.path().join("ready")).expect("bind readiness receiver");
         let driver = write_graceful_daemon_driver(temporary.path(), &socket, &request_path);
-        let mut daemon =
-            spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy).expect("spawn graceful daemon fixture");
+        let mut daemon = spawn_daemon(&driver, &socket, "bot.avibe.desktop.test", &policy, None)
+            .expect("spawn graceful daemon fixture");
         let daemon_pid = daemon.child.id().expect("spawned daemon pid");
         let details = || {
             // Only the two test-owned logs, and only when an assertion fails.
@@ -3469,6 +3496,7 @@ done
             &temporary.path().join("driver.sock"),
             "bot.avibe.desktop.test",
             &policy,
+            None,
         )
         .expect("spawn stderr fixture");
         daemon.child.wait().await.expect("stderr fixture exit");

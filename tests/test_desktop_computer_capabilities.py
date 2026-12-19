@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import httpx
@@ -11,6 +12,7 @@ from core import internal_server
 from core.computer_use import ComputerUseStatus
 from vibe import desktop_runtime, internal_client, ui_server
 from vibe.ui_server import app
+from tests.ui_server_test_helpers import csrf_headers
 
 
 @pytest.fixture(params=["macos", "windows", "linux", "unknown"])
@@ -20,22 +22,242 @@ def host_platform(request, monkeypatch):
     return request.param
 
 
-@pytest.mark.parametrize("os_name,windows_schema", [("posix", 0), ("posix", 1), ("nt", 0), ("nt", 1)])
-def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, os_name, windows_schema) -> None:
+@pytest.mark.parametrize("sys_platform,windows_schema", [("darwin", 0), ("linux", 1), ("win32", 0), ("win32", 1)])
+def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_platform, windows_schema) -> None:
     """The UI process must not infer support from its own package version."""
     from core import computer_use
 
     controller = SimpleNamespace(controller_id="controller-test")
     client = TestClient(internal_server.create_app(controller))
-    monkeypatch.setattr(internal_server, "os", SimpleNamespace(name=os_name))
+    monkeypatch.setattr(internal_server, "os", SimpleNamespace(name="nt" if sys_platform == "win32" else "posix"))
+    monkeypatch.setattr(internal_server, "sys", SimpleNamespace(platform=sys_platform))
     monkeypatch.setattr(computer_use, "COMPUTER_USE_WINDOWS_SCHEMA_VERSION", windows_schema)
     monkeypatch.setattr(computer_use.platform_module, "machine", lambda: "AMD64")
     response = client.get("/internal/desktop/capabilities")
     assert response.status_code == 200
     expected = {"computer_use_schema": 1, "computer_use_tool_profile": "session-display-v1", "controller_id": "controller-test"}
-    if os_name == "nt":
+    if sys_platform == "darwin":
+        expected["computer_use_desktop_profile"] = "mac-desktop-control-v1"
+    if sys_platform == "win32":
         expected["computer_use_windows_schema"] = windows_schema
     assert response.json() == expected
+
+
+@pytest.mark.parametrize("profile", [None, "session-display-v1", "mac-desktop-control-v1"])
+def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatch, profile) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {} if profile is None else {"computer_use_desktop_profile": profile}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    assert asyncio.run(ui_server._desktop_control_setting_supported()) is (profile == "mac-desktop-control-v1")
+
+
+@pytest.mark.parametrize("permission", ["accessibility", "screen_recording"])
+def test_desktop_setting_availability_blocks_missing_macos_permission(
+    monkeypatch,
+    permission,
+) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    monkeypatch.setattr(
+        "core.computer_use.effective_computer_use_status",
+        lambda: ComputerUseStatus("needs_permission", permission),
+    )
+
+    assert asyncio.run(ui_server._desktop_control_setting_availability()) == {
+        "supported": True,
+        "available": False,
+        "reason": permission,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "reason", "expected_reason"),
+    [
+        ("off", "never_enabled", "computer_use_off"),
+        ("off", "toggle_off", "computer_use_off"),
+        ("unavailable", "state_unverified", "computer_use_state_unverified"),
+        ("unavailable", "invalid_state_file", "computer_use_state_unverified"),
+        ("unavailable", "snapshot_invalid", "computer_use_state_unverified"),
+        ("unavailable", "shell_not_running", "desktop_runtime_unavailable"),
+        ("unavailable", "daemon_unreachable", "desktop_runtime_unavailable"),
+    ],
+)
+def test_desktop_setting_availability_explains_computer_use_state(
+    monkeypatch,
+    status,
+    reason,
+    expected_reason,
+) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    monkeypatch.setattr(
+        "core.computer_use.effective_computer_use_status",
+        lambda: ComputerUseStatus(status, reason),
+    )
+
+    assert asyncio.run(ui_server._desktop_control_setting_availability()) == {
+        "supported": True,
+        "available": False,
+        "reason": expected_reason,
+    }
+
+
+def test_desktop_setting_keeps_an_enabled_switch_visible_when_runtime_is_down(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        ui_server,
+        "_desktop_control_setting_availability",
+        lambda: asyncio.sleep(
+            0,
+            result={
+                "supported": True,
+                "available": False,
+                "reason": "desktop_runtime_unavailable",
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "config.v2_config.V2Config.load",
+        lambda *args, **kwargs: SimpleNamespace(
+            runtime=SimpleNamespace(computer_use_desktop_enabled=True),
+        ),
+    )
+
+    response = app.test_client().get(
+        "/api/settings/computer-use/full-desktop",
+        base_url="http://127.0.0.1:5123",
+    )
+
+    assert response.status_code == 200
+    assert response.get_json() == {
+        "supported": True,
+        "available": False,
+        "reason": "desktop_runtime_unavailable",
+        "enabled": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("method", "payload", "availability", "expected_status", "expected_body"),
+    [
+        (
+            "PUT",
+            {"enabled": True},
+            {"supported": True, "available": False, "reason": "screen_recording"},
+            409,
+            {
+                "ok": False,
+                "code": "desktop_control_unavailable",
+                "reason": "screen_recording",
+            },
+        ),
+        (
+            "PUT",
+            {},
+            {"supported": True, "available": True, "reason": None},
+            400,
+            {"ok": False, "code": "invalid_payload"},
+        ),
+    ],
+)
+def test_desktop_setting_reports_unavailable_and_invalid_payload_paths(
+    monkeypatch,
+    method,
+    payload,
+    availability,
+    expected_status,
+    expected_body,
+) -> None:
+    monkeypatch.setattr(
+        ui_server,
+        "_desktop_control_setting_availability",
+        lambda: asyncio.sleep(0, result=availability),
+    )
+    client = app.test_client()
+    response = client.request(
+        method,
+        "/api/settings/computer-use/full-desktop",
+        json=payload,
+        headers=csrf_headers(client, base_url="http://127.0.0.1:5123"),
+        base_url="http://127.0.0.1:5123",
+    )
+    assert response.status_code == expected_status
+    assert response.get_json() == expected_body
+
+
+def test_desktop_policy_protects_configured_cloud_origins(monkeypatch) -> None:
+    from config.v2_config import V2Config
+    from core.computer_desktop import _protected_origins
+
+    config = V2Config.default()
+    config.ui.setup_host = "localhost"
+    config.remote_access.vibe_cloud.public_url = "https://custom.example.test/"
+    config.remote_access.vibe_cloud.backend_url = "https://backend.example.test/api"
+    monkeypatch.setattr("core.computer_desktop.socket.gethostname", lambda: "fixture")
+    monkeypatch.setattr("core.computer_desktop.psutil.net_if_addrs", lambda: {})
+
+    origins = _protected_origins(config, [5123])
+
+    assert "https://custom.example.test" in origins
+    assert "https://backend.example.test" in origins
+
+
+def test_publish_desktop_policy_binds_the_config_revision_and_fails_closed(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    from config.v2_config import V2Config
+    from core import computer_desktop
+
+    config_path = tmp_path / "config.json"
+    config_path.write_text("fixture", encoding="utf-8")
+    config = V2Config.default()
+    config.runtime.computer_use_desktop_enabled = True
+    config.ui.setup_port = 5123
+    stamp = [1, 2, 3, 4, 5, 6, 7]
+    writes: list[tuple[object, str]] = []
+
+    monkeypatch.setattr(computer_desktop.sys, "platform", "darwin")
+    monkeypatch.setattr(computer_desktop, "get_config_path", lambda: config_path)
+    monkeypatch.setattr(computer_desktop.V2Config, "load", lambda *args, **kwargs: config)
+    monkeypatch.setattr(computer_desktop, "_config_stamp", lambda _path: stamp)
+    monkeypatch.setattr(
+        computer_desktop,
+        "write_atomic",
+        lambda path, payload: writes.append((path, payload)),
+    )
+    monkeypatch.setattr(computer_desktop.psutil, "net_if_addrs", lambda: {})
+
+    state_path = tmp_path / "computer-use.json"
+    assert computer_desktop.publish_desktop_policy(state_path) is True
+    assert len(writes) == 1
+    path, raw = writes[0]
+    assert path == tmp_path / computer_desktop.DESKTOP_POLICY_FILE
+    payload = json.loads(raw)
+    assert payload["enabled"] is True
+    assert payload["configuration_path"] == str(config_path)
+    assert payload["configuration_stamp"] == stamp
+    assert payload["protected_local_ports"] == [5123]
+
+    config.runtime.computer_use_desktop_enabled = False
+    writes.clear()
+    assert computer_desktop.publish_desktop_policy(state_path) is False
+    assert writes == []
 
 
 def test_old_controller_unknown_endpoint_maps_to_schema_zero(monkeypatch) -> None:

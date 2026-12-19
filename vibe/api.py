@@ -1200,6 +1200,7 @@ def save_config(
     validate_remote_access_network: bool = True,
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
+    desktop_control_choice: bool = False,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1312,6 +1313,11 @@ def save_config(
             base_config and base_config.ui.browser_lan_enabled
         ):
             raise NetworkSettingsForbidden("browser_lan_change_requires_owner")
+        if config.runtime.computer_use_desktop_enabled != bool(
+            base_config and base_config.runtime.computer_use_desktop_enabled
+        ):
+            if not desktop_control_choice or not context.can_change_desktop_control:
+                raise ValueError("Desktop control can only be changed by the instance owner in Computer Use settings")
         # Validate explicit clears against the new value, not the old sidecar.
         # No unsupported binary may overwrite an existing reference with a
         # plaintext replacement. Deletions need no custody binary.
@@ -1616,6 +1622,12 @@ def config_to_payload(
             "agent_events_trace_retention_enabled": config.runtime.agent_events_trace_retention_enabled,
             "agent_events_trace_retention_days": config.runtime.agent_events_trace_retention_days,
             "skill_observability_enabled": config.runtime.skill_observability_enabled,
+            # Preserve the owner choice in the save merge base. Only the
+            # dedicated settings endpoint exposes it to browser clients.
+            **(
+                {"computer_use_desktop_enabled": config.runtime.computer_use_desktop_enabled}
+                if include_internal else {}
+            ),
         },
         "agents": {
             "opencode": config.agents.opencode.__dict__,

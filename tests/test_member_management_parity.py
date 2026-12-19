@@ -6,6 +6,7 @@ only provider/host/runtime effects are stubbed, after the authorization seam.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import contextlib
 import json
@@ -114,6 +115,8 @@ _RETAINED_OWNER_ROUTES = {
     ("PUT", "/api/settings/experimental/session-whiteboard"),
     ("GET", "/api/settings/experimental/context-rewrite"),
     ("PUT", "/api/settings/experimental/context-rewrite"),
+    ("GET", "/api/settings/computer-use/full-desktop"),
+    ("PUT", "/api/settings/computer-use/full-desktop"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/list"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/detail"),
     ("POST", "/api/sessions/{session_id}/context-rewrite/preview-edit"),
@@ -282,6 +285,42 @@ def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
     assert management_http("owner")("POST", "/api/vault/passkey/reset", payload={}).status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("role", "access_source", "csrf", "expected"),
+    [
+        ("owner", "owner", True, 200),
+        ("owner", "owner", False, 403),
+        ("owner", "organization_group", True, 403),
+        ("member", "organization_group", True, 403),
+        ("viewer", "organization_group", True, 403),
+    ],
+)
+def test_remote_desktop_setting_requires_owner_and_csrf(management_http, monkeypatch, role, access_source, csrf, expected):
+    writes = []
+
+    def save(payload, *, user_context, desktop_control_choice):
+        assert user_context.is_remote and user_context.is_instance_owner
+        assert desktop_control_choice is True
+        writes.append(payload)
+        config = V2Config.load()
+        config.runtime.computer_use_desktop_enabled = payload["runtime"]["computer_use_desktop_enabled"]
+        return config
+
+    monkeypatch.setattr(api, "save_config", save)
+    monkeypatch.setattr(
+        ui_server, "_desktop_control_setting_availability",
+        lambda: asyncio.sleep(0, result={"supported": True, "available": True, "reason": None}),
+    )
+    request = management_http(role, access_source=access_source)
+    route = "/api/settings/computer-use/full-desktop"
+    if role == "owner" and access_source != "owner":
+        status = request("GET", route)
+        assert status.status_code == 403 and status.get_json()["code"] == "not_owner"
+    response = request("PUT", route, payload={"enabled": True}, csrf=csrf)
+    assert response.status_code == expected
+    assert writes == ([{"runtime": {"computer_use_desktop_enabled": True}}] if expected == 200 else [])
+
+
 def test_retired_bot_reply_setting_has_no_route():
     assert not any(getattr(route, "path", None) == "/api/settings/experimental/bot-replies" for route in ui_server.app.routes)
 
@@ -367,8 +406,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 read-attribution snapshot (Owner, with an additional direct-loopback CLI token guard).
     # + 1 Member Inbox question read, matching pending Vault requests.
     # + 2 Owner-only Session whiteboard setting methods.
+    # + 2 Owner-only desktop control setting methods.
     # + 5 Owner-only card room methods.
-    assert len(endpoints) == 487
+    assert len(endpoints) == 489
     assert ("GET", "/api/inbox/questions") in endpoints
     assert http_authorization_policy("GET", "/api/inbox/questions").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints

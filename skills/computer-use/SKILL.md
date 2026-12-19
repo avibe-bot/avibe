@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.5.0
+version: 1.6.0
 requires: computer-use-runtime
 ---
 
@@ -97,6 +97,32 @@ foreground delivery, or a PID-only key for a refused exact-window action.
 An explicit Dock target returns `dock_unsupported`. Computer Use cannot control
 the Dock; ask the user to remove an icon by dragging it out manually. Do not
 edit Dock preferences or use another input route to bypass this boundary.
+
+## Whole desktop on Mac
+
+When the owner enables **Allow full desktop control** in **Settings → Computer
+Use**, any active Turn on the instance can observe the displays, click by
+screen position, and type into the verified focused window. The switch is the
+owner's to change. The Agent must never turn it on itself or work around a refusal.
+
+```js
+const frame = await computer.desktop.observe();
+const point = { display_id: frame.displays[0].id, x: 120, y: 80 };
+await computer.desktop.input(frame.frame_id, { kind: "click", point });
+```
+
+Use pixels from the matching display image. Use a fresh frame for each action;
+if the target changes, observe again before deciding whether to continue.
+The CLI equivalents are `vibe computer observe desktop --json` and
+`vibe computer desktop-input --args-json '{"frame_id":"FRAME_FROM_OBSERVATION","action":{"kind":"click","point":{"display_id":1,"x":120,"y":80}}}' --json`.
+
+- `desktop_mode_disabled`: ask the instance owner to enable the switch.
+- `desktop_scene_unavailable`: ask the user to check Computer Use and its macOS permissions.
+- `desktop_protected_surface`, `system_consent_required`, or `desktop_secure_input`:
+  leave the protected surface to the user, including passwords, macOS permission
+  prompts, and Vault approvals.
+- `desktop_drag_unsupported`: ask the user to drag, or use `win.drag` when both
+  points are in one authorized window.
 
 ## SDK cheat-sheet
 

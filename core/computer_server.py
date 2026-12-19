@@ -34,6 +34,12 @@ from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import translate_computer_error
 from vibe.i18n import t as i18n_t
 from core.computer_cli import session_cli_arguments_allowed
+from core.computer_desktop import (
+    DESKTOP_INPUT,
+    DESKTOP_TOOLS,
+    desktop_control_enabled,
+    publish_desktop_policy,
+)
 from core.computer_use import (
     COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
@@ -273,6 +279,10 @@ class Upstream(Protocol):
     async def close(self) -> None: ...
 
 
+class _DesktopModeDisabled(Exception):
+    """The desktop setting was off at the driver pipe's write boundary."""
+
+
 class JsonRpcUpstream:
     """One owned ``cua-driver mcp`` child with a multiplexed JSON-RPC pipe."""
 
@@ -355,11 +365,18 @@ class JsonRpcUpstream:
             raise
         return upstream
 
-    async def _write(self, payload: Mapping[str, Any]) -> None:
+    async def _write(
+        self, payload: Mapping[str, Any], *,
+        desktop_request: bool = False,
+    ) -> None:
         if self._process.stdin is None or not self.alive:
             raise UpstreamUnavailable("computer-use upstream is not running")
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
         async with self._write_lock:
+            # The setting can change while queued for this lock. The driver
+            # independently checks the published revision before acting.
+            if desktop_request and not desktop_control_enabled():
+                raise _DesktopModeDisabled
             try:
                 self._process.stdin.write(encoded)
                 await self._process.stdin.drain()
@@ -388,7 +405,8 @@ class JsonRpcUpstream:
                     "id": request_id,
                     "method": method,
                     "params": dict(params),
-                }
+                },
+                desktop_request=method == "tools/call" and params.get("name") in DESKTOP_TOOLS,
             )
             if self._reader_task.done() and not future.done():
                 raise UpstreamUnavailable(
@@ -911,6 +929,8 @@ def _target_lock_keys(
     element_token_windows: Mapping[str, tuple[int, int]] | None = None,
     launch_path: str | None = None,
 ) -> tuple[tuple[str, str], ...]:
+    if tool_name in DESKTOP_TOOLS:
+        return (("desktop", "global"),)
     if tool_name in _WINDOW_MUTATION_TOOLS:
         key = _window_key(arguments)
         if key is None or key[0] is None:
@@ -989,6 +1009,8 @@ class _TargetLockManager:
             return True
         held_kind, held_value = held_key
         requested_kind, requested_value = requested_key
+        if "desktop" in {held_kind, requested_kind}:
+            return True
         if held_kind == "pid" and requested_kind == "window":
             return requested_value.startswith(f"{held_value}:")
         if held_kind == "window" and requested_kind == "pid":
@@ -1066,6 +1088,14 @@ def _remove_legacy_lease_files(directory: Path) -> None:
 
 
 def _validate_input(tool_name: str, arguments: Mapping[str, Any]) -> None:
+    if tool_name in DESKTOP_TOOLS:
+        required = {"session", "frame_id", "action"} if tool_name == DESKTOP_INPUT else {"session"}
+        if set(arguments) != required or (
+            tool_name == DESKTOP_INPUT
+            and (not isinstance(arguments.get("frame_id"), str) or not isinstance(arguments.get("action"), dict))
+        ):
+            raise ComputerServerError("invalid_arguments", "Desktop input requires an observation frame and a typed action.")
+        return
     if tool_name == "invoke_menu":
         # The native menu contract addresses one exact window, not an element
         # token or a nested input target. Neither may bypass its observation.
@@ -1206,10 +1236,15 @@ class ComputerUseServer:
         return surface
 
     def _published_tools(self) -> list[dict[str, Any]]:
-        """Blocking. Discovery reads the published file, not a live proxy."""
+        """Blocking. Standalone MCP keeps its window-scoped inventory."""
         try:
             state = read_computer_use_state(self._state_path)
-            return deepcopy(self._surface_for(state).tools) if state is not None else []
+            if state is None:
+                return []
+            surface = self._surface_for(state)
+            if DESKTOP_TOOLS.isdisjoint(surface.names):
+                return deepcopy(surface.tools)
+            return [deepcopy(tool) for tool in surface.tools if tool["name"] not in DESKTOP_TOOLS]
         except (OSError, RuntimeError, ComputerUseStateError):
             return []
 
@@ -1445,6 +1480,9 @@ class ComputerUseServer:
         # Snapshot membership is checked per admission attempt below.
         if name == "invoke_menu" and _windows_host():
             return _error_result("unknown_tool", dispatched=False, tool=name)
+        is_desktop = name in DESKTOP_TOOLS
+        if is_desktop and not await asyncio.to_thread(desktop_control_enabled):
+            return _error_result("desktop_mode_disabled", dispatched=False)
         if not isinstance(arguments, dict):
             return _error_result(
                 "invalid_arguments",
@@ -1457,6 +1495,9 @@ class ComputerUseServer:
         # one of its fields.
         if not session_cli_arguments_allowed(name, arguments):
             return _error_result("invalid_arguments", dispatched=False)
+        action = arguments.get("action") if name == DESKTOP_INPUT else None
+        if isinstance(action, dict) and action.get("kind") == "drag":
+            return _error_result("desktop_drag_unsupported", dispatched=False)
         parsed_handle = None
         if handle_descriptor is not _NO_SCRIPT_HANDLE:
             try:
@@ -1597,6 +1638,10 @@ class ComputerUseServer:
                             self._revalidate_daemon_key,
                             surface.key,
                         )
+                        if is_desktop and not await asyncio.to_thread(
+                            publish_desktop_policy, self._state_path
+                        ):
+                            return _error_result("desktop_mode_disabled", dispatched=False)
                         pre_forward = False
                         result = await self._upstream_call(
                             upstream,
@@ -1637,6 +1682,8 @@ class ComputerUseServer:
                         self._commit_session_ended(session_state)
                         self._sessions.pop(session, None)
                     return result
+                except _DesktopModeDisabled:
+                    return _error_result("desktop_mode_disabled", dispatched=False)
                 except _DriverSessionEnded:
                     # The driver ran nothing. Its element tokens and snapshots
                     # for the ended episode are retired, so drop the matching
@@ -1795,6 +1842,10 @@ class ComputerUseServer:
                     "invalid_arguments",
                     "tools/call requires a tool name and argument object.",
                 )
+            elif name in DESKTOP_TOOLS:
+                # Desktop calls use the controller's existing active-Turn
+                # admission through the CLI or script connection.
+                result = _error_result("unknown_tool", dispatched=False, tool=name)
             else:
                 result = await self.call_tool(name, arguments)
             return {

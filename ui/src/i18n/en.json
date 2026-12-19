@@ -1007,6 +1007,25 @@
     "computerUse": {
       "title": "Computer Use",
       "subtitle": "Let Avibe agents see and operate this Mac. Follow the steps in order; each one is marked done as soon as macOS reports it.",
+      "desktopControl": {
+        "title": "Allow full desktop control",
+        "description": "When on, the Agent can see and control the whole desktop, not just one window. Screenshots are sent to your model provider.",
+        "saveFailed": "Could not save the full desktop control setting. Try again.",
+        "loadFailed": "Could not read the desktop control setting. Try again.",
+        "ownerOnly": "Only the instance owner, signed in with their own account, can change full desktop control.",
+        "invalidPayload": "The full desktop control request was invalid. Reload the page and try again.",
+        "availability": {
+          "desktopRuntimeUnavailable": "Avibe Desktop is not running. Open it to enable full desktop control.",
+          "desktopProfileUnavailable": "This Avibe Desktop does not provide full desktop control. Update or reopen Avibe Desktop.",
+          "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
+          "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
+          "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
+          "accessibility": "Accessibility permission is missing. Allow Avibe in System Settings, then return here.",
+          "screenRecording": "Screen Recording permission is missing. Allow Avibe in System Settings, then return here.",
+          "permissionRequired": "macOS permissions are missing. Allow Avibe in System Settings, then return here.",
+          "unavailable": "Full desktop control is temporarily unavailable."
+        }
+      },
       "recheck": "Recheck",
       "checking": "Checking…",
       "loading": "Checking Computer Use status…",

@@ -180,6 +180,44 @@ def test_save_config_merges_partial_payload(monkeypatch, tmp_path, sqlite_schema
     assert updated.runtime.default_cwd == "/tmp/workdir"
 
 
+def test_desktop_control_requires_the_owner_settings_action(monkeypatch, tmp_path, sqlite_schema_db_factory):
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.system_secrets import SystemSecretStore
+
+    def no_credentials(_store, edits):
+        assert not edits
+        return {}
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(SystemSecretStore, "prepare_live", no_credentials)
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    original = api.save_config({"runtime": {"default_cwd": str(tmp_path)}})
+    assert original.runtime.computer_use_desktop_enabled is False
+
+    update = {"runtime": {"computer_use_desktop_enabled": True}}
+    with pytest.raises(ValueError, match="instance owner in Computer Use settings"):
+        api.save_config(update, user_context=instance_owner_context())
+    with pytest.raises(ValueError, match="instance owner in Computer Use settings"):
+        api.save_config(
+            update, desktop_control_choice=True, user_context=AuthorizationContext(instance_role="member"),
+        )
+    with pytest.raises(ValueError, match="instance owner in Computer Use settings"):
+        api.save_config(
+            update, desktop_control_choice=True,
+            user_context=AuthorizationContext(
+                instance_role="owner", is_remote=True, instance_access_source="organization_group",
+            ),
+        )
+    assert api.save_config(
+        update, desktop_control_choice=True, user_context=instance_owner_context(),
+    ).runtime.computer_use_desktop_enabled
+    assert api.save_config({"show_duration": False}).runtime.computer_use_desktop_enabled
+    assert not api.save_config(
+        {"runtime": {"computer_use_desktop_enabled": False}},
+        desktop_control_choice=True, user_context=instance_owner_context(),
+    ).runtime.computer_use_desktop_enabled
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -1341,7 +1379,10 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
 
-    config = api.save_config(_full_config_payload())
+    # Exercise the serializers directly; credential custody is unrelated to
+    # their field inventory and must not be needed on a local Mac test host.
+    config = V2Config.from_payload(_full_config_payload())
+    config.save()
 
     ui_field_names = {f.name for f in fields(UiConfig)}
     runtime_field_names = {f.name for f in fields(RuntimeConfig)}
@@ -1360,7 +1401,8 @@ def test_full_config_serializers_cover_every_config_field(monkeypatch, tmp_path,
         assert "active_turn_timeout_seconds" not in payload["agents"]["opencode"]
         assert "error_retry_limit" not in payload["agents"]["opencode"]
 
-    _assert_complete("config_to_payload", api.config_to_payload(config))
+    _assert_complete("config_to_payload", api.config_to_payload(config, include_internal=True))
+    assert "computer_use_desktop_enabled" not in api.config_to_payload(config)["runtime"]
 
     import json
 

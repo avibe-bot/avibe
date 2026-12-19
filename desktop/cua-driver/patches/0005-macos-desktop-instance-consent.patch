@@ -1,0 +1,117 @@
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/cli.rs b/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
+index 8cac848..fa193b8 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/cli.rs
+@@ -4368,6 +4368,7 @@ pub fn run_dump_docs_with_type(tools_list: &serde_json::Value, pretty: bool, doc
+     let doc = match doc_type {
+         "cli" => cli_docs,
+         "mcp" => mcp,
++        "mcp-wire" => tools_list.clone(),
+         _ => serde_json::json!({ "cli": cli_docs, "mcp": mcp }),
+     };
+     let out = if pretty {
+diff --git a/libs/cua-driver/rust/crates/cua-driver/src/main.rs b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+index e1af27a..2cefb79 100644
+--- a/libs/cua-driver/rust/crates/cua-driver/src/main.rs
++++ b/libs/cua-driver/rust/crates/cua-driver/src/main.rs
+@@ -326,13 +326,17 @@ fn build_driver_without_cursor() -> Arc<cua_driver_sdk::CuaDriver> {
+ /// sessions, while `serve`, MCP, and direct SDK creation still fail closed
+ /// before accepting desktop actions.
+ fn inspect_tools_without_runtime() -> serde_json::Value {
++    #[cfg(target_os = "macos")]
++    let embedded = cua_driver_core::embedded_mode();
++    #[cfg(not(target_os = "macos"))]
++    let embedded = false;
+     cua_driver_sdk::CuaDriver::inspect_host_tools(cua_driver_sdk::DriverHostOptions {
+         cursor: cursor_overlay::CursorConfig {
+             enabled: false,
+             ..cursor_overlay::CursorConfig::default()
+         },
+-        host_owns_permission_ux: false,
+-        host_bundle_id: None,
++        host_owns_permission_ux: embedded,
++        host_bundle_id: embedded.then(|| std::env::var(cua_driver_core::HOST_BUNDLE_ID_ENV).ok()).flatten(),
+         claude_code_compatibility: false,
+         prepare_desktop_environment: false,
+         register_host_tools: Some(register_host_tools),
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+index ee3e82c..f0c5fc8 100644
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+@@ -27,10 +27,32 @@ const CONFIG_LIMIT: u64 = 64 * 1024;
+ struct DesktopPolicy {
+     enabled: bool,
+     revision: String,
++    configuration_path: PathBuf,
++    configuration_stamp: ConfigStamp,
+     protected_local_ports: Vec<u16>,
+     protected_origins: Vec<String>,
+ }
+ 
++type ConfigStamp = (u64, u64, u64, i64, i64, i64, i64);
++
++fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
++    let file = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    private_regular_file(&file)?;
++    let meta = file.metadata()?;
++    Ok((
++        meta.dev(),
++        meta.ino(),
++        meta.size(),
++        meta.mtime(),
++        meta.mtime_nsec(),
++        meta.ctime(),
++        meta.ctime_nsec(),
++    ))
++}
++
+ fn private_regular_file(file: &File) -> std::io::Result<()> {
+     let stat = file.metadata()?;
+     if !stat.is_file() || stat.uid() != unsafe { libc::geteuid() } || stat.mode() & 0o077 != 0 {
+@@ -59,6 +81,9 @@ impl DesktopPolicy {
+         }
+         let policy: Self = serde_json::from_slice(&data).map_err(|_| Refusal::DesktopDisabled)?;
+         if !policy.enabled
++            || !policy.configuration_path.is_absolute()
++            || config_stamp(&policy.configuration_path).map_err(disabled)?
++                != policy.configuration_stamp
+             || policy.revision.is_empty()
+             || policy.revision.len() > 128
+             || policy.protected_local_ports.is_empty()
+@@ -763,7 +788,12 @@ mod tests {
+         use std::os::unix::fs::PermissionsExt;
+         let directory = tempfile::tempdir().unwrap();
+         let path = directory.path().join("desktop-policy.json");
++        let config = directory.path().join("instance-config.json");
++        std::fs::write(&config, "fixture").unwrap();
++        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
++        let stamp = config_stamp(&config).unwrap();
+         let original = json!({
++            "configuration_path":config, "configuration_stamp":stamp,
+             "enabled":true, "revision":"a", "protected_local_ports":[5123],
+             "protected_origins":["https://avibe-fixture.example:4430"],
+         });
+@@ -788,6 +818,11 @@ mod tests {
+         assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
+         updated["enabled"] = json!(true);
+         write(&updated);
++        std::fs::write(&config, "new revision").unwrap();
++        assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
++        updated["configuration_stamp"] = json!(config_stamp(&config).unwrap());
++        write(&updated);
++        assert!(DesktopPolicy::read(&path).is_ok());
+         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+         assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
+     }
+@@ -822,6 +857,8 @@ mod tests {
+                 policy: DesktopPolicy {
+                     enabled: true,
+                     revision: "test".into(),
++                    configuration_path: PathBuf::from("/instance-owned-placeholder"),
++                    configuration_stamp: (0, 0, 0, 0, 0, 0, 0),
+                     protected_local_ports: vec![5000],
+                     protected_origins: vec![],
+                 },

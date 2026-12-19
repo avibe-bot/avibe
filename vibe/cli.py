@@ -908,11 +908,14 @@ def cmd_computer(args) -> int:
     from core.computer_cli import (
         ComputerCliError,
         build_driver_arguments,
+        desktop_refusal,
         format_human_result,
         prepare_arguments_for_output,
         translate_computer_error,
         tool_for_command,
         write_screenshot,
+        write_desktop_screenshots,
+        redact_desktop_image_data,
     )
     from vibe.internal_client import (
         InternalServerTimeout,
@@ -973,7 +976,8 @@ def cmd_computer(args) -> int:
 
     try:
         tool = tool_for_command(command_path)
-        if args.output and tool not in {"get_window_state", "zoom"}:
+        desktop_tool = tool in {"get_avibe_desktop_state", "avibe_desktop_input"}
+        if args.output and not desktop_tool and tool not in {"get_window_state", "zoom"}:
             raise ComputerCliError("computer.cli.error.outputUnsupported")
         arguments = build_driver_arguments(args.args_json, args.arg)
         arguments = prepare_arguments_for_output(tool, arguments, args.output)
@@ -1034,8 +1038,13 @@ def cmd_computer(args) -> int:
             print(format_human_result(tool, result, translate=translate))
         return 1
 
+    screenshot_path = None
+    desktop_paths: dict[str, str] = {}
     try:
-        screenshot_path = write_screenshot(tool, result, args.output)
+        if desktop_tool:
+            desktop_paths = write_desktop_screenshots(result, args.output)
+        else:
+            screenshot_path = write_screenshot(tool, result, args.output)
     except ComputerCliError as exc:
         raise TaskCliError(
             i18n_t(exc.key, **exc.params),
@@ -1044,6 +1053,10 @@ def cmd_computer(args) -> int:
         ) from exc
     if screenshot_path:
         body["screenshot_path"] = screenshot_path
+    if desktop_paths:
+        body["screenshot_paths"] = desktop_paths
+        if args.json:
+            redact_desktop_image_data(result, desktop_paths)
     if args.json:
         print(json.dumps(body, ensure_ascii=False, sort_keys=True))
     else:
@@ -1055,7 +1068,9 @@ def cmd_computer(args) -> int:
                 translate=translate,
             )
         )
-    return 1 if result.get("isError") is True else 0
+        for path in desktop_paths.values():
+            print(translate("computer.cli.result.screenshot", path=path))
+    return 1 if desktop_tool and desktop_refusal(result) else 0
 
 
 _PROMPT_RENDER_INPUT_ERRORS = {
@@ -16133,7 +16148,7 @@ def build_parser():
         )
         command_parser.add_argument(
             "--output",
-            help="Caller-selected screenshot path for 'observe window'.",
+            help="Save a window screenshot at this path, or desktop screenshots in this directory.",
         )
         command_parser.add_argument(
             "--json",
@@ -16149,7 +16164,7 @@ def build_parser():
     )
     computer_observe_subparsers = computer_observe_parser.add_subparsers(
         dest="computer_observe_command",
-        metavar="{apps,windows,window,session}",
+        metavar="{apps,windows,window,session,desktop}",
     )
     computer_observe_subparsers.required = True
     for name, help_text in (
@@ -16169,6 +16184,10 @@ def build_parser():
             "session",
             "Read this Session's Computer Use state",
         ),
+        (
+            "desktop",
+            "Observe every display and the window stack on an opted-in Mac",
+        ),
     ):
         leaf = computer_observe_subparsers.add_parser(
             name,
@@ -16187,6 +16206,7 @@ def build_parser():
         ("hotkey", "Press a key combination"),
         ("scroll", "Scroll an observed target"),
         ("drag", "Drag an observed target"),
+        ("desktop-input", "Send a typed action against a recent desktop frame on an opted-in Mac"),
         ("set-value", "Set an observed control value"),
         ("launch", "Launch an application or URL"),
         ("force-quit", "Force-terminate an application; unsaved state is lost."),
@@ -18711,6 +18731,9 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("computer", "observe", "windows"): "member",
     ("computer", "observe", "window"): "member",
     ("computer", "observe", "session"): "member",
+    # Desktop mode also requires the instance switch at Controller dispatch.
+    ("computer", "observe", "desktop"): "member",
+    ("computer", "desktop-input"): "member",
     ("computer", "cursor", "theme"): "member",
     ("computer", "run"): "member",
     ("computer", "js"): "member",

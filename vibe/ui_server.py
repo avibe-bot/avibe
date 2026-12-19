@@ -218,6 +218,89 @@ def _desktop_computer_use_supported() -> bool:
     return desktop_computer_use_shell_is_live()
 
 
+async def _desktop_control_setting_supported() -> bool:
+    """Compatibility predicate for callers that only need a boolean."""
+
+    if _desktop_host_platform() != "macos":
+        return False
+    if not await asyncio.to_thread(_desktop_computer_use_supported):
+        return False
+    from vibe import internal_client
+    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
+
+    try:
+        capabilities = await internal_client.desktop_capabilities()
+    except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
+        return False
+    return capabilities.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE
+
+
+async def _desktop_control_setting_availability() -> dict[str, Any]:
+    """Describe whether the full-desktop switch can be enabled on this host."""
+
+    if _desktop_host_platform() != "macos":
+        return {
+            "supported": False,
+            "available": False,
+            "reason": "unsupported_host",
+        }
+    if not await asyncio.to_thread(_desktop_computer_use_supported):
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "desktop_runtime_unavailable",
+        }
+
+    from vibe import internal_client
+    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
+
+    try:
+        capabilities = await internal_client.desktop_capabilities()
+    except (internal_client.InternalServerTimeout, internal_client.InternalServerUnavailable):
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "controller_unavailable",
+        }
+    if capabilities.get("computer_use_desktop_profile") != COMPUTER_USE_DESKTOP_PROFILE:
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "desktop_profile_unavailable",
+        }
+
+    # A live shell can still be waiting for the two macOS grants that make
+    # desktop observation safe. Keep the row visible so the user can see the
+    # reason, but do not allow the switch to be enabled until the grants exist.
+    from core.computer_use import effective_computer_use_status
+
+    status = await asyncio.to_thread(effective_computer_use_status)
+    if status.status == "needs_permission":
+        return {
+            "supported": True,
+            "available": False,
+            "reason": status.reason or "permission_required",
+        }
+    if status.status != "ready":
+        reason = status.reason or "desktop_runtime_unavailable"
+        if status.status == "off" and reason in {"never_enabled", "toggle_off"}:
+            reason = "computer_use_off"
+        elif reason in {"shell_not_running", "daemon_unreachable"}:
+            reason = "desktop_runtime_unavailable"
+        elif reason in {"state_unverified", "invalid_state_file", "snapshot_invalid"}:
+            reason = "computer_use_state_unverified"
+        return {
+            "supported": True,
+            "available": False,
+            "reason": reason,
+        }
+    return {
+        "supported": True,
+        "available": True,
+        "reason": None,
+    }
+
+
 class _ShowEventDispatchOutcome(str, Enum):
     ACCEPTED = "accepted"
     IN_FLIGHT = "in_flight"
@@ -5794,6 +5877,54 @@ _POINTS = "/api/sessions/{session_id}/restore-points"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
+_DESKTOP_CONTROL_SETTING = "/api/settings/computer-use/full-desktop"
+
+
+@app.get(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
+@app.put(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
+async def desktop_control_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.can_change_desktop_control:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        availability = await _desktop_control_setting_availability()
+        try:
+            config = await asyncio.to_thread(V2Config.load)
+            enabled = config.runtime.computer_use_desktop_enabled
+        except (OSError, ValueError):
+            enabled = None
+        if request.method == "GET":
+            return jsonify({**availability, "enabled": enabled})
+        body = request.json
+        if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        if body["enabled"] and not availability["available"]:
+            return jsonify({
+                "ok": False,
+                "code": "desktop_control_unavailable",
+                "reason": availability["reason"],
+            }), 409
+        try:
+            config = await asyncio.to_thread(
+                api.save_config,
+                {"runtime": {"computer_use_desktop_enabled": body["enabled"]}},
+                user_context=authority,
+                desktop_control_choice=True,
+            )
+        except (ValueError, OSError):
+            return jsonify({
+                "ok": False,
+                "code": "desktop_control_save_failed",
+                "reason": "desktop_control_save_failed",
+            }), 409
+        return jsonify({
+            **availability,
+            "enabled": config.runtime.computer_use_desktop_enabled,
+        })
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 # Fixed English guidance for Agents using the Web API. The UI localizes by code.
@@ -14611,7 +14742,9 @@ async def sessions_messages_create(session_id: str):
                     allow_retained_input=allow_retained_input,
                 )
             else:
-                row = admit_input(conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key).delivery
+                row = admit_input(
+                    conn, envelope, delivery_id=delivery_id, dedupe_key=dedupe_key,
+                ).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
             if not (answer_action or retry_for or keep_draft):

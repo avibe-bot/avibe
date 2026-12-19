@@ -134,8 +134,8 @@ def _kernel_platform_supported() -> bool:
 
 
 def _status_invalidation_reason(status: Any) -> str | None:
-    if getattr(status, "reason", None) == "desktop_unavailable":
-        return "desktop_unavailable"
+    if getattr(status, "reason", None) == "desktop_runtime_unavailable":
+        return "desktop_runtime_unavailable"
     if getattr(status, "status", None) == "off":
         return "computer_use_off"
     if os.name == "nt" and (
@@ -161,7 +161,7 @@ def _default_status() -> Any:
         and status.reason == "never_enabled"
         and not desktop_computer_use_shell_is_live()
     ):
-        return ComputerUseStatus("unavailable", "desktop_unavailable")
+        return ComputerUseStatus("unavailable", "desktop_runtime_unavailable")
     return status
 
 
@@ -311,13 +311,13 @@ class ComputerJsKernelManager:
         discarded = bool(slot and slot.kernel and slot.kernel.alive)
         self._invalidate_slot(session_id, "reset")
         status = await self._computer_use_status()
-        if _status_invalidation_reason(status) == "desktop_unavailable":
+        if _status_invalidation_reason(status) == "desktop_runtime_unavailable":
             return {
                 "ok": False,
                 "error": _envelope(
                     "computer_use_unavailable",
                     "Computer Use needs Avibe Desktop.",
-                    params={"status": "unavailable", "reason": "desktop_unavailable"},
+                    params={"status": "unavailable", "reason": "desktop_runtime_unavailable"},
                 ),
             }
         return {"ok": True, "discarded": discarded}
@@ -420,7 +420,7 @@ class ComputerJsKernelManager:
                     "computer_use_unavailable",
                     "Computer Use is off." if invalidation == "computer_use_off"
                     else "Computer Use needs Avibe Desktop."
-                    if invalidation == "desktop_unavailable"
+                    if invalidation == "desktop_runtime_unavailable"
                     else "Computer Use needs a compatible Runtime.",
                     params={"status": getattr(status, "status", None), "reason": getattr(status, "reason", None)},
                 )

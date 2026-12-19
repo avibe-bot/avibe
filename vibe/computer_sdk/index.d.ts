@@ -163,7 +163,55 @@ export interface LaunchEffect extends Effect {
   app: AppHandle;
 }
 
+/** Pixels in one image from this frame, with (0, 0) at its top left. */
+export interface DesktopPoint {
+  display_id: number;
+  x: number;
+  y: number;
+}
+
+export type DesktopAction =
+  | { kind: "click" | "double_click" | "right_click" | "move"; point: DesktopPoint }
+  | { kind: "key"; key: string }
+  | { kind: "hotkey"; key: string; modifiers: string[] }
+  | { kind: "type"; text: string };
+
+export interface DesktopBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopFrame {
+  frame_id: string;
+  displays: Array<{
+    id: number;
+    bounds: DesktopBounds;
+    width_px: number;
+    height_px: number;
+    screenshot_path?: string;
+  }>;
+  windows: Array<{
+    pid: number;
+    window_id: number;
+    layer: number;
+    z_index: number;
+    app_name: string;
+    title: string;
+    bounds: DesktopBounds;
+  }>;
+  focus: [pid: number, windowId: number] | null;
+  refusal?: { code: string; dispatched: false | null };
+}
+
 export interface Computer {
+  /** Available to active Turns while the Mac instance's full desktop setting is on. */
+  readonly desktop: {
+    observe(): Promise<DesktopFrame>;
+    /** Frames are single-use. On target change, inspect the new observation before deciding what to do. */
+    input(frameId: string, action: DesktopAction): Promise<Effect & { observation?: DesktopFrame }>;
+  };
   readonly clipboard: {
     read(options?: ActionOptions): Promise<Record<string, unknown>>;
     write(text: string): Promise<Effect>;

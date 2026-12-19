@@ -116,6 +116,7 @@ def _fake_controller(
     *,
     click_error: str | None = None,
     driver_refusal: dict | None = None,
+    desktop_responses: dict[str, dict] | None = None,
     initial_click_error: str = "observe_first",
     duplicate_within: bool = False,
     dynamic_elements_after_action: bool = False,
@@ -412,6 +413,8 @@ def _fake_controller(
                         },
                         is_error=True,
                     )
+                elif desktop_responses and tool in desktop_responses:
+                    body = desktop_responses[tool]
                 elif tool == "click":
                     clicks += 1
                     if driver_refusal is not None:
@@ -515,6 +518,7 @@ def _run_node_script(
     *,
     click_error: str | None = None,
     driver_refusal: dict | None = None,
+    desktop_responses: dict[str, dict] | None = None,
     initial_click_error: str = "observe_first",
     duplicate_within: bool = False,
     dynamic_elements_after_action: bool = False,
@@ -552,6 +556,7 @@ def _run_node_script(
     with _fake_controller(
         click_error=click_error,
         driver_refusal=driver_refusal,
+        desktop_responses=desktop_responses,
         initial_click_error=initial_click_error,
         duplicate_within=duplicate_within,
         dynamic_elements_after_action=dynamic_elements_after_action,
@@ -1539,6 +1544,52 @@ export default async () => {
         "ok": True,
         "result": {"typed": True, "code": "target_busy"},
     }
+
+
+@pytest.mark.parametrize(("dispatched", "effect"), [(False, "refused"), (None, "unverifiable")])
+def test_desktop_sdk_refresh_has_two_images_and_never_replays(tmp_path: Path, dispatched, effect) -> None:
+    from core.computer_server import _fold_tool_result
+
+    def frame(frame_id, **fields):
+        response = _result({
+            "frame_id": frame_id,
+            "displays": [{"id": 7}, {"id": 42}],
+            **fields,
+        }, image=True)
+        response["result"]["content"].append({
+            "type": "image", "data": base64.b64encode(b"second-display").decode(),
+            "mimeType": "image/png",
+        })
+        return response
+
+    replacement = frame("new-frame", refusal={"code": "desktop_target_changed", "dispatched": dispatched})
+    replacement["result"] = _fold_tool_result(replacement, tool_name="avibe_desktop_input")
+    result, _, requests = _run_node_script(
+        tmp_path,
+        '''
+import { computer } from "@avibe/computer";
+export default async () => {
+  const frame = await computer.desktop.observe();
+  const action = {kind: "click", point: {display_id: 42, x: 20, y: 30}};
+  return computer.desktop.input(frame.frame_id, action);
+};
+''',
+        desktop_responses={
+            "get_avibe_desktop_state": frame("old-frame"),
+            "avibe_desktop_input": replacement,
+        },
+    )
+    assert result["ok"] is True, result
+    assert result["result"]["effect"] == effect
+    observation = result["result"]["observation"]
+    assert observation["frame_id"] == "new-frame"
+    first, second = observation["displays"]
+    assert Path(first["screenshot_path"]).read_bytes() == b"png-fixture"
+    assert Path(second["screenshot_path"]).read_bytes() == b"second-display"
+    calls = [entry["payload"] for entry in requests if entry["path"].endswith("/request")]
+    assert [call["tool"] for call in calls] == ["get_avibe_desktop_state", "avibe_desktop_input"]
+    assert calls[-1]["descriptor"] is None
+    assert calls[-1]["arguments"]["frame_id"] == "old-frame"
 
 
 def test_sdk_keeps_the_released_desktop_busy_alias(tmp_path: Path) -> None:
