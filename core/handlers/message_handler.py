@@ -48,6 +48,10 @@ logger = logging.getLogger(__name__)
 SUBAGENT_REACTION_EMOJI = "🤖"
 
 
+class _EmptyDelivery(ValueError):
+    """No amount of retrying can deliver an empty native input."""
+
+
 def _uses_namespaced_subagent_session(backend: Optional[str]) -> bool:
     """Native CLI backends whose subagents run under a namespaced session/process."""
     return bool(backend) and backend in NATIVE_CLI_BACKENDS and backend != "opencode"
@@ -947,7 +951,14 @@ class MessageHandler(BaseHandler):
             logger.info("Skipping Agent dispatch for Bot-bound IM scope on %s", resolve_context_platform(context))
             return None if is_human else BotRoute.agent_required
         except Exception as e:
-            context.resolve_inbound(received=False)
+            # Only a transport with a pending receipt can replay this input.
+            # Do not announce failure while that transport still has a retry.
+            retryable = False
+            if context.on_inbound_result is not None:
+                from core.vibe_agents import AgentUnavailableError
+                from modules.agents.model_hub import ModelSupplyRefusal
+
+                retryable = not isinstance(e, (AgentUnavailableError, ModelSupplyRefusal, _EmptyDelivery))
             logger.error(f"Error processing user message: {e}", exc_info=True)
             # Clean up reaction on any exception
             try:
@@ -961,8 +972,10 @@ class MessageHandler(BaseHandler):
                     )
             except Exception as cleanup_err:
                 logger.debug(f"Failed to clean up reaction on error: {cleanup_err}")
-            if not bool(getattr(request, "failure_handled", False)):
+            if not (retryable and context.inbound_retry_available) and not getattr(request, "failure_handled", False):
                 await self._emit_agent_dispatch_failure(context, request, e)
+            if retryable:
+                context.resolve_inbound(received=False)
             return str(e)
         except BaseException:
             # Cancellation is not an Exception. Whoever starts the indicator
@@ -1253,9 +1266,7 @@ class MessageHandler(BaseHandler):
                         dispatch_text,
                         has_attachments=bool(attachment_refs),
                     ):
-                        raise ValueError(
-                            "Message contains no deliverable text or attachment"
-                        )
+                        raise _EmptyDelivery("Message contains no deliverable text or attachment")
 
                     # Host-only admission context, not client metadata or Harness authority.
                     # Quick-reply echoes and legacy inputs can lack a native message ID.

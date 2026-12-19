@@ -1,18 +1,22 @@
 """WeChat polling through the durable IM gate (MESSAGE-DELIVERY-338)."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select
 
 from core.handlers import im_delivery
+from core.handlers.message_handler import MessageHandler
+from core.vibe_agents import AgentUnavailableError
 from modules.im import wechat
 from modules.im.wechat import WeChatBot, WeChatConfig
 from modules.settings_manager import SettingsManager
 from storage.models import message_deliveries
 from tests.test_im_bot_delivery import app  # noqa: F401
+from tests.test_message_handler_typing import _StubController, _StubSessionHandler
 from tests.test_scope_bot_routing import patch, store  # noqa: F401
+from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # noqa: F401
 
 
 def message(mid, user="pat"):
@@ -88,6 +92,39 @@ async def test_restart_replays_interrupted_batch_through_bot_admission(wire, app
     with store._service.engine.connect() as conn:
         assert len(conn.scalars(select(message_deliveries.c.id)).all()) == 2
     await asyncio.gather(*second._message_callback_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,attempts,notices,deliveries", [
+    ("disabled", 1, [1], 0), ("missing", 1, [1], 0), ("transient", 2, [], 1), ("persistent", 5, [5], 0),
+])
+async def test_agent_failure_reported_only_on_terminal_attempt(
+    wire, managers, monkeypatch, failure, attempts, notices, deliveries,
+):
+    batch, cursors = wire
+    batch.pop()
+    manager, _, engine, _, _ = managers
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: engine)
+    controller = _StubController(platform="wechat", ack_mode="typing", typing_result=True)
+    controller.session_turns = manager
+    handler = MessageHandler(controller)
+    sessions = _StubSessionHandler()
+    handler.set_session_handler(sessions)
+    if failure in {"disabled", "missing"}:
+        error = AgentUnavailableError("unavailable", agent_name="demo", reason=failure)
+        sessions.get_session_info = Mock(side_effect=error)
+    else:
+        errors = [OSError("busy"), "ses_fsm"] if failure == "transient" else OSError("busy")
+        sessions.ensure_agent_session_id = Mock(side_effect=errors)
+    reported = []
+    handler._emit_agent_dispatch_failure = AsyncMock(side_effect=lambda *_: reported.append(len(cursors)))
+    bot = client(handler.handle_user_message)
+    await asyncio.wait_for(bot._poll_loop(), 3)
+    await asyncio.gather(*bot._message_callback_tasks)
+    assert reported == notices
+    assert cursors == [""] * attempts + ["next"]
+    with engine.connect() as conn:
+        assert len(conn.scalars(select(message_deliveries.c.id)).all()) == deliveries
 
 
 @pytest.mark.asyncio

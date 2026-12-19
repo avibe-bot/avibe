@@ -1301,19 +1301,25 @@ class WeChatBot(BaseIMClient):
                     self._maybe_clean_dedup_set()
                     if key in self._seen_message_ids:
                         continue
+                    attempt = attempts + 1 if key == failed_key else 1
                     try:
-                        if not await self._receive_one(msg):
+                        if not await self._receive_one(msg, retry_available=attempt < _MAX_RECEIVE_ATTEMPTS):
                             # A cancelled controller callback is not a poison item.
                             await asyncio.sleep(_SHORT_RETRY_SECONDS)
                             break
                     except Exception:
-                        attempts = attempts + 1 if key == failed_key else 1
+                        attempts = attempt
                         failed_key = key
                         if attempts < _MAX_RECEIVE_ATTEMPTS:
                             logger.exception("Retrying WeChat batch after receive failure %d for %s", attempts, key[1])
                             await asyncio.sleep(_SHORT_RETRY_SECONDS * 2 ** (attempts - 1))
                             break
                         logger.exception("Skipping WeChat message after %d failed attempts: %s", attempts, key[1])
+                        if self.sessions:
+                            try:
+                                self.sessions.try_record_processed_message(*self._disposition_key(*key))
+                            except Exception:
+                                logger.exception("Could not persist skipped WeChat message")
                     self._seen_message_ids.add(key)
                 else:
                     # Only a fully handled batch can acknowledge the server cursor.
@@ -1339,9 +1345,9 @@ class WeChatBot(BaseIMClient):
     # Inbound message processing
     # ------------------------------------------------------------------
 
-    async def _receive_one(self, msg: dict) -> bool:
+    async def _receive_one(self, msg: dict, *, retry_available: bool) -> bool:
         # Wait without forwarding poll cancellation into an in-flight write.
-        receive = asyncio.create_task(self._process_inbound_message(msg))
+        receive = asyncio.create_task(self._process_inbound_message(msg, retry_available=retry_available))
         try:
             await asyncio.wait({receive})
         except asyncio.CancelledError:
@@ -1443,7 +1449,11 @@ class WeChatBot(BaseIMClient):
             return
         self._clear_pending_bind_menu_hint(context.user_id, user)
 
-    async def _process_inbound_message(self, msg: dict) -> None:
+    @staticmethod
+    def _disposition_key(user: str, message_id: str) -> tuple[str, str, str]:
+        return f"im:wechat:{user}", "wechat:poll", message_id
+
+    async def _process_inbound_message(self, msg: dict, *, retry_available: bool = False) -> None:
         """Convert an iLink message and wait for admission or a policy disposition."""
         message_id = str(msg.get("message_id", ""))
         from_user = msg.get("from_user_id", "")
@@ -1453,7 +1463,7 @@ class WeChatBot(BaseIMClient):
 
         # Commands and denials have no Delivery. A later failure in this batch
         # must not repeat a command or reinterpret a denial after a new binding.
-        disposition = (f"im:wechat:{from_user}", "wechat:poll", message_id)
+        disposition = self._disposition_key(from_user, message_id)
         if self.sessions and self.sessions.has_processed_message(*disposition):
             return
 
@@ -1480,6 +1490,7 @@ class WeChatBot(BaseIMClient):
             thread_id=None,  # No threads in WeChat
             message_id=message_id,
             platform="wechat",
+            inbound_retry_available=retry_available,
             platform_specific={
                 "platform": "wechat",
                 "message": msg,
@@ -1540,6 +1551,10 @@ class WeChatBot(BaseIMClient):
             return
 
         await self._receive_callback(context, text)
+        if context.on_inbound_result is not None and self.sessions:
+            # A policy disposition (e.g. disabled Agent) has no Delivery to
+            # suppress a repeat notice if a later item interrupts this batch.
+            self.sessions.try_record_processed_message(*disposition)
 
     # ------------------------------------------------------------------
     # Text / media extraction
@@ -1723,14 +1738,9 @@ class WeChatBot(BaseIMClient):
             return
         try:
             path = self._get_sync_buf_path()
-            path.write_text(
-                json.dumps({"sync_buf": sync_buf}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            write_atomic(path, json.dumps({"sync_buf": sync_buf}, ensure_ascii=False))
             self._persisted_sync_buf = sync_buf
         except Exception as exc:
-            # write_text may have truncated the previous file before failing.
-            self._persisted_sync_buf = None
             logger.warning("Failed to save sync buffer: %s", exc)
 
     # ------------------------------------------------------------------
