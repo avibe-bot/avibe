@@ -218,18 +218,48 @@ def test_chat_codec_cannot_insert_a_second_system_message_in_the_middle_of_histo
 def test_older_settings_writer_preserves_future_sections_and_enforces_integer_period(engine):
     # Keeping the digest knob in a separate write would erase future feature sections on rollback.
     with engine.begin() as conn:
-        assert store.settings(conn) == {'enabled': False, 'digest': {'digest_cooldown_minutes': 10}}
+        assert store.settings(conn) == {'enabled': False, 'digest': {'digest_cooldown_minutes': 10},
+                                        'rooms': {'enabled': False}}
         future = {'enabled': True, 'digest': {'threshold': 42}, 'wake': {'enabled': False}}
         conn.exec_driver_sql('INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?)',
                              ('experimental.session-whiteboard', json.dumps(future), 'now'))
         for invalid in (0, -2, 241, False, '10', 1.1):
             with pytest.raises(ValueError):
                 store.update_settings(conn, {'digest': {'digest_cooldown_minutes': invalid}})
+        assert store.settings(conn)['rooms'] == {'enabled': False}
+        store.update_settings(conn, {'rooms': {'enabled': True}})
         store.update_settings(conn, {'digest': {'digest_cooldown_minutes': 1}})
-        assert store.settings(conn) == {**future, 'digest': {'threshold': 42, 'digest_cooldown_minutes': 1}}
+        assert store.settings(conn) == {**future, 'digest': {'threshold': 42, 'digest_cooldown_minutes': 1},
+                                        'rooms': {'enabled': True}}
         now = datetime.now(timezone.utc)
         assert store.reserve(conn, 'parent', now)
         assert store.reserve(conn, 'parent', now + timedelta(minutes=1))
+
+
+@pytest.mark.parametrize('role', ['owner', 'member'])
+def test_whiteboard_api_only_owner_can_patch_rooms_without_changing_other_sections(engine, tmp_path, monkeypatch, role):
+    # The storage tests cannot catch a settings route filtering out new sections, or
+    # accidentally letting a Member cross the Owner-only read or write boundary.
+    from tests.test_source_filter_log import _client
+    from vibe import internal_client, ui_server
+
+    controller = SimpleNamespace(agent_service=SimpleNamespace(agents={'vibey': SimpleNamespace(digests=Digests(engine, None))}))
+    client, options = _client(tmp_path, role)
+    monkeypatch.setattr(ui_server, '_projects_engine', lambda: engine)
+    monkeypatch.setattr(internal_client, 'session_digest', lambda data: handle(controller, data))
+    path = '/api/settings/experimental/session-whiteboard'
+    if role != 'owner':
+        assert client.get(path, **options).status_code == 403
+        assert client.put(path, json={'rooms': {'enabled': True}}, **options).status_code == 403
+        return
+    before = client.get(path, **options).get_json()
+    assert before == {'enabled': False, 'digest': {'digest_cooldown_minutes': 10}, 'rooms': {'enabled': False}}
+    for invalid in (None, [], {'enabled': 1}, {'enabled': 'true'}, {'enabled': None}, {'other': False}):
+        assert client.put(path, json={'enabled': True, 'rooms': invalid}, **options).status_code == 400
+    assert client.get(path, **options).get_json() == before
+    patch = {'rooms': {'enabled': True}}
+    assert client.put(path, json=patch, **options).get_json() == {**before, **patch}
+    assert client.get(path, **options).get_json() == {**before, **patch}
 
 
 def test_indexed_reservation_survives_restart_and_only_the_latest_attempt_can_finish(engine):

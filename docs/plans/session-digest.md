@@ -7,10 +7,10 @@
 Owner-only `GET` and `PUT /api/settings/experimental/session-whiteboard`. Default object:
 
 ```json
-{"enabled":false,"digest":{"digest_cooldown_minutes":10}}
+{"enabled":false,"digest":{"digest_cooldown_minutes":10},"rooms":{"enabled":false}}
 ```
 
-PUT updates only supplied fields. The master switch must be boolean. The digest period is an integer from 1 to 240 minutes. Each mechanism owns one nested section. Preserve unrecognized stored sections and fields. A period change applies to existing attempts too. The ledger survives restart: each provider attempt including a discarded or failed one starts a new window; a local refusal does not. An older completion cannot replace a newer attempt. Keep the latest successful answer through a failed refresh; delete with its Session. A conversation reset or restore-point return forgets the captured upload, clears the earlier answer and fences in-flight completions without erasing a paid window. This is independent of checkpoint memory (`session_digests`).
+PUT updates only supplied fields. The master switch and `rooms.enabled` must be booleans. A missing rooms section reads as disabled. A rooms-only patch does not change the master switch or digest period. The digest period is an integer from 1 to 240 minutes. Each mechanism owns one nested section. Preserve unrecognized stored sections and fields. A period change applies to existing attempts too. The ledger survives restart: each provider attempt including a discarded or failed one starts a new window; a local refusal does not. An older completion cannot replace a newer attempt. Keep the latest successful answer through a failed refresh; delete with its Session. A conversation reset or restore-point return forgets the captured upload, clears the earlier answer and fences in-flight completions without erasing a paid window. This is independent of checkpoint memory (`session_digests`).
 
 ## Side question
 

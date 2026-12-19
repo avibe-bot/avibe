@@ -9,18 +9,33 @@ from typing import Iterable
 from sqlalchemy.engine import Connection
 
 _KEY = 'experimental.session-whiteboard'
-_DEFAULT_MINUTES = 10
+_SECTIONS = {
+    'digest': {'digest_cooldown_minutes': (10, lambda value: type(value) is int and 1 <= value <= 240)},
+    'rooms': {'enabled': (False, lambda value: type(value) is bool)},
+}
 
 
-def _validated(data: dict) -> dict:
-    if not isinstance(data, dict) or not isinstance(data.get('digest', {}), dict):
+def _validated(data: dict, *, patch: bool = False) -> dict:
+    if not isinstance(data, dict) or type(data.get('enabled', False)) is not bool:
         raise ValueError('invalid_payload')
-    active = data.get('enabled', False)
-    digest = data.get('digest', {})
-    period = digest.get('digest_cooldown_minutes', _DEFAULT_MINUTES)
-    if type(active) is not bool or type(period) is not int or not 1 <= period <= 240:
+    if patch and (not data or data.keys() - {'enabled', *_SECTIONS}):
         raise ValueError('invalid_payload')
-    return {**data, 'enabled': active, 'digest': {**digest, 'digest_cooldown_minutes': period}}
+    result = dict(data)
+    if not patch:
+        result.setdefault('enabled', False)
+    for section, fields in _SECTIONS.items():
+        if patch and section not in data:
+            continue
+        values = data.get(section, {})
+        if not isinstance(values, dict) or (patch and values.keys() - fields.keys()):
+            raise ValueError('invalid_payload')
+        result[section] = dict(values)
+        for key, (default, valid) in fields.items():
+            if not valid(values.get(key, default)):
+                raise ValueError('invalid_payload')
+            if not patch:
+                result[section].setdefault(key, default)
+    return result
 
 
 def settings(conn: Connection) -> dict:
@@ -37,13 +52,12 @@ def enabled(conn: Connection) -> bool:
 
 
 def update_settings(conn: Connection, patch: dict) -> dict:
-    """Patch known fields only; an older client cannot erase other mechanisms or future digest fields."""
-    _validated(patch)
-    if not patch or set(patch) - {'enabled', 'digest'} or set(patch.get('digest', {})) - {'digest_cooldown_minutes'}:
-        raise ValueError('invalid_payload')
+    """Only change supplied, known fields. Preserve future mechanisms and section keys."""
+    patch = _validated(patch, patch=True)
     data = settings(conn)
     data['enabled'] = patch.get('enabled', data['enabled'])
-    data['digest'].update(patch.get('digest', {}))
+    for section in _SECTIONS:
+        data[section].update(patch.get(section, {}))
     conn.exec_driver_sql(
         'INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) '
         'ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at',
