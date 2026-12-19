@@ -1334,6 +1334,7 @@ class _WindowHandleUpstream(FakeUpstream):
         super().__init__()
         self.window_open = True
         self.observation_error: dict[str, Any] | None = None
+        self.observation_override: dict[str, Any] | None = None
 
     async def request(
         self,
@@ -1373,6 +1374,7 @@ class _WindowHandleUpstream(FakeUpstream):
                     "pid": 41,
                     "window_id": 9,
                     "elements": [{"element_token": "s1:2", "role": "AXButton"}],
+                    **(self.observation_override or {}),
                 },
             }
         else:
@@ -3674,7 +3676,7 @@ def test_ownership_refusal_preserves_driver_evidence(code, nested):
     assert evidence["diagnostics"] == refusal["diagnostics"]
     if code != "off_space_or_ax_unresolved":
         assert payload["detail"] == (
-            "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue."
+            "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again."
         )
         assert payload["params"]["driver_detail"] == refusal["reason"]
     else:
@@ -3682,6 +3684,56 @@ def test_ownership_refusal_preserves_driver_evidence(code, nested):
     # A diagnostic code alone cannot assert that no actuator ran.
     assert "dispatched" not in payload
     assert json.loads(result["content"][0]["text"]) == payload
+
+
+@pytest.mark.parametrize("kind, owner", [
+    ("system_privacy", "macOS privacy dialog"),
+    ("credential", "macOS credential dialog"),
+    ("unknown", "Unclassified dialog"),
+    ("app_dialog", "Fixture"),
+])
+def test_positive_dialog_diagnostic_is_content_free(kind, owner):
+    raw = {"owner": "Fixture" if kind == "app_dialog" else "private owner", "kind": kind,
+           "next_action": "human_action_required", "title": "private title",
+           "buttons": ["private label"], "screenshot": "private image", "element_token": "private token"}
+    observation = {"pid": 41, "window_id": 9, "elements": [{"element_token": "private token"}],
+                   "capture_id": "private capture", "blocked_by_dialog": raw}
+    result = _fold_tool_result({"result": {"content": [{"type": "image", "data": "private image"}],
+                              "structuredContent": observation}}, tool_name="get_window_state")
+    payload = result["structuredContent"]
+    assert payload["observation_only"] is True
+    assert payload["elements"] == []
+    assert payload["blocked_by_dialog"] == {"owner": owner, "kind": kind, "title": None,
+        "buttons": None, "screenshot": None, "next_action": "human_action_required"}
+    assert "private" not in json.dumps(result)
+    assert "capture_id" not in payload
+    assert all(item["type"] != "image" for item in result["content"])
+
+    refused = _fold_tool_result({"result": {"isError": True, "structuredContent": {
+        "code": "app_dialog_unresolved", "effect": "refused", "blocked_by_dialog": raw},
+        "content": []}}, tool_name="click")
+    assert refused["structuredContent"]["params"]["blocked_by_dialog"] == payload["blocked_by_dialog"]
+    assert refused["structuredContent"]["code"] == "app_dialog_unresolved"
+    assert "dispatched" not in refused["structuredContent"]
+    assert "private" not in json.dumps(refused)
+
+
+@pytest.mark.asyncio
+async def test_blocked_observation_retires_previous_input_admission(tmp_path):
+    server, upstream = _window_handle_server(tmp_path)
+    target = {"session": "ses-script", "pid": 41, "window_id": 9}
+    await server.call_tool("get_window_state", target)
+    upstream.observation_override = {"blocked_by_dialog": {
+        "owner": "Fixture", "kind": "app_dialog", "next_action": "human_action_required"}}
+    blocked = await server.call_tool("get_window_state", target)
+    assert blocked["structuredContent"]["observation_only"] is True
+    assert blocked["structuredContent"]["elements"] == []
+    for address in ({"element_token": "s1:2"}, {"x": 10, "y": 10}):
+        result = await server.call_tool("click", {**target, **address})
+        assert result["structuredContent"]["code"] == "observe_first"
+        assert result["structuredContent"]["dispatched"] is False
+    assert all(call[1]["name"] != "click" for call in upstream.calls)
+    await server.close()
 
 
 @pytest.mark.parametrize("tool", ["click", "invoke_menu"])

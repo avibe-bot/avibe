@@ -80,11 +80,13 @@ once it stops changing or the timeout ends.
 
 Readiness describes observable content. The driver must still prove where an
 input would go. An observation with `observation_only: true` has no action
-tokens or screenshot capture binding. A visible dialog with
-`app_dialog_unresolved` needs manual handling: tell the user that Computer Use
-cannot confirm input would reach only this window, ask them to handle it, and
-observe again afterward. Do not substitute Return/Escape, a pixel click,
-foreground delivery, or a PID-only key for a refused exact-window action.
+tokens or screenshot capture binding. If the result contains `blocked_by_dialog`,
+tell the user to handle the reported dialog on their Mac. This is passive
+correlation evidence, not an input target. The legacy `app_dialog_unresolved`
+code alone means the window is visible but its accessibility surface cannot be
+resolved; the reason is unconfirmed. Ask the user to check it manually. Do not
+substitute Return/Escape, a pixel click, foreground delivery, or a PID-only key
+for a refused exact-window action.
 
 An explicit Dock target returns `dock_unsupported`. Computer Use cannot control
 the Dock; ask the user to remove an icon by dragging it out manually. Do not

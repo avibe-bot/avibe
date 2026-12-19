@@ -204,6 +204,18 @@ def test_argument_contract_rejects_manual_session_and_maps_screenshot_output(tmp
     )["screenshot_out_file"] == str(output.resolve())
 
 
+@pytest.mark.parametrize("is_error", [False, True])
+def test_human_result_surfaces_positive_blocker(is_error):
+    evidence = {"kind": "credential", "owner": "macOS credential dialog", "next_action": "human_action_required"}
+    payload = {"code": "app_dialog_unresolved", "params": {"blocked_by_dialog": evidence}} if is_error else {
+        "elements": [], "blocked_by_dialog": evidence, "observation_only": True}
+    result = _structured(payload)
+    result["isError"] = is_error
+    output = format_human_result("get_window_state", result, translate=_translate)
+    assert "Blocking dialog: macOS credential dialog (credential)" in output
+    assert "Handle it on your Mac" in output
+
+
 def test_human_observation_output_surfaces_accessibility_and_tokens() -> None:
     output = format_human_result(
         "get_window_state",
@@ -1225,8 +1237,8 @@ def test_turn_end_does_not_cancel_session_keyed_computer_use_request() -> None:
 @pytest.mark.parametrize("code, english, chinese", [
     (
         "app_dialog_unresolved",
-        "This dialog is visible, but Computer Use can't confirm that input would reach only this window. Handle it manually, then continue.",
-        "能看到这个弹窗，但无法确认操作只会作用于它。请手动处理后再继续。",
+        "Computer Use cannot confirm why this window is unavailable or whether input would reach it. Check the window manually, then observe it again.",
+        "电脑操作暂时无法确认窗口不可用的原因，也无法确认输入会作用于该窗口。请手动检查窗口，再重新观察。",
     ),
     (
         "dock_unsupported",

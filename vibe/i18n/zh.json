@@ -1275,7 +1275,7 @@
         "activeTurnRequired": "Computer Use 要求调用方当前有活动的 Avibe Turn。",
         "computerUseUnavailable": "Computer Use 当前不可用（状态={statusCode}：{status}；原因={reasonCode}：{reason}）。",
         "targetBusy": "请求的 Computer Use 目标正忙，请在当前操作完成后重试。",
-        "appDialogUnresolved": "能看到这个弹窗，但无法确认操作只会作用于它。请手动处理后再继续。",
+        "appDialogUnresolved": "电脑操作暂时无法确认窗口不可用的原因，也无法确认输入会作用于该窗口。请手动检查窗口，再重新观察。",
         "dockUnsupported": "电脑操作无法控制程序坞。若要移除图标，请手动将它拖出程序坞。",
         "systemMenuUnsupported": "电脑操作无法通过 App 窗口使用这个系统菜单。请手动选择。",
         "menuSourceUnproven": "无法确认这个菜单的来源和操作范围。请手动选择。",
@@ -1348,6 +1348,7 @@
           "degraded": "降级（{reason}）",
           "partial": "部分可用"
         },
+        "blockingDialog": "阻塞弹窗：{owner}（{kind}）。请在 Mac 上手动处理，再重新观察原窗口。",
         "elementTokens": "元素 token：",
         "apps": "应用：",
         "windows": "窗口：",

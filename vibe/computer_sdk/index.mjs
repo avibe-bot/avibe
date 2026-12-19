@@ -751,15 +751,48 @@ class AppHandle {
   }
 
   async window(selector = {}) {
-    return sdkStep("app.window", async () => this._resolveWindow(selector));
+    return sdkStep("app.window", async () =>
+      this._withWindowLookupEvidence(() => this._resolveWindow(selector)),
+    );
   }
 
   async waitFor(selector = {}, options) {
     return sdkStep("app.waitFor", async () =>
-      poll("Window wait", options, (deadline) =>
-        this._resolveWindow(selector, deadline),
+      this._withWindowLookupEvidence(() =>
+        poll("Window wait", options, (deadline) =>
+          this._resolveWindow(selector, deadline),
+        ),
       ),
     );
+  }
+
+  async _withWindowLookupEvidence(lookup) {
+    try {
+      return await lookup();
+    } catch (error) {
+      if (!(error instanceof NotFound || (error instanceof Timeout && error.code === "timeout")) || !this.pid) {
+        throw error;
+      }
+      // This is a single supplemental read after a failed lookup, never a
+      // polling loop or a substitute handle. Older drivers simply return
+      // their existing current-screen window list.
+      try {
+        const result = await callHandleTool(this, "list_windows", {
+          pid: this.pid,
+          on_screen_only: true,
+        }, performance.now() + 1000);
+        const blocker = structured(result).blocked_by_dialog;
+        if (blocker?.next_action === "human_action_required") {
+          error.params = { ...error.params, blocked_by_dialog: sanitizePublic(blocker) };
+        }
+      } catch (diagnosticError) {
+        if (!(diagnosticError instanceof ControllerFault || diagnosticError instanceof Timeout)) {
+          throw diagnosticError;
+        }
+        // Supplemental evidence may not be available; retain the lookup error.
+      }
+      throw error;
+    }
   }
 
   async _resolveWindow(selector, deadline) {
@@ -880,11 +913,12 @@ class WindowHandle {
   // Bring this exact window to the front and leave it there. The previous
   // frontmost window is not restored.
   async activate() {
-    return sdkStep("window.activate", async () =>
-      effectResult(
+    return sdkStep("window.activate", async () => {
+      requireUnblockedObservation(windowState.get(this).snapshot);
+      return effectResult(
         await callHandleTool(this, "bring_to_front", windowArguments(this)),
-      ),
-    );
+      );
+    });
   }
 
   async invokeMenu(path) {
@@ -929,13 +963,15 @@ class WindowHandle {
 
   async _windowAction(label, tool, options = {}) {
     return sdkStep(label, async () => {
+      requireUnblockedObservation(windowState.get(this).snapshot);
       // The driver admits screenshot pixels only against a current snapshot
       // that carries a screenshot; element resolution leaves a tree-only one.
-      await observeWindow(
+      const observation = await observeWindow(
         this,
         addressesPixels(options) &&
           !windowState.get(this).snapshotHasScreenshot,
       );
+      requireUnblockedObservation(observation);
       return effectResult(
         await callHandleTool(this, tool, windowArguments(this, options)),
       );
@@ -968,18 +1004,31 @@ async function observeWindow(handle, force, options = {}, deadline) {
   return observation;
 }
 
+function requireUnblockedObservation(observation) {
+  const blocker = structured(observation).blocked_by_dialog;
+  if (blocker?.next_action === "human_action_required") {
+    throw new Unavailable("A blocking dialog requires the user's attention.", {
+      code: "blocked_by_dialog",
+      params: { blocked_by_dialog: blocker },
+      ambiguous: false,
+    });
+  }
+}
+
 // Element resolution reads only the accessibility tree. Element actions act
 // through element tokens, so they skip the screen capture and its encoding.
 const ELEMENT_RESOLUTION_OPTIONS = Object.freeze({ include_screenshot: false });
 
 async function resolveWindowElement(handle, selector, force, deadline) {
   validateSelector(selector, ELEMENT_SELECTOR_FIELDS, "Element");
+  requireUnblockedObservation(windowState.get(handle).snapshot);
   const observation = await observeWindow(
     handle,
     force,
     ELEMENT_RESOLUTION_OPTIONS,
     deadline,
   );
+  requireUnblockedObservation(observation);
   const elements = structured(observation).elements;
   return selectElement(Array.isArray(elements) ? elements : [], selector);
 }

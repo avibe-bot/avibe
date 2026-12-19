@@ -668,11 +668,53 @@ def _driver_diagnostic_value(value: Any) -> Any:
     return value
 
 
+def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
+    """Project the driver's positive evidence onto a content-free contract."""
+    if not isinstance(value, Mapping) or value.get("next_action") != "human_action_required":
+        return None
+    kind = value.get("kind")
+    owners = {
+        "system_privacy": "macOS privacy dialog",
+        "credential": "macOS credential dialog",
+        "unknown": "Unclassified dialog",
+    }
+    if kind == "app_dialog":
+        owner = _bounded_diagnostic(value.get("owner"))
+        if not owner:
+            return None
+    elif isinstance(kind, str) and kind in owners:
+        owner = owners[kind]
+    else:
+        return None
+    return {
+        "owner": owner,
+        "kind": kind,
+        "title": None,
+        "buttons": None,
+        "screenshot": None,
+        "next_action": "human_action_required",
+    }
+
+
+def _blocked_observation_payload(value: Mapping[str, Any], evidence: dict[str, Any]) -> dict[str, Any]:
+    # A known blocker is an observation-only response, never an input surface.
+    # Allow only structural fields even if the native result adds more data.
+    preserved = ("pid", "window_id", "degraded_reason", "reason", "ax_diagnostics")
+    return {
+        **{key: _driver_diagnostic_value(value[key]) for key in preserved if key in value},
+        "degraded": True,
+        "observation_only": True,
+        "elements": [],
+        "blocked_by_dialog": evidence,
+    }
+
+
 def _driver_error_params(
     value: Mapping[str, Any], *, tool_name: str | None = None,
 ) -> dict[str, Any]:
     structured_params = value.get("params")
     params = dict(structured_params) if isinstance(structured_params, dict) else {}
+    params.pop("blocked_by_dialog", None)
     for key in ("message", "reason", "detail", "error"):
         if key not in params:
             continue
@@ -692,6 +734,15 @@ def _driver_error_params(
         for key in ("execution", "restoration"):
             if key in value:
                 params[key] = _driver_diagnostic_value(value[key])
+    refusal = value.get("refusal")
+    evidence = _passive_dialog_evidence(value.get("blocked_by_dialog"))
+    if isinstance(refusal, Mapping):
+        if isinstance(params.get("refusal"), dict):
+            params["refusal"].pop("blocked_by_dialog", None)
+        if evidence is None:
+            evidence = _passive_dialog_evidence(refusal.get("blocked_by_dialog"))
+    if evidence is not None:
+        params["blocked_by_dialog"] = evidence
     exit_code = value.get("exit_code")
     if isinstance(exit_code, int) and not isinstance(exit_code, bool):
         params.setdefault("exit_code", exit_code)
@@ -806,6 +857,13 @@ def _fold_tool_result(
         )
     if structured is not None:
         if isinstance(structured, dict):
+            evidence = _passive_dialog_evidence(structured.pop("blocked_by_dialog", None))
+            if evidence is not None:
+                if tool_name == "get_window_state":
+                    structured = _blocked_observation_payload(structured, evidence)
+                    result["content"] = []
+                else:
+                    structured["blocked_by_dialog"] = evidence
             result["structuredContent"] = structured
         content = result.get("content")
         if not isinstance(content, list):
@@ -1307,6 +1365,34 @@ class ComputerUseServer:
         visit(value)
         return tokens
 
+    @staticmethod
+    def _retire_blocked_observation(
+        arguments: Mapping[str, Any],
+        result: Mapping[str, Any],
+        session_state: _SessionState,
+    ) -> bool:
+        payload = result.get("structuredContent")
+        if not isinstance(payload, Mapping):
+            return False
+        if result.get("isError") is True:
+            payload = payload.get("params")
+            if not isinstance(payload, Mapping):
+                return False
+        if _passive_dialog_evidence(payload.get("blocked_by_dialog")) is None:
+            return False
+        key = _window_key(arguments)
+        if key is None or key[0] is None:
+            token = arguments.get("element_token")
+            if isinstance(token, str):
+                key = session_state.element_token_windows.get(token, key)
+        if key is not None:
+            session_state.observed_windows.discard(key)
+            session_state.observed_windows.discard((None, key[1]))
+            for token, target in list(session_state.element_token_windows.items()):
+                if target == key or (key[0] is None and target[1] == key[1]):
+                    del session_state.element_token_windows[token]
+        return True
+
     def _record_observation(
         self,
         arguments: Mapping[str, Any],
@@ -1533,7 +1619,8 @@ class ComputerUseServer:
                             == "stale_window_handle"
                         ):
                             return refusal
-                    if name in _OBSERVE_TOOLS and not result.get("isError"):
+                    blocked = self._retire_blocked_observation(arguments, result, session_state)
+                    if name in _OBSERVE_TOOLS and not result.get("isError") and not blocked:
                         self._record_observation(arguments, result, session_state)
                     if name == "start_session":
                         if not result.get("isError"):
