@@ -4562,6 +4562,30 @@ def cmd_who(args) -> int:
     setting = args.who_command == 'set'
     help_command = 'vibe who set --help' if setting else 'vibe who --help'
     try:
+        if args.who_command == 'refresh':
+            from core.handlers.request_preview import ipc_caller
+            from core.services.digest_question import COPY
+            from vibe import internal_client
+
+            help_command = 'vibe who refresh --help'
+            caller = _default_session_id_from_caller(caller_context_from_env())
+            sid = caller if args.session_id is None else args.session_id
+            if sid is None:
+                result = dict(ok=False, code='need_session_id', message=COPY['refresh.need_session_id'])
+            else:
+                result = asyncio.run(internal_client.session_digest({
+                    'authority': ipc_caller(None, 'member'), 'session_id': sid, 'caller': caller, 'wait': args.wait,
+                }))
+            if args.json:
+                _print_cli_payload('who_refresh', **result)
+            else:
+                print(result['message'])
+                if digest := result.get('digest'):
+                    sid = result['session_id']
+                    print(COPY['digest.frame_head'].format(sid=sid, when=digest['finished_at']))
+                    print(digest['text'])
+                    print(COPY['digest.frame_foot'].format(sid=sid))
+            return 0 if result['ok'] else 1
         if not setting:
             is_json, data = _who_read_result(args)
             if is_json:
@@ -16984,7 +17008,15 @@ def build_parser():
     lookup.add_argument('--bot', metavar='HANDLE', help='Show one Bot and the Sessions it dispatched')
     lookup.add_argument('--session-id', metavar='ID', help='Show one Session with every field (and its digest when the session-whiteboard switch is on)')
     _add_json_flag(who)
-    who_set = who.add_subparsers(dest='who_command').add_parser('set', help="Write this Session's own line",
+    from core.services.digest_question import COPY as digest_copy
+    who_commands = who.add_subparsers(dest='who_command')
+    refresh = who_commands.add_parser('refresh', help=digest_copy['refresh.help.short'],
+                                      description=digest_copy['refresh.help.command'],
+                                      error_help_command='vibe who refresh --help')
+    refresh.add_argument('--session-id', default=argparse.SUPPRESS, help=digest_copy['refresh.help.session_id'])
+    refresh.add_argument('--wait', action='store_true', help=digest_copy['refresh.help.wait'])
+    refresh.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help=digest_copy['refresh.help.json'])
+    who_set = who_commands.add_parser('set', help="Write this Session's own line",
                                                                 error_help_command='vibe who set --help')
     own = who_set.add_mutually_exclusive_group()
     own.add_argument('line', nargs='?', help='What this Session is doing (one line, at most 280 characters)')
@@ -18770,6 +18802,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("runs", "cancel"): "member",
     ("who",): "viewer",
     ("who", "set"): "member",
+    ("who", "refresh"): "member",
     ("harness", "status"): "member",
     ("task", "add"): "member",
     ("task", "update"): "member",

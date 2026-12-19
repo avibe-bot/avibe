@@ -237,6 +237,7 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
+        "session_status",
     }
 )
 PRE_SHOW_SESSION_EVENTS_HEAD_TABLES = INITIAL_TABLES | {

@@ -959,6 +959,7 @@ class AnthropicAdapter(ProviderAdapter):
                         repair=observation.ordinary_retry or bool(prepared.hosted_render_omitted),
                         ordinary=plain_replay,
                         create_only=replacement,
+                        retain_full=request.on_upload is not None,
                     )
                     if replacement and attempt.mode == "create":
                         attempt.record["reason"] = "recovery_create"
@@ -1024,6 +1025,9 @@ class AnthropicAdapter(ProviderAdapter):
                     gateway=self._gateway,
                     translate=translate,
                     successful_wires=request.successful_wires,
+                    on_upload=(lambda body, source: request.on_upload(
+                        attempt.full_body if attempt and attempt.full_body else body, source,
+                    )) if request.on_upload and not continuations else None,
                     # The endpoint refused the lifetime before answering: sent again below, with nothing lost.
                     bound_pin_handback=speculative,
                     on_send=record_send if attempt else None,

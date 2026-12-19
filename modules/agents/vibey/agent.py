@@ -306,6 +306,8 @@ class VibeyAgent(BaseAgent):
             response_metadata=self._response_metadata,
             file_write=self._record_instruction_write,
         )
+        from core.handlers.session_digest import Digests
+        self.digests = Digests(self._engine, controller)
         self._providers = providers or registry_providers(media_loader=self.media)
         # The client of the Turn's other gateway calls (the hosted-tool executor); None opens one per call.
         self._gateway_client = gateway_client
@@ -732,7 +734,10 @@ class VibeyAgent(BaseAgent):
                 # Finish T3 under the lock so recovery cannot admit both copies.
                 for item in await self._recovered_inputs(session_id, turn_id=stopped_turn_id):
                     await self.store.consume_input(session_id, item.message_id, item.message)
-            return await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+            result = await self.store.reset_conversation(session_id, notice=notice, stopped_turn_id=stopped_turn_id)
+            if result.get('ok'):
+                self.digests.forget(session_id)
+            return result
 
     def runtime_turn_keys(self) -> set[str]:
         return {self.runtime_turn_key(rt.run.request) for rt in self._runtimes.values() if rt.run is not None}
@@ -1196,7 +1201,13 @@ class VibeyAgent(BaseAgent):
             selection, finish = await resolve()
             return await finish() if finish else selection
 
-        return HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
+        await self.digests.initialize()
+        router = HubModelRouter(resolve_next, self._providers, first=first, activate_first=finish_first)
+        if self.digests.sent is not None:
+            router.capture_request = lambda request, seq, projection: self.digests.sent.capture(
+                session_id, turn.route.model, request, seq, projection,
+            ) if self.digests.sent is not None else None
+        return router
 
     async def _follow_session(self, turn: _Run) -> None:
         """Before each model request after the Turn's first: take what the Session asks for now.

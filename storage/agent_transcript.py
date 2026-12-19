@@ -684,6 +684,8 @@ class SQLiteTranscriptStore:
                 created_at=message["created_at"],
                 origin=_TurnOrigin("avibe", None, None, session.agent_name, CONTEXT_WRITER),
             )
+            from storage.session_digest import invalidate
+            invalidate(conn, session_id)
             return {"ok": True, "changed": True, "message": message}
 
         return await self._write(session_id, work)

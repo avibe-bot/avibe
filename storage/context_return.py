@@ -41,6 +41,8 @@ def activate(conn, session, seq, version_id, document, view):
             metadata["context_edited"] = True
         conn.exec_driver_sql("UPDATE agent_sessions SET metadata_json=? WHERE id=?", (json.dumps(metadata), sid))
     conn.execute(session_cache_state.delete().where(session_cache_state.c.session_id == sid))
+    from storage.session_digest import invalidate
+    invalidate(conn, sid)
     conn.execute(session_digests.delete().where(session_digests.c.session_id == sid))
     if view.compaction is not None:
         agent_transcript._record_digest(conn, sid, view.compaction.row_id, event["created_at"], view.compaction.payload)

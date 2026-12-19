@@ -1071,11 +1071,15 @@ async def restore_points(data: dict[str, Any], *, socket_path: Optional[Path] = 
     return await _context_request("/internal/restore-points", data, socket_path)
 
 
-async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path]) -> dict[str, Any]:
+async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+    return await _context_request("/internal/session-digest", data, socket_path, timeout=135 if data.get('wait') else 30)
+
+
+async def _context_request(path: str, data: dict[str, Any], socket_path: Optional[Path], *, timeout: float = 30) -> dict[str, Any]:
     endpoint = await _resolve_endpoint_async(socket_path)
     async with httpx.AsyncClient(
         transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
-        timeout=httpx.Timeout(30.0, connect=1.0),
+        timeout=httpx.Timeout(timeout, connect=1.0),
     ) as client:
         response = await client.post(path, json=data)
         _validate_response(response, endpoint)

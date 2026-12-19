@@ -206,6 +206,7 @@ class Attempt:
     record: dict
     capture_witness: bool
     pinned_drop_block: bool = False
+    full_body: bytes | None = None
 
 
 def _cache_plan(full: dict) -> tuple[str | None, int | None]:
@@ -345,6 +346,7 @@ async def plan_send(
     ordinary: str | None = None,
     create_only: bool = False,
     carry_projection: str = "",
+    retain_full: bool = False,
 ) -> Attempt:
     route = route_key(ep, gateway)
     if not ordinary:
@@ -356,7 +358,8 @@ async def plan_send(
             ordinary = "carry_projection_changed"
         elif repair:
             ordinary = "history_repair"
-    return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary, create_only=create_only)
+    return await asyncio.to_thread(prepare, wire, ep, gateway, parent, route, ordinary,
+                                   create_only=create_only, retain_full=retain_full)
 
 
 def prepare(
@@ -368,6 +371,7 @@ def prepare(
     ordinary: str | None,
     *,
     create_only: bool = False,
+    retain_full: bool = False,
 ) -> Attempt:
     full = wire.body
     msgs = full["messages"]
@@ -476,7 +480,8 @@ def prepare(
         headers["anthropic-beta"] = ",".join(betas)
     # The transport records actual bytes only once a send is handed to HTTPX.
     # A plain send needs no extra serialization to measure the counterfactual.
-    record = {"mode": mode, "reason": reason, "full_bytes": len(encoded(full)) if mode != "full" else 0}
+    full_body = encoded(full) if mode != "full" else None
+    record = {"mode": mode, "reason": reason, "full_bytes": len(full_body) if full_body else 0}
     if delta_rejection and delta_rejection != reason:
         record["delta_rejection"] = delta_rejection
     return Attempt(
@@ -489,4 +494,5 @@ def prepare(
         record,
         capture_witness,
         pinned_drop_block,
+        full_body if retain_full else None,
     )
