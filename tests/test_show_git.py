@@ -176,7 +176,7 @@ def test_lazy_adoption_is_idempotent_and_native_git_works(resolved_git):
     assert "Avibe-Run: run-adopt" in _head_message(repo)
     assert "Avibe-Checkpoint: adopt" in _head_message(repo)
     exclude = (repo.gitdir / "info" / "exclude").read_text(encoding="utf-8")
-    assert all(pattern in exclude.splitlines() for pattern in ("node_modules/", "dist/", ".vite/", ".cache/"))
+    assert all(pattern in exclude.splitlines() for pattern in ("node_modules/", "/dist/", ".vite/", ".cache/"))
 
 
 def test_lazy_adoption_does_not_require_initial_branch_option(resolved_git, monkeypatch):
@@ -433,14 +433,152 @@ def test_snapshot_enforces_output_dirs_even_with_workspace_ignore_negations(reso
     workspace = _workspace(repo.session_id)
     (workspace / ".gitignore").write_text("!*/\n!**/bundle.js\nprivate.txt\n")
     (workspace / "private.txt").write_text("ignored")
-    for name in ("dist", ".vite", "node_modules", ".cache", "distribution"):
-        directory = workspace / "pkg" / name
+    for name in ("dist", "pkg/dist", "pkg/.vite", "pkg/node_modules", "pkg/.cache", "pkg/distribution"):
+        directory = workspace / name
         directory.mkdir(parents=True)
         (directory / "bundle.js").write_text("test")
+    (workspace / "pkg/package.json").write_text("{}")
     assert repo.checkpoint(PRE_TURN)
     assert _platform_git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines() == [
-        ".gitignore", "pkg/distribution/bundle.js",
+        ".gitignore", "pkg/distribution/bundle.js", "pkg/package.json",
     ]
+
+
+def test_old_managed_dist_rule_is_anchored_without_changing_user_ignores(resolved_git):
+    repo = _repo("ses_dist_source", resolved_git)
+    workspace = _workspace(repo.session_id)
+    repo._ensure_repository()
+    exclude = repo.gitdir / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_bytes(b"# custom\r\nuser.tmp\r\nnode_modules/\ndist/\n.vite/\n# after\n")
+    (workspace / "user.tmp").write_text("ignored")
+    chart = workspace / "src/components/dist/Chart.tsx"
+    chart.parent.mkdir(parents=True)
+    chart.write_text("v1")
+    for directory, marker in (("lib", "Cargo.toml"), ("tool", "pyproject.toml")):
+        output = workspace / directory / "dist"
+        output.mkdir(parents=True)
+        (output / "build").write_text("output")
+        (output.parent / marker).write_text("# package")
+    assert repo.checkpoint(PRE_TURN)
+    assert _platform_git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines() == [
+        "lib/Cargo.toml", "src/components/dist/Chart.tsx", "tool/pyproject.toml",
+    ]
+    migrated = exclude.read_bytes()
+    assert migrated.startswith(b"# custom\r\nuser.tmp\r\nnode_modules/\n/dist/\n.vite/\n# after\n")
+    chart.write_text("second")
+    assert repo.checkpoint(POST_TURN)
+    assert _platform_git(repo, "show", "HEAD:src/components/dist/Chart.tsx").stdout == "second"
+    assert exclude.read_bytes() == migrated
+
+
+@pytest.mark.parametrize("ignore_case", [True, False])
+def test_snapshot_matches_git_directory_case_policy(resolved_git, ignore_case):
+    repo = _repo("ses_output_case", resolved_git)
+    workspace = _workspace(repo.session_id)
+    repo._ensure_repository()
+    _platform_git(repo, "config", "core.ignorecase", str(ignore_case).lower())
+    (workspace / ".gitignore").write_text("!*/\n!**/out\n")
+    for name in ("Node_Modules", "Dist", ".Vite", ".Cache"):
+        (workspace / name).mkdir()
+        (workspace / name / "out").write_text("test")
+    assert repo.checkpoint(PRE_TURN)
+    files = _platform_git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()
+    assert len(files) == (1 if ignore_case else 5)
+
+
+def test_clean_snapshot_skips_python_scan_and_index_work(resolved_git, monkeypatch):
+    repo = _repo("ses_clean_fast_path", resolved_git)
+    workspace = _workspace(repo.session_id)
+    source = workspace / "source.ts"
+    source.write_text("v1")
+    assert repo.checkpoint(PRE_TURN)
+    commands = []
+    run = repo._run_checked
+    lstat = Path.lstat
+
+    def record(args, **kwargs):
+        commands.append(args[0])
+        return run(args, **kwargs)
+
+    def guarded_lstat(path, *args, **kwargs):
+        assert path != source
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "_run_checked", record)
+    monkeypatch.setattr(Path, "lstat", guarded_lstat)
+    assert not repo.checkpoint(POST_TURN)
+    assert not {"update-index", "write-tree"}.intersection(commands)
+
+
+def test_snapshot_tolerates_disappearing_file_and_nested_repository(resolved_git, monkeypatch, caplog):
+    repo = _repo("ses_vanish", resolved_git)
+    workspace = _workspace(repo.session_id)
+    source = workspace / "source.ts"
+    nested = workspace / "sub"
+    nested.write_text("old")
+    assert repo.checkpoint(PRE_TURN)
+    nested.unlink()
+    nested.mkdir()
+    _native_git(nested, "init")
+    gone = workspace / "transient"
+    gone.write_text("temp")
+    source.write_text("saved")
+    run = repo._run_checked
+
+    def vanish(args, **kwargs):
+        if args[0] == "update-index" and "--add" in args:
+            gone.unlink()
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(repo, "_run_checked", vanish)
+    assert repo.checkpoint(POST_TURN)
+    assert not gone.exists()
+    assert _platform_git(repo, "show", "HEAD:source.ts").stdout == "saved"
+    assert _platform_git(repo, "show", "HEAD:sub").stdout == "old"
+    assert "nested Git repository" in caplog.text
+
+
+def test_shadow_legacy_large_file_and_deleted_output_have_distinct_deletion_rules(resolved_git):
+    repo = _repo("ses_shadow_legacy", resolved_git)
+    workspace = _workspace(repo.session_id)
+    _native_git(workspace, "init")
+    source = workspace / "source.ts"
+    source.write_text("user index")
+    _native_git(workspace, "add", "source.ts")
+    user_index = (workspace / ".git/index").read_bytes()
+    video = workspace / "video.mp4"
+    with video.open("wb") as file:
+        file.write(b"old")
+        file.truncate(11 * 1024 * 1024)
+    os.utime(video, (100, 100))
+    output = workspace / "dist/out.js"
+    output.parent.mkdir()
+    output.write_text("old output")
+    repo._ensure_repository()
+    repo._ensure_platform_config()
+    repo._run_checked(["add", "-A"])
+    repo._run_checked(["commit", "-m", "legacy"])
+    original = _platform_git(repo, "rev-parse", "HEAD:video.mp4").stdout
+    with video.open("r+b") as file:
+        file.write(b"new")
+    (workspace / ".gitattributes").write_text("*.mp4 filter=never-read\n")
+    _platform_git(repo, "config", "filter.never-read.required", "true")
+    _platform_git(repo, "config", "filter.never-read.clean", "exit 1")
+    output.unlink()
+    source.write_text("changed")
+    assert repo.checkpoint(PRE_TURN)
+    assert _platform_git(repo, "rev-parse", "HEAD:video.mp4").stdout == original
+    video.unlink()
+    assert repo.checkpoint(POST_TURN)
+    assert _platform_git(repo, "ls-tree", "HEAD", "video.mp4").stdout == ""
+    assert _platform_git(repo, "show", "HEAD:dist/out.js").stdout == "old output"
+    assert (workspace / ".git/index").read_bytes() == user_index
+    _platform_git(repo, "config", "--remove-section", "filter.never-read")
+    _platform_git(repo, "restore", "--source=HEAD~2", "--", "video.mp4")
+    with video.open("rb") as file:
+        assert file.read(3) == b"old"
+    assert video.stat().st_size == 11 * 1024 * 1024
 
 
 def test_native_restore_is_recorded_as_a_forward_post_turn_commit(resolved_git):

@@ -59,7 +59,8 @@ CHECKPOINT_DRAIN_SECONDS = 10.0
 
 # A file exactly 10 MiB is included. Larger files are never sent to Git for staging.
 MAX_CHECKPOINT_FILE_BYTES = 10 * 1024 * 1024
-_PLATFORM_EXCLUDES = ("node_modules/", "dist/", ".vite/", ".cache/")
+_PLATFORM_EXCLUDES = ("node_modules/", "/dist/", ".vite/", ".cache/")
+_PACKAGE_MARKERS = ("package.json", "pyproject.toml", "Cargo.toml")
 _CHECKPOINT_KINDS = {PRE_TURN, POST_TURN, ADOPT}
 _MANAGED_POINTER_PARENT = "show-git"
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -532,17 +533,22 @@ class ShowGitRepository:
         exclude = self.gitdir / "info" / "exclude"
         exclude.parent.mkdir(parents=True, exist_ok=True)
         try:
-            existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            existing = exclude.read_bytes() if exclude.exists() else b""
         except OSError as exc:
             raise ShowGitError(f"failed to read checkpoint excludes: {exc}") from exc
-        existing_lines = set(existing.splitlines())
-        missing = [pattern for pattern in _PLATFORM_EXCLUDES if pattern not in existing_lines]
-        if not missing:
-            return
-        prefix = existing
-        if prefix and not prefix.endswith("\n"):
-            prefix += "\n"
-        exclude.write_text(prefix + "\n".join(missing) + "\n", encoding="utf-8")
+        # Only migrate the contiguous rules appended by earlier versions.
+        # A standalone dist/ elsewhere may be the user's own ignore rule.
+        updated = re.sub(
+            rb"(?m)^(node_modules/\r?\n)dist/(?=\r?\n\.vite/\r?$)", rb"\1/dist/", existing, count=1,
+        )
+        existing_lines = set(updated.splitlines())
+        missing = [pattern.encode() for pattern in _PLATFORM_EXCLUDES if pattern.encode() not in existing_lines]
+        if missing:
+            if updated and not updated.endswith(b"\n"):
+                updated += b"\n"
+            updated += b"\n".join(missing) + b"\n"
+        if updated != existing:
+            write_atomic(exclude, updated)
 
     def _ensure_pointer(self, *, rewrite: bool) -> None:
         pointer = self.workspace / ".git"
@@ -596,37 +602,62 @@ class ShowGitRepository:
     def _has_commits(self) -> bool:
         return self._run(["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
 
-    def _stage_snapshot(self, *, initial: bool) -> None:
-        # Start from the last recorded blobs, not an incidental staged edit.
-        # This is Avibe's index even when the workspace has its own .git.
-        # Preserve the stat cache on ordinary turns. A plain read-tree (not
-        # --reset -u) replaces only the index and never refreshes the worktree.
+    def _snapshot_candidates(self, *, initial: bool) -> list[str]:
+        # Preserve cached stat data on clean turns; reset only Avibe's index
+        # if it has incidental staged edits. Never touch a user's own index.
         if initial:
             self._run_checked(["read-tree", "--empty"])
-        elif self._run(["diff-index", "--cached", "--quiet", "HEAD"], check=False).returncode:
-            self._run_checked(["read-tree", "HEAD"])
-        names = self._run_checked(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout
+        else:
+            staged = self._run(["diff-index", "--cached", "--quiet", "HEAD"], check=False)
+            if staged.returncode == 1:
+                self._run_checked(["read-tree", "HEAD"])
+            elif staged.returncode:
+                raise ShowGitError(staged.stderr.strip() or "failed to inspect Show checkpoint index")
+        # ls-files --modified can run clean filters on entire legacy blobs
+        # before the size check. Use the raw worktree diff for tracked paths.
+        names = self._run_checked(["ls-files", "-z", "--others", "--exclude-standard"]).stdout
+        if not initial:
+            names += self._run_checked(["diff-files", "--name-only", "--no-renames", "--no-ext-diff", "-z"]).stdout
+        return list(dict.fromkeys(name for name in names.split("\0") if name))
+
+    def _stage_snapshot(self, *, initial: bool) -> bool:
+        names = self._snapshot_candidates(initial=initial)
+        if not names:
+            return False
+        ignore_case = self._run_checked(
+            ["config", "--bool", "--default=false", "--get", "core.ignorecase"],
+        ).stdout.strip() == "true"
         directories: set[Path] = set()
+        package_outputs: set[Path] = set()
         updates = []
         removals = []
-        for name in names.split("\0"):
-            if not name:
+        for name in names:
+            folders = (name.lower() if ignore_case else name).split("/")[:-1]
+            # Check unconditional ignores even if an ancestor was deleted.
+            if any(f"{folder}/" in _PLATFORM_EXCLUDES for folder in folders):
                 continue
-            # info/exclude is only a hint for untracked files: tracked outputs
-            # and explicit .gitignore negations must follow the same policy.
             parts = name.split("/")
-            if any(f"{part}/" in _PLATFORM_EXCLUDES for part in parts[:-1]):
-                continue
             path = self.workspace
             try:
                 # A tracked child can still be listed after a directory was
                 # replaced with a symlink. Never stat through that link.
-                for part in parts[:-1]:
+                for part, folder in zip(parts[:-1], folders):
                     path = path / part
+                    if path in package_outputs:
+                        break
                     if path not in directories:
+                        # Unlike caches, dist can also be a source directory.
+                        if folder == "dist" and (
+                            path.parent == self.workspace
+                            or any((path.parent / marker).is_file() for marker in _PACKAGE_MARKERS)
+                        ):
+                            package_outputs.add(path)
+                            break
                         if not stat.S_ISDIR(path.lstat().st_mode):
                             raise NotADirectoryError
                         directories.add(path)
+                if path in package_outputs:
+                    continue
                 path = path / parts[-1]
                 metadata = path.lstat()
             except (FileNotFoundError, NotADirectoryError):
@@ -634,20 +665,25 @@ class ShowGitRepository:
                 continue
             if stat.S_ISREG(metadata.st_mode) and metadata.st_size > MAX_CHECKPOINT_FILE_BYTES:
                 continue
-            if stat.S_ISDIR(metadata.st_mode) and not (path / ".git").exists():
+            if stat.S_ISDIR(metadata.st_mode):
+                if (path / ".git").exists():
+                    logger.warning("Skipping nested Git repository in Show checkpoint: %r", name)
+                    continue
                 # Tracked file replaced with a directory; its children are
                 # separate candidates. Never recursively stage a directory.
                 removals.append(name)
                 continue
-            updates.append(name.rstrip("/"))
+            updates.append(name)
 
         # Literal, NUL-separated filenames: no pathspec expansion or argv limit.
         if removals:
             self._run_checked(["update-index", "--force-remove", "-z", "--stdin"], input_text="\0".join(removals) + "\0")
         if updates:
             self._run_checked(
-                ["update-index", "--add", "--replace", "-z", "--stdin"], input_text="\0".join(updates) + "\0",
+                ["update-index", "--add", "--remove", "--replace", "-z", "--stdin"],
+                input_text="\0".join(updates) + "\0",
             )
+        return bool(updates or removals)
 
     def _commit_all(self, subject: str, *, run_id: str | None, checkpoint: str, allow_empty: bool) -> bool:
         if checkpoint not in _CHECKPOINT_KINDS:
@@ -658,7 +694,8 @@ class ShowGitRepository:
         previous_tree = ""
         if not allow_empty:
             parent, previous_tree = self._run_checked(["rev-parse", "HEAD", "HEAD^{tree}"]).stdout.splitlines()
-        self._stage_snapshot(initial=allow_empty)
+        if not self._stage_snapshot(initial=allow_empty) and not allow_empty:
+            return False
         tree = self._run_checked(["write-tree"]).stdout.strip()
         if tree == previous_tree:
             return False
