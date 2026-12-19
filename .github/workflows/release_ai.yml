@@ -645,6 +645,7 @@ jobs:
       actions: write
       contents: write
       pull-requests: read
+    # Sole draft creator. Push, dispatch and retries share the tag lock.
     concurrency:
       group: avibe-gh-release-${{ github.event.inputs.tag || github.ref_name }}
       cancel-in-progress: false
@@ -963,7 +964,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python scripts/github_release.py update-notes \
+          python -ES release-gate/scripts/github_release.py update-notes \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --title "$TAG" \
@@ -1036,7 +1037,7 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
         shell: bash
         run: |
-          python scripts/github_release.py update-notes \
+          python -ES release-gate/scripts/github_release.py update-notes \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --title "$TAG" \
