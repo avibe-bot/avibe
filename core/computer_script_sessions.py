@@ -170,7 +170,7 @@ class ComputerScriptSessionManager:
         token: str,
         tool: str,
         arguments: dict[str, Any],
-    ) -> tuple[str, dict[str, Any], bool]:
+    ) -> tuple[str, dict[str, Any], Callable[[], bool] | None]:
         binding = self.admit(token)
         if tool not in _SCRIPT_TOOLS:
             raise ComputerScriptSessionError(
@@ -184,10 +184,18 @@ class ComputerScriptSessionManager:
                 "session_argument_forbidden",
                 status_code=400,
             )
+
+        def desktop_authorized() -> bool:
+            try:
+                current = self.admit(token)
+            except ComputerScriptSessionError:
+                return False
+            return current is binding and current.desktop_owner
+
         return (
             binding.session_id,
             {**arguments, "session": binding.session_id},
-            binding.desktop_owner,
+            desktop_authorized if tool in DESKTOP_TOOLS else None,
         )
 
     def close(self, token: str) -> bool:

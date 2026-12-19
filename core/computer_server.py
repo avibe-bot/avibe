@@ -272,11 +272,18 @@ class Upstream(Protocol):
     @property
     def alive(self) -> bool: ...
 
-    async def request(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]: ...
+    async def request(
+        self, method: str, params: Mapping[str, Any], *,
+        desktop_authorized: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]: ...
 
     async def notify(self, method: str, params: Mapping[str, Any]) -> None: ...
 
     async def close(self) -> None: ...
+
+
+class _DesktopAuthorityRevoked(Exception):
+    """A desktop request was refused before any bytes were sent."""
 
 
 class JsonRpcUpstream:
@@ -361,18 +368,28 @@ class JsonRpcUpstream:
             raise
         return upstream
 
-    async def _write(self, payload: Mapping[str, Any]) -> None:
+    async def _write(
+        self, payload: Mapping[str, Any], *,
+        desktop_authorized: Callable[[], bool] | None = None,
+    ) -> None:
         if self._process.stdin is None or not self.alive:
             raise UpstreamUnavailable("computer-use upstream is not running")
         encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
         async with self._write_lock:
+            # Authority can change while queued for this lock. Do not yield
+            # between checking the originating Turn and writing to the pipe.
+            if desktop_authorized is not None and not desktop_authorized():
+                raise _DesktopAuthorityRevoked
             try:
                 self._process.stdin.write(encoded)
                 await self._process.stdin.drain()
             except (BrokenPipeError, ConnectionError) as exc:
                 raise UpstreamUnavailable("computer-use upstream pipe closed") from exc
 
-    async def request(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+    async def request(
+        self, method: str, params: Mapping[str, Any], *,
+        desktop_authorized: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         if not self.alive:
             raise UpstreamUnavailable("computer-use upstream reader is not running")
         self._request_id += 1
@@ -394,7 +411,8 @@ class JsonRpcUpstream:
                     "id": request_id,
                     "method": method,
                     "params": dict(params),
-                }
+                },
+                desktop_authorized=desktop_authorized,
             )
             if self._reader_task.done() and not future.done():
                 raise UpstreamUnavailable(
@@ -1297,11 +1315,14 @@ class ComputerUseServer:
         upstream: Upstream,
         name: str,
         arguments: Mapping[str, Any],
+        *,
+        desktop_authorized: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        response = await upstream.request(
-            "tools/call",
-            {"name": name, "arguments": dict(arguments)},
-        )
+        params = {"name": name, "arguments": dict(arguments)}
+        if desktop_authorized is None:
+            response = await upstream.request("tools/call", params)
+        else:
+            response = await upstream.request("tools/call", params, desktop_authorized=desktop_authorized)
         return _fold_tool_result(response, tool_name=name)
 
     @staticmethod
@@ -1457,7 +1478,7 @@ class ComputerUseServer:
         name: str,
         arguments: Mapping[str, Any],
         *,
-        desktop_owner: bool = False,
+        desktop_authorized: Callable[[], bool] | None = None,
         handle_descriptor: Any = _NO_SCRIPT_HANDLE,
     ) -> dict[str, Any]:
         session = arguments.get("session")
@@ -1471,8 +1492,9 @@ class ComputerUseServer:
         # Snapshot membership is checked per admission attempt below.
         if name == "invoke_menu" and _windows_host():
             return _error_result("unknown_tool", dispatched=False, tool=name)
-        if name in DESKTOP_TOOLS:
-            if not desktop_owner:
+        is_desktop = name in DESKTOP_TOOLS
+        if is_desktop:
+            if desktop_authorized is None:
                 return _error_result("desktop_owner_required", dispatched=False)
             if not await asyncio.to_thread(desktop_control_enabled):
                 return _error_result("desktop_mode_disabled", dispatched=False)
@@ -1631,7 +1653,7 @@ class ComputerUseServer:
                             self._revalidate_daemon_key,
                             surface.key,
                         )
-                        if name in DESKTOP_TOOLS and not await asyncio.to_thread(
+                        if is_desktop and not await asyncio.to_thread(
                             publish_desktop_policy, self._state_path
                         ):
                             return _error_result("desktop_mode_disabled", dispatched=False)
@@ -1640,6 +1662,7 @@ class ComputerUseServer:
                             upstream,
                             name,
                             forwarded,
+                            desktop_authorized=desktop_authorized if is_desktop else None,
                         )
                         if _driver_session_ended(result):
                             if revival_available:
@@ -1675,6 +1698,8 @@ class ComputerUseServer:
                         self._commit_session_ended(session_state)
                         self._sessions.pop(session, None)
                     return result
+                except _DesktopAuthorityRevoked:
+                    return _error_result("desktop_owner_required", dispatched=False)
                 except _DriverSessionEnded:
                     # The driver ran nothing. Its element tokens and snapshots
                     # for the ended episode are retired, so drop the matching

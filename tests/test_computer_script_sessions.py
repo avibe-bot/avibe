@@ -62,12 +62,17 @@ async def test_desktop_admission_does_not_let_a_member_steer_reuse_an_owner_scri
                                      deliveries=[owner], dispatch_text="Observe the fixture")
 
     calls = []
+    dispatch_lock = asyncio.Lock()
+    queued = asyncio.Queue()
 
-    async def fake_driver(tool, args, *, desktop_owner=False, **kwargs):
-        if not desktop_owner:
-            return _structured({"code": "desktop_owner_required"}, is_error=True)
-        calls.append(tool)
-        return _structured({"ok": True})
+    async def fake_driver(tool, args, *, desktop_authorized=None, **kwargs):
+        if desktop_authorized is not None and dispatch_lock.locked():
+            await queued.put(tool)
+        async with dispatch_lock:
+            if desktop_authorized is None or not desktop_authorized():
+                return _structured({"code": "desktop_owner_required", "dispatched": False}, is_error=True)
+            calls.append(tool)
+            return _structured({"ok": True})
 
     controller = SimpleNamespace(
         controller_id="controller-test",
@@ -101,11 +106,22 @@ async def test_desktop_admission_does_not_let_a_member_steer_reuse_an_owner_scri
             token = opened["connection_token"]
             request = {"connection_token": token, "tool": DESKTOP_OBSERVE, "arguments": {}, "descriptor": None}
             assert (await client.post("/internal/computer-script/request", json=request)).json()["ok"]
-            with engine.begin() as conn:
-                assert deliveries.open_steer_attempt(
-                    conn, member["id"], expected_version=member["version"], turn_id="turn-1",
-                    attempt_id=deliveries.new_attempt_id(), expected_native_turn_id="native-turn-1",
-                )
+            async with dispatch_lock:
+                pending = [
+                    asyncio.create_task(client.post("/internal/computer-use", json=cli_payload, headers=headers)),
+                    asyncio.create_task(client.post("/internal/computer-script/request", json=request)),
+                ]
+                for _ in pending:
+                    assert await asyncio.wait_for(queued.get(), 2) == DESKTOP_OBSERVE
+                with engine.begin() as conn:
+                    assert deliveries.open_steer_attempt(
+                        conn, member["id"], expected_version=member["version"], turn_id="turn-1",
+                        attempt_id=deliveries.new_attempt_id(), expected_native_turn_id="native-turn-1",
+                    )
+            for response in await asyncio.gather(*pending):
+                assert response.json()["result"]["structuredContent"] == {
+                    "code": "desktop_owner_required", "dispatched": False,
+                }
             assert not (await client.post("/internal/computer-use", json=cli_payload, headers=headers)).json()["ok"]
             refused = (await client.post("/internal/computer-script/request", json=request)).json()
             assert refused["error"] == "desktop_owner_required" and refused["dispatched"] is False
@@ -315,7 +331,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
                     manager.prepare_tool_request(token, tool, {})
                 assert refusal.value.code == "desktop_owner_required", tool
             assert manager.prepare_tool_request(token, "list_apps", {}) == (
-                "ses-script", {"session": "ses-script"}, False,
+                "ses-script", {"session": "ses-script"}, None,
             )
             try:
                 manager.prepare_tool_request(token, "start_session", {})
@@ -353,7 +369,7 @@ def test_script_manager_refuses_cli_only_tools_and_retains_legacy_session_bindin
         "invalid_computer_script_tool",
         "session_argument_forbidden",
         "ses-script:el-1",
-        False,
+        None,
     )
 
 
@@ -435,10 +451,10 @@ def test_script_routes_reject_an_old_turn_before_reaching_computer_server() -> N
                 name: str,
                 arguments: dict,
                 *,
-                desktop_owner=False,
+                desktop_authorized=None,
                 handle_descriptor=None,
             ) -> dict:
-                del desktop_owner
+                del desktop_authorized
                 calls.append((name, arguments, handle_descriptor))
                 return _structured({"windows": []})
 

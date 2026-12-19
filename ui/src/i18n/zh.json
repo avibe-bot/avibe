@@ -1029,8 +1029,6 @@
           "unavailable": "整个桌面操作暂时不可用。"
         }
       },
-      "subtitle": "这些功能还在试用，可能随版本调整。",
-      "loadFailed": "读取信息茧房失败，请重试。",
       "recheck": "重新检查",
       "checking": "检查中…",
       "loading": "正在检查电脑操作状态…",
@@ -3706,6 +3704,8 @@
       "desktopSaveFailed": "无法保存通知开关，请稍后重试。"
     },
     "experimental": {
+      "subtitle": "这些功能还在试用，可能随版本调整。",
+      "loadFailed": "读取信息茧房失败，请重试。",
       "restorePoints": {
         "title": "存档点",
         "description": "实验中：给对话保存存档点。只保存对话上下文，不包括文件、工作目录、Show Page 和命令做过的事。回到过存档点的对话在旧版 Avibe 里不能继续，升级后恢复，内容不丢。",

@@ -195,9 +195,9 @@ def test_desktop_control_requires_the_owner_settings_action(monkeypatch, tmp_pat
     assert original.runtime.computer_use_desktop_enabled is False
 
     update = {"runtime": {"computer_use_desktop_enabled": True}}
-    with pytest.raises(ValueError, match="instance owner in Experimental settings"):
+    with pytest.raises(ValueError, match="instance owner in Computer Use settings"):
         api.save_config(update, user_context=instance_owner_context())
-    with pytest.raises(ValueError, match="instance owner in Experimental settings"):
+    with pytest.raises(ValueError, match="instance owner in Computer Use settings"):
         api.save_config(
             update, desktop_control_choice=True, user_context=AuthorizationContext(instance_role="member"),
         )

@@ -263,7 +263,7 @@ def create_app(
         )
         controller.computer_script_interactions = computer_script_interactions
     from core.computer_js_kernels import MAX_CODE_BYTES, ComputerJsKernelManager
-    from core.computer_desktop import DESKTOP_TOKEN_HEADER, desktop_caller_verified
+    from core.computer_desktop import DESKTOP_TOKEN_HEADER, DESKTOP_TOOLS, desktop_caller_verified
 
     computer_js_kernels = getattr(controller, "computer_js_kernels", None)
     if not isinstance(computer_js_kernels, ComputerJsKernelManager):
@@ -1127,13 +1127,28 @@ def create_app(
                 )
             controller.computer_use_server = computer_server
 
+        credential = request.headers.get(DESKTOP_TOKEN_HEADER)
+
+        def desktop_authorized() -> bool:
+            current, _ = manager.begin_computer_use_request(caller_session_id)
+            return (
+                current is not None
+                and current.turn is admission.turn
+                and current.logical_turn_id == admission.logical_turn_id
+                and desktop_caller_verified(current, credential)
+            )
+
         result = await computer_server.call_tool(
             tool,
             {
                 **arguments,
                 "session": admission.session_id,
             },
-            desktop_owner=desktop_caller_verified(admission, request.headers.get(DESKTOP_TOKEN_HEADER)),
+            desktop_authorized=(
+                desktop_authorized
+                if tool in DESKTOP_TOOLS and desktop_caller_verified(admission, credential)
+                else None
+            ),
         )
         return {
             "ok": result.get("isError") is not True,
@@ -1259,7 +1274,7 @@ def create_app(
                 },
             )
         try:
-            caller_session_id, forwarded, desktop_owner = (
+            caller_session_id, forwarded, desktop_authorized = (
                 computer_script_sessions.prepare_tool_request(
                     connection_token,
                     tool,
@@ -1293,7 +1308,7 @@ def create_app(
         result = await computer_server.call_tool(
             tool,
             forwarded,
-            desktop_owner=desktop_owner,
+            desktop_authorized=desktop_authorized,
             handle_descriptor=descriptor,
         )
         return {

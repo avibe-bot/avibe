@@ -24,6 +24,7 @@ AVIBE_CALLER_MESSAGE_ID_ENV = "AVIBE_CALLER_MESSAGE_ID"
 AVIBE_CALLER_WORKSPACE_ID_ENV = "AVIBE_CALLER_WORKSPACE_ID"
 AVIBE_CALLER_REMOTE_ENV = "AVIBE_CALLER_REMOTE"
 AVIBE_CALLER_RESOURCE_CONTEXT_ENV = "AVIBE_CALLER_RESOURCE_CONTEXT"
+# Live Computer Use credential, never part of forwarded caller provenance.
 AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV = "AVIBE_COMPUTER_USE_DESKTOP_TOKEN"
 
 CALLER_CONTEXT_ENV_NAMES = frozenset(
@@ -41,7 +42,6 @@ CALLER_CONTEXT_ENV_NAMES = frozenset(
         AVIBE_CALLER_WORKSPACE_ID_ENV,
         AVIBE_CALLER_REMOTE_ENV,
         AVIBE_CALLER_RESOURCE_CONTEXT_ENV,
-        AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV,
     }
 )
 
@@ -286,7 +286,7 @@ def environment_without_caller_context(env: Optional[Mapping[str, str]] = None) 
     source = os.environ if env is None else env
     return {
         key: value for key, value in source.items()
-        if key not in CALLER_CONTEXT_ENV_NAMES
+        if key not in CALLER_CONTEXT_ENV_NAMES and key != AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV
     }
 
 

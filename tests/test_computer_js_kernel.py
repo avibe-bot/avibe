@@ -50,9 +50,9 @@ class _Driver:
         self.image: bytes | None = None
         self.delay = 0.0
 
-    async def call_tool(self, name: str, arguments: dict, *, handle_descriptor=None, desktop_owner=False) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, handle_descriptor=None, desktop_authorized=None) -> dict:
         del handle_descriptor
-        del desktop_owner
+        del desktop_authorized
         self.calls.append((name, arguments))
         await asyncio.sleep(self.delay)
         payload = {"apps": [{"pid": 41, "bundle_id": "com.apple.mail", "name": "Mail"}]}

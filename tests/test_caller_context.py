@@ -30,6 +30,7 @@ def test_caller_context_from_env_requires_session_id() -> None:
 
 def test_independent_environment_drops_caller_without_mutating_source() -> None:
     from core.caller_context import (
+        AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV,
         CALLER_CONTEXT_ENV_NAMES,
         environment_without_caller_context,
         validated_caller_env_snapshot,
@@ -37,8 +38,10 @@ def test_independent_environment_drops_caller_without_mutating_source() -> None:
 
     env = {key: "old" for key in CALLER_CONTEXT_ENV_NAMES}
     env["KEEP"] = "ordinary"
+    env[AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV] = "fixture-live-token"
     assert environment_without_caller_context(env) == {"KEEP": "ordinary"}
-    assert "KEEP" not in validated_caller_env_snapshot(env)
+    assert set(validated_caller_env_snapshot(env)) == CALLER_CONTEXT_ENV_NAMES
+    assert AVIBE_COMPUTER_USE_DESKTOP_TOKEN_ENV not in CALLER_CONTEXT_ENV_NAMES
     assert all(env[key] == "old" for key in CALLER_CONTEXT_ENV_NAMES)
 
 
