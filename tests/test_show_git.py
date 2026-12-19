@@ -1521,7 +1521,23 @@ def test_dormant_sweep_packs_one_repo_per_cursor_step_and_skips_open_turn(
         service.stop()
 
 
-def test_dormant_sweep_is_pack_only_even_when_retention_limits_are_exceeded(resolved_git, monkeypatch):
+
+
+def test_dormant_sweep_recognizes_main_in_packed_refs(resolved_git, monkeypatch):
+    session_id = "ses_sweep_packed_ref"
+    workspace = _workspace(session_id)
+    (workspace / "page.txt").write_text("packed ref\n", encoding="utf-8")
+    repo = _repo(session_id, resolved_git)
+    repo.checkpoint(POST_TURN)
+    _platform_git(repo, "pack-refs", "--all")
+    assert not (repo.gitdir / "refs" / "heads" / "main").exists()
+    old = time.time() - 2 * show_git.SHOW_GIT_DORMANT_SECONDS - 1
+    os.utime(repo.gitdir / "packed-refs", (old, old))
+
+    monkeypatch.setattr(show_git, "SHOW_GIT_DORMANT_SECONDS", 0)
+
+    assert ShowGitCheckpointService._dormant_gitdir(repo.gitdir, time.time())
+
     session_id = "ses_sweep_pack_only"
     workspace = _workspace(session_id)
     target = workspace / "page.txt"

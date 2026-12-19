@@ -1216,10 +1216,15 @@ class ShowGitCheckpointService:
 
     @staticmethod
     def _dormant_gitdir(gitdir: Path, now: float) -> bool:
-        try:
-            return now - (gitdir / "refs" / "heads" / "main").stat().st_mtime >= SHOW_GIT_DORMANT_SECONDS
-        except OSError:
-            return False
+        # `git pack-refs` removes the loose main ref. Use packed-refs as the
+        # last-change marker rather than silently excluding an otherwise idle
+        # repository from the bounded sweep.
+        for ref_path in (gitdir / "refs" / "heads" / "main", gitdir / "packed-refs"):
+            try:
+                return now - ref_path.stat().st_mtime >= SHOW_GIT_DORMANT_SECONDS
+            except OSError:
+                continue
+        return False
 
     def _queue_dormant_pack(self) -> None:
         parent = paths.get_show_git_dir("ses_sweep").parent
