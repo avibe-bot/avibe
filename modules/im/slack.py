@@ -151,6 +151,7 @@ class SlackBot(BaseIMClient):
         self._bot_id: Optional[str] = None
         self._bot_identity_lookup_attempted = False
         self._stop_event: Optional[asyncio.Event] = None
+        self._socket_connected = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._on_ready: Optional[Callable] = None
 
@@ -400,6 +401,9 @@ class SlackBot(BaseIMClient):
         return self._account.value
 
     def _connection_changed(self, connected: bool) -> None:
+        if self._socket_connected != connected:
+            self._socket_connected = connected
+            logger.info("Slack Socket Mode: %s", "connected (new session)" if connected else "disconnected")
         if connected:
             self._account.refresh("slack", self._fetch_bot_identity)
         else:

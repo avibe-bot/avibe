@@ -27,7 +27,8 @@ def no_config_write(monkeypatch):
     settings.assert_not_called()
 
 
-async def test_slack_socket_replacement_refreshes_identity_without_a_message(monkeypatch):
+async def test_slack_socket_replacement_refreshes_identity_without_a_message(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="modules.im.slack")
     bot = SlackBot(SlackConfig(bot_token="fake", app_token="fake"))
     monkeypatch.setattr("modules.im.slack.resolve_proxy", lambda _: None)
 
@@ -69,6 +70,8 @@ async def test_slack_socket_replacement_refreshes_identity_without_a_message(mon
     await socket.disconnect()
     assert bot.connected_account is None
     assert auth.await_count == 3
+    assert caplog.messages.count("Slack Socket Mode: disconnected") == 3
+    assert caplog.messages.count("Slack Socket Mode: connected (new session)") == 3
 
 
 async def test_telegram_poll_continues_on_timeout_and_refreshes_after_recovery(monkeypatch):
@@ -156,7 +159,8 @@ async def test_telegram_recovers_routing_after_timeout_while_poll_stays_healthy(
         await run
 
 
-async def test_discord_ready_resume_and_stop_and_no_inferred_wechat_name(monkeypatch):
+async def test_discord_ready_resume_and_stop_and_no_inferred_wechat_name(monkeypatch, caplog):
+    caplog.set_level("INFO", logger="modules.im.discord")
     client = SimpleNamespace(user=SimpleNamespace(name="First", id=13), add_view=Mock())
     monkeypatch.setattr("modules.im.discord.discord.Client", lambda **kw: client)
     discord = DiscordBot(DiscordConfig(bot_token="fake"))
@@ -172,5 +176,8 @@ async def test_discord_ready_resume_and_stop_and_no_inferred_wechat_name(monkeyp
     client.user.name = "Second"
     await client.on_resumed()
     assert multi.connected_accounts()["discord"]["bot_username"] == "Second"
+    assert [msg for msg in caplog.messages if msg.startswith("Discord gateway:")] == [
+        "Discord gateway: connected (new session)", "Discord gateway: disconnected", "Discord gateway: session resumed",
+    ]
     discord.stop()
     assert multi.connected_accounts() == {}

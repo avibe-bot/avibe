@@ -545,6 +545,36 @@ async def test_discord_never_redirects_an_exact_thread(monkeypatch, parent):
     thread.send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("recovered", [False, True], ids=["down", "reconnected"])
+async def test_lark_room_reply_follows_receiver_health(send, engine, monkeypatch, recovered):
+    """MESSAGE-DELIVERY-335: a fresh tool call uses the live Lark transport gate."""
+    from tests.feishu_fake import FakeFeishu, supervised_adapter
+
+    invoke, client, controller = send
+    room = "lark::channel::C"
+    bind(engine, room)
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr("modules.im.feishu._RECONNECT_GRACE_SECONDS", 0.1)
+    fake = FakeFeishu().start()
+    try:
+        with supervised_adapter(fake) as multi:
+            controller.is_im_transport_ready = multi.is_transport_ready
+            fake.wait_until(lambda: multi.is_transport_ready("lark"))
+            fake.endpoint_code = 1  # temporarily busy
+            fake.drop_connection()
+            fake.wait_until(lambda: not multi.is_transport_ready("lark"), timeout=3)
+            if recovered:
+                fake.endpoint_code = 0
+                fake.wait_until(lambda: multi.is_transport_ready("lark"))
+                assert (await invoke(room))["ok"]
+                client.send_message.assert_awaited_once()
+            else:
+                assert await invoke(room) == {"ok": False, "code": "platform_unavailable"}
+                client.send_message.assert_not_awaited()
+    finally:
+        fake.close()
+
+
 async def test_lark_no_broadcast_mentions(send, engine):
     invoke, client, _ = send
     room = "lark::channel::C"

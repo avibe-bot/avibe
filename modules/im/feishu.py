@@ -37,7 +37,7 @@ from .download_target import open_download_target
 from .connected_account import account_fact
 from .feishu_api import FeishuApi
 from .feishu_events import FeishuEventDispatcher
-from .feishu_ws import FeishuLongConnection
+from .feishu_ws import ConnectionState, FeishuLongConnection
 from config.v2_config import LarkConfig
 from core.citations import spell_destination
 from core.reply_enhancer import inline_links
@@ -47,6 +47,9 @@ from modules.agents.native_sessions.display import format_display_summary, forma
 from modules.agents.native_sessions.types import NativeResumeSession
 
 logger = logging.getLogger(__name__)
+
+# Let ordinary socket replacement finish before withdrawing transport readiness.
+_RECONNECT_GRACE_SECONDS = 30.0
 
 # Feishu sends an event again when it was not acknowledged in time: after 15 s,
 # 5 min, 1 h and 6 h. An event id is remembered past the last of them, so that
@@ -158,6 +161,9 @@ class FeishuBot(BaseIMClient):
         # Cache for two-step routing flow (channel_id:user_id -> kwargs from settings_handler)
         self._routing_cache: Dict[str, Dict[str, Any]] = {}
         self._stop_event: Optional[asyncio.Event] = None
+        self._disconnect_timer: Optional[asyncio.TimerHandle] = None
+        self._transport_ready = False
+        self._status_callbacks: set[asyncio.Task] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         # Event id (or card-click key) -> the time it may be forgotten. Read and
         # written from the long connection's thread and from the adapter's loop.
@@ -353,19 +359,59 @@ class FeishuBot(BaseIMClient):
             return None
         return self._account.value
 
-    def _connection_changed(self, connected: bool) -> None:
+    def _connection_changed(self, state: ConnectionState) -> None:
         # The socket runs on another thread. Dispatch in order, on the message loop.
         loop = self._loop
         if not loop or not loop.is_running():
             return
         try:
-            if connected:
-                loop.call_soon_threadsafe(self._refresh_identity)
-            else:
-                loop.call_soon_threadsafe(self._account.clear)
+            loop.call_soon_threadsafe(self._apply_connection_state, state)
         except RuntimeError:
             # Shutdown can close the adapter loop while the socket is closing.
-            logger.debug("Feishu account status loop stopped")
+            logger.debug("Feishu status loop stopped")
+
+    def _apply_connection_state(self, state: ConnectionState) -> None:
+        if self._disconnect_timer is not None:
+            self._disconnect_timer.cancel()
+            self._disconnect_timer = None
+        if state is ConnectionState.CONNECTED and not self._stop_requested.is_set():
+            self._refresh_identity()
+            self._set_transport_ready(True)
+            return
+
+        self._account.clear()
+        if state is ConnectionState.DISCONNECTED and self._transport_ready:
+            # Only a live receiver's ordinary reconnect gets a grace period.
+            self._disconnect_timer = asyncio.get_running_loop().call_later(
+                _RECONNECT_GRACE_SECONDS, self._set_transport_ready, False
+            )
+            return
+
+        self._set_transport_ready(False)
+        # A refused app stays offline until stop or hot replacement. On an unexpected
+        # exit, return from run() so MultiIMClient retries with bounded backoff.
+        if state in (ConnectionState.STOPPED, ConnectionState.FAILED) and self._stop_event is not None:
+            self._stop_event.set()
+
+    def _set_transport_ready(self, ready: bool) -> None:
+        if ready == self._transport_ready:
+            return
+        self._transport_ready = ready
+        callback = self._on_ready if ready else getattr(self, "on_transport_unready_callback", None)
+        if not callback:
+            return
+
+        async def notify() -> None:
+            try:
+                await callback()
+            except Exception as exc:
+                logger.error("Feishu transport callback failed (%s)", type(exc).__name__)
+
+        # Callbacks start in order. Restoring polls can await controller recovery;
+        # don't let it hold up a later disconnect or stop.
+        task = asyncio.create_task(notify())
+        self._status_callbacks.add(task)
+        task.add_done_callback(self._status_callbacks.discard)
 
     def _refresh_identity(self) -> None:
         self._account.refresh(
@@ -2978,18 +3024,7 @@ class FeishuBot(BaseIMClient):
                 return
             self._connection.start("feishu-ws")
 
-            logger.info("Feishu WebSocket client started")
-
-            # Call on_ready callback
-            if self._on_ready:
-                try:
-                    await self._on_ready()
-                except Exception as exc:
-                    logger.error("on_ready callback failed: %s", exc, exc_info=True)
-
-            # Wait until stop is requested
             await self._stop_event.wait()
-            self._account.clear()
 
         try:
             asyncio.run(start())
@@ -3003,10 +3038,7 @@ class FeishuBot(BaseIMClient):
         """Signal the bot to stop."""
         self._stop_requested.set()
         self._stop_connection()
-        if self._loop and self._loop.is_running() and self._stop_event is not None:
-            self._loop.call_soon_threadsafe(self._stop_event.set)
-        elif self._stop_event is not None:
-            self._stop_event.set()
+        self._connection_changed(ConnectionState.STOPPED)
 
     def _stop_connection(self) -> None:
         connection = self._connection
@@ -3019,9 +3051,7 @@ class FeishuBot(BaseIMClient):
 
     async def shutdown(self) -> None:
         """Best-effort async shutdown."""
-        await asyncio.to_thread(self._stop_connection)
-        if self._stop_event is not None:
-            self._stop_event.set()
+        await asyncio.to_thread(self.stop)
 
     # ------------------------------------------------------------------
     # Misc required implementations

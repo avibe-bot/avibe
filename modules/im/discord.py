@@ -968,18 +968,24 @@ class DiscordBot(BaseIMClient):
         return None if self._stop_event.is_set() else self._account.value
 
     async def _on_disconnect_event(self):
+        if self._account.value is not None:
+            logger.info("Discord gateway: disconnected")
         self._account.clear()
 
     async def _on_resumed_event(self):
         # Discord can resume a gateway session without another READY.
+        logger.info("Discord gateway: session resumed")
+        self._record_identity()
+
+    def _record_identity(self):
         user = self.client.user
         self._account.value = account_fact(
             "discord", bot_username=getattr(user, "name", None), bot_id=getattr(user, "id", None),
         )
 
     async def _on_ready_event(self):
-        await self._on_resumed_event()
-        logger.info("Discord client ready")
+        self._record_identity()
+        logger.info("Discord gateway: connected (new session)")
         # Register persistent view so /start menu buttons survive restarts.
         try:
             self.client.add_view(_PersistentStartView(self))
