@@ -159,7 +159,7 @@ index 32e1ca6..f38326a 100644
      label: &str,
  ) -> anyhow::Result<Vec<u8>> {
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
-index f79faf9..75b66d1 100644
+index f79faf9..7d57391 100644
 --- a/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/input/mouse.rs
 @@ -66,7 +66,7 @@ pub fn click_at_xy(
@@ -225,7 +225,7 @@ index f79faf9..75b66d1 100644
  }
  
  extern "C" {
-@@ -1156,6 +1169,59 @@ where
+@@ -1156,8 +1169,79 @@ where
      Ok(())
  }
  
@@ -235,15 +235,21 @@ index f79faf9..75b66d1 100644
 +pub(crate) fn drag_desktop_guarded(
 +    from: (f64, f64),
 +    to: (f64, f64),
-+    mut admit: impl FnMut(f64, f64) -> anyhow::Result<()>,
++    mut admit: impl FnMut(ForegroundDragEventKind, f64, f64) -> anyhow::Result<()>,
 +    source_for_release: impl FnOnce() -> Option<i32>,
 +) -> anyhow::Result<()> {
 +    use core_graphics::event::CGEventTapLocation;
 +    let events = foreground_drag_events(from.0, from.1, to.0, to.1, 16);
-+    let mut button_down = false;
-+    let result = (|| {
-+        for step in events {
-+            admit(step.point.x, step.point.y)?;
++    // If we cannot allocate the fallback release, do not start the gesture.
++    let release = new_global_mouse_event(
++        CGEventType::LeftMouseUp,
++        CGPoint::new(from.0, from.1),
++        CGMouseButton::Left,
++    )
++    .map_err(|_| anyhow::anyhow!("Couldn't create a desktop drag release event"))?;
++    run_guarded_desktop_drag(
++        events,
++        |step| {
 +            let event_type = match step.kind {
 +                ForegroundDragEventKind::Move => CGEventType::MouseMoved,
 +                ForegroundDragEventKind::Down => CGEventType::LeftMouseDown,
@@ -252,6 +258,7 @@ index f79faf9..75b66d1 100644
 +            };
 +            let event = new_global_mouse_event(event_type, step.point, CGMouseButton::Left)
 +                .map_err(|_| anyhow::anyhow!("Couldn't create a desktop drag event"))?;
++            admit(step.kind, step.point.x, step.point.y)?;
 +            if matches!(
 +                step.kind,
 +                ForegroundDragEventKind::Move | ForegroundDragEventKind::Dragged
@@ -259,38 +266,85 @@ index f79faf9..75b66d1 100644
 +                move_cursor_desktop(step.point.x, step.point.y)?;
 +            }
 +            event.post(CGEventTapLocation::HID);
++            std::thread::sleep(std::time::Duration::from_millis(16));
++            Ok(())
++        },
++        || {
++            if let Some(source) = source_for_release() {
++                release.post_to_pid(source);
++            }
++        },
++    )
++}
++
++fn run_guarded_desktop_drag(
++    events: Vec<ForegroundDragEvent>,
++    mut dispatch: impl FnMut(ForegroundDragEvent) -> anyhow::Result<()>,
++    release_source: impl FnOnce(),
++) -> anyhow::Result<()> {
++    let mut button_down = false;
++    let result = (|| {
++        for step in events {
++            dispatch(step)?;
 +            match step.kind {
 +                ForegroundDragEventKind::Down => button_down = true,
 +                ForegroundDragEventKind::Up => button_down = false,
 +                _ => {}
 +            }
-+            std::thread::sleep(std::time::Duration::from_millis(16));
 +        }
 +        Ok(())
 +    })();
 +    if button_down {
-+        if let Some(source) = source_for_release() {
-+            if let Ok(release) = new_global_mouse_event(
-+                CGEventType::LeftMouseUp,
-+                CGPoint::new(from.0, from.1),
-+                CGMouseButton::Left,
-+            ) {
-+                release.post_to_pid(source);
-+            }
-+        }
++        release_source();
 +    }
 +    result
 +}
 +
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
- enum ForegroundDragEventKind {
+-enum ForegroundDragEventKind {
++pub(crate) enum ForegroundDragEventKind {
      Move,
+     Down,
+     Dragged,
+@@ -1816,6 +1900,32 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn interrupted_desktop_drag_releases_only_if_the_down_was_dispatched() {
++        use ForegroundDragEventKind::{Down, Dragged, Move, Up};
++        for (refused, expected, releases) in [
++            (Some(Down), vec![Move], 0),
++            (Some(Dragged), vec![Move, Down], 1),
++            (Some(Up), vec![Move, Down, Dragged], 1),
++            (None, vec![Move, Down, Dragged, Up], 0),
++        ] {
++            let mut posted = Vec::new();
++            let mut cleanup = 0;
++            let result = run_guarded_desktop_drag(
++                foreground_drag_events(10.0, 20.0, 40.0, 80.0, 1),
++                |step| {
++                    anyhow::ensure!(Some(step.kind) != refused, "fixture refused");
++                    posted.push(step.kind);
++                    Ok(())
++                },
++                || cleanup += 1,
++            );
++            assert_eq!(result.is_err(), refused.is_some());
++            assert_eq!(posted, expected);
++            assert_eq!(cleanup, releases);
++        }
++    }
++
+     #[test]
+     fn foreground_drag_plan_keeps_a_drag_sample_for_zero_steps() {
+         let events = foreground_drag_events(1.0, 2.0, 3.0, 4.0, 0);
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
 new file mode 100644
-index 0000000..6866761
+index 0000000..d7a826e
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_admission.rs
-@@ -0,0 +1,593 @@
+@@ -0,0 +1,595 @@
 +//! Attribution for desktop input. This module creates no input events.
 +
 +use crate::windows::WindowBounds;
@@ -340,6 +394,7 @@ index 0000000..6866761
 +    SystemConsentRequired,
 +    SecureInput,
 +    BrowserPageUnverified,
++    BrowserDragSourceUnsupported,
 +}
 +
 +impl Refusal {
@@ -354,6 +409,7 @@ index 0000000..6866761
 +            Self::SystemConsentRequired => "system_consent_required",
 +            Self::SecureInput => "desktop_secure_input",
 +            Self::BrowserPageUnverified => "desktop_browser_page_unverified",
++            Self::BrowserDragSourceUnsupported => "desktop_browser_drag_source_unsupported",
 +        }
 +    }
 +}
@@ -886,10 +942,10 @@ index 0000000..6866761
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..ab2318e
+index 0000000..4ae16ee
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,818 @@
 +//! Mac desktop operations for the managed Avibe driver. The packaged tool
 +//! policy, not this registry, decides whether a caller can reach these tools.
 +
@@ -1177,6 +1233,9 @@ index 0000000..ab2318e
 +        Refusal::BrowserPageUnverified => {
 +            "The driver could not link the target to the current browser page."
 +        }
++        Refusal::BrowserDragSourceUnsupported => {
++            "Desktop drags cannot start in a browser. The driver cannot safely cancel that gesture if the page changes."
++        }
 +    })
 +    .with_structured(json!({"code":reason.code(), "dispatched":dispatched}))
 +}
@@ -1253,6 +1312,17 @@ index 0000000..ab2318e
 +    Ok(latest)
 +}
 +
++fn drag_source_bundle(window: &Window, bundle: Option<String>) -> Result<String, Refusal> {
++    admission::check_owner(bundle.as_deref(), &window.app_name)?;
++    let bundle = bundle.ok_or(Refusal::TargetUnverified)?;
++    if admission::is_browser(&bundle) {
++        // A PID-scoped mouse-up cannot distinguish a newly opened protected
++        // page from the page where the mouse-down occurred.
++        return Err(Refusal::BrowserDragSourceUnsupported);
++    }
++    Ok(bundle)
++}
++
 +fn dispatch(
 +    session: &str,
 +    frame: &Frame,
@@ -1278,6 +1348,14 @@ index 0000000..ab2318e
 +        .collect::<Result<Vec<_>, _>>()?;
 +    let latest = verify_live_targets(scene, &points, &frame.policy, policy_path)?;
 +    let targets = checked_targets(scene, &latest, &points)?;
++    let drag_bundle = if matches!(action, Action::Drag { .. }) {
++        Some(drag_source_bundle(
++            targets[0],
++            crate::apps::bundle_id_for_pid(targets[0].pid),
++        )?)
++    } else {
++        None
++    };
 +    let identity = targets
 +        .iter()
 +        .enumerate()
@@ -1337,19 +1415,42 @@ index 0000000..ab2318e
 +        }
 +        Action::Move { .. } => mouse::move_cursor_desktop(points[0].0, points[0].1),
 +        Action::Drag { .. } => {
-+            mouse::drag_desktop_guarded(points[0], points[1], recheck_point, || {
-+                let current = Scene::read().ok()?;
-+                let original = targets[0];
-+                let source = current.windows.iter().find(|window| *window == original)?;
-+                let bundle = crate::apps::bundle_id_for_pid(source.pid);
-+                admission::check_owner(bundle.as_deref(), &source.app_name).ok()?;
-+                // A browser may have changed to a protected document during
-+                // the drag, so do not send it an unchecked cleanup event.
-+                if bundle.as_deref().is_some_and(admission::is_browser) {
-+                    return None;
-+                }
-+                Some(source.pid)
-+            })
++            let original = targets[0];
++            let bundle =
++                drag_source_bundle(original, crate::apps::bundle_id_for_pid(original.pid))?;
++            if drag_bundle.as_deref() != Some(bundle.as_str()) {
++                return Err(Refusal::TargetChanged.into());
++            }
++            mouse::drag_desktop_guarded(
++                points[0],
++                points[1],
++                |step, x, y| {
++                    recheck_point(x, y)?;
++                    if step == mouse::ForegroundDragEventKind::Down
++                        && crate::apps::bundle_id_for_pid(original.pid).as_deref()
++                            != Some(bundle.as_str())
++                    {
++                        interruption.set(Some(Refusal::TargetChanged));
++                        anyhow::bail!("{}", Refusal::TargetChanged.code());
++                    }
++                    Ok(())
++                },
++                || {
++                    let current = Scene::read().ok()?;
++                    let (x, y) = points[0];
++                    let source = current.windows.iter().find(|window| {
++                        let bounds = &window.bounds;
++                        window.pid == original.pid
++                            && x >= bounds.x
++                            && y >= bounds.y
++                            && x < bounds.x + bounds.width
++                            && y < bounds.y + bounds.height
++                    })?;
++                    admission::same_target(Some(original), Some(source)).ok()?;
++                    (crate::apps::bundle_id_for_pid(source.pid).as_deref() == Some(bundle.as_str()))
++                        .then_some(source.pid)
++                },
++            )
 +        }
 +        Action::Key { key } => keyboard::press_key(targets[0].pid, &key, &[]),
 +        Action::Hotkey { key, modifiers } => {
@@ -1509,6 +1610,26 @@ index 0000000..ab2318e
 +        assert_eq!(
 +            checked_targets(&seen, &live, &[(50.0, 50.0)]).unwrap()[0].pid,
 +            1
++        );
++    }
++
++    #[test]
++    fn known_browser_cannot_own_a_grab_that_cannot_be_released_safely() {
++        let source = window(1, 10, 0, "Fixture", 0.0);
++        for bundle in [
++            "com.google.Chrome",
++            "com.apple.Safari",
++            "company.thebrowser.Browser",
++        ] {
++            assert_eq!(
++                drag_source_bundle(&source, Some(bundle.into())),
++                Err(Refusal::BrowserDragSourceUnsupported)
++            );
++        }
++        assert!(drag_source_bundle(&source, Some("bot.avibe.test.fixture".into())).is_ok());
++        assert_eq!(
++            drag_source_bundle(&source, None),
++            Err(Refusal::TargetUnverified)
 +        );
 +    }
 +

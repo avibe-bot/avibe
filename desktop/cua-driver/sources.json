@@ -19,7 +19,7 @@
         },
         {
           "file": "patches/0003-macos-desktop-control.patch",
-          "sha256": "f0c27cc0fd399d81e2d6a5ad2ee7996fb07cddbfc0796e5488d40f1903e2a1ce"
+          "sha256": "bcc0bae449da0d6d2dd58279a84ddf9ee305ed99df1bcd8a9ac3cef8f5a01881"
         }
       ],
       "patch_order": [

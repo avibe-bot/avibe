@@ -10,6 +10,8 @@ A desktop observation contains the current visible window stack and a screenshot
 
 The native admission step refuses system consent, credential and Avibe windows. Keyboard input additionally refuses when Secure Event Input is active. Browser content requires a readable, verified AX page URL. Avibe cloud, local Workbench and Show origins, Vault pages and browser-owned authentication surfaces are excluded. When a browser hit or focus cannot be linked to the page, refuse without falling back to the address bar or a rendered title. The server supplies the protected local origins through a trusted channel. System consent and credential refusals have stable codes so later recovery can ask the owner to handle them.
 
+A desktop drag can start in a native app. It is refused before dispatch if it starts in a browser: a process-directed mouse-up cannot safely cancel a gesture in a browser that has navigated during the drag. An interrupted native drag can release only to the original app when the original window still owns the starting point within that process. It never falls back to a global release over the new target.
+
 Audit a desktop input locally with timestamp, session, action and the attributable window and position, where available. Do not log text being typed, URLs, screenshots or accessibility content. Turning off the setting removes desktop input admission from subsequent requests. Any action in progress is bounded and stops when admission or target changes can be observed.
 
 ## Delivery
