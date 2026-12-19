@@ -21,6 +21,26 @@ _INBOUND = 200
 _CONTEXT = 1000
 
 
+def _question_member(payload, room, mid):
+    # A batch shares one Message. Only nonempty bodies contribute a separator.
+    meta, text = payload["metadata"], payload["text"]
+    spec = (deliveries.scheduled_delivery_provenance(payload) or {}).get("platform_specific", {})
+    ids = meta.get("merged_delivery_ids", [payload["id"]])
+    sources = meta.get("merged_harness_sources", [spec])
+    if payload["author"] != "harness" or not spec or len(ids) != len(sources) or payload["id"] not in ids:
+        return None
+    origins = [source.get("im_origin") or {} for source in sources]
+    sizes = [origin.get("body_chars") for origin in origins]
+    if not all(type(n) is int and n >= 0 for n in sizes) or sum(n + 1 for n in sizes if n) != len(text) + 1:
+        return None
+    index = ids.index(payload["id"])
+    origin = origins[index]
+    if origin.get("room") == room and origin.get("message_id") == mid:
+        start = sum(n + 1 for n in sizes[:index] if n)
+        return {"id": mid, "direction": "in", "sender": origin["sender_name"],
+                "text": text[start:start + sizes[index]], "state": "delivered"}
+
+
 def _questions(conn, session_id, room):
     native = deliveries.native_dedupe_key("avibe", "x", scope_id=room)
     key = deliveries.native_dedupe_key("avibe", native)
@@ -29,21 +49,19 @@ def _questions(conn, session_id, room):
                         .outerjoin(session_turns, session_turns.c.id == d.turn_id)
                         .where(d.dedupe_key >= key[:-1], d.dedupe_key < key[:-2] + ";")
                         .order_by(d.dedupe_key.desc()).limit(_INBOUND + 1)).mappings().all()
-    items, ended = [], set()
+    items, ended, truncated = [], set(), len(rows) > _INBOUND
     for row in rows[:_INBOUND]:
         if row["session_id"] != session_id or row["state"] == "retired":
             continue
         payload = deliveries.execution_delivery_payload(conn, dict(row))
-        provenance = deliveries.scheduled_delivery_provenance(payload) or {}
-        origin = provenance.get("platform_specific", {}).get("im_origin", {})
-        if payload.get("author") != "harness" or origin.get("room") != room:
+        mid = row["dedupe_key"].removeprefix(key[:-1])
+        if not (item := _question_member(payload, room, mid)):
+            truncated = True
             continue
-        mid = origin["message_id"]
-        items.append({"id": mid, "direction": "in", "sender": origin["sender_name"],
-                      "text": payload["text"], "state": "delivered"})
+        items.append(item)
         if row["turn_state"] == "terminal":
             ended.add(mid)
-    return items, ended, len(rows) > _INBOUND
+    return items, ended, truncated
 
 
 def _responses(conn, session_id, room):
@@ -82,12 +100,16 @@ def _project(conn, room, session_id):
     items, ended, truncated = _questions(conn, session_id, room)
     rows = _responses(conn, session_id, room)
     if len(rows) > _CONTEXT:
-        # Never count a question as unanswered if an earlier reply may be outside the scan.
-        oldest = datetime.fromisoformat(rows[-1].created_at.replace("Z", "+00:00"))
-        recent = [item for item in items if _instant(item["id"]) >= oldest]
+        # The excluded response may have sent after it was saved. Drop ties at stored precision.
+        rows = rows[:_CONTEXT]
+        stamp = rows[-1].created_at
+        oldest = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if "." not in stamp:
+            oldest = oldest.replace(microsecond=999999)
+        recent = [item for item in items if _instant(item["id"]) > oldest]
         truncated |= len(recent) < len(items)
         items = recent
-    for row in rows[:_CONTEXT]:
+    for row in rows:
         if row.claims:
             items.extend(_replies(conn, session_id, room, row))
     items.sort(key=lambda item: item["id"])

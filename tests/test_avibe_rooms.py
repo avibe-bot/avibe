@@ -21,7 +21,7 @@ from core.im_reply import Refused, claim, destination, has_bound_room, parse_roo
 from core.message_dispatcher import should_retry_silent_reply
 from core.session_turns import DeliveryRequest
 from modules.agents.vibey.reply import ReplyTool
-from storage import messages_service, payload_blobs
+from storage import message_deliveries as deliveries, messages_service, payload_blobs
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage.models import agents, messages, payload_blobs as blobs, scope_settings, state_meta
 from storage.settings_service import StaleScopeAgentBindingError
@@ -133,7 +133,7 @@ async def wake(app, question):
         assert response.status_code == 202, response.text
 
 
-async def test_room_silence_and_web_obligation(app, store):
+async def test_room_silence_and_web_obligation(app, store, monkeypatch):
     db, manager = store._service.engine, app.session_turns
     flag(db)
     rid = card(db)
@@ -154,6 +154,13 @@ async def test_room_silence_and_web_obligation(app, store):
     assert (await reply(db, first["room"], turn=turn))["ok"]
     assert await should_retry_silent_reply(context, db, turn, "")
     assert room_request(db, OWNER, "summary", params={})["total"]["answered"] == 2
+    # The response was persisted before the steer, but its tool sent after admission.
+    with db.begin() as conn:
+        conn.execute(messages.update().where(messages.c.context_seq.is_not(None)).values(created_at="2020-01-01T00:00:00Z"))
+    await SQLiteTranscriptStore(db).append_response(SID, assistant("next"), final=False, turn_id=turn)
+    monkeypatch.setattr("core.room_thread._CONTEXT", 1)
+    cut = room_request(db, OWNER, "summary", params={})["total"]
+    assert cut["asked"] == cut["unanswered_ended"] == 0 and cut["truncated"]
 
 
 async def reply(db, room, body="yes", *, turn=None, crash=False, blob=False, **kwargs):
@@ -192,9 +199,20 @@ async def test_addressed_send_and_thread_projection(app, store, published, monke
     with db.begin() as conn:
         conn.execute(messages.update().where(messages.c.id == question["dispatch"]["user_message_id"]).values(context_seq=1))
     clock += 2
-    other = ask(db, two, "second room")
-    ask(db, one, "second")
-    clock += 3
+    other = ask(db, two, "second room\ncontinued")
+    second = ask(db, one, "second")
+    clock += 1
+    last = ask(db, two, "last", display_name="Pat")
+    with db.begin() as conn:
+        batch = [deliveries.get_delivery(conn, q["dispatch"]["user_message_id"]) for q in (other, second, last)]
+        assert deliveries.open_steer_attempt_batch(conn, deliveries=batch, turn_id=turn, attempt_id="att_room",
+                                                   expected_native_turn_id="native")
+        assert deliveries.materialize_steer_acceptance(conn, leader_delivery_id=batch[0]["id"], turn_id=turn,
+                                                       expected_attempt_id="att_room", evidence={})
+    projected = room_request(db, OWNER, "messages", room_id=two, params={})["messages"]
+    assert [(m["id"], m["sender"], m["text"]) for m in projected] == [
+        (other["message_id"], "Owner", "second room\ncontinued"), (last["message_id"], "Pat", "last")]
+    clock += 2
     sent = await reply(db, room, reply_to=question["message_id"], blob=True)
     assert sent["ok"] and sent["reply_to_applied"]
     assert published.count(("room.message", {"room": room, "message_id": sent["message_id"], "direction": "out"})) == 1
@@ -227,7 +245,7 @@ async def test_addressed_send_and_thread_projection(app, store, published, monke
         with pytest.raises(Refused):
             read(**params)
     summary = room_request(db, OWNER, "summary", params={})
-    assert summary["rooms"][room]["asked"] == 2 and summary["total"]["asked"] == 3
+    assert summary["rooms"][room]["asked"] == 2 and summary["total"]["asked"] == 4
     assert summary["total"]["wait_seconds"] == {"count": 2, "median": 5.5, "p90": 6, "max": 6}
 
 
