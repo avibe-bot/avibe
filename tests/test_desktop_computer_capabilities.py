@@ -45,6 +45,7 @@ def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_pl
 
 @pytest.mark.parametrize("profile", [None, "session-display-v1", "mac-desktop-control-v1"])
 def test_desktop_setting_support_requires_the_current_desktop_profile(monkeypatch, profile) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
@@ -59,6 +60,7 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
     monkeypatch,
     permission,
 ) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
     monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
 
     async def capabilities():
