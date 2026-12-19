@@ -10,46 +10,46 @@ import {
   rmSync,
   symlinkSync,
 } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const UI_ROOT = join(REPO_ROOT, 'ui');
 const MOBILE_BUNDLE = join('ios', 'Avibe', 'Resources', 'MobileApp');
-const TEST_FILE_RE = /\.test\.[^/]+$/u;
+const TEST_FILE_RE = /(?:^|\/)[^/]+\.test\.[^/]+$/u;
 const NPM = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 
-const ignoredRelativePaths = new Set([
-  '.git',
-  '.pytest_cache',
-  '.venv',
-  '_tmp',
-  'android/app/build',
-  'ios/Avibe/Resources/MobileApp',
-  'ui/dist',
-  'ui/node_modules',
-]);
-
-function isIgnored(relativePath) {
-  return [...ignoredRelativePaths].some(
-    (ignored) => relativePath === ignored || relativePath.startsWith(`${ignored}/`),
-  );
-}
+// Keep the external inputs within lint.yml's sparse UI checkout.
+const BUILD_INPUTS = ['Dockerfile', 'vibe/message_types.json', 'vibe/data', 'assets/mascot/cloud-tuanzi-v2.png'];
+const SKIP_DIRS = new Set(['node_modules', 'dist', '.vite', '_tmp']);
 
 function copyCheckout(destination) {
-  cpSync(REPO_ROOT, destination, {
+  const ui = join(destination, 'ui');
+  cpSync(UI_ROOT, ui, {
     recursive: true,
     filter(source) {
-      const relativePath = relative(REPO_ROOT, source).split(sep).join('/');
-      return relativePath === '' || !isIgnored(relativePath);
+      const path = relative(UI_ROOT, source);
+      return path !== join('e2e', '.artifacts') && !SKIP_DIRS.has(basename(source));
     },
   });
+  for (const path of BUILD_INPUTS) {
+    cpSync(join(REPO_ROOT, path), join(destination, path), { recursive: true });
+  }
+  mkdirSync(join(destination, 'ios', 'Avibe', 'Resources'), { recursive: true });
+  // Oxide needs a repository boundary to honor ui/.gitignore and not scan node_modules.
+  mkdirSync(join(destination, '.git'));
   const nodeModules = join(UI_ROOT, 'node_modules');
   if (!existsSync(join(nodeModules, 'vite', 'package.json'))) {
     throw new Error(`Expected installed UI dependencies at ${nodeModules}`);
   }
-  symlinkSync(nodeModules, join(destination, 'ui', 'node_modules'), 'dir');
+  // Share installed packages, not tsc build info or Vite's writable caches.
+  const modules = join(ui, 'node_modules');
+  mkdirSync(modules);
+  for (const entry of readdirSync(nodeModules, { withFileTypes: true })) {
+    if (['.tmp', '.vite', '.vite-temp', '.vitest-cache'].includes(entry.name)) continue;
+    symlinkSync(join(nodeModules, entry.name), join(modules, entry.name), entry.isDirectory() ? 'dir' : 'file');
+  }
 }
 
 function removeDesignAndTests(checkout) {
@@ -57,6 +57,7 @@ function removeDesignAndTests(checkout) {
   let removed = 0;
   const walk = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.name === 'node_modules') continue;
       const path = join(directory, entry.name);
       const relativePath = relative(ui, path).split(sep).join('/');
       if (entry.isDirectory()) {
@@ -116,8 +117,9 @@ function bundleDigest(files) {
 
 describe('mobile build trigger exclusions', () => {
   it('keeps the npm run build:mobile bundle byte-identical without design and test files', () => {
-    const scratchParent = process.env.AVIBE_MOBILE_BUNDLE_PROOF_SCRATCH
-      ?? join(REPO_ROOT, '_tmp', 'mobile-bundle-proof');
+    const scratchParent = process.env.CI && process.env.RUNNER_TEMP
+      ? join(process.env.RUNNER_TEMP, 'mobile-bundle-proof')
+      : join(REPO_ROOT, '_tmp', 'mobile-bundle-proof');
     mkdirSync(scratchParent, { recursive: true });
     const scratch = mkdtempSync(join(scratchParent, 'mobile-bundle-proof-'));
     try {

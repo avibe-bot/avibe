@@ -160,6 +160,10 @@ IOS_GATE_RUNS_PATH = f"actions/workflows/{urllib.parse.quote(IOS_GATE_WORKFLOW, 
 
 def trigger_list_sha256() -> str:
     """Return the canonical SHA-256 digest of trigger paths and explicit exclusions."""
+    patterns = (*IOS_GATE_TRIGGER_PATHS, *IOS_GATE_TRIGGER_EXCLUDES)
+    for pattern in patterns:
+        if not isinstance(pattern, str) or "\n" in pattern or pattern.startswith("!"):
+            raise IosCandidateProofError(f"Invalid trigger or exclusion pattern: {pattern!r}")
     canonical = "\n".join([
         *sorted(IOS_GATE_TRIGGER_PATHS),
         *(f"!{pattern}" for pattern in sorted(IOS_GATE_TRIGGER_EXCLUDES)),
@@ -181,26 +185,27 @@ def _validate_repo_relative_posix_path(path: Any, *, label: str = "path") -> str
 
 def _path_matches_trigger(path: str) -> bool:
     """Return True iff repo-relative POSIX ``path`` matches a trigger and no exclusion."""
-    # A differently cased Git path can still replace a build input on macOS.
-    normalized = _validate_repo_relative_posix_path(path, label="compare file path").casefold()
+    validated = _validate_repo_relative_posix_path(path, label="compare file path")
+    normalized = validated.casefold()
 
-    def matches(pattern: str) -> bool:
-        pattern = pattern.casefold()
-        if pattern == "ui/design/**":
-            return normalized == "ui/design" or normalized.startswith("ui/design/")
+    def matches(pattern: str, value: str) -> bool:
         if pattern == "ui/**/*.test.*":
-            if not normalized.startswith("ui/"):
+            if not value.startswith("ui/"):
                 return False
-            basename = normalized.rsplit("/", 1)[-1]
+            basename = value.rsplit("/", 1)[-1]
             return re.fullmatch(r".+\.test\..+", basename) is not None
-        if pattern.endswith("/**"):
-            prefix = pattern[:-2]  # e.g. "ios/"
-            return normalized == prefix[:-1] or normalized.startswith(prefix)
-        return normalized == pattern
+        if pattern.endswith("/**") and not any(char in pattern[:-3] for char in "*?"):
+            prefix = pattern[:-2]
+            return value == prefix[:-1] or value.startswith(prefix)
+        if "*" in pattern or "?" in pattern:
+            raise IosCandidateProofError(f"Unrecognized trigger glob: {pattern!r}")
+        return value == pattern
 
-    return any(matches(pattern) for pattern in IOS_GATE_TRIGGER_PATHS) and not any(
-        matches(pattern) for pattern in IOS_GATE_TRIGGER_EXCLUDES
-    )
+    # A case variant can replace a build input on macOS, but only the exact
+    # spellings excluded by Tailwind and TypeScript are safe to prune.
+    included = any(matches(pattern.casefold(), normalized) for pattern in IOS_GATE_TRIGGER_PATHS)
+    excluded = any(matches(pattern, validated) for pattern in IOS_GATE_TRIGGER_EXCLUDES)
+    return included and not excluded
 
 
 class IosCandidateProofError(RuntimeError):

@@ -20,6 +20,7 @@
     "scripts/localeSurfaces.test.ts": 9,
     "scripts/localizedUserText.test.mjs": 132537,
     "scripts/localizedUserTextGate.test.mjs": 15391,
+    "scripts/mobileBundleTriggerExclusions.test.mjs": 5944,
     "scripts/modelCatalogDiscovery.test.mjs": 3742,
     "scripts/monacoSanitizer.test.mjs": 664,
     "scripts/nonRenderingText.test.mjs": 268,

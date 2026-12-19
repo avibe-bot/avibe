@@ -2854,11 +2854,25 @@ def test_ios_gate_trigger_excludes_are_strict_and_digest_bound(monkeypatch: pyte
     assert not ios_proof._path_matches_trigger("outside/foo.test.ts")
     assert not ios_proof._path_matches_trigger("ui/design")
     assert not ios_proof._path_matches_trigger("ui/design/frames/home.design.tsx")
-    assert ios_proof._path_matches_trigger("ui/design.html")
+    assert ios_proof._path_matches_trigger("ui/design-preview.html")
+    assert ios_proof._path_matches_trigger("ui/src/.test.ts")
+    assert ios_proof._path_matches_trigger("ui/src/Foo.TEST.tsx") is True
+    assert ios_proof._path_matches_trigger("ui/src/Foo.Test.ts") is True
+    assert ios_proof._path_matches_trigger("ui/Design/Frame.tsx") is True
+    assert ios_proof._path_matches_trigger("UI/design/Frame.tsx") is True
+    assert ios_proof._path_matches_trigger("UI/src/foo.test.ts") is True
 
     original = ios_proof.trigger_list_sha256()
     monkeypatch.setattr(ios_proof, "IOS_GATE_TRIGGER_EXCLUDES", ("ui/design/**",))
     assert ios_proof.trigger_list_sha256() != original
+    for pattern in ("ui/*.tsx", "ui/?/frames/**"):
+        monkeypatch.setattr(ios_proof, "IOS_GATE_TRIGGER_EXCLUDES", (pattern,))
+        with pytest.raises(ios_proof.IosCandidateProofError, match="Unrecognized trigger glob"):
+            ios_proof._path_matches_trigger("ui/file.ts")
+    for pattern in ("!ui/design/**", "ui/**\nios/**"):
+        monkeypatch.setattr(ios_proof, "IOS_GATE_TRIGGER_EXCLUDES", (pattern,))
+        with pytest.raises(ios_proof.IosCandidateProofError, match="Invalid trigger or exclusion pattern"):
+            ios_proof.trigger_list_sha256()
 
 
 def test_ios_gate_trigger_paths_ast_pbxproj_and_ui_out_of_tree_drift_guard() -> None:
