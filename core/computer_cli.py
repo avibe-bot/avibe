@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -13,6 +14,8 @@ COMPUTER_SHARED_TOOLS: dict[tuple[str, ...], str] = {
     ("observe", "apps"): "list_apps",
     ("observe", "windows"): "list_windows",
     ("observe", "window"): "get_window_state",
+    ("observe", "desktop"): "get_avibe_desktop_state",
+    ("desktop-input",): "avibe_desktop_input",
     ("zoom",): "zoom",
     ("activate",): "bring_to_front",
     ("click",): "click",
@@ -62,9 +65,10 @@ OBSERVATION_TOOLS = frozenset(
         "list_windows",
         "get_window_state",
         "zoom",
+        "get_avibe_desktop_state",
     }
 )
-SCREENSHOT_TOOLS = frozenset({"get_window_state", "zoom"})
+SCREENSHOT_TOOLS = frozenset({"get_window_state", "zoom", "get_avibe_desktop_state", "avibe_desktop_input"})
 
 
 # Upper bound on how long one ``vibe computer js`` call can stay admitted: the
@@ -141,7 +145,7 @@ def prepare_arguments_for_output(
         return arguments
     if tool not in SCREENSHOT_TOOLS:
         return arguments
-    if tool == "zoom":
+    if tool in {"zoom", "get_avibe_desktop_state", "avibe_desktop_input"}:
         return arguments
     if "screenshot_out_file" in arguments:
         raise ComputerCliError("computer.cli.error.outputArgumentConflict")
@@ -218,7 +222,18 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "computer_use_error": "computer.cli.error.genericDriverError",
     "controller_timeout": "computer.cli.error.scriptOperationTimedOut",
     "controller_unavailable": "computer.cli.error.scriptControllerUnavailable",
+    "desktop_audit_unavailable": "computer.cli.error.desktopAuditUnavailable",
+    "desktop_browser_drag_source_unsupported": "computer.cli.error.desktopBrowserDragSource",
+    "desktop_browser_page_unverified": "computer.cli.error.desktopBrowserPageUnverified",
     "desktop_busy": "computer.cli.error.targetBusy",
+    "desktop_input_failed": "computer.cli.error.desktopInputFailed",
+    "desktop_mode_disabled": "computer.cli.error.desktopModeDisabled",
+    "desktop_protected_surface": "computer.cli.error.desktopProtectedSurface",
+    "desktop_secure_input": "computer.cli.error.desktopSecureInput",
+    "desktop_target_changed": "computer.cli.error.desktopTargetChanged",
+    "desktop_target_unverified": "computer.cli.error.desktopTargetUnverified",
+    "desktop_unavailable": "computer.cli.error.desktopUnavailable",
+    "system_consent_required": "computer.cli.error.systemConsentRequired",
     "element_not_actionable": "computer.cli.error.scriptElementNotActionable",
     "element_not_found": "computer.cli.error.scriptTargetNotFound",
     "invalid_arguments": "computer.cli.error.invalidDriverArguments",
@@ -390,6 +405,54 @@ def write_screenshot(
     return str(target.resolve())
 
 
+def desktop_refusal(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A fresh desktop frame can accompany a refusal without losing images."""
+    structured = result.get("structuredContent")
+    refusal = structured.get("refusal") if isinstance(structured, dict) else None
+    return refusal if isinstance(refusal, dict) and isinstance(refusal.get("code"), str) else None
+
+
+def write_desktop_screenshots(
+    result: Mapping[str, Any],
+    output_directory: str | None,
+) -> dict[str, str]:
+    if not output_directory:
+        return {}
+    structured = result.get("structuredContent")
+    displays = structured.get("displays") if isinstance(structured, dict) else None
+    if not isinstance(displays, list):
+        return {}
+    content = result.get("content")
+    images = [
+        item for item in (content if isinstance(content, list) else [])
+        if isinstance(item, dict) and item.get("type") == "image"
+    ]
+    if len(images) != len(displays) or not displays:
+        raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")
+    decoded: dict[int, bytes] = {}
+    for display, image in zip(displays, images, strict=True):
+        display_id = display.get("id") if isinstance(display, dict) else None
+        if type(display_id) is not int or display_id <= 0 or display_id in decoded:
+            raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop")
+        try:
+            decoded[display_id] = base64.b64decode(image["data"], validate=True)
+        except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+            raise ComputerCliError("computer.cli.error.screenshotMissing", tool="observe desktop") from exc
+    directory = Path(output_directory).expanduser().resolve()
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    paths: dict[str, str] = {}
+    for display_id, image_bytes in decoded.items():
+        target = directory / f"display-{display_id}.png"
+        try:
+            descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(image_bytes)
+        except OSError as exc:
+            raise ComputerCliError("computer.cli.error.cannotWriteScreenshot", error=str(exc)) from exc
+        paths[str(display_id)] = str(target)
+    return paths
+
+
 def _render_accessibility(
     payload: Mapping[str, Any],
     translate: Callable[..., str],
@@ -471,13 +534,23 @@ def format_human_result(
                 lines.append(diagnostic)
         return "\n".join(lines)
 
-    lines = [translate("computer.cli.result.succeeded", tool=tool)]
+    if (refusal := desktop_refusal(result)) is not None:
+        code = refusal["code"]
+        error = refusal if refusal.get("dispatched") is False else {"code": "desktop_input_failed"}
+        message = translate_computer_error(error, translate=translate)
+        lines = [translate("computer.cli.result.error", code=code, message=message)]
+    else:
+        lines = [translate("computer.cli.result.succeeded", tool=tool)]
     rendered = False
     for payload in _structured_payloads(result):
         diagnostic = _render_dialog_evidence(payload, translate)
         if diagnostic:
             lines.append(diagnostic)
             rendered = True
+        if isinstance(payload.get("frame_id"), str):
+            lines.append(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+            rendered = True
+            continue
         accessibility = _render_accessibility(payload, translate)
         if accessibility:
             lines.extend(accessibility)

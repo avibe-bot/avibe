@@ -180,6 +180,30 @@ def test_save_config_merges_partial_payload(monkeypatch, tmp_path, sqlite_schema
     assert updated.runtime.default_cwd == "/tmp/workdir"
 
 
+def test_desktop_control_requires_the_owner_settings_action(monkeypatch, tmp_path, sqlite_schema_db_factory):
+    from vibe.system_secrets import SystemSecretStore
+
+    def no_credentials(_store, edits):
+        assert not edits
+        return {}
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    monkeypatch.setattr(SystemSecretStore, "prepare_live", no_credentials)
+    sqlite_schema_db_factory(tmp_path / "state" / "vibe.sqlite")
+    original = api.save_config({"runtime": {"default_cwd": str(tmp_path)}})
+    assert original.runtime.computer_use_desktop_enabled is False
+
+    update = {"runtime": {"computer_use_desktop_enabled": True}}
+    with pytest.raises(ValueError, match="instance owner in Experimental settings"):
+        api.save_config(update)
+    assert api.save_config(update, desktop_control_choice=True).runtime.computer_use_desktop_enabled
+    assert api.save_config({"show_duration": False}).runtime.computer_use_desktop_enabled
+    assert not api.save_config(
+        {"runtime": {"computer_use_desktop_enabled": False}},
+        desktop_control_choice=True,
+    ).runtime.computer_use_desktop_enabled
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [

@@ -1,0 +1,70 @@
+diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+--- a/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
++++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/desktop_control.rs
+@@ -27,8 +27,22 @@
+ struct DesktopPolicy {
+     enabled: bool,
+     revision: String,
++    configuration_path: PathBuf,
++    configuration_stamp: ConfigStamp,
+     protected_local_ports: Vec<u16>,
+     protected_origins: Vec<String>,
++}
++
++type ConfigStamp = (u64, u64, u64, i64, i64);
++
++fn config_stamp(path: &Path) -> std::io::Result<ConfigStamp> {
++    let file = OpenOptions::new()
++        .read(true)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    private_regular_file(&file)?;
++    let meta = file.metadata()?;
++    Ok((meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec()))
+ }
+ 
+ fn private_regular_file(file: &File) -> std::io::Result<()> {
+@@ -59,6 +73,8 @@
+         }
+         let policy: Self = serde_json::from_slice(&data).map_err(|_| Refusal::DesktopDisabled)?;
+         if !policy.enabled
++            || !policy.configuration_path.is_absolute()
++            || config_stamp(&policy.configuration_path).map_err(disabled)? != policy.configuration_stamp
+             || policy.revision.is_empty()
+             || policy.revision.len() > 128
+             || policy.protected_local_ports.is_empty()
+@@ -681,8 +697,13 @@
+         use std::os::unix::fs::PermissionsExt;
+         let directory = tempfile::tempdir().unwrap();
+         let path = directory.path().join("desktop-policy.json");
++        let config = directory.path().join("instance-config.json");
++        std::fs::write(&config, "fixture").unwrap();
++        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
++        let stamp = config_stamp(&config).unwrap();
+         let original = json!({
+             "enabled":true, "revision":"a", "protected_local_ports":[5123],
++            "configuration_path":config, "configuration_stamp":stamp,
+             "protected_origins":["https://avibe-fixture.example:4430"],
+         });
+         let write = |document: &Value| std::fs::write(&path, document.to_string()).unwrap();
+@@ -706,6 +727,11 @@
+         assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
+         updated["enabled"] = json!(true);
+         write(&updated);
++        std::fs::write(&config, "new revision").unwrap();
++        assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
++        updated["configuration_stamp"] = json!(config_stamp(&config).unwrap());
++        write(&updated);
++        assert!(DesktopPolicy::read(&path).is_ok());
+         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+         assert_eq!(DesktopPolicy::read(&path), Err(Refusal::DesktopDisabled));
+     }
+@@ -739,6 +765,8 @@
+                 policy: DesktopPolicy {
+                     enabled: true,
+                     revision: "test".into(),
++                    configuration_path: PathBuf::from("/instance-owned-placeholder"),
++                    configuration_stamp: (0, 0, 0, 0, 0),
+                     protected_local_ports: vec![5000],
+                     protected_origins: vec![],
+                 },

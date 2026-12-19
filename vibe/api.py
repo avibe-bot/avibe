@@ -1200,6 +1200,7 @@ def save_config(
     validate_remote_access_network: bool = True,
     generic_remote_access: bool = False,
     direct_origin_writer: bool = False,
+    desktop_control_choice: bool = False,
     user_context: Any = None,
 ) -> V2Config:
     """Save general settings while discarding removed optional-feature sections."""
@@ -1312,6 +1313,11 @@ def save_config(
             base_config and base_config.ui.browser_lan_enabled
         ):
             raise NetworkSettingsForbidden("browser_lan_change_requires_owner")
+        if config.runtime.computer_use_desktop_enabled != bool(
+            base_config and base_config.runtime.computer_use_desktop_enabled
+        ):
+            if not desktop_control_choice or not context.is_instance_owner:
+                raise ValueError("Desktop control can only be changed by the instance owner in Experimental settings")
         # Validate explicit clears against the new value, not the old sidecar.
         # No unsupported binary may overwrite an existing reference with a
         # plaintext replacement. Deletions need no custody binary.

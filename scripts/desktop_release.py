@@ -298,6 +298,8 @@ def prepare(
                     "../cua-driver/legacy/tools-v0.31.0.json": "computer-use/legacy/tools-v0.31.0.json",
                     "../cua-driver/menu/policy.yaml": "computer-use/menu/policy.yaml",
                     "../cua-driver/menu/tools-v0.31.0.json": "computer-use/menu/tools-v0.31.0.json",
+                    "../cua-driver/desktop-control/policy.yaml": "computer-use/desktop-control/policy.yaml",
+                    "../cua-driver/desktop-control/tools-v0.31.0.json": "computer-use/desktop-control/tools-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
                     f"binaries/cua-driver-{target}.provenance.json": "computer-use/driver-provenance.json",

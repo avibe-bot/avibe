@@ -20,20 +20,23 @@ def host_platform(request, monkeypatch):
     return request.param
 
 
-@pytest.mark.parametrize("os_name,windows_schema", [("posix", 0), ("posix", 1), ("nt", 0), ("nt", 1)])
-def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, os_name, windows_schema) -> None:
+@pytest.mark.parametrize("sys_platform,windows_schema", [("darwin", 0), ("linux", 1), ("win32", 0), ("win32", 1)])
+def test_controller_ipc_owns_desktop_capability_and_identity(monkeypatch, sys_platform, windows_schema) -> None:
     """The UI process must not infer support from its own package version."""
     from core import computer_use
 
     controller = SimpleNamespace(controller_id="controller-test")
     client = TestClient(internal_server.create_app(controller))
-    monkeypatch.setattr(internal_server, "os", SimpleNamespace(name=os_name))
+    monkeypatch.setattr(internal_server, "os", SimpleNamespace(name="nt" if sys_platform == "win32" else "posix"))
+    monkeypatch.setattr(internal_server, "sys", SimpleNamespace(platform=sys_platform))
     monkeypatch.setattr(computer_use, "COMPUTER_USE_WINDOWS_SCHEMA_VERSION", windows_schema)
     monkeypatch.setattr(computer_use.platform_module, "machine", lambda: "AMD64")
     response = client.get("/internal/desktop/capabilities")
     assert response.status_code == 200
     expected = {"computer_use_schema": 1, "computer_use_tool_profile": "session-display-v1", "controller_id": "controller-test"}
-    if os_name == "nt":
+    if sys_platform == "darwin":
+        expected["computer_use_desktop_profile"] = "mac-desktop-control-v1"
+    if sys_platform == "win32":
         expected["computer_use_windows_schema"] = windows_schema
     assert response.json() == expected
 

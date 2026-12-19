@@ -25,6 +25,7 @@ pub const COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256: &str =
     "06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7";
 pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
     COMPUTER_USE_TOOL_SNAPSHOT_SHA256,
+    COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
     "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97",
     "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456",
     "d46448a2f8a03c7be23d52c8089f5a86b3abb61add102b950170d89cc238a944",
@@ -36,6 +37,8 @@ pub const COMPUTER_USE_APPROVED_TOOL_SNAPSHOT_SHA256: &[&str] = &[
 ];
 /// The capability marker a Runtime emits when it approves the current pair.
 pub const COMPUTER_USE_TOOL_PROFILE_MARKER: &str = "session-display-v1";
+pub const COMPUTER_USE_DESKTOP_PROFILE_MARKER: &str = "mac-desktop-control-v1";
+pub const COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: &str = "58f72db52f90305314075e411cd28e64a64e01d1b340ec64e18e1aeb9cfeb35f";
 pub const VERSION_MAPPED_REASON: &str = "version_mapped";
 pub const VERSION_UNMAPPED_REASON: &str = "version_unmapped";
 pub const VERSION_UNAVAILABLE_REASON: &str = "version_unavailable";
@@ -49,6 +52,7 @@ pub enum ToolProfile {
     /// macOS only: the pair published 3.2.12rc1..=rc9 approve.
     MenuV1,
     SessionDisplayV1,
+    MacDesktopControlV1,
 }
 
 impl ToolProfile {
@@ -63,6 +67,7 @@ impl ToolProfile {
             Self::Legacy => nested("legacy"),
             Self::MenuV1 => nested("menu"),
             Self::SessionDisplayV1 => current.to_owned(),
+            Self::MacDesktopControlV1 => nested("desktop-control"),
         }
     }
 
@@ -74,6 +79,8 @@ impl ToolProfile {
             (Self::MenuV1, true) => None,
             (Self::SessionDisplayV1, false) => Some("3983ba757395b56960899df97e8703d668f7087301200139ad6bc278bd96874d"),
             (Self::SessionDisplayV1, true) => Some("da442e8f1800eec2bba69b8177a1ababe28ba4ff57a008651911ae08c2255418"),
+            (Self::MacDesktopControlV1, false) => Some("025110cca558ce476e9a812c65e50e48d9d02f6b227988536cb39f3f5f0f92a9"),
+            (Self::MacDesktopControlV1, true) => None,
         }
     }
 
@@ -88,6 +95,8 @@ impl ToolProfile {
             // moving current constants.
             (Self::SessionDisplayV1, false) => Some("e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"),
             (Self::SessionDisplayV1, true) => Some("06d543552434ea8791790aca4cdacc4e9d6d63af976621006c4d8ea6a242c6d7"),
+            (Self::MacDesktopControlV1, false) => Some(COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256),
+            (Self::MacDesktopControlV1, true) => None,
         }
     }
 
@@ -416,6 +425,7 @@ pub enum CapabilityVerdict {
     /// Eligible unmarked macOS Runtime whose version maps to MenuV1.
     SupportedMenuV1,
     SupportedSessionDisplayV1,
+    SupportedMacDesktopControlV1,
     Unsupported,
     Transient,
 }
@@ -469,6 +479,7 @@ impl CapabilityCache {
             Some(CapabilityVerdict::Supported) => Some(ToolProfile::Legacy),
             Some(CapabilityVerdict::SupportedMenuV1) => Some(ToolProfile::MenuV1),
             Some(CapabilityVerdict::SupportedSessionDisplayV1) => Some(ToolProfile::SessionDisplayV1),
+            Some(CapabilityVerdict::SupportedMacDesktopControlV1) => Some(ToolProfile::MacDesktopControlV1),
             _ => None,
         }
     }

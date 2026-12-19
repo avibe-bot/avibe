@@ -6,7 +6,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, TriangleAlert } from 'lucide-react';
+import { ArrowLeft, BookOpen, Check, ChevronRight, Copy, FilePenLine, Filter, History, Monitor, TriangleAlert } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useAppLaunch } from '@/apps/useAppLaunch';
@@ -15,6 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { copyTextToClipboard } from '@/lib/utils';
 import { useIsDesktop } from '@/lib/useIsDesktop';
+import { apiFetch } from '@/lib/apiFetch';
 import { formatDayTime } from '../models/format';
 import { SettingsPanel, ToggleSwitch } from '../SettingsPrimitives';
 import { SettingsPageShell } from '../SettingsPageShell';
@@ -282,6 +283,73 @@ function useContextRewriteSetting(owner: boolean) {
   return { enabled, errorKind, saving, setEnabled };
 }
 
+const DESKTOP_CONTROL_SETTING = '/api/settings/experimental/computer-use-desktop';
+
+function DesktopControlExperimentRow() {
+  const { t } = useTranslation();
+  const [setting, setSetting] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const savingRef = useRef(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await apiFetch(DESKTOP_CONTROL_SETTING, { signal: controller.signal });
+        if (response.ok && !controller.signal.aborted) setSetting(await response.json());
+      } catch {
+        // Other settings remain available when this desktop is unreachable.
+      }
+    })();
+    return () => controller.abort();
+  }, []);
+
+  async function toggle() {
+    if (!setting || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setFailed(false);
+    try {
+      const response = await apiFetch(DESKTOP_CONTROL_SETTING, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: !setting.enabled }),
+      });
+      if (!response.ok) throw new Error('Desktop control settings update rejected');
+      setSetting(await response.json());
+    } catch {
+      setFailed(true);
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
+  if (!setting?.supported) return null;
+  return (
+    <div
+      data-experiment="computer-use-desktop"
+      className="flex min-h-16 items-center gap-3 border-t border-border px-4 py-3.5 md:px-5"
+    >
+      <span className="grid size-9 shrink-0 place-items-center rounded-lg border border-edge bg-field">
+        <Monitor className="size-4 text-mint-ink" />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-1">
+        <span className="text-[14px] font-semibold text-foreground">{t('settings.experimental.desktopControl.title')}</span>
+        <span className="text-[12px] leading-relaxed text-muted">{t('settings.experimental.desktopControl.description')}</span>
+        {failed && <span role="alert" className="text-[12px] text-danger">{t('settings.experimental.desktopControl.saveFailed')}</span>}
+      </span>
+      <ToggleSwitch
+        enabled={setting.enabled}
+        disabled={saving}
+        label={t('settings.experimental.desktopControl.title')}
+        onClick={() => void toggle()}
+      />
+    </div>
+  );
+}
+
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
@@ -323,6 +391,7 @@ export const SettingsExperimentalPage: React.FC = () => {
           </span>
           <ChevronRight className="size-4 shrink-0 text-muted" />
         </Link>
+        {owner && <DesktopControlExperimentRow />}
         {owner && (
           <div
             data-experiment="restore-points"

@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.5.0
+version: 1.6.0
 requires: computer-use-runtime
 ---
 
@@ -97,6 +97,35 @@ foreground delivery, or a PID-only key for a refused exact-window action.
 An explicit Dock target returns `dock_unsupported`. Computer Use cannot control
 the Dock; ask the user to remove an icon by dragging it out manually. Do not
 edit Dock preferences or use another input route to bypass this boundary.
+
+## Whole desktop on Mac
+
+Use this mode when a task needs a desktop gesture, such as dragging between
+two app windows. The owner must first turn on **Allow control of the entire
+desktop** in Experimental settings. Desktop input can move the owner's real
+pointer; keep using the exact window path for ordinary window tasks.
+
+```js
+const frame = await computer.desktop.observe();
+// Read the coordinates from the relevant display image, then use its ID.
+const point = { display_id: frame.displays[0].id, x: 120, y: 80 };
+await computer.desktop.input(frame.frame_id, { kind: "click", point });
+```
+
+Each display has its own image and pixel origin at the upper left. Supported
+actions are `click`, `double_click`, `right_click`, `move`, `drag` (`from`,
+`to`), `key`, `hotkey`, and `type`. Keyboard input targets the verified focused
+window. A frame is single-use. On a target change, inspect the new frame before
+deciding what to do. An `unverifiable` result may include an interrupted action;
+check what changed in the app before taking another action.
+
+CLI alternatives are `vibe computer observe desktop --json` and
+`vibe computer desktop-input --args-json '{"frame_id":"FRAME_FROM_OBSERVATION","action":{"kind":"click","point":{"display_id":1,"x":120,"y":80}}}' --json`.
+Pass `--output` with a new directory to save one image per display.
+
+Ordinary browser pages require a verified current page. A desktop drag cannot
+start in a browser. System consent, credential, and Avibe approval surfaces
+require the owner's own input; do not switch routes to reach them.
 
 ## SDK cheat-sheet
 

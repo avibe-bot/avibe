@@ -617,6 +617,25 @@ function windowArguments(handle, options = {}) {
 
 class Computer {
   constructor() {
+    this.desktop = Object.freeze({
+      observe: () => sdkStep("computer.desktop.observe", async () =>
+        sanitizePublic(structured(await callTool("get_avibe_desktop_state", {}))),
+      ),
+      input: (frameId, action) => sdkStep("computer.desktop.input", async () => {
+        const result = await callTool("avibe_desktop_input", { frame_id: frameId, action });
+        const current = sanitizePublic(structured(result));
+        if (current.refusal?.code && current.frame_id) {
+          const status = current.refusal.dispatched === false ? "refused" : "unverifiable";
+          return {
+            status,
+            effect: status,
+            error: { code: current.refusal.code },
+            observation: current,
+          };
+        }
+        return effectResult(result);
+      }),
+    });
     this.clipboard = Object.freeze({
       read: (options = {}) =>
         sdkStep("computer.clipboard.read", async () =>

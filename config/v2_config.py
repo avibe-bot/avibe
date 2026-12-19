@@ -1059,7 +1059,7 @@ def _recovery_field_for_error(section: Optional[str], error: BaseException) -> O
         if not path.startswith(prefix):
             return None
         field_name = path[len(prefix) :].split(".", 1)[0]
-        return field_name if field_name in _RUNTIME_RETENTION_FIELDS or field_name == "skill_observability_enabled" else None
+        return field_name if field_name in _RUNTIME_RETENTION_FIELDS or field_name in _RUNTIME_RECOVERABLE_SWITCHES else None
     if section is not None and section.startswith("agents."):
         match = re.search(r"Config '([^']+)'", str(error))
         auto_update = f"{section}.{_BACKEND_AUTO_UPDATE_FIELD}"
@@ -1127,15 +1127,21 @@ def _recover_switch_section_field(
     return False
 
 
-def _recover_runtime_field(payload: dict, field_name: Optional[str]) -> bool:
-    """Repair one retention or collection field without discarding runtime."""
+_RUNTIME_RECOVERABLE_SWITCHES = frozenset({
+    "skill_observability_enabled",
+    "computer_use_desktop_enabled",
+})
 
-    if field_name not in _RUNTIME_RETENTION_FIELDS and field_name != "skill_observability_enabled":
+
+def _recover_runtime_field(payload: dict, field_name: Optional[str]) -> bool:
+    """Repair one optional runtime field without discarding runtime."""
+
+    if field_name not in _RUNTIME_RETENTION_FIELDS and field_name not in _RUNTIME_RECOVERABLE_SWITCHES:
         return False
     runtime = payload.get("runtime")
     if not isinstance(runtime, dict):
         return False
-    if field_name == "skill_observability_enabled":
+    if field_name in _RUNTIME_RECOVERABLE_SWITCHES:
         runtime[field_name] = False
         return True
     # A recovered policy is disabled even if the other retention field looked
@@ -2036,10 +2042,13 @@ class RuntimeConfig:
     agent_events_trace_retention_enabled: bool = True
     agent_events_trace_retention_days: int = 30
     skill_observability_enabled: bool = True
+    computer_use_desktop_enabled: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.skill_observability_enabled, bool):
             raise ValueError("Config 'runtime.skill_observability_enabled' must be a boolean")
+        if not isinstance(self.computer_use_desktop_enabled, bool):
+            raise ValueError("Config 'runtime.computer_use_desktop_enabled' must be a boolean")
         self.show_page_api_timeout_seconds = _named_value(
             "runtime.show_page_api_timeout_seconds",
             float,
@@ -5318,6 +5327,7 @@ class V2Config:
                 "agent_events_trace_retention_enabled": self.runtime.agent_events_trace_retention_enabled,
                 "agent_events_trace_retention_days": self.runtime.agent_events_trace_retention_days,
                 "skill_observability_enabled": self.runtime.skill_observability_enabled,
+                "computer_use_desktop_enabled": self.runtime.computer_use_desktop_enabled,
             },
             "agents": {
                 "opencode": self.agents.opencode.__dict__,

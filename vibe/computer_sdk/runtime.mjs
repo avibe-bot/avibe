@@ -44,7 +44,7 @@ export function newProgress() {
     step: "script",
     lastCompletedStep: undefined,
     screenshotPath: undefined,
-    ownedScreenshotPath: undefined,
+    ownedScreenshotPaths: [],
   };
 }
 
@@ -280,6 +280,31 @@ function controllerMessage(code, payload) {
 
 function recordScreenshot(result) {
   const structured = result.structuredContent;
+  if (structured && typeof structured.frame_id === "string" &&
+      Array.isArray(structured.displays)) {
+    const images = Array.isArray(result.content)
+      ? result.content.filter((item) => item?.type === "image" && typeof item.data === "string")
+      : [];
+    if (images.length !== structured.displays.length || images.length === 0) return;
+    const paths = [];
+    try {
+      for (const image of images) {
+        const target = nextScreenshotPath();
+        fs.writeFileSync(target, Buffer.from(image.data, "base64"), { mode: 0o600 });
+        paths.push(target);
+      }
+      structured.displays = structured.displays.map((display, index) => ({
+        ...display,
+        screenshot_path: paths[index],
+      }));
+      replaceDiagnosticScreenshots(paths, { owned: true });
+    } catch {
+      for (const target of paths) {
+        try { fs.unlinkSync(target); } catch { /* No artifact to publish. */ }
+      }
+    }
+    return;
+  }
   if (
     structured &&
     typeof structured === "object" &&
@@ -302,11 +327,7 @@ function recordScreenshot(result) {
     return;
   }
   try {
-    screenshotSequence += 1;
-    const target = path.join(
-      activeKernelCall()?.artifactDirectory ?? state.artifactDirectory,
-      `observation-${screenshotSequence}.png`,
-    );
+    const target = nextScreenshotPath();
     fs.writeFileSync(target, Buffer.from(image.data, "base64"), { mode: 0o600 });
     replaceDiagnosticScreenshot(target, { owned: true });
   } catch {
@@ -315,22 +336,35 @@ function recordScreenshot(result) {
   }
 }
 
+function nextScreenshotPath() {
+  screenshotSequence += 1;
+  return path.join(
+    activeKernelCall()?.artifactDirectory ?? state.artifactDirectory,
+    `observation-${screenshotSequence}.png`,
+  );
+}
+
 function replaceDiagnosticScreenshot(target, options = {}) {
+  replaceDiagnosticScreenshots([target], options);
+}
+
+function replaceDiagnosticScreenshots(paths, options = {}) {
   const current = progress();
   const call = activeKernelCall();
-  current.screenshotPath = target;
+  current.screenshotPath = paths[0];
   if (call) {
     // A kernel call reports every screenshot it produced; its directory is
     // pruned by call, not by screenshot.
-    call.screenshots.push(target);
+    call.screenshots.push(...paths);
     return;
   }
-  const previousOwned = current.ownedScreenshotPath;
-  current.ownedScreenshotPath = options.owned === true ? target : undefined;
+  const previousOwned = current.ownedScreenshotPaths;
+  current.ownedScreenshotPaths = options.owned === true ? paths : [];
   persistRuntimeState();
-  if (previousOwned && previousOwned !== current.ownedScreenshotPath) {
+  for (const oldPath of previousOwned) {
+    if (current.ownedScreenshotPaths.includes(oldPath)) continue;
     try {
-      fs.unlinkSync(previousOwned);
+      fs.unlinkSync(oldPath);
     } catch {
       // The current screenshot remains valid even if an old diagnostic file
       // was already removed or cannot be cleaned up.

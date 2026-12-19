@@ -67,6 +67,7 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         (["computer", "observe", "windows"], ("observe", "windows")),
         (["computer", "observe", "window"], ("observe", "window")),
         (["computer", "observe", "session"], ("observe", "session")),
+        (["computer", "observe", "desktop"], ("observe", "desktop")),
         (["computer", "cursor", "theme"], ("cursor", "theme")),
         (["computer", "zoom"], ("zoom",)),
         (["computer", "activate"], ("activate",)),
@@ -76,6 +77,7 @@ def test_parser_covers_the_allowlisted_driver_operations_without_session_id() ->
         (["computer", "hotkey"], ("hotkey",)),
         (["computer", "scroll"], ("scroll",)),
         (["computer", "drag"], ("drag",)),
+        (["computer", "desktop-input"], ("desktop-input",)),
         (["computer", "set-value"], ("set-value",)),
         (["computer", "clipboard", "read"], ("clipboard", "read")),
         (["computer", "clipboard", "write"], ("clipboard", "write")),
@@ -114,7 +116,7 @@ def test_packaged_skill_examples_parse_and_match_the_pinned_driver_schema() -> N
     commands.extend(re.findall(r"`(vibe computer [^`]+)`", skill))
     commands = list(dict.fromkeys(commands))
     snapshot = json.loads(
-        Path("desktop/cua-driver/tools-v0.31.0.json").read_text(encoding="utf-8")
+        Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json").read_text(encoding="utf-8")
     )
     schemas = {
         tool["name"]: tool["inputSchema"]

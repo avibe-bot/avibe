@@ -3684,6 +3684,11 @@
     "experimental": {
       "subtitle": "These features are on trial and may change between versions.",
       "loadFailed": "Could not load the information cocoon. Try again.",
+      "desktopControl": {
+        "title": "Allow full desktop control",
+        "description": "The agent can click, type, and drag on the desktop. This will move your mouse pointer.",
+        "saveFailed": "Could not save the desktop control setting. Try again."
+      },
       "restorePoints": {
         "title": "Restore points",
         "description": "Experimental: save restore points of a conversation. Context only, not files, working directory, Show Pages, or anything commands did. A conversation returned to a restore point can't continue on an older Avibe; upgrade again and it works. Nothing is lost.",

@@ -5794,6 +5794,43 @@ _POINTS = "/api/sessions/{session_id}/restore-points"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
+_DESKTOP_CONTROL_SETTING = "/api/settings/experimental/computer-use-desktop"
+
+
+@app.get(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
+@app.put(_DESKTOP_CONTROL_SETTING, include_in_schema=False)
+async def desktop_control_setting(starlette_request: FastAPIRequest):
+    async def handler():
+        from vibe import api
+
+        authority = getattr(g, "authorization_context", None)
+        if not authority or not authority.is_instance_owner:
+            return jsonify({"ok": False, "code": "not_owner"}), 403
+        supported = _desktop_host_platform() == "macos" and await asyncio.to_thread(
+            _desktop_computer_use_supported
+        )
+        if request.method == "GET":
+            if not supported:
+                return jsonify({"supported": False, "enabled": False})
+            config = await asyncio.to_thread(V2Config.load)
+            return jsonify({"supported": True, "enabled": config.runtime.computer_use_desktop_enabled})
+        if not supported:
+            return jsonify({"ok": False, "code": "desktop_control_unavailable"}), 409
+        body = request.json
+        if not isinstance(body, dict) or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+            return jsonify({"ok": False, "code": "invalid_payload"}), 400
+        try:
+            config = await asyncio.to_thread(
+                api.save_config,
+                {"runtime": {"computer_use_desktop_enabled": body["enabled"]}},
+                user_context=authority,
+                desktop_control_choice=True,
+            )
+        except (ValueError, OSError):
+            return jsonify({"ok": False, "code": "desktop_control_save_failed"}), 409
+        return jsonify({"supported": True, "enabled": config.runtime.computer_use_desktop_enabled})
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 # Fixed English guidance for Agents using the Web API. The UI localizes by code.
