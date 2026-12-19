@@ -328,42 +328,42 @@ describe('RoutingConfigPanel Bot binding selector', () => {
       requireBind: true,
       requireMention: true,
       expected:
-        '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
     },
     {
       scopeKind: 'group' as const,
       requireBind: true,
       requireMention: false,
       expected:
-        '绑定用户在这个群里说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '绑定用户在这个群里说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
     },
     {
       scopeKind: 'group' as const,
       requireBind: false,
       requireMention: true,
       expected:
-        '这个群里任何人 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '这个群里任何人 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
     },
     {
       scopeKind: 'group' as const,
       requireBind: false,
       requireMention: false,
       expected:
-        '这个群里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '这个群里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
     },
     {
       scopeKind: 'topic' as const,
       requireBind: true,
       requireMention: true,
       expected:
-        '绑定用户在这个话题里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '绑定用户在这个话题里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
     },
     {
       scopeKind: 'topic' as const,
       requireBind: false,
       requireMention: false,
       expected:
-        '这个话题里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '这个话题里任何人说的话，都进阿橙的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
     },
   ])(
     'puts the live-value sentence behind the ⓘ popover beside 仅绑定用户 for $scopeKind with requireBind=$requireBind and requireMention=$requireMention',
@@ -461,7 +461,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
 
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
-      screen.getByText('Marc Lin 的私聊会进阿橙的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。'),
+      screen.getByText('Marc Lin 的私聊会进阿橙的同一个对话；它知道对方不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。'),
     ).toBeTruthy();
   });
 
@@ -487,7 +487,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
-        '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
       ),
     ).toBeTruthy();
     await userEvent.keyboard('{Escape}');
@@ -524,7 +524,7 @@ describe('RoutingConfigPanel Bot binding selector', () => {
     const enTextId = enDialog.getAttribute('aria-describedby');
     expect(enTextId).toBeTruthy();
     expect(document.getElementById(enTextId!)?.textContent).toBe(
-      "Messages from bound users who @mention 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else it will help, but it won't use your credentials for them or repeat what you said elsewhere.",
+      'Messages from bound users who @mention 阿橙 in this group go into the same conversation you have with it; users marked as admins are treated as you. For everyone else, it knows the speaker is not you and judges how far to help. It carries everything you and it have talked about.',
     );
   });
 
@@ -822,7 +822,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
-        '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '绑定用户在这个群里 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
       ),
     ).toBeTruthy();
     await userEvent.keyboard('{Escape}');
@@ -834,7 +834,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
-        '这个群里任何人 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '这个群里任何人 @ 阿橙的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
       ),
     ).toBeTruthy();
     await userEvent.keyboard('{Escape}');
@@ -1080,7 +1080,7 @@ describe('Settings pages end-to-end Bot binding against #5579 contract', () => {
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
       screen.getByText(
-        '绑定用户在这个话题里 @ 市场研究员的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它会帮忙，但不替他们用你的凭据，也不说你在别处讲过的话。',
+        '绑定用户在这个话题里 @ 市场研究员的话，都进它的同一个对话；标为管理员的用户会被当作你本人。对其他人，它知道说话的不是你，帮到什么程度由它判断。它带着你和它聊过的全部记忆。',
       ),
     ).toBeTruthy();
     await userEvent.keyboard('{Escape}');
