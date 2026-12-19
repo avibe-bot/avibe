@@ -176,7 +176,7 @@ def test_lazy_adoption_is_idempotent_and_native_git_works(resolved_git):
     assert "Avibe-Run: run-adopt" in _head_message(repo)
     assert "Avibe-Checkpoint: adopt" in _head_message(repo)
     exclude = (repo.gitdir / "info" / "exclude").read_text(encoding="utf-8")
-    assert all(pattern in exclude.splitlines() for pattern in ("node_modules/", "dist/", ".vite/"))
+    assert all(pattern in exclude.splitlines() for pattern in ("node_modules/", "dist/", ".vite/", ".cache/"))
 
 
 def test_lazy_adoption_does_not_require_initial_branch_option(resolved_git, monkeypatch):
@@ -324,6 +324,123 @@ def test_pre_and_post_turn_commit_only_when_dirty_with_frozen_messages(resolved_
     target.write_text("fallback\n", encoding="utf-8")
     assert repo.checkpoint(POST_TURN, message="\n\t") is True
     assert _platform_git(repo, "log", "-1", "--format=%s").stdout.strip() == "checkpoint"
+
+
+def test_snapshot_skips_large_files_but_keeps_sources_and_screenshots(resolved_git):
+    repo = _repo("ses_size_filter", resolved_git)
+    workspace = _workspace(repo.session_id)
+    source = workspace / "source.ts"
+    source.write_text("first")
+    (workspace / "screenshot.png").write_bytes(b"small")
+    (workspace / "small.mp4").write_bytes(b"short")
+    with (workspace / "boundary.bin").open("wb") as file:
+        file.truncate(10 * 1024 * 1024)
+    with (workspace / "oversize.ts").open("wb") as file:
+        file.truncate(10 * 1024 * 1024 + 1)
+    assert repo.checkpoint(PRE_TURN)
+    assert set(_platform_git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines()) == {
+        "source.ts", "screenshot.png", "small.mp4", "boundary.bin",
+    }
+
+    video = workspace / "render [final].mp4"
+    with video.open("wb") as file:
+        file.write(b"video")
+        file.truncate(100 * 1024 * 1024)
+    # A Git clean filter would see the file before hashing, even if a later
+    # reset hid the blob from the tree. Fail immediately if Git tries to add it.
+    (workspace / ".gitattributes").write_text("render*.mp4 filter=never-read\n")
+    _platform_git(repo, "config", "filter.never-read.required", "true")
+    _platform_git(repo, "config", "filter.never-read.clean", "exit 1")
+    source.write_text("second")
+    assert repo.checkpoint(POST_TURN)
+    assert not repo.checkpoint(PRE_TURN)
+    assert _platform_git(repo, "show", "HEAD:source.ts").stdout == "second"
+    before = video.stat()
+    result = _native_git(workspace, "restore", "--source=HEAD", "--", video.name, check=False)
+    assert result.returncode != 0 and "pathspec" in result.stderr
+    assert video.stat().st_size == before.st_size
+    assert video.stat().st_mtime_ns == before.st_mtime_ns
+    with video.open("rb") as file:
+        assert file.read(5) == b"video"
+
+
+def test_snapshot_carries_forward_legacy_blobs_without_staging_excluded_changes(resolved_git):
+    repo = _repo("ses_legacy_filter", resolved_git)
+    workspace = _workspace(repo.session_id)
+    source = workspace / "source.ts"
+    source.write_text("before")
+    video = workspace / "media.bin"
+    video.write_text("original")
+    artifact = workspace / "nested" / ".cache" / "output"
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text("old output")
+    # Simulate an existing checkpoint predating the exclusions.
+    repo._ensure_repository()
+    repo._ensure_platform_config()
+    (workspace / ".gitattributes").write_text("media.bin filter=never-read\n")
+    repo._run_checked(["add", "-A"])
+    repo._run_checked(["commit", "-m", "legacy"])
+    old = _platform_git(repo, "rev-parse", "HEAD").stdout.strip()
+    video.write_text("pending staged change")
+    artifact.write_text("new output")
+    repo._run_checked(["add", "-A"])
+    with video.open("wb") as file:
+        file.truncate(10 * 1024 * 1024 + 1)
+    _platform_git(repo, "config", "filter.never-read.required", "true")
+    _platform_git(repo, "config", "filter.never-read.clean", "exit 1")
+    source.write_text("after")
+    assert repo.checkpoint(POST_TURN)
+    assert _platform_git(repo, "rev-parse", "HEAD^").stdout.strip() == old
+    assert _platform_git(repo, "diff", "--name-only", old, "HEAD").stdout == "source.ts\n"
+    assert _platform_git(repo, "show", "HEAD:media.bin").stdout == "original"
+    assert _platform_git(repo, "show", "HEAD:nested/.cache/output").stdout == "old output"
+    assert video.stat().st_size == 10 * 1024 * 1024 + 1
+    assert artifact.read_text() == "new output"
+    assert not repo.checkpoint(PRE_TURN)
+    _platform_git(repo, "config", "--remove-section", "filter.never-read")
+    _native_git(workspace, "restore", f"--source={old}", "--", "media.bin", "nested/.cache/output")
+    assert video.read_text() == "original"
+    assert artifact.read_text() == "old output"
+    video.write_text("small again")
+    source.unlink()
+    assert repo.checkpoint(POST_TURN)
+    assert _platform_git(repo, "show", "HEAD:media.bin").stdout == "small again"
+    assert _platform_git(repo, "ls-tree", "HEAD", "source.ts").stdout == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows does not support these POSIX filenames")
+def test_snapshot_stages_literal_paths_and_does_not_follow_replaced_directories(resolved_git, tmp_path):
+    repo = _repo("ses_literal_paths", resolved_git)
+    workspace = _workspace(repo.session_id)
+    odd = workspace / ":(glob)★\r\n*"
+    odd.write_text("literal")
+    (workspace / "folder").mkdir()
+    (workspace / "folder" / "item").write_text("before")
+    assert repo.checkpoint(PRE_TURN)
+    assert _platform_git(repo, "show", f"HEAD:{odd.name}").stdout == "literal"
+    other = tmp_path / "external"
+    other.mkdir()
+    (other / "item").write_text("external")
+    shutil.rmtree(workspace / "folder")
+    (workspace / "folder").symlink_to(other, target_is_directory=True)
+    assert repo.checkpoint(POST_TURN)
+    assert _platform_git(repo, "ls-tree", "HEAD", "folder").stdout.startswith("120000 blob ")
+    assert (other / "item").read_text() == "external"
+
+
+def test_snapshot_enforces_output_dirs_even_with_workspace_ignore_negations(resolved_git):
+    repo = _repo("ses_output_filter", resolved_git)
+    workspace = _workspace(repo.session_id)
+    (workspace / ".gitignore").write_text("!*/\n!**/bundle.js\nprivate.txt\n")
+    (workspace / "private.txt").write_text("ignored")
+    for name in ("dist", ".vite", "node_modules", ".cache", "distribution"):
+        directory = workspace / "pkg" / name
+        directory.mkdir(parents=True)
+        (directory / "bundle.js").write_text("test")
+    assert repo.checkpoint(PRE_TURN)
+    assert _platform_git(repo, "ls-tree", "-r", "--name-only", "HEAD").stdout.splitlines() == [
+        ".gitignore", "pkg/distribution/bundle.js",
+    ]
 
 
 def test_native_restore_is_recorded_as_a_forward_post_turn_commit(resolved_git):
@@ -993,8 +1110,8 @@ def test_trim_failure_keeps_anchor_and_current_files(resolved_git, monkeypatch, 
             return subprocess.CompletedProcess(args, 128, "", "trim failed")
         return run(args, **kwargs)
 
-    monkeypatch.setattr(repo, "_run_raw", fail_command)
     repo.checkpoint(POST_TURN)
+    monkeypatch.setattr(repo, "_run_raw", fail_command)
     with pytest.raises(show_git.ShowGitError, match="trim failed"):
         repo.maintain()
     assert _commit_count(repo) == (6 if failure == "commit-tree" else 5)

@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -56,7 +57,9 @@ GIT_MAINTENANCE_TIMEOUT_SECONDS = 5 * 60
 # Queued checkpoints get this long at service stop before the rest are abandoned.
 CHECKPOINT_DRAIN_SECONDS = 10.0
 
-_PLATFORM_EXCLUDES = ("node_modules/", "dist/", ".vite/")
+# A file exactly 10 MiB is included. Larger files are never sent to Git for staging.
+MAX_CHECKPOINT_FILE_BYTES = 10 * 1024 * 1024
+_PLATFORM_EXCLUDES = ("node_modules/", "dist/", ".vite/", ".cache/")
 _CHECKPOINT_KINDS = {PRE_TURN, POST_TURN, ADOPT}
 _MANAGED_POINTER_PARENT = "show-git"
 _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
@@ -490,7 +493,7 @@ class ShowGitRepository:
             )
         else:
             subject = "out-of-band changes" if checkpoint == PRE_TURN else sanitize_checkpoint_subject(message)
-            created = self._commit_if_dirty(subject, run_id=run_id, checkpoint=checkpoint)
+            created = self._commit_all(subject, run_id=run_id, checkpoint=checkpoint, allow_empty=False)
 
         self._record_main_anchor()
         return created
@@ -593,36 +596,79 @@ class ShowGitRepository:
     def _has_commits(self) -> bool:
         return self._run(["rev-parse", "--verify", "HEAD"], check=False).returncode == 0
 
-    def _commit_if_dirty(self, subject: str, *, run_id: str | None, checkpoint: str) -> bool:
-        status = self._run_checked(["status", "--porcelain=v1", "--untracked-files=all"])
-        if not status.stdout:
-            return False
-        return self._commit_all(subject, run_id=run_id, checkpoint=checkpoint, allow_empty=False)
+    def _stage_snapshot(self, *, initial: bool) -> None:
+        # Start from the last recorded blobs, not an incidental staged edit.
+        # This is Avibe's index even when the workspace has its own .git.
+        # Preserve the stat cache on ordinary turns. A plain read-tree (not
+        # --reset -u) replaces only the index and never refreshes the worktree.
+        if initial:
+            self._run_checked(["read-tree", "--empty"])
+        elif self._run(["diff-index", "--cached", "--quiet", "HEAD"], check=False).returncode:
+            self._run_checked(["read-tree", "HEAD"])
+        names = self._run_checked(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).stdout
+        directories: set[Path] = set()
+        updates = []
+        removals = []
+        for name in names.split("\0"):
+            if not name:
+                continue
+            # info/exclude is only a hint for untracked files: tracked outputs
+            # and explicit .gitignore negations must follow the same policy.
+            parts = name.split("/")
+            if any(f"{part}/" in _PLATFORM_EXCLUDES for part in parts[:-1]):
+                continue
+            path = self.workspace
+            try:
+                # A tracked child can still be listed after a directory was
+                # replaced with a symlink. Never stat through that link.
+                for part in parts[:-1]:
+                    path = path / part
+                    if path not in directories:
+                        if not stat.S_ISDIR(path.lstat().st_mode):
+                            raise NotADirectoryError
+                        directories.add(path)
+                path = path / parts[-1]
+                metadata = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                removals.append(name)
+                continue
+            if stat.S_ISREG(metadata.st_mode) and metadata.st_size > MAX_CHECKPOINT_FILE_BYTES:
+                continue
+            if stat.S_ISDIR(metadata.st_mode) and not (path / ".git").exists():
+                # Tracked file replaced with a directory; its children are
+                # separate candidates. Never recursively stage a directory.
+                removals.append(name)
+                continue
+            updates.append(name.rstrip("/"))
+
+        # Literal, NUL-separated filenames: no pathspec expansion or argv limit.
+        if removals:
+            self._run_checked(["update-index", "--force-remove", "-z", "--stdin"], input_text="\0".join(removals) + "\0")
+        if updates:
+            self._run_checked(
+                ["update-index", "--add", "--replace", "-z", "--stdin"], input_text="\0".join(updates) + "\0",
+            )
 
     def _commit_all(self, subject: str, *, run_id: str | None, checkpoint: str, allow_empty: bool) -> bool:
         if checkpoint not in _CHECKPOINT_KINDS:
             raise ValueError(f"unsupported commit checkpoint kind: {checkpoint}")
-        self._run_checked(["add", "-A"])
-        command = ["commit"]
-        if allow_empty:
-            command.append("--allow-empty")
-        command.extend(
-            [
-                "-m",
-                _checkpoint_message(
-                    subject,
-                    session_id=self.session_id,
-                    run_id=run_id,
-                    checkpoint=checkpoint,
-                ),
-            ]
-        )
-        result = self._run(command, check=False)
-        if result.returncode == 0:
-            return True
-        if not allow_empty and "nothing to commit" in result.stdout.lower():
+        # Porcelain commit refreshes the entire index and can run a clean
+        # filter on an excluded tracked video. Publish just the staged tree.
+        parent = ""
+        previous_tree = ""
+        if not allow_empty:
+            parent, previous_tree = self._run_checked(["rev-parse", "HEAD", "HEAD^{tree}"]).stdout.splitlines()
+        self._stage_snapshot(initial=allow_empty)
+        tree = self._run_checked(["write-tree"]).stdout.strip()
+        if tree == previous_tree:
             return False
-        raise ShowGitError(result.stderr.strip() or result.stdout.strip() or "failed to commit Show Page checkpoint")
+        command = ["commit-tree", tree]
+        if parent:
+            command.extend(["-p", parent])
+        message = _checkpoint_message(subject, session_id=self.session_id, run_id=run_id, checkpoint=checkpoint)
+        commit = self._run_checked(command, input_text=message + "\n").stdout.strip()
+        self._run_checked(["update-ref", "refs/heads/main", commit, parent])
+        return True
 
     def maintain(self) -> None:
         """Run after a completed turn, with exclusive access to this page's checkpoints."""
@@ -974,17 +1020,20 @@ class ShowGitRepository:
             # only the potentially long history walks and packs need polling.
             if os.name == "posix" and (packing or interruptible):
                 return self._run_interruptible(command, env, timeout, packing=packing)
-            return subprocess.run(
+            # Text mode normalizes CR/LF in filenames, even with Git's -z.
+            # Decode only after capture so paths round-trip byte for byte.
+            result = subprocess.run(
                 command,
                 check=False,
                 capture_output=True,
-                text=True,
-                # Git names are bytes. A multibyte locale can make config's regexp
-                # silently miss a remote, and its key need not decode as UTF-8.
-                errors="surrogateescape",
-                input=input_text,
+                input=input_text.encode("utf-8", "surrogateescape") if input_text is not None else None,
                 env=env,
                 timeout=timeout,
+            )
+            return subprocess.CompletedProcess(
+                result.args, result.returncode,
+                result.stdout.decode("utf-8", "surrogateescape"),
+                result.stderr.decode("utf-8", "surrogateescape"),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             raise ShowGitError(f"failed to execute Git checkpoint command: {exc}") from exc
