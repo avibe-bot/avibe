@@ -61,8 +61,13 @@ on another generation. This is not the unrelated outside-PATH veto.
 Keep the stricter checks for official processes. If candidates remain, take a
 fresh psutil snapshot, ignoring exited processes and zombies. Only a confirmed
 other account can excuse an inaccessible field; still honor its visible paths.
-An incomplete scan, including exceeding the five-second cooperative budget,
-defers deletion. Never log arguments, persist the snapshot or signal processes.
+An incomplete scan, including exceeding the cooperative budget (5 seconds,
+45 on Windows for psutil's serialized system handle walks), defers deletion.
+Linux kernel threads need positive PF_KTHREAD evidence, not just empty fields.
+The activating process and its Windows launchers' consumed, matching
+`--source-generation` snapshot is metadata, not a dependency. A different
+process with those arguments still pins the generation. Never log arguments,
+persist the snapshot or signal processes.
 Recheck handoffs before retiring at most 16 installations. The controller retries
 off-loop after the first idle interval (60 seconds), then every six hours.
 

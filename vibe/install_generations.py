@@ -25,7 +25,9 @@ from config import paths
 from config.atomic_io import read_snapshot, write_atomic
 
 logger = logging.getLogger(__name__)
-_PROCESS_SCAN_SECONDS = 5
+# Windows psutil serializes the system handle walk and resolves filenames
+# on dedicated native threads. Even healthy x64 and ARM runners exceed 5s.
+_PROCESS_SCAN_SECONDS = 45 if os.name == "nt" else 5
 _MAX_RETIREMENTS = 16
 INSTALLER_PID = ".avibe-installing"
 
@@ -290,6 +292,14 @@ def _inspect_process(process: psutil.Process) -> tuple[str, str, list[str], list
             owned = os.getuid() in (ids.real, ids.effective)
         else:
             owned = process.username().casefold() == psutil.Process().username().casefold()
+        if owned and sys.platform == "linux" and exe == "" and argv == [] and files is not None:
+            # Kernel workers can share the install UID. Empty paths alone
+            # prove nothing; require Linux PF_KTHREAD (stat field 9 after
+            # the PID and parenthesized comm, which can itself contain ')').
+            stat = (Path(psutil.PROCFS_PATH) / str(process.pid) / "stat").read_bytes()
+            flags = int(stat.rsplit(b")", 1)[1].split()[6])
+            if flags & 0x00200000:
+                return cwd or "", exe, argv, files
         if owned:
             raise PermissionError("incomplete process paths")
     return cwd or "", exe or "", argv or [], files or []
@@ -328,6 +338,15 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
     pids = psutil.pids()
     if os.getpid() not in pids:
         raise RuntimeError("incomplete process list")
+    # The activating CLI has already checked and consumed --source-generation.
+    # This last argument is a compare-and-swap witness, not a dependency. Its
+    # Windows launcher/venv redirectors relay the exact same arguments.
+    activation = sys.argv[-6:]
+    witnesses: set[int] = set()
+    if len(activation) == 6 and activation[::2] == ["--launcher", "--candidate", "--source-generation"]:
+        witnesses.add(os.getpid())
+        if os.name == "nt":
+            witnesses.update(parent.pid for parent in psutil.Process().parents())
     for pid in pids:
         if time.monotonic() >= deadline:
             raise TimeoutError("process scan budget exhausted")
@@ -338,6 +357,8 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
             cwd, exe, argv, files = _inspect_process(process)
             inspect(cwd)
             inspect(exe)
+            if pid in witnesses and argv[-6:] == activation:
+                argv = argv[:-1]
             for arg in argv:
                 inspect(arg)
                 path = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg

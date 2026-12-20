@@ -358,6 +358,49 @@ def test_process_references_pin_only_their_generations(installation, monkeypatch
     assert cwd.exists()
 
 
+@pytest.mark.parametrize("other_reference", [True, False])
+def test_consumed_source_snapshot_is_not_a_live_dependency(installation, monkeypatch, other_reference):
+    root, launcher = installation
+    old = activate(root, launcher, "old")
+    current = candidate(root, "current")
+    args = ["--launcher", str(launcher), "--candidate", str(current), "--source-generation", str(old.parent.parent)]
+    monkeypatch.setattr(sys, "argv", [str(current), "__activate-install", *args])
+    caller = Mock(wraps=psutil.Process(), pid=os.getpid())
+    caller.cmdline.return_value = [sys.executable, *sys.argv]
+    other = Mock(wraps=psutil.Process(), pid=9876)
+    other.cmdline.return_value = [sys.executable, *sys.argv] if other_reference else [sys.executable]
+    monkeypatch.setattr(psutil, "pids", lambda: [os.getpid(), other.pid])
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: other if pid == other.pid else caller)
+    upgrade.activate_installer_candidate(upgrade.AtomicActivation(launcher, current, old.parent.parent))
+    assert old.exists() is other_reference
+    assert current.exists()
+
+
+@pytest.mark.parametrize("flags,retire", [(0x200040, True), (0x400040, False), (None, False)])
+def test_empty_linux_process_paths_need_kernel_thread_proof(installation, monkeypatch, tmp_path, flags, retire):
+    """A same-owner kernel worker must not veto every sweep on a root installation."""
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    old = candidate(root, "old")
+    pid = os.getpid()
+    proc = tmp_path / "proc"
+    (proc / str(pid)).mkdir(parents=True)
+    if flags is not None:
+        (proc / str(pid) / "stat").write_text(f"{pid} (name ) with spaces) S 2 0 0 0 -1 {flags} 0 0\n")
+    worker = SimpleNamespace(
+        pid=pid, status=lambda: psutil.STATUS_SLEEPING, exe=lambda: "", cwd=lambda: "",
+        cmdline=lambda: [], open_files=lambda: [], uids=lambda: SimpleNamespace(real=0, effective=0),
+    )
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="linux", argv=[]))
+    monkeypatch.setattr(retention, "os", SimpleNamespace(getuid=lambda: 0, getpid=lambda: pid, environ=os.environ))
+    table = Mock(wraps=psutil, PROCFS_PATH=str(proc), STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
+                 NoSuchProcess=psutil.NoSuchProcess, AccessDenied=psutil.AccessDenied)
+    table.Process.return_value = worker
+    monkeypatch.setattr(retention, "psutil", table)
+    collect(launcher)
+    assert old.exists() is not retire
+
+
 def test_windows_process_paths_ignore_case_and_separator(installation, monkeypatch):
     root, launcher = installation
     activate(root, launcher, "selected")
@@ -365,7 +408,7 @@ def test_windows_process_paths_ignore_case_and_separator(installation, monkeypat
     idle = candidate(root, "Oldest")
     process = Mock(wraps=psutil.Process())
     process.cwd.return_value = str(old.parent).upper().replace("/", "\\")
-    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32", argv=[]))
     monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
     assert collect(launcher) == [idle.parent.parent]
     assert old.exists()
@@ -600,7 +643,7 @@ def test_windows_official_base_python_child_keeps_redirector_generation(installa
     old = candidate(root, "official-ui")
     monkeypatch.setattr(retention, "_runtime_paths", OFFICIAL_PATHS)
     monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (True, None))
-    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32", argv=[]))
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     paths.get_runtime_ui_pid_path().write_text("123")
     monkeypatch.setattr(retention.psutil, "Process", lambda _: SimpleNamespace(
@@ -623,7 +666,7 @@ def test_windows_redirector_loss_is_not_the_official_child_exiting(
     old = candidate(root, "official-ui")
     monkeypatch.setattr(retention, "_runtime_paths", OFFICIAL_PATHS)
     monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (True, None))
-    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32", argv=[]))
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     paths.get_runtime_ui_pid_path().write_text("123")
     inspections = []
