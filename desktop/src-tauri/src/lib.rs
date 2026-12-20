@@ -32,6 +32,7 @@ mod instance_downloads;
 mod instance_passkeys;
 pub mod instance_store;
 mod mic_authorization;
+mod migration;
 mod native_frame;
 mod notifications;
 mod paste_code;
@@ -3447,7 +3448,10 @@ pub fn run() {
             desktop_voice::desktop_voice_start,
             desktop_voice::desktop_voice_adopt,
             desktop_voice::desktop_voice_stop,
-            desktop_voice::desktop_voice_list_devices
+            desktop_voice::desktop_voice_list_devices,
+            migration::desktop_migration_status,
+            migration::desktop_migration_dismiss,
+            migration::desktop_migration_start
         ])
         .setup(|app| {
             show_entry::refresh_installed(app.handle());
@@ -3471,6 +3475,9 @@ pub fn run() {
             #[cfg(not(feature = "bundled-runtime"))]
             let bootstrap_log = BootstrapLog::disabled();
             app.manage(Shell::new(host, bootstrap_log.clone()));
+            app.manage(migration::MigrationController::new(
+                app.path().app_local_data_dir()?.join("desktop-migration.json"),
+            ));
             app.manage(desktop_voice::DesktopVoice::new());
             #[cfg(target_os = "macos")]
             app_lock::init(app.handle())?;

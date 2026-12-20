@@ -275,6 +275,34 @@ struct Adoption {
     launcher: Option<Arc<dyn ResolvedRuntimeLauncher>>,
 }
 
+/// Read-only snapshot of an adopted externally managed Runtime, exposed for
+/// the take-over pre-check and offer status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAdoptionSnapshot {
+    pub origin: LoopbackOrigin,
+    pub home: Option<PathBuf>,
+}
+
+/// Opaque token preserving an active `#5882` external-adoption fence across a
+/// take-over attempt so rollback can restore it verbatim if bundled start fails.
+#[derive(Clone)]
+pub struct ExternalFenceToken {
+    adoption: ExternalAdoption,
+}
+
+impl ExternalFenceToken {
+    #[cfg(test)]
+    pub(crate) fn for_test(origin: LoopbackOrigin) -> Self {
+        Self {
+            adoption: ExternalAdoption {
+                origin,
+                home: None,
+                launcher: None,
+            },
+        }
+    }
+}
+
 /// What the shell remembers after adopting an externally managed Runtime
 /// (`Presence::Unmanaged`).
 ///
@@ -507,6 +535,81 @@ impl RuntimeHost {
     pub fn has_external_adoption(&self) -> bool {
         let state = self.launched_runtime();
         !state.stopping && state.adopted_external.is_some()
+    }
+
+    /// Snapshot of the currently fenced external adoption, if any.
+    pub fn external_adoption_snapshot(&self) -> Option<ExternalAdoptionSnapshot> {
+        let state = self.launched_runtime();
+        if state.stopping {
+            return None;
+        }
+        state.adopted_external.as_ref().map(|ext| ExternalAdoptionSnapshot {
+            origin: ext.origin.clone(),
+            home: ext.home.clone(),
+        })
+    }
+
+    /// Removes and returns the `#5882` external-adoption fence for an explicit
+    /// user-confirmed take-over, allowing rollback to restore it verbatim.
+    pub fn take_external_fence_for_takeover(&self) -> Option<ExternalFenceToken> {
+        let mut state = self.launched_runtime();
+        if state.stopping {
+            return None;
+        }
+        state
+            .adopted_external
+            .take()
+            .map(|adoption| ExternalFenceToken { adoption })
+    }
+
+    /// Restores a previously taken `#5882` external-adoption fence during
+    /// take-over rollback.
+    pub fn restore_external_fence(&self, token: ExternalFenceToken) {
+        let mut state = self.launched_runtime();
+        if !state.stopping {
+            state.adopted_external = Some(token.adoption);
+        }
+    }
+
+    /// Read-only presence probe at `origin` (used by take-over release wait and
+    /// rollback confirmation without mutating ownership state).
+    pub async fn probe_origin_presence(&self, origin: &LoopbackOrigin) -> Presence {
+        self.probe.presence(origin, None).await
+    }
+
+    /// Expected Runtime id of the currently owned Runtime, if any.
+    pub fn owned_runtime_id(&self) -> Option<String> {
+        self.launched_runtime()
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.expected_runtime_id())
+            .map(str::to_owned)
+    }
+
+    /// Bundled Runtime version declared in the private bundle manifest, if any.
+    pub fn bundled_runtime_version(&self) -> Option<String> {
+        self.launcher.bundled_runtime_version()
+    }
+
+    /// Private Runtime install root (`bot.avibe.desktop/runtime`), if any.
+    pub fn private_install_root(&self) -> Option<PathBuf> {
+        self.launcher.private_install_root()
+    }
+
+    /// Runs the read-only SQLite / Alembic revision pre-check via the bundled
+    /// Runtime before stopping a live external service.
+    pub async fn check_bundled_database_compatibility(
+        &self,
+        avibe_home: &Path,
+    ) -> crate::migration::DatabaseRevisionCheck {
+        let launcher = self.launcher.clone();
+        let home = avibe_home.to_path_buf();
+        tokio::task::spawn_blocking(move || match launcher.resolve() {
+            Ok(resolved) => resolved.database_revision_check(&home),
+            Err(_) => crate::migration::DatabaseRevisionCheck::Unavailable,
+        })
+        .await
+        .unwrap_or(crate::migration::DatabaseRevisionCheck::Unavailable)
     }
 
     /// Passively probes whether an externally managed Runtime

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-migration-dismiss"
+description = "Enables the desktop_migration_dismiss command without any pre-configured scope."
+commands.allow = ["desktop_migration_dismiss"]
+
+[[permission]]
+identifier = "deny-desktop-migration-dismiss"
+description = "Denies the desktop_migration_dismiss command without any pre-configured scope."
+commands.deny = ["desktop_migration_dismiss"]

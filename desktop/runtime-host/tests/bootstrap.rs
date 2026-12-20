@@ -2885,3 +2885,366 @@ async fn external_recovery_and_retry_enforce_absent_grace_and_reset_on_non_absen
         assert_eq!(late_launcher.calls(), 0, "{trigger:?}");
     }
 }
+
+/// Taking over a script-adopted Runtime clears the #5882 external fence, starts
+/// Desktop's built-in Runtime on the same home, adopts `Presence::Mine`, and
+/// allows subsequent `Recovery` to spawn Desktop's own Runtime normally.
+#[tokio::test(start_paused = true)]
+async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
+    use std::path::Path;
+
+    use avibe_runtime_host::migration::{run_takeover, BundledStartResult, ExternalVerbResult, TakeoverOps};
+    use avibe_runtime_host::{
+        BootstrapLog, DatabaseRevisionCheck, ExternalFenceToken, LauncherVerificationError, MigrationStore,
+        TakeoverOutcome, TakeoverStep, TakeoverTimeouts,
+    };
+
+    struct HostBackedOps {
+        host: Arc<RuntimeHost>,
+        probe_state: Arc<Mutex<Served>>,
+        launcher: PathBuf,
+        home: PathBuf,
+    }
+
+    #[async_trait]
+    impl TakeoverOps for HostBackedOps {
+        fn origin(&self) -> LoopbackOrigin {
+            origin()
+        }
+        fn avibe_home(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
+        }
+        fn bundled_runtime_version(&self) -> Option<String> {
+            Some("3.2.15-rc.5".to_owned())
+        }
+        async fn fetch_script_runtime_version(&self) -> Option<String> {
+            Some("3.2.15rc4".to_owned())
+        }
+        async fn check_database_revision(&self) -> DatabaseRevisionCheck {
+            DatabaseRevisionCheck::Compatible
+        }
+        async fn resolve_verified_script_launcher(&self) -> Result<PathBuf, LauncherVerificationError> {
+            Ok(self.launcher.clone())
+        }
+        async fn autostart_enabled(&self) -> bool {
+            false
+        }
+        async fn autostart_off(&self, _launcher: &Path) -> ExternalVerbResult {
+            ExternalVerbResult::ok()
+        }
+        async fn autostart_on(&self, _launcher: &Path) -> ExternalVerbResult {
+            ExternalVerbResult::ok()
+        }
+        async fn stop_script(&self, _launcher: &Path) -> ExternalVerbResult {
+            *self.probe_state.lock().expect("state") = Served::Nothing;
+            ExternalVerbResult::ok()
+        }
+        async fn start_script(&self, _launcher: &Path) -> ExternalVerbResult {
+            *self.probe_state.lock().expect("state") = Served::Ready(None);
+            ExternalVerbResult::ok()
+        }
+        async fn is_service_lock_held(&self) -> bool {
+            false
+        }
+        async fn probe_presence(&self) -> Presence {
+            self.host.probe_origin_presence(&origin()).await
+        }
+        fn clear_external_fence(&self) -> Option<ExternalFenceToken> {
+            self.host.take_external_fence_for_takeover()
+        }
+        fn restore_external_fence(&self, token: ExternalFenceToken) {
+            self.host.restore_external_fence(token);
+        }
+        async fn start_bundled(&self) -> BundledStartResult {
+            let status = self.host.bootstrap(&Recorder::default(), Launch).await;
+            if status.phase == BootstrapPhase::Ready && self.host.has_owned_runtime() {
+                BundledStartResult::Ready {
+                    status,
+                    runtime_id: self.host.owned_runtime_id(),
+                }
+            } else {
+                BundledStartResult::Failed {
+                    step: TakeoverStep::StartBundled,
+                    detail: None,
+                }
+            }
+        }
+        async fn stop_bundled_for_rollback(&self) {
+            let _ = self.host.stop_owned_runtime().await;
+        }
+    }
+
+    struct DynamicProbe {
+        state: Arc<Mutex<Served>>,
+        launcher: Arc<FakeLauncher>,
+        last_seen_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl HealthProbe for DynamicProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+            let calls = self.launcher.calls();
+            if calls > self.last_seen_calls.load(Ordering::SeqCst) {
+                self.last_seen_calls.store(calls, Ordering::SeqCst);
+                let mut st = self.state.lock().expect("state");
+                if matches!(*st, Served::Nothing) {
+                    *st = Served::Ready(Some(bundle_id()));
+                }
+            }
+            match *self.state.lock().expect("state") {
+                Served::Nothing => Presence::Absent,
+                Served::Starting => Presence::Unknown,
+                Served::Migrating => Presence::Migrating,
+                Served::Ready(None) => Presence::Unmanaged,
+                Served::Ready(Some(ref id)) if expected == Some(id.as_str()) => Presence::Mine { ready: true },
+                Served::Ready(Some(ref id)) => Presence::Foreign {
+                    runtime_id: id.clone(),
+                    ready: true,
+                },
+                Served::UiMismatch(ref id) if expected == Some(id.as_str()) => Presence::Mine { ready: false },
+                Served::UiMismatch(ref id) => Presence::Foreign {
+                    runtime_id: id.clone(),
+                    ready: false,
+                },
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let store = MigrationStore::new(tmp.path().join("desktop-migration.json"));
+    let log = BootstrapLog::at(tmp.path().join("bootstrap.log"));
+
+    let state = Arc::new(Mutex::new(Served::Ready(None)));
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let host = Arc::new(RuntimeHost::new(
+        Arc::new(DynamicProbe {
+            state: state.clone(),
+            launcher: launcher.clone(),
+            last_seen_calls: AtomicUsize::new(0),
+        }),
+        launcher.clone(),
+        fast_settings(),
+    ));
+
+    // Initial launch adopts the script service (external fence active).
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(host.external_adoption_snapshot().is_some());
+    assert!(!host.has_owned_runtime());
+
+    let ops = HostBackedOps {
+        host: host.clone(),
+        probe_state: state.clone(),
+        launcher: tmp.path().join("vibe"),
+        home: home.clone(),
+    };
+    let timeouts = TakeoverTimeouts {
+        release_timeout: Duration::from_secs(2),
+        rollback_ready_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(20),
+    };
+    let (outcome, ready_status) = run_takeover(&ops, Some(&store), &log, timeouts, |_| {}).await;
+    assert!(matches!(outcome, TakeoverOutcome::Succeeded { .. }), "{outcome:?}");
+    let ready = ready_status.expect("ready status");
+    assert_eq!(ready.phase, BootstrapPhase::Ready);
+    assert!(
+        host.has_owned_runtime(),
+        "host must own the bundled runtime after take-over"
+    );
+    assert!(
+        host.external_adoption_snapshot().is_none(),
+        "external fence must be cleared"
+    );
+    assert!(
+        !store.should_prompt_for_home(&home),
+        "completed home must not re-prompt"
+    );
+
+    // Subsequent readiness loss recovers by spawning Desktop's own Runtime (not fenced).
+    host.release_after_readiness_loss();
+    *state.lock().expect("state") = Served::Nothing;
+    let recovered = boot(&host, Recovery).await;
+    assert_eq!(recovered.phase, BootstrapPhase::Ready);
+    assert!(launcher.calls() >= 2);
+}
+
+/// When Desktop's built-in Runtime fails to start during take-over, rollback
+/// restores BOTH the script service AND the #5882 external fence so later
+/// `Recovery` still fails closed without spawning Desktop's private Runtime.
+#[tokio::test(start_paused = true)]
+async fn takeover_rollback_restores_external_fence_and_script_service() {
+    use std::path::Path;
+
+    use avibe_runtime_host::migration::{run_takeover, BundledStartResult, ExternalVerbResult, TakeoverOps};
+    use avibe_runtime_host::{
+        BootstrapLog, DatabaseRevisionCheck, ExternalFenceToken, LauncherVerificationError, MigrationStore,
+        TakeoverOutcome, TakeoverStep, TakeoverTimeouts,
+    };
+
+    struct RollbackOps {
+        host: Arc<RuntimeHost>,
+        probe_state: Arc<Mutex<Served>>,
+        launcher: PathBuf,
+        home: PathBuf,
+        restarted_script: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl TakeoverOps for RollbackOps {
+        fn origin(&self) -> LoopbackOrigin {
+            origin()
+        }
+        fn avibe_home(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
+        }
+        fn bundled_runtime_version(&self) -> Option<String> {
+            Some("3.2.15-rc.5".to_owned())
+        }
+        async fn fetch_script_runtime_version(&self) -> Option<String> {
+            Some("3.2.15rc4".to_owned())
+        }
+        async fn check_database_revision(&self) -> DatabaseRevisionCheck {
+            DatabaseRevisionCheck::Compatible
+        }
+        async fn resolve_verified_script_launcher(&self) -> Result<PathBuf, LauncherVerificationError> {
+            Ok(self.launcher.clone())
+        }
+        async fn autostart_enabled(&self) -> bool {
+            false
+        }
+        async fn autostart_off(&self, _launcher: &Path) -> ExternalVerbResult {
+            ExternalVerbResult::ok()
+        }
+        async fn autostart_on(&self, _launcher: &Path) -> ExternalVerbResult {
+            ExternalVerbResult::ok()
+        }
+        async fn stop_script(&self, _launcher: &Path) -> ExternalVerbResult {
+            *self.probe_state.lock().expect("state") = Served::Nothing;
+            ExternalVerbResult::ok()
+        }
+        async fn start_script(&self, _launcher: &Path) -> ExternalVerbResult {
+            self.restarted_script.fetch_add(1, Ordering::SeqCst);
+            *self.probe_state.lock().expect("state") = Served::Ready(None);
+            ExternalVerbResult::ok()
+        }
+        async fn is_service_lock_held(&self) -> bool {
+            false
+        }
+        async fn probe_presence(&self) -> Presence {
+            self.host.probe_origin_presence(&origin()).await
+        }
+        fn clear_external_fence(&self) -> Option<ExternalFenceToken> {
+            self.host.take_external_fence_for_takeover()
+        }
+        fn restore_external_fence(&self, token: ExternalFenceToken) {
+            self.host.restore_external_fence(token);
+        }
+        async fn start_bundled(&self) -> BundledStartResult {
+            let status = self.host.bootstrap(&Recorder::default(), Launch).await;
+            if status.phase == BootstrapPhase::Ready && self.host.has_owned_runtime() {
+                BundledStartResult::Ready {
+                    status,
+                    runtime_id: self.host.owned_runtime_id(),
+                }
+            } else {
+                BundledStartResult::Failed {
+                    step: TakeoverStep::StartBundled,
+                    detail: Some("launch failed".to_owned()),
+                }
+            }
+        }
+        async fn stop_bundled_for_rollback(&self) {
+            let _ = self.host.stop_owned_runtime().await;
+        }
+    }
+
+    struct StateProbe(Arc<Mutex<Served>>);
+    #[async_trait]
+    impl HealthProbe for StateProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+            match *self.0.lock().expect("state") {
+                Served::Nothing => Presence::Absent,
+                Served::Starting => Presence::Unknown,
+                Served::Migrating => Presence::Migrating,
+                Served::Ready(None) => Presence::Unmanaged,
+                Served::Ready(Some(ref id)) if expected == Some(id.as_str()) => Presence::Mine { ready: true },
+                Served::Ready(Some(ref id)) => Presence::Foreign {
+                    runtime_id: id.clone(),
+                    ready: true,
+                },
+                Served::UiMismatch(ref id) if expected == Some(id.as_str()) => Presence::Mine { ready: false },
+                Served::UiMismatch(ref id) => Presence::Foreign {
+                    runtime_id: id.clone(),
+                    ready: false,
+                },
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let store = MigrationStore::new(tmp.path().join("desktop-migration.json"));
+    let log = BootstrapLog::at(tmp.path().join("bootstrap.log"));
+
+    let state = Arc::new(Mutex::new(Served::Ready(None)));
+    let failing_launcher = FakeLauncher::bundled_exiting(LaunchExit::Failed);
+    let host = Arc::new(RuntimeHost::new(
+        Arc::new(StateProbe(state.clone())),
+        failing_launcher.clone(),
+        fast_settings(),
+    ));
+
+    // Initial launch adopts the script service.
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(host.external_adoption_snapshot().is_some());
+
+    let restarted = Arc::new(AtomicUsize::new(0));
+    let ops = RollbackOps {
+        host: host.clone(),
+        probe_state: state.clone(),
+        launcher: tmp.path().join("vibe"),
+        home: home.clone(),
+        restarted_script: restarted.clone(),
+    };
+    let timeouts = TakeoverTimeouts {
+        release_timeout: Duration::from_secs(2),
+        rollback_ready_timeout: Duration::from_secs(2),
+        poll_interval: Duration::from_millis(20),
+    };
+    let (outcome, ready_status) = run_takeover(&ops, Some(&store), &log, timeouts, |_| {}).await;
+    assert!(
+        matches!(
+            outcome,
+            TakeoverOutcome::FailedRestored {
+                failed_step: TakeoverStep::StartBundled,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert!(ready_status.is_none());
+    assert_eq!(restarted.load(Ordering::SeqCst), 1, "script service must be restarted");
+    assert!(
+        host.external_adoption_snapshot().is_some(),
+        "#5882 fence must be restored"
+    );
+    assert!(!host.has_owned_runtime());
+    assert!(
+        store.should_prompt_for_home(&home),
+        "failed take-over must not mark home completed"
+    );
+
+    // Verify the restored #5882 fence really holds on subsequent outage Recovery.
+    let calls_before_recovery = failing_launcher.calls();
+    host.release_after_readiness_loss();
+    *state.lock().expect("state") = Served::Nothing;
+    let recovery = boot(&host, Recovery).await;
+    assert_eq!(recovery.phase, BootstrapPhase::Failed);
+    assert_eq!(recovery.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(
+        failing_launcher.calls(),
+        calls_before_recovery,
+        "restored external fence must never spawn bundled runtime on recovery"
+    );
+}

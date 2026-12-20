@@ -228,6 +228,16 @@ pub trait RuntimeLauncher: Send + Sync {
     fn remove_unverified_private_files(&self) -> Result<(), LaunchError> {
         Ok(())
     }
+
+    /// Bundled Runtime version declared in the private bundle manifest, if any.
+    fn bundled_runtime_version(&self) -> Option<String> {
+        None
+    }
+
+    /// Private Runtime install root (`bot.avibe.desktop/runtime`), if any.
+    fn private_install_root(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// One executable frozen for a single bootstrap attempt.
@@ -307,6 +317,13 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
     fn record_bootstrap_event(&self, _event: &str) {}
 
     fn prune_superseded(&self) {}
+
+    /// Read-only database revision pre-check using this launcher's Runtime
+    /// against `avibe_home/state/vibe.sqlite` before stopping a live external
+    /// service.
+    fn database_revision_check(&self, _avibe_home: &Path) -> crate::migration::DatabaseRevisionCheck {
+        crate::migration::DatabaseRevisionCheck::Compatible
+    }
 }
 
 /// What the launcher's exit says about one start.
@@ -573,6 +590,14 @@ impl RuntimeLauncher for BundledVibeLauncher {
         self.bundle.remove_all().map_err(|_| LaunchError::RuntimeRemoval)?;
         remove_private_directory_root(&self.backend_root)
     }
+
+    fn bundled_runtime_version(&self) -> Option<String> {
+        self.bundle.manifest_runtime_version().ok()
+    }
+
+    fn private_install_root(&self) -> Option<PathBuf> {
+        Some(self.bundle.install_root().to_path_buf())
+    }
 }
 
 fn validate_private_directory_root(path: &Path) -> Result<bool, LaunchError> {
@@ -781,6 +806,13 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
             let _ = bundle.prune_superseded(active_root);
         }
     }
+
+    fn database_revision_check(&self, avibe_home: &Path) -> crate::migration::DatabaseRevisionCheck {
+        if self.expected_runtime_id.is_none() {
+            return crate::migration::DatabaseRevisionCheck::Compatible;
+        }
+        run_readonly_database_revision_check(&self.command, avibe_home)
+    }
 }
 
 /// Opaque even to the shell UI layer: only the private transport can spawn it.
@@ -939,6 +971,108 @@ fn is_python_startup_variable(name: &OsStr) -> bool {
         name.to_ascii_uppercase().starts_with("PYTHON")
     } else {
         name.starts_with("PYTHON")
+    }
+}
+
+/// Environment variables that stamp Desktop-managed provenance or inject
+/// Desktop's private Node/npm/backend roots into a child process.
+pub(crate) fn is_desktop_provenance_variable(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if cfg!(windows) {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("AVIBE_DESKTOP_") || upper == "VIBE_SHOW_RUNTIME_NODE_BIN"
+    } else {
+        name.starts_with("AVIBE_DESKTOP_") || name == "VIBE_SHOW_RUNTIME_NODE_BIN"
+    }
+}
+
+/// Strips every `AVIBE_DESKTOP_*`, `VIBE_SHOW_RUNTIME_NODE_BIN`, and `PYTHON*`
+/// variable so a script CLI verb runs with clean terminal-equivalent provenance
+/// and never marks the external service as Desktop-managed.
+pub(crate) fn apply_clean_external_env(
+    command: &mut Command,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) {
+    for (name, _) in inherited {
+        if is_desktop_provenance_variable(&name) || is_python_startup_variable(&name) {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Canonicalized Avibe home directory from the current process environment.
+pub(crate) fn current_avibe_home() -> Option<PathBuf> {
+    let avibe_home = avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref())?;
+    normalize_home_path(&avibe_home)
+}
+
+/// Read-only Alembic/SQLite preflight using the bundled Python interpreter
+/// (`mode=ro`, zero writes) so an ahead-of-app database is refused before
+/// stopping the running script service.
+fn run_readonly_database_revision_check(
+    runtime: &RuntimeCommand,
+    avibe_home: &Path,
+) -> crate::migration::DatabaseRevisionCheck {
+    const SCRIPT: &str = concat!(
+        "import sys; ",
+        "from config import paths; ",
+        "from storage.migrations import preflight_database, IncompatibleDatabaseRevisionError
+",
+        "try:
+",
+        "    preflight_database(paths.get_sqlite_state_path(), read_only=True)
+",
+        "except IncompatibleDatabaseRevisionError:
+",
+        "    sys.exit(3)
+",
+    );
+    let mut command = Command::new(&runtime.executable);
+    // Run `-I -B -c <SCRIPT>` directly on the bundled Python interpreter
+    // (dropping `-m vibe` from prefix_args).
+    let mut iter = runtime.prefix_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-m" {
+            let _ = iter.next();
+            continue;
+        }
+        command.arg(arg);
+    }
+    runtime.apply_environment(&mut command, env::vars_os());
+    command
+        .env(AVIBE_HOME_ENV, avibe_home)
+        .args(["-c", SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return crate::migration::DatabaseRevisionCheck::Unavailable;
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => crate::migration::DatabaseRevisionCheck::Compatible,
+                    Some(3) => crate::migration::DatabaseRevisionCheck::Ahead,
+                    _ => crate::migration::DatabaseRevisionCheck::Unavailable,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return crate::migration::DatabaseRevisionCheck::Unavailable;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return crate::migration::DatabaseRevisionCheck::Unavailable,
+        }
     }
 }
 
@@ -3581,5 +3715,47 @@ mod tests {
         }
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn apply_clean_external_env_strips_all_desktop_and_python_variables() {
+        let mut command = Command::new("vibe");
+        let inherited = vec![
+            (OsString::from("AVIBE_DESKTOP_RUNTIME_ID"), OsString::from("abc")),
+            (OsString::from("AVIBE_DESKTOP_MANAGED_RUNTIME"), OsString::from("1")),
+            (OsString::from("AVIBE_DESKTOP_SHELL"), OsString::from("1")),
+            (OsString::from("AVIBE_DESKTOP_RUNTIME_ROOT"), OsString::from("/tmp/r")),
+            (OsString::from("AVIBE_DESKTOP_BACKENDS_ROOT"), OsString::from("/tmp/b")),
+            (OsString::from("AVIBE_DESKTOP_NPM_CLI"), OsString::from("/tmp/npm")),
+            (
+                OsString::from("VIBE_SHOW_RUNTIME_NODE_BIN"),
+                OsString::from("/tmp/node"),
+            ),
+            (OsString::from("PYTHONPATH"), OsString::from("/tmp/py")),
+            (OsString::from("PYTHONHOME"), OsString::from("/tmp/pyhome")),
+            (OsString::from("HOME"), OsString::from("/Users/alice")),
+        ];
+        apply_clean_external_env(&mut command, inherited);
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .collect();
+        for forbidden in [
+            "AVIBE_DESKTOP_RUNTIME_ID",
+            "AVIBE_DESKTOP_MANAGED_RUNTIME",
+            "AVIBE_DESKTOP_SHELL",
+            "AVIBE_DESKTOP_RUNTIME_ROOT",
+            "AVIBE_DESKTOP_BACKENDS_ROOT",
+            "AVIBE_DESKTOP_NPM_CLI",
+            "VIBE_SHOW_RUNTIME_NODE_BIN",
+            "PYTHONPATH",
+            "PYTHONHOME",
+        ] {
+            assert!(
+                removed.iter().any(|k| k == forbidden),
+                "missing env_remove for {forbidden}: {removed:?}"
+            );
+        }
+        assert!(!removed.iter().any(|k| k == "HOME"));
     }
 }
