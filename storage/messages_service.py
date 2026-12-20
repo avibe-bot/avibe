@@ -1881,7 +1881,7 @@ _INBOX_SETTLES_REPLY_TYPES = types_with("inboxSettlesReply")
 _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
 _UNREAD_TYPES = types_with("unread")
 
-# Spell out 0128's partial predicates. SQLite can't infer the assistant
+# Spell out 0129's partial predicates. SQLite can't infer the assistant
 # exclusion from a bound catalog kind. Mark-read also covers assistants.
 _OPEN_AGENT = and_(messages.c.author == literal_column("'agent'"), messages.c.read_at.is_(None))
 _OPEN_BADGE = and_(_OPEN_AGENT, messages.c.type != literal_column("'assistant'"))

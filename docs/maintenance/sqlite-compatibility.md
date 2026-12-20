@@ -433,17 +433,17 @@ ID, then `(created_at, id)`, including released and removed owners. Every JSON
 extract is guarded by `CASE` and `json_valid` so old writers can still store
 malformed metadata.
 
-On `messages`, `20261220_0128` is additive (epoch 4). Phase 1 adds
+On `messages`, `20261220_0129` is additive (epoch 4). Phase 1 adds
 `ix_messages_unread_scope_open` and `ix_messages_unread_session_open` for
 unread non-assistant agent messages, and `ix_messages_mark_read_open` for
 all unread agent messages, including assistants. The latter uses the existing
 `coalesce(delivered_at, created_at)` expression. All three retain `author` and
 `read_at` as keys for covering probes. Queries spell out the partial predicates
-without pinning an index: the same code can open 0127 and SQLite can still
-choose the unfiltered paths based on statistics. Keep those three unfiltered
-indexes and `ix_messages_session_created` for 3.2.15 rollback. Phase 2 may
-retire them only once a release containing both 0126 and 0128 is the published
-predecessor and surviving query plans have been verified.
+without pinning an index: these queries also work on 0127 and 0128, and
+SQLite can still choose the unfiltered paths based on statistics. Keep those
+three unfiltered indexes and `ix_messages_session_created` for 3.2.15 rollback.
+Phase 2 may retire them only once a release containing both 0126 and 0129 is
+the published predecessor and surviving query plans have been verified.
 
 Only literal `drop_index(..., if_exists=True)` calls on these frozen table/index
 pairs are permitted, without a schema or dialect options:

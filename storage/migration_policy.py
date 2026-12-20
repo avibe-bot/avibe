@@ -67,7 +67,7 @@ _METADATA_FIELDS = {
 # Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
 REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
 _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
-# Frozen 0128 keys and predicates, independent of mutable model metadata.
+# Frozen 0129 keys and predicates, independent of mutable model metadata.
 _MARK_OPEN = "ix_messages_mark_read_open"
 _OPEN_AGENT = "author = 'agent' AND read_at IS NULL"
 _OPEN_BADGE = _OPEN_AGENT + " AND type <> 'assistant'"
@@ -355,7 +355,7 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             if type(operation.index_name) is str and operation.index_name in _MESSAGE_OPEN_INDEXES:
                 # Check before defaults can hide an omitted flag or explicit schema.
                 if kwargs.keys() != {"unique", "if_not_exists", "sqlite_where"}:
-                    raise UnprovenMigration("expected the exact 0128 index options")
+                    raise UnprovenMigration("expected the exact 0129 index options")
         elif fn.attr == "drop_index":
             if type(kwargs.get("if_exists")) is not bool:
                 raise UnprovenMigration("if_exists must be a literal boolean")

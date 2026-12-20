@@ -1,4 +1,4 @@
-"""0128 must be optional for both openers, and sufficient without legacy indexes."""
+"""0129 must be optional for both openers, and sufficient without legacy indexes."""
 
 from contextlib import closing
 from pathlib import Path
@@ -15,8 +15,8 @@ from tests.test_mark_read_perf import _capture_sql_and_plans
 from tests.test_unread_counts_and_mark_read_perf import _seed_ui_session
 
 pytestmark = pytest.mark.no_sqlite_template
-_PARENT = "20261220_0127"
-_REVISION = "20261220_0128"
+_PARENT = "20261220_0128"
+_REVISION = "20261220_0129"
 _LEGACY = {"ix_messages_unread_scope", "ix_messages_unread_session", "ix_messages_mark_read"}
 _OPEN = {name + "_open" for name in _LEGACY}
 _INSERT = (
@@ -28,6 +28,15 @@ _INSERT = (
 def _indexes(path):
     with closing(sqlite3.connect(path)) as db:
         return dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type='index' AND tbl_name='messages'"))
+
+
+def test_fresh_open_indexes_leave_no_free_pages(tmp_path: Path):
+    path = tmp_path / "fresh.sqlite"
+    migrations.run_migrations(path, revision=_REVISION)
+    assert _OPEN <= _indexes(path).keys()
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert db.execute("PRAGMA freelist_count").fetchone() == (0,)
 
 
 def test_open_indexes_round_trip_and_fresh_metadata(tmp_path: Path):
@@ -76,10 +85,12 @@ def _assert_index_only(conn, sql, params, index):
             assert not any(r[1] in ("Column", "Rowid", "FinishSeek") and r[2] == cursor for r in code), code
 
 
-@pytest.mark.parametrize("schema", ["legacy", "both", "partial"])
-def test_open_message_plans(tmp_path: Path, schema: str):
+@pytest.mark.parametrize("revision, schema", [
+    ("20261220_0127", "legacy"), (_PARENT, "legacy"), (_REVISION, "both"), (_REVISION, "partial"),
+])
+def test_open_message_plans(tmp_path: Path, revision: str, schema: str):
     path = tmp_path / "plans.sqlite"
-    migrations.run_migrations(path, revision=_PARENT if schema == "legacy" else _REVISION)
+    migrations.run_migrations(path, revision=revision)
     suffix = "" if schema == "legacy" else "_open"
     scope_index = "ix_messages_unread_scope" + suffix
     session_index = "ix_messages_unread_session" + suffix

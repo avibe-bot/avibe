@@ -16,7 +16,7 @@ from core.message_context import build_context_session_key
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.processing_indicator import STOPPED_REACTION_EMOJI
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import process_reply
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import bind_persisted_launch, launch_for_context
 from modules.im import MessageContext
@@ -456,17 +456,15 @@ class OpenCodePollLoop:
         A steer injected while the model is finishing a text reply moves the
         settlement to the reply that answers the steer. Every completed reply
         that is not a tool-calls step is a reply all the same
-        (docs/plans/reply-and-turn-end.md): the last visible one rides the
-        settlement, earlier visible ones are delivered first as replies that do
-        not end the Turn, and a silent reply never displaces a visible one.
-        A reply's id is recorded as emitted, and persisted so a restored poll does
-        not deliver it again, only once the dispatcher returned delivery evidence;
-        a reply whose every send failed is not retried (the dispatcher already
-        told the user), and the Turn still ends.
+        (docs/plans/reply-and-turn-end.md). A plain silent settlement can
+        take the last emittable reply only if it is visible. Deferring an
+        earlier reply past a later envelope can reverse an open and close.
+        A visible reply needs delivery evidence before a restored poll can
+        skip it. Envelope-only replies have no visible receipt.
         """
 
         settlement_id = _message_info(settlement_message).get("id")
-        replies: list[tuple[str, str]] = []
+        emittable = []
         for message in messages:
             info = _message_info(message)
             message_id = info.get("id")
@@ -485,17 +483,22 @@ class OpenCodePollLoop:
                 continue
             text = self._agent._extract_response_text(message)
             if text:
-                replies.append((message_id, text))
+                parsed = process_reply(text, include_quick_replies=False, keep_file_links=True)
+                if parsed.visible_text.strip() or parsed.envelope is not None:
+                    emittable.append((message_id, text, parsed))
 
         final_text = self._agent._extract_response_text(settlement_message)
-        visible = [
-            (message_id, text)
-            for message_id, text in replies
-            if strip_silent_blocks(text).strip()
-        ]
-        if not strip_silent_blocks(final_text or "").strip() and visible:
-            _, final_text = visible.pop()
-        for message_id, text in visible:
+        parsed_final = process_reply(
+            final_text or "", include_quick_replies=False, keep_file_links=True,
+        )
+        if (
+            not parsed_final.visible_text.strip()
+            and parsed_final.envelope is None
+            and emittable
+            and emittable[-1][2].visible_text.strip()
+        ):
+            _, final_text, _ = emittable.pop()
+        for message_id, text, parsed in emittable:
             logger.info(
                 "Emitting superseded OpenCode reply %s before settling on %s",
                 message_id,
@@ -513,7 +516,7 @@ class OpenCodePollLoop:
                     ),
                 ),
             )
-            if not receipt.delivered:
+            if not receipt.delivered and parsed.visible_text.strip():
                 logger.warning(
                     "OpenCode reply %s was not delivered; it stays unrecorded as emitted",
                     message_id,

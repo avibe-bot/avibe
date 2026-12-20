@@ -4601,7 +4601,7 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
 
 # --- the dispatcher writes a committed row's display instead of a second row ---------------
 
-_SHIP = "Shipped.\n\n---\n[✅ Merge] | [👀 Review]"
+_SHIP = 'Shipped.\n<envelope subject="Ship?"/>\n---\n[✅ Merge] | [👀 Review]'
 
 
 @pytest.mark.parametrize(
@@ -4612,6 +4612,7 @@ _SHIP = "Shipped.\n\n---\n[✅ Merge] | [👀 Review]"
         ("avibe", True, "result"),
         ("telegram", True, "result"),
         ("avibe", False, "assistant"),
+        ("telegram", False, "assistant"),
         ("telegram", True, "assistant"),
     ],
 )
@@ -4625,6 +4626,8 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     )
     request = harness.request("ship it")
     request.context.platform_specific["suppress_delivery"] = suppressed
+    if site == "assistant" and platform == "telegram":
+        harness.controller.config.reply_enhancements = False
 
     await harness.agent.handle_message(request)
 
@@ -4641,8 +4644,86 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     if site == "result":
         # The dispatcher's display copy, as for any backend: the quick replies left the text.
         assert row["content_text"].startswith("Shipped.") and "[✅ Merge]" not in row["content_text"]
+        assert "<envelope" not in row["content_text"]
+        assert body["envelope"]["subject"] == "Ship?"
         if platform == "avibe":
             assert body["quick_replies"] == ["✅ Merge", "👀 Review"]
+    elif platform == "telegram":
+        # IM narration has no Web interim bubble. Its one precommitted log row
+        # must own the envelope even with buttons disabled and delivery muted.
+        from storage.models import session_envelopes
+
+        assert "<envelope" not in row["content_text"]
+        assert body["envelope"]["subject"] == "Ship?"
+        with engine.connect() as conn:
+            assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == row["id"]
+        if not suppressed:
+            sent = harness.controller.im_client.sent
+            assert any("Shipped." in item for item in sent)
+            assert all("<envelope" not in item for item in sent)
+
+
+
+
+@pytest.mark.asyncio
+async def test_recovered_committed_final_reparses_an_envelope_before_display_override(
+    engine, session, tmp_path, monkeypatch, published,
+):
+    from dataclasses import replace
+    from storage.models import session_envelopes
+
+    raw = 'Recovered.\n<envelope subject="Ask"/>'
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(raw))]])
+    request = harness.request("answer")
+    turn_id = request.context.platform_specific["turn_token"]
+    captured = []
+
+    async def hold_settlement(run):
+        captured.append(run)
+
+    monkeypatch.setattr(harness.agent, "_settle", hold_settlement)
+    await harness.agent.handle_message(request)
+    assert captured
+    [committed] = harness.rows("result")
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert message_deliveries.rotate_restart_generation(
+            conn, turn_id, expected_version=int(turn["version"]), streak=1,
+            response_seq=committed["context_seq"],
+        )
+    harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
+    harness.new_agent()
+    context = _context(
+        "avibe", SESSION, turn_id=turn_id,
+        delivery_id=request.context.platform_specific["delivery_id"],
+    )
+    context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+    await harness.agent.handle_message(replace(request, context=context, message="", user_message=""))
+
+    row = next(row for row in harness.rows("result") if row["id"] == committed["id"])
+    assert "<envelope" not in row["content_text"]
+    assert json.loads(row["content_json"])["envelope"]["subject"] == "Ask"
+    with engine.connect() as conn:
+        assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == committed["id"]
+
+
+async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(engine, session, tmp_path, published):
+    # A normal empty-output test cannot see the result Vibey commits *before* dispatch.
+    from storage.models import session_envelopes
+
+    raw = '<envelope closes="Ship?"/>'
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(_SHIP))], [Done(assistant(raw))]])
+    await harness.agent.handle_message(harness.request("ship it"))
+    await harness.agent.handle_message(harness.request("shipped"))
+    [visible] = harness.rows("result")
+    [hidden] = harness.rows("assistant")
+    assert hidden["content_text"] == "" and not _announced(published, hidden["id"])
+    assert json.loads(hidden["content_json"])["envelope"]["closes"] == "Ship?"
+    assert (await harness.context_rows())[-1].message.content[0] == text(raw)
+    with engine.connect() as conn:
+        row = conn.execute(select(session_envelopes)).mappings().one()
+    assert row["message_id"] == visible["id"]
+    assert row["closed_by_message_id"] == hidden["id"]
 
 
 async def _committed_final(harness: _Harness, body: str):

@@ -1069,6 +1069,43 @@ messages = Table(
     ),
 )
 
+
+
+session_envelopes = Table(
+    "session_envelopes",
+    metadata,
+    Column("message_id", String, primary_key=True),
+    Column("session_id", String, nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("subject_key", Text, nullable=False),
+    Column("expects", String, nullable=False),
+    Column("when_", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("closed_at", String, nullable=True),
+    Column("closed_by", String, nullable=True),
+    Column("closed_by_message_id", String, nullable=True),
+    Index(
+        "ix_session_envelopes_open_session",
+        "session_id",
+        "closed_at",
+        "created_at",
+        "message_id",
+    ),
+    Index(
+        "ix_session_envelopes_open_subject",
+        "session_id",
+        "closed_at",
+        "subject_key",
+        "created_at",
+    ),
+    Index(
+        "ix_session_envelopes_open",
+        "closed_at",
+        "created_at",
+        "message_id",
+    ),
+)
+
 #: The turn a Message row belongs to, as ``ix_messages_turn_id`` indexes it
 #: (``20261012_0064``). A query must compile THIS text, through ``literal_column``,
 #: for the planner to use the index: SQLite matches an index expression by text,
