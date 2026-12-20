@@ -1162,24 +1162,32 @@ fn run_readonly_database_revision_check(
     }
 }
 
-/// Proves that the live TCP listener on `AVIBE_VERIFY_PORT` belongs to the
-/// service holding `<AVIBE_HOME>/runtime/service.lock`:
-/// 1. Reads the authoritative lock-holder PID from `service.lock` (only when
-///    the lock is genuinely held, never a stale unlocked file) and confirms it
-///    is alive and matches `AVIBE_HOME`.
-/// 2. Inspects the live TCP listener PID(s) on `AVIBE_VERIFY_PORT` via `psutil`
-///    (checking loopback listeners) and requires at least one live listener PID
-///    to EITHER equal the lock-holder PID, share its parent/child/process-group
-///    lineage, OR match `<AVIBE_HOME>/runtime/vibe-ui.pid` (when alive and
-///    owned by `AVIBE_HOME`).
+/// Proves that the live TCP listener serving `(AVIBE_VERIFY_HOST, AVIBE_VERIFY_PORT)`
+/// belongs to the service holding `<AVIBE_HOME>/runtime/service.lock`:
+/// 1. Validates `AVIBE_VERIFY_HOST` as a literal loopback IP (`127.0.0.1` or
+///    `::1`) and `AVIBE_VERIFY_PORT` as a positive port.
+/// 2. Reads the authoritative lock-holder PID from `service.lock` (only when
+///    the lock is genuinely held) and requires affirmative
+///    `_process_home_matches_current(...) is True` on every checked process.
+/// 3. Matches listening TCP sockets on BOTH address and port (exact IP match or
+///    IPv4-mapped `::ffff:127.0.0.1` takes precedence over wildcard `0.0.0.0` /
+///    `::`; `0.0.0.0` never matches `::1`; an unparseable or unattributed
+///    socket on the port fails closed). Requires EVERY effective listener PID
+///    to belong to this home's lock holder / recorded UI PID lineage.
 ///
 /// Exits 0 iff proved; exits non-zero on any mismatch, missing proof, or error.
 pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
-    "import os, sys\n",
+    "import ipaddress, os, sys\n",
     "import psutil\n",
     "from config import paths\n",
     "from vibe import runtime\n",
-    "port = int(os.environ['AVIBE_VERIFY_PORT'])\n",
+    "try:\n",
+    "    port = int(os.environ['AVIBE_VERIFY_PORT'])\n",
+    "    target_ip = ipaddress.ip_address(os.environ['AVIBE_VERIFY_HOST'].strip().strip('[]'))\n",
+    "except (KeyError, ValueError):\n",
+    "    sys.exit(2)\n",
+    "if port <= 0 or not target_ip.is_loopback:\n",
+    "    sys.exit(2)\n",
     "available, lock_pid = runtime.service_instance_lock_available()\n",
     "if available or not lock_pid or not runtime.pid_alive(lock_pid):\n",
     "    sys.exit(2)\n",
@@ -1222,23 +1230,75 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    except (psutil.Error, OSError):\n",
     "        return False\n",
     "    return False\n",
-    "listener_pids = set()\n",
+    "def classify_laddr(raw_ip):\n",
+    "    if not isinstance(raw_ip, str) or not raw_ip.strip():\n",
+    "        return 'unparseable'\n",
+    "    try:\n",
+    "        sock_ip = ipaddress.ip_address(raw_ip.strip().split('%', 1)[0])\n",
+    "    except ValueError:\n",
+    "        return 'unparseable'\n",
+    "    if sock_ip == target_ip:\n",
+    "        return 'exact'\n",
+    "    if target_ip.version == 4 and sock_ip.version == 6 and sock_ip.ipv4_mapped == target_ip:\n",
+    "        return 'exact'\n",
+    "    if target_ip.version == 4 and sock_ip in (ipaddress.IPv4Address('0.0.0.0'), ipaddress.IPv6Address('::')):\n",
+    "        return 'wildcard'\n",
+    "    if target_ip.version == 6 and sock_ip == ipaddress.IPv6Address('::'):\n",
+    "        return 'wildcard'\n",
+    "    return 'other'\n",
+    "exact_pids = set()\n",
+    "wildcard_pids = set()\n",
+    "unattributed = {'exact': False, 'wildcard': False}\n",
+    "def record_conn(conn, pid):\n",
+    "    if conn.status != psutil.CONN_LISTEN or not conn.laddr or conn.laddr.port != port:\n",
+    "        return\n",
+    "    kind = classify_laddr(getattr(conn.laddr, 'ip', None))\n",
+    "    if kind == 'other':\n",
+    "        return\n",
+    "    if kind == 'unparseable':\n",
+    "        unattributed['exact'] = True\n",
+    "        return\n",
+    "    if not pid:\n",
+    "        unattributed[kind] = True\n",
+    "        return\n",
+    "    if kind == 'exact':\n",
+    "        exact_pids.add(pid)\n",
+    "    else:\n",
+    "        wildcard_pids.add(pid)\n",
     "try:\n",
     "    for conn in psutil.net_connections(kind='tcp'):\n",
-    "        if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid:\n",
-    "            listener_pids.add(conn.pid)\n",
+    "        record_conn(conn, getattr(conn, 'pid', None))\n",
     "except (psutil.Error, OSError):\n",
-    "    # macOS can require per-process inspection when system-wide net_connections raises AccessDenied\n",
-    "    for pid in list(allowed_pids):\n",
+    "    seen_any = False\n",
+    "    try:\n",
+    "        procs = list(psutil.process_iter())\n",
+    "    except (psutil.Error, OSError):\n",
+    "        procs = []\n",
+    "    for proc in procs:\n",
     "        try:\n",
-    "            for conn in psutil.Process(pid).net_connections(kind='tcp'):\n",
-    "                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:\n",
-    "                    listener_pids.add(pid)\n",
+    "            for conn in proc.net_connections(kind='tcp'):\n",
+    "                seen_any = True\n",
+    "                record_conn(conn, proc.pid)\n",
     "        except (psutil.Error, OSError):\n",
     "            continue\n",
-    "if not listener_pids:\n",
+    "    if not seen_any:\n",
+    "        for pid in list(allowed_pids):\n",
+    "            try:\n",
+    "                for conn in psutil.Process(pid).net_connections(kind='tcp'):\n",
+    "                    record_conn(conn, pid)\n",
+    "            except (psutil.Error, OSError):\n",
+    "                continue\n",
+    "if unattributed['exact']:\n",
+    "    sys.exit(4)\n",
+    "if exact_pids:\n",
+    "    effective_pids = exact_pids\n",
+    "elif unattributed['wildcard']:\n",
+    "    sys.exit(4)\n",
+    "elif wildcard_pids:\n",
+    "    effective_pids = wildcard_pids\n",
+    "else:\n",
     "    sys.exit(3)\n",
-    "if not any(related(pid) for pid in listener_pids):\n",
+    "if not all(related(pid) for pid in effective_pids):\n",
     "    sys.exit(4)\n",
     "available2, lock_pid2 = runtime.service_instance_lock_available()\n",
     "if available2 or lock_pid2 != lock_pid or not runtime.pid_alive(lock_pid):\n",
@@ -1247,11 +1307,16 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
 );
 
 fn run_verify_origin_owned_by_home(runtime: &RuntimeCommand, avibe_home: &Path, origin: &LoopbackOrigin) -> bool {
-    let Some(port) = url::Url::parse(origin.as_str())
-        .ok()
-        .and_then(|u| u.port_or_known_default())
-    else {
+    let Ok(parsed_url) = url::Url::parse(origin.as_str()) else {
         return false;
+    };
+    let Some(port) = parsed_url.port_or_known_default() else {
+        return false;
+    };
+    let host = match parsed_url.host() {
+        Some(url::Host::Ipv4(addr)) if addr.is_loopback() => addr.to_string(),
+        Some(url::Host::Ipv6(addr)) if addr.is_loopback() => addr.to_string(),
+        _ => return false,
     };
     let mut command = Command::new(&runtime.executable);
     let mut iter = runtime.prefix_args.iter();
@@ -1265,6 +1330,7 @@ fn run_verify_origin_owned_by_home(runtime: &RuntimeCommand, avibe_home: &Path, 
     runtime.apply_environment(&mut command, env::vars_os());
     command
         .env(AVIBE_HOME_ENV, avibe_home)
+        .env("AVIBE_VERIFY_HOST", host)
         .env("AVIBE_VERIFY_PORT", port.to_string())
         .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
         .stdin(Stdio::null())
@@ -4070,7 +4136,8 @@ mod tests {
     #[test]
     fn verify_origin_owner_script_proves_listener_matches_lock_holder_and_rejects_unrelated_listener() {
         assert!(VERIFY_ORIGIN_OWNER_SCRIPT.contains("service_instance_lock_available"));
-        assert!(VERIFY_ORIGIN_OWNER_SCRIPT.contains("net_connections"));
+        assert!(VERIFY_ORIGIN_OWNER_SCRIPT.contains("AVIBE_VERIFY_HOST"));
+        assert!(VERIFY_ORIGIN_OWNER_SCRIPT.contains("classify_laddr"));
         let Some(python) = ["python3", "python"].into_iter().find(|cmd| {
             Command::new(cmd)
                 .arg("--version")
@@ -4092,18 +4159,24 @@ mod tests {
         std::fs::write(
             root.join("psutil.py"),
             concat!(
-                "import os\n",
+                "import json, os\n",
                 "CONN_LISTEN = 'LISTEN'\n",
                 "class Error(Exception): pass\n",
+                "class AccessDenied(Error): pass\n",
                 "class NoSuchProcess(Error): pass\n",
                 "_proc_calls = {}\n",
                 "class _Addr:\n",
-                "    def __init__(self, port): self.port = port\n",
+                "    def __init__(self, ip, port):\n",
+                "        self.ip = ip\n",
+                "        self.port = port\n",
                 "class _Conn:\n",
-                "    def __init__(self, port, pid):\n",
+                "    def __init__(self, ip, port, pid):\n",
                 "        self.status = CONN_LISTEN\n",
-                "        self.laddr = _Addr(port)\n",
+                "        self.laddr = _Addr(ip, port)\n",
                 "        self.pid = pid\n",
+                "def _configured_listeners():\n",
+                "    raw = os.environ.get('TEST_LISTENERS_JSON', '[]')\n",
+                "    return json.loads(raw)\n",
                 "class Process:\n",
                 "    def __init__(self, pid):\n",
                 "        _proc_calls[pid] = _proc_calls.get(pid, 0) + 1\n",
@@ -4113,11 +4186,15 @@ mod tests {
                 "            raise NoSuchProcess(pid)\n",
                 "        self.pid = pid\n",
                 "    def ppid(self): return 1\n",
-                "    def net_connections(self, kind='tcp'): return []\n",
+                "    def net_connections(self, kind='tcp'):\n",
+                "        return [_Conn(item['ip'], item['port'], self.pid) for item in _configured_listeners() if item['pid'] == self.pid]\n",
                 "def net_connections(kind='tcp'):\n",
-                "    port = int(os.environ['AVIBE_VERIFY_PORT'])\n",
-                "    lpid = int(os.environ['TEST_LISTENER_PID'])\n",
-                "    return [_Conn(port, lpid)] if lpid > 0 else []\n",
+                "    if os.environ.get('TEST_SYS_DENIED') == '1':\n",
+                "        raise AccessDenied()\n",
+                "    return [_Conn(item['ip'], item['port'], item['pid']) for item in _configured_listeners()]\n",
+                "def process_iter():\n",
+                "    pids = sorted({item['pid'] for item in _configured_listeners() if item.get('pid')})\n",
+                "    return [Process(p) for p in pids]\n",
             ),
         )
         .unwrap();
@@ -4134,7 +4211,8 @@ mod tests {
                 "    if mode == 'none': return None\n",
                 "    if mode == 'false': return False\n",
                 "    if mode == 'ui_none' and proc.pid == int(os.environ.get('TEST_UI_PID', '0')): return None\n",
-                "    return True\n",
+                "    # Only home A PIDs (1001, 1002) belong to current home; foreign PID 2009 returns False\n",
+                "    return proc.pid in (1001, 1002)\n",
                 "def _read_pid_file(path):\n",
                 "    v = int(os.environ.get('TEST_UI_PID', '0'))\n",
                 "    return v if v > 0 else None\n",
@@ -4142,23 +4220,27 @@ mod tests {
         )
         .unwrap();
 
-        let run = |lock_pid: &str,
+        let run = |host: &str,
+                   lock_pid: &str,
                    ui_pid: &str,
-                   listener_pid: &str,
+                   listeners_json: &str,
                    lock_free: &str,
                    home_match: &str,
                    vanish_pid: &str,
-                   vanish_call: &str| {
+                   vanish_call: &str,
+                   sys_denied: &str| {
             Command::new(python)
                 .env("PYTHONPATH", &root)
+                .env("AVIBE_VERIFY_HOST", host)
                 .env("AVIBE_VERIFY_PORT", "5123")
                 .env("TEST_LOCK_PID", lock_pid)
                 .env("TEST_UI_PID", ui_pid)
-                .env("TEST_LISTENER_PID", listener_pid)
+                .env("TEST_LISTENERS_JSON", listeners_json)
                 .env("TEST_LOCK_FREE", lock_free)
                 .env("TEST_HOME_MATCH", home_match)
                 .env("TEST_VANISH_PID", vanish_pid)
                 .env("TEST_VANISH_CALL", vanish_call)
+                .env("TEST_SYS_DENIED", sys_denied)
                 .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -4167,24 +4249,229 @@ mod tests {
                 .success()
         };
 
-        // Listener PID matches lock holder PID with affirmative home match -> proved!
-        assert!(run("1001", "0", "1001", "0", "true", "0", "1"));
-        // Listener PID matches home's recorded UI PID with affirmative home match -> proved!
-        assert!(run("1001", "1002", "1002", "0", "true", "0", "1"));
-        // Listener PID belongs to ANOTHER home (2009) while A holds lock (1001) -> REJECTED!
-        assert!(!run("1001", "1002", "2009", "0", "true", "0", "1"));
-        // Lock is free -> REJECTED!
-        assert!(!run("1001", "1002", "1001", "1", "true", "0", "1"));
-        // No listener on port -> REJECTED!
-        assert!(!run("1001", "1002", "0", "0", "true", "0", "1"));
-        // S2a negative test 1: _process_home_matches_current returns None while listener == lock_pid -> MUST REFUSE!
-        assert!(!run("1001", "0", "1001", "0", "none", "0", "1"));
-        // S2a negative test 2: _process_home_matches_current returns None for ui_pid while listener == ui_pid -> MUST REFUSE!
-        assert!(!run("1001", "1002", "1002", "0", "ui_none", "0", "1"));
-        // S2a negative test 3: lock_pid vanishes on Process(lock_pid) lookup -> MUST REFUSE!
-        assert!(!run("1001", "0", "1001", "0", "true", "1001", "1"));
-        // S2a negative test 4: listener pid vanishes mid-inspection (on second Process(pid) call) -> MUST REFUSE!
-        assert!(!run("1001", "0", "1001", "0", "true", "1001", "2"));
+        // Exact IPv4 match on lock PID -> proved!
+        assert!(run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // Exact IPv6 match on UI PID -> proved!
+        assert!(run(
+            "::1",
+            "1001",
+            "1002",
+            r#"[{"ip":"::1","port":5123,"pid":1002}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // IPv4-mapped IPv6 `::ffff:127.0.0.1` for `127.0.0.1` -> proved!
+        assert!(run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"::ffff:127.0.0.1","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // Wildcard `0.0.0.0` for `127.0.0.1`, and dual-stack `::` for both `::1` and `127.0.0.1` -> proved!
+        assert!(run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"0.0.0.0","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(run(
+            "::1",
+            "1001",
+            "0",
+            r#"[{"ip":"::","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"::","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+
+        // Codex P2 negative test 1: same port, OTHER loopback family (Home A on [::1]:5123, Home B on 127.0.0.1:5123, target 127.0.0.1) -> MUST REFUSE!
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "1002",
+            r#"[{"ip":"::1","port":5123,"pid":1002},{"ip":"127.0.0.1","port":5123,"pid":2009}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // Codex P2 negative test 2: same case under per-process fallback (system net_connections AccessDenied) -> MUST REFUSE!
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "1002",
+            r#"[{"ip":"::1","port":5123,"pid":1002},{"ip":"127.0.0.1","port":5123,"pid":2009}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "1"
+        ));
+        // Codex P2 negative test 3: reverse family (Home A on 127.0.0.1:5123, target [::1]:5123) -> MUST REFUSE!
+        assert!(!run(
+            "::1",
+            "1001",
+            "0",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // Codex P2 negative test 4: IPv4 wildcard `0.0.0.0` NEVER matches IPv6 target `::1` -> MUST REFUSE!
+        assert!(!run(
+            "::1",
+            "1001",
+            "0",
+            r#"[{"ip":"0.0.0.0","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // Codex P2 negative test 5: Home A holds wildcard `0.0.0.0:5123` while Home B holds exact `127.0.0.1:5123` -> exact wins -> MUST REFUSE!
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"0.0.0.0","port":5123,"pid":1001},{"ip":"127.0.0.1","port":5123,"pid":2009}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        // Codex P2 negative test 6: unparseable listener address or non-loopback target host -> MUST REFUSE!
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"not-an-ip","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(!run(
+            "192.168.1.5",
+            "1001",
+            "0",
+            r#"[{"ip":"192.168.1.5","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+
+        // Prior S2 & S2a negative tests (unrelated listener, free lock, no listener, home match None, vanished PIDs):
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "1002",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":2009}]"#,
+            "0",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "1002",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1001}]"#,
+            "1",
+            "true",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(!run("127.0.0.1", "1001", "1002", "[]", "0", "true", "0", "1", "0"));
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1001}]"#,
+            "0",
+            "none",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "1002",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1002}]"#,
+            "0",
+            "ui_none",
+            "0",
+            "1",
+            "0"
+        ));
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "1001",
+            "1",
+            "0"
+        ));
+        assert!(!run(
+            "127.0.0.1",
+            "1001",
+            "0",
+            r#"[{"ip":"127.0.0.1","port":5123,"pid":1001}]"#,
+            "0",
+            "true",
+            "1001",
+            "2",
+            "0"
+        ));
 
         std::fs::remove_dir_all(root).ok();
     }
