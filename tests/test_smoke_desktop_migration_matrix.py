@@ -186,6 +186,34 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
     )
     assert res_sr["reason"] == "screen_recording"
 
+    # Hosted runners may be pre-granted Accessibility/Screen Recording and reach status="ready" (reason=None).
+    cu_ready = {
+        "supported": True,
+        "status": "ready",
+        "reason": None,
+        "enabled": True,
+        "host_platform": "macos",
+    }
+    res_ready = matrix.assert_preseeded_computer_use_handshake(
+        cu_status=cu_ready,
+        state_record={**state_ok, "state": "ready", "reason": None},
+        expected_shell_pid=54321,
+        require_desktop_control_snapshot=True,
+    )
+    assert res_ready["status"] == "ready"
+    assert res_ready["reason"] is None
+    assert res_ready["negotiated_profile"] == "mac-desktop-control-v1"
+
+    # Negative: status="ready" with a non-null reason fails closed.
+    with pytest.raises(attach.AttachAssertionError) as bad_ready:
+        matrix.assert_preseeded_computer_use_handshake(
+            cu_status={**cu_ready, "reason": "unexpected"},
+            state_record=state_ok,
+            expected_shell_pid=54321,
+            require_desktop_control_snapshot=True,
+        )
+    assert bad_ready.value.reason == "cu_preseeded_ready_unexpected_reason"
+
     # Negative: shell_not_running / state_unverified / needs_runtime must fail.
     for bad_status, bad_reason in (
         ("unavailable", "shell_not_running"),
@@ -199,7 +227,7 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
                 expected_shell_pid=54321,
                 require_desktop_control_snapshot=True,
             )
-        assert bad_exc.value.reason == "cu_preseeded_not_needs_permission"
+        assert bad_exc.value.reason == "cu_preseeded_status_unexpected"
 
     # Negative: mismatched shell_pid fails closed.
     with pytest.raises(attach.AttachAssertionError) as pid_exc:
@@ -324,6 +352,32 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
     )
     assert pre_summary["markers_missing"] == []
     assert pre_summary["desktop_managed_property_marker_seen_in_sampled_chunks"] is False
+
+    # Oversized bundle chunks (e.g. > 2 MiB Vite chunks) must sample without raising local_http_response_too_large.
+    big_chunk = (
+        b'const x="data-version-trigger data-version-chip data-update-panel /api/upgrade confirm_interrupt";'
+        + (b" " * (3 * 1024 * 1024))
+    )
+    big_pages = {
+        "/": (200, "text/html", b'<html><script type="module" src="/assets/index-big.js"></script></html>'),
+        "/assets/index-big.js": (200, "application/javascript", big_chunk),
+    }
+
+    def capped_fetch(path: str, *, max_bytes: int = 2 * 1024 * 1024, truncate_at_max: bool = False):
+        status, ct, body = big_pages.get(path, (404, "", b""))
+        if len(body) > max_bytes:
+            if not truncate_at_max:
+                raise attach.AttachAssertionError("local_http_response_too_large")
+            return status, ct, body[:max_bytes], True
+        return status, ct, body, False
+
+    big_summary = matrix.inspect_served_ui_badge_bundle(
+        version_payload={"current": "3.2.15rc5", "managed_by": None},
+        expected_version="3.2.15rc5",
+        fetcher=lambda p: capped_fetch(p, max_bytes=1024 * 1024, truncate_at_max=True),
+    )
+    assert big_summary["markers_missing"] == []
+    assert big_summary["truncated_chunk_count"] == 1
 
     # Desktop-managed service must fail standalone badge assertion.
     with pytest.raises(attach.AttachAssertionError) as mgd_exc:

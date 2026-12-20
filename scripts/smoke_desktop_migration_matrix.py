@@ -44,6 +44,7 @@ APPROVED_MACOS_SNAPSHOT_PROFILES: dict[str, str] = {
     "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": "legacy",
 }
 EXPECTED_NEEDED_PERMISSION_REASONS = frozenset({"accessibility", "screen_recording"})
+PRESEEDED_SETTLED_STATUSES = frozenset({"needs_permission", "ready"})
 
 # Exact mapping from `ui/src/components/settings/DesktopControlSettingRow.tsx`.
 DESKTOP_CONTROL_AVAILABILITY_KEYS: dict[str, str] = {
@@ -102,6 +103,37 @@ def local_http_get(path: str, *, timeout: float = 10.0, max_bytes: int = 2 * 102
         return resp.status, content_type, body
     except (OSError, HTTPException):
         return 0, "", b""
+    finally:
+        conn.close()
+
+
+def local_http_get_sample(
+    path: str,
+    *,
+    timeout: float = 10.0,
+    max_bytes: int = 8 * 1024 * 1024,
+    chunk_size: int = 65536,
+) -> tuple[int, str, bytes, bool]:
+    """Stream up to `max_bytes` from loopback 127.0.0.1:5123 without failing on oversized assets."""
+    conn = HTTPConnection("127.0.0.1", base.PORT, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Host": f"127.0.0.1:{base.PORT}", "Connection": "close"})
+        resp = conn.getresponse()
+        content_type = resp.getheader("Content-Type", "")
+        chunks: list[bytes] = []
+        collected = 0
+        truncated = False
+        while collected < max_bytes:
+            piece = resp.read(min(chunk_size, max_bytes - collected))
+            if not piece:
+                break
+            chunks.append(piece)
+            collected += len(piece)
+        if collected >= max_bytes and resp.read(1):
+            truncated = True
+        return resp.status, content_type, b"".join(chunks), truncated
+    except (OSError, HTTPException):
+        return 0, "", b"", False
     finally:
         conn.close()
 
@@ -263,28 +295,42 @@ def assert_preseeded_computer_use_handshake(
     expected_shell_pid: int,
     require_desktop_control_snapshot: bool,
 ) -> dict[str, Any]:
-    """Assert pre-seeded `computer-use.json` reaches `needs_permission` with verified shell PID and snapshot."""
+    """Assert pre-seeded `computer-use.json` reaches `needs_permission` or `ready` with verified PID & snapshot.
+
+    Hosted macOS runners may have Accessibility and Screen Recording pre-granted, allowing
+    the handshake to advance all the way to `ready` (`reason: null`) rather than stopping at
+    `needs_permission`; both prove full Desktop<->Runtime capability negotiation, while
+    `shell_not_running`, `state_unverified`, `needs_runtime`, and `unsupported` still fail closed.
+    """
     tool_snapshot = state_record.get("tool_snapshot") if isinstance(state_record, dict) else None
     snapshot_sha256 = tool_snapshot.get("sha256") if isinstance(tool_snapshot, dict) else None
     negotiated_profile = (
         APPROVED_MACOS_SNAPSHOT_PROFILES.get(snapshot_sha256) if isinstance(snapshot_sha256, str) else None
     )
+    observed_status = cu_status.get("status") if isinstance(cu_status, dict) else None
     summary = {
         "supported": cu_status.get("supported") if isinstance(cu_status, dict) else None,
-        "status": cu_status.get("status") if isinstance(cu_status, dict) else None,
+        "status": observed_status,
         "reason": cu_status.get("reason") if isinstance(cu_status, dict) else None,
         "enabled": cu_status.get("enabled") if isinstance(cu_status, dict) else None,
         "host_platform": cu_status.get("host_platform") if isinstance(cu_status, dict) else None,
         "state_shell_pid_matches": isinstance(state_record, dict) and state_record.get("shell_pid") == expected_shell_pid,
         "tool_snapshot_sha256": snapshot_sha256 if isinstance(snapshot_sha256, str) else None,
         "negotiated_profile": negotiated_profile,
+        "runner_grants_note": (
+            "hosted_runner_pregranted_reached_ready"
+            if observed_status == "ready"
+            else "hosted_runner_awaiting_tcc_permission"
+        ),
     }
     if not isinstance(cu_status, dict) or cu_status.get("supported") is not True:
         raise base.AttachAssertionError("cu_preseeded_not_supported", summary)
-    if cu_status.get("status") != "needs_permission":
-        raise base.AttachAssertionError("cu_preseeded_not_needs_permission", summary)
-    if cu_status.get("reason") not in EXPECTED_NEEDED_PERMISSION_REASONS:
+    if observed_status not in PRESEEDED_SETTLED_STATUSES:
+        raise base.AttachAssertionError("cu_preseeded_status_unexpected", summary)
+    if observed_status == "needs_permission" and cu_status.get("reason") not in EXPECTED_NEEDED_PERMISSION_REASONS:
         raise base.AttachAssertionError("cu_preseeded_unexpected_reason", summary)
+    if observed_status == "ready" and cu_status.get("reason") is not None:
+        raise base.AttachAssertionError("cu_preseeded_ready_unexpected_reason", summary)
     if cu_status.get("enabled") is not True:
         raise base.AttachAssertionError("cu_preseeded_not_enabled", summary)
     if cu_status.get("host_platform") != "macos":
@@ -299,16 +345,22 @@ def assert_preseeded_computer_use_handshake(
     return summary
 
 
+def _unpack_sample_fetch(result: tuple[Any, ...]) -> tuple[int, str, bytes, bool]:
+    if len(result) == 4:
+        return int(result[0]), str(result[1]), bytes(result[2]), bool(result[3])
+    return int(result[0]), str(result[1]), bytes(result[2]), False
+
+
 def inspect_served_ui_badge_bundle(
     *,
     version_payload: dict[str, Any],
     expected_version: str,
     fetcher=None,
     max_chunks: int = 160,
-    max_total_bytes: int = 25 * 1024 * 1024,
+    max_total_bytes: int = 32 * 1024 * 1024,
 ) -> dict[str, Any]:
-    """Assert standalone `/api/version` ownership and inspect the served JS bundle for badge markers."""
-    fetch = fetcher or local_http_get
+    """Assert standalone `/api/version` ownership and sample served JS chunks for badge markers."""
+    fetch = fetcher or local_http_get_sample
     if (
         not isinstance(version_payload, dict)
         or version_payload.get("current") != expected_version
@@ -323,7 +375,7 @@ def inspect_served_ui_badge_bundle(
             },
         )
 
-    index_status, index_ct, index_body = fetch("/")
+    index_status, index_ct, index_body, _index_trunc = _unpack_sample_fetch(fetch("/"))
     if index_status != 200 or "text/html" not in index_ct.lower():
         raise base.AttachAssertionError("version_badge_index_unavailable", {"index_status": index_status})
     index_text = index_body.decode("utf-8", errors="replace")
@@ -343,6 +395,7 @@ def inspect_served_ui_badge_bundle(
         return (len(PRIORITY_CHUNK_HINTS), path)
 
     fetched_count = 0
+    truncated_chunk_count = 0
     total_bytes = 0
     found_markers: set[str] = set()
     pr5885_present = False
@@ -351,8 +404,10 @@ def inspect_served_ui_badge_bundle(
     while queue and fetched_count < max_chunks and total_bytes < max_total_bytes:
         queue.sort(key=_chunk_priority)
         asset_path = queue.pop(0)
-        status, _ct, body = fetch(asset_path)
+        status, _ct, body, was_truncated = _unpack_sample_fetch(fetch(asset_path))
         fetched_count += 1
+        if was_truncated:
+            truncated_chunk_count += 1
         if status != 200 or not body:
             continue
         total_bytes += len(body)
@@ -375,6 +430,7 @@ def inspect_served_ui_badge_bundle(
         "service_version": version_payload.get("current"),
         "service_managed_by": version_payload.get("managed_by"),
         "chunks_inspected": fetched_count,
+        "truncated_chunk_count": truncated_chunk_count,
         "markers_found": sorted(found_markers),
         "markers_missing": missing_markers,
         "desktop_managed_property_marker_seen_in_sampled_chunks": pr5885_present,
@@ -860,7 +916,8 @@ def _run_attach_and_cu_case(
             intel_smoke.wait_for(
                 lambda: (
                     (app_proc.poll() is not None)
-                    or intel_smoke.local_json("/api/desktop/computer-use/status").get("status") == "needs_permission"
+                    or intel_smoke.local_json("/api/desktop/computer-use/status").get("status")
+                    in PRESEEDED_SETTLED_STATUSES
                 ),
                 30,
             )
@@ -901,7 +958,7 @@ def _run_attach_and_cu_case(
         bootstrap_lines = case_d.format_bootstrap_lines(bootstrap_text)
         fd_summary = preseeded_full_desktop
         fd_note = (
-            f"full-desktop switch: reason={fd_summary['reason']} "
+            f"full-desktop switch: available={fd_summary['available']}, reason={fd_summary['reason']} "
             f"(en={fd_summary['ui_text_en']!r}, zh={fd_summary['ui_text_zh']!r})"
         )
         badge_note = ""
@@ -911,10 +968,15 @@ def _run_attach_and_cu_case(
                 f"; version badge standalone (managed_by=null, sampled_chunks_property_marker={marker_seen}, "
                 "UI click not automatable on hosted runner)"
             )
+        cu_phase2_state = (
+            f"ready (hosted runner pre-granted)"
+            if preseeded_cu["status"] == "ready"
+            else f"{preseeded_cu['status']}/{preseeded_cu['reason']}"
+        )
         verdict = (
             f"Desktop ({desktop_bundle.tag}) fast-attached to CLI ({cli_bundle.tag}) with PIDs/home/LaunchAgents intact; "
             f"cold CU lock-held=off/never_enabled (schema={cold_cu['capabilities_computer_use_schema']}); "
-            f"pre-seeded CU handshake=needs_permission/{preseeded_cu['reason']} "
+            f"pre-seeded CU handshake={cu_phase2_state} "
             f"(profile={preseeded_cu['negotiated_profile']}, shell_pid matched); {fd_note}{badge_note}."
         )
         return {
@@ -1271,7 +1333,8 @@ def render_matrix_markdown(tag: str, peer_tag: str | None, records: list[dict[st
                 en = str(fd.get("ui_text_en") or "none").replace("|", "/")
                 zh = str(fd.get("ui_text_zh") or "none").replace("|", "/")
                 switch_rows.append(
-                    f"| {rec['id']} ({phase_label}) | {pair} | {fd.get('http_status')} | {fd.get('reason') or 'none'} | {en} | {zh} |"
+                    f"| {rec['id']} ({phase_label}) | {pair} | {fd.get('http_status')} "
+                    f"| {fd.get('available')} | {fd.get('reason') or 'none'} | {en} | {zh} |"
                 )
     if switch_rows:
         lines.extend(
@@ -1279,8 +1342,8 @@ def render_matrix_markdown(tag: str, peer_tag: str | None, records: list[dict[st
                 "",
                 "### Whole-desktop switch UI copy (`GET /api/settings/computer-use/full-desktop`)",
                 "",
-                "| Case | Desktop -> CLI | HTTP | Reason | UI text (en) | UI text (zh) |",
-                "| --- | --- | ---: | --- | --- | --- |",
+                "| Case | Desktop -> CLI | HTTP | Available | Reason | UI text (en) | UI text (zh) |",
+                "| --- | --- | ---: | --- | --- | --- | --- |",
                 *switch_rows,
             ]
         )
