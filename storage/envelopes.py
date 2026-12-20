@@ -77,11 +77,13 @@ def visible_target(mask, sid, mid, author, kind, seq):
     return author == 'agent' and kind in TRANSCRIPT_TYPES and (not mask or mask.message(sid, mid, seq))
 
 
-def is_open(conn: Connection, sid: str, mid: str) -> bool:
-    """For answer admission after verifying the target's chat and branch visibility."""
-    return bool(conn.exec_driver_sql(
-        f'SELECT 1 FROM session_envelopes WHERE message_id=? AND session_id=? AND {_OPEN}', (mid, sid),
-    ).first())
+def answer_target(conn: Connection, sid: str, mid: str) -> tuple[str | None, bool]:
+    """Read a visible target's subject independently of its stale-reply exception."""
+    row = conn.exec_driver_sql(
+        f'SELECT subject, {_OPEN} AS is_open FROM session_envelopes WHERE message_id=? AND session_id=?',
+        (mid, sid),
+    ).first()
+    return (row.subject, bool(row.is_open)) if row else (None, False)
 
 
 def _rows(conn, mask, chat, limit, sid=None):

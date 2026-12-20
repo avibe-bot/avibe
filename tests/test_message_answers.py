@@ -579,7 +579,7 @@ def test_legacy_unmatched_quick_reply_keeps_original_dispatch_response(answer_ro
     assert target is None or "quick_reply_chosen" not in target["content"]
 
 
-@pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'off'])
+@pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'off', 'envelope_text', 'envelope_tap'])
 def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route, kind):
     """A forged prefix, replay lookup or mixed queue batch must not misattribute the answer."""
     from datetime import datetime
@@ -588,19 +588,24 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
 
     from core.handlers.message_handler import MessageHandler
     from modules.im import MessageContext
-    from storage import message_deliveries as deliveries, session_digest
+    from storage import message_deliveries as deliveries, session_digest, session_envelopes
     from storage.models import messages
 
     r = answer_route
     mid = r['question']['id']
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': kind != 'off'})
-        body = '\n \t\u200e\n' + '\u200e' * 80 + '"hello"\x01\u202e\nnot the first line'
+        body = '\n \t\u200e\n' + '\u200e' * 80 + '"继续吗？"\x01\u202e\nnot the first line'
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text=body))
+        if kind.startswith('envelope_'):
+            session_envelopes.record(
+                conn, session_id=r['session'], message_id=mid, created_at=r['question']['created_at'],
+                envelope={'subject': '"Q"\x01\u202e' + '长' * 90},
+            )
     metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'}}
-    if kind in ('tap', 'legacy'):
+    if kind in ('tap', 'legacy', 'envelope_tap'):
         metadata['quick_reply_for'] = mid
-    response = r['post'](free=kind in ('text', 'off'), legacy=kind in ('legacy', 'ordinary'), metadata=metadata)
+    response = r['post'](free=kind in ('text', 'off', 'envelope_text'), legacy=kind in ('legacy', 'ordinary'), metadata=metadata)
     assert response.status_code in (201, 202)
     with r['engine'].begin() as conn:
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text='later edit'))
@@ -617,9 +622,24 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
     handler = SimpleNamespace(_input_user_name=AsyncMock(return_value='Alex'))
     prepared = asyncio.run(MessageHandler.prepare_input_metadata(handler, context, human=True))
     lines = prepared.render('yes', SimpleNamespace()).splitlines()
-    stamp = datetime.fromisoformat(r['question']['created_at'].replace('Z', '+00:00')).astimezone().strftime('%H:%M')
-    assert [line for line in lines if line.startswith('[Answers:')] == [f'''[Answers: your message of {stamp}: "'hello'"]''']
+    local = datetime.fromisoformat(r['question']['created_at'].replace('Z', '+00:00')).astimezone()
+    stamp = f'{local:%m-%d %H:%M}'
+    if kind.startswith('envelope_'):
+        subject = "'Q'" + '长' * 77
+        assert stored['_answer_reference'] == {'time': stamp, 'subject': subject}
+        expected = f'[Answers: your message of {stamp}, "{subject}"]'
+    else:
+        expected = f'''[Answers: your message of {stamp}: "'继续吗？'"]'''
+    assert [line for line in lines if line.startswith('[Answers:')] == [expected]
     assert lines[-1] == 'yes'
+
+
+def test_queued_answer_keeps_its_time_only_reference():
+    """A delivery frozen before dates were added must not lose its answer line on upgrade."""
+    from core.agent_input import input_answer
+
+    frozen = {'time': '21:14', 'first_line': 'Continue?'}
+    assert input_answer({'answers_message': 'm1', '_answer_reference': frozen}) == frozen
 
 
 def test_ordinary_composer_send_advances_draft(answer_route):

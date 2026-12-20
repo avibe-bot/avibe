@@ -54,6 +54,8 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         stamp = conn.exec_driver_sql("SELECT answered_at FROM session_envelopes WHERE message_id='old'").scalar_one()
         assert stamp
         event.listen(conn, 'before_cursor_execute', plan)
+        assert envelopes.answer_target(conn, 'child', 'old') == ('old', True)
+        assert any('SEARCH session_envelopes' in line and '(message_id=?)' in line for line in plans), plans
         result = envelopes.open_rows(conn, OWNER)
         read, old = result['rows']
         assert read['expects'] == 'read' and read['answered_at'] is None and read['revision'] == revision([])
