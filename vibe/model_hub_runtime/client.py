@@ -100,6 +100,11 @@ _BUFFERED_RESPONSE_MAX_BYTES: Mapping[str, int] = {
 RESPONSE_TOO_LARGE = "response_too_large"
 # Only a complete registry can be negative evidence; an oversized one is unknown.
 _REGISTERED_MODEL_LIST_MAX_BYTES = 4 * 1024 * 1024
+# Startup-only grace window for CLIProxyAPI's async route registration after
+# reporting ready. Bounded from EngineConnection.ready_at so steady-state
+# misses never wait or retry.
+MODEL_HUB_STARTUP_ROUTE_GRACE_SECONDS = 5.0
+_STARTUP_ROUTE_POLL_INTERVAL_SECONDS = 0.05
 _ERROR_OBSERVATION_BYTES = 256 * 1024
 # Projecting a response body that has already arrived is local work. It has
 # its own budget so the client's connection budget never limits it.
@@ -441,6 +446,7 @@ class EngineConnection:
     base_url: str
     management_key: str = field(repr=False)
     gateway_token: str = field(repr=False)
+    ready_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -474,6 +480,7 @@ class EngineInvokeHandle:
         self._close_lock = asyncio.Lock()
         self._stream_closed = False
         self.engine_release: str | None = None
+        self.engine_disowned = False
         self._withdrawn = False
         self.probe_display: Callable[[], Awaitable[ProbeText]] | None = None
 
@@ -672,6 +679,7 @@ class EngineClient:
         request_headers: Mapping[str, str] | None = None,
         on_transport_done: Callable[[], None] | None = None,
         on_request_sent: Callable[[], None] | None = None,
+        prepare_startup_retry: Callable[[], Callable[[], None] | None] | None = None,
         probe_secrets: tuple[str, ...] | None = None,
         silence_bound_s: float | None = None,
     ) -> EngineInvokeHandle:
@@ -773,8 +781,17 @@ class EngineClient:
         # it is complete, so it has none.
         # A body can carry megabytes of images: encoded off the controller loop.
         encoded = await run_owned_in_thread(lambda: json.dumps(body).encode("utf-8"))
+        active_request_sent = on_request_sent
+
+        def consume_request_sent() -> None:
+            nonlocal active_request_sent
+            callback = active_request_sent
+            if callback is not None:
+                active_request_sent = None
+                callback()
+
         trace_configs: list[aiohttp.TraceConfig] = []
-        if on_request_sent is not None:
+        if on_request_sent is not None or prepare_startup_retry is not None:
             # CPA resolves the route as soon as it reads the body, while a
             # config write only applies after its 150ms reload debounce, so a
             # body written to the loopback socket precedes any route removal.
@@ -783,7 +800,7 @@ class EngineClient:
             trace = aiohttp.TraceConfig()
 
             async def request_sent(*_args: Any) -> None:
-                on_request_sent()
+                consume_request_sent()
 
             trace.on_request_chunk_sent.append(request_sent)
             trace_configs.append(trace)
@@ -878,19 +895,22 @@ class EngineClient:
             ))
 
         try:
-            request = session.post(
-                self._url(endpoint),
-                data=encoded,
-                headers=headers,
-                allow_redirects=False,
-            )
-            if first_response_bound is None:
-                response = await request
-            else:
-                remaining = max(0.001, (prelude_deadline or time.monotonic()) - time.monotonic())
-                response = await _await_engine_io(request, timeout=remaining)
-            response_correlation_ids = sanitize_response_correlation_ids(response.headers)
-            if response.status >= 300:
+            startup_retried = False
+            while True:
+                request = session.post(
+                    self._url(endpoint),
+                    data=encoded,
+                    headers=headers,
+                    allow_redirects=False,
+                )
+                if first_response_bound is None:
+                    response = await request
+                else:
+                    remaining = max(0.001, (prelude_deadline or time.monotonic()) - time.monotonic())
+                    response = await _await_engine_io(request, timeout=remaining)
+                response_correlation_ids = sanitize_response_correlation_ids(response.headers)
+                if response.status < 300:
+                    break
                 response_received_at = datetime.now(timezone.utc)
                 retry_after = _allowed_engine_header(response.headers, "Retry-After")
                 retry_after_ms = _retry_after_ms_value(response.headers)
@@ -903,7 +923,7 @@ class EngineClient:
                 error_body = prelude = _StreamPrelude()
                 display_spool = None
                 try:
-                    await asyncio.wait_for(
+                    await _await_engine_io(
                         _read_response_into(response.content, error_body, max_bytes=bound),
                         timeout=self.timeout,
                     )
@@ -937,18 +957,57 @@ class EngineClient:
                 )
                 if registration_error is not None:
                     model_miss = registration_error == "model_unavailable"
+                    status = response.status
+                    startup_disowned = False
+                    if model_miss and not startup_retried:
+                        startup_deadline = self._startup_route_deadline(prelude_deadline)
+                        if startup_deadline is not None:
+                            consume_request_sent()
+                            response.close()
+                            response = None
+                            prelude.close()
+                            prelude = None
+                            wait_result = await self._wait_for_startup_route(
+                                session,
+                                routed_model,
+                                deadline=startup_deadline,
+                            )
+                            startup_disowned = wait_result == "disowned"
+                            if wait_result == "registered" and time.monotonic() < startup_deadline:
+                                retry_request_sent = (
+                                    prepare_startup_retry() if prepare_startup_retry is not None else None
+                                )
+                                if prepare_startup_retry is None or retry_request_sent is not None:
+                                    active_request_sent = retry_request_sent
+                                    startup_retried = True
+                                    retry_after = None
+                                    quota_reset_advice = None
+                                    retry_after_ms = None
+                                    response_received_at = None
+                                    response_correlation_ids = ()
+                                    claude_rate_limit_headers = ()
+                                    logger.info(
+                                        "Model Hub engine startup route registered for source=%s model=%s; retrying once",
+                                        source.source_id,
+                                        model_id,
+                                    )
+                                    continue
                     outcome = _outcome(
                         kind=RawOutcomeKind.HTTP_ERROR if model_miss else RawOutcomeKind.NETWORK_ERROR,
                         source=source,
                         model_id=model_id,
-                        http_status=response.status,
+                        http_status=status,
                         error_code=None if model_miss else "engine_down",
                         message="engine has not registered the routed model",
                         local_model_unregistered=model_miss,
                     )
-                    response.close()
+                    if response is not None:
+                        response.close()
                     await session.close()
-                    return ended(outcome)
+                    handle = ended(outcome)
+                    if startup_disowned:
+                        handle.engine_disowned = True
+                    return handle
                 if response.status == 401 and await self._engine_refuses_gateway_key(session):
                     # The engine itself refused Avibe's key, so no upstream judged
                     # the Source's credential and nothing was sent past the engine.
@@ -1196,6 +1255,7 @@ class EngineClient:
                         response.close()
                     await session.close()
             finally:
+                consume_request_sent()
                 if not transport_transferred and on_transport_done is not None:
                     on_transport_done()
 
@@ -1307,6 +1367,65 @@ class EngineClient:
                 "engine API is unavailable", error_type=type(exc).__name__,
                 os_errno=local_os_errno(exc),
             ) from None
+
+    def _startup_route_deadline(self, prelude_deadline: float | None) -> float | None:
+        ready_at = self.connection.ready_at
+        if ready_at is None:
+            return None
+        deadline = ready_at + MODEL_HUB_STARTUP_ROUTE_GRACE_SECONDS
+        if prelude_deadline is not None:
+            deadline = min(deadline, prelude_deadline)
+        return deadline if time.monotonic() < deadline else None
+
+    async def _wait_for_startup_route(
+        self,
+        session: aiohttp.ClientSession,
+        routed_model: str,
+        *,
+        deadline: float,
+    ) -> Literal["registered", "not_registered", "disowned"]:
+        """Poll ``/v1/models`` until ``routed_model`` registers, disowns, or ``deadline`` expires."""
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "not_registered"
+            request_timeout = max(0.001, min(self.timeout, 1.0, remaining))
+            try:
+                async with session.get(
+                    self._url("/v1/models"),
+                    headers={"Authorization": f"Bearer {self.connection.gateway_token}"},
+                    timeout=aiohttp.ClientTimeout(total=request_timeout),
+                    allow_redirects=False,
+                ) as witness:
+                    if witness.status in {401, 403, 404}:
+                        return "disowned"
+                    if witness.status == 200 and "Content-Range" not in witness.headers:
+                        read_remaining = deadline - time.monotonic()
+                        if read_remaining <= 0:
+                            return "not_registered"
+                        raw = await _await_engine_io(
+                            _read_bounded_bytes(
+                                witness.content,
+                                max_bytes=_REGISTERED_MODEL_LIST_MAX_BYTES,
+                            ),
+                            timeout=min(request_timeout, read_remaining),
+                        )
+                        if await _await_model_list_contains(
+                            raw,
+                            routed_model,
+                            deadline=deadline,
+                        ):
+                            return "registered"
+            except aiohttp.ClientConnectorError as exc:
+                if local_os_errno(exc) == errno.ECONNREFUSED:
+                    return "disowned"
+            except (asyncio.TimeoutError, aiohttp.ClientError, _ResponseTooLarge, OSError):
+                pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "not_registered"
+            await asyncio.sleep(min(_STARTUP_ROUTE_POLL_INTERVAL_SECONDS, remaining))
 
     async def _engine_refuses_gateway_key(self, session: aiohttp.ClientSession) -> bool:
         """Whether the engine itself refuses Avibe's gateway key (#2755).
@@ -1899,6 +2018,73 @@ def _set_sync_response_timeout(source: BinaryIO, timeout: float) -> None:
     response_socket = getattr(raw, "_sock", None)
     if response_socket is not None:
         response_socket.settimeout(max(timeout, 0.001))
+
+
+def _model_list_contains(raw: bytes, routed_model: str, deadline: float) -> bool:
+    try:
+        payload = _project_before_deadline(io.BytesIO(raw), _load_json_object, deadline=deadline)
+    except (
+        asyncio.TimeoutError,
+        ijson.JSONError,
+        UnicodeDecodeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+        OSError,
+    ):
+        return False
+    entries = payload.get("data")
+    if payload.get("object") != "list" or not isinstance(entries, list):
+        return False
+    for row in entries:
+        if time.monotonic() >= deadline:
+            return False
+        if isinstance(row, dict) and row.get("id") == routed_model:
+            return time.monotonic() < deadline
+    return False
+
+
+async def _await_model_list_contains(
+    raw: bytes,
+    routed_model: str,
+    *,
+    deadline: float,
+) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    task = asyncio.create_task(
+        asyncio.to_thread(_model_list_contains, raw, routed_model, deadline)
+    )
+
+    def _consume_result(done_task: asyncio.Task[bool]) -> None:
+        if not done_task.cancelled():
+            done_task.exception()
+
+    try:
+        done, _ = await asyncio.wait({task}, timeout=remaining)
+        if not done:
+            task.cancel()
+            task.add_done_callback(_consume_result)
+            return False
+        return task.result()
+    except BaseException:
+        task.cancel()
+        task.add_done_callback(_consume_result)
+        raise
+
+
+async def _read_bounded_bytes(
+    content: aiohttp.StreamReader,
+    *,
+    max_bytes: int,
+) -> bytes:
+    buf = bytearray()
+    while chunk := await content.read(_STREAM_CHUNK_BYTES):
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise _ResponseTooLarge
+    return bytes(buf)
 
 
 def _load_json_object(reader: BinaryIO) -> dict[str, Any]:

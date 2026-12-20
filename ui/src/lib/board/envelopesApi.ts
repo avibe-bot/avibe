@@ -90,6 +90,34 @@ export type ReopenEnvelopeResult =
   | { ok: true }
   | { ok: false; reason: 'author_closed' };
 
+export interface LocalEnvelopeMutation {
+  messageId: string;
+  action: 'dismiss' | 'reopen';
+}
+
+type LocalEnvelopeMutationListener = (event: LocalEnvelopeMutation) => void;
+
+const localEnvelopeMutationListeners = new Set<LocalEnvelopeMutationListener>();
+
+function notifyLocalEnvelopeMutation(event: LocalEnvelopeMutation): void {
+  for (const listener of [...localEnvelopeMutationListeners]) {
+    listener(event);
+  }
+}
+
+/**
+ * Subscribe to server-confirmed local envelope dismiss/reopen mutations in this tab so
+ * `useBoard` and `useArmedReply` refresh immediately without waiting for SSE.
+ */
+export function subscribeLocalEnvelopeMutation(
+  listener: LocalEnvelopeMutationListener,
+): () => void {
+  localEnvelopeMutationListeners.add(listener);
+  return () => {
+    localEnvelopeMutationListeners.delete(listener);
+  };
+}
+
 export const envelopesApi = {
   /**
    * Read open envelopes. Treats HTTP 404, HTTP 403, or `{ enabled: false }` as feature off;
@@ -131,6 +159,7 @@ export const envelopesApi = {
       const payload = (await response.json().catch(() => null)) as RawObject | null;
       throw new EnvelopesApiError(extractErrorCode(payload, response.status), response.status);
     }
+    notifyLocalEnvelopeMutation({ messageId, action: 'dismiss' });
   },
 
   reopen: async (messageId: string): Promise<ReopenEnvelopeResult> => {
@@ -142,6 +171,7 @@ export const envelopesApi = {
     if (response.status === 409) {
       const code = extractErrorCode(payload, response.status);
       if (code === 'author_closed') {
+        notifyLocalEnvelopeMutation({ messageId, action: 'dismiss' });
         return { ok: false, reason: 'author_closed' };
       }
       throw new EnvelopesApiError(code, response.status);
@@ -149,6 +179,7 @@ export const envelopesApi = {
     if (!response.ok) {
       throw new EnvelopesApiError(extractErrorCode(payload, response.status), response.status);
     }
+    notifyLocalEnvelopeMutation({ messageId, action: 'reopen' });
     return { ok: true };
   },
 };

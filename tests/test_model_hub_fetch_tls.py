@@ -90,7 +90,8 @@ def test_tls_sni_and_http2_preserve_original_host(request, native):
     # Only this fixture may create a loopback CheckedTarget.
     target = CheckedTarget(address, ("127.0.0.1",))
     headers = transport.request_headers(degraded=not native, locale="en", previous_origin=None, target=target)
-    result = (transport.curl_hop if native else transport.httpx_hop)(target, headers, transport.TransferBudget(), 4, lambda: None)
+    # Allow the full 5 s connect/TLS budget plus time for the HTTP/2 exchange.
+    result = (transport.curl_hop if native else transport.httpx_hop)(target, headers, transport.TransferBudget(), 10, lambda: None)
     assert result.body == b"HTTP/2 pinned document"
     assert sni == ["public.example"]
     assert requests[0][b":authority"] == f"public.example:{port}".encode()

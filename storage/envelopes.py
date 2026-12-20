@@ -178,39 +178,39 @@ def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, co
         return {sid: rows for sid, (rows, _) in pages.items()}
 
 
-def change(conn: Connection, context: AuthorizationContext, mid: str, *, reopen: bool, check_target) -> str:
-    """Recheck the same permission as sending under the same writer lock as the change."""
+def change(conn: Connection, context: AuthorizationContext, mid: str, *, reopen: bool, check_target) -> tuple[str, str | None]:
+    """Recheck send permission under the writer lock. Return a Session to notify only for a real change."""
     context = require_instance_role(context, 'member')
     reserve_write_lock(conn)
     with context_visibility.scope(conn) as mask:
         if not session_digest.enabled(conn):
-            return 'not_found'
+            return 'not_found', None
         row = conn.exec_driver_sql('''
             SELECT e.session_id, e.closed_by, e.subject_key, m.author, m.type, m.context_seq
             FROM session_envelopes e JOIN messages m ON m.id=e.message_id AND m.session_id=e.session_id
             WHERE e.message_id=?
         ''', (mid,)).first()
         if not row:
-            return 'not_found'
+            return 'not_found', None
         sid = row.session_id
         chat = inbox_questions._chat(conn, context, sid)
         if (not chat or session_is_runtime_owned(session_id=sid, visibility=chat.visibility)
                 or not visible_target(mask, sid, mid, row.author, row.type, row.context_seq)
                 or not project_access_service.can_chat_session(conn, context, sid, bot_conversation=True)):
-            return 'not_found'
+            return 'not_found', None
         check_target(conn, sid)
         if reopen:
             if row.closed_by != 'owner' or conn.exec_driver_sql(
                 f'SELECT 1 FROM session_envelopes WHERE session_id=? AND {_OPEN} AND subject_key=? LIMIT 1',
                 (sid, row.subject_key),
             ).first():
-                return 'author_closed'
-            conn.exec_driver_sql('''
+                return 'author_closed', None
+            updated = conn.exec_driver_sql('''
                 UPDATE session_envelopes SET closed_at=NULL, closed_by=NULL, closed_by_message_id=NULL WHERE message_id=?
             ''', (mid,))
         else:
             now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-            conn.exec_driver_sql(f'''
+            updated = conn.exec_driver_sql(f'''
                 UPDATE session_envelopes SET closed_at=?, closed_by='owner' WHERE message_id=? AND {_OPEN}
             ''', (now, mid))
-        return 'ok'
+        return 'ok', sid if updated.rowcount else None

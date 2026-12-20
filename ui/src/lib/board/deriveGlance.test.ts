@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { BoardBot, BoardSession } from './boardFeed';
+import { OTHER_SESSIONS_LANE_KEY, type BoardBot, type BoardSession } from './boardFeed';
 import { deriveGlance } from './deriveGlance';
 import type { EnvelopeRow } from './types';
 
@@ -10,7 +10,7 @@ function bot(handle: string, name: string, sentence: string | null = null): Boar
 
 function session(
   session_id: string,
-  lane_bot_handle: string,
+  lane_bot_handle: string | null,
   state: BoardSession['state'],
   overrides: Partial<BoardSession> = {},
 ): BoardSession {
@@ -31,7 +31,7 @@ function session(
 
 function ask(
   message_id: string,
-  lane_bot_handle: string,
+  lane_bot_handle: string | null,
   overrides: Partial<EnvelopeRow> = {},
 ): EnvelopeRow {
   return {
@@ -189,15 +189,47 @@ describe('deriveGlance', () => {
     expect(unconfirmed.visible).toBe(true);
     expect(unconfirmed.allClear).toBe(false);
 
-    // Sessions with no Bot lane (`lane_bot_handle: null`) are omitted for now.
-    const orphanOnly = deriveGlance({
+    // Sessions with a null lane form the last lane (其他会话) and make the summary visible
+    // even when Bots have zero Sessions (or when there are zero Bots).
+    const nullLaneOnly = deriveGlance({
       bots: [bot('pm', '产品经理')],
-      sessions: [
-        { ...session('s_orphan', 'pm', 'go'), lane_bot_handle: null },
-      ],
+      sessions: [session('s_null', null, 'stuck')],
       asks: [],
+      otherName: '其他会话',
     });
-    expect(orphanOnly.visible).toBe(false);
-    expect(orphanOnly.lanes[0]!.columns).toEqual([]);
+    expect(nullLaneOnly.visible).toBe(true);
+    expect(nullLaneOnly.lanes.map((l) => l.id)).toEqual(['pm', OTHER_SESSIONS_LANE_KEY]);
+    expect(nullLaneOnly.lanes[0]!.columns).toEqual([]);
+    expect(nullLaneOnly.lanes[1]!.columns).toEqual([
+      { phase: 'stuck', dots: [{ sessionId: 's_null', phase: 'stuck', hold: false, title: 's_null' }] },
+    ]);
+
+    const nullLaneNoBots = deriveGlance({
+      bots: [],
+      sessions: [session('s_null_only', null, 'go', { blocked: true })],
+      asks: [],
+      otherName: '其他会话',
+    });
+    expect(nullLaneNoBots.visible).toBe(true);
+    expect(nullLaneNoBots.lanes).toHaveLength(1);
+    expect(nullLaneNoBots.lanes[0]!.handle).toBeNull();
+    expect([...nullLaneNoBots.warmSessionIds]).toEqual(['s_null_only']);
+
+    // Null-lane ask only (zero sessions today) is also visible and routes to 其他会话's topAsks/tail.
+    const nullAskOnly = deriveGlance({
+      bots: [],
+      sessions: [],
+      asks: [
+        ask('n_1', null, { when: 'blocked', session_title: 'CLI' }),
+        ask('n_2', null, { when: 'today', session_title: 'CLI' }),
+        ask('n_3', null, { when: 'whenever', session_title: 'CLI' }),
+      ],
+      otherName: '其他会话',
+    });
+    expect(nullAskOnly.visible).toBe(true);
+    expect(nullAskOnly.allClear).toBe(false);
+    expect(nullAskOnly.openReplyCount).toBe(3);
+    expect(nullAskOnly.lanes[0]!.topAsks.map((a) => a.id)).toEqual(['n_1', 'n_2']);
+    expect(nullAskOnly.lanes[0]!.tail).toEqual({ kind: 'reply', count: 1 });
   });
 });

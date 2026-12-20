@@ -756,7 +756,11 @@ function readRadii(el: HTMLElement, r: MorphRect): [number, number, number, numb
 }
 
 function cleanEmptyStyleAttr(el: HTMLElement): void {
-  if (el.style.length === 0) el.removeAttribute('style');
+  // Synchronize lazy browser CSSOM style attributes (Chromium Blink `style_attribute_is_dirty_`)
+  // before removing `style`, otherwise empty `style=""` attributes survive at rest.
+  if (el.style.length === 0 && el.hasAttribute('style')) {
+    el.removeAttribute('style');
+  }
 }
 
 function isBoxMeasurable(r: MorphRect): boolean {
@@ -872,6 +876,17 @@ export class BoardMorphController {
     this.cancelDrag?.();
     this.cancelDrag = null;
     this.to(0, 0, true);
+  }
+
+  /**
+   * Close immediately with zero flight, zero plates, and zero inline styles (used when browser
+   * Back restores Inbox after a route navigation away from an open board).
+   */
+  closeImmediately(): void {
+    this.cancelDrag?.();
+    this.cancelDrag = null;
+    if (!this.root) return;
+    this.commitImmediately(0, true);
   }
 
   /** Animate from the current state to `target` (0 = summary, 1 = board). */
