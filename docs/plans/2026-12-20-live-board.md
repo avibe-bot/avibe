@@ -643,7 +643,10 @@ drag surface.
   phone a drag up pushes the board closed.
 - The arrow shows where a release would go: it points down, flattens to a bar
   half-way, and bends up past half.
-- There is no other open or close control.
+- There is no other open or close control on the screen. Back (the browser's,
+  Android's, the iOS edge swipe) closes the open board, as a tap on the pill
+  does: opening is the summary growing in place, not a page the reader went to,
+  so Back must not leave the Inbox while the board is open.
 
 ## 7. Opening and closing: the summary grows into the board
 
@@ -898,6 +901,4 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
 - States ruled in words and not drawn: the unfolded quiet column and its
   「收起」; a lane that is its head alone; the board in the phone's form on a
   narrow desktop; the strip with five or more Bots (sections 4.2, 4.3).
-- What Back does while the board is open (it should close the board, as the
-  pill does; not decided).
 - What the board shows a Member of someone else's workspace.
