@@ -78,7 +78,7 @@ def _answered_at(conn, mask, sid, mid):
             FROM messages INDEXED BY ix_messages_envelope_tap
             WHERE author='user' AND {_TAP} IS NOT NULL AND {_TAP}=? AND session_id=?
             ORDER BY coalesce(delivered_at,created_at) DESC LIMIT ?
-        ''', (mid, sid, _PROBE)):
+        ''', (mid, sid, _PROBE)).all():
             if kind in TRANSCRIPT_TYPES and source != 'harness' and (not mask or mask.message(sid, tap, seq)):
                 stamps.append(stamp)
                 break
