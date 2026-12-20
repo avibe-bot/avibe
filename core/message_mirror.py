@@ -1068,6 +1068,8 @@ def _write_committed_row(
             from storage.context_boundary import bump_display
 
             bump_display(conn, row["session_id"])
+            if messages_service.reset_read_on_promotion(row["type"], message_type, row["session_id"]):
+                values["read_at"] = None
         values["type"] = message_type
     if parent_native_message_id and not row["parent_native_message_id"]:
         values["parent_native_message_id"] = parent_native_message_id

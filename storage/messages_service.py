@@ -1248,13 +1248,16 @@ def append(
     parent_native_message_id: Optional[str] = None,
     delivered_at: Optional[str] = None,
     read_at: Optional[str] = None,
+    read_on_insert: bool = False,
+    context_seq: Optional[int] = None,
     include_local_error_detail: bool = False,
 ) -> dict[str, Any]:
     """Insert a new message row and return its payload.
 
     ``content`` is the rich blob (text + attachments + tool_calls); if
     ``text`` is omitted we project ``content['text']`` into
-    ``content_text`` so plain-text search keeps working.
+    ``content_text`` so plain-text search keeps working. ``read_on_insert``
+    uses the creation timestamp when no explicit read time was supplied.
     """
 
     body: dict[str, Any] = {}
@@ -1296,7 +1299,8 @@ def append(
         "created_at": now,
         "updated_at": now,
         "delivered_at": canonical_message_timestamp(delivered_at),
-        "read_at": read_at,
+        "read_at": now if read_on_insert and read_at is None else read_at,
+        "context_seq": context_seq,
     }
     from storage.context_boundary import stamp_message
 
@@ -1384,6 +1388,18 @@ def get_native_message(
     return assistant_history.present_message_authors(conn, [payload])[0]
 
 
+def reset_read_on_promotion(previous_type: str, message_type: str, session_id: str | None) -> bool:
+    """An internal step's read stamp cannot acknowledge a newly visible reply."""
+    if previous_type == message_type or previous_type in _UNREAD_TYPES:
+        return False
+    # Errors start unstamped like fresh finals, but don't contribute to badges.
+    return (
+        message_type in _UNREAD_TYPES
+        or (previous_type == "assistant" and message_type == "error")
+        or (session_id == WORKSPACE_NOTICE_SESSION_ID and message_type == NOTIFY_TYPE)
+    )
+
+
 def promote_suppressed_native_message(
     conn: Connection,
     *,
@@ -1424,9 +1440,12 @@ def promote_suppressed_native_message(
     )
     from storage.context_boundary import bump_display, stamp_message
 
-    previous = conn.scalar(select(messages.c.session_id).where(
+    previous = conn.execute(select(messages.c.session_id, messages.c.type).where(
         messages.c.platform == platform, scope_predicate, messages.c.native_message_id == native_message_id,
-    ))
+    )).first()
+    if previous is None:
+        return None
+    reset_read = reset_read_on_promotion(previous.type, message_type, session_id)
     promoted = conn.execute(
         update(messages)
         .where(messages.c.platform == platform)
@@ -1446,13 +1465,14 @@ def promote_suppressed_native_message(
             ),
             delivered_at=now,
             updated_at=now,
+            **({"read_at": None} if reset_read else {}),
         )
         .returning(messages.c.id)
     ).first()
     if not promoted:
         return None
-    if previous != session_id:
-        bump_display(conn, previous)
+    if previous.session_id != session_id:
+        bump_display(conn, previous.session_id)
     stamp_message(conn, session_id, promoted.id)
     return get_native_message(
         conn,
