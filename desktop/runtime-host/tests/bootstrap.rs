@@ -2961,6 +2961,9 @@ async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
         async fn service_lock_state(&self, _checked_home: &Path) -> LockState {
             *self.lock_state.lock().expect("lock")
         }
+        async fn verify_origin_owned_by_home(&self, _checked_home: &Path) -> bool {
+            true
+        }
         async fn probe_presence(&self) -> Presence {
             self.host.probe_origin_presence(&origin()).await
         }
@@ -3053,6 +3056,7 @@ async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
         rollback_ready_timeout: Duration::from_secs(2),
         bundled_settle_timeout: Duration::from_secs(1),
         external_verb_timeout: Duration::from_secs(2),
+        stop_settle_margin: Duration::from_secs(1),
         poll_interval: Duration::from_millis(20),
     };
     let (outcome, ready_status) = run_takeover(&ops, &store, &log, timeouts, |_| {}).await;
@@ -3170,6 +3174,9 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         async fn service_lock_state(&self, _checked_home: &Path) -> LockState {
             *self.lock_state.lock().expect("lock")
         }
+        async fn verify_origin_owned_by_home(&self, _checked_home: &Path) -> bool {
+            true
+        }
         async fn probe_presence(&self) -> Presence {
             self.host.probe_origin_presence(&origin()).await
         }
@@ -3272,6 +3279,7 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         rollback_ready_timeout: Duration::from_secs(2),
         bundled_settle_timeout: Duration::from_secs(1),
         external_verb_timeout: Duration::from_secs(2),
+        stop_settle_margin: Duration::from_secs(1),
         poll_interval: Duration::from_millis(20),
     };
     let (outcome, ready_status) = run_takeover(&ops, &store, &log, timeouts, |_| {}).await;
@@ -3346,5 +3354,38 @@ async fn startup_recovery_fence_prevents_subsequent_bootstrap_from_spawning() {
         launcher.calls(),
         0,
         "armed startup recovery fence must never spawn bundled runtime"
+    );
+}
+
+/// Negative test for S1: when a partial bundled start helper fails on home A
+/// with home A's `service.lock` FREE while an Unmanaged listener occupies the
+/// port (and another home B may be running this same Desktop build), rollback
+/// MUST NOT dispatch any stop (zero `stop` calls) and MUST fail closed as
+/// incomplete without signalling any other home or listener.
+#[tokio::test(start_paused = true)]
+async fn s1_rollback_never_dispatches_stop_when_home_lock_is_free_and_unmanaged_holds_port() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home_a = tmp.path().join("home-a");
+    std::fs::create_dir_all(&home_a).unwrap();
+
+    // Unmanaged listener occupies origin, while home_a/runtime/service.lock is absent (Free).
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let host = RuntimeHost::new(
+        FakeProbe::serving([Served::Ready(None)]),
+        launcher.clone(),
+        fast_settings(),
+    );
+
+    let stopped = host
+        .stop_bundled_for_takeover_rollback(&origin(), &home_a, Duration::from_secs(1))
+        .await;
+    assert!(
+        !stopped,
+        "rollback must fail closed (incomplete) when home lock is Free and Unmanaged occupies port"
+    );
+    assert!(
+        launcher.stops().is_empty(),
+        "rollback must NEVER dispatch stop when home A's lock is Free and origin is Unmanaged (stops={:?})",
+        launcher.stops()
     );
 }

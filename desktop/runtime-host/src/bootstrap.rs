@@ -814,24 +814,7 @@ impl RuntimeHost {
             sleep(self.settings.poll_interval.min(Duration::from_millis(50))).await;
         }
 
-        // 2. If after helper settle the checked home is ALREADY proved empty
-        //    (lock Free AND origin Absent), skip the bundle-wide stop so another
-        //    home running this same Desktop build can never be signalled.
-        let lock_path = checked_home.join("runtime").join("service.lock");
-        let lock_state = tokio::task::spawn_blocking(move || crate::migration::probe_service_lock_state(&lock_path))
-            .await
-            .unwrap_or(crate::migration::LockState::Unknown);
-        if lock_state == crate::migration::LockState::Free
-            && self.probe.presence(origin, None).await == Presence::Absent
-        {
-            let mut state = self.launched_runtime();
-            state.retain_completed_attempt_liveness();
-            state.attempt = None;
-            state.owner = None;
-            return true;
-        }
-
-        // 3. Resolve our bundled launcher + expected identity (from owner if
+        // 2. Resolve our bundled launcher + expected identity (from owner if
         //    already recorded, else by resolving the private bundle directly).
         let existing_owner = self.launched_runtime().owner.clone();
         let launcher = match existing_owner {
@@ -850,6 +833,36 @@ impl RuntimeHost {
         let Some(runtime_id) = launcher.expected_runtime_id().map(str::to_owned) else {
             return false;
         };
+
+        // 3. Probe the checked home's lock and bundled presence BEFORE
+        //    signalling anything:
+        //    - If lock is Free and origin is Absent -> home is proved empty,
+        //      skip stop completely and succeed.
+        //    - If lock is Free and origin is NOT Mine (e.g. an Unmanaged or
+        //      Foreign listener took the port), or lock is Unknown -> do NOT
+        //      dispatch any stop; fail closed so rollback stays incomplete
+        //      without touching another home or listener.
+        let lock_path = checked_home.join("runtime").join("service.lock");
+        let lock_state = tokio::task::spawn_blocking(move || crate::migration::probe_service_lock_state(&lock_path))
+            .await
+            .unwrap_or(crate::migration::LockState::Unknown);
+        let presence = self.probe.presence(origin, Some(&runtime_id)).await;
+        match (lock_state, &presence) {
+            (crate::migration::LockState::Free, Presence::Absent) => {
+                let mut state = self.launched_runtime();
+                state.retain_completed_attempt_liveness();
+                state.attempt = None;
+                state.owner = None;
+                return true;
+            }
+            (crate::migration::LockState::Free, p) if !matches!(p, Presence::Mine { .. }) => {
+                return false;
+            }
+            (crate::migration::LockState::Unknown, p) if !matches!(p, Presence::Mine { .. }) => {
+                return false;
+            }
+            _ => {}
+        }
 
         // 3. Always run identity-scoped stop on `checked_home` (even if `owner`
         //    was never recorded due to a receipt/readiness timeout!).
@@ -940,6 +953,21 @@ impl RuntimeHost {
     /// Private Runtime install root (`bot.avibe.desktop/runtime`), if any.
     pub fn private_install_root(&self) -> Option<PathBuf> {
         self.launcher.private_install_root()
+    }
+
+    /// Proves that the live TCP listener at `origin` belongs to the service
+    /// holding `avibe_home/runtime/service.lock` (failing closed on mismatch or
+    /// missing proof).
+    pub async fn verify_origin_owned_by_home(&self, avibe_home: &Path, origin: &LoopbackOrigin) -> bool {
+        let launcher = self.launcher.clone();
+        let home = avibe_home.to_path_buf();
+        let origin_owned = origin.clone();
+        tokio::task::spawn_blocking(move || match launcher.resolve() {
+            Ok(resolved) => resolved.verify_origin_owned_by_home(&home, &origin_owned),
+            Err(_) => false,
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Runs the read-only SQLite / Alembic revision pre-check via the bundled

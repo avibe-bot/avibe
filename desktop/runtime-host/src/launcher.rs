@@ -319,10 +319,18 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         CliOutcome::Unrunnable
     }
 
-    /// Stops the Runtime whose identity is `runtime_id` on an explicitly pinned
-    /// `AVIBE_HOME`, used during take-over rollback reconciliation.
+    /// Stops ONLY the Runtime of `avibe_home` whose processes match this
+    /// bundle's `runtime_id` (home-scoped `vibe stop`, never bundle-wide
+    /// `--expect-runtime-id`), used during take-over rollback reconciliation.
     fn stop_for_home(&self, runtime_id: &str, _avibe_home: &Path) -> CliOutcome {
         self.stop(runtime_id)
+    }
+
+    /// Proves that the live listener at `origin` belongs to the service
+    /// holding `avibe_home/runtime/service.lock` (binding the lock holder PID
+    /// and the port listener PID / recorded UI PID of `avibe_home` together).
+    fn verify_origin_owned_by_home(&self, _avibe_home: &Path, _origin: &LoopbackOrigin) -> bool {
+        true
     }
 
     /// Deletes the app-private backend root under every install claim.
@@ -838,15 +846,27 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         )
     }
 
-    fn stop_for_home(&self, runtime_id: &str, avibe_home: &Path) -> CliOutcome {
+    fn stop_for_home(&self, _runtime_id: &str, avibe_home: &Path) -> CliOutcome {
+        // Use home-scoped `vibe stop` (NOT `--expect-runtime-id`, which scans
+        // ALL processes of this user carrying the bundle archive SHA across
+        // every AVIBE_HOME). Because `self.command` is the private bundle
+        // carrying `AVIBE_DESKTOP_RUNTIME_ID` and running from the bundle tree,
+        // `cmd_stop()` enforces `desktop_caller_provenance()` on ONLY
+        // `avibe_home`'s service, UI, opencode, and connector — refusing with
+        // exit 3 if any process of `avibe_home` is foreign, and never touching
+        // another home running this same Desktop build.
         run_lifecycle_verb(
             &self.command,
-            &stop_arguments(runtime_id),
+            &HOME_SCOPED_STOP_ARGS,
             Some(avibe_home),
             false,
             &self.log,
-            "runtime.stop",
+            "runtime.stop_for_home",
         )
+    }
+
+    fn verify_origin_owned_by_home(&self, avibe_home: &Path, origin: &LoopbackOrigin) -> bool {
+        run_verify_origin_owned_by_home(&self.command, avibe_home, origin)
     }
 
     fn remove_backends(&self) -> CliOutcome {
@@ -1138,6 +1158,129 @@ fn run_readonly_database_revision_check(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(_) => return crate::migration::DatabaseRevisionCheck::Unavailable,
+        }
+    }
+}
+
+/// Proves that the live TCP listener on `AVIBE_VERIFY_PORT` belongs to the
+/// service holding `<AVIBE_HOME>/runtime/service.lock`:
+/// 1. Reads the authoritative lock-holder PID from `service.lock` (only when
+///    the lock is genuinely held, never a stale unlocked file) and confirms it
+///    is alive and matches `AVIBE_HOME`.
+/// 2. Inspects the live TCP listener PID(s) on `AVIBE_VERIFY_PORT` via `psutil`
+///    (checking loopback listeners) and requires at least one live listener PID
+///    to EITHER equal the lock-holder PID, share its parent/child/process-group
+///    lineage, OR match `<AVIBE_HOME>/runtime/vibe-ui.pid` (when alive and
+///    owned by `AVIBE_HOME`).
+///
+/// Exits 0 iff proved; exits non-zero on any mismatch, missing proof, or error.
+pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
+    "import os, sys\n",
+    "import psutil\n",
+    "from config import paths\n",
+    "from vibe import runtime\n",
+    "port = int(os.environ['AVIBE_VERIFY_PORT'])\n",
+    "available, lock_pid = runtime.service_instance_lock_available()\n",
+    "if available or not lock_pid or not runtime.pid_alive(lock_pid):\n",
+    "    sys.exit(2)\n",
+    "try:\n",
+    "    lock_proc = psutil.Process(lock_pid)\n",
+    "except (psutil.Error, OSError):\n",
+    "    sys.exit(2)\n",
+    "if runtime._process_home_matches_current(lock_proc, require_marker=False) is False:\n",
+    "    sys.exit(2)\n",
+    "allowed_pids = {lock_pid}\n",
+    "ui_pid = runtime._read_pid_file(paths.get_runtime_ui_pid_path())\n",
+    "if ui_pid and runtime.pid_alive(ui_pid):\n",
+    "    try:\n",
+    "        ui_proc = psutil.Process(ui_pid)\n",
+    "        if runtime._process_home_matches_current(ui_proc, require_marker=False) is not False:\n",
+    "            allowed_pids.add(ui_pid)\n",
+    "    except (psutil.Error, OSError):\n",
+    "        pass\n",
+    "try:\n",
+    "    lock_pgid = os.getpgid(lock_pid) if hasattr(os, 'getpgid') else None\n",
+    "except OSError:\n",
+    "    lock_pgid = None\n",
+    "try:\n",
+    "    lock_ppid = lock_proc.ppid()\n",
+    "except (psutil.Error, OSError):\n",
+    "    lock_ppid = None\n",
+    "def related(pid):\n",
+    "    if pid in allowed_pids:\n",
+    "        return True\n",
+    "    try:\n",
+    "        p = psutil.Process(pid)\n",
+    "        if p.ppid() == lock_pid or (lock_ppid and lock_ppid > 1 and p.ppid() == lock_ppid):\n",
+    "            return runtime._process_home_matches_current(p, require_marker=False) is not False\n",
+    "        if lock_pgid and hasattr(os, 'getpgid') and os.getpgid(pid) == lock_pgid:\n",
+    "            return runtime._process_home_matches_current(p, require_marker=False) is not False\n",
+    "    except (psutil.Error, OSError):\n",
+    "        return False\n",
+    "    return False\n",
+    "listener_pids = set()\n",
+    "try:\n",
+    "    for conn in psutil.net_connections(kind='tcp'):\n",
+    "        if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port and conn.pid:\n",
+    "            listener_pids.add(conn.pid)\n",
+    "except (psutil.Error, OSError):\n",
+    "    # macOS can require per-process inspection when system-wide net_connections raises AccessDenied\n",
+    "    for pid in list(allowed_pids):\n",
+    "        try:\n",
+    "            for conn in psutil.Process(pid).net_connections(kind='tcp'):\n",
+    "                if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port:\n",
+    "                    listener_pids.add(pid)\n",
+    "        except (psutil.Error, OSError):\n",
+    "            continue\n",
+    "if not listener_pids:\n",
+    "    sys.exit(3)\n",
+    "if not any(related(pid) for pid in listener_pids):\n",
+    "    sys.exit(4)\n",
+    "sys.exit(0)\n",
+);
+
+fn run_verify_origin_owned_by_home(runtime: &RuntimeCommand, avibe_home: &Path, origin: &LoopbackOrigin) -> bool {
+    let Some(port) = url::Url::parse(origin.as_str())
+        .ok()
+        .and_then(|u| u.port_or_known_default())
+    else {
+        return false;
+    };
+    let mut command = Command::new(&runtime.executable);
+    let mut iter = runtime.prefix_args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "-m" {
+            let _ = iter.next();
+            continue;
+        }
+        command.arg(arg);
+    }
+    runtime.apply_environment(&mut command, env::vars_os());
+    command
+        .env(AVIBE_HOME_ENV, avibe_home)
+        .env("AVIBE_VERIFY_PORT", port.to_string())
+        .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
         }
     }
 }
@@ -1722,6 +1865,8 @@ fn spawn_detached_with_receipt(
 fn stop_arguments(runtime_id: &str) -> [&str; 3] {
     ["stop", "--expect-runtime-id", runtime_id]
 }
+
+const HOME_SCOPED_STOP_ARGS: [&str; 1] = ["stop"];
 
 /// Runs one lifecycle verb to completion and reads its verdict.
 ///
@@ -3903,6 +4048,107 @@ mod tests {
         assert_eq!(run("incompat"), Some(3));
         let err_code = run("error");
         assert!(err_code != Some(0) && err_code != Some(3), "{err_code:?}");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn home_scoped_stop_never_passes_bundle_wide_expect_runtime_id() {
+        assert_eq!(HOME_SCOPED_STOP_ARGS, ["stop"]);
+        assert!(
+            !HOME_SCOPED_STOP_ARGS.contains(&"--expect-runtime-id"),
+            "home-scoped rollback stop must never pass bundle-wide --expect-runtime-id"
+        );
+    }
+
+    #[test]
+    fn verify_origin_owner_script_proves_listener_matches_lock_holder_and_rejects_unrelated_listener() {
+        assert!(VERIFY_ORIGIN_OWNER_SCRIPT.contains("service_instance_lock_available"));
+        assert!(VERIFY_ORIGIN_OWNER_SCRIPT.contains("net_connections"));
+        let Some(python) = ["python3", "python"].into_iter().find(|cmd| {
+            Command::new(cmd)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) else {
+            return;
+        };
+        let root = scratch_dir("verify-origin-owner");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("vibe")).unwrap();
+        std::fs::write(
+            root.join("config/paths.py"),
+            "def get_runtime_ui_pid_path(): return 'ui.pid'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("psutil.py"),
+            concat!(
+                "import os\n",
+                "CONN_LISTEN = 'LISTEN'\n",
+                "class Error(Exception): pass\n",
+                "class _Addr:\n",
+                "    def __init__(self, port): self.port = port\n",
+                "class _Conn:\n",
+                "    def __init__(self, port, pid):\n",
+                "        self.status = CONN_LISTEN\n",
+                "        self.laddr = _Addr(port)\n",
+                "        self.pid = pid\n",
+                "class Process:\n",
+                "    def __init__(self, pid): self.pid = pid\n",
+                "    def ppid(self): return 1\n",
+                "    def net_connections(self, kind='tcp'): return []\n",
+                "def net_connections(kind='tcp'):\n",
+                "    port = int(os.environ['AVIBE_VERIFY_PORT'])\n",
+                "    lpid = int(os.environ['TEST_LISTENER_PID'])\n",
+                "    return [_Conn(port, lpid)] if lpid > 0 else []\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("vibe/runtime.py"),
+            concat!(
+                "import os\n",
+                "def service_instance_lock_available():\n",
+                "    if os.environ.get('TEST_LOCK_FREE') == '1': return True, None\n",
+                "    return False, int(os.environ['TEST_LOCK_PID'])\n",
+                "def pid_alive(pid): return pid > 0\n",
+                "def _process_home_matches_current(proc, require_marker=False): return True\n",
+                "def _read_pid_file(path):\n",
+                "    v = int(os.environ.get('TEST_UI_PID', '0'))\n",
+                "    return v if v > 0 else None\n",
+            ),
+        )
+        .unwrap();
+
+        let run = |lock_pid: &str, ui_pid: &str, listener_pid: &str, lock_free: &str| {
+            Command::new(python)
+                .env("PYTHONPATH", &root)
+                .env("AVIBE_VERIFY_PORT", "5123")
+                .env("TEST_LOCK_PID", lock_pid)
+                .env("TEST_UI_PID", ui_pid)
+                .env("TEST_LISTENER_PID", listener_pid)
+                .env("TEST_LOCK_FREE", lock_free)
+                .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run python")
+                .success()
+        };
+
+        // Listener PID matches lock holder PID -> proved!
+        assert!(run("1001", "0", "1001", "0"));
+        // Listener PID matches home's recorded UI PID -> proved!
+        assert!(run("1001", "1002", "1002", "0"));
+        // Listener PID belongs to ANOTHER home (2009) while A holds lock (1001) -> REJECTED!
+        assert!(!run("1001", "1002", "2009", "0"));
+        // Lock is free -> REJECTED!
+        assert!(!run("1001", "1002", "1001", "1"));
+        // No listener on port -> REJECTED!
+        assert!(!run("1001", "1002", "0", "0"));
+
         std::fs::remove_dir_all(root).ok();
     }
 }

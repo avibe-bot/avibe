@@ -79,6 +79,10 @@ pub const DEFAULT_BUNDLED_SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Hard timeout for one external script CLI verb (`autostart`, `stop`, `start`).
 pub const DEFAULT_EXTERNAL_VERB_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Safety margin added to [`DEFAULT_EXTERNAL_VERB_TIMEOUT`] when settling a
+/// potentially surviving `vibe stop` subprocess during startup recovery (S3).
+pub const DEFAULT_STOP_SETTLE_MARGIN: Duration = Duration::from_secs(10);
+
 /// Poll cadence for release and rollback readiness waits.
 pub const DEFAULT_MIGRATION_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -104,6 +108,11 @@ pub struct InProgressTakeoverJournal {
     pub origin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempted_runtime_id: Option<String>,
+    /// RFC 3339 UTC timestamp written atomically BEFORE spawning `vibe stop` so
+    /// startup recovery settles any surviving stop child before declaring a
+    /// healthy script service safe to adopt (S3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_dispatched_at: Option<String>,
 }
 
 /// One home's persisted migration / offer record inside `desktop-migration.json`.
@@ -222,7 +231,22 @@ impl MigrationStore {
                 started_at,
                 origin,
                 attempted_runtime_id,
+                stop_dispatched_at: None,
             });
+            true
+        })
+    }
+
+    /// Stamps `stop_dispatched_at` atomically onto the active `in_progress`
+    /// journal BEFORE spawning the script `vibe stop` subprocess. Returns
+    /// `false` if no `in_progress` journal exists or persistence fails.
+    pub fn mark_stop_dispatched(&self, avibe_home: &Path) -> bool {
+        let now = utc_now_rfc3339();
+        self.try_update_home(avibe_home, |record| {
+            let Some(journal) = record.in_progress.as_mut() else {
+                return false;
+            };
+            journal.stop_dispatched_at = Some(now);
             true
         })
     }
@@ -324,6 +348,22 @@ fn utc_now_rfc3339() -> String {
     DateTime::<Utc>::from(SystemTime::now())
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
+}
+
+/// Computes how much of `max_window` remains since `stop_dispatched_at`.
+/// Unparseable timestamps or clock skew into the future fail safe by returning
+/// the full `max_window` (never truncating the settle wait to zero).
+fn remaining_stop_settle_duration(stop_dispatched_at: &str, max_window: Duration) -> Duration {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(stop_dispatched_at) else {
+        return max_window;
+    };
+    let now = DateTime::<Utc>::from(SystemTime::now());
+    let elapsed = now.signed_duration_since(parsed.with_timezone(&Utc));
+    if elapsed.num_milliseconds() < 0 {
+        return max_window;
+    }
+    let elapsed_std = Duration::from_millis(elapsed.num_milliseconds() as u64);
+    max_window.saturating_sub(elapsed_std)
 }
 
 fn home_key(avibe_home: &Path) -> Option<String> {
@@ -626,7 +666,14 @@ pub struct TakeoverTimeouts {
     pub rollback_ready_timeout: Duration,
     pub bundled_settle_timeout: Duration,
     pub external_verb_timeout: Duration,
+    pub stop_settle_margin: Duration,
     pub poll_interval: Duration,
+}
+
+impl TakeoverTimeouts {
+    pub fn stop_settle_window(&self) -> Duration {
+        self.external_verb_timeout + self.stop_settle_margin
+    }
 }
 
 impl Default for TakeoverTimeouts {
@@ -636,6 +683,7 @@ impl Default for TakeoverTimeouts {
             rollback_ready_timeout: DEFAULT_ROLLBACK_READY_TIMEOUT,
             bundled_settle_timeout: DEFAULT_BUNDLED_SETTLE_TIMEOUT,
             external_verb_timeout: DEFAULT_EXTERNAL_VERB_TIMEOUT,
+            stop_settle_margin: DEFAULT_STOP_SETTLE_MARGIN,
             poll_interval: DEFAULT_MIGRATION_POLL_INTERVAL,
         }
     }
@@ -670,6 +718,9 @@ pub trait TakeoverOps: Send + Sync {
     async fn start_script(&self, launcher: &Path, checked_home: &Path) -> ExternalVerbOutcome;
 
     async fn service_lock_state(&self, checked_home: &Path) -> LockState;
+    /// Proves that the live listener on `origin()` belongs to the service
+    /// holding `checked_home/runtime/service.lock` (S2).
+    async fn verify_origin_owned_by_home(&self, checked_home: &Path) -> bool;
     async fn probe_presence(&self) -> Presence;
     async fn probe_bundled_presence(&self) -> Presence {
         self.probe_presence().await
@@ -805,10 +856,12 @@ pub async fn run_takeover<O: TakeoverOps>(
         }
     };
 
-    // 4. Pre-check: freshly prove THAT checked home's service lock is Held AND
-    //    `origin` answers `Presence::Unmanaged`.
+    // 4. Pre-check: freshly prove THAT checked home's service lock is Held,
+    //    `origin` answers `Presence::Unmanaged`, AND the listener on `origin`
+    //    actually belongs to `checked_home`'s lock-holder service (S2).
     if ops.service_lock_state(&checked_home).await != LockState::Held
         || ops.probe_presence().await != Presence::Unmanaged
+        || !ops.verify_origin_owned_by_home(&checked_home).await
     {
         log.record("migration.precheck", &[("outcome", "refused_target_changed".into())]);
         return (TakeoverOutcome::RefusedTargetChanged, None);
@@ -927,6 +980,7 @@ pub async fn run_takeover<O: TakeoverOps>(
     //     autostart_off).
     let still_same_target = ops.service_lock_state(&checked_home).await == LockState::Held
         && ops.probe_presence().await == Presence::Unmanaged
+        && ops.verify_origin_owned_by_home(&checked_home).await
         && ops.fetch_script_runtime_version().await.is_some_and(|live_ver| {
             compare_script_vs_bundled_version(&live_ver, &bundled_version) == VersionCompatibility::Compatible
         });
@@ -961,7 +1015,47 @@ pub async fn run_takeover<O: TakeoverOps>(
         };
     }
 
-    // 8. Stop the script service through its own verified stable launcher on `checked_home`.
+    // 8. Stamp `stop_dispatched_at` atomically into the journal BEFORE spawning
+    //    `vibe stop` (S3), so a crash right after spawn triggers a bounded
+    //    settle wait on relaunch instead of clearing early.
+    if !store.mark_stop_dispatched(&checked_home) {
+        log.record(
+            "migration.step",
+            &[
+                ("step", TakeoverStep::JournalWrite.as_str().into()),
+                ("outcome", "failed".into()),
+            ],
+        );
+        let autostart_restored = if autostart_was_on {
+            reconcile_autostart_restored(ops, &launcher, &checked_home).await
+        } else {
+            true
+        };
+        let cleared = if autostart_restored {
+            store.clear_in_progress(&checked_home)
+        } else {
+            false
+        };
+        return if autostart_restored && cleared {
+            (
+                TakeoverOutcome::FailedRestored {
+                    failed_step: TakeoverStep::JournalWrite,
+                    reason: Some(TakeoverFailureReason::StoreWriteFailed),
+                },
+                None,
+            )
+        } else {
+            (
+                TakeoverOutcome::FailedRestoreIncomplete {
+                    failed_step: TakeoverStep::JournalWrite,
+                    reason: Some(TakeoverFailureReason::StoreWriteFailed),
+                },
+                None,
+            )
+        };
+    }
+
+    // Stop the script service through its own verified stable launcher on `checked_home`.
     let stop_result = ops.stop_script(&launcher, &checked_home).await;
     if !stop_result.is_ok() {
         log.record(
@@ -1173,7 +1267,43 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
         return JournalRecoveryOutcome::RollbackIncomplete;
     }
 
-    // (b) Script service is ALREADY serving THIS home (`LockState::Held` + `Presence::Unmanaged`).
+    // (b) Script service appears to be serving THIS home (`LockState::Held` +
+    //     `Presence::Unmanaged`).
+    //     S3: If `stop_dispatched_at` is set within the stop verb's maximum
+    //     lifetime (`external_verb_timeout + stop_settle_margin`), an orphaned
+    //     `vibe stop` child from before the crash may STILL be about to kill
+    //     this service. Wait (bounded) until the settle window expires or the
+    //     lock releases — NEVER clear the journal early!
+    let mut lock_state = lock_state;
+    let mut bundled_presence = bundled_presence;
+    if lock_state == LockState::Held && bundled_presence == Presence::Unmanaged {
+        if let Some(ref dispatched_at) = journal.stop_dispatched_at {
+            let remaining_settle = remaining_stop_settle_duration(dispatched_at, timeouts.stop_settle_window());
+            if !remaining_settle.is_zero() {
+                let deadline = Instant::now() + remaining_settle;
+                loop {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    sleep(timeouts.poll_interval.min(deadline - now)).await;
+                    bundled_presence = ops.probe_bundled_presence().await;
+                    lock_state = ops.service_lock_state(checked_home).await;
+                    // Keep waiting while the surviving stop is mid-teardown
+                    // (e.g. listener closed just before service.lock released)
+                    // until EITHER lock_state == Free && Absent OR deadline expires.
+                    if lock_state == LockState::Free && bundled_presence == Presence::Absent {
+                        break;
+                    }
+                    if lock_state != LockState::Held && bundled_presence != Presence::Unmanaged {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Re-check (b) after any S3 settle wait: only clear if STILL Held + Unmanaged!
     if lock_state == LockState::Held && bundled_presence == Presence::Unmanaged {
         let autostart_restored = if journal.autostart_was_on {
             if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
@@ -1616,6 +1746,10 @@ impl TakeoverOps for HostTakeoverOps {
             .unwrap_or(LockState::Unknown)
     }
 
+    async fn verify_origin_owned_by_home(&self, checked_home: &Path) -> bool {
+        self.host.verify_origin_owned_by_home(checked_home, &self.origin).await
+    }
+
     async fn probe_presence(&self) -> Presence {
         self.host.probe_origin_presence(&self.origin).await
     }
@@ -1648,7 +1782,25 @@ impl TakeoverOps for HostTakeoverOps {
 }
 
 #[cfg(target_os = "macos")]
+fn is_default_macos_autostart_home(checked_home: &Path) -> bool {
+    let Some(user_home) = user_home_dir() else {
+        return false;
+    };
+    let default_home = user_home.join(".avibe");
+    match (normalize_home_path(checked_home), normalize_home_path(&default_home)) {
+        (Some(checked), Some(default)) => checked == default,
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn query_macos_autostart_state(launcher: PathBuf, checked_home: PathBuf, timeout: Duration) -> AutostartState {
+    if !is_default_macos_autostart_home(&checked_home) {
+        // `vibe/login_autostart.py` manages only the default `~/.avibe` home
+        // (launchd starts without AVIBE_HOME). Never query or alter the default
+        // home's LaunchAgent when taking over a custom or standalone legacy home.
+        return AutostartState::Disabled;
+    }
     tokio::task::spawn_blocking(move || {
         // Ask the script CLI itself (`vibe autostart status --json`) so both
         // plist presence AND launchctl loaded status are verified accurately.
@@ -2289,6 +2441,9 @@ fn verify_candidate_launcher(
     if is_windows {
         return CandidateOutcome::WindowsShimUnresolved;
     }
+    if script_looks_like_avibe(candidate) {
+        return CandidateOutcome::Unverified;
+    }
     CandidateOutcome::NotAvibe
 }
 
@@ -2728,6 +2883,7 @@ mod tests {
             rollback_ready_timeout: Duration::from_secs(2),
             bundled_settle_timeout: Duration::from_secs(1),
             external_verb_timeout: Duration::from_secs(2),
+            stop_settle_margin: Duration::from_secs(1),
             poll_interval: Duration::from_millis(20),
         }
     }
@@ -2759,6 +2915,9 @@ mod tests {
         rollback_never_ready: bool,
         fail_restore_adoption: bool,
         corrupt_store_on_bundled_start: Option<PathBuf>,
+        origin_owned_by_home: Option<bool>,
+        flip_origin_owner_after_autostart_off: bool,
+        late_stop_drops_after_polls: Option<usize>,
     }
 
     struct FakeTakeoverOps {
@@ -2774,6 +2933,8 @@ mod tests {
         fence_restored: AtomicBool,
         adoption_restored: AtomicBool,
         bundled_stopped_for_rollback: AtomicBool,
+        origin_owned: AtomicBool,
+        presence_polls: std::sync::atomic::AtomicUsize,
     }
 
     impl FakeTakeoverOps {
@@ -2787,6 +2948,7 @@ mod tests {
             } else {
                 LockState::Held
             };
+            let origin_owned = cfg.origin_owned_by_home.unwrap_or(true);
             Self {
                 origin: test_origin(),
                 home,
@@ -2800,6 +2962,8 @@ mod tests {
                 fence_restored: AtomicBool::new(false),
                 adoption_restored: AtomicBool::new(false),
                 bundled_stopped_for_rollback: AtomicBool::new(false),
+                origin_owned: AtomicBool::new(origin_owned),
+                presence_polls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -2877,6 +3041,9 @@ mod tests {
                 return ExternalVerbOutcome::Ok;
             }
             *self.autostart.lock().unwrap() = AutostartState::Disabled;
+            if self.cfg.flip_origin_owner_after_autostart_off {
+                self.origin_owned.store(false, Ordering::SeqCst);
+            }
             ExternalVerbOutcome::Ok
         }
         async fn autostart_on(&self, _launcher: &Path, _checked_home: &Path) -> ExternalVerbOutcome {
@@ -2917,10 +3084,21 @@ mod tests {
         async fn service_lock_state(&self, _checked_home: &Path) -> LockState {
             *self.lock_state.lock().unwrap()
         }
+        async fn verify_origin_owned_by_home(&self, _checked_home: &Path) -> bool {
+            self.origin_owned.load(Ordering::SeqCst)
+        }
         async fn probe_presence(&self) -> Presence {
             self.presence.lock().unwrap().clone()
         }
         async fn probe_bundled_presence(&self) -> Presence {
+            let poll = self.presence_polls.fetch_add(1, Ordering::SeqCst);
+            if let Some(drop_at) = self.cfg.late_stop_drops_after_polls {
+                if poll >= drop_at {
+                    *self.lock_state.lock().unwrap() = LockState::Free;
+                    *self.presence.lock().unwrap() = Presence::Absent;
+                    *self.bundled_presence.lock().unwrap() = Presence::Absent;
+                }
+            }
             self.bundled_presence.lock().unwrap().clone()
         }
         fn clear_external_fence(&self) -> Option<ExternalFenceToken> {
@@ -3899,6 +4077,231 @@ mod tests {
         assert_eq!(
             discover_verified_script_launcher(&win_ctx),
             Err(LauncherVerificationError::WindowsShimUnresolved)
+        );
+    }
+
+    /// Negative test for S2: even when home A's lock is `Held` AND A's saved
+    /// port answers `Presence::Unmanaged`, if the port listener does NOT belong
+    /// to A's lock holder (e.g. A rebound elsewhere and B reused A's old port),
+    /// take-over MUST refuse (`RefusedTargetChanged`) BEFORE stopping A — both
+    /// at initial precheck AND on the re-check immediately before `stop_script`.
+    #[tokio::test(start_paused = true)]
+    async fn s2_refuses_when_listener_and_lock_holder_do_not_belong_to_each_other() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
+
+        // 1. Mismatch at initial precheck: Held + Unmanaged, yet listener != lock holder
+        let ops_initial = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                origin_owned_by_home: Some(false),
+                ..Default::default()
+            },
+        );
+        let (outcome, _) = run_takeover(&ops_initial, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert_eq!(outcome, TakeoverOutcome::RefusedTargetChanged);
+        assert!(
+            ops_initial.events().is_empty(),
+            "must stop nothing when listener != lock holder"
+        );
+
+        // 2. Mismatch introduced DURING autostart_off right before stop_script:
+        //    must restore autostart, clear journal, and NEVER call stop_script!
+        let ops_late_swap = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                initial_autostart: Some(AutostartState::Enabled),
+                origin_owned_by_home: Some(true),
+                flip_origin_owner_after_autostart_off: true,
+                ..Default::default()
+            },
+        );
+        let (outcome, _) = run_takeover(
+            &ops_late_swap,
+            &store,
+            &BootstrapLog::disabled(),
+            fast_timeouts(),
+            |_| {},
+        )
+        .await;
+        assert_eq!(outcome, TakeoverOutcome::RefusedTargetChanged);
+        assert!(
+            !ops_late_swap.events().contains(&"stop_script".to_owned()),
+            "must NEVER call stop_script after listener-owner re-check fails"
+        );
+        assert!(ops_late_swap.events().contains(&"autostart_on".to_owned()));
+        assert!(!store.has_pending_journal(&home));
+    }
+
+    /// Negative test for S3: when Desktop crashed AFTER dispatching `vibe stop`
+    /// (`stop_dispatched_at` stamped before spawn), a quick relaunch that sees
+    /// `Held + Unmanaged` MUST wait out the stop settle window instead of
+    /// clearing the journal early; if the surviving stop kills the service
+    /// mid-settle, recovery detects the release and restarts the script service
+    /// cleanly (never leaving the user's service stopped with a cleared journal).
+    #[tokio::test(start_paused = true)]
+    async fn s3_startup_recovery_settles_surviving_stop_before_declaring_rollback_complete() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
+        let launcher = PathBuf::from("/Users/test/.local/bin/vibe");
+
+        // Case 1: Late surviving stop kills the script service on poll #3 during settle window!
+        assert!(store.begin_in_progress(
+            &home,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        assert!(store.mark_stop_dispatched(&home));
+        let journal = store.load_for_home(&home).unwrap().in_progress.unwrap();
+        assert!(journal.stop_dispatched_at.is_some());
+
+        let ops_late_kill = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                initial_autostart: Some(AutostartState::Disabled),
+                late_stop_drops_after_polls: Some(3),
+                ..Default::default()
+            },
+        );
+        *ops_late_kill.bundled_presence.lock().unwrap() = Presence::Unmanaged;
+        let outcome = recover_pending_journal(
+            &ops_late_kill,
+            &store,
+            &home,
+            &journal,
+            &BootstrapLog::disabled(),
+            fast_timeouts(),
+        )
+        .await;
+        assert_eq!(outcome, JournalRecoveryOutcome::RolledBack);
+        assert!(
+            ops_late_kill.events().contains(&"start_script".to_owned()),
+            "must catch the late surviving stop during settle wait and restart the script service"
+        );
+        assert!(ops_late_kill.events().contains(&"autostart_on".to_owned()));
+        assert!(!store.has_pending_journal(&home));
+
+        // Case 2: Service stays healthy through the entire settle window -> clears & adopts WITHOUT restarting!
+        assert!(store.begin_in_progress(
+            &home,
+            launcher,
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        assert!(store.mark_stop_dispatched(&home));
+        let journal2 = store.load_for_home(&home).unwrap().in_progress.unwrap();
+
+        let ops_stayed_healthy = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                initial_autostart: Some(AutostartState::Disabled),
+                ..Default::default()
+            },
+        );
+        *ops_stayed_healthy.bundled_presence.lock().unwrap() = Presence::Unmanaged;
+        let t0 = Instant::now();
+        let outcome2 = recover_pending_journal(
+            &ops_stayed_healthy,
+            &store,
+            &home,
+            &journal2,
+            &BootstrapLog::disabled(),
+            fast_timeouts(),
+        )
+        .await;
+        assert_eq!(outcome2, JournalRecoveryOutcome::RolledBack);
+        assert!(
+            t0.elapsed() >= Duration::from_secs(2),
+            "must wait out the stop settle window before clearing (elapsed={:?})",
+            t0.elapsed()
+        );
+        assert!(
+            !ops_stayed_healthy.events().contains(&"start_script".to_owned()),
+            "must NOT restart a healthy service that survived the settle window"
+        );
+        assert!(ops_stayed_healthy.events().contains(&"autostart_on".to_owned()));
+        assert!(!store.has_pending_journal(&home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_shebang_avibe_script_beside_verified_launcher_is_classified_unverified_and_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        let private_root = root.path().join("bot.avibe.desktop").join("runtime");
+        fs::create_dir_all(&private_root).unwrap();
+
+        let gen_dir = home.join("runtime").join("install-generations").join("3.2.15-gen");
+        let env_dir = gen_dir.join("uv").join("tools").join("avibe-os");
+        let bin_dir = gen_dir.join("bin");
+        fs::create_dir_all(&env_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(env_dir.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+        let exported = bin_dir.join("vibe");
+        fs::write(&exported, "#!/bin/sh\necho fake-vibe\n").unwrap();
+        fs::set_permissions(&exported, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            env_dir.join("uv-receipt.toml"),
+            format!(
+                "[tool]\nrequirements = [{{ name = \"avibe-os\" }}]\nentrypoints = [{{ name = \"vibe\", install-path = {:?} }}]\n",
+                exported.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let bin_a = root.path().join("bin-a");
+        fs::create_dir_all(&bin_a).unwrap();
+        let link_a = bin_a.join("vibe");
+        std::os::unix::fs::symlink(&exported, &link_a).unwrap();
+
+        // Spaced `#!/usr/bin/env python3` Avibe script beside the verified launcher
+        let bin_env = root.path().join("bin-env");
+        fs::create_dir_all(&bin_env).unwrap();
+        let env_vibe = bin_env.join("vibe");
+        fs::write(&env_vibe, "#!/usr/bin/env python3\nfrom vibe.cli import main\nmain()\n").unwrap();
+        fs::set_permissions(&env_vibe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ctx = ScriptLauncherDiscoveryContext {
+            avibe_home: home,
+            private_install_root: private_root,
+            autostart_plist: None,
+            candidate_launchers: vec![link_a, env_vibe],
+            is_windows: false,
+        };
+        assert_eq!(
+            discover_verified_script_launcher(&ctx),
+            Err(LauncherVerificationError::LauncherUnverified)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn non_default_macos_home_skips_unsupported_autostart_query() {
+        let root = tempfile::tempdir().unwrap();
+        let custom_home = root.path().join("custom-avibe-home");
+        fs::create_dir_all(&custom_home).unwrap();
+        let bogus_launcher = root.path().join("nonexistent-vibe");
+        assert!(!is_default_macos_autostart_home(&custom_home));
+        assert_eq!(
+            query_macos_autostart_state(bogus_launcher, custom_home, Duration::from_secs(1)).await,
+            AutostartState::Disabled
         );
     }
 }
