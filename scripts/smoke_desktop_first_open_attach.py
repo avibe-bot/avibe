@@ -222,6 +222,11 @@ STAGES = (
     "case_d_upgrade",
     "case_d_long_gap",
     "case_d_retry_with_service_down",
+    "m1_offer_only",
+    "m2a_journal_rollback",
+    "m2b_journal_completed",
+    "m3_stopped_home",
+    "m5_trampoline_stop_refusal",
 )
 
 
@@ -1513,6 +1518,14 @@ def _load_matrix():
     return matrix
 
 
+def _load_migration_smoke():
+    try:
+        from scripts import smoke_desktop_migration_smoke as migration_smoke
+    except ImportError:  # pragma: no cover - direct invocation from scripts/
+        import smoke_desktop_migration_smoke as migration_smoke  # type: ignore[no-redef]
+    return migration_smoke
+
+
 def _verify_extracted_app(
     dmg: Path,
     desktop_version: str,
@@ -1971,6 +1984,30 @@ def run(evidence: Evidence, root: Path) -> None:
         if current_launchctl_labels() != pre_install_launchctl_labels:
             raise AttachAssertionError("launchctl_labels_changed")
 
+    if mode == "migration_smoke":
+        matrix = _load_matrix()
+        mig_smoke = _load_migration_smoke()
+        main_bundle = matrix.VerifiedReleaseBundle(
+            tag=tag,
+            desktop_version=desktop_version,
+            package_version=package_version,
+            wheel=wheel,
+            app=app,
+            binary=binary,
+            manifest=manifest,
+        )
+        mig_smoke.run_migration_smoke(
+            evidence=evidence,
+            root=root,
+            main_bundle=main_bundle,
+            real_launch_agents=real_launch_agents,
+            pre_install_real_launch_agents=pre_install_real_launch_agents,
+            pre_install_launchctl_labels=pre_install_launchctl_labels,
+        )
+        _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
+        if current_launchctl_labels() != pre_install_launchctl_labels:
+            raise AttachAssertionError("launchctl_labels_changed")
+
     if deferred_matrix_error is not None:
         raise deferred_matrix_error
 
@@ -1992,6 +2029,7 @@ def main() -> int:
     finally:
         case_d_md = evidence.data.pop("case_d_markdown", None)
         matrix_md = evidence.data.pop("matrix_markdown", None)
+        mig_smoke_md = evidence.data.pop("migration_smoke_markdown", None)
         text = json.dumps(evidence.data, indent=2) + "\n"
         (temp / RESULT_FILENAME).write_text(text, encoding="utf-8")
         summaries: list[str] = []
@@ -2002,6 +2040,8 @@ def main() -> int:
             summaries.append(matrix_md)
         if isinstance(case_d_md, str) and case_d_md:
             summaries.append(case_d_md)
+        if isinstance(mig_smoke_md, str) and mig_smoke_md:
+            summaries.append(mig_smoke_md)
         if exit_code != 0:
             reason = str(evidence.data.get("failure_reason") or "unknown_failure")
             summaries.append(f"FAILURE_REASON={reason}\n")

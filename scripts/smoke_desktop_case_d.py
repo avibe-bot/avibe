@@ -13,9 +13,11 @@ import time
 from typing import Any
 
 try:
+    from scripts import macos_ax_helper as ax_helper
     from scripts import smoke_desktop_first_open_attach as base
     from scripts import smoke_published_intel_desktop as intel_smoke
 except ImportError:  # pragma: no cover - direct invocation from scripts/
+    import macos_ax_helper as ax_helper  # type: ignore[no-redef]
     import smoke_desktop_first_open_attach as base  # type: ignore[no-redef]
     import smoke_published_intel_desktop as intel_smoke  # type: ignore[no-redef]
 
@@ -65,6 +67,7 @@ VALID_MODES = frozenset(
         "case_e",
         "cases_a_e",
         "cases_a_e_with_d",
+        "migration_smoke",
     }
 )
 SECOND_TAG_REQUIRED_MODES = frozenset(
@@ -802,8 +805,12 @@ def evaluate_variant(
             failures.append("desktop_updater_active")
 
     if retry_checks is not None:
+        if not retry_checks.get("retry_tap_clicked"):
+            failures.append("retry_tap_not_clicked")
         if not retry_checks.get("service_stayed_down_during_hold"):
             failures.append("service_did_not_stay_down_during_hold")
+        if retry_checks.get("retry_tap_clicked") and not retry_checks.get("auto_reconnected_after_start"):
+            failures.append("retry_did_not_auto_reconnect_after_start")
 
     status = "pass" if not failures else "fail"
     desktop_seen = poll_summary["desktop_private_processes_seen"]
@@ -831,9 +838,8 @@ def evaluate_variant(
             )
         if retry_checks is not None:
             extra += (
-                f" service stayed down through recovery+60s hold; "
-                f"auto_reconnected_after_start={retry_checks.get('auto_reconnected_after_start')}; "
-                "UI Try-again tap not automatable on hosted runner (no Accessibility/release hook; covered by #5882 Rust tests)."
+                f" Try-again clicked via {retry_checks.get('retry_tap_method')} "
+                f"(service stayed down 60s after tap, auto_reconnected_after_start={retry_checks.get('auto_reconnected_after_start')})."
             )
         if attachment["state"] == "reconnected":
             desktop_conn = "Desktop stayed alive and reconnected"
@@ -1329,9 +1335,38 @@ def _run_one_variant(
                 )
             except TimeoutError:
                 pass
-            # Wait past Desktop's 3-miss detection (~6s) + DEFAULT_READY_TIMEOUT (120s),
-            # then hold post_gap_poll_seconds (60s) with service down.
-            time.sleep(RETRY_RECOVERY_TIMEOUT_WAIT_SECONDS + post_gap_poll_seconds)
+            # Poll up to RETRY_RECOVERY_TIMEOUT_WAIT_SECONDS (150s, past 3-miss + 120s
+            # DEFAULT_READY_TIMEOUT) until the recovery card's #retry ('Try again') button
+            # appears in AXWebArea, then click it semantically via AXPress -> CGEvent fallback.
+            retry_click: dict[str, Any] = {"found": False, "clicked": False, "method": "none"}
+            wait_deadline = time.monotonic() + RETRY_RECOVERY_TIMEOUT_WAIT_SECONDS
+            while time.monotonic() < wait_deadline:
+                if app_proc.poll() is not None:
+                    break
+                retry_click = ax_helper.click_matching_element(
+                    app_proc.pid,
+                    roles=frozenset({"AXButton"}),
+                    in_web_area=True,
+                    dom_ids=frozenset({"retry"}),
+                    label_substrings=("try again", "重试"),
+                    require_frame=True,
+                    verify_after=lambda nodes: not ax_helper.match_nodes(
+                        nodes,
+                        roles=frozenset({"AXButton"}),
+                        in_web_area=True,
+                        dom_ids=frozenset({"retry"}),
+                        label_substrings=("try again", "重试"),
+                        require_frame=True,
+                    ),
+                    settle_seconds=1.0,
+                )
+                if retry_click.get("clicked"):
+                    break
+                time.sleep(2.0)
+
+            # Hold post_gap_poll_seconds (60s) AFTER the tap while BootstrapTrigger::Retry's
+            # 120s reconnect loop is active: service must stay down and 0 private runtime spawns.
+            time.sleep(post_gap_poll_seconds)
             stayed_down = (
                 not intel_smoke.occupied()
                 and intel_smoke.local_json("/ready").get("ready") is not True
@@ -1352,18 +1387,26 @@ def _run_one_variant(
                 check=False,
             )
             action_exit = stop_res.returncode if stop_res.returncode != 0 else start_res.returncode
-            time.sleep(min(30, post_gap_poll_seconds))
-            post_start_lines = (
-                format_bootstrap_lines(
-                    bootstrap_log.read_text(encoding="utf-8", errors="replace"),
-                    skip_lines=log_lines_before_start,
+            # Wait up to 45s for Desktop's active Retry loop to reconnect on its own.
+            reconnect_deadline = time.monotonic() + min(45, max(20, post_gap_poll_seconds))
+            auto_reconnected = False
+            while time.monotonic() < reconnect_deadline:
+                post_start_lines = (
+                    format_bootstrap_lines(
+                        bootstrap_log.read_text(encoding="utf-8", errors="replace"),
+                        skip_lines=log_lines_before_start,
+                    )
+                    if bootstrap_log.is_file()
+                    else []
                 )
-                if bootstrap_log.is_file()
-                else []
-            )
-            auto_reconnected = any(is_successful_navigation_line(line) for line in post_start_lines)
+                if any(is_successful_navigation_line(line) for line in post_start_lines):
+                    auto_reconnected = True
+                    break
+                time.sleep(1.5)
             retry_checks = {
-                "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
+                "retry_tap_status": "clicked" if retry_click.get("clicked") else str(retry_click.get("reason") or "not_clicked"),
+                "retry_tap_clicked": bool(retry_click.get("clicked")),
+                "retry_tap_method": str(retry_click.get("method") or "none"),
                 "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
                 "service_stayed_down_during_hold": stayed_down,
                 "auto_reconnected_after_start": auto_reconnected,
@@ -1449,6 +1492,26 @@ def _run_one_variant(
         )
 
 
+def _pep440_sort_key(version: str) -> tuple[int, int, int, int, int]:
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:(?:-rc\.|rc)(0|[1-9][0-9]*))?", version.strip())
+    if match is None:
+        raise ValueError(f"Unsupported Avibe package version: {version!r}")
+    rc = match.group(4)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)), 1 if rc is None else 0, 0 if rc is None else int(rc))
+
+
+def select_forward_upgrade_pair(
+    primary_version: str,
+    primary_wheel: Path,
+    peer_version: str,
+    peer_wheel: Path,
+) -> tuple[str, Path, str, Path]:
+    """Always orient Case D's `upgrade` variant older -> newer (never downgrade)."""
+    if _pep440_sort_key(primary_version) <= _pep440_sort_key(peer_version):
+        return primary_version, primary_wheel, peer_version, peer_wheel
+    return peer_version, peer_wheel, primary_version, primary_wheel
+
+
 def run_case_d(
     *,
     evidence: base.Evidence,
@@ -1472,17 +1535,22 @@ def run_case_d(
     uv_cache.mkdir(parents=True, exist_ok=True)
     uv_python.mkdir(parents=True, exist_ok=True)
 
-    specs: list[tuple[str, str, Path | None, str]] = [
-        ("restart", "case_d_restart", None, package_version),
-        ("upgrade", "case_d_upgrade", upgrade_wheel, upgrade_package_version),
-        ("long_gap", "case_d_long_gap", None, package_version),
+    upg_from_ver, upg_from_wheel, upg_to_ver, upg_to_wheel = select_forward_upgrade_pair(
+        package_version, initial_wheel, upgrade_package_version, upgrade_wheel
+    )
+    specs: list[tuple[str, str, Path, str, Path | None, str]] = [
+        ("restart", "case_d_restart", initial_wheel, package_version, None, package_version),
+        ("upgrade", "case_d_upgrade", upg_from_wheel, upg_from_ver, upg_to_wheel, upg_to_ver),
+        ("long_gap", "case_d_long_gap", initial_wheel, package_version, None, package_version),
     ]
     if include_retry_variant:
-        specs.append(("retry_with_service_down", "case_d_retry_with_service_down", None, package_version))
+        specs.append(
+            ("retry_with_service_down", "case_d_retry_with_service_down", initial_wheel, package_version, None, package_version)
+        )
     results: list[dict[str, Any]] = []
     any_failed = False
 
-    for variant_id, stage_name, target_wheel, expected_version in specs:
+    for variant_id, stage_name, start_wheel, start_version, target_wheel, expected_version in specs:
         started = time.monotonic()
         evidence.data["verdicts"][stage_name] = "fail"
         poll_capture: dict[str, Any] = {}
@@ -1492,8 +1560,8 @@ def run_case_d(
                 case_root=root / f"d-{variant_id}",
                 uv_cache=uv_cache,
                 uv_python=uv_python,
-                initial_wheel=initial_wheel,
-                initial_version=package_version,
+                initial_wheel=start_wheel,
+                initial_version=start_version,
                 target_wheel=target_wheel,
                 expected_version=expected_version,
                 app=app,
