@@ -31,6 +31,7 @@ pub mod hashing;
 pub mod health;
 pub mod launcher;
 pub mod login_path;
+pub mod migration;
 pub mod notifications;
 pub mod origin;
 pub mod pet;
@@ -44,8 +45,9 @@ pub mod window_frame;
 use std::sync::Arc;
 
 pub use bootstrap::{
-    BootstrapTrigger, DiscardStatus, RemovalOutcome, RuntimeHost, RuntimeHostSettings, StatusSink,
-    DEFAULT_POLL_INTERVAL, DEFAULT_PROBE_TIMEOUT, DEFAULT_READY_TIMEOUT, ORIGIN_ENV, READY_TIMEOUT_ENV,
+    BootstrapTrigger, DiscardStatus, ExternalAdoptionSnapshot, ExternalFenceToken, RemovalOutcome, RuntimeHost,
+    RuntimeHostSettings, StatusSink, DEFAULT_POLL_INTERVAL, DEFAULT_PROBE_TIMEOUT, DEFAULT_READY_TIMEOUT, ORIGIN_ENV,
+    READY_TIMEOUT_ENV,
 };
 pub use bootstrap_log::{BootstrapLog, BOOTSTRAP_LOG_NAME};
 pub use health::{HealthProbe, HttpHealthProbe, Presence};
@@ -53,6 +55,12 @@ pub use launcher::{
     vibe_executable_candidates, BundledVibeLauncher, CliOutcome, InstalledVibeLauncher, LaunchError, LaunchExit,
     LaunchWatch, LaunchedRuntime, ResolvedRuntimeLauncher, RuntimeLauncher, DESKTOP_BACKENDS_ROOT_ENV,
     DESKTOP_NPM_CLI_ENV, DESKTOP_RUNTIME_ROOT_ENV, UV_TOOL_BIN_DIR_ENV, VIBE_PATH_ENV,
+};
+pub use migration::{
+    current_avibe_home, recover_pending_journal, AutostartState, DatabaseRevisionCheck, ExternalVerbOutcome,
+    HostTakeoverOps, InProgressTakeoverJournal, JournalRecoveryOutcome, LauncherVerificationError, LockState,
+    MigrationStore, TakeoverFailureReason, TakeoverOfferStatus, TakeoverOutcome, TakeoverProgressStep, TakeoverStep,
+    TakeoverTimeouts, MIGRATION_STATE_FILE_NAME,
 };
 pub use origin::{
     is_shell_ui_url, wait_for_shell_ui_url, LoopbackOrigin, OriginError, ShellUiUrlWaitError, DEV_SERVER_PORT,

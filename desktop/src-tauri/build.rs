@@ -165,6 +165,9 @@ fn main() {
         "desktop_voice_adopt",
         "desktop_voice_stop",
         "desktop_voice_list_devices",
+        "desktop_migration_status",
+        "desktop_migration_dismiss",
+        "desktop_migration_start",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(manifest);
     // tauri-build embeds its Windows application manifest, which binds Common

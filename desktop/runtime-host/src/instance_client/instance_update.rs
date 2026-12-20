@@ -213,7 +213,7 @@ pub(crate) fn keep_checked_offer(mut read: Value, checked: Option<&Value>) -> Va
 
 /// PEP 440 ordering for the version forms a Runtime reports (`3.2.8`,
 /// `3.2.8rc4`, `3.2.8.post1`, `3.2.9.dev5`); `None` for anything else.
-fn pep440_key(value: &str) -> Option<(Vec<u64>, i8, u64, i64, u64)> {
+pub(crate) fn pep440_key(value: &str) -> Option<(Vec<u64>, i8, u64, i64, u64)> {
     let value = value.split('+').next()?;
     let end = value
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
