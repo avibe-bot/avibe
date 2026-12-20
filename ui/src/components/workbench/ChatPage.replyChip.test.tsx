@@ -521,6 +521,14 @@ describe('ChatPage reply chip integration', () => {
     });
     await waitFor(() => expect(mocks.composer).not.toBeNull());
     expect(mocks.composer!.replyTarget).toBeNull();
+    expect(mocks.composer!.replyClosed).toBe(false);
+    expect(mocks.composer!.replyAnnouncement).toBeNull();
+    await act(async () => {
+      await mocks.composer!.onSend('开关关闭时发普通消息');
+    });
+    expect(mocks.composer!.replyTarget).toBeNull();
+    expect(mocks.composer!.replyClosed).toBe(false);
+    expect(mocks.composer!.replyAnnouncement).toBeNull();
     const envelopeCalls = mocks.apiFetch.mock.calls.filter(([p]) => p === '/api/inbox/envelopes');
     expect(envelopeCalls).toHaveLength(0);
   });

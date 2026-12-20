@@ -302,5 +302,7 @@ describe('Composer reply chip', () => {
       ),
     );
     expect(document.querySelector('[data-reply-chip]')).toBeNull();
+    // With neither an armed target, a closed notice, nor attachments, the chip row is not rendered at all.
+    expect(document.querySelector('[data-composer-root] .flex.flex-wrap.gap-2')).toBeNull();
   });
 });

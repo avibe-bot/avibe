@@ -469,4 +469,36 @@ describe('useArmedReply', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps clearClosedNotice a zero-rerender no-op when the switch is off (no armed ask, no notice)', () => {
+    let renderCount = 0;
+    const { result } = renderHook(
+      () => {
+        renderCount += 1;
+        return useArmedReply({ sessionId: 'ses_pm', enabled: false, writable: true });
+      },
+      {
+        wrapper: ({ children }: { children: React.ReactNode }) => (
+          <MemoryRouter initialEntries={['/chat/ses_pm']}>
+            <Routes>
+              <Route path="/chat/:sessionId" element={<>{children}</>} />
+            </Routes>
+          </MemoryRouter>
+        ),
+      },
+    );
+
+    const rendersBefore = renderCount;
+    expect(result.current.armedReply).toBeNull();
+    expect(result.current.replyNotice).toBeNull();
+
+    act(() => {
+      result.current.clearClosedNotice();
+    });
+
+    expect(renderCount).toBe(rendersBefore);
+    expect(result.current.armedReply).toBeNull();
+    expect(result.current.replyNotice).toBeNull();
+    expect(mockApiFetch).not.toHaveBeenCalled();
+  });
 });
