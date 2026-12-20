@@ -25,6 +25,7 @@ export type PlainNoticeCode =
   | 'runtime_stop_failed'
   | 'launcher_exited'
   | 'ready_timeout'
+  | 'external_service_unavailable'
   | 'database_migration_timeout'
   | 'workbench_navigation_failed'
   | 'database_disk_full'
@@ -152,6 +153,7 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'runtime_stop_failed',
   'launcher_exited',
   'ready_timeout',
+  'external_service_unavailable',
   'database_migration_timeout',
   'workbench_navigation_failed',
   'database_disk_full',

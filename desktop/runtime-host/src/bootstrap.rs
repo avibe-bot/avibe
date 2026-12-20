@@ -271,11 +271,11 @@ struct LaunchState {
     /// It is the only stop authority, and it is re-read from every probe.
     owner: Option<Arc<dyn ResolvedRuntimeLauncher>>,
     /// The loopback origin of the last externally managed Runtime
-    /// (`Presence::Unmanaged`) this shell adopted. Automatic recovery
-    /// (`BootstrapTrigger::Recovery`) targeting this same origin may only
-    /// reconnect and must never spawn this app's own Runtime; only adopting
-    /// `Presence::Mine` clears this fence, and it survives `begin_run()` and
-    /// `forget()`.
+    /// (`Presence::Unmanaged`) this shell adopted. In-session reconnects
+    /// (`BootstrapTrigger::Recovery` and `BootstrapTrigger::Retry`) targeting
+    /// this same origin may only reconnect and must never spawn this app's own
+    /// Runtime; only adopting `Presence::Mine` clears this fence, and it
+    /// survives `begin_run()` and `forget()`.
     adopted_external_origin: Option<LoopbackOrigin>,
     /// The shell has evidence that a Runtime may still be alive, whether or not
     /// it is this shell's.
@@ -457,6 +457,23 @@ impl RuntimeHost {
         self.launched_runtime().owner.is_some()
     }
 
+    /// Whether this host is currently fenced to an externally managed Runtime
+    /// adopted at `origin`.
+    pub fn has_external_adoption_for(&self, origin: &LoopbackOrigin) -> bool {
+        let state = self.launched_runtime();
+        !state.stopping && state.adopted_external_origin.as_ref() == Some(origin)
+    }
+
+    /// Passively probes whether an adopted externally managed Runtime
+    /// (`Presence::Unmanaged`) is serving `origin` again, without starting a
+    /// bootstrap run, mutating ownership state, or spawning anything.
+    pub async fn is_external_origin_ready(&self, origin: &LoopbackOrigin) -> bool {
+        if !self.has_external_adoption_for(origin) {
+            return false;
+        }
+        self.probe.presence(origin, None).await == Presence::Unmanaged && self.has_external_adoption_for(origin)
+    }
+
     /// Stops this shell's Runtime, scoped to its identity, for Stop and Quit.
     ///
     /// `Refused` with `not_owned` means the shell has no Runtime to stop, and
@@ -593,7 +610,7 @@ impl RuntimeHost {
             let run = state.begin_run();
             (run, state.adopted_external_origin.clone())
         };
-        let external_recovery_origin = (trigger == BootstrapTrigger::Recovery)
+        let external_recovery_origin = matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::Retry)
             .then_some(adopted_external_origin)
             .flatten();
         publish(sink, BootstrapStatus::preparing());
@@ -839,7 +856,8 @@ impl RuntimeHost {
     }
 
     /// Waits for an adopted external Runtime (`Presence::Unmanaged`) to return
-    /// during automatic recovery without ever spawning this app's Runtime.
+    /// during automatic recovery or Retry without ever spawning this app's
+    /// Runtime.
     ///
     /// Reuses [`ReadyBudget`] and its database-migration pause. Adopts only
     /// `Presence::Unmanaged`; if a desktop-managed Runtime replaces it or the
@@ -912,10 +930,13 @@ impl RuntimeHost {
         if !self.receipt_run_current(run) {
             return publish(sink, receipt_invalid(origin, attempt));
         }
-        publish(
-            sink,
-            BootstrapStatus::failed(origin, attempt, budget.timeout_notice(), true),
-        )
+        let timeout_notice = budget.timeout_notice();
+        let notice = if timeout_notice.code == BootstrapNoticeCode::DatabaseMigrationTimeout {
+            timeout_notice
+        } else {
+            BootstrapNotice::new(BootstrapNoticeCode::ExternalServiceUnavailable)
+        };
+        publish(sink, BootstrapStatus::failed(origin, attempt, notice, true))
     }
 
     async fn wait_for_startup_receipt(
@@ -3169,7 +3190,10 @@ mod tests {
 
         let mismatch_recovery = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
         assert_eq!(mismatch_recovery.phase, BootstrapPhase::Failed);
-        assert_eq!(mismatch_recovery.notice.code, BootstrapNoticeCode::ReadyTimeout);
+        assert_eq!(
+            mismatch_recovery.notice.code,
+            BootstrapNoticeCode::ExternalServiceUnavailable
+        );
         assert_eq!(mismatch_recovery.origin, ORIGIN);
         assert_eq!(launcher.endpoint_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -3227,7 +3251,7 @@ mod tests {
             .insert(REBOUND_ORIGIN.to_owned(), Presence::Absent);
         let failed = host2.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
         assert_eq!(failed.phase, BootstrapPhase::Failed);
-        assert_eq!(failed.notice.code, BootstrapNoticeCode::ReadyTimeout);
+        assert_eq!(failed.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
         assert_eq!(failed.origin, REBOUND_ORIGIN);
         assert_eq!(launcher2.launch_calls.load(Ordering::SeqCst), 0);
     }

@@ -73,6 +73,13 @@ const designFrames = frames([
     notice: { code: 'ready_timeout', seconds: 120 },
     retryable: true,
   }),
+  frame('failed-external-service-unavailable', '失败卡片 · 命令行安装的 Avibe 未运行（引导终端启动并自动重连）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 60,
+    notice: { code: 'external_service_unavailable' },
+    retryable: true,
+  }),
   frame('failed-ownership-lost', '失败卡片 · 此地址上的运行时已更换（保留本地地址与文案对应）', {
     phase: 'failed',
     origin: LOOPBACK_ORIGIN,

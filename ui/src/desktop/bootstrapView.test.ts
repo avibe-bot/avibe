@@ -677,4 +677,47 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       documentTitle: zhCatalog.notRunningTitle,
     });
   });
+
+  it('renders external_service_unavailable in zh and en with the Try again button and unbroken vibe start', () => {
+    const unavailable = status({
+      phase: 'failed',
+      origin: LOOPBACK_ORIGIN,
+      notice: { code: 'external_service_unavailable' },
+      retryable: true,
+    });
+
+    const zhExpected = '这台电脑上的 Avibe 是用命令行安装的，现在没有运行。在终端里运行 vibe start，这里会自动连上。';
+    const enExpected = 'Avibe on this computer was installed from the command line and is not running. Run vibe start in a terminal; this window reconnects by itself.';
+
+    expect(zhCatalog.notices.external_service_unavailable).toBe(zhExpected);
+    expect(enCatalog.notices.external_service_unavailable).toBe(enExpected);
+
+    for (const [catalog, expected] of [
+      [zhCatalog, zhExpected],
+      [enCatalog, enExpected],
+    ] as const) {
+      const view = projectBootstrapCard(unavailable, catalog, { slow: true });
+      expect(view.phase).toBe('failed');
+      expect(view.message).toBe(expected);
+      expect(view.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
+      expect(view.hint).toBeNull();
+      expect(view.showHint).toBe(false);
+      expect(view.showTrack).toBe(false);
+      expect(view.origin).toBe(LOOPBACK_ORIGIN);
+      expect(view.showRetry).toBe(true);
+      expect(view.showHelp).toBe(false);
+      expect(view.showActions).toBe(true);
+      expect(view.documentTitle).toBe(catalog.notRunningTitle);
+
+      const container = document.createElement('div');
+      const card = mountBootstrapCard(container, '/logo.png');
+      applyBootstrapCardView(card, view, catalog);
+      expect(card.messageEl.textContent).toBe(expected);
+      expect(card.messageEl.querySelector('.desktop-bootstrap__command')?.textContent).toBe('vibe start');
+      expect(card.retryEl.hidden).toBe(false);
+      expect(card.retryEl.textContent).toBe(catalog.retry);
+      expect(card.helpEl.hidden).toBe(true);
+      expect(card.originEl.textContent).toBe(LOOPBACK_ORIGIN);
+    }
+  });
 });

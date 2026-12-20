@@ -50,6 +50,10 @@ pub enum BootstrapNoticeCode {
     RuntimeStopFailed,
     LauncherExited,
     ReadyTimeout,
+    /// An adopted externally managed Runtime did not return within the wait
+    /// budget; Desktop will not start its own Runtime and keeps watching for
+    /// it to come back.
+    ExternalServiceUnavailable,
     /// The wait reached its ceiling while the service was still updating its
     /// database.
     DatabaseMigrationTimeout,
@@ -322,6 +326,10 @@ mod tests {
             (BootstrapNoticeCode::RuntimeStopFailed, "runtime_stop_failed"),
             (BootstrapNoticeCode::LauncherExited, "launcher_exited"),
             (BootstrapNoticeCode::ReadyTimeout, "ready_timeout"),
+            (
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "external_service_unavailable",
+            ),
             (
                 BootstrapNoticeCode::DatabaseMigrationTimeout,
                 "database_migration_timeout",
