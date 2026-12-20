@@ -1187,14 +1187,14 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    lock_proc = psutil.Process(lock_pid)\n",
     "except (psutil.Error, OSError):\n",
     "    sys.exit(2)\n",
-    "if runtime._process_home_matches_current(lock_proc, require_marker=False) is False:\n",
+    "if runtime._process_home_matches_current(lock_proc, require_marker=False) is not True:\n",
     "    sys.exit(2)\n",
     "allowed_pids = {lock_pid}\n",
     "ui_pid = runtime._read_pid_file(paths.get_runtime_ui_pid_path())\n",
     "if ui_pid and runtime.pid_alive(ui_pid):\n",
     "    try:\n",
     "        ui_proc = psutil.Process(ui_pid)\n",
-    "        if runtime._process_home_matches_current(ui_proc, require_marker=False) is not False:\n",
+    "        if runtime._process_home_matches_current(ui_proc, require_marker=False) is True:\n",
     "            allowed_pids.add(ui_pid)\n",
     "    except (psutil.Error, OSError):\n",
     "        pass\n",
@@ -1207,14 +1207,18 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "except (psutil.Error, OSError):\n",
     "    lock_ppid = None\n",
     "def related(pid):\n",
-    "    if pid in allowed_pids:\n",
-    "        return True\n",
+    "    if not runtime.pid_alive(pid):\n",
+    "        return False\n",
     "    try:\n",
     "        p = psutil.Process(pid)\n",
+    "        if runtime._process_home_matches_current(p, require_marker=False) is not True:\n",
+    "            return False\n",
+    "        if pid in allowed_pids:\n",
+    "            return True\n",
     "        if p.ppid() == lock_pid or (lock_ppid and lock_ppid > 1 and p.ppid() == lock_ppid):\n",
-    "            return runtime._process_home_matches_current(p, require_marker=False) is not False\n",
+    "            return True\n",
     "        if lock_pgid and hasattr(os, 'getpgid') and os.getpgid(pid) == lock_pgid:\n",
-    "            return runtime._process_home_matches_current(p, require_marker=False) is not False\n",
+    "            return True\n",
     "    except (psutil.Error, OSError):\n",
     "        return False\n",
     "    return False\n",
@@ -1236,6 +1240,9 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    sys.exit(3)\n",
     "if not any(related(pid) for pid in listener_pids):\n",
     "    sys.exit(4)\n",
+    "available2, lock_pid2 = runtime.service_instance_lock_available()\n",
+    "if available2 or lock_pid2 != lock_pid or not runtime.pid_alive(lock_pid):\n",
+    "    sys.exit(5)\n",
     "sys.exit(0)\n",
 );
 
@@ -4088,6 +4095,8 @@ mod tests {
                 "import os\n",
                 "CONN_LISTEN = 'LISTEN'\n",
                 "class Error(Exception): pass\n",
+                "class NoSuchProcess(Error): pass\n",
+                "_proc_calls = {}\n",
                 "class _Addr:\n",
                 "    def __init__(self, port): self.port = port\n",
                 "class _Conn:\n",
@@ -4096,7 +4105,13 @@ mod tests {
                 "        self.laddr = _Addr(port)\n",
                 "        self.pid = pid\n",
                 "class Process:\n",
-                "    def __init__(self, pid): self.pid = pid\n",
+                "    def __init__(self, pid):\n",
+                "        _proc_calls[pid] = _proc_calls.get(pid, 0) + 1\n",
+                "        vanish = int(os.environ.get('TEST_VANISH_PID', '0'))\n",
+                "        vanish_on = int(os.environ.get('TEST_VANISH_CALL', '1'))\n",
+                "        if vanish and pid == vanish and _proc_calls[pid] >= vanish_on:\n",
+                "            raise NoSuchProcess(pid)\n",
+                "        self.pid = pid\n",
                 "    def ppid(self): return 1\n",
                 "    def net_connections(self, kind='tcp'): return []\n",
                 "def net_connections(kind='tcp'):\n",
@@ -4114,7 +4129,12 @@ mod tests {
                 "    if os.environ.get('TEST_LOCK_FREE') == '1': return True, None\n",
                 "    return False, int(os.environ['TEST_LOCK_PID'])\n",
                 "def pid_alive(pid): return pid > 0\n",
-                "def _process_home_matches_current(proc, require_marker=False): return True\n",
+                "def _process_home_matches_current(proc, require_marker=False):\n",
+                "    mode = os.environ.get('TEST_HOME_MATCH', 'true')\n",
+                "    if mode == 'none': return None\n",
+                "    if mode == 'false': return False\n",
+                "    if mode == 'ui_none' and proc.pid == int(os.environ.get('TEST_UI_PID', '0')): return None\n",
+                "    return True\n",
                 "def _read_pid_file(path):\n",
                 "    v = int(os.environ.get('TEST_UI_PID', '0'))\n",
                 "    return v if v > 0 else None\n",
@@ -4122,7 +4142,13 @@ mod tests {
         )
         .unwrap();
 
-        let run = |lock_pid: &str, ui_pid: &str, listener_pid: &str, lock_free: &str| {
+        let run = |lock_pid: &str,
+                   ui_pid: &str,
+                   listener_pid: &str,
+                   lock_free: &str,
+                   home_match: &str,
+                   vanish_pid: &str,
+                   vanish_call: &str| {
             Command::new(python)
                 .env("PYTHONPATH", &root)
                 .env("AVIBE_VERIFY_PORT", "5123")
@@ -4130,6 +4156,9 @@ mod tests {
                 .env("TEST_UI_PID", ui_pid)
                 .env("TEST_LISTENER_PID", listener_pid)
                 .env("TEST_LOCK_FREE", lock_free)
+                .env("TEST_HOME_MATCH", home_match)
+                .env("TEST_VANISH_PID", vanish_pid)
+                .env("TEST_VANISH_CALL", vanish_call)
                 .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -4138,16 +4167,24 @@ mod tests {
                 .success()
         };
 
-        // Listener PID matches lock holder PID -> proved!
-        assert!(run("1001", "0", "1001", "0"));
-        // Listener PID matches home's recorded UI PID -> proved!
-        assert!(run("1001", "1002", "1002", "0"));
+        // Listener PID matches lock holder PID with affirmative home match -> proved!
+        assert!(run("1001", "0", "1001", "0", "true", "0", "1"));
+        // Listener PID matches home's recorded UI PID with affirmative home match -> proved!
+        assert!(run("1001", "1002", "1002", "0", "true", "0", "1"));
         // Listener PID belongs to ANOTHER home (2009) while A holds lock (1001) -> REJECTED!
-        assert!(!run("1001", "1002", "2009", "0"));
+        assert!(!run("1001", "1002", "2009", "0", "true", "0", "1"));
         // Lock is free -> REJECTED!
-        assert!(!run("1001", "1002", "1001", "1"));
+        assert!(!run("1001", "1002", "1001", "1", "true", "0", "1"));
         // No listener on port -> REJECTED!
-        assert!(!run("1001", "1002", "0", "0"));
+        assert!(!run("1001", "1002", "0", "0", "true", "0", "1"));
+        // S2a negative test 1: _process_home_matches_current returns None while listener == lock_pid -> MUST REFUSE!
+        assert!(!run("1001", "0", "1001", "0", "none", "0", "1"));
+        // S2a negative test 2: _process_home_matches_current returns None for ui_pid while listener == ui_pid -> MUST REFUSE!
+        assert!(!run("1001", "1002", "1002", "0", "ui_none", "0", "1"));
+        // S2a negative test 3: lock_pid vanishes on Process(lock_pid) lookup -> MUST REFUSE!
+        assert!(!run("1001", "0", "1001", "0", "true", "1001", "1"));
+        // S2a negative test 4: listener pid vanishes mid-inspection (on second Process(pid) call) -> MUST REFUSE!
+        assert!(!run("1001", "0", "1001", "0", "true", "1001", "2"));
 
         std::fs::remove_dir_all(root).ok();
     }

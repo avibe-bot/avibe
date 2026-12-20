@@ -1246,7 +1246,7 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
             (Some(recorded), Some(current)) => recorded == current,
             _ => false,
         };
-        if id_matches {
+        if id_matches && ops.verify_origin_owned_by_home(checked_home).await {
             if store.record_completed(checked_home, journal.launcher.clone(), None, journal.autostart_was_on) {
                 log.record(
                     "migration.journal_recovery",
@@ -1303,8 +1303,17 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
         }
     }
 
-    // Re-check (b) after any S3 settle wait: only clear if STILL Held + Unmanaged!
+    // Re-check (b) after any S3 settle wait: only clear if STILL Held + Unmanaged
+    // AND the live listener at `origin` is affirmatively proved to belong to
+    // `checked_home`'s lock holder (S2b). Otherwise keep journal and route as case (d).
     if lock_state == LockState::Held && bundled_presence == Presence::Unmanaged {
+        if !ops.verify_origin_owned_by_home(checked_home).await {
+            log.record(
+                "migration.journal_recovery",
+                &[("outcome", "incomplete_origin_mismatch".into())],
+            );
+            return JournalRecoveryOutcome::RollbackIncomplete;
+        }
         let autostart_restored = if journal.autostart_was_on {
             if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
                 log.record(
@@ -4303,5 +4312,88 @@ mod tests {
             query_macos_autostart_state(bogus_launcher, custom_home, Duration::from_secs(1)).await,
             AutostartState::Disabled
         );
+    }
+
+    /// Negative test for S2b: during startup crash-journal recovery, if home A
+    /// still holds its `service.lock` while ANOTHER home took A's old origin
+    /// (answering `Unmanaged` or even `Mine`), `verify_origin_owned_by_home`
+    /// returns false and startup recovery MUST NOT clear the journal or run
+    /// `autostart_on`, returning `RollbackIncomplete` so Desktop routes to
+    /// case (d) (`#5882` fence + `Recovery`).
+    #[tokio::test(start_paused = true)]
+    async fn s2b_startup_recovery_refuses_to_clear_journal_when_origin_listener_is_not_owned_by_home() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join(".avibe");
+        fs::create_dir_all(&home).unwrap();
+        let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
+        let launcher = PathBuf::from("/Users/test/.local/bin/vibe");
+
+        assert!(store.begin_in_progress(
+            &home,
+            launcher,
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal = store.load_for_home(&home).unwrap().in_progress.unwrap();
+
+        // Held + Unmanaged at origin, but listener belongs to another home -> MUST NOT clear!
+        let ops_unmanaged_other = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                initial_autostart: Some(AutostartState::Disabled),
+                origin_owned_by_home: Some(false),
+                ..Default::default()
+            },
+        );
+        *ops_unmanaged_other.bundled_presence.lock().unwrap() = Presence::Unmanaged;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_unmanaged_other,
+                &store,
+                &home,
+                &journal,
+                &BootstrapLog::disabled(),
+                fast_timeouts(),
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert!(
+            ops_unmanaged_other.events().is_empty(),
+            "must do nothing destructive on origin mismatch"
+        );
+        assert!(
+            store.has_pending_journal(&home),
+            "must preserve journal when origin listener != home lock holder"
+        );
+
+        // Held + Mine at origin (same bundle SHA!), but listener belongs to another home -> MUST NOT complete!
+        let ops_mine_other = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                origin_owned_by_home: Some(false),
+                ..Default::default()
+            },
+        );
+        *ops_mine_other.bundled_presence.lock().unwrap() = Presence::Mine { ready: true };
+        assert_eq!(
+            recover_pending_journal(
+                &ops_mine_other,
+                &store,
+                &home,
+                &journal,
+                &BootstrapLog::disabled(),
+                fast_timeouts(),
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert!(ops_mine_other.events().is_empty());
+        assert!(store.has_pending_journal(&home));
+        assert!(store.load_for_home(&home).unwrap().migrated_at.is_none());
     }
 }
