@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Mapping, Optional, Union
 
 logger = logging.getLogger(__name__)
@@ -931,6 +931,15 @@ class ToolResultMessage:
                 raise ValueError(f"{self.tool_name} never falls back: only a search tool runs as its function")
             if self.is_error != (self.hosted.record.status in ("failed", "incomplete")):
                 raise ValueError("a hosted result is an error exactly when its record failed or is incomplete")
+
+    def with_projected_content(self, content: tuple[UserContent, ...]) -> ToolResultMessage:
+        """A fetch record describes only the complete quotation, never a context cut."""
+        if content == self.content:
+            return self
+        hosted = self.hosted
+        if hosted is not None and isinstance(hosted.record, WebFetchRecord):
+            hosted = None
+        return replace(self, content=content, hosted=hosted)
 
     @property
     def role(self) -> Literal["tool_result"]:

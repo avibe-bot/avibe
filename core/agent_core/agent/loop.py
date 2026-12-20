@@ -3027,9 +3027,8 @@ class Agent:
             # A side turn's call has no committed response, so no instance: it starts no job (F4).
             result = await self._execute(tool, call, None, _silent)
         # Every other result that enters the turn is bounded to the room the window leaves (C-9 section 6).
-        return ToolResultMessage(
-            call.id, call.name, fit_result(result.content, limit, extra=extra), result.is_error, hosted=result.hosted
-        )
+        message = ToolResultMessage(call.id, call.name, result.content, result.is_error, hosted=result.hosted)
+        return message.with_projected_content(fit_result(message.content, limit, extra=extra))
 
     async def _drop(
         self,
