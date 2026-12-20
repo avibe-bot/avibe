@@ -715,11 +715,27 @@ def service_instance_migrating(pid: int) -> bool:
     )
 
 
+def service_instance_running(pid: int) -> bool:
+    """Verify a running record for a caller-proven live service lock holder."""
+    record = read_service_instance_lock_record()
+    if not record or record.get('pid') != pid or record.get('phase') != SERVICE_PHASE_RUNNING:
+        return False
+    # Older services omitted the field. A present but unreadable birth is not
+    # a legacy record and cannot excuse a migration lock.
+    if 'start_token' not in record:
+        return True
+    token = record['start_token']
+    return isinstance(token, str) and token == process_start_token(pid)
+
+
 def database_migration_in_progress(db_path: Path | None = None) -> bool:
     """Nonblocking UI admission, including migrations without a service owner."""
-    from storage.lock import migration_lock_busy
+    from storage.lock import migration_lock_busy, migration_lock_state
 
     try:
+        target = db_path or paths.get_sqlite_state_path()
+        if db_path is not None and target.resolve() != paths.get_sqlite_state_path().resolve():
+            return migration_lock_busy(target)
         # Avoid a PID/ownership probe on every ordinary HTTP request. Never
         # trust a stale phase alone: check both live ownership and process birth.
         record = read_service_instance_lock_record()
@@ -727,7 +743,13 @@ def database_migration_in_progress(db_path: Path | None = None) -> bool:
             holder = resolve_service_owner_pid(include_starting=False)
             if holder is not None and service_instance_migrating(holder):
                 return True
-        return migration_lock_busy(db_path or paths.get_sqlite_state_path())
+        state = migration_lock_state(target)
+        if state != 'held':
+            return state == 'unknown'
+        # A running service excludes upgrades and offline restores, but its
+        # backup pruning and expiry also take this lock.
+        holder = resolve_service_owner_pid(include_starting=False)
+        return holder is None or not service_instance_running(holder)
     except OSError:
         return True  # An unreadable lock is not permission to enter SQLite.
 

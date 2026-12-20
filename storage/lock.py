@@ -282,6 +282,10 @@ def _acquire_file_lock(
 
 
 def migration_lock_busy(db_path: Path) -> bool:
+    return migration_lock_state(db_path) in ('held', 'unknown')
+
+
+def migration_lock_state(db_path: Path) -> LockHolderState:
     """Read the migration lock without creating it or altering its PID/ownership.
 
     Use a separate *shared* handle so concurrent probes never block one another.
@@ -294,18 +298,18 @@ def migration_lock_busy(db_path: Path) -> bool:
         with _registry_lock:
             state = _states.get(key)
             if state is not None and state.depth:
-                return True
+                return 'held'
         try:
             handle = open(path, 'r', encoding='utf-8')
         except FileNotFoundError:
-            return False
-        lease = _try_shared_lease(handle)
+            return 'missing'
+        lease = _try_shared_lease(handle, distinguish_errors=True)
         if lease is None:
-            return True
+            return 'held'
         lease.close()
-        return False
+        return 'free'
     except OSError:
-        return True
+        return 'unknown'
 
 
 def try_shared_file_lease(lock_path: Path) -> IO[str] | None:
@@ -328,7 +332,7 @@ class _WinOverlapped(Structure):
 _WIN_OVERLAPPED_PTR = POINTER(_WinOverlapped)
 
 
-def _try_shared_lease(handle: IO[str]) -> IO[str] | None:
+def _try_shared_lease(handle: IO[str], *, distinguish_errors: bool = False) -> IO[str] | None:
     try:
         handle.seek(0)
         if os.name == 'nt':
@@ -349,7 +353,9 @@ def _try_shared_lease(handle: IO[str]) -> IO[str] | None:
     except BaseException as exc:
         handle.close()
         if isinstance(exc, OSError):
-            return None
+            # Only a real lock conflict can be explained by backup housekeeping.
+            if not distinguish_errors or isinstance(exc, BlockingIOError) or getattr(exc, 'winerror', None) == 33:
+                return None
         raise
     return handle
 

@@ -4626,7 +4626,7 @@ async def ready():
     """Report whether the UI and its authoritative Controller are ready."""
 
     from starlette.concurrency import run_in_threadpool
-    from storage.lock import migration_lock_busy
+    from storage.lock import migration_lock_state
     from vibe import internal_client, runtime
     from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV, desktop_runtime_id
 
@@ -4657,9 +4657,9 @@ async def ready():
         return unavailable("owner_probe_failed")
     # A standalone migrator may not have a service record. It can report
     # the phase but never progress, which requires a validated owner below.
-    lock_busy = await run_in_threadpool(migration_lock_busy, paths.get_sqlite_state_path())
+    lock_state = await run_in_threadpool(migration_lock_state, paths.get_sqlite_state_path())
     if owner_before is None:
-        if lock_busy:
+        if lock_state in ('held', 'unknown'):
             return unavailable('database_migrating')
         starting_owner = await resolve_owner(include_starting=True)
         if starting_owner is owner_probe_failed:
@@ -4674,8 +4674,11 @@ async def ready():
     except Exception:
         logger.debug("Failed to read the service phase for readiness", exc_info=True)
         migrating = False
-    if not migrating and lock_busy:
-        return unavailable('database_migrating')
+    if not migrating and lock_state in ('held', 'unknown'):
+        # Only a proved running owner can explain contention as backup
+        # housekeeping. Inspection failures are never evidence of contention.
+        if lock_state == 'unknown' or not await asyncio.to_thread(runtime.service_instance_running, owner_before):
+            return unavailable('database_migrating')
     if migrating:
         # Desktop recognizes only the exact four-field JSON body, including
         # shells installed before progress was introduced.

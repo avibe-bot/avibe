@@ -113,6 +113,62 @@ def _bound(monkeypatch, tmp_path):
     return config
 
 
+@pytest.mark.parametrize('owner', ['none', 'starting', 'stale', 'reused', 'invalid', 'running', 'legacy'])
+def test_only_live_running_owner_can_explain_backup_lock(monkeypatch, tmp_path, owner):
+    _bound(monkeypatch, tmp_path)
+    db = paths.get_sqlite_state_path()
+    if owner not in ('none', 'stale'):
+        runtime.acquire_service_instance_lock()
+    try:
+        if owner not in ('none', 'starting'):
+            if owner == 'stale':
+                # Even a matching process birth cannot replace a live flock.
+                runtime.acquire_service_instance_lock()
+            runtime.mark_service_instance_started()
+            record = runtime.read_service_instance_lock_record()
+            if owner == 'stale':
+                runtime.release_service_instance_lock()
+            if owner == 'legacy':
+                record.pop('start_token')
+            elif owner in ('reused', 'invalid'):
+                record['start_token'] = 'wrong-birth' if owner == 'reused' else 123
+            monkeypatch.setattr(runtime, 'read_service_instance_lock_record', lambda: record)
+
+        async def healthy():
+            return {'ok': True, 'service': 'vibe-remote-internal', 'version': 1}
+
+        monkeypatch.setattr(internal_client, 'health_identity', healthy)
+        client = ui_server.app.test_client()
+        with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+            migrating = owner not in ('running', 'legacy')
+            assert runtime.database_migration_in_progress() is migrating
+            assert runtime.database_migration_in_progress(db) is migrating
+            response = client.get('/ready')
+            if migrating:
+                assert response.status_code == 503 and response.get_json()['code'] == 'database_migrating'
+            else:
+                assert response.status_code == 200 and response.get_json()['ready']
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_running_service_cannot_override_unknown_or_other_database_lock(monkeypatch, tmp_path):
+    _bound(monkeypatch, tmp_path)
+    runtime.acquire_service_instance_lock()
+    try:
+        runtime.mark_service_instance_started()
+        other = tmp_path / 'other' / 'vibe.sqlite'
+        with lock.MigrationFileLock(lock.migration_lock_path_for(other)):
+            assert runtime.database_migration_in_progress(other)
+        path = lock.migration_lock_path_for(paths.get_sqlite_state_path())
+        path.unlink(missing_ok=True)
+        path.mkdir(parents=True)
+        assert runtime.database_migration_in_progress()
+        assert ui_server.app.test_client().get('/ready').get_json()['code'] == 'database_migrating'
+    finally:
+        runtime.release_service_instance_lock()
+
+
 def test_revision_keeps_watermark_but_defers_sqlite_until_next_observation(monkeypatch, tmp_path):
     config = _bound(monkeypatch, tmp_path)
     write = Mock()
@@ -400,6 +456,13 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                 assert cutover.receipt_current(conn, config)
             assert client.get('/health').json() == {'status': 'ok'}
             assert client.get('/ready').json()['ready'] is True
+            # Startup pruning and hourly backup expiry reuse the migration
+            # lock after readiness. Neither is another service migration.
+            with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+                ready = client.get('/ready')
+                assert ready.status_code == 200 and ready.json()['ready'] is True
+                assert client.get('/health').json() == {'status': 'ok'}
+                assert client.get('/api/config').status_code == 200
             repaired = client.post(route, json={'subscription': payload, 'binding_repair': True}, headers=csrf)
             assert repaired.status_code == 200 and repaired.json()['accepted']
         finally:
