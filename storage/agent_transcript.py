@@ -504,6 +504,9 @@ class SQLiteTranscriptStore:
         if replied is None:
             replied = has_reply(stored_message)
         display_text = self._render(stored_message, final=final, replied=replied)
+        resolved_type = _response_type(
+            message, final=final, display_text=display_text, replied=replied, superseded=superseded
+        )
 
         def work(conn: Connection) -> ContextEntry:
             origin = _turn_origin(conn, session_id, agent_name, turn_id)
@@ -523,14 +526,14 @@ class SQLiteTranscriptStore:
                 author="agent",
                 source="agent",
                 author_name=origin.agent_name,
-                message_type=_response_type(
-                    message, final=final, display_text=display_text, replied=replied, superseded=superseded
-                ),
+                message_type=resolved_type,
+                context_seq=seq,
+                # Internal steps never need a later Session-wide mark-read write.
+                read_on_insert=resolved_type == "assistant",
                 text=display_text,
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
-            conn.execute(messages.update().where(messages.c.id == row["id"]).values(context_seq=seq))
             return ContextEntry(
                 session_id, seq, "response", row["id"], message=replace(stored_message, transcript_row_id=row["id"]),
                 payload=_with_carry_facts("response", stored_model, row_metadata), created_at=_epoch(row["created_at"]),

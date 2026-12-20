@@ -404,6 +404,21 @@ def test_visible_replay_promotes_suppressed_nonterminal_output(isolated_state, m
     assert promoted["metadata"] == expected_metadata
 
 
+@pytest.mark.parametrize("previous_type", ["assistant", "result"])
+def test_suppressed_replay_resets_read_only_for_a_new_reply(isolated_state, previous_type):
+    target = dict(platform="avibe", scope_id=None, session_id=None, native_message_id="out-1")
+    with create_sqlite_engine().begin() as conn:
+        local = messages_service.append(
+            conn, **target, author="agent", message_type=previous_type, text="local",
+            metadata={"delivery_suppressed": True}, read_at="2026-05-30T12:00:00Z",
+        )
+        promoted = messages_service.promote_suppressed_native_message(
+            conn, **target, message_type="result", text="visible",
+        )
+        assert promoted["id"] == local["id"]
+        assert promoted["read_at"] == (None if previous_type == "assistant" else local["read_at"])
+
+
 def test_persist_agent_reuses_cached_sqlite_engine(isolated_state, monkeypatch):
     import storage.db as sqlite_db
 
