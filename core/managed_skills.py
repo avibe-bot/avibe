@@ -943,14 +943,15 @@ def resolve_skills(
         catalog_root=builtin_catalog_root,
     )
     if builtin_root is not None:
-        candidates.extend(
-            _scan_root(
-                builtin_root,
-                priority=(0, 0, 0),
-                budget=builtin_budget,
-                skip_catalog_noise=True,
-            )
+        builtins = _scan_root(
+            builtin_root,
+            priority=(0, 0, 0),
+            budget=builtin_budget,
+            skip_catalog_noise=True,
         )
+        # Unlike an unmet `requires`, off means absent even for explicit
+        # loads. Do not shadow a project's own Skill by the same name.
+        candidates.extend(skill for skill in builtins if skill.name != "use-mail" or _mailbox_enabled())
 
     compatibility_budget = _DiscoveryBudget()
     compatibility_directory_identities: set[tuple[int, int]] = set()
@@ -1018,6 +1019,19 @@ def resolve_skills(
         if current is None or candidate.priority < current.priority:
             winners[candidate.name] = candidate
     return sorted((_with_availability(skill) for skill in winners.values()), key=lambda skill: skill.name)
+
+
+def _mailbox_enabled() -> bool:
+    try:
+        if not paths.get_sqlite_state_path().is_file():
+            return False
+        from core.mail import mailbox_enabled
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return mailbox_enabled(conn)
+    except Exception:
+        return False
 
 
 def _source_filter_enabled() -> bool:
