@@ -242,7 +242,7 @@ def _read(text):
             refs = []
         changed = data.get('changed')
         changes = [_scalar(c) for c in changed] if isinstance(changed, list) else _scalar(changed).splitlines()
-        return _fields(_scalar(data.get('doing')), _scalar(data.get('state')), _scalar(data.get('attention')),
+        return _fields(_scalar(data.get('doing')), _scalar(data.get('state')), _scalar(data.get('attention', 'none')),
                        refs, changes, _scalar(data.get('notes')), warnings)
     except (ValueError, RecursionError):
         return _unparsed(text)

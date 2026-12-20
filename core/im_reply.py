@@ -197,6 +197,7 @@ def _claim_path(call: CallInstance) -> str:
 def _public_receipt(saved: str) -> dict:
     receipt = json.loads(saved)
     receipt.pop('display_text', None)  # Room projection only, never echo the body in the tool result.
+    receipt.pop('silent_envelope', None)
     return receipt
 
 
@@ -225,8 +226,8 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
     with engine.begin() as conn:
         room_send = receipt and receipt.get('ok') and receipt['room'].startswith('avibe::channel::')
         evidence = receipt or {'ok': False, 'code': 'uncertain'}
-        if room_send:
-            # The receipt IS the send. Serialize it with close, flag and Bot changes.
+        if room_send or room_envelope:
+            # The receipt IS the send (or silent close). Serialize it with route changes.
             reserve_write_lock(conn)
             destination(engine, call.session_id, parse_room(receipt['room']), reply_to, transaction=conn)
             if not room_envelope or room_envelope[0]:
@@ -238,10 +239,14 @@ def claim(engine: Engine, call: CallInstance, receipt: dict | None = None, *, re
         if receipt is None:
             write = write.where(previous.is_(None))
         if conn.execute(write).rowcount == 1:
-            if room_send and room_envelope:
+            if room_envelope:
                 from core.message_mirror import persist_room_envelope
 
-                persist_room_envelope(conn, call.session_id, *room_envelope, receipt.get('message_id'))
+                observation = persist_room_envelope(conn, call, *room_envelope, receipt.get('message_id'))
+                if observation is not None:
+                    # One model response can contain several independent reply calls.
+                    value = json.dumps({**evidence, 'silent_envelope': observation})
+                    conn.execute(messages.update().where(*owner).values(metadata_json=func.json_set(meta, path, value)))
             return None
         saved = conn.scalar(select(previous).where(*owner))
         return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}

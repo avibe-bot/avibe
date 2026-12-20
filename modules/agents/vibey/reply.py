@@ -80,7 +80,7 @@ class ReplyTool:
         sent = []
         try:
             receipt = await self._send(arguments, ctx, sent)
-            if receipt["room"].startswith("avibe::channel::"):
+            if receipt["room"].startswith("avibe::channel::") or '_envelope' in receipt:
                 from core.inbox_events import bus
 
                 envelope = receipt.pop('_envelope', None)
@@ -139,7 +139,9 @@ class ReplyTool:
         elif parsed.visible_text.strip() != body:
             raise Refused("unsupported")
         platform = room.platform
-        if platform == "avibe":
+        # A silent close has no native I/O. Authorize and apply it in the same
+        # transaction as its call receipt, just like an Avibe room send.
+        if platform == "avibe" or (parsed.envelope and not body):
             if len(body) > DEFAULT_RESULT_MAX_CHARS:
                 raise Refused("failed")
             if ctx.cancel.cancelled or not self.live():
@@ -150,9 +152,6 @@ class ReplyTool:
             return receipt
         body = _without_broadcast(platform, body)
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
-        if parsed.envelope and not body:
-            await self._persist_envelope(target, body, parsed.envelope)
-            return {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to)}
         # Validate the requested message above, but send and report the same native
         # parent. Slack and Lark address the thread root, not a nested reply.
         threaded = platform in {"slack", "lark"}

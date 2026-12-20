@@ -181,6 +181,8 @@ async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_mar
 
     closed = await invoke_new('<envelope closes="Need a decision"/>', "close")
     assert json.loads(closed.content[0].text)["ok"]
+    unmatched = await invoke_new('<envelope closes="Never opened"/>', 'miss')
+    assert json.loads(unmatched.content[0].text)['ok']
     assert client.send_message.await_count == sent_before
     malformed = await invoke_new('Visible <envelope subject="broken"', "malformed")
     malformed_receipt = json.loads(malformed.content[0].text)
@@ -189,6 +191,13 @@ async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_mar
     with engine.connect() as conn:
         row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
     assert row["closed_at"] and row["closed_by"] == "author"
+    from datetime import date
+    from scripts.whiteboard_report import envelope_part
+
+    with engine.connect() as conn:
+        metrics = envelope_part(conn.connection.driver_connection, date.min, date.max)
+    assert metrics['closed_by'] == {'author_via_closes': 1}
+    assert metrics['closes_matched_false'] == 1
 
 async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
     invoke, client, _ = send

@@ -24,6 +24,8 @@ def test_digest_wrapper_subtracts_attention_and_asks_but_reader_keeps_compatibil
     text = question(datetime(2026, 12, 20, tzinfo=timezone.utc), None, "English").text
     assert '"attention"' not in text
     assert '"relation": "asks"' not in text
+    current = validate('{"doing":"testing","state":"advancing","refs":[],"changed":[],"notes":""}')
+    assert current['warnings'] == [] and current['attention'] == 'none'
     parsed = validate('{"doing":"still waiting","state":"needs-owner","attention":"soon",'
                       '"refs":[{"relation":"asks","ref":"owner","text":"which way?"}]}')
     assert parsed["attention"] == "soon"
@@ -252,6 +254,16 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
             ]
         ],
     )
+    # The HTTP boundary strips the raw hint and writes terminal_source; only a bound Board answer retains its distinction.
+    conn.executemany("INSERT INTO messages VALUES (?,?,?,?,'{}','user')", [
+        (f'input-{i}', 'after', day.isoformat(), json.dumps({'quick_reply_for': 'm1', **metadata}))
+        for i, metadata in enumerate([
+            {'input_surface': 'board', 'terminal_source': {'type': 'browser', 'surface': 'main'}},
+            *({'terminal_source': {'type': 'browser', 'surface': surface}}
+              for surface in ('main', 'mini', 'ask_vibey', 'notification_reply')),
+            {'terminal_source': {'type': 'unknown'}},
+        ])
+    ])
     conn.commit()
     report = REPORT.report_window(conn, datetime(2026, 12, 12).date(), datetime(2026, 12, 12).date(),
                                  "2026-12-10T00:00:00Z")
@@ -269,6 +281,7 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
          "closed_at": (answered + timedelta(minutes=i)).isoformat()} for i in range(21, 1, -1)
     ]
     assert report["digest_runs"]["runs"] == 1
+    assert report['envelopes']['input_surface'] == {'board': 1, 'chat': 4, 'unknown': 1}
     assert report["envelopes"]["rows"]["answered"] == 0  # Refusals are not accepted answers.
     assert report["answers"]["stale_bound_replies"] == 2
     assert report["answers"]["stale_by_day"] == {"2026-12-12": 2}

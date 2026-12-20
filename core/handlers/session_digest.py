@@ -177,7 +177,11 @@ class Digests:
                 outcome = error if valid else 'stale_request'
                 settled = store.finish(conn, sid, started, digest=digest if valid else None, error=outcome)
                 if not settled:
-                    return False  # Reclaimed Session or superseded reservation: do not resurrect it.
+                    # Reset/return fences the answer, not the bill. A hard delete
+                    # removes the Session under this same write lock.
+                    if not conn.exec_driver_sql('SELECT 1 FROM agent_sessions WHERE id=?', (sid,)).first():
+                        return False
+                    valid, outcome = False, 'stale_request'
                 store.record_run(
                     conn,
                     session_id=sid,

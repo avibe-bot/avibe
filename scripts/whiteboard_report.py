@@ -151,13 +151,38 @@ def envelope_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return rows(conn, "SELECT * FROM session_envelopes ORDER BY created_at, message_id")
 
 
-def message_envelope(conn: sqlite3.Connection, message_id: str | None) -> dict[str, Any]:
+def _silent_closes(metadata_json: str | None):
+    # Tool receipts are JSON strings keyed per call on the committed response.
+    try:
+        metadata = json.loads(metadata_json or '{}')
+    except (ValueError, TypeError):
+        return
+    if not isinstance(metadata, dict):
+        return
+    for key, saved in metadata.items():
+        if not key.startswith('im_send_') or not isinstance(saved, str):
+            continue
+        try:
+            receipt = json.loads(saved)
+        except ValueError:
+            continue
+        if isinstance(receipt, dict) and receipt.get('ok') is True:
+            observation = receipt.get('silent_envelope')
+            if isinstance(observation, dict):
+                yield observation
+
+
+def message_envelope(conn: sqlite3.Connection, message_id: str | None, *, closed_at: str | None = None) -> dict[str, Any]:
     if not message_id or not has_table(conn, "messages"):
         return {}
     result = rows(conn, "SELECT content_json, metadata_json FROM messages WHERE id=?", (message_id,))
     if not result:
         return {}
     row = result[0]
+    if closed_at:
+        for observation in _silent_closes(row['metadata_json']):
+            if observation.get('created_at') == closed_at and observation.get('closes_matched') is True:
+                return observation
     try:
         content = json.loads(row["content_json"] or "{}")
     except (TypeError, ValueError):
@@ -174,7 +199,7 @@ def closure_kind(conn: sqlite3.Connection, row: sqlite3.Row, end: date) -> str:
         return "owner"
     if row["closed_by"] != "author":
         return str(row["closed_by"] or "unknown")
-    closer = message_envelope(conn, row["closed_by_message_id"])
+    closer = message_envelope(conn, row["closed_by_message_id"], closed_at=row['closed_at'])
     old_key = str(row["subject"] or "").strip().casefold()
     if str(closer.get("closes") or "").strip().casefold() == old_key:
         return "author_via_closes"
@@ -189,7 +214,7 @@ def _surface(metadata: Any) -> str:
     value = str(value or '').lower()
     if "board" in value or "inbox" in value:
         return "board"
-    if value in {"chat", "im", "room", "composer"} or "chat" in value:
+    if value in {"chat", "im", "room", "composer", "main", "mini", "notification_reply", "ask_vibey"} or "chat" in value:
         return "chat"
     return "unknown"
 
@@ -225,6 +250,13 @@ def unmatched_closes(conn: sqlite3.Connection, start: date, end: date) -> dict[s
             day = local_day(row["created_at"])
             if day is not None and start <= day <= end:
                 counts[day.isoformat()] += 1
+        for row in rows(conn, """
+            SELECT metadata_json FROM messages WHERE author='agent' AND instr(metadata_json, 'silent_envelope') > 0
+        """):
+            for observation in _silent_closes(row['metadata_json']):
+                day = local_day(observation.get('created_at'))
+                if observation.get('closes_matched') is False and day is not None and start <= day <= end:
+                    counts[day.isoformat()] += 1
     return dict(counts)
 
 

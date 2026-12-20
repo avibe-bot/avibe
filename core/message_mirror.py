@@ -561,13 +561,19 @@ def _trace_ids_from_context(context: MessageContext) -> tuple[Optional[str], Opt
     return turn_id, run_id
 
 
-def persist_room_envelope(conn, session_id: str, body: str, envelope: dict[str, str],
-                          native_message_id: str | None) -> None:
-    """Mirror an authorized room send on the receipt transaction, never a second writer."""
+def persist_room_envelope(conn, call, body: str, envelope: dict[str, str],
+                          native_message_id: str | None) -> dict | None:
+    """Mirror an authorized room send, returning private evidence for a silent close."""
+    session_id = call.session_id
     if not body:
-        envelope_store.record(conn, message_id=None, session_id=session_id, envelope=envelope,
-                              created_at=messages_service.canonical_message_timestamp(_now()), allow_open=False)
-        return
+        created_at = messages_service.canonical_message_timestamp(_now())
+        matched = envelope_store.record(
+            conn, message_id=None, session_id=session_id, envelope=envelope, created_at=created_at,
+            allow_open=False, close_witness_id=call.response_id,
+        )
+        if matched is not None:
+            return {'closes': envelope['closes'], 'closes_matched': matched, 'created_at': created_at}
+        return None
     session = _session_row(conn, session_id)
     if not session:
         raise LookupError(session_id)

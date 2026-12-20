@@ -602,7 +602,8 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
                 conn, session_id=r['session'], message_id=mid, created_at=r['question']['created_at'],
                 envelope={'subject': '"Q"\x01\u202e' + '长' * 90},
             )
-    metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'}}
+    metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'},
+                'input_surface': 'board' if kind.startswith('envelope_') or kind in ('ordinary', 'off') else 'invalid'}
     if kind in ('tap', 'legacy', 'envelope_tap'):
         metadata['quick_reply_for'] = mid
     response = r['post'](free=kind in ('text', 'off', 'envelope_text'), legacy=kind in ('legacy', 'ordinary'), metadata=metadata)
@@ -611,6 +612,8 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
         conn.execute(messages.update().where(messages.c.id == mid).values(content_text='later edit'))
         stored = json.loads(conn.execute(select(messages.c.metadata_json).where(
             messages.c.session_id == r['session'], messages.c.author == 'user')).scalar_one())
+    # Only an admitted answer keeps the bounded Board hint; terminal resolution alone used to erase it.
+    assert stored.get('input_surface') == ('board' if kind.startswith('envelope_') else None)
     if kind in ('ordinary', 'off'):
         assert 'answers_message' not in stored and '_answer_reference' not in stored
         return

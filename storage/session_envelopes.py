@@ -44,6 +44,7 @@ def record(
     envelope: dict[str, str],
     created_at: str,
     allow_open: bool = True,
+    close_witness_id: str | None = None,
 ) -> bool | None:
     """Apply one envelope and return the explicit close result, if requested.
 
@@ -74,7 +75,9 @@ def record(
             .values(
                 closed_at=created_at,
                 closed_by="author",
-                closed_by_message_id=message_id,
+                # Silent tool calls keep per-call evidence on their model response,
+                # not in a display envelope shared by the entire response.
+                closed_by_message_id=message_id or close_witness_id,
             )
             .returning(session_envelopes.c.subject_key)
         ).scalars().all()
