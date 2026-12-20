@@ -156,10 +156,17 @@ def _summarize_args(cmd: str, role: str) -> str:
     return role
 
 
-def parse_home_processes(ps_output: str, home: Path, avibe_home: Path) -> list[ProcessSample]:
+def parse_home_processes(
+    ps_output: str,
+    home: Path,
+    avibe_home: Path,
+    *,
+    uv_python: Path | None = None,
+) -> list[ProcessSample]:
     """Parse `/bin/ps -axo pid=,ppid=,command=` for processes under this isolated home."""
     private_prefixes = _prefixes(home / PRIVATE_RUNTIME_REL)
     script_prefixes = _prefixes(avibe_home / "runtime/install-generations")
+    uv_python_prefixes = _prefixes(uv_python) if uv_python is not None else ()
     samples: list[ProcessSample] = []
     for line in ps_output.splitlines():
         parts = line.strip().split(None, 2)
@@ -179,6 +186,12 @@ def parse_home_processes(ps_output: str, home: Path, avibe_home: Path) -> list[P
             origin = "script_install_generation"
             matched_prefixes = script_prefixes
             label = "install-generations"
+        elif uv_python_prefixes and any(p in cmd for p in uv_python_prefixes):
+            candidate_role = _classify_role(cmd)
+            if candidate_role in {"ui", "service", "cli_helper"}:
+                origin = "script_install_generation"
+                matched_prefixes = uv_python_prefixes
+                label = "uv-python"
         if origin is None:
             continue
         rel_exe = _extract_rel_path(cmd, matched_prefixes, label)
@@ -199,7 +212,12 @@ def parse_home_processes(ps_output: str, home: Path, avibe_home: Path) -> list[P
     return samples
 
 
-def scan_home_processes(home: Path, avibe_home: Path) -> list[ProcessSample]:
+def scan_home_processes(
+    home: Path,
+    avibe_home: Path,
+    *,
+    uv_python: Path | None = None,
+) -> list[ProcessSample]:
     result = subprocess.run(
         ["/bin/ps", "-axo", "pid=,ppid=,command="],
         stdin=subprocess.DEVNULL,
@@ -208,7 +226,38 @@ def scan_home_processes(home: Path, avibe_home: Path) -> list[ProcessSample]:
         timeout=10,
         check=False,
     )
-    return parse_home_processes(result.stdout.decode("utf-8", errors="replace"), home, avibe_home)
+    ps_output = result.stdout.decode("utf-8", errors="replace")
+    samples = parse_home_processes(ps_output, home, avibe_home, uv_python=uv_python)
+    seen_pids = {s.pid for s in samples}
+    # Fallback for UI/service processes whose argv[0] resolves outside install-generations
+    # and uv_python (e.g. a system/Homebrew interpreter running a venv's vibe.ui_server).
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        pid_str, ppid_str, cmd = parts
+        if not (re.fullmatch(r"[1-9][0-9]*", pid_str) and re.fullmatch(r"[0-9]+", ppid_str)):
+            continue
+        pid = int(pid_str)
+        if pid in seen_pids:
+            continue
+        role = _classify_role(cmd)
+        if role not in {"ui", "service"}:
+            continue
+        info = inspect_pid_origin(pid, home, avibe_home)
+        if info["origin"] in {"desktop_private_tree", "script_install_generation"}:
+            samples.append(
+                ProcessSample(
+                    pid=pid,
+                    ppid=int(ppid_str),
+                    origin=info["origin"],
+                    role=role,
+                    rel_exe=info["rel_exe"],
+                    args_summary=_summarize_args(cmd, role),
+                )
+            )
+            seen_pids.add(pid)
+    return samples
 
 
 def parse_lsof_listener_pids(lsof_output: str) -> tuple[int, ...]:
@@ -330,6 +379,7 @@ class ProcessPollRecorder:
         home: Path,
         avibe_home: Path,
         *,
+        uv_python: Path | None = None,
         interval_seconds: float = 1.0,
         scanner=None,
         ready_probe=None,
@@ -338,7 +388,7 @@ class ProcessPollRecorder:
         self._home = home
         self._avibe_home = avibe_home
         self._interval = interval_seconds
-        self._scanner = scanner or (lambda: scan_home_processes(home, avibe_home))
+        self._scanner = scanner or (lambda: scan_home_processes(home, avibe_home, uv_python=uv_python))
         self._ready_probe = ready_probe or (lambda: intel_smoke.local_json("/ready"))
         self._app_alive_probe = app_alive_probe or (lambda: True)
         self._stop = threading.Event()
@@ -590,6 +640,39 @@ def find_updater_staging_dirs(app: Path, binary: Path) -> tuple[str, ...]:
             for entry in directory.glob(".avibe-update-*"):
                 found.add(f"{label}/{entry.name}")
     return tuple(sorted(found))
+
+
+def cli_generations_untouched_by_desktop(
+    *,
+    launcher_before_desktop: str,
+    generations_before_desktop: tuple[str, ...],
+    launcher_after_desktop_open: str,
+    generations_after_desktop_open: tuple[str, ...],
+    launcher_after_upgrade: str,
+    generations_after_upgrade: tuple[str, ...],
+    launcher_after_settle: str,
+    generations_after_settle: tuple[str, ...],
+) -> bool:
+    """Verify Desktop never altered `~/.local/bin/vibe` or added/replaced install generations.
+
+    Allows `vibe`'s own `collect_install_generations()` to retire predecessor generations
+    during the post-upgrade settle window, provided the launcher symlink stays unchanged,
+    the active upgraded generation remains present, and no new generation appears.
+    """
+    if launcher_after_desktop_open != launcher_before_desktop:
+        return False
+    if generations_after_desktop_open != generations_before_desktop:
+        return False
+    if launcher_after_settle != launcher_after_upgrade:
+        return False
+    after_upgrade_set = set(generations_after_upgrade)
+    after_settle_set = set(generations_after_settle)
+    if not after_settle_set or not after_settle_set.issubset(after_upgrade_set):
+        return False
+    active_gen_match = re.search(r"install-generations/([^/]+)/", launcher_after_upgrade)
+    if active_gen_match is not None and active_gen_match.group(1) not in after_settle_set:
+        return False
+    return True
 
 
 def evaluate_variant(
@@ -1050,6 +1133,7 @@ def _run_one_variant(
         poller = ProcessPollRecorder(
             home,
             avibe_home,
+            uv_python=uv_python,
             interval_seconds=1.0,
             app_alive_probe=lambda: app_proc is not None and app_proc.poll() is None,
         )
@@ -1146,11 +1230,15 @@ def _run_one_variant(
                 "method": "vibe_upgrade_pinned_local_wheel_hashed_constraints",
                 "vibe_version_ok": ver_cmd.returncode == 0 and expected_version in ver_out,
                 "launcher_switched": launcher_after_upgrade != launcher_before_desktop,
-                "updater_cli_untouched": (
-                    launcher_after_desktop_open == launcher_before_desktop
-                    and generations_after_desktop_open == generations_before_desktop
-                    and launcher_after_settle == launcher_after_upgrade
-                    and generations_after_settle == generations_after_upgrade
+                "updater_cli_untouched": cli_generations_untouched_by_desktop(
+                    launcher_before_desktop=launcher_before_desktop,
+                    generations_before_desktop=generations_before_desktop,
+                    launcher_after_desktop_open=launcher_after_desktop_open,
+                    generations_after_desktop_open=generations_after_desktop_open,
+                    launcher_after_upgrade=launcher_after_upgrade,
+                    generations_after_upgrade=generations_after_upgrade,
+                    launcher_after_settle=launcher_after_settle,
+                    generations_after_settle=generations_after_settle,
                 ),
                 "updater_idle": (
                     not bool(auto_pref.get("enabled"))
@@ -1264,7 +1352,7 @@ def _run_one_variant(
         private_tree_after = base.snapshot_tree(private_tree_root)
         private_tree_diff = summarize_private_tree_diff(private_tree_before, private_tree_after)
 
-        final_samples = scan_home_processes(home, avibe_home)
+        final_samples = scan_home_processes(home, avibe_home, uv_python=uv_python)
         final_service_count = sum(1 for s in final_samples if s.role == "service")
         final_ui_count = sum(1 for s in final_samples if s.role == "ui")
         final_desktop_private_count = sum(1 for s in final_samples if s.origin == "desktop_private_tree")

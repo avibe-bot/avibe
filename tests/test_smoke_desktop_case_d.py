@@ -575,3 +575,73 @@ def test_desktop_attachment_requires_reconnection_after_recovery_or_long_gap():
     assert res_gap_ok["status"] == "pass"
     assert res_gap_ok["desktop_attachment"]["state"] == "reconnected"
     assert case_d.is_successful_navigation_line(ok_gap["bootstrap_lines_during_variant"][-1]) is True
+
+
+def test_parse_and_scan_home_processes_catch_uv_python_and_fallback_ui_server(monkeypatch, tmp_path: Path):
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    uv_python = tmp_path / "d-uv-python"
+    (home / case_d.PRIVATE_RUNTIME_REL).mkdir(parents=True)
+    (avibe_home / "runtime/install-generations").mkdir(parents=True)
+    uv_python.mkdir(parents=True)
+
+    # Real macOS uv shape from run 50593070637: UI argv[0] resolves to d-uv-python while
+    # argv[1..] is `-c from vibe.ui_server import run_ui_server; ...` with no install-generations in cmd.
+    ps_uv = (
+        f" 4101 1 {uv_python}/cpython-3.15.0/bin/python3.15 -c "
+        "from vibe.ui_server import run_ui_server; import sys; run_ui_server(sys.argv[1], int(sys.argv[2])) 127.0.0.1 5123\n"
+        " 4102 1 /opt/homebrew/bin/python3 -c "
+        "from vibe.ui_server import run_ui_server; import sys; run_ui_server(sys.argv[1], int(sys.argv[2])) 127.0.0.1 5123\n"
+    )
+    direct = case_d.parse_home_processes(ps_uv, home, avibe_home, uv_python=uv_python)
+    assert [(s.pid, s.origin, s.role, s.rel_exe) for s in direct] == [
+        (4101, "script_install_generation", "ui", "uv-python/cpython-3.15.0/bin/python3.15"),
+    ]
+
+    # scan_home_processes falls back to inspect_pid_origin for unmatched UI processes (e.g. Homebrew Python).
+    monkeypatch.setattr(
+        case_d.subprocess,
+        "run",
+        lambda *_a, **_kw: type("R", (), {"stdout": ps_uv.encode("utf-8")})(),
+    )
+    monkeypatch.setattr(
+        case_d,
+        "inspect_pid_origin",
+        lambda pid, _h, _ah: (
+            {
+                "origin": "script_install_generation",
+                "rel_exe": "install-generations/g1/site-packages/psutil/_psutil_osx.abi3.so",
+                "cwd_scope": "script_install_generation",
+            }
+            if pid == 4102
+            else {"origin": "other", "rel_exe": "<other>", "cwd_scope": "other"}
+        ),
+    )
+    scanned = case_d.scan_home_processes(home, avibe_home, uv_python=uv_python)
+    assert [(s.pid, s.origin, s.role) for s in scanned] == [
+        (4101, "script_install_generation", "ui"),
+        (4102, "script_install_generation", "ui"),
+    ]
+
+
+def test_cli_generations_untouched_by_desktop_allows_post_upgrade_predecessor_pruning():
+    base_kw = dict(
+        launcher_before_desktop="/h/.avibe/runtime/install-generations/gen-rc4/bin/vibe",
+        generations_before_desktop=("gen-rc4",),
+        launcher_after_desktop_open="/h/.avibe/runtime/install-generations/gen-rc4/bin/vibe",
+        generations_after_desktop_open=("gen-rc4",),
+        launcher_after_upgrade="/h/.avibe/runtime/install-generations/gen-rc5/bin/vibe",
+        generations_after_upgrade=("gen-rc4", "gen-rc5"),
+        launcher_after_settle="/h/.avibe/runtime/install-generations/gen-rc5/bin/vibe",
+        generations_after_settle=("gen-rc5",),
+    )
+    # vibe's collect_install_generations() pruning gen-rc4 during settle is allowed.
+    assert case_d.cli_generations_untouched_by_desktop(**base_kw) is True
+    # Adding a new generation during settle -> FAIL.
+    assert case_d.cli_generations_untouched_by_desktop(**{**base_kw, "generations_after_settle": ("gen-rc5", "gen-extra")}) is False
+    # Losing the active upgraded generation -> FAIL.
+    assert case_d.cli_generations_untouched_by_desktop(**{**base_kw, "generations_after_settle": ("gen-rc4",)}) is False
+    # Launcher mutated during settle -> FAIL.
+    assert case_d.cli_generations_untouched_by_desktop(**{**base_kw, "launcher_after_settle": "/other/vibe"}) is False
+    # Desktop opening changed generations -> FAIL.
+    assert case_d.cli_generations_untouched_by_desktop(**{**base_kw, "generations_after_desktop_open": ("gen-rc4", "gen-new")}) is False
