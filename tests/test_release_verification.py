@@ -603,6 +603,7 @@ def _evaluate_release_ai_if(
     bundle_result: str = "skipped",
     finalize_result: str = "skipped",
     stage_result: str = "success",
+    pointer_result: str = "success",
     deferred_announcement: str = "",
     ancestors_succeeded: bool = True,
     backstop_result: str = "success",
@@ -620,6 +621,7 @@ def _evaluate_release_ai_if(
         return False
     replacements = {
         "needs.stage-desktop.result": "stage_result",
+        "needs.verify-install-pointer.result": "pointer_result",
         "needs.resolve-desktop-release.outputs.deferred_announcement": "deferred_announcement",
         "needs.release-backstop.result": "backstop_result",
         "needs.build-assets.result": "build_result",
@@ -660,11 +662,13 @@ def _evaluate_release_ai_if(
         "bundle_result": bundle_result,
         "finalize_result": finalize_result,
         "stage_result": stage_result,
+        "pointer_result": pointer_result,
         "deferred_announcement": deferred_announcement,
         "input_tag": input_tag,
         "ref": ref,
         "cancelled": lambda: cancelled,
         "startsWith": lambda value, prefix: value.startswith(prefix),
+        "contains": lambda value, part: part in value,
     }))
 
 
@@ -1125,7 +1129,8 @@ def test_release_workflows_split_core_publication_from_desktop_stage():
     assert set(stage2) == {
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
         "sign-inner", "bundle-windows", "sign-outer", "finalize-inner-windows",
-        "certum-windows-sign", "windows-updater-finalize", "stage-desktop", "announce-stable", "dispatch-mirror",
+        "verify-install-pointer", "announce-stable", "dispatch-mirror", "stage-desktop",
+        "certum-windows-sign", "windows-updater-finalize",
     }
     assert stage2["stage-desktop"]["needs"] == [
         "release-backstop", "resolve-desktop-release", "desktop-packages-macos", "desktop-packages-windows",
@@ -1147,7 +1152,7 @@ def test_desktop_attachment_dispatches_live_mirror_last(tmp_path, dispatch_exit)
     attach = _step(job, "Attach verified desktop assets to the same release")
     announce = _job("desktop-release.yml", "announce-stable")
     assert "github_release.py announce" in announce["steps"][-1]["run"]
-    assert announce["needs"] == ["resolve-desktop-release", "stage-desktop"]
+    assert announce["needs"] == ["resolve-desktop-release", "stage-desktop", "verify-install-pointer"]
     # The dedicated graph test exercises the announcement with skipped ancestors.
     assert not attach.get("continue-on-error", False)
     for failed in [
@@ -1224,7 +1229,7 @@ def test_stable_announcement_follows_readback_across_skipped_signing_branch(
     jobs = yaml.safe_load((ROOT / ".github/workflows/desktop-release.yml").read_text())["jobs"]
     stage, announce = jobs["stage-desktop"], jobs["announce-stable"]
     assert {"certum-windows-sign", "windows-updater-finalize", "finalize-inner-windows"} <= set(stage["needs"])
-    assert set(announce["needs"]) == {"resolve-desktop-release", "stage-desktop"}
+    assert set(announce["needs"]) == {"resolve-desktop-release", "stage-desktop", "verify-install-pointer"}
     tag = "v3.2.11" if inner else "v3.2.10"
     stage_runs = _evaluate_release_ai_if(
         stage["if"], tag=tag, inner_signing=inner, updater_enabled=True, finalize_result=finalize,
@@ -1236,6 +1241,25 @@ def test_stable_announcement_follows_readback_across_skipped_signing_branch(
         announce["if"], tag=tag, stage_result=readback if stage_runs else "skipped",
         deferred_announcement=deferred, cancelled=cancelled, ancestors_succeeded=False,
     ) is expected_announce
+
+
+def test_install_pointer_blocks_announcement_even_with_signed_desktop():
+    announce = _job("desktop-release.yml", "announce-stable")
+    for result in ("failure", "cancelled", "skipped", ""):
+        assert not _evaluate_release_ai_if(
+            announce["if"], tag="v3.2.14", deferred_announcement="true", pointer_result=result,
+            ancestors_succeeded=False,
+        )
+    proof = _job("desktop-release.yml", "verify-install-pointer")
+    assert proof["needs"] == "release-backstop"
+    assert proof["permissions"] == {"contents": "read"}
+    for tag in ("v3.2.14", "gh-v3.2.14rc1", "v3.2.14rc1"):
+        assert _evaluate_release_ai_if(proof["if"], tag=tag) == (tag == "v3.2.14")
+    for job, source in ((proof, "release-backstop"), (announce, "resolve-desktop-release")):
+        step, = [s for s in job["steps"] if "ci_install_pointer.py" in s.get("run", "")]
+        assert not step.get("if") and not step.get("continue-on-error")
+        assert step["env"]["SOURCE_SHA"] == "${{ needs." + source + ".outputs.source_sha }}"
+        assert step["run"].endswith('--stable "$SOURCE_SHA"' + (" --wait" if job is proof else ""))
 
 
 @pytest.mark.parametrize("substituted", [False, True])
@@ -1313,6 +1337,10 @@ def test_release_build_jobs_and_write_boundaries(event, sha, notes_range, reused
     writers = {name for name, job in jobs.items()
                if set(job.get("permissions", workflow["permissions"]).values()) - {"read", "none"}}
     assert writers == {"release"} and (not dry or writers.isdisjoint(enabled))
+    pointer = _step(jobs["release-backstop"], "Rehearse installer proof against candidate bytes")
+    assert _workflow_value(pointer["if"], inputs) == bool(dry and not notes_range)
+    assert pointer["env"] == {"SOURCE_SHA": "${{ steps.verify.outputs.source_sha }}"}
+    assert pointer["run"].endswith('ci_install_pointer.py --rehearse "$SOURCE_SHA"')
     probe = _step(jobs["release-backstop"], "Probe release notes provider (no publish)")
     assert _workflow_value(probe["if"], inputs) == dry
     assert {name: step for name, step in probe["env"].items() if "secrets." in step} == {

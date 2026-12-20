@@ -139,6 +139,12 @@ jobs:
           else
             python scripts/ci_release_backstop.py --repository "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --allow-ancestor
           fi
+      - name: Rehearse installer proof against candidate bytes
+        if: inputs.dry_run_sha != '' && !inputs.notes_range
+        timeout-minutes: 2
+        env:
+          SOURCE_SHA: ${{ steps.verify.outputs.source_sha }}
+        run: python3 -I scripts/ci_install_pointer.py --rehearse "$SOURCE_SHA"
       - name: Probe release notes provider (no publish)
         if: inputs.dry_run_sha != ''
         timeout-minutes: 1

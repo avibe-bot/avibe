@@ -1,0 +1,92 @@
+name: Live installer guard
+
+on:
+  schedule:
+    - cron: '23 16 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci_install_pointer.py
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Check public scripts against the newest stable tag
+        run: python -I scripts/ci_install_pointer.py --latest
+      - name: Start with an empty home and launcher directory
+        shell: python -I {0}
+        run: |
+          import os, shutil
+          from pathlib import Path
+          if shutil.which('vibe'):
+              raise SystemExit('Runner already has vibe on PATH')
+          root = Path(os.environ['RUNNER_TEMP']) / 'installer-guard'
+          root.mkdir()
+          bin_dir = root / 'bin'
+          bin_dir.mkdir()
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print(f'AVIBE_HOME={root / "home"}', file=env)
+              print(f'UV_TOOL_BIN_DIR={bin_dir}', file=env)
+          with open(os.environ['GITHUB_PATH'], 'a', encoding='utf-8') as path:
+              print(bin_dir, file=path)
+
+      # No --launch or pairing key: both installers prepare the runtime but
+      # neither starts the service. Keep the same PATH and home for round two.
+      - name: Fresh install (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: &unix curl -fsSL https://avibe.bot/install.sh | bash
+      - name: Fresh install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: &windows irm https://avibe.bot/install.ps1 | iex
+      - name: Check vibe version against the selected wheel
+        shell: python -I {0}
+        run: &version |
+          import os, subprocess
+          from importlib.metadata import Distribution
+          from pathlib import Path
+          launcher = 'vibe.exe' if os.name == 'nt' else 'vibe'
+          marker = Path(os.environ['UV_TOOL_BIN_DIR']) / f'.{launcher}.avibe-generation'
+          generation = Path(marker.read_text(encoding='utf-8-sig').strip())
+          tool = generation / 'uv/tools/avibe-os'
+          site, = tool.glob('Lib/site-packages' if os.name == 'nt' else 'lib/python*/site-packages')
+          wheel, = Distribution.discover(name='avibe-os', path=[str(site)])
+          actual = subprocess.check_output(['vibe', 'version'], text=True, timeout=60).strip()
+          print(f'Installed wheel: {wheel.version}; vibe version: {actual}')
+          if not wheel.version or actual != f'avibe-os {wheel.version}':
+              raise SystemExit('Version does not match the installed wheel')
+      - name: Reinstall over the public launcher (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: *unix
+      - name: Reinstall over the public launcher (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: *windows
+      - name: Check the launcher after reinstall
+        shell: python -I {0}
+        run: *version
+      - name: Remove the isolated install
+        if: always()
+        shell: python -I {0}
+        run: |
+          import os, shutil
+          from pathlib import Path
+          root = Path(os.environ['RUNNER_TEMP']) / 'installer-guard'
+          if root.exists():
+              shutil.rmtree(root)
