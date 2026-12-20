@@ -606,7 +606,6 @@ export interface BoardPhoneProps {
   now?: number;
   onOpenSession?: (sessionId: string) => void;
   onOpenList?: (botHandle: string) => void;
-  openListBotHandle?: string | null;
   renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
   onCollapse?: () => void;
   className?: string;
@@ -638,7 +637,6 @@ export function BoardPhone({
   now,
   onOpenSession,
   onOpenList,
-  openListBotHandle = null,
   renderAsks,
   onCollapse,
   className,
@@ -748,9 +746,7 @@ export function BoardPhone({
                     lane={lane}
                     compact
                     asks={asks}
-                    keepListMounted={front && lane.bot !== null && openListBotHandle === lane.bot}
                     onOpenList={onOpenList}
-                    renderAsks={front ? renderAsks : undefined}
                   />
                 </div>
                 {sessions.map((session) => (
@@ -772,6 +768,17 @@ export function BoardPhone({
     </div>
   );
 
+  const asksSheets =
+    asks && renderAsks
+      ? lanes.map((lane) =>
+          lane.bot !== null ? (
+            <React.Fragment key={lane.key}>
+              {renderAsks(lane, <span aria-hidden="true" className="hidden" />)}
+            </React.Fragment>
+          ) : null,
+        )
+      : null;
+
   if (embedded) {
     return (
       <div data-live-board="phone" className={clsx('relative flex flex-col', className)}>
@@ -785,6 +792,7 @@ export function BoardPhone({
           className="sticky top-2 mx-2.5"
         />
         {columnsStrip}
+        {asksSheets}
       </div>
     );
   }
@@ -808,6 +816,7 @@ export function BoardPhone({
         onClick={onCollapse}
         className="absolute bottom-[calc(0.875rem+env(safe-area-inset-bottom))] left-1/2 z-20 -translate-x-1/2"
       />
+      {asksSheets}
     </div>
   );
 }

@@ -147,7 +147,6 @@ export function LivePage({
             now={now}
             onOpenSession={onOpenSession}
             onOpenList={onOpenList}
-            openListBotHandle={open ? openListBotHandle : null}
             renderAsks={open && renderAsksTrigger ? renderBoardAsks : undefined}
             onCollapse={handleCollapse}
           />
@@ -334,6 +333,7 @@ function LiveBoardMountActive({
       now={minute * 60_000}
       onOpenAsk={handleOpenAsk}
       onOpenSession={handleOpenSession}
+      onOpenList={asks.enabled ? setOpenBotHandle : undefined}
       openListBotHandle={openBotHandle}
       renderAsksTrigger={asks.enabled ? renderAsksTrigger : undefined}
       className={className}

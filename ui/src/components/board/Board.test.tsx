@@ -486,6 +486,66 @@ describe('BoardPhone', () => {
     ).toBe('true');
     expect(scroller.scrollLeft).toBe(0);
   });
+
+  it('keeps the phone asks sheet mounted when a Bot’s last session leaves the active column', () => {
+    const waitVm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5')],
+      sessions: [makeSession('w1', 'pm', 'wait', { title: '等待一', blocked: true })],
+      asks: [makeAsk('a1', 'pm', { session_id: 'w1', when: 'blocked' })],
+    });
+
+    let openBot: string | null = null;
+    const onOpenList = vi.fn((handle: string | null) => {
+      openBot = handle;
+    });
+    const renderAsks = (lane: { bot: string | null }, trigger: React.ReactElement) => (
+      <div data-testid={`sheet-host-${lane.bot}`} data-open={openBot === lane.bot ? 'true' : 'false'}>
+        {trigger}
+      </div>
+    );
+
+    const { rerender } = render(
+      <BoardPhone
+        lanes={waitVm.lanes}
+        counts={waitVm.counts}
+        botCount={waitVm.botCount}
+        totalSessions={waitVm.totalSessions}
+        firstNonEmptyPhase={waitVm.firstNonEmptyPhase}
+        open
+        onOpenList={onOpenList}
+        renderAsks={renderAsks}
+        now={NOW}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /1 件找你/ }));
+    expect(onOpenList).toHaveBeenCalledWith('pm');
+
+    // Rerender with the sheet open, then move the Bot's only session out of `wait` into `go`.
+    const movedVm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5')],
+      sessions: [makeSession('w1', 'pm', 'go', { title: '等待一' })],
+      asks: [makeAsk('a1', 'pm', { session_id: 'w1', when: 'today' })],
+    });
+
+    rerender(
+      <BoardPhone
+        lanes={movedVm.lanes}
+        counts={movedVm.counts}
+        botCount={movedVm.botCount}
+        totalSessions={movedVm.totalSessions}
+        firstNonEmptyPhase={movedVm.firstNonEmptyPhase}
+        open
+        onOpenList={onOpenList}
+        renderAsks={renderAsks}
+        now={NOW}
+      />,
+    );
+
+    // Even though `pm` no longer has any card in the active `wait` column, its sheet host stays mounted and open.
+    expect(screen.getByText('这一列现在没有会话')).toBeTruthy();
+    expect(screen.getByTestId('sheet-host-pm').getAttribute('data-open')).toBe('true');
+  });
 });
 
 describe('LivePage dual-layout mount & toggle', () => {
