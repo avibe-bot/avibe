@@ -521,9 +521,10 @@ see that it is.
   cleared, one of its buttons was tapped).
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
-- A reply may carry files. The sign is then the first piece of the row of staged
-  files, as tall as they are, and sending sends words and files together, bound
-  to the ask.
+- A reply may be words, files, or both: a screenshot alone is an answer. With
+  files the sign is the first piece of the row of staged files, as tall as they
+  are, and whatever is sent is bound to the ask. Send is available whenever an
+  ordinary message could be sent.
 
 ## 5. Copy
 
