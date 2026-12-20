@@ -12,12 +12,12 @@ from config.v2_config import V2Config
 from core.agent_input import harness_label, mail_notice_text
 from core.inbox_events import bus
 from core.mail import MailError, MailStore
-from core.mail_notice import MailNoticeHandler, after_read, notify_arrival
+from core.mail_notice import MailNoticeHandler, _owed, after_read, notify_arrival
 from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from core.services.agent_steering import SteerOutcome, result as steer_result
-from core.session_turns import DeliveryRequest
+from core.session_turns import DeliveryRequest, SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from storage import message_deliveries as deliveries
-from storage.models import agent_sessions, agents, messages, runtime_records, state_meta
+from storage.models import agent_sessions, agents, message_deliveries, messages, runtime_records, session_turns, state_meta
 from tests.test_mail import _seed
 from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _rows, managers  # noqa: F401
 
@@ -98,6 +98,63 @@ async def test_reread_of_old_letter_does_not_cancel_two_new_arrivals(mailbox):
     item, = _items(handler)
     await handler.process(item)
     assert [r["dispatch_text"] for r in _rows(store.engine)] == [mail_notice_text(2)]
+
+
+@pytest.mark.parametrize("settled_by", [SETTLED_BY_STOPPED, SETTLED_BY_BACKEND_REFRESH])
+async def test_abandoned_unaccepted_claim_with_not_written_receipt_reowes_marker(mailbox, settled_by):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = _rows(store.engine)
+    result = handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=settled_by, failure_evidence={"retire_input": True},
+    )
+    assert result["changed"]
+    retired = _rows(store.engine)[0]
+    with store.engine.connect() as conn:
+        turn = deliveries.get_turn(conn, delivery["turn_id"])
+    assert retired["state"] == "retired" and retired["message_id"] is None
+    assert turn["state"] == "terminal" and turn["start_receipt_outcome"] == "not_written"
+    assert len(_items(handler)) == 1
+
+
+@pytest.mark.parametrize("mutation", ["receipt", "turn", "delivery", "message"])
+async def test_owed_requires_all_definitive_unwritten_retirement_facts(mailbox, mutation):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = _rows(store.engine)
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    with store.engine.begin() as conn:
+        # Deliberately corrupt one durable fact to prove each predicate is required;
+        # SQLite checks are bypassed only inside this mutation test.
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        if mutation == "receipt":
+            conn.execute(session_turns.update().where(session_turns.c.id == delivery["turn_id"]).values(
+                start_receipt_outcome="unknown",
+            ))
+        elif mutation == "turn":
+            conn.execute(session_turns.update().where(session_turns.c.id == delivery["turn_id"]).values(
+                state="active",
+            ))
+        elif mutation == "delivery":
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == delivery["id"]).values(
+                state="queued",
+            ))
+        else:
+            conn.execute(messages.insert().values(
+                id="materialized-message", session_id="ses_bob", platform="harness", author="harness",
+                type="user", source="harness", content_text="", content_json="{}", metadata_json="{}",
+                created_at="2026-12-21T00:00:00Z", updated_at="2026-12-21T00:00:00Z",
+            ))
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == delivery["id"]).values(
+                message_id="materialized-message",
+            ))
+        assert not _owed(conn, "bob")
 
 
 async def test_retired_before_native_start_rearms_but_accepted_notice_is_final(mailbox):
