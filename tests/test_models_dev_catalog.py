@@ -9,6 +9,70 @@ import pytest
 from vibe import models_dev_catalog
 
 
+def test_catalog_snapshot_identity_isolation_and_freshness(monkeypatch, tmp_path):
+    import os
+    from core.read_attribution import read_stats_snapshot
+
+    path = tmp_path / "cache.json"
+    monkeypatch.setattr(models_dev_catalog, "_cache_path", lambda: path)
+    monkeypatch.setattr(models_dev_catalog, "_snapshot", None)
+    now = time.time_ns()
+    monkeypatch.setattr(time, "time_ns", lambda: now)
+    path.write_text('{"nested": [1]}')
+    read = models_dev_catalog._read_cache
+    assert read()["nested"] == [1]
+    assert models_dev_catalog._snapshot is None
+    now += 10_000_000_000
+    read()["nested"].append(2)
+    if os.name == "nt":
+        assert models_dev_catalog._snapshot is None
+        return
+    counters = lambda: read_stats_snapshot()["logical"]["model_catalog_read"]
+    before = counters()
+    hit = read()
+    assert hit == {"nested": [1]}
+    hit.clear()
+    assert read() == {"nested": [1]}
+    assert counters()["cache_hits"] == before["cache_hits"] + 2
+    assert counters()["read_bytes"] == before["read_bytes"]
+    other = tmp_path / "new.json"
+    other.write_text('{"nested": [2]}')
+    stamp = path.stat().st_mtime_ns
+    os.utime(other, ns=(stamp, stamp))
+    other.replace(path)
+    assert read()["nested"] == [2]
+    path.write_text('{"nested": [33]}')
+    os.utime(path, ns=(stamp, stamp))
+    assert read()["nested"] == [33]
+    os.utime(path, ns=(stamp, stamp + 1_000_000_000))
+    assert read()["nested"] == [33]
+    assert counters()["cache_misses"] == before["cache_misses"] + 3
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "name", "nt")
+        assert models_dev_catalog._identity(path, path.stat()) is None
+
+
+def test_catalog_retries_replacement_during_read(monkeypatch, tmp_path):
+    import os
+    if os.name == "nt":
+        pytest.skip("open files cannot be replaced on Windows")
+    path = tmp_path / "catalog"
+    path.write_text('{"value":1}')
+    other = tmp_path / "new"
+    other.write_text('{"value":2}')
+    monkeypatch.setattr(models_dev_catalog, "_cache_path", lambda: path)
+    fstat = os.fstat
+
+    def replace(fd):
+        info = fstat(fd)
+        if other.exists() and info.st_ino == path.stat().st_ino:
+            other.replace(path)
+        return info
+
+    monkeypatch.setattr(os, "fstat", replace)
+    assert models_dev_catalog._read_cache() == {"value": 2}
+
+
 class _Response:
     def __init__(self, payload, *, headers=None):
         self.payload = payload

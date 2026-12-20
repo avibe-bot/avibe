@@ -30,6 +30,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
+from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
@@ -3273,6 +3274,7 @@ def initial_deliveries_for_turn(conn: Connection, turn_id: str) -> list[dict[str
     ]
 
 
+@track_read_op("turn_history")
 def historical_initial_deliveries(conn: Connection, turn: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Recover the exact native-start batch after its current membership was cleared."""
     attempt_id = turn.get("start_attempt_id")

@@ -21,6 +21,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from core.read_attribution import count_logical, track_read_op
 from config.atomic_io import write_atomic
 
 
@@ -32,4 +33,7 @@ def write_state_document(path: Path, payload: Any, *, before_replace: Callable[[
     nothing and costs bytes on every append.
     """
 
-    write_atomic(path, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), before_replace=before_replace)
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    with track_read_op("hub_state_io"):
+        write_atomic(path, data, before_replace=before_replace)
+    count_logical("hub_state_io", written_bytes=len(data.encode("utf-8")), flushes=1)
