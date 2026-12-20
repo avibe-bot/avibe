@@ -2804,10 +2804,10 @@ def reject_disabled_model_hub_api():
 
 
 def _migration_refusal():
-    response = jsonify({'ok': False, 'code': 'database_migrating', 'error': 'database_migrating'})
+    response, status = _coded_error_response('database_migrating', 'database_migrating', 503)
     response.headers['Cache-Control'] = 'no-store'
     response.headers['Retry-After'] = '1'
-    return response, 503
+    return response, status
 
 
 @app.before_request

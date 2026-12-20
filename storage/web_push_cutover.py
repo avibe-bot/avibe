@@ -277,13 +277,16 @@ def serving_listener():
             if runtime.database_migration_in_progress():
                 return False
             config, state = position_snapshot()
-            if state is BindingState.BOUND and (initial or pending):
-                owner = runtime.resolve_service_owner_pid(include_starting=True)
-                if owner is not None and (
-                    runtime.service_instance_still_starting(owner)
-                    or owner != runtime.resolve_service_owner_pid(include_starting=False)
-                ):
-                    return False
+            # The service can restart after we cleared the pending marker.
+            # Recheck ownership every tick; a service-owned DB is never ours
+            # to bootstrap, even on the first tick after attestation.
+            owner = runtime.resolve_service_owner_pid(include_starting=True) if state is BindingState.BOUND else None
+            if owner is not None and (
+                runtime.service_instance_still_starting(owner)
+                or owner != runtime.resolve_service_owner_pid(include_starting=False)
+            ):
+                return False
+            if state is BindingState.BOUND and (initial or pending or owner is not None):
                 if not reconcile_startup(config, current_only=True):
                     return False
             elif not reconcile_startup(config):

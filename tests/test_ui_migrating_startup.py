@@ -140,7 +140,7 @@ def test_bound_listener_waits_for_starting_owner_and_schema_without_repair(monke
 
     config = _bound(monkeypatch, tmp_path)
     db = paths.get_sqlite_state_path()
-    monkeypatch.setattr(cutover, '_POLICY_CHECK_INTERVAL', .025)
+    monkeypatch.setattr(cutover, '_POLICY_CHECK_INTERVAL', .01)
     bootstrap = Mock(side_effect=AssertionError('listener must not bootstrap'))
     monkeypatch.setattr(importer, 'ensure_sqlite_state', bootstrap)
     runtime.acquire_service_instance_lock()
@@ -150,16 +150,22 @@ def test_bound_listener_waits_for_starting_owner_and_schema_without_repair(monke
         with cutover.serving_listener():
             assert time.monotonic() - start < 1
             assert cutover.attestation_pending() and not db.exists()
+            time.sleep(.15)
+            assert cutover.attestation_pending() and not db.exists()
+            bootstrap.assert_not_called()
             # The service, not the listener, now prepares this bound home.
             with runtime.service_database_preparation():
                 ensure_sqlite_state()
-            time.sleep(.08)
+            time.sleep(.15)
             assert cutover.attestation_pending()
+            bootstrap.assert_not_called()
             runtime.mark_service_instance_started()
             deadline = time.monotonic() + 3
             while cutover.attestation_pending():
                 assert time.monotonic() < deadline
                 time.sleep(.01)
+            # Exercise steady-state polls too, not just the tick clearing the marker.
+            time.sleep(.15)
             bootstrap.assert_not_called()
             with get_cached_sqlite_engine().connect() as conn:
                 assert cutover.receipt_current(conn, config)
@@ -260,6 +266,7 @@ def test_migration_refuses_show_auth_and_socket_reconnect_before_storage(monkeyp
             send = client.post if path in ('/auth/logout', '/auth/show-identity/callback') else client.get
             response = send(path, base_url=origin, headers=headers)
             assert response.status_code == 503 and response.get_json()['code'] == 'database_migrating'
+            assert response.get_json()['error']['code'] == 'database_migrating'
             assert response.headers['Retry-After'] == '1' and response.headers['Cache-Control'] == 'no-store'
             assert remote_access.SESSION_COOKIE_NAME not in response.headers.get('set-cookie', '')
         for path in ('/show/ses123/__vite_hmr', '/p/share/__vite_hmr', '/api/terminal/ses123', '/api/events'):
