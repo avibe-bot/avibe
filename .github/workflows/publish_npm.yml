@@ -32,7 +32,14 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Install npm with trusted publishing support
-        run: npm install -g npm@latest
+        # OIDC publishing requires npm >=11.5.1; verify the CLI selected on PATH.
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsS https://registry.npmjs.org/npm/-/npm-12.2.3.tgz -o npm.tgz
+          echo 'fa0711dd513fa1386bbad3962a292cb813461cb57dedf07d6eb7efe76dffe897  npm.tgz' | sha256sum -c -
+          npm install -g --ignore-scripts --offline ./npm.tgz
+          hash -r
+          test "$(npm --version)" = "12.2.3"
 
       - name: Test npm entrypoint
         working-directory: npm/avibe

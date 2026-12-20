@@ -2863,7 +2863,14 @@ def _verify_recorded_install_calls(
 
     assert install_call is not None, f"{label}: expected install command in {normalized!r}"
     install_tool, install_argv = install_call
-    constraints = {(sandbox / value).resolve() for value in _flag_values(install_argv, "-c", "--constraint")}
+    if label == "publish.yml:build":
+        # Only the local checkout may be installed outside global hash mode.
+        installs = [args for tool, args in normalized if tool == "uv" and args[:2] == ["pip", "install"]]
+        assert installs == [install_argv, ["pip", "install", "--system", "--no-deps", "-e", "."]]
+        assert {"--require-hashes", "--only-binary=:all:"} <= set(install_argv)
+        constraints = {(sandbox / value).resolve() for value in _flag_values(install_argv, "-r", "--requirement")}
+    else:
+        constraints = {(sandbox / value).resolve() for value in _flag_values(install_argv, "-c", "--constraint")}
 
     if expect_editable:
         runtime_constraints = (sandbox / "vibe/dependency_constraints.txt").resolve()
@@ -2880,9 +2887,16 @@ def _verify_recorded_install_calls(
             and path in constraints
         ]
         assert matching_exports, (
-            f"{label}: install must receive a frozen dev-group export via -c/--constraint; "
+            f"{label}: install must receive a frozen dev-group export; "
             f"exports={exports!r}, constraints={constraints!r}"
         )
+        if label == "publish.yml:build":
+            (export, pins), = matching_exports
+            assert "--no-hashes" not in export
+            contents = pins.read_text(encoding="utf-8")
+            assert "pytest==9.0.3" in contents
+            for tool in ("build", "pyproject-hooks"):
+                assert re.search(rf"(?m)^{tool}==\d+\.\d+\.\d+ --hash=sha256:[0-9a-f]{{64}}$", contents)
         if install_tool == "pip":
             assert any("--no-hashes" in argv for argv, _ in matching_exports), (
                 f"{label}: pip -c install must export --no-hashes to avoid triggering global --require-hashes"
@@ -2947,10 +2961,10 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
 
     Executes the actual workflow install steps against hermetic stub tools (bash everywhere,
     and pwsh wherever available) so the contract checks resolved constraint behavior without
-    pinning local shell variable names or filenames. Release-proof workflows (`publish.yml`,
-    `release_ai.yml`) remain explicitly outside this CI/tests guard.
+    pinning local shell variable names or filenames. Only the read-only RC builder
+    keeps its separate release-proof contract.
     """
-    release_proof_allowlist = {"publish.yml", "release_ai.yml"}
+    release_proof_allowlist = {"release_ai.yml"}
     editable_jobs: set[tuple[str, str]] = set()
     wheel_test_jobs: set[tuple[str, str]] = set()
 
@@ -2976,7 +2990,8 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
         "        if out:\n"
         "            target = pathlib.Path(out)\n"
         "            target.parent.mkdir(parents=True, exist_ok=True)\n"
-        "            target.write_text('# stub constraints\\n', encoding='utf-8')\n"
+        "            pin = '' if os.environ.get('STUB_NO_PYTEST') else 'pytest==9.0.3\\n'\n"
+        "            target.write_text(pin, encoding='utf-8')\n"
     )
     for name in ("uv", "python", "python3"):
         stub = bin_dir / name
@@ -3010,7 +3025,12 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
                 if is_wheel_test:
                     wheel_test_jobs.add((path.name, job_name))
 
-                expect_dev = ("--group dev" in run) or is_wheel_test
+                publisher = (path.name, job_name) == ("publish.yml", "build") and is_editable
+                if publisher:
+                    assert not step.get("if") and not step.get("continue-on-error")
+                    assert "--no-verify-hashes" not in run
+                    assert "UV_NO_VERIFY_HASHES" not in path.read_text(encoding="utf-8")
+                expect_dev = ("--group dev" in run) or is_wheel_test or publisher
                 expect_pip_wheel = is_wheel_test and "uv pip install" not in run
                 is_pwsh = _is_powershell_step(job, step)
                 label = f"{path.name}:{job_name}"
@@ -3067,17 +3087,20 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
                         label=label,
                     )
 
-                    if expect_dev:
-                        fail_calls_file = sandbox / "fail-calls.jsonl"
+                    failures = ["STUB_FAIL_EXPORT"] if expect_dev else []
+                    if publisher:
+                        failures.append("STUB_NO_PYTEST")
+                    for failure in failures:
+                        fail_calls_file = sandbox / f"fail-calls-{failure}.jsonl"
                         fail_result = subprocess.run(
                             cmd,
                             cwd=sandbox,
-                            env={**env, "STUB_CALLS": str(fail_calls_file), "STUB_FAIL_EXPORT": "1"},
+                            env={**env, "STUB_CALLS": str(fail_calls_file), failure: "1"},
                             capture_output=True,
                             text=True,
                             check=False,
                         )
-                        assert fail_result.returncode != 0, f"{label}: failed uv export must abort install"
+                        assert fail_result.returncode != 0, f"{label}: {failure} must abort install"
                         fail_calls = [
                             _normalize_tool_call(json.loads(line))
                             for line in fail_calls_file.read_text(encoding="utf-8").splitlines()
@@ -3088,7 +3111,7 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
                                 or (item[0] == "pip" and item[1][:1] == ["install"] and not _is_uv_bootstrap_pip_install(item[1]))
                             )
                             for item in fail_calls
-                        ), f"{label}: install ran despite failed uv export: {fail_calls!r}"
+                        ), f"{label}: install ran despite {failure}: {fail_calls!r}"
 
     assert {
         ("lint.yml", "unit-test-shards"),
@@ -3103,6 +3126,7 @@ def test_ci_checkout_installs_constrain_runtime_and_dev_dependencies(tmp_path: P
         ("model-hub-engine-channel-contract.yml", "smoke-harness"),
         ("model-hub-engine-qualification.yml", "platform-smoke"),
         ("model-hub-engine-qualification.yml", "hosted-wire"),
+        ("publish.yml", "build"),
     } <= editable_jobs
     assert {
         ("lint.yml", "install-upgrade-shards"),
