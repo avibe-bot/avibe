@@ -1312,6 +1312,7 @@
         "sessionArchived": "Computer Use is unavailable because this Avibe Session is archived or being archived.",
         "sessionUnavailable": "The Computer Use driver could not prepare the Session.",
         "unknownTool": "Unknown Computer Use tool: {tool}.",
+        "desktopOlderThanService": "Avibe Desktop on this computer is older than the Avibe service and does not provide this tool. It becomes available once Avibe Desktop is updated.",
         "upstreamError": "The Computer Use driver rejected the request.",
         "upstreamProtocolError": "The Computer Use driver returned an invalid response.",
         "upstreamToolError": "The Computer Use driver returned an error.",

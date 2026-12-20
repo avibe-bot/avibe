@@ -1176,7 +1176,7 @@ async def test_shipped_snapshots_keep_an_existing_command_and_gate_the_new_one(
                 expected_calls.append("get_session_state")
             else:
                 assert status == 1
-                assert body["result"]["structuredContent"]["code"] == "unknown_tool"
+                assert body["result"]["structuredContent"]["code"] == "desktop_older_than_service"
             assert [params for _method, params in driver.calls] == [
                 {"name": name, "arguments": {"session": "ses_cli_caller"}} for name in expected_calls
             ]
@@ -1593,3 +1593,41 @@ def test_released_desktop_busy_alias_uses_localized_target_busy_guidance(languag
 
     message = translate_computer_error({"code": "desktop_busy"}, translate=translate)
     assert message == translate("computer.cli.error.targetBusy")
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        (
+            "en",
+            "Avibe Desktop on this computer is older than the Avibe service and does not provide this tool. It becomes available once Avibe Desktop is updated.",
+        ),
+        (
+            "zh",
+            "这台电脑上的 Avibe Desktop 比 Avibe 服务旧，不提供这个工具。更新 Avibe Desktop 后可用。",
+        ),
+    ],
+)
+def test_computer_cli_renders_older_desktop_service_error(language, expected):
+    result = {
+        "isError": True,
+        "structuredContent": {
+            "code": "desktop_older_than_service",
+            "dispatched": False,
+            "params": {},
+        },
+        "content": [],
+    }
+
+    rendered = format_human_result(
+        "get_session_state",
+        result,
+        translate=lambda key, **params: i18n_t(key, language, **params),
+    )
+
+    assert rendered == i18n_t(
+        "computer.cli.result.error",
+        language,
+        code="desktop_older_than_service",
+        message=expected,
+    )

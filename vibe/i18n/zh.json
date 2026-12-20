@@ -1312,6 +1312,7 @@
         "sessionArchived": "当前 Avibe Session 已归档或正在归档，Computer Use 不可用。",
         "sessionUnavailable": "Computer Use driver 无法准备当前 Session。",
         "unknownTool": "未知的 Computer Use 工具：{tool}。",
+        "desktopOlderThanService": "这台电脑上的 Avibe Desktop 比 Avibe 服务旧，不提供这个工具。更新 Avibe Desktop 后可用。",
         "upstreamError": "Computer Use driver 拒绝了请求。",
         "upstreamProtocolError": "Computer Use driver 返回了无效响应。",
         "upstreamToolError": "Computer Use driver 返回了错误。",

@@ -291,6 +291,7 @@ _COMPUTER_ERROR_I18N_KEYS = {
     "stale_window_handle": "computer.cli.error.scriptStaleWindowHandle",
     "timeout": "computer.cli.error.scriptOperationTimedOut",
     "target_busy": "computer.cli.error.targetBusy",
+    "desktop_older_than_service": "computer.cli.error.desktopOlderThanService",
     "unknown_tool": "computer.cli.error.unknownTool",
     "upstream_error": "computer.cli.error.upstreamError",
     "upstream_protocol_error": "computer.cli.error.upstreamProtocolError",
