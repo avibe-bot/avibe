@@ -2871,8 +2871,12 @@ class Controller:
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
-        from storage import device_activity, device_health_registry, session_envelopes, source_filter_log
+        from storage import device_activity, device_health_registry, session_envelopes, session_digest, source_filter_log
         if cancel_event is None or not cancel_event.is_set():
+            try:
+                session_digest.maintain_runs(engine)
+            except Exception:
+                logger.warning("Session digest measurement maintenance deferred", exc_info=True)
             try:
                 self._envelope_cursor = session_envelopes.maintain(
                     engine, cursor=getattr(self, "_envelope_cursor", None),

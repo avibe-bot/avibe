@@ -70,11 +70,30 @@ def _single(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _envelope_age(now, created_at):
+    try:
+        seconds = max(0, int((now - _instant(created_at)).total_seconds()))
+    except (TypeError, AttributeError):
+        seconds = 0
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m"
+    if seconds < 48 * 3600:
+        return f"{seconds // 3600}h"
+    return f"{seconds // 86400}d"
+
+
+def _envelope_subject(value, limit=60):
+    text = _single(str(value or "")).replace('"', "'")
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
 def _cut(text: str, size: int = 100) -> str:
     if len(text) <= size:
         return text
-    # Keep complete words (including a marker or URL); fall back to an ellipsis
-    # when a single unbroken token exceeds the entire width.
     ends = [m.start() for m in re.finditer(r"\s|(?<=[。！？；，、])", text[:size])]
     return (text[: ends[-1]].rstrip() if ends else "") + "…"
 
@@ -1064,6 +1083,8 @@ class Roster:
         last = _snippet(self._bodies[reply["id"]] if reply else None, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
+        whiteboard = bool(self.digest_source.enabled())
+        pending = self.pending_for_sessions([sid], context=None, _batch=_batch)[sid] if whiteboard else None
         defs = list(_batch.watches[sid]) if sid in _batch.watches else [
             ("Watch", _single(r["name"] or r["id"]))
             for r in self.query(
@@ -1090,6 +1111,17 @@ class Roster:
             n = max(0, min(len(children), COUNT_WINDOW) - 3)
             waits.append(
                 f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}"
+            )
+        if whiteboard and pending and pending.queued:
+            queued = self.conn.exec_driver_sql(
+                "SELECT COUNT(*) FROM message_deliveries WHERE session_id=? AND state='queued'", (sid,)
+            ).scalar() or 1
+            waits.append(f"queued input ({queued})")
+        if whiteboard:
+            waits.extend(
+                f'envelope "{_envelope_subject(row["subject"])}"'
+                for row in pending.envelopes
+                if row.get("expects") == "reply"
             )
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
@@ -1132,6 +1164,18 @@ class Roster:
             last_active_at=row["last_active_at"] or row["created_at"],
             backend=row["backend"],
             digest=digest,
+            **({
+                "open_envelopes": [
+                    {
+                        "message_id": item["message_id"],
+                        "subject": item["subject"],
+                        "expects": item["expects"],
+                        "when": item["when"],
+                        "age_seconds": _seconds(self.now, item.get("created_at")),
+                    }
+                    for item in pending.envelopes
+                ]
+            } if whiteboard and pending.envelopes else {}),
         )
 
     def dispatch_peers(self, sender, *, active_since=None):

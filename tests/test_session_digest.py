@@ -560,7 +560,7 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
     assert side[0]['tools'] == parent[0]['tools'] and side[0]['system'] == parent[0]['system']
     assert side[0]['messages'][:-1] == parent[0]['messages']
     assert side[0]['messages'][-1]['role'] == 'user'
-    assert all('session_status' in sql for sql in writes)
+    assert all(('session_status' in sql or 'session_digest_runs' in sql) for sql in writes)
     assert 'closed' in reads
     if hosted:
         assert 'exhausted' not in reads
