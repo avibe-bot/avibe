@@ -86,6 +86,67 @@ async def test_busy_bot_never_steered_and_only_current_count_reaches_dispatch_an
     assert len(_items(handler)) == 1
 
 
+async def test_reread_of_old_letter_does_not_cancel_two_new_arrivals(mailbox):
+    store, handler = mailbox
+    old = _send(store)
+    store.read("bob", [old.id], "ses_bob")
+    _send(store)
+    _send(store)
+    store.read("bob", [old.id], "ses_bob")
+    after_read(store.engine, "bob")
+    assert store.unread_count("bob") == 2
+    item, = _items(handler)
+    await handler.process(item)
+    assert [r["dispatch_text"] for r in _rows(store.engine)] == [mail_notice_text(2)]
+
+
+async def test_retired_before_native_start_rearms_but_accepted_notice_is_final(mailbox):
+    store, handler = mailbox
+    _send(store)
+    first, = _items(handler)
+    await handler.process(first)
+    row, = _rows(store.engine)
+    with store.engine.connect() as conn:
+        turn = deliveries.get_turn(conn, row["turn_id"])
+    assert await handler.manager.reconcile_start_attempt_not_written(
+        row["turn_id"], turn["start_attempt_id"], backend="vibey", invalid_input=True,
+    )
+    assert _rows(store.engine)[0]["state"] == "retired"
+    retry, = _items(handler)  # No new arrival is needed for recovery.
+    _send(store)
+    await handler.process(retry)
+    claimed, = [r for r in _rows(store.engine) if r["state"] == "claimed"]
+    assert claimed["dispatch_text"] == mail_notice_text(2)
+    _accept(handler.manager, _context("ses_bob"), claimed["turn_id"])
+    assert await handler.manager.terminalize_turn(claimed["turn_id"], outcome="failed")
+    _send(store)
+    await handler.process(retry)
+    assert not _items(handler) and len(_rows(store.engine)) == 2
+
+
+@pytest.mark.parametrize("change", ["off", "archive_bot"])
+async def test_eligibility_changes_after_preflight_before_writer_claim(mailbox, change, monkeypatch):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    deliver = handler.manager.deliver
+
+    async def change_before_claim(request):
+        assert request.reserve_when_idle is not None
+        with store.engine.begin() as conn:
+            if change == "off":
+                conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+            else:
+                # Keep the Session active: the writer must check the Bot itself.
+                conn.execute(agents.update().where(agents.c.id == "bob").values(archived_at="t"))
+        return await deliver(request)
+
+    monkeypatch.setattr(handler.manager, "deliver", change_before_claim)
+    await handler.process(item)
+    assert not _rows(store.engine)
+    assert not _items(handler)
+
+
 @pytest.mark.parametrize("read", [1, 2])
 async def test_read_before_start_cancels_even_a_scanned_notice(mailbox, read):
     store, handler = mailbox

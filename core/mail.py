@@ -179,7 +179,9 @@ def _arm_notice(conn: Connection, bot: str, date: str, *, empty_before: bool) ->
         payload_json="{}", created_at=date, updated_at=date,
     )
     if empty_before:
-        stmt = stmt.on_conflict_do_update(index_elements=["id"], set_={"record_type": NOTICE_WAITING, "updated_at": date})
+        stmt = stmt.on_conflict_do_update(index_elements=["id"], set_={
+            "record_type": NOTICE_WAITING, "payload_json": "{}", "updated_at": date,
+        })
     else:
         stmt = stmt.on_conflict_do_nothing(index_elements=["id"])
     conn.execute(stmt)
@@ -299,9 +301,15 @@ class MailStore:
             if not rows:
                 return []
             mark = dict(read_at=_now().isoformat(), read_by_session=session_id)
-            conn.execute(letters.update().where(letters.c.id.in_(rows.keys())).values(**mark))
-            # Even a partial read ends the cycle, atomically with the read.
-            conn.execute(runtime_records.delete().where(runtime_records.c.id == _notice_id(bot)))
+            changed = conn.execute(letters.update().where(
+                letters.c.id.in_(rows.keys()), letters.c.read_at.is_(None),
+            ).values(**mark))
+            if changed.rowcount:
+                conn.execute(runtime_records.delete().where(runtime_records.c.id == _notice_id(bot)))
+            # Rereads refresh the hop floor but cannot cancel unrelated new mail.
+            rereads = [key for key, row in rows.items() if row["read_at"] is not None]
+            if rereads:
+                conn.execute(letters.update().where(letters.c.id.in_(rereads)).values(**mark))
             return [Letter(**(rows[key] | mark)) for key in (ids if ids is not None else rows)]
 
     def list_for(

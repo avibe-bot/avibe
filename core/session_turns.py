@@ -4507,6 +4507,7 @@ class SessionTurnManager:
                                         use_caller_context = True
                                     break
                             break
+                        # The idle checks avoid useless reservations; this guard enforces claim or rollback.
                         if request.reserve_when_idle is not None and not tx_delivery_turn_id:
                             raise IdleReservationDeferred
                     fenced_during_commit, tx_retired_generation_only = (
