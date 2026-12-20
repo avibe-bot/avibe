@@ -252,7 +252,11 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
         }
 
     from vibe import internal_client
-    from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE
+    from core.computer_use import (
+        COMPUTER_USE_DESKTOP_PROFILE,
+        COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+        effective_computer_use_status,
+    )
 
     try:
         capabilities = await internal_client.desktop_capabilities()
@@ -293,6 +297,14 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "supported": True,
             "available": False,
             "reason": reason,
+        }
+    if status.state is None or (
+        status.state.tool_snapshot.sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
+    ):
+        return {
+            "supported": True,
+            "available": False,
+            "reason": "desktop_profile_unavailable",
         }
     return {
         "supported": True,

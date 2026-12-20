@@ -258,8 +258,9 @@ release (3.2.12rc1–rc15, 3.2.12, 3.2.13rc1–rc8) and the released
 29-tool list otherwise; on Windows every released Runtime uses the 29-tool
 list. In those combinations `observe apps` works and the newer commands report
 `unknown_tool`. A Runtime version the shell cannot read or does not recognize
-also gets the 29-tool list. An older Desktop used with a new Runtime keeps the
-tools of that Desktop.
+also gets the 29-tool list. An older Desktop used with a new Runtime reports
+`desktop_older_than_service` for a tool supplied by the Runtime but absent from
+that Desktop snapshot; a tool supplied by neither side remains `unknown_tool`.
 
 Input uses background delivery by default and leaves the frontmost window and
 pointer alone. When an application ignores background input, the agent can

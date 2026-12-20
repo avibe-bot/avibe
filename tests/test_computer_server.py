@@ -750,8 +750,16 @@ async def test_legacy_and_windows_snapshots_never_forward_menu(
         result = await server.call_tool(
             tool, {"session": "ses-menu", "pid": 41, "window_id": 9, "path": ["File"]},
         )
+        expected_code = (
+            "unknown_tool"
+            if windows or tool == "unreviewed_upstream_tool"
+            else "desktop_older_than_service"
+        )
+        expected_params = {"tool": tool} if expected_code == "unknown_tool" else {}
         assert result["structuredContent"] == {
-            "code": "unknown_tool", "dispatched": False, "params": {"tool": tool},
+            "code": expected_code,
+            "dispatched": False,
+            "params": expected_params,
         }
     assert upstream.calls == []
 
@@ -785,6 +793,44 @@ async def test_adopted_desktop_keeps_exact_released_surface(tmp_path, platform_s
     assert hashlib.sha256(released.read_bytes()).hexdigest() == released_digest
     state_path, _ = _state(tmp_path, snapshot_source=released)
     assert {tool["name"] for tool in await ComputerUseServer(state_path=state_path).tools()} == baseline
+
+
+@pytest.mark.asyncio
+async def test_old_desktop_reports_when_service_owns_a_missing_tool(tmp_path: Path) -> None:
+    state_path, state = _state(tmp_path, snapshot_source=Path("desktop/cua-driver/legacy/tools-v0.31.0.json"))
+    upstream = FakeUpstream()
+    upstream.blocked_tools = set()
+    server = ComputerUseServer(
+        state_path=state_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=upstream),
+    )
+
+    older = await server.call_tool("get_session_state", {"session": "ses-old"})
+    assert older["structuredContent"] == {
+        "code": "desktop_older_than_service",
+        "dispatched": False,
+        "params": {},
+    }
+    unknown = await server.call_tool("tool_that_does_not_exist", {"session": "ses-old"})
+    assert unknown["structuredContent"] == {
+        "code": "unknown_tool",
+        "dispatched": False,
+        "params": {"tool": "tool_that_does_not_exist"},
+    }
+    current_dir = tmp_path / "current"
+    current_dir.mkdir()
+    current_path, current_state = _state(
+        current_dir,
+        snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json"),
+    )
+    current = ComputerUseServer(
+        state_path=current_path,
+        status_reader=lambda: ComputerUseStatus("ready", None, current_state),
+        upstream_factory=lambda _state: asyncio.sleep(0, result=FakeUpstream()),
+    )
+    assert (await current.call_tool("get_session_state", {"session": "ses-current"})).get("isError") is not True
+    assert upstream.calls == []
 
 
 _CUA = Path("desktop/cua-driver")
@@ -872,24 +918,31 @@ async def test_live_server_follows_shipped_mac_snapshots_in_place(
         # The session flag comes from the snapshot of the generation that sent it.
         assert ("session" in sent[0][2]) == (tool in _session_tools(source))
 
-    async def refuses(tool: str, arguments: dict[str, Any]) -> None:
+    async def refuses(
+        tool: str,
+        arguments: dict[str, Any],
+        expected_code: str = "unknown_tool",
+    ) -> None:
         before = len(_forwarded(upstreams))
         result = await server.call_tool(tool, arguments)
+        expected_params = {"tool": tool} if expected_code == "unknown_tool" else {}
         assert result["structuredContent"] == {
-            "code": "unknown_tool", "dispatched": False, "params": {"tool": tool},
+            "code": expected_code,
+            "dispatched": False,
+            "params": expected_params,
         }
         assert all(call[1] != tool for call in _forwarded(upstreams)[before:])
 
     assert await listed() == _shipped_names(_MAC_LEGACY_29) == set(COMPUTER_USE_TOOL_NAMES)
-    await refuses("invoke_menu", menu)
-    await refuses("get_session_state", display)
+    await refuses("invoke_menu", menu, "desktop_older_than_service")
+    await refuses("get_session_state", display, "desktop_older_than_service")
     assert upstreams == []
 
     publish(_MAC_MENU_30)
     assert await listed() == _shipped_names(_MAC_MENU_30) == set(COMPUTER_USE_MACOS_TOOL_NAMES)
     await server.call_tool("get_window_state", {"session": "ses-a", "pid": 41, "window_id": 9})
     await admits("invoke_menu", menu, _MAC_MENU_30)
-    await refuses("get_session_state", display)
+    await refuses("get_session_state", display, "desktop_older_than_service")
 
     publish(_MAC_CURRENT)
     assert await listed() == _shipped_names(_MAC_CURRENT)
@@ -901,11 +954,11 @@ async def test_live_server_follows_shipped_mac_snapshots_in_place(
     upstreams[-1].alive = False
     on_connect.append(lambda: publish(_MAC_LEGACY_29))
     connected = len(upstreams)
-    await refuses("get_session_state", display)
+    await refuses("get_session_state", display, "desktop_older_than_service")
     assert len(upstreams) == connected + 1 and upstreams[-1].calls == []
     assert await listed() == set(COMPUTER_USE_TOOL_NAMES)
     await server.call_tool("get_window_state", {"session": "ses-a", "pid": 41, "window_id": 9})
-    await refuses("invoke_menu", menu)
+    await refuses("invoke_menu", menu, "desktop_older_than_service")
     await admits("list_sessions", {"session": "ses-a"}, _MAC_LEGACY_29)
 
 
@@ -932,7 +985,7 @@ async def test_live_server_follows_shipped_windows_snapshots_without_menu(
         assert "invoke_menu" not in await listed()
         assert await code("invoke_menu", menu) == "unknown_tool"
         current = source is _WIN_CURRENT
-        assert (await code("get_session_state", {"session": "ses-w"}) == "unknown_tool") is not current
+        assert (await code("get_session_state", {"session": "ses-w"}) == "desktop_older_than_service") is not current
         assert (await code("list_apps", {"session": "ses-w"})) is None
     assert len(await listed()) == 31
     assert all(call[1] != "invoke_menu" for call in _forwarded(upstreams))
@@ -1180,9 +1233,9 @@ async def test_released_snapshot_without_activation_keeps_computer_use_available
         {"session": "ses-a", "pid": 7, "window_id": 9},
     )
     assert activated["structuredContent"] == {
-        "code": "unknown_tool",
+        "code": "desktop_older_than_service",
         "dispatched": False,
-        "params": {"tool": "bring_to_front"},
+        "params": {},
     }
     assert [params["name"] for _method, params in upstream.calls] == [
         "start_session",

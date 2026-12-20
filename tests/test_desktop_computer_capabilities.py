@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from core import internal_server
-from core.computer_use import ComputerUseStatus
+from core.computer_use import COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256, ComputerUseStatus
 from vibe import desktop_runtime, internal_client, ui_server
 from vibe.ui_server import app
 from tests.ui_server_test_helpers import csrf_headers
@@ -77,6 +77,45 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
         "available": False,
         "reason": permission,
     }
+
+
+@pytest.mark.parametrize(
+    ("snapshot_sha256", "expected"),
+    [
+        (
+            "0" * 64,
+            {"supported": True, "available": False, "reason": "desktop_profile_unavailable"},
+        ),
+        (
+            COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+            {"supported": True, "available": True, "reason": None},
+        ),
+        (None, {"supported": True, "available": False, "reason": "desktop_profile_unavailable"}),
+    ],
+)
+def test_desktop_setting_availability_rejects_an_older_ready_snapshot(
+    monkeypatch,
+    snapshot_sha256,
+    expected,
+) -> None:
+    monkeypatch.setattr(ui_server, "_desktop_host_platform", lambda: "macos")
+    monkeypatch.setattr(ui_server, "desktop_computer_use_shell_is_live", lambda: True)
+
+    async def capabilities():
+        return {"computer_use_desktop_profile": "mac-desktop-control-v1"}
+
+    monkeypatch.setattr(internal_client, "desktop_capabilities", capabilities)
+    state = (
+        None
+        if snapshot_sha256 is None
+        else SimpleNamespace(tool_snapshot=SimpleNamespace(sha256=snapshot_sha256))
+    )
+    monkeypatch.setattr(
+        "core.computer_use.effective_computer_use_status",
+        lambda: ComputerUseStatus("ready", None, state),
+    )
+
+    assert asyncio.run(ui_server._desktop_control_setting_availability()) == expected
 
 
 @pytest.mark.parametrize(

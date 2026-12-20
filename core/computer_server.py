@@ -46,6 +46,8 @@ from core.computer_desktop import (
 from core.computer_use import (
     COMPUTER_USE_AGENT_FORBIDDEN_TOOLS,
     COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS,
+    COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
+    COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256,
     ComputerUseState,
     ComputerUseStateError,
     ComputerUseStatus,
@@ -1574,6 +1576,23 @@ class ComputerUseServer:
                             reason="snapshot_invalid",
                         )
                     if name not in surface.names:
+                        service_snapshot_sha256 = (
+                            COMPUTER_USE_WINDOWS_TOOL_SNAPSHOT_SHA256
+                            if _windows_host()
+                            else COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
+                        )
+                        service_tools = COMPUTER_USE_APPROVED_TOOL_SNAPSHOTS.get(
+                            service_snapshot_sha256,
+                            frozenset(),
+                        )
+                        if (
+                            state.tool_snapshot.sha256 != service_snapshot_sha256
+                            and name in service_tools
+                        ):
+                            return _error_result(
+                                "desktop_older_than_service",
+                                dispatched=False,
+                            )
                         return _error_result("unknown_tool", dispatched=False, tool=name)
                     if dialog_generation is not None and (
                         self.dialog_generation(session) != dialog_generation
