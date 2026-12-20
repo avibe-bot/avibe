@@ -461,17 +461,21 @@ invalid or oversized chains and older builds lack these observations.
 After 24 hours run `vibe data query --sql-file docs/plans/model-hub-first-byte-counts.sql --limit 100`.
 The query counts a POST once per cut Source and also counts its last Source
 if uncut; don't sum across routes for a POST total. A repeated cut on the same
-Source is `cut_again` even if a sibling later answered. `slow_same_source`
-flags an answer whose retry also took at least the short limit to send a byte;
+Source is `cut_again` even if a sibling later answered. `patient_first_byte`
+counts POSTs where a patient attempt on this Source produced a body byte,
+even if the stream failed later. `slow_same_source` flags an answer whose
+retry also took at least the short limit to send a byte;
 investigate before release. Missing coverage is not a clean sample.
 
 For the 2027-01-04 review, run
 `vibe data query --sql-file docs/plans/model-hub-first-byte.sql --max-chars 0 --limit 100`.
-One row per settled POST with a short cut over the last 16 days, patient answers
-first. Use `--page 2` and so on; split the date range into smaller intervals if
-the query times out. The chain is in send order. A cut is a first-byte timeout;
-a non-cut is failed unless it completed the POST. A fresh backup's answer is
-not a patient answer. If any patient attempt answered, size the patience limit
-from those first bytes, not the POST total; otherwise remove the patient retry
+One row per settled POST with a short cut over the last 16 days, POSTs with
+`patient_first_byte=1` first. Use `--page 2` and so on; split large date ranges
+if needed. Check all patient hops in the ordered chain, not just the winner.
+`patient_answered` requires completion. A first byte at 400 s followed by a
+stream error counts for the decision even though `patient_answered=0`.
+A ping counts as a byte, not model output; a fresh backup is not a patient retry.
+If any patient attempt produced a byte, size the patience limit from those
+first-byte times, not the POST total; otherwise remove the patient retry
 once the observation window has been verified. With all Sources silent, the
 first-byte budgets sum to 900 s per Source now, 300 s without that retry.
