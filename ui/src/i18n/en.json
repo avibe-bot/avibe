@@ -10261,8 +10261,17 @@
   },
   "live": {
     "title": "Board",
+    "count": "{{bots}} Bots · {{sessions}} Sessions",
     "expand": "Open",
     "collapse": "Close",
+    "more": "{{n}} more",
+    "empty": "Nothing here right now",
+    "card": {
+      "from": "from {{who}}",
+      "stuckOn": "Stuck on {{what}}",
+      "waitFor": "Waiting for {{what}}",
+      "finds": "for you"
+    },
     "phase": {
       "stuck": "Stuck",
       "go": "Working",

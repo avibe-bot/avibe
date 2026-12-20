@@ -9,6 +9,22 @@ export {
   type AsksListMountProps,
   type AsksListPopoverProps,
 } from './AsksListContainer';
+export {
+  Asks,
+  Board,
+  BoardPhone,
+  HandlePill,
+  LaneHead,
+  PageTitle,
+  SessionCard,
+  Strip,
+  type BoardPhoneProps,
+  type BoardProps,
+  type HandlePillProps,
+  type LaneHeadProps,
+  type SessionCardProps,
+  type StripProps,
+} from './Board';
 export { Glance, HandleWords, type GlanceProps } from './Glance';
 export {
   formatAskTail,
@@ -18,5 +34,13 @@ export {
   pulseDelayStyle,
 } from './glanceHelpers';
 export { GlanceMount, type GlanceMountProps } from './GlanceMount';
-export { PhaseDot, type PhaseDotProps } from './PhaseDot';
+export {
+  BOARD_DESKTOP_MIN_WIDTH,
+  LiveBoardMount,
+  LivePage,
+  type LiveAsksTriggerOptions,
+  type LiveBoardMountProps,
+  type LivePageProps,
+} from './LivePage';
+export { PhaseDot, PhaseMark, type PhaseDotProps, type PhaseMarkProps } from './PhaseDot';
 export { WarmDot, WhenMark } from './WhenMark';

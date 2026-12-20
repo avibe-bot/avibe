@@ -31,6 +31,8 @@ export interface AsksListContainerProps {
   asksState?: UseAsksResult;
   /** Called right before navigating to a row's chat message (e.g. to close the popover/sheet). */
   onAfterOpen?: () => void;
+  /** Replace the current history entry when opening an ask (used while an open board owns an extra Inbox entry). */
+  replaceNavigation?: boolean;
   className?: string;
 }
 
@@ -69,6 +71,7 @@ export function AsksListContainer({
   phone: phoneOverride,
   asksState,
   onAfterOpen,
+  replaceNavigation = false,
   className,
 }: AsksListContainerProps) {
   const whiteboardEnabled = useWhiteboardEnabled();
@@ -87,9 +90,9 @@ export function AsksListContainer({
     (row: EnvelopeRow) => {
       const target = asks.openRow(row);
       onAfterOpen?.();
-      navigate(target);
+      navigate(target, replaceNavigation ? { replace: true } : undefined);
     },
-    [asks, navigate, onAfterOpen],
+    [asks, navigate, onAfterOpen, replaceNavigation],
   );
 
   if (!active || !asks.enabled) return null;
@@ -126,9 +129,15 @@ export interface AsksListPopoverProps {
   botHandle?: string | null;
   /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
+  /** Override mobile sheet vs desktop popover presentation (defaults to `useIsMobile()`). */
+  phone?: boolean;
   asksState?: UseAsksResult;
   align?: 'start' | 'center' | 'end';
   sideOffset?: number;
+  /** Optional focus-restoration hook when the popover/sheet closes. */
+  onCloseAutoFocus?: (event: Event) => void;
+  /** Replace the current history entry when opening an ask row. */
+  replaceNavigation?: boolean;
   className?: string;
 }
 
@@ -144,15 +153,19 @@ export function AsksListPopover({
   trigger,
   botHandle = null,
   enabled,
+  phone: phoneOverride,
   asksState,
   align = 'end',
   sideOffset = 6,
+  onCloseAutoFocus,
+  replaceNavigation = false,
   className,
 }: AsksListPopoverProps) {
   const { t } = useTranslation();
   const whiteboardEnabled = useWhiteboardEnabled();
   const active = enabled ?? whiteboardEnabled;
-  const isMobile = useIsMobile();
+  const isMobileViewport = useIsMobile();
+  const isMobile = phoneOverride ?? isMobileViewport;
   const ownAsks = useAsks({ botHandle, enabled: active && !asksState });
   const asks = React.useMemo(
     () => (asksState ? scopeAsksResult(asksState, botHandle) : ownAsks),
@@ -188,6 +201,7 @@ export function AsksListPopover({
       phone={isMobile}
       asksState={asks}
       onAfterOpen={closeSheet}
+      replaceNavigation={replaceNavigation}
     />
   );
 
@@ -199,6 +213,7 @@ export function AsksListPopover({
           align={align}
           sideOffset={sideOffset}
           aria-label={accessibleTitle}
+          onCloseAutoFocus={onCloseAutoFocus}
           className={clsx(
             'flex max-h-[min(680px,calc(100dvh-96px))] w-xl max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl p-0 text-foreground',
             className,
@@ -221,6 +236,7 @@ export function AsksListPopover({
             event.preventDefault();
             contentRef.current?.focus();
           }}
+          onCloseAutoFocus={onCloseAutoFocus}
           tabIndex={-1}
           aria-describedby={undefined}
           className={clsx(

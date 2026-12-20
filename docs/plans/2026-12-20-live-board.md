@@ -260,8 +260,10 @@ The board shows work, not asks.
   narrow desktop board it shows one column and most of the next, not one very
   wide card.
 - A Bot that has asks but no card in the column in front still gets its compact
-  head at the end of that column, so its 「N 件找你」 can be reached. A Bot with
-  neither is left out of the column.
+  head there, so its 「N 件找你」 can be reached. It sits in the Bots' own order,
+  where its group would be, never after the others: the order in a column is
+  always the order in the summary, so no two Bots cross when the board opens
+  (section 7). A Bot with neither is left out of the column.
 - **Many Bots.** Up to four Bots the strip has one row of dots per Bot in each
   cell, as drawn. With five or more a cell is one field of dots in Bot order,
   wrapping to at most three rows; the count above it stays the truth. The rows
@@ -519,9 +521,10 @@ see that it is.
   cleared, one of its buttons was tapped).
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
-- A reply may carry files. The sign is then the first piece of the row of staged
-  files, as tall as they are, and sending sends words and files together, bound
-  to the ask.
+- A reply may be words, files, or both: a screenshot alone is an answer. With
+  files the sign is the first piece of the row of staged files, as tall as they
+  are, and whatever is sent is bound to the ask. Send is available whenever an
+  ordinary message could be sent.
 
 ## 5. Copy
 
@@ -678,6 +681,11 @@ Rules that keep the flight readable:
 
 - Pair only what is in front of the viewer. On a phone only the column in front
   pairs with the summary; the next column's edge fades in where it stands.
+- Nothing crosses. The Bots keep their order from the summary in every column
+  of the board, so a face and a name only ever travel towards their own place.
+- A travelling piece is never clipped by its own parent: a name that truncates
+  at rest has that clip lifted for the length of the move, like any ancestor
+  that clips.
 - An ask is not a card, so no line travels. The lines and the tail fade where
   they stand, with everything else that only the summary has, and every card
   grows from its dot.
