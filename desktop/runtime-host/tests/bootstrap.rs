@@ -3863,6 +3863,117 @@ async fn relaunch_recovery_state_table_confirms_each_3b_4a_4b_outcome() {
         (rec, boot_status)
     }
 
+    // Shared helper asserting Product's literal Form-3 recovery path for both 4a-iii and 4b-iii:
+    // (a) real `install.sh` recognizes and replaces the Desktop trampoline via `uv_tool_install`,
+    // (b) running `vibe start` invokes the reinstalled script launcher,
+    // (c) fenced `RuntimeHost::bootstrap(..., Retry)` ADOPTS `Presence::Unmanaged` -> `Ready`.
+    async fn assert_reinstall_then_vibe_start_then_fenced_retry_adopts(
+        sc: &ScenarioEnv,
+        probe: Arc<Mutex<Presence>>,
+        label: &str,
+    ) {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root");
+        let install_sh = repo_root.join("install.sh");
+        let trimmed_install_sh: String = std::fs::read_to_string(&install_sh)
+            .expect("read install.sh")
+            .lines()
+            .filter(|line| line.trim() != r#"main "$@""#)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fake_uv_dir = sc._tmp.path().join(format!("fake-uv-{label}"));
+        std::fs::create_dir_all(&fake_uv_dir).unwrap();
+        let fake_uv = fake_uv_dir.join("uv");
+        let fake_uv_body = r##"#!/bin/sh
+mkdir -p "$UV_TOOL_BIN_DIR"
+cat > "$UV_TOOL_BIN_DIR/vibe" <<'STUB'
+#!/bin/sh
+if [ "$1" = "__activate-install" ] && [ "$2" = "--protocol-version" ]; then
+  echo 2
+  exit 0
+fi
+if [ "$1" = "__activate-install" ]; then
+  launcher=""
+  candidate=""
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --launcher) launcher="$2"; shift 2 ;;
+      --candidate) candidate="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  ln -sf "$candidate" "$launcher"
+  exit 0
+fi
+echo REINSTALLED_OK
+exit 0
+STUB
+chmod +x "$UV_TOOL_BIN_DIR/vibe"
+exit 0
+"##;
+        std::fs::write(&fake_uv, fake_uv_body).unwrap();
+        std::fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let reinstall_script = sc._tmp.path().join(format!("reinstall-{label}.sh"));
+        let stable_bin_dir = sc.stable_vibe.parent().unwrap();
+        let script_body = format!(
+            "{trimmed_install_sh}\nexport PATH=\"{}:$PATH\"\nAVIBE_RUNTIME_HOME=\"{}\"\nVIBE_TOOL_BIN_DIR=\"{}\"\nis_desktop_trampoline \"{}\" || exit 41\nuv_tool_install avibe-os\n",
+            fake_uv_dir.display(),
+            sc.home.display(),
+            stable_bin_dir.display(),
+            sc.stable_vibe.display(),
+        );
+        std::fs::write(&reinstall_script, script_body).unwrap();
+        let reinstall_out = Command::new("bash")
+            .arg(&reinstall_script)
+            .output()
+            .expect("run install.sh uv_tool_install over trampoline");
+        assert!(
+            reinstall_out.status.success(),
+            "[{label}] install.sh must recognize and replace trampoline: stdout={} stderr={}",
+            String::from_utf8_lossy(&reinstall_out.stdout),
+            String::from_utf8_lossy(&reinstall_out.stderr),
+        );
+        assert!(
+            !is_desktop_trampoline_file(&sc.stable_vibe) && sc.stable_vibe.is_symlink(),
+            "[{label}] install.sh must replace trampoline with activated generation symlink"
+        );
+        let start_out = Command::new(&sc.stable_vibe)
+            .arg("start")
+            .env("AVIBE_HOME", &sc.home)
+            .output()
+            .expect("run reinstalled vibe start");
+        assert!(
+            start_out.status.success(),
+            "[{label}] reinstalled vibe start must succeed"
+        );
+        assert!(String::from_utf8_lossy(&start_out.stdout).contains("REINSTALLED_OK"));
+
+        *probe.lock().unwrap() = Presence::Unmanaged;
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+        let host = RuntimeHost::new(Arc::new(SharedProbe(probe)), launcher.clone(), fast_settings());
+        host.arm_external_fence_for_startup_recovery(origin(), sc.home.clone());
+        let after_reinstall = boot(&host, Retry).await;
+        assert_eq!(
+            after_reinstall.phase,
+            BootstrapPhase::Ready,
+            "[{label}] fenced Retry must succeed"
+        );
+        assert_eq!(
+            after_reinstall.notice.code,
+            BootstrapNoticeCode::Adopted,
+            "[{label}] fenced Retry must adopt Unmanaged"
+        );
+        assert_eq!(
+            launcher.calls(),
+            0,
+            "[{label}] fenced Retry must never spawn bundled runtime"
+        );
+    }
+
     // === ROW 3b-i: Mine running, script launcher intact (pre-swap) -> Quit & reopen SUCCEEDS! ===
     {
         let sc = make_scenario();
@@ -4037,6 +4148,40 @@ async fn relaunch_recovery_state_table_confirms_each_3b_4a_4b_outcome() {
         assert!(!sc.store.has_pending_journal(&sc.home));
     }
 
+    // === ROW 4a-iii (Product Form-3 literal path): reinstall via real `install.sh` -> `vibe start` -> fenced Retry ADOPTS! ===
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        std::fs::remove_file(&sc.gen_vibe).unwrap(); // backup target gone -> restore fails!
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Absent));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Free)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe.clone(), timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::RollbackIncomplete);
+        assert_eq!(status.phase, BootstrapPhase::Failed);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+
+        // Following Form 3 literally: (a) real install.sh over valid-pointer trampoline ->
+        // (b) `vibe start` -> (c) fenced Retry ADOPTS `Presence::Unmanaged` -> Ready!
+        assert_reinstall_then_vibe_start_then_fenced_retry_adopts(&sc, probe, "4a-iii").await;
+    }
+
     // === ROW 4b-i: Trampoline swapped, MISSING pointer, Mine running -> Quit & reopen REPUBLISHES pointer & SUCCEEDS! ===
     {
         let sc = make_scenario();
@@ -4147,92 +4292,8 @@ async fn relaunch_recovery_state_table_confirms_each_3b_4a_4b_outcome() {
         assert!(String::from_utf8_lossy(&out.stderr)
             .contains("Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script)."));
 
-        // Escape hatch: run the REAL `install.sh` trampoline-recognition + `uv_tool_install`
-        // replacement path over the broken trampoline, verify the reinstalled script launcher
-        // runs `vibe start`, and assert fenced Retry ADOPTS `Presence::Unmanaged` -> Ready!
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("repo root");
-        let install_sh = repo_root.join("install.sh");
-        let trimmed_install_sh: String = std::fs::read_to_string(&install_sh)
-            .expect("read install.sh")
-            .lines()
-            .filter(|line| line.trim() != r#"main "$@""#)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let fake_uv_dir = sc._tmp.path().join("fake-uv-4b");
-        std::fs::create_dir_all(&fake_uv_dir).unwrap();
-        let fake_uv = fake_uv_dir.join("uv");
-        let fake_uv_body = r##"#!/bin/sh
-mkdir -p "$UV_TOOL_BIN_DIR"
-cat > "$UV_TOOL_BIN_DIR/vibe" <<'STUB'
-#!/bin/sh
-if [ "$1" = "__activate-install" ] && [ "$2" = "--protocol-version" ]; then
-  echo 2
-  exit 0
-fi
-if [ "$1" = "__activate-install" ]; then
-  launcher=""
-  candidate=""
-  shift
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --launcher) launcher="$2"; shift 2 ;;
-      --candidate) candidate="$2"; shift 2 ;;
-      *) shift ;;
-    esac
-  done
-  ln -sf "$candidate" "$launcher"
-  exit 0
-fi
-echo REINSTALLED_OK
-exit 0
-STUB
-chmod +x "$UV_TOOL_BIN_DIR/vibe"
-exit 0
-"##;
-        std::fs::write(&fake_uv, fake_uv_body).unwrap();
-        std::fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let reinstall_script = sc._tmp.path().join("reinstall-4b.sh");
-        let stable_bin_dir = sc.stable_vibe.parent().unwrap();
-        let script_body = format!(
-            "{trimmed_install_sh}\nexport PATH=\"{}:$PATH\"\nAVIBE_RUNTIME_HOME=\"{}\"\nVIBE_TOOL_BIN_DIR=\"{}\"\nis_desktop_trampoline \"{}\" || exit 41\nuv_tool_install avibe-os\n",
-            fake_uv_dir.display(),
-            sc.home.display(),
-            stable_bin_dir.display(),
-            sc.stable_vibe.display(),
-        );
-        std::fs::write(&reinstall_script, script_body).unwrap();
-        let reinstall_out = Command::new("bash")
-            .arg(&reinstall_script)
-            .output()
-            .expect("run install.sh uv_tool_install over broken trampoline");
-        assert!(
-            reinstall_out.status.success(),
-            "install.sh must recognize and replace the broken trampoline: stdout={} stderr={}",
-            String::from_utf8_lossy(&reinstall_out.stdout),
-            String::from_utf8_lossy(&reinstall_out.stderr),
-        );
-        assert!(
-            !is_desktop_trampoline_file(&sc.stable_vibe) && sc.stable_vibe.is_symlink(),
-            "install.sh must replace broken trampoline with activated generation symlink"
-        );
-        let start_out = Command::new(&sc.stable_vibe)
-            .arg("start")
-            .env("AVIBE_HOME", &sc.home)
-            .output()
-            .expect("run reinstalled vibe start");
-        assert!(start_out.status.success());
-        assert!(String::from_utf8_lossy(&start_out.stdout).contains("REINSTALLED_OK"));
-
-        *probe.lock().unwrap() = Presence::Unmanaged;
-        let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
-        let host = RuntimeHost::new(Arc::new(SharedProbe(probe)), launcher, fast_settings());
-        host.arm_external_fence_for_startup_recovery(origin(), sc.home.clone());
-        let after_reinstall = boot(&host, Retry).await;
-        assert_eq!(after_reinstall.phase, BootstrapPhase::Ready);
-        assert_eq!(after_reinstall.notice.code, BootstrapNoticeCode::Adopted);
+        // Following Form 3 literally: (a) real install.sh over broken-pointer trampoline ->
+        // (b) `vibe start` -> (c) fenced Retry ADOPTS `Presence::Unmanaged` -> Ready!
+        assert_reinstall_then_vibe_start_then_fenced_retry_adopts(&sc, probe, "4b-iii").await;
     }
 }
