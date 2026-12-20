@@ -63,10 +63,10 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
         CREATE TABLE cache_requests(session_id TEXT, started_at TEXT, at TEXT,
             cache_read_tokens INTEGER, fresh_input_tokens INTEGER, input_tokens INTEGER);
         CREATE TABLE messages(id TEXT PRIMARY KEY, session_id TEXT, created_at TEXT,
-            metadata_json TEXT, content_json TEXT);
+            metadata_json TEXT, content_json TEXT, author TEXT DEFAULT 'agent');
         CREATE TABLE session_envelopes(message_id TEXT PRIMARY KEY, session_id TEXT, subject TEXT,
             subject_key TEXT, expects TEXT, when_ TEXT, created_at TEXT, closed_at TEXT,
-            closed_by TEXT, closed_by_message_id TEXT);
+            closed_by TEXT, closed_by_message_id TEXT, answered_at TEXT);
         CREATE TABLE session_digest_runs(id TEXT PRIMARY KEY, session_id TEXT, started_at TEXT,
             finished_at TEXT, outcome TEXT, model TEXT, fresh_tokens INTEGER, cache_read_tokens INTEGER,
             cache_write_tokens INTEGER, output_tokens INTEGER, seconds REAL, open_rows_handed_in INTEGER);
@@ -76,25 +76,42 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
     conn.execute("INSERT INTO state_meta VALUES (?,?)", (
         "experimental.session-whiteboard", json.dumps({"enabled": True, "enabled_at": "2026-12-10T00:00:00Z"}),
     ))
+    day = datetime(2026, 12, 12, 12).astimezone()
+    before = day - timedelta(days=4)
     conn.executemany("INSERT INTO cache_requests VALUES (?,?,?,?,?,?)", [
-        ("before", "2026-12-08T00:00:00Z", "2026-12-08T00:00:00Z", 0, 100, 100),
-        ("after", "2026-12-12T00:00:00Z", "2026-12-12T00:00:00Z", 100, 20, 120),
+        ("before", before.isoformat(), before.isoformat(), 0, 100, 100),
+        ("after", day.isoformat(), day.isoformat(), 100, 20, 120),
     ])
-    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (
-        "m1", "after", datetime(2026, 12, 12, 12).astimezone().isoformat(), "{}",
-        json.dumps({"envelope": {"subject": "A long enough decision", "closes_matched": False}}),
+    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,'agent')", (
+        "m1", "after", day.isoformat(), "{}",
+        json.dumps({"envelope": {"subject": "A long enough decision", "closes": "old", "closes_matched": False}}),
     ))
-    conn.execute("INSERT INTO session_envelopes VALUES (?,?,?,?,?,?,?,?,?,?)", (
+    # A closes-only message creates no envelope row; count that attempt, but not a successful close.
+    conn.executemany("INSERT INTO messages VALUES (?,?,?,'{}',?,'agent')", [
+        (mid, "after", stamp.isoformat(),
+         json.dumps({"envelope": {"closes": "old", "closes_matched": matched}}))
+        for mid, stamp, matched in [("silent", day, False), ("matched", day, True), ("prior", before, False)]
+    ])
+    conn.execute("INSERT INTO session_envelopes VALUES (?,?,?,?,?,?,?,?,?,?,NULL)", (
         "m1", "after", "A long enough decision", "a long enough decision", "reply", "today",
-        "2026-12-12T01:00:00Z", None, None, None,
+        day.isoformat(), None, None, None,
     ))
+    # Count by close date even when admission predates the window; cap the evidence, not the count.
+    answered = datetime(2026, 12, 12, 10).astimezone()
+    earlier = (answered - timedelta(days=2)).isoformat()
+    conn.executemany(
+        "INSERT INTO session_envelopes (message_id, subject, created_at, closed_at, closed_by, answered_at) "
+        "VALUES (?,?,?,?,?,?)",
+        [(str(i), f"Subject {i}", earlier, (answered + timedelta(minutes=i)).isoformat(),
+          "owner" if i == 22 else "author", answered.isoformat()) for i in range(-1, 23)],
+    )
     conn.execute("INSERT INTO session_digest_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
-        "r1", "after", "2026-12-12T02:00:00Z", "2026-12-12T02:00:03Z", "ready", "m",
+        "r1", "after", day.isoformat(), (day + timedelta(seconds=3)).isoformat(), "ready", "m",
         20, 100, 3, 4, 3.0, 1,
     ))
     # Only undelivered typed stale receipts count, once per operation, on the question's local day.
-    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (
-        "m2", "before", datetime(2026, 12, 8, 12).astimezone().isoformat(), "{}", "{}",
+    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,'agent')", (
+        "m2", "before", before.isoformat(), "{}", "{}",
     ))
     conn.executemany(
         "INSERT INTO message_answer_operations (session_id, operation_id, request_id, delivery_id, receipt_json) "
@@ -117,7 +134,16 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
     baseline = REPORT.report_window(conn, datetime(2026, 12, 3).date(), datetime(2026, 12, 9).date(), "baseline")
     conn.close()
     assert report["envelopes"]["count"] == 1
-    assert report["envelopes"]["closes_matched_false"] == 1
+    assert report["parts"]["envelopes"] == report["envelopes"]["by_day"]["2026-12-12"]["estimated_tokens"]
+    assert report["envelopes"]["closes_matched_false"] == 2
+    assert report["envelopes"]["closes_matched_false_by_day"] == {"2026-12-12": 2}
+    assert baseline["envelopes"]["closes_matched_false_by_day"] == {"2026-12-08": 1}
+    assert report["envelopes"]["author_closes_after_answer"] == 21
+    assert baseline["envelopes"]["author_closes_after_answer"] == 0
+    assert report["envelopes"]["recent_author_closes_after_answer"] == [
+        {"subject": f"Subject {i}", "answered_at": answered.isoformat(),
+         "closed_at": (answered + timedelta(minutes=i)).isoformat()} for i in range(21, 1, -1)
+    ]
     assert report["digest_runs"]["runs"] == 1
     assert report["answers"]["stale_bound_replies"] == 2
     assert report["answers"]["stale_by_day"] == {"2026-12-12": 2}

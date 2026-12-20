@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -197,16 +197,38 @@ def envelope_interactions(conn: sqlite3.Connection, message_id: str, out: dict[s
             out["input_surface"][_surface(_delivery_metadata(conn, operation["delivery_id"]))] += 1
 
 
+def unmatched_closes(conn: sqlite3.Connection, start: date, end: date) -> dict[str, int]:
+    # A closes-only message has no session_envelopes row of its own.
+    counts: Counter[str] = Counter()
+    if has_table(conn, "messages"):
+        for row in rows(conn, """
+            SELECT created_at FROM messages
+            WHERE author='agent' AND json_valid(content_json)
+              AND json_type(content_json, '$.envelope.closes_matched')='false'
+        """):
+            day = local_day(row["created_at"])
+            if day is not None and start <= day <= end:
+                counts[day.isoformat()] += 1
+    return dict(counts)
+
+
 def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, Any]:
+    unmatched = unmatched_closes(conn, start, end)
     out: dict[str, Any] = {
-        "count": 0, "subject_characters": 0, "closes_characters": 0,
-        "estimated_tokens": 0, "closes_matched_false": 0,
+        "count": 0, "subject_characters": 0, "closes_characters": 0, "estimated_tokens": 0,
+        "closes_matched_false": sum(unmatched.values()), "closes_matched_false_by_day": unmatched,
         "long_subjects": 0, "by_expects": {}, "by_when": {}, "closed_by": {},
         "by_day": {}, "by_session": {}, "rows": {"opened": 0, "tapped": 0, "answered": 0, "dismissed": 0},
         "input_surface": {"board": 0, "chat": 0, "unknown": 0},
     }
-    items = envelope_rows(conn)
-    for row in items:
+    after_answer = []
+    for row in envelope_rows(conn):
+        # The close, not the original question or its answer, belongs to this window.
+        if row["closed_by"] == "author" and "answered_at" in row.keys() and day_in(row["closed_at"], start, end):
+            answered = parse_instant(row["answered_at"])
+            closed = parse_instant(row["closed_at"])
+            if answered and closed and answered < closed:
+                after_answer.append((closed, row))
         if not day_in(row["created_at"], start, end):
             continue
         env = message_envelope(conn, row["message_id"])
@@ -221,13 +243,10 @@ def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str,
             bucket["estimated_tokens"] += estimated
         out["subject_characters"] += len(subject)
         out["closes_characters"] += len(closes)
-        out["estimated_tokens"] += estimated
         out["by_expects"][row["expects"]] = out["by_expects"].get(row["expects"], 0) + 1
         out["by_when"][row["when_"]] = out["by_when"].get(row["when_"], 0) + 1
         kind = closure_kind(conn, row, end)
         out["closed_by"][kind] = out["closed_by"].get(kind, 0) + 1
-        if env.get("closes_matched") is False:
-            out["closes_matched_false"] += 1
         cjk = sum("\u3400" <= char <= "\u9fff" for char in subject)
         if cjk > 30 or (not cjk and len(subject) > 60):
             out["long_subjects"] += 1
@@ -237,6 +256,11 @@ def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str,
             if row["expects"] == "read":
                 out["rows"]["opened"] += 1
             out["input_surface"]["board"] += 1
+    out["author_closes_after_answer"] = len(after_answer)
+    after_answer.sort(key=lambda item: item[0], reverse=True)
+    out["recent_author_closes_after_answer"] = [
+        {key: row[key] for key in ("subject", "answered_at", "closed_at")} for _, row in after_answer[:20]
+    ]
     return out
 
 
