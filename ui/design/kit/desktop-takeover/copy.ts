@@ -22,8 +22,9 @@ export interface TakeoverCopy {
     unrecoveredDo: [string, string, string];
     /** When Desktop's own Avibe, or its vibe command, is already in place: a terminal cannot help. */
     unrecoveredDesktopDo: string;
-    /** When Desktop's vibe command is in place and no longer points at anything: only the installer helps. */
-    unrecoveredReinstallDo: string;
+    /** When Desktop's vibe command is in place and the command-line Avibe cannot be started as it is: every
+     *  step that makes Try again work, the terminal named once. The install line itself is under it. */
+    unrecoveredReinstallDo: [string, string, string];
     /** Chinese gives each sentence its own row; English is one string and wraps at its spaces. */
     unrecoveredWhy: string[];
     managed: string;
@@ -57,7 +58,7 @@ export const takeoverZh: TakeoverCopy = {
     recovering: '上次切换没有完成，正在恢复…',
     unrecoveredDo: ['在终端里运行 ', 'vibe start', '，然后点「重试」。'],
     unrecoveredDesktopDo: '退出 Avibe 桌面端，再重新打开。',
-    unrecoveredReinstallDo: '重新运行 Avibe 安装脚本，然后点「重试」。',
+    unrecoveredReinstallDo: ['在终端里重新运行 Avibe 安装脚本，再运行 ', 'vibe start', '，然后点「重试」。'],
     unrecoveredWhy: ['上次切换没有完成，也没能自动恢复。', '数据和会话都还在。'],
     managed: '已启用',
     managedDescription: '启停和更新由桌面端管理，终端里的 vibe 命令照常可用。',
@@ -95,7 +96,7 @@ export const takeoverEn: TakeoverCopy = {
     recovering: 'The last switch did not finish. Restoring…',
     unrecoveredDo: ['Run ', 'vibe start', ' in a terminal, then press Try again.'],
     unrecoveredDesktopDo: 'Quit Avibe Desktop, then open it again.',
-    unrecoveredReinstallDo: 'Run the Avibe install script again, then press Try again.',
+    unrecoveredReinstallDo: ['In a terminal, run the Avibe install script again, then run ', 'vibe start', ', and press Try again.'],
     unrecoveredWhy: ['The last switch did not finish and could not be undone by itself. Your data and Sessions are still here.'],
     managed: 'On',
     managedDescription: 'Avibe Desktop starts, stops and updates Avibe; the vibe command in your terminal keeps working.',
