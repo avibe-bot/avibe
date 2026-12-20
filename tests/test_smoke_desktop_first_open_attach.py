@@ -1376,3 +1376,95 @@ def test_main_prints_and_summarizes_non_null_failure_reason(monkeypatch, tmp_pat
     payload = json.loads((tmp_path / attach.RESULT_FILENAME).read_text(encoding="utf-8"))
     assert payload["verdicts"]["wheel_verify"] == "fail"
     assert payload["failure_reason"] == "github_api_rate_limited"
+
+
+def test_real_launch_agents_allows_only_exact_runner_ambient_hca_plist():
+    hca_before = attach.FileEntry(kind="file", mode=0o644, sha256="1" * 64)
+    hca_after = attach.FileEntry(kind="file", mode=0o644, sha256="2" * 64)
+    before = replace(_base_snapshot(), real_launch_agents={"hca.plist": hca_before})
+    after_hca = replace(before, real_launch_agents={"hca.plist": hca_after})
+
+    # Exact hca.plist modified in real user's LaunchAgents passes and is recorded as runner_ambient.
+    summary = attach.assert_attach_invariants(
+        before,
+        after_hca,
+        VALID_READY,
+        VALID_HEALTH,
+        VALID_BOOTSTRAP_LOG,
+        service_alive=True,
+        ui_alive=True,
+    )
+    assert summary["modified_launch_agents"] == []
+    assert summary["runner_ambient"] == ["modified:hca.plist"]
+
+    # Any Avibe plist or other plist (e.g. com.example.helper.plist) added or modified still fails.
+    for other_name in ("bot.avibe.autostart.plist", "com.example.helper.plist", "sub/hca.plist", "hca.plist.bak"):
+        after_other = replace(
+            before,
+            real_launch_agents={
+                "hca.plist": hca_after,
+                other_name: attach.FileEntry(kind="file", mode=0o644, sha256="3" * 64),
+            },
+        )
+        with pytest.raises(attach.AttachAssertionError) as other_exc:
+            attach.assert_attach_invariants(
+                before,
+                after_other,
+                VALID_READY,
+                VALID_HEALTH,
+                VALID_BOOTSTRAP_LOG,
+                service_alive=True,
+                ui_alive=True,
+            )
+        assert other_exc.value.reason == "launch_agents_changed"
+        assert other_name in other_exc.value.details["added_launch_agents"]
+
+    # Modifying com.example.helper.plist in real LaunchAgents still fails.
+    before_helper = replace(
+        _base_snapshot(),
+        real_launch_agents={"com.example.helper.plist": hca_before},
+    )
+    after_helper = replace(
+        before_helper,
+        real_launch_agents={"com.example.helper.plist": hca_after},
+    )
+    with pytest.raises(attach.AttachAssertionError) as mod_exc:
+        attach.assert_attach_invariants(
+            before_helper,
+            after_helper,
+            VALID_READY,
+            VALID_HEALTH,
+            VALID_BOOTSTRAP_LOG,
+            service_alive=True,
+            ui_alive=True,
+        )
+    assert mod_exc.value.reason == "launch_agents_changed"
+    assert mod_exc.value.details["modified_launch_agents"] == ["com.example.helper.plist"]
+
+    # Isolated $HOME/Library/LaunchAgents stays 100% strict even for a file named hca.plist.
+    after_iso = replace(before, launch_agents={"hca.plist": hca_after})
+    with pytest.raises(attach.AttachAssertionError) as iso_exc:
+        attach.assert_attach_invariants(
+            before,
+            after_iso,
+            VALID_READY,
+            VALID_HEALTH,
+            VALID_BOOTSTRAP_LOG,
+            service_alive=True,
+            ui_alive=True,
+        )
+    assert iso_exc.value.reason == "launch_agents_changed"
+
+    # launchctl labels remain strict even when hca.plist changed.
+    after_label = replace(after_hca, launchctl_labels=(*before.launchctl_labels, "com.example.helper"))
+    with pytest.raises(attach.AttachAssertionError) as lbl_exc:
+        attach.assert_attach_invariants(
+            before,
+            after_label,
+            VALID_READY,
+            VALID_HEALTH,
+            VALID_BOOTSTRAP_LOG,
+            service_alive=True,
+            ui_alive=True,
+        )
+    assert lbl_exc.value.reason == "launchctl_labels_changed"

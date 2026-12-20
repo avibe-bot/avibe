@@ -576,6 +576,10 @@ def assert_case_e_after_desktop_removal(
         and cu_status.get("supported") is False
         and cu_status.get("status") == "unavailable"
     )
+    added_agents, removed_agents, modified_agents = base.diff_tree(before.launch_agents, after.launch_agents)
+    added_real_agents, removed_real_agents, modified_real_agents, runner_ambient = base.diff_real_launch_agents(
+        before.real_launch_agents, after.real_launch_agents
+    )
     summary = {
         "app_deleted": not app_exists,
         "app_support_deleted": not app_support_exists,
@@ -602,6 +606,10 @@ def assert_case_e_after_desktop_removal(
             "reason": cu_status.get("reason") if isinstance(cu_status, dict) else None,
         },
         "cu_degraded_cleanly": cu_degraded,
+        "added_launch_agents": base._safe_rel_names(added_agents | added_real_agents),
+        "removed_launch_agents": base._safe_rel_names(removed_agents | removed_real_agents),
+        "modified_launch_agents": base._safe_rel_names(modified_agents | modified_real_agents),
+        "runner_ambient": runner_ambient,
         "added_avibe_files": classified["unexplained_added"],
         "removed_avibe_files": classified["unexplained_removed"],
         "modified_avibe_entries": classified["unexplained_modified"],
@@ -628,8 +636,12 @@ def assert_case_e_after_desktop_removal(
     if after.config_sha256 != before.config_sha256 or unexplained_added or unexplained_removed or unexplained_modified:
         raise base.AttachAssertionError("case_e_avibe_home_altered", summary)
     if (
-        any(base.diff_tree(before.launch_agents, after.launch_agents))
-        or any(base.diff_tree(before.real_launch_agents, after.real_launch_agents))
+        added_agents
+        or removed_agents
+        or modified_agents
+        or added_real_agents
+        or removed_real_agents
+        or modified_real_agents
         or after.launchctl_labels != before.launchctl_labels
     ):
         raise base.AttachAssertionError("case_e_launch_agents_changed", summary)

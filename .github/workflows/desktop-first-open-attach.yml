@@ -15,10 +15,12 @@ name: Desktop first-open attach
 # vibe, Avibe.app) inherit it. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
 # under $RUNNER_TEMP; the runner's ephemeral login keychain and gui/<uid>
 # launchd domain are not separately sandboxed. The real runner user's
-# ~/Library/LaunchAgents directory and all gui/<uid> launchctl service labels
-# (excluding only transient application.bot.avibe.desktop.<id> registrations)
-# are captured before install.sh/vibe start and asserted unchanged after attach
-# and stop, alongside the isolated $HOME/Library/LaunchAgents directory.
+# ~/Library/LaunchAgents directory (recording exact GitHub Actions runner-image
+# agent `hca.plist` changes as `runner_ambient`, while keeping every other plist
+# strict) and all gui/<uid> launchctl service labels (excluding only transient
+# application.bot.avibe.desktop.<id> registrations) are captured before
+# install.sh/vibe start and asserted unchanged after attach and stop, alongside
+# the isolated $HOME/Library/LaunchAgents directory.
 on:
   workflow_dispatch:
     inputs:

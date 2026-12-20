@@ -495,6 +495,51 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
     assert ok["cu_baseline_supported"] is True
     assert ok["cu_degraded_cleanly"] is True
 
+    # Runner ambient hca.plist modified in real user's LaunchAgents passes Case E and is recorded.
+    hca_v1 = attach.FileEntry(kind="file", mode=0o644, sha256="1" * 64)
+    hca_v2 = attach.FileEntry(kind="file", mode=0o644, sha256="2" * 64)
+    ok_hca = matrix.assert_case_e_after_desktop_removal(
+        before=replace(before, real_launch_agents={"hca.plist": hca_v1}),
+        after=replace(after, real_launch_agents={"hca.plist": hca_v2}),
+        control_after=before,
+        expected_version="3.2.15rc5",
+        app_exists=False,
+        app_support_exists=False,
+        service_alive=True,
+        ui_alive=True,
+        ready_payload={"product": "avibe", "ready": True},
+        health_payload={"status": "ok"},
+        version_payload={"current": "3.2.15rc5", "managed_by": None},
+        attached_cu_status=attached_cu_ok,
+        cu_status={"supported": False, "status": "unavailable", "reason": "unsupported_host"},
+        vibe_version_exit=0,
+        vibe_version_output="avibe 3.2.15rc5\n",
+        vibe_launcher_intact=True,
+    )
+    assert ok_hca["runner_ambient"] == ["modified:hca.plist"]
+
+    # Any other real LaunchAgent plist change still fails Case E.
+    with pytest.raises(attach.AttachAssertionError) as la_exc:
+        matrix.assert_case_e_after_desktop_removal(
+            before=replace(before, real_launch_agents={"hca.plist": hca_v1}),
+            after=replace(after, real_launch_agents={"hca.plist": hca_v2, "bot.avibe.autostart.plist": hca_v2}),
+            control_after=before,
+            expected_version="3.2.15rc5",
+            app_exists=False,
+            app_support_exists=False,
+            service_alive=True,
+            ui_alive=True,
+            ready_payload={"product": "avibe", "ready": True},
+            health_payload={"status": "ok"},
+            version_payload={"current": "3.2.15rc5", "managed_by": None},
+            attached_cu_status=attached_cu_ok,
+            cu_status={"supported": False, "status": "unavailable", "reason": "unsupported_host"},
+            vibe_version_exit=0,
+            vibe_version_output="avibe 3.2.15rc5\n",
+            vibe_launcher_intact=True,
+        )
+    assert la_exc.value.reason == "case_e_launch_agents_changed"
+
     # [P2-4] No positive CU baseline while Desktop was attached -> fail closed.
     with pytest.raises(attach.AttachAssertionError) as base_exc:
         matrix.assert_case_e_after_desktop_removal(

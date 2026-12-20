@@ -183,6 +183,12 @@ CONTROL_HTTP_PATHS: tuple[str, ...] = (
     "/api/remote-access/status",
 )
 
+# Exact file name of GitHub Actions' macOS Hosted Compute Agent LaunchAgent in the
+# real runner user's `~/Library/LaunchAgents` directory. The GitHub Actions runner
+# image agent may rewrite this plist during a job; never allow any other plist or
+# any change in the isolated `$HOME/Library/LaunchAgents` directory or launchctl.
+RUNNER_AMBIENT_REAL_LAUNCH_AGENTS = frozenset({"hca.plist"})
+
 STAGES = (
     "admission",
     "gui_session",
@@ -968,6 +974,58 @@ def _changed_sqlite_tables(before_digests: dict[str, str] | None, after_digests:
     return [key for key in keys if before_digests.get(key) != after_digests.get(key)]
 
 
+def diff_real_launch_agents(
+    before: dict[str, FileEntry],
+    after: dict[str, FileEntry],
+) -> tuple[set[str], set[str], set[str], list[str]]:
+    """Diff the real runner user's `~/Library/LaunchAgents`, separating exact `hca.plist` ambient changes.
+
+    `hca.plist` is GitHub Actions' macOS Hosted Compute Agent (runner image agent),
+    not an Avibe LaunchAgent. Record any observed change to `hca.plist` in
+    `runner_ambient` without failing, while keeping every other plist strict.
+    """
+    added, removed, modified = diff_tree(before, after)
+    ambient: list[str] = []
+    for name in sorted(RUNNER_AMBIENT_REAL_LAUNCH_AGENTS):
+        if name in added:
+            added.remove(name)
+            ambient.append(f"added:{name}")
+        if name in removed:
+            removed.remove(name)
+            ambient.append(f"removed:{name}")
+        if name in modified:
+            modified.remove(name)
+            ambient.append(f"modified:{name}")
+    return added, removed, modified, ambient
+
+
+def _record_runner_ambient(evidence: Evidence, ambient: list[str]) -> None:
+    if not ambient:
+        return
+    existing = evidence.data.get("runner_ambient")
+    merged = sorted(set(existing if isinstance(existing, list) else ()) | set(ambient))
+    evidence.data["runner_ambient"] = merged
+
+
+def _assert_real_launch_agents_unchanged(
+    evidence: Evidence,
+    before: dict[str, FileEntry],
+    real_launch_agents_dir: Path,
+) -> None:
+    added, removed, modified, ambient = diff_real_launch_agents(before, snapshot_tree(real_launch_agents_dir))
+    _record_runner_ambient(evidence, ambient)
+    if added or removed or modified:
+        raise AttachAssertionError(
+            "launch_agents_changed",
+            {
+                "added_launch_agents": _safe_rel_names(added),
+                "removed_launch_agents": _safe_rel_names(removed),
+                "modified_launch_agents": _safe_rel_names(modified),
+                "runner_ambient": ambient,
+            },
+        )
+
+
 def assert_attach_invariants(
     before: AttachSnapshot,
     after: AttachSnapshot,
@@ -998,7 +1056,7 @@ def assert_attach_invariants(
     )
     unexplained_added, unexplained_removed, unexplained_modified = classified.pop("_raw_unexplained")
     added_agents, removed_agents, modified_agents = diff_tree(before.launch_agents, after.launch_agents)
-    added_real_agents, removed_real_agents, modified_real_agents = diff_tree(
+    added_real_agents, removed_real_agents, modified_real_agents, runner_ambient = diff_real_launch_agents(
         before.real_launch_agents, after.real_launch_agents
     )
     added_launchctl = set(after.launchctl_labels) - set(before.launchctl_labels)
@@ -1045,6 +1103,7 @@ def assert_attach_invariants(
         "added_launch_agents": _safe_rel_names(added_agents | added_real_agents),
         "removed_launch_agents": _safe_rel_names(removed_agents | removed_real_agents),
         "modified_launch_agents": _safe_rel_names(modified_agents | modified_real_agents),
+        "runner_ambient": runner_ambient,
         "added_launchctl_labels": _safe_rel_names(added_launchctl),
         "removed_launchctl_labels": _safe_rel_names(removed_launchctl),
         "bootstrap_events": events[:30],
@@ -1365,8 +1424,10 @@ def _snapshots_settled_equal(prev: AttachSnapshot, curr: AttachSnapshot) -> bool
         return False
     avibe_diff = diff_tree(prev.avibe_tree, curr.avibe_tree, content_allowlist=AVIBE_CONTENT_MUTATION_ALLOWLIST)
     agents_diff = diff_tree(prev.launch_agents, curr.launch_agents)
-    real_agents_diff = diff_tree(prev.real_launch_agents, curr.real_launch_agents)
-    return not any(avibe_diff) and not any(agents_diff) and not any(real_agents_diff)
+    real_added, real_removed, real_modified, _ = diff_real_launch_agents(
+        prev.real_launch_agents, curr.real_launch_agents
+    )
+    return not any(avibe_diff) and not any(agents_diff) and not (real_added or real_removed or real_modified)
 
 
 def _settled_before_snapshot(
@@ -1799,8 +1860,7 @@ def run(evidence: Evidence, root: Path) -> None:
                 )
                 # Re-verify the immutable pre-install real LaunchAgents and gui/<uid>
                 # launchd labels remain unchanged after full teardown.
-                if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
-                    raise AttachAssertionError("launch_agents_changed")
+                _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
                 if current_launchctl_labels() != pre_install_launchctl_labels:
                     raise AttachAssertionError("launchctl_labels_changed")
         finally:
@@ -1865,8 +1925,7 @@ def run(evidence: Evidence, root: Path) -> None:
                 deferred_matrix_error = exc
             else:
                 raise
-        if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
-            raise AttachAssertionError("launch_agents_changed")
+        _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
         if current_launchctl_labels() != pre_install_launchctl_labels:
             raise AttachAssertionError("launchctl_labels_changed")
 
@@ -1889,8 +1948,7 @@ def run(evidence: Evidence, root: Path) -> None:
             post_gap_poll_seconds=post_gap_poll_seconds,
             include_retry_variant=(mode == "case_d_retry"),
         )
-        if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
-            raise AttachAssertionError("launch_agents_changed")
+        _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
         if current_launchctl_labels() != pre_install_launchctl_labels:
             raise AttachAssertionError("launchctl_labels_changed")
 
