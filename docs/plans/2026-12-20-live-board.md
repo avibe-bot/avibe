@@ -278,9 +278,11 @@ It has three bands:
 - Lane heads carry no 「N 件找你」 here (`asks={false}`): the list is on the page.
 - Column heads carry no counts here (`counts={false}`). A matter has few
   Sessions, so every card is in view and a count would only repeat the cards
-  under it. A desktop head is the mark and the column's name, in ink where the
-  column holds cards and grey where it is empty; a phone cell is the name over
-  its dots. On 现场 itself the board keeps its counts.
+  under it. A desktop head is the mark and the column's name, in semibold ink
+  where the column holds cards. An empty column's head steps back as a whole:
+  medium weight, `muted` at 60%, its mark at 35% opacity, so a red or warm mark
+  over nothing does not call. A phone cell is the name over its dots. On 现场
+  itself the board keeps its counts.
 - Desktop: the bands sit on the board's five columns. The words take the first
   two and the dates start where the third begins; each row of the list is one
   line (`AsksList wide`).

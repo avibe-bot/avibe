@@ -72,12 +72,13 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
 const tone = (n: number, phase: Phase) => (n === 0 ? 'text-muted/40' : QUIET.includes(phase) ? 'text-muted' : 'text-foreground');
 
 /** A column's head: its count, its mark and its name. Without `counts` it is the mark and the name alone, and
- *  the name carries the weight: ink where the column holds cards, grey where it is empty. */
+ *  the name carries the weight: semibold ink where the column holds cards. An empty column steps back as a
+ *  whole (lighter weight, soft grey, its mark faded), so a red or warm mark over nothing does not call. */
 function ColumnHead({ phase, n, lang, counts }: { phase: Phase; n: number; lang: Lang; counts: boolean }) {
   if (!counts) {
     return (
-      <span className={clsx('flex items-center gap-1.75 text-scope-row font-semibold', n === 0 ? 'text-muted' : 'text-foreground')}>
-        <PhaseMark phase={phase} lang={lang} />
+      <span className={clsx('flex items-center gap-1.75 text-scope-row', n === 0 ? 'font-medium text-muted/60' : 'font-semibold text-foreground')}>
+        <PhaseMark phase={phase} lang={lang} className={clsx(n === 0 && 'opacity-35')} />
         {t(lang, `live.phase.${phase}`)}
       </span>
     );
