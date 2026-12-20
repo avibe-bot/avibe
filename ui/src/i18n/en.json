@@ -3632,15 +3632,18 @@
         "openUsage": "View usage",
         "vendorName": {
           "exa-mcp": "Exa (free)",
-          "keenable-public": "Keenable (free)"
+          "keenable-public": "Keenable (free)",
+          "youcom-mcp": "You.com (free)"
         },
         "vendor": {
           "deepseek": "Search through the official DeepSeek provider. Only searches with results are billed; empty results, failures and timeouts are not.",
           "tavily": "Basic web search with query-relevant snippets, designed for AI agents.",
           "exa": "Semantic web search with query-relevant highlights included in the search price.",
           "keenable": "Web search with query-relevant snippets, built for AI agents.",
+          "youcom": "Web search with ranked results and query-relevant snippets.",
           "exa-mcp": "Keyless Exa search. Free and IP rate-limited; no key or setup is required.",
-          "keenable-public": "Keyless Keenable search. Free and IP rate-limited; no key or setup is required."
+          "keenable-public": "Keyless Keenable search. Free and IP rate-limited; no key or setup is required.",
+          "youcom-mcp": "Keyless You.com search. Free and rate-limited; no key or setup is required."
         },
         "noKey": "No key needed",
         "priceFootnote": "Prices are API list prices. Model executors also use model tokens; your bill is final.",
@@ -7252,6 +7255,7 @@
       },
       "hosted": {
         "keylessKeenable": "Keenable (free)",
+        "keylessYouCom": "You.com (free)",
         "keylessParallel": "Parallel (free)",
         "keylessExa": "Exa (free)",
         "rateLimitSwitch": "Rate-limited: {{sources}}; switched to {{provider}}. Retry after the cooldown, or use Retry now in Models › Tools.",

@@ -353,6 +353,30 @@ describe('search service cards', () => {
     within(keenableCard).getByText('Free');
   });
 
+  it('labels the built-in You.com free search in English', () => {
+    renderGroup([{
+      version: 1, call_id: 'call_youcom_free', tool: 'web_search', mode: 'proxy', status: 'completed',
+      subject: 'you.com catalog search', provider: 'youcom-mcp', source_id: 'src_youcomkeyless', source_name: 'You.com (free)', executor_kind: 'service',
+      sources: [{ url: 'https://you.example/result', title: 'You.com result' }], images: [],
+      attempts: [{ source_id: 'src_youcomkeyless', label: 'You.com (free)', kind: 'service', outcome: 'completed', cost: { basis: 'list', usd: 0 } }],
+      cost: { basis: 'list', calls: 1, usd: 0 },
+    }], 'en');
+    within(row('call_youcom_free')).getByText('Through You.com (free)');
+    within(row('call_youcom_free')).getByText('Free');
+  });
+
+  it('labels the built-in You.com free search in Chinese', () => {
+    renderGroup([{
+      version: 1, call_id: 'call_youcom_zh', tool: 'web_search', mode: 'proxy', status: 'completed',
+      subject: 'you.com catalog search', provider: 'youcom-mcp', source_id: 'src_youcomkeyless', source_name: 'You.com (free)', executor_kind: 'service',
+      sources: [{ url: 'https://you.example/result', title: 'You.com result' }], images: [],
+      attempts: [{ source_id: 'src_youcomkeyless', label: 'You.com (free)', kind: 'service', outcome: 'completed', cost: { basis: 'list', usd: 0 } }],
+      cost: { basis: 'list', calls: 1, usd: 0 },
+    }], 'zh');
+    within(row('call_youcom_zh')).getByText('通过 You.com（免费）');
+    within(row('call_youcom_zh')).getByText('免费');
+  });
+
   it('localizes catalog built-in search labels on the chat card, expanded detail, and switch notes in zh', () => {
     const keenableSuccess = {
       version: 1, call_id: 'call_keenable_zh', tool: 'web_search', mode: 'proxy', status: 'completed',

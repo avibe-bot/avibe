@@ -52,6 +52,7 @@ HOSTED_ACTIVITY_VERSION = 1
 LINE_SUBJECT_MAX_CHARS = 60
 _BUILTIN_LABELS = {
     "src_keenablekeyless": "keylessKeenable",
+    "src_youcomkeyless": "keylessYouCom",
     "src_parallelkeyless": "keylessParallel",
     KEYLESS_EXA_SOURCE_ID: "keylessExa",
     "src_localfetch": "fetch.local",

@@ -48,6 +48,7 @@ const BUILTIN_SEARCH_SOURCE_IDS = new Set(BUILTIN_SEARCH_VENDORS.keys());
 const BUILTIN_KEYS = {
   src_exakeyless: 'chat.agentActivity.hosted.keylessExa',
   src_keenablekeyless: 'chat.agentActivity.hosted.keylessKeenable',
+  src_youcomkeyless: 'chat.agentActivity.hosted.keylessYouCom',
   src_localfetch: 'chat.agentActivity.hosted.fetch.local',
   src_jinakeyless: 'chat.agentActivity.hosted.fetch.jina',
 } as const;

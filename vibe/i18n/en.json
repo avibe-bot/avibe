@@ -2129,6 +2129,7 @@
   },
   "hostedTools": {
     "keylessKeenable": "Keenable (free)",
+    "keylessYouCom": "You.com (free)",
     "keylessParallel": "Parallel (free)",
     "keylessExa": "Exa (free)",
     "rateLimitSwitch": "Rate-limited: {sources}; switched to {provider}. Retry after the cooldown, or use Retry now in Models › Tools.",
