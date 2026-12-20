@@ -12,7 +12,7 @@
 // travel, and treats a drag on the handle as a tap.
 import { readMotionMs } from '@/lib/motion';
 
-import { cancelLiveTravelAnimations } from './boardPhaseTravel';
+import { LIVE_FLYING_ATTR, cancelLiveTravelAnimations } from './boardPhaseTravel';
 
 export type MorphState = 'closed' | 'open' | 'morph';
 export type MorphSide = 'closed' | 'open';
@@ -260,6 +260,13 @@ const HANDLE_BACKING_END = 0.35;
 const DEFAULT_HANDLE_FAST_MS = 160;
 const DEFAULT_HANDLE_BASE_MS = 240;
 
+/** Base z-index for cards during pull-open/close flights (`stuck: 5 < go: 6 < wait: 7 < done: 8`). */
+export const MORPH_CARD_BASE_Z_INDEX = 5;
+/** Default smoothstep opacity window for `ride` pieces (`mk:`, `more:`). */
+export const RIDE_FADE_DEFAULT = { from: 0.4, to: 0.9 } as const;
+/** Late smoothstep opacity window for lane-head 「N 件找你 ›」 (`asks:`), entering as the plate nears width. */
+export const LANE_ASKS_FADE = { from: 0.82, to: 1 } as const;
+
 /**
  * Pure opacity curve for the handle's opaque `live-raised` backing during flight (plan §6):
  * ramps `0 -> 1` on `ss(0.05, 0.35, p)` as the foot leaves the closed summary sheet, and runs
@@ -267,6 +274,35 @@ const DEFAULT_HANDLE_BASE_MS = 240;
  */
 export function evaluateHandleBacking(p: number): number {
   return smoothstep(HANDLE_BACKING_START, HANDLE_BACKING_END, p);
+}
+
+/**
+ * Stacking z-index for a card during opening/closing morph flight so a later column
+ * (`stuck` < `go` < `wait` < `done`) always paints above an earlier one (and all stay
+ * beneath the sticky column header `z-10` and elevated handle layer).
+ */
+export function morphCardColumnZIndex(phase: string | null | undefined): number {
+  switch (phase) {
+    case 'stuck':
+      return MORPH_CARD_BASE_Z_INDEX;
+    case 'go':
+      return MORPH_CARD_BASE_Z_INDEX + 1;
+    case 'wait':
+      return MORPH_CARD_BASE_Z_INDEX + 2;
+    case 'done':
+      return MORPH_CARD_BASE_Z_INDEX + 3;
+    default:
+      return MORPH_CARD_BASE_Z_INDEX;
+  }
+}
+
+/** Pure opacity curve for `ride` pieces (`mk:`, `more:`, and lane-head `asks:`). */
+export function evaluateRideOpacity(
+  p: number,
+  fadeFrom: number = RIDE_FADE_DEFAULT.from,
+  fadeTo: number = RIDE_FADE_DEFAULT.to,
+): number {
+  return smoothstep(fadeFrom, fadeTo, p);
 }
 
 export function rectFromBox(x: number, y: number, w: number, h: number): MorphRect {
@@ -390,7 +426,7 @@ export interface MorphPlateHintInput {
 export type MorphItemAction<T = string> =
   | { kind: 'solid'; a: T; b: T; dx: number; dy: number; scale: number; lead: boolean; isHandle: boolean }
   | { kind: 'say'; a: T; b: T; dx: number; dy: number; nx: number; ny: number }
-  | { kind: 'ride'; b: T; dx: number; dy: number }
+  | { kind: 'ride'; b: T; dx: number; dy: number; fadeFrom: number; fadeTo: number }
   | { kind: 'xfade'; a: T; b: T; dx: number; dy: number }
   | { kind: 'grow'; dot: T; card: T; dx: number; dy: number; originX: number; originY: number }
   | { kind: 'toPoint'; dot: T; dx: number; dy: number }
@@ -483,6 +519,8 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   const scrollerW = Math.max(1, scrollerRight - scrollerLeft);
   const a = collectItems(input.itemsA, false, vw, vh);
   const b = collectItems(input.itemsB, true, vw, vh);
+  const pa = collectPlates(input.platesA, false, vw, vh);
+  const pb = collectPlates(input.platesB, true, vw, vh);
   const actions: MorphItemAction<TItem>[] = [];
   const used = new Set<string>();
   const pairedLinePlates = new Set<string>();
@@ -540,6 +578,31 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
         ny: an && bn ? an.rect.cy - bn.rect.cy : 0,
       });
       used.add(key);
+    } else if (key.startsWith('asks:')) {
+      const bot = key.slice(5);
+      const an = a.map.get(`name:${bot}`);
+      const bn = b.map.get(`name:${bot}`);
+      if (an && bn) {
+        const plateA = pa.get(`bot:${bot}`);
+        const plateB = pb.get(`bot:${bot}`);
+        // Vertically ride the lane head (`name:<bot>`); horizontally track the lane plate's
+        // right edge on desktop (where the plate widens symmetrically) so right-aligned
+        // 「N 件找你 ›」 never pokes past the glass plate's right edge while fading in.
+        const dx =
+          plateA && plateB
+            ? plateA.rect.x + plateA.rect.w - (plateB.rect.x + plateB.rect.w)
+            : an.rect.x - bn.rect.x;
+        actions.push({
+          kind: 'ride',
+          b: bv.ref,
+          dx,
+          dy: an.rect.cy - bn.rect.cy,
+          fadeFrom: LANE_ASKS_FADE.from,
+          fadeTo: LANE_ASKS_FADE.to,
+        });
+      } else {
+        actions.push({ kind: 'fadeIn', b: bv.ref, from: LANE_ASKS_FADE.from });
+      }
     } else if (key.startsWith('mk:')) {
       const phase = key.slice(3);
       const aw = a.map.get(`w:${phase}`);
@@ -550,6 +613,8 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
           b: bv.ref,
           dx: aw.rect.x - bw.rect.x,
           dy: aw.rect.cy - bw.rect.cy,
+          fadeFrom: RIDE_FADE_DEFAULT.from,
+          fadeTo: RIDE_FADE_DEFAULT.to,
         });
       } else {
         pushFadeIn(bv);
@@ -574,6 +639,8 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
           b: bv.ref,
           dx: firstDot.rect.cx - bv.rect.x - 4,
           dy: firstDot.rect.cy - bv.rect.cy,
+          fadeFrom: RIDE_FADE_DEFAULT.from,
+          fadeTo: RIDE_FADE_DEFAULT.to,
         });
       } else {
         pushFadeIn(bv);
@@ -670,8 +737,6 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   }
 
   // ---- Glass plates ----
-  const pa = collectPlates(input.platesA, false, vw, vh);
-  const pb = collectPlates(input.platesB, true, vw, vh);
   const hints = input.plateHintsB
     .filter(
       (hint) =>
@@ -783,6 +848,9 @@ export class BoardMorphController {
   private handleEntryAnim: Animation | null = null;
   private handleSettleTimer: ReturnType<typeof setTimeout> | null = null;
   private handleSettlingEl: HTMLElement | null = null;
+  private cardSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private settlingCards: HTMLElement[] = [];
+  private flyingMorphCards: HTMLElement[] = [];
   private rafId: number | null = null;
   private lastClosedGlanceTop: number | null = null;
   private unbindRoot: (() => void) | null = null;
@@ -840,6 +908,7 @@ export class BoardMorphController {
   unmount(): void {
     this.stopAnimation();
     this.clearHandleSettling();
+    this.clearCardSettling();
     this.cancelDrag?.();
     this.cancelDrag = null;
     this.unbindRoot?.();
@@ -933,6 +1002,7 @@ export class BoardMorphController {
   private commitImmediately(target: 0 | 1, fromLifecycle = false): void {
     this.stopAnimation();
     this.clearHandleSettling();
+    this.clearCardSettling();
     this.clear();
     const next: MorphSide = target === 1 ? 'open' : 'closed';
     this.state = next;
@@ -1208,6 +1278,7 @@ export class BoardMorphController {
     const root = this.root;
     if (!root || this.state === 'morph') return;
     this.clearHandleSettling();
+    this.clearCardSettling();
     // Blur focus inside the morphing tree so a programmatic focus ring on `<h1>` does not stay
     // behind while the title text flies across the page.
     if (
@@ -1264,6 +1335,7 @@ export class BoardMorphController {
     this.callbacks.onCommit(target === 'open');
     if (target === 'open' && !wasReduced) {
       this.startHandleSettling(root);
+      this.startCardSettling(root);
     }
     if (
       changed &&
@@ -1300,6 +1372,36 @@ export class BoardMorphController {
       this.handleSettlingEl.removeAttribute('data-live-handle-settling');
       this.handleSettlingEl = null;
     }
+  }
+
+  private startCardSettling(root: HTMLElement): void {
+    this.clearCardSettling();
+    const cards = Array.from(
+      root.querySelectorAll<HTMLElement>('[data-live-layer="board"] [data-live-card]'),
+    );
+    if (cards.length === 0) return;
+    for (const card of cards) {
+      card.setAttribute(LIVE_FLYING_ATTR, 'settling');
+    }
+    this.settlingCards = cards;
+    const baseMs = readMotionMs('--motion-duration-base') || DEFAULT_HANDLE_BASE_MS;
+    this.cardSettleTimer = setTimeout(() => {
+      this.clearCardSettling();
+    }, baseMs);
+  }
+
+  private clearCardSettling(): void {
+    if (this.cardSettleTimer !== null) {
+      clearTimeout(this.cardSettleTimer);
+      this.cardSettleTimer = null;
+    }
+    for (const card of this.settlingCards) {
+      // Never clobber a card that has since started an active live column-change flight.
+      if (card.getAttribute(LIVE_FLYING_ATTR) === 'settling') {
+        card.removeAttribute(LIVE_FLYING_ATTR);
+      }
+    }
+    this.settlingCards = [];
   }
 
   private setProgress(next: number): void {
@@ -1343,6 +1445,12 @@ export class BoardMorphController {
       this.handleEntryAnim.cancel();
       this.handleEntryAnim = null;
     }
+    for (const card of this.flyingMorphCards) {
+      if (card.getAttribute(LIVE_FLYING_ATTR) === 'active') {
+        card.removeAttribute(LIVE_FLYING_ATTR);
+      }
+    }
+    this.flyingMorphCards = [];
     for (const el of this.dirty) {
       el.style.transform = '';
       el.style.transformOrigin = '';
@@ -1728,10 +1836,10 @@ export class BoardMorphController {
         }
         case 'ride': {
           const sb = this.touch(action.b);
-          const { dx, dy } = action;
+          const { dx, dy, fadeFrom, fadeTo } = action;
           ops.push((p) => {
             sb.transform = `translate3d(${roundPx(dx * (1 - p))},${roundPx(dy * (1 - p))},0)`;
-            sb.opacity = String(smoothstep(0.4, 0.9, p));
+            sb.opacity = String(evaluateRideOpacity(p, fadeFrom, fadeTo));
           });
           break;
         }
@@ -1793,6 +1901,16 @@ export class BoardMorphController {
         }
       }
     }
+
+    // Every card carries the opaque `live-raised` face in opening and closing flights,
+    // stacked with later columns above earlier ones (`stuck < go < wait < done`) so a card
+    // hides its neighbour instead of printing through it; backing fades out on landing open.
+    layerB.querySelectorAll<HTMLElement>('[data-live-card]').forEach((card) => {
+      const colPhase = card.closest<HTMLElement>('[data-live-column]')?.dataset.liveColumn;
+      card.setAttribute(LIVE_FLYING_ATTR, 'active');
+      this.flyingMorphCards.push(card);
+      this.overrideStyle(card, { zIndex: String(morphCardColumnZIndex(colPhase)) });
+    });
 
     // Phone strip raised cell fill + text tone (`ss(0.55, 1)`).
     layerB.querySelectorAll<HTMLElement>('[data-live-mbg]').forEach((el) => {
