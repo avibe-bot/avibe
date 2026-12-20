@@ -235,6 +235,30 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --shadow-live-panel: var(--live-panel);
 }
 
+/* 现场 working dot slow pulse (docs/plans/2026-12-20-live-board.md §3.1):
+   opacity 0.45 → 1 → 0.45 in 3.2 s, ease-in-out, endless. Each Session starts
+   at its own point in the cycle via inline `animationDelay`. Reduced motion
+   keeps it still at full opacity. */
+@keyframes live-dot-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.live-dot-pulse {
+  animation: live-dot-pulse 3.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-dot-pulse {
+    animation: none;
+  }
+}
+
 /* Motion (docs/plans/web-ui-motion.md §4; ui/design: motion/tokens/sheet). A
    moment picks one duration and one curve from here; nothing animates on a
    literal. Durations: `instant` answers a press, `fast` moves small things

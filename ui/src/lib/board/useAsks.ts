@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi } from '@/context/ApiContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 import { prefersReducedMotion, readMotionMs } from '@/lib/motion';
 
 import { envelopesApi } from './envelopesApi';
@@ -11,7 +13,9 @@ import {
   groupAsks,
   tierOfAsk,
 } from './groupAsks';
+import { createBoardSummaryCache } from './summaryCache';
 import type { AskActionError, AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
+import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 
 /** Default in-place hold after a quick-reply tap before the row moves to `你回过`. */
 export const DEFAULT_REPLY_HOLD_MS = 1000;
@@ -19,7 +23,7 @@ export const DEFAULT_REPLY_HOLD_MS = 1000;
 export interface UseAsksOptions {
   /** Scope rows to one Bot's lane; omit for all Bots. */
   botHandle?: string | null;
-  /** Defaults to false (inert: zero network reads, zero SSE subscriptions) until caller passes the experimental switch. */
+  /** Overrides `useWhiteboardEnabled()` (which defaults to false: zero network reads, zero SSE subscriptions). */
   enabled?: boolean;
   /** How long a tapped row stays in place showing 「你 刚刚 回过：…」 before moving to 你回过. */
   replyHoldMs?: number;
@@ -68,6 +72,13 @@ const EMPTY_COUNTS: AskCounts = {
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
+interface AsksSnapshot {
+  rows: EnvelopeRow[];
+  truncated: boolean;
+}
+
+const asksCache = createBoardSummaryCache<AsksSnapshot>();
+
 function upsertRow(list: EnvelopeRow[], row: EnvelopeRow): EnvelopeRow[] {
   if (list.some((item) => item.message_id === row.message_id)) return list;
   return [row, ...list];
@@ -92,22 +103,31 @@ function parseAlreadyAnswered(value: unknown): { choice: string | null } | null 
 }
 
 export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
-  const { botHandle = null, enabled: callerEnabled = false, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
-  const { connectWorkbenchEvents, sendSessionMessage } = useApi();
+  const whiteboardEnabled = useWhiteboardEnabled();
+  const { botHandle = null, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const callerEnabled = enabledOverride ?? whiteboardEnabled;
+  const api = useApi();
+  const { connectWorkbenchEvents, sendSessionMessage } = api;
+  const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
+  const cacheOwnerRef = useRef<object>(api);
+
+  const initialCache = callerEnabled ? asksCache.read(api, principal) : null;
 
   // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
-  const [serverEnabled, setServerEnabled] = useState<boolean | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [truncated, setTruncated] = useState(false);
-  const [allRows, setAllRows] = useState<EnvelopeRow[]>([]);
+  const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
+  const [loading, setLoading] = useState<boolean>(() => callerEnabled && !initialCache);
+  const [truncated, setTruncated] = useState<boolean>(() => initialCache?.truncated ?? false);
+  const [allRows, setAllRows] = useState<EnvelopeRow[]>(() => initialCache?.rows ?? []);
   const [lastDismissed, setLastDismissed] = useState<EnvelopeRow | null>(null);
   const [actionError, setActionError] = useState<AskActionError | null>(null);
   const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
   const [heldTiers, setHeldTiers] = useState<Map<string, AskTier>>(() => new Map());
 
   const mountedRef = useRef(true);
-  const serverEnabledRef = useRef<boolean | null>(null);
-  const allRowsRef = useRef<EnvelopeRow[]>([]);
+  const serverEnabledRef = useRef<boolean | null>(initialCache ? true : null);
+  const allRowsRef = useRef<EnvelopeRow[]>(initialCache?.rows ?? []);
+  const truncatedRef = useRef<boolean>(initialCache?.truncated ?? false);
+  const snapshotEpochRef = useRef<number>(getLocalSnapshotEpoch());
   const lastDismissedRef = useRef<EnvelopeRow | null>(null);
   const fetchInFlightRef = useRef(false);
   const fetchPendingRef = useRef(false);
@@ -233,6 +253,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       do {
         fetchPendingRef.current = false;
         const generation = ++fetchGenerationRef.current;
+        const readEpoch = getLocalSnapshotEpoch();
         const readSeq = ++opSeqRef.current;
         const controller = new AbortController();
         abortRef.current = controller;
@@ -242,9 +263,12 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         try {
           const result = await envelopesApi.list(controller.signal);
           if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
+          if (readEpoch !== getLocalSnapshotEpoch()) continue;
           if (!result.enabled) {
+            asksCache.write(cacheOwnerRef.current, principal, null);
             serverEnabledRef.current = false;
             setServerEnabled(false);
+            truncatedRef.current = false;
             setTruncated(false);
             allRowsRef.current = [];
             setAllRows([]);
@@ -253,8 +277,16 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
           } else {
             serverEnabledRef.current = true;
             setServerEnabled(true);
+            truncatedRef.current = result.truncated;
             setTruncated(result.truncated);
+            snapshotEpochRef.current = readEpoch;
             applyFetchedRows(result.rows, readSeq);
+            asksCache.write(
+              cacheOwnerRef.current,
+              principal,
+              { rows: allRowsRef.current, truncated: result.truncated },
+              readEpoch,
+            );
           }
         } catch (error) {
           if (controller.signal.aborted || !mountedRef.current) continue;
@@ -269,7 +301,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     } finally {
       fetchInFlightRef.current = false;
     }
-  }, [applyFetchedRows, callerEnabled]);
+  }, [applyFetchedRows, callerEnabled, principal]);
 
   // Initial read when enabled; abort in-flight work if caller turns the hook off.
   useEffect(() => {
@@ -298,6 +330,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
         // Authorization changes void cached rows and may change whether the reader sees the feature.
+        asksCache.write(cacheOwnerRef.current, principal, null);
         fetchGenerationRef.current += 1;
         completedDismissalsRef.current.clear();
         pendingReopensRef.current.clear();
@@ -312,7 +345,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         void runFetch();
       },
     });
-  }, [connectWorkbenchEvents, runFetch, sseActive]);
+  }, [connectWorkbenchEvents, principal, runFetch, sseActive]);
 
   const dismiss = useCallback(
     async (messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> => {
@@ -637,6 +670,17 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 
   const isEnabled = callerEnabled && serverEnabled === true;
 
+  useEffect(() => {
+    if (isEnabled) {
+      asksCache.write(
+        cacheOwnerRef.current,
+        principal,
+        { rows: allRows, truncated },
+        snapshotEpochRef.current,
+      );
+    }
+  }, [allRows, isEnabled, principal, truncated]);
+
   const scopedAllRows = useMemo(
     () => (isEnabled ? filterAsksByBot(allRows, botHandle) : []),
     [allRows, botHandle, isEnabled],
@@ -679,5 +723,36 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     answer,
     openRow,
     refresh: runFetch,
+  };
+}
+
+/**
+ * Derive a single-Bot view from a shared all-Bots `UseAsksResult` without issuing a second
+ * `/api/inbox/envelopes` request. Preserves held tiers and keeps mutations synchronized between
+ * the summary strip and an open `AsksListPopover`.
+ */
+export function scopeAsksResult(
+  asks: UseAsksResult,
+  botHandle: string | null | undefined,
+): UseAsksResult {
+  if (!botHandle) return asks;
+  const rows = filterAsksByBot(asks.rows, botHandle);
+  const groups: AskGroup[] = [];
+  for (const group of asks.groups) {
+    const filtered = filterAsksByBot(group.rows, botHandle);
+    if (filtered.length > 0) groups.push({ tier: group.tier, rows: filtered });
+  }
+  const counts = asks.enabled ? askCounts(rows) : EMPTY_COUNTS;
+  const lastDismissed =
+    asks.lastDismissed && (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === botHandle
+      ? asks.lastDismissed
+      : null;
+
+  return {
+    ...asks,
+    rows,
+    groups,
+    counts,
+    lastDismissed,
   };
 }

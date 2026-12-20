@@ -8,7 +8,13 @@ import { useNavigate } from 'react-router-dom';
 
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useBots } from '@/context/BotsContext';
-import { useAsks, type EnvelopeRow, type UseAsksResult } from '@/lib/board';
+import {
+  scopeAsksResult,
+  useAsks,
+  useWhiteboardEnabled,
+  type EnvelopeRow,
+  type UseAsksResult,
+} from '@/lib/board';
 import { useSheetDrag } from '@/lib/sheetDrag';
 import { useIsMobile } from '@/lib/useIsMobile';
 
@@ -59,17 +65,22 @@ function useResolvedBot(botHandle: string | null | undefined): {
 
 export function AsksListContainer({
   botHandle = null,
-  enabled = false,
+  enabled,
   phone: phoneOverride,
   asksState,
   onAfterOpen,
   className,
 }: AsksListContainerProps) {
+  const whiteboardEnabled = useWhiteboardEnabled();
+  const active = enabled ?? whiteboardEnabled;
   const isMobile = useIsMobile();
   const phone = phoneOverride ?? isMobile;
   const navigate = useNavigate();
-  const ownAsks = useAsks({ botHandle, enabled: enabled && !asksState });
-  const asks = asksState ?? ownAsks;
+  const ownAsks = useAsks({ botHandle, enabled: active && !asksState });
+  const asks = React.useMemo(
+    () => (asksState ? scopeAsksResult(asksState, botHandle) : ownAsks),
+    [asksState, botHandle, ownAsks],
+  );
   const { bot, botNameFor } = useResolvedBot(botHandle);
 
   const handleOpen = React.useCallback(
@@ -81,7 +92,7 @@ export function AsksListContainer({
     [asks, navigate, onAfterOpen],
   );
 
-  if (!enabled || !asks.enabled) return null;
+  if (!active || !asks.enabled) return null;
 
   return (
     <AsksList
@@ -132,16 +143,21 @@ export function AsksListPopover({
   onOpenChange,
   trigger,
   botHandle = null,
-  enabled = false,
+  enabled,
   asksState,
   align = 'end',
   sideOffset = 6,
   className,
 }: AsksListPopoverProps) {
   const { t } = useTranslation();
+  const whiteboardEnabled = useWhiteboardEnabled();
+  const active = enabled ?? whiteboardEnabled;
   const isMobile = useIsMobile();
-  const ownAsks = useAsks({ botHandle, enabled: enabled && !asksState });
-  const asks = asksState ?? ownAsks;
+  const ownAsks = useAsks({ botHandle, enabled: active && !asksState });
+  const asks = React.useMemo(
+    () => (asksState ? scopeAsksResult(asksState, botHandle) : ownAsks),
+    [asksState, botHandle, ownAsks],
+  );
   const { bot } = useResolvedBot(botHandle);
 
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -162,13 +178,13 @@ export function AsksListPopover({
   const closeSheet = React.useCallback(() => handleOpenChange(false), [handleOpenChange]);
   useSheetDrag(sheet, { enabled: isMobile && open, onDismiss: closeSheet });
 
-  if (!enabled || !asks.enabled) return null;
+  if (!active || !asks.enabled) return null;
 
   const accessibleTitle = bot ? t('live.asks.of', { name: bot.name }) : t('live.asks.title');
   const content = (
     <AsksListContainer
       botHandle={botHandle}
-      enabled={enabled}
+      enabled={active}
       phone={isMobile}
       asksState={asks}
       onAfterOpen={closeSheet}
@@ -240,15 +256,17 @@ export interface AsksListMountProps {
  */
 export function AsksListMount({
   botHandle = null,
-  enabled = false,
+  enabled,
   surface = 'popover',
   className,
 }: AsksListMountProps) {
-  const asks = useAsks({ botHandle, enabled });
-  if (!enabled || !asks.enabled) return null;
+  const whiteboardEnabled = useWhiteboardEnabled();
+  const active = enabled ?? whiteboardEnabled;
+  const asks = useAsks({ botHandle, enabled: active });
+  if (!active || !asks.enabled) return null;
 
   if (surface === 'inline') {
-    return <AsksListContainer botHandle={botHandle} enabled={enabled} asksState={asks} className={className} />;
+    return <AsksListContainer botHandle={botHandle} enabled={active} asksState={asks} className={className} />;
   }
 
   if (surface === 'sheet') {
@@ -264,7 +282,7 @@ export function AsksListMount({
             aria-hidden="true"
             className="mx-auto mt-2.5 h-1.5 w-10 shrink-0 rounded-full bg-border-strong"
           />
-          <AsksListContainer botHandle={botHandle} enabled={enabled} phone asksState={asks} />
+          <AsksListContainer botHandle={botHandle} enabled={active} phone asksState={asks} />
         </div>
       </div>
     );
@@ -277,7 +295,7 @@ export function AsksListMount({
         className,
       )}
     >
-      <AsksListContainer botHandle={botHandle} enabled={enabled} phone={false} asksState={asks} />
+      <AsksListContainer botHandle={botHandle} enabled={active} phone={false} asksState={asks} />
     </div>
   );
 }
