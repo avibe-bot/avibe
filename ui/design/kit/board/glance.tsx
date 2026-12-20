@@ -18,6 +18,7 @@ import { bots } from './cases';
 import { type Lang, t } from './copy';
 import { PhaseDot, WhenMark } from './marks';
 import { type Lane, PHASES } from './sessions';
+import { Subject } from './subject';
 
 const STRIP = 'relative bg-linear-to-b from-surface/65 to-surface/55 shadow-live-strip';
 
@@ -62,7 +63,9 @@ export function AskLine({ ask, lang = 'zh', phone = false }: { ask: Ask; lang?: 
       <span className={MARK(phone)}>
         <WhenMark when={ask.when} lang={lang} />
       </span>
-      <span className={clsx('min-w-0 flex-1 leading-normal text-foreground', ask.when === 'blocked' ? 'font-semibold' : 'font-medium', phone ? 'line-clamp-2 text-scope-heading' : 'truncate text-scope-lead')}>{ask.subject}</span>
+      <span className={clsx('min-w-0 flex-1 leading-normal text-foreground', ask.when === 'blocked' ? 'font-semibold' : 'font-medium', phone ? 'line-clamp-2 text-scope-heading' : 'truncate text-scope-lead')}>
+        <Subject ask={ask} lang={lang} />
+      </span>
       <ChevronRight className="ml-2 size-4 shrink-0 text-muted" />
     </div>
   );
@@ -125,6 +128,25 @@ function BotStrip({ lane, asks, lang, phone }: { lane: Lane; asks: Ask[]; lang: 
   );
 }
 
+/** What waits on the reader from Sessions in no Bot's lane (a Session of no Bot, the command line): one
+ *  last strip, named instead of faced, with the same lines and tail. It has no sentence and no dots: those
+ *  Sessions are not on the board. */
+function OthersStrip({ asks, lang, phone }: { asks: Ask[]; lang: Lang; phone: boolean }) {
+  const lines = open(asks).slice(0, 2);
+  const more = tail(asks, lines.length, lang);
+  return (
+    <div className={clsx(STRIP, 'flex flex-col pb-2 pt-3.5', phone ? 'px-5.5' : 'px-9')}>
+      <b className={clsx('text-scope-row font-semibold text-muted', !phone && 'pl-10.5')}>{t(lang, 'live.asks.others')}</b>
+      <div className="flex flex-col pt-1">
+        {lines.map((ask) => (
+          <AskLine key={ask.id} ask={ask} lang={lang} phone={phone} />
+        ))}
+        {more !== null && <Tail text={more} phone={phone} />}
+      </div>
+    </div>
+  );
+}
+
 /** The handle, as the summary's last strip (`open` false) or the pill that floats over the open board. */
 export function HandleWords({ open: opened, lang }: { open: boolean; lang: Lang }) {
   return (
@@ -135,8 +157,10 @@ export function HandleWords({ open: opened, lang }: { open: boolean; lang: Lang 
   );
 }
 
-/** `asks` is everything listed for the reader; each Bot's strip takes its own. */
+/** `asks` is everything listed for the reader; each Bot's strip takes its own, and what is in no Bot's lane
+ *  gets a last strip of its own. */
 export function Glance({ lanes, asks, lang = 'zh', phone = false, className }: { lanes: Lane[]; asks: Ask[]; lang?: Lang; phone?: boolean; className?: string }) {
+  const others = listed(asks, null);
   return (
     <section className={clsx('flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}>
       <div className={clsx('relative bg-linear-to-b from-surface/90 to-surface/70', phone ? 'px-5.5 pb-3 pt-4.5' : 'px-9 pb-3.5 pt-5')}>
@@ -149,6 +173,7 @@ export function Glance({ lanes, asks, lang = 'zh', phone = false, className }: {
       {lanes.map((lane) => (
         <BotStrip key={lane.bot} lane={lane} asks={listed(asks, lane.bot)} lang={lang} phone={phone} />
       ))}
+      {others.length > 0 && <OthersStrip asks={others} lang={lang} phone={phone} />}
       <div className={clsx('relative grid place-items-center bg-linear-to-b from-surface/60 to-surface/50 shadow-live-foot', phone ? 'h-12' : 'h-11.5')}>
         <HandleWords open={false} lang={lang} />
       </div>

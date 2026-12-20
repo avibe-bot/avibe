@@ -122,8 +122,9 @@ const marked = (all: Lane[], asks: Ask[]): Lane[] => {
     sessions: lane.sessions
       .map((session) => {
         const own = mine.filter((ask) => ask.session === session.id);
-        const ask = own.find((a) => a.when === 'blocked') ?? own[0];
-        return { ...session, finds: ask?.subject, hold: ask?.when === 'blocked' };
+        // A request to the Vault waits for the reader, but its Session need not have stopped for it.
+        const stopped = own.find((a) => a.when === 'blocked' && !a.vault);
+        return { ...session, finds: (stopped ?? own[0])?.subject, hold: !!stopped };
       })
       .sort(byAsk),
   }));

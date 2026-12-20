@@ -5,6 +5,9 @@
 // Only two people close an ask: its author (a later message) and the reader (clearing the row; opening one
 // that only wants a look). A reply or a tapped button is a fact on the row, not a closure: such a row stays
 // listed, last, until its author closes it.
+// One kind of row is not a message: a request to the Vault that waits for the reader's approval (`vault`).
+// The system lists it from the request itself, under 停着等, and it leaves when the request is approved,
+// denied or expires; nobody clears it. Its Session need not have stopped, so it does not mark the Session.
 // Invented for the shell's two demo Bots: 9 and 6 asks, as on a real busy day. Each text is `[zh, en]`;
 // English is for checking that the layout holds, not final copy.
 import type { BotKey } from './cases';
@@ -16,9 +19,21 @@ export type When = 'blocked' | 'today' | 'whenever';
 export type Tier = When | 'read' | 'answered';
 export const TIERS: Tier[] = ['blocked', 'today', 'whenever', 'read', 'answered'];
 
+/** A request to the Vault that waits for the reader. */
+export interface VaultAsk {
+  type: 'access' | 'sign' | 'delete' | 'provision';
+  /** The secret's name. A summary of a signing request may withhold it. */
+  name: string | null;
+  /** Approving it takes the reader's Passkey. */
+  passkey: boolean;
+  /** How long until it expires. */
+  left: string;
+}
+
 export interface Ask {
   id: string;
-  bot: BotKey;
+  /** The Bot in whose lane its Session is; null when it is in no Bot's (a Session of no Bot, the command line). */
+  bot: BotKey | null;
   /** The Session that wrote it, when it has a card on the board. */
   session?: string;
   /** Who raised it: the Session's title. Left out when the Bot itself did. */
@@ -33,12 +48,14 @@ export interface Ask {
   answered?: { at: string; text?: string };
   /** It belongs to the 2.5 release (the page of one matter). */
   matter?: boolean;
+  /** It is a request to the Vault, not a message. */
+  vault?: VaultAsk;
 }
 
 type T = [zh: string, en: string];
 interface Row {
   id: string;
-  bot: BotKey;
+  bot: BotKey | null;
   when: When;
   subject: T;
   age: T;
@@ -100,16 +117,48 @@ export const asks = (lang: Lang = 'zh'): Ask[] => {
   }));
 };
 
+interface VaultRow {
+  id: string;
+  bot: BotKey | null;
+  type: VaultAsk['type'];
+  name: string | null;
+  passkey?: boolean;
+  left: T;
+  session?: string;
+  by: T;
+}
+
+const MIN28: T = ['28 分钟', '28 min'];
+const VAULT: VaultRow[] = [
+  { id: 'v-upload', bot: 'pm', type: 'access', name: 'STORE_UPLOAD_KEY', passkey: true, left: MIN28, session: 'store', by: ['商店上架', 'Store listing'] },
+  { id: 'v-sign', bot: 'cso', type: 'sign', name: 'RELEASE_SIGNING_KEY', left: ['12 分钟', '12 min'], session: 'rotate', by: ['密钥轮换', 'Key rotation'] },
+  { id: 'v-btc', bot: 'cso', type: 'sign', name: null, passkey: true, left: ['25 分钟', '25 min'], by: ['冷钱包对账', 'Cold wallet check'] },
+  { id: 'v-fill', bot: 'cso', type: 'provision', name: 'STORE_SIGNING_KEY_NEW', left: ['6 天', '6 days'], session: 'rotate', by: ['密钥轮换', 'Key rotation'] },
+  { id: 'v-cdn', bot: null, type: 'access', name: 'CLOUDFLARE_API_TOKEN', left: ['21 分钟', '21 min'], by: ['刷新线上 CDN 缓存', 'Purge the CDN cache'] },
+];
+
+/** The busy day with requests to the Vault waiting as well: one for the first Bot, three for the second, and
+ *  one from a Session of no Bot. They are the newest in 停着等, so they lead it. `only` keeps some of them. */
+export const withVault = (lang: Lang = 'zh', only?: string[]): Ask[] => {
+  const t = (text: T) => text[lang === 'en' ? 1 : 0];
+  const requests = VAULT.filter((row) => !only || only.includes(row.id)).map((row): Ask => {
+    const vault = { type: row.type, name: row.name, passkey: row.passkey ?? false, left: t(row.left) };
+    const subject = row.name === null ? copy(lang, 'live.vault.unnamed') : `${copy(lang, `live.vault.${row.type}`)} · ${row.name}`;
+    return { id: row.id, bot: row.bot, when: 'blocked', expects: 'reply', subject, age: '', session: row.session, by: t(row.by), vault };
+  });
+  return [...requests, ...asks(lang)];
+};
+
 const NORMAL = ['signing', 'weekly', 'notes', 'wrapup', 'outage'];
 /** The same day around noon: three for one Bot, one for the other, one to look at. */
 export const normalAsks = (lang: Lang = 'zh') => asks(lang).filter((ask) => NORMAL.includes(ask.id));
 
 export const tierOf = (ask: Ask): Tier => (ask.answered ? 'answered' : ask.expects === 'read' ? 'read' : ask.when);
 
-/** What is listed, most pressing first; `bot` keeps one Bot's. */
-export const listed = (all: Ask[], bot?: BotKey): Ask[] =>
+/** What is listed, most pressing first; `bot` keeps one Bot's, and null what is in no Bot's lane. */
+export const listed = (all: Ask[], bot?: BotKey | null): Ask[] =>
   all
-    .filter((ask) => !bot || ask.bot === bot)
+    .filter((ask) => bot === undefined || ask.bot === bot)
     .map((ask, index) => ({ ask, index }))
     .sort((a, b) => TIERS.indexOf(tierOf(a.ask)) - TIERS.indexOf(tierOf(b.ask)) || a.index - b.index)
     .map(({ ask }) => ask);

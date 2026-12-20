@@ -8,8 +8,11 @@
 // It opens from 「还有 N 件」 on a Bot's strip in the summary, from 「N 件找你」 on its lane head on the board,
 // and from the small entry above a conversation's composer: a popover on a desktop, a bottom sheet on a
 // phone. Both shells are the shipped ones (the popover's surface, the menu sheet over the dialog scrim), so
-// neither blurs anything of its own. On the page of one matter the same list sits in the page. Props only.
-import { ArrowUpRight, ChevronDown, ChevronUp, X } from 'lucide-react';
+// neither blurs anything of its own. On the page of one matter the same list sits in the page.
+// A request to the Vault that waits for the reader is a row here too, in 停着等: its subject is the request,
+// its time is when it expires, its one button opens the shipped approval dialog (a fingerprint when approving
+// takes the Passkey), and it has no ×: only approving, denying or expiry end it. Props only.
+import { ArrowUpRight, ChevronDown, ChevronUp, Fingerprint, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
@@ -19,13 +22,18 @@ import { type Ask, type Tier, tierOf, TIERS } from './asks';
 import { type BotKey, bots } from './cases';
 import { type CopyKey, type Lang, t } from './copy';
 import { WarmDot, WhenMark } from './marks';
+import { Subject } from './subject';
 
 const NAME: Record<Tier, CopyKey> = { blocked: 'live.when.blocked', today: 'live.when.today', whenever: 'live.when.whenever', read: 'live.tier.read', answered: 'live.tier.answered' };
 /** The two groups that press carry their mark and ink; the rest step back. */
 const PRESSING: Tier[] = ['blocked', 'today'];
 
 function Row({ ask, tier, who, lang, phone }: { ask: Ask; tier: Tier; who: string; lang: Lang; phone: boolean }) {
-  const subject = <span className={clsx('line-clamp-2 leading-snug', phone ? 'text-scope-heading' : 'text-scope-lead', tier === 'answered' ? 'font-medium text-muted' : tier === 'read' ? 'font-medium text-foreground' : 'font-semibold text-foreground')}>{ask.subject}</span>;
+  const subject = (
+    <span className={clsx('line-clamp-2 leading-snug', phone ? 'text-scope-heading' : 'text-scope-lead', tier === 'answered' ? 'font-medium text-muted' : tier === 'read' ? 'font-medium text-foreground' : 'font-semibold text-foreground')}>
+      <Subject ask={ask} lang={lang} />
+    </span>
+  );
   const fact = ask.answered && (ask.answered.text ? t(lang, 'live.asks.youRepliedWith', { at: ask.answered.at, text: ask.answered.text }) : t(lang, 'live.asks.youReplied', { at: ask.answered.at }));
   const meta = (
     <span className={clsx('flex flex-wrap items-center gap-x-1.5 text-muted', phone ? 'text-scope-sentence' : 'text-scope-body')}>
@@ -33,19 +41,32 @@ function Row({ ask, tier, who, lang, phone }: { ask: Ask; tier: Tier; who: strin
       {fact && who && <span aria-hidden>·</span>}
       {who && <span>{who}</span>}
       {!fact && who && <span aria-hidden>·</span>}
-      {!fact && <span>{ask.age}</span>}
+      {!fact && <span>{ask.vault ? t(lang, 'live.asks.expires', { left: ask.vault.left }) : ask.age}</span>}
     </span>
   );
-  const buttons = ask.buttons && !ask.answered && (
-    <span className={clsx('flex shrink-0 gap-1.5', phone && 'flex-wrap')}>
-      {ask.buttons.map((label) => (
-        <Button key={label} type="button" size="sm" variant="secondary">
-          {label}
-        </Button>
-      ))}
+  const buttons = ask.vault ? (
+    <span className="flex shrink-0">
+      <Button type="button" size="sm" variant="secondary">
+        {ask.vault.passkey && <Fingerprint />}
+        {t(lang, ask.vault.type === 'provision' ? 'live.vault.provide' : 'live.vault.review')}
+      </Button>
     </span>
+  ) : (
+    ask.buttons &&
+    !ask.answered && (
+      <span className={clsx('flex shrink-0 gap-1.5', phone && 'flex-wrap')}>
+        {ask.buttons.map((label) => (
+          <Button key={label} type="button" size="sm" variant="secondary">
+            {label}
+          </Button>
+        ))}
+      </span>
+    )
   );
-  const clear = (
+  // A request to the Vault cannot be cleared; its place stays empty, so the buttons of a list line up.
+  const clear = ask.vault ? (
+    <span aria-hidden className="size-7.5 shrink-0" />
+  ) : (
     <span role="img" aria-label={t(lang, 'live.asks.clear')} className="grid size-7.5 shrink-0 place-items-center rounded-full text-muted/70">
       <X className="size-4" />
     </span>
@@ -103,7 +124,7 @@ export function AsksList({
   className?: string;
 }) {
   const groups = TIERS.map((tier) => ({ tier, rows: asks.filter((ask) => tierOf(ask) === tier) })).filter((group) => group.rows.length > 0);
-  const who = (ask: Ask) => [of ? null : (names[ask.bot] ?? null), ask.by ?? null].filter(Boolean).join(' › ');
+  const who = (ask: Ask) => [of || ask.bot === null ? null : (names[ask.bot] ?? null), ask.by ?? null].filter(Boolean).join(' › ');
   return (
     <div className={clsx('flex min-h-0 flex-col', className)}>
       <header className={clsx('flex shrink-0 items-center gap-2.5 pb-3 pt-4', phone ? 'px-5' : 'px-5.5')}>
