@@ -68,7 +68,9 @@ REQUIRED_BADGE_BUNDLE_MARKERS = (
     "/api/upgrade",
     "confirm_interrupt",
 )
-PR5885_BADGE_FIX_MARKER = "desktopManaged"
+# Matches PR #5885's exact `probeOwner.current.desktopManaged` property (`desktopManaged:null`
+# or `.desktopManaged`), never existing i18n keys like `dashboard.desktopManagedUpdate*`.
+PR5885_BADGE_FIX_RE = re.compile(r"\.desktopManaged\b|\bdesktopManaged\s*:")
 
 HTML_ASSET_JS_RE = re.compile(r"""(?:src|href)=["'](/assets/[A-Za-z0-9._-]+\.js)["']""")
 JS_CHUNK_REF_RE = re.compile(r"""["'](?:\./|/?assets/)([A-Za-z0-9._-]+\.js)["']""")
@@ -339,7 +341,7 @@ def inspect_served_ui_badge_bundle(
         for marker in target_markers:
             if marker in text:
                 found_markers.add(marker)
-        if PR5885_BADGE_FIX_MARKER in text:
+        if PR5885_BADGE_FIX_RE.search(text) is not None:
             pr5885_present = True
         if found_markers == target_markers and pr5885_present:
             break
@@ -852,18 +854,23 @@ def _run_case_b(
     )
     case_d._seed_disable_auto_update(home)
     vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
-    # Seed realistic CLI-user ~/.avibe state, then stop CLI so Desktop opens over a stopped CLI home.
-    case_d._start_cli_service(vibe_bin, case_root, service_env)
-    _stop_cli_service(vibe_bin, case_root, service_env)
-    intel_smoke.require(not intel_smoke.occupied())
 
     runtime_id = str(main_bundle.manifest["archive_sha256"])
     app_proc: subprocess.Popen[bytes] | None = None
     app_pgid: int | None = None
     app_known_members: dict[int, str] = {}
+    cli_seed_started = False
+    cli_seed_stopped = False
     desktop_runtime_started = False
     desktop_runtime_stopped = False
     try:
+        # Seed realistic CLI-user ~/.avibe state, then stop CLI so Desktop opens over a stopped CLI home.
+        cli_seed_started = True
+        case_d._start_cli_service(vibe_bin, case_root, service_env)
+        _stop_cli_service(vibe_bin, case_root, service_env)
+        cli_seed_stopped = True
+        intel_smoke.require(not intel_smoke.occupied())
+
         app_proc, app_pgid, app_known_members = _launch_desktop(main_bundle.binary, desktop_env, case_root)
         desktop_runtime_started = True
 
@@ -957,16 +964,28 @@ def _run_case_b(
             try:
                 intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
             except Exception:
-                subprocess.run(
-                    [str(vibe_bin), "stop"],
-                    cwd=case_root,
-                    env=service_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                    check=False,
-                )
+                if vibe_bin.is_file():
+                    subprocess.run(
+                        [str(vibe_bin), "stop"],
+                        cwd=case_root,
+                        env=service_env,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                        check=False,
+                    )
+        if cli_seed_started and not cli_seed_stopped and vibe_bin.is_file():
+            subprocess.run(
+                [str(vibe_bin), "stop"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
         if cleanup_error is not None:
             raise cleanup_error
 

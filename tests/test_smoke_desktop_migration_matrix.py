@@ -251,6 +251,25 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
     assert summary["markers_missing"] == []
     assert summary["pr5885_badge_fix_present"] is True
 
+    # Pre-PR-#5885 bundle containing existing `dashboard.desktopManagedUpdate*` i18n keys
+    # must NOT false-positive as pr5885_badge_fix_present.
+    pre_fix_pages = {
+        "/": (200, "text/html", b'<html><script type="module" src="/assets/index-old.js"></script></html>'),
+        "/assets/index-old.js": (
+            200,
+            "application/javascript",
+            b'const k="dashboard.desktopManagedUpdate dashboard.desktopManagedUpdateMemberHint '
+            b'data-version-trigger data-version-chip data-update-panel /api/upgrade confirm_interrupt";',
+        ),
+    }
+    pre_summary = matrix.inspect_served_ui_badge_bundle(
+        version_payload={"current": "3.2.15rc5", "managed_by": None},
+        expected_version="3.2.15rc5",
+        fetcher=lambda p: pre_fix_pages.get(p, (404, "", b"")),
+    )
+    assert pre_summary["markers_missing"] == []
+    assert pre_summary["pr5885_badge_fix_present"] is False
+
     # Desktop-managed service must fail standalone badge assertion.
     with pytest.raises(attach.AttachAssertionError) as mgd_exc:
         matrix.inspect_served_ui_badge_bundle(
@@ -395,3 +414,41 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
     assert "| C1 | gh-v3.2.15rc5 -> gh-v3.2.15rc4 | PASS |" in md
     assert "desktop_profile_unavailable" in md
     assert "当前 Avibe Desktop 不提供整个桌面操作" in md
+
+
+def test_case_b_cleans_up_partially_started_cli_seed_on_failure(monkeypatch, tmp_path: Path):
+    bundle = matrix.VerifiedReleaseBundle(
+        tag="gh-v3.2.15rc5",
+        desktop_version="3.2.15-rc.5",
+        package_version="3.2.15rc5",
+        wheel=tmp_path / "avibe.whl",
+        app=tmp_path / "Avibe.app",
+        binary=tmp_path / "Avibe.app/Contents/MacOS/Avibe",
+        manifest={"archive_sha256": "a" * 64},
+    )
+    vibe_bin = tmp_path / "case-b/h/.local/bin/vibe"
+
+    def fake_install(_wheel, _case_root, _avibe_home, _bin_dir, _env):
+        vibe_bin.parent.mkdir(parents=True, exist_ok=True)
+        vibe_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        return vibe_bin
+
+    stopped_cmds: list[list[str]] = []
+
+    monkeypatch.setattr(matrix.intel_smoke, "occupied", lambda: False)
+    monkeypatch.setattr(case_d, "_install_cli_wheel", fake_install)
+    monkeypatch.setattr(case_d, "_start_cli_service", lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("seed failed")))
+    monkeypatch.setattr(
+        matrix.subprocess,
+        "run",
+        lambda cmd, **_kw: stopped_cmds.append(list(cmd)) or type("R", (), {"returncode": 0})(),
+    )
+
+    with pytest.raises(TimeoutError, match="seed failed"):
+        matrix._run_case_b(
+            main_bundle=bundle,
+            case_root=tmp_path / "case-b",
+            uv_cache=tmp_path / "uv-cache",
+            uv_python=tmp_path / "uv-python",
+        )
+    assert stopped_cmds == [[str(vibe_bin), "stop"]]
