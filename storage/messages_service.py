@@ -1300,8 +1300,10 @@ def append(
         "updated_at": now,
         "delivered_at": canonical_message_timestamp(delivered_at),
         "read_at": now if read_on_insert and read_at is None else read_at,
-        "context_seq": context_seq,
     }
+    # Generic appends also run on older schemas without the context column.
+    if context_seq is not None:
+        payload["context_seq"] = context_seq
     from storage.context_boundary import stamp_message
 
     conn.execute(messages.insert().values(**payload))
