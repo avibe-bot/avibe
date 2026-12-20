@@ -18809,6 +18809,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "endpoint"): "member",
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
+    ("desktop", "stop-home"): "owner",
     # Computer Use is admitted as a local member operation, then narrowed by
     # the Controller to the caller's active Session and Turn.
     ("computer", "observe", "apps"): "member",
