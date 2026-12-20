@@ -7,7 +7,7 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
-from sqlalchemy import or_, select, union_all
+from sqlalchemy import and_, or_, select, union_all
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import mail_notice_text
@@ -18,14 +18,14 @@ from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _notice_id, _unread_coun
 from core.runtime_work import RuntimeWorkItem
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import visible_bot_session_agent_id
-from storage.models import message_deliveries, runtime_records as records, session_turns
+from storage.models import mail_letters as letters, message_deliveries, runtime_records as records, session_turns
 
 if TYPE_CHECKING:
     from core.session_turns import SessionTurnManager
 
 NOTICE_MAX_RENOTICES = 3
 _NOTICE_RENOTICE_COUNT = "renotice_count"
-_NOTICE_CYCLE_UNREAD_COUNT = "cycle_unread_count"
+_NOTICE_CYCLE_LAST_LETTER = "cycle_last_letter"
 
 
 def _marker_payload(raw: str | None) -> dict:
@@ -39,6 +39,25 @@ def _marker_payload(raw: str | None) -> dict:
 def _count_value(payload: dict, key: str) -> int | None:
     value = payload.get(key)
     return value if type(value) is int and value >= 0 else None
+
+
+def _latest_unread_letter(conn: Connection, bot: str) -> dict | None:
+    row = conn.execute(select(letters.c.date, letters.c.id).where(
+        letters.c.to_bot == bot, letters.c.read_at.is_(None),
+    ).order_by(letters.c.date.desc(), letters.c.id.desc()).limit(1)).first()
+    return {"date": row.date, "id": row.id} if row else None
+
+
+def _has_newer_unread_letter(conn: Connection, bot: str, boundary: object) -> bool:
+    if not isinstance(boundary, dict):
+        return False
+    date, letter_id = boundary.get("date"), boundary.get("id")
+    if not isinstance(date, str) or not isinstance(letter_id, str):
+        return False
+    return conn.scalar(select(letters.c.id).where(
+        letters.c.to_bot == bot, letters.c.read_at.is_(None),
+        or_(letters.c.date > date, and_(letters.c.date == date, letters.c.id > letter_id)),
+    ).limit(1)) is not None
 
 
 def _retired_unseen_delivery(conn: Connection, bot: str, delivery_id: str | None) -> bool:
@@ -105,8 +124,7 @@ def _owed(conn: Connection, bot: str) -> bool:
     renotices = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
     if renotices < NOTICE_MAX_RENOTICES:
         return True
-    baseline = _count_value(payload, _NOTICE_CYCLE_UNREAD_COUNT)
-    return baseline is not None and _unread_count(conn, bot) > baseline
+    return _has_newer_unread_letter(conn, bot, payload.get(_NOTICE_CYCLE_LAST_LETTER))
 
 
 def _reserve(conn: Connection, bot: str) -> dict | None:
@@ -116,6 +134,9 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
     count = _unread_count(conn, bot)
     if not count:
         return None
+    latest = _latest_unread_letter(conn, bot)
+    if latest is None:
+        return None
     marker = conn.execute(select(records.c.record_type, records.c.payload_json).where(
         records.c.id == _notice_id(bot),
     )).first()
@@ -123,17 +144,15 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
     previous = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
     if marker is not None and marker.record_type == NOTICE_DELIVERED and previous < NOTICE_MAX_RENOTICES:
         renotices = previous + 1
-        cycle_unread = count
     else:
         renotices = 0
-        cycle_unread = count
     delivery_id = deliveries.new_delivery_id()
     conn.execute(records.update().where(records.c.id == _notice_id(bot)).values(
         record_type=NOTICE_DELIVERED, updated_at=deliveries.turn_now_iso(),
         payload_json=json.dumps({
             "delivery_id": delivery_id,
             _NOTICE_RENOTICE_COUNT: renotices,
-            _NOTICE_CYCLE_UNREAD_COUNT: cycle_unread,
+            _NOTICE_CYCLE_LAST_LETTER: latest,
         }),
     ))
     text = mail_notice_text(count)

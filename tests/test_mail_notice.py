@@ -224,19 +224,46 @@ async def test_arrival_before_last_claim_does_not_reopen_an_exhausted_cycle(mail
     handler.manager._settle_durable_prewrite_failure(
         delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
     )
-    _send(store)  # This arrival belongs to the next claim's count, not a new cycle.
+    new_letter = _send(store)  # This arrival belongs to the next claim's count, not a new cycle.
 
     for attempt in range(1, 4):
         retry, = _items(handler)
         await handler.process(retry)
         payload = _marker_payload(store)
         assert payload["renotice_count"] == attempt
-        assert payload["cycle_unread_count"] == 2
+        assert payload["cycle_last_letter"]["id"] == new_letter.id
         delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
         handler.manager._settle_durable_prewrite_failure(
             delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
         )
     assert not _items(handler)
+
+
+async def test_partial_purge_does_not_hide_arrival_after_exhaustion(mailbox, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    store, handler = mailbox
+    with monkeypatch.context() as clock:
+        clock.setattr("core.mail._now", lambda: datetime.now(timezone.utc) - timedelta(days=2))
+        _send(store)
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    for _ in range(3):
+        item, = _items(handler)
+        await handler.process(item)
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+    assert not _items(handler)
+    assert store.purge(1) == 1
+    _send(store)
+    assert len(_items(handler)) == 1
 
 
 async def test_read_clears_an_exhausted_retry_cycle(mailbox):
