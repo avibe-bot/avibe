@@ -1579,6 +1579,15 @@ class TestTextBlockCitations:
         assert body.index("<envelope subject=\"Ask\"/>") > body.index("Visible answer.")
         assert body.index("Visible answer.") < body.index("https://x.com/OpenAI/status/4") < body.index("<envelope subject=\"Ask\"/>")
 
+    @pytest.mark.parametrize("text", ["\n<envelope closes=\"Ask\"/>", "   \n\n<envelope closes=\"Ask\"/>"])
+    def test_an_unranged_citation_on_envelope_only_block_stays_silent(self, text):
+        registered, bundle = register_text_citations(
+            [("", text, [self.cite(self.WINDOWS, "The Codex app is now on Windows")])],
+            unresolved_label=UNRESOLVED,
+        )
+        body, citations = finalize_citations(registered, bundle)
+        assert body == text and citations == []
+
         """A citation in a silent block or in code cannot be shown, so nothing of it may be."""
         silent = "Visible.<silent>internal note</silent>"
         code = "Run `vibe status` now."
@@ -1594,6 +1603,7 @@ class TestTextBlockCitations:
 
         assert body == "Visible.\n\nRun `vibe status` now."
         assert citations == []
+
 
     def test_a_literal_marker_in_code_survives_beside_a_provider_citation(self):
         """A code example quoting the marker grammar is the reply's own text: only the markers inserted for

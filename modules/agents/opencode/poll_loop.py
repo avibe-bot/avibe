@@ -488,6 +488,9 @@ class OpenCodePollLoop:
                 replies.append((message_id, text))
 
         final_text = self._agent._extract_response_text(settlement_message)
+        parsed_final = process_reply(
+            final_text or "", include_quick_replies=False, keep_file_links=True,
+        )
         parsed_replies = [
             (
                 message_id,
@@ -507,9 +510,20 @@ class OpenCodePollLoop:
             if parsed.visible_text.strip() or parsed.envelope is not None
         ]
         settlement_reply_id = None
-        if not process_reply(
-            final_text or "", include_quick_replies=False, keep_file_links=True,
-        ).visible_text.strip() and visible:
+        if not parsed_final.visible_text.strip() and visible:
+            if parsed_final.envelope is not None:
+                await emit_output(
+                    self._agent.controller,
+                    context,
+                    Reply(
+                        final_text,
+                        output=MessageOutput(
+                            completes_turn=False,
+                            completes_run=False,
+                            idempotency_key=f"{settlement_id}:envelope",
+                        ),
+                    ),
+                )
             settlement_reply_id, final_text = visible.pop()
         for message_id, text, parsed in emittable:
             if message_id == settlement_reply_id:

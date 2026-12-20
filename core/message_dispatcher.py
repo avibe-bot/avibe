@@ -3346,7 +3346,9 @@ class ConsolidatedMessageDispatcher:
                         delivered=False,
                     )
                 if enhanced and enhanced.envelope:
-                    if self._is_current_runtime_turn(context):
+                    if self._is_current_runtime_turn(context) or (
+                        visible_output_type and output_semantics.detached
+                    ):
                         await persist_agent_message(
                             context, communication_type, "", envelope=enhanced.envelope,
                             existing_row_id=output_semantics.persisted_row_id,

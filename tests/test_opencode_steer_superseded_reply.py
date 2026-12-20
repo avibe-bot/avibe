@@ -223,6 +223,7 @@ async def test_envelope_only_superseded_reply_is_emitted_for_its_close_and_not_r
     envelope = '<envelope closes="Old"/>'
     persisted: dict = {}
     agent = _agent([], persisted)
+    agent.controller.emit_agent_message = AsyncMock(return_value=None)
     final_text = await _live_poll(_turn(envelope, "Callbacks noted."), agent)
 
     assert final_text == "Callbacks noted."
@@ -230,6 +231,19 @@ async def test_envelope_only_superseded_reply_is_emitted_for_its_close_and_not_r
     assert "reply-a" in persisted.get("emitted_assistant_messages", [])
 
 
+async def test_envelope_only_settlement_is_emitted_before_visible_fallback(monkeypatch):
+    monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
+    envelope = '<envelope closes="Old"/>'
+    persisted: dict = {}
+    agent = _agent([], persisted)
+    agent.controller.emit_agent_message = AsyncMock(return_value=None)
+    final_text = await _live_poll(_turn(REPORT, envelope), agent)
+
+    assert final_text == REPORT
+    assert envelope in [call.args[2] for call in agent.controller.emit_agent_message.await_args_list]
+
+
+async def test_an_undelivered_reply_is_not_recorded_as_emitted(monkeypatch):
     """MESSAGE-DELIVERY-335: a reply the dispatcher could not deliver (no message id) is not
     recorded as emitted, so a restored poll still owes it; the Turn still settles on the
     steer's answer (a reply whose every send failed is not retried)."""
