@@ -24,6 +24,7 @@ from core.scheduled_tasks_models import (
     _publish_task_definitions_updated,
     _utc_now_iso,
 )
+from storage.background_definitions import DefinitionReceipt
 from storage.background import (
     COMMAND_TIMED_OUT_METADATA_KEY,
     DefinitionWriteConflict,
@@ -89,7 +90,8 @@ class ScheduledTaskStore:
                 baseline: list[tuple] = []
                 self._tasks = {
                     item["id"]: ScheduledTask.from_dict(item)
-                    for item in self._sqlite.list_scheduled_tasks(include_retired=False, resident_rows=baseline)
+                    # Consumed tasks (Run-derived outcome) are retired, not resident.
+                    for item in self._sqlite.list_scheduled_tasks(include_retired=False, enrich=False, resident_rows=baseline)
                 }
                 self._resident_rows = baseline
             self._reload_required = False
@@ -301,6 +303,7 @@ class ScheduledTaskStore:
 
         return self._sqlite
 
+    @_serialize_task_mirror
     def _write_task(
         self,
         task: ScheduledTask,
@@ -346,9 +349,12 @@ class ScheduledTaskStore:
                 self._publish(task)
                 _publish_task_definitions_updated()
                 return True
+            receipt = DefinitionReceipt(task.id, "scheduled")
+            baseline, self._resident_rows = self._resident_rows, None
             if queued_run is None and repeat_failure_key is None:
                 landed = self._sqlite.upsert_scheduled_task(
                     task.to_dict(),
+                    receipt=receipt,
                     expect=expect,
                     expected_enabled_agent_id=expected_enabled_agent_id,
                     expected_reference_agent_id=expected_reference_agent_id,
@@ -361,6 +367,7 @@ class ScheduledTaskStore:
                 # ``mark_task_result``, which never passes them either.
                 landed = self._sqlite.upsert_scheduled_task_with_queued_run(
                     task.to_dict(),
+                    receipt=receipt,
                     expect=expect,
                     run_payload=queued_run,
                     **({"repeat_failure_key": repeat_failure_key} if repeat_failure_key is not None else {}),
@@ -371,12 +378,25 @@ class ScheduledTaskStore:
         except Exception:
             self._reload_after_lost_write(task.id)
             raise
-        if landed:
-            self._publish(task)
-            _publish_task_definitions_updated()
-            return True
-        self.load()
-        return False
+        if not landed:
+            self._reload_after_lost_write(task.id)
+            return False
+        try:
+            if not receipt.captured:
+                self._publish(task)
+            elif receipt.row is None:
+                self._unpublish(task.id)
+            else:
+                item = self._sqlite.resident_definition(receipt.row, self._sqlite._scheduled_task_from_row)
+                self._publish(ScheduledTask.from_dict(item))
+            # Publish the generation/dict pair first: its setter invalidates the old baseline.
+            if not self._reload_required:
+                self._resident_rows = receipt.patch(baseline)
+        except Exception:
+            # A committed outbox row must not be replayed on conversion failure.
+            self._reload_after_lost_write(task.id)
+        _publish_task_definitions_updated()
+        return True
 
     def _reload_after_lost_write(self, task_id: str) -> None:
         """Drop a mirror entry the database did not accept, reloading if it can.

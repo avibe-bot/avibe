@@ -144,6 +144,73 @@ def test_partitions_at_inflight_and_thread_boundaries(monkeypatch):
     assert same["active"] == {"watch_cycle": 2}  # snapshots are detached
 
 
+def test_v4_sync_children_replace_only_their_parent(monkeypatch):
+    monkeypatch.setattr(reads, "_reader", iter((i, 17 * i) for i in range(1000)).__next__)
+    with reads.track_read_op("watch_cycle"):
+        for child in sorted(reads._WORKERS):
+            with reads.track_read_op(child):
+                assert _conserved()["active"] == {child: 1}
+                with reads.track_read_op("db_commit"):
+                    assert _conserved()["active"] == {"db_commit": 1}
+            assert _conserved()["active"] == {"watch_cycle": 1}
+    with reads.track_read_op("transcript_mutate"), reads.track_read_op("transcript_tool_settle"):
+        assert _conserved()["active"] == {"transcript_tool_settle": 1}
+    assert not _conserved()["active"]
+    reads.count_logical("private", secret=1)
+    reads.count_logical("hub_state_io", secret=1, flushes=-1, read_bytes=True)
+    snapshot = reads.read_stats_snapshot()
+    assert "private" not in snapshot["logical"] and "secret" not in snapshot["logical"]["hub_state_io"]
+    assert not any(snapshot["logical"]["hub_state_io"].values())
+
+
+def test_artifact_and_hub_counters_measure_real_io(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from core.agent_core.ai.request_artifacts import RequestArtifactStore, _release
+    from core.handlers.model_hub.events import BoundedEventLog
+
+    store = RequestArtifactStore(tmp_path / "evidence")
+    key = store.begin({}, b"evidence")
+    _release(key)
+    store.succeed(key)
+    key = store.begin({"created_at": datetime.now(timezone.utc).isoformat()}, b"error")
+    _release(key)
+    store.fail(key, {"state": "failed"}, None)
+    store.prune()
+    assert store.path(key).exists()
+    log = BoundedEventLog(tmp_path / "events.json")
+    log.append(SimpleNamespace(to_payload=lambda: {"message": "hello"}))
+    log.list()
+    logical = reads.read_stats_snapshot()["logical"]
+    artifact = logical["request_artifact_io"]
+    assert (artifact["begins"], artifact["removed"], artifact["retained"]) == (2, 1, 1)
+    assert artifact["written_bytes"] > 13
+    size = log.path.stat().st_size
+    assert logical["hub_state_io"] == dict(written_bytes=size, read_bytes=size, flushes=1, event_appends=1)
+    _conserved()
+
+
+def test_commit_stats_only_on_large_deltas(monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from storage.definition_invalidation import DefinitionWriter
+
+    mib = 1024 * 1024
+    samples = iter((0, n) for n in [0, 1, 1, mib+1, mib+1, 2*mib+1, 2*mib+1])
+    monkeypatch.setattr(reads, "_reader", samples.__next__)
+    times = []
+    conn = sqlite3.connect(":memory:", factory=DefinitionWriter)
+    conn.definition_path = SimpleNamespace(stat=lambda: times.append(1) or SimpleNamespace(st_mtime_ns=len(times)))
+    try:
+        for expected in range(3):
+            conn.execute("BEGIN")
+            conn.commit()
+            assert len(times) == expected
+        assert reads.read_stats_snapshot()["logical"]["db_commit"] == dict(commits=3, main_db_mtime_changes=1)
+    finally:
+        conn.close()
+
+
 def test_logical_file_bytes_and_checkpoint_counts(tmp_path):
     from types import SimpleNamespace
     from core.agent_core.tools.read import _load

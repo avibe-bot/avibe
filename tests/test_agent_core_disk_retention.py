@@ -131,6 +131,27 @@ def test_prune_finished_jobs_deletes_old_terminal_and_preserves_live_recent_and_
         assert (jobs_dir / preserved).is_dir()
 
 
+def test_prune_checks_ownership_before_and_after_settlement(tmp_path: Path) -> None:
+    now = 1_800_000_000.0
+    root = tmp_path / "jobs"
+    root.mkdir()
+    for name in ("job_watched01", "job_newwatch01"):
+        _make_job_dir(root, name, now - 73 * 3600)
+    owned = {"job_watched01"}
+    settled_ids = []
+
+    def settle(meta):
+        settled_ids.append(meta["job_id"])
+        owned.add(meta["job_id"])
+        return True
+
+    report = prune_finished_jobs(root, max_age_seconds=72 * 3600, max_entries_per_pass=50,
+                                 settled=settle, unsettled_watches=owned.intersection, now=now)
+    assert settled_ids == ["job_newwatch01"]
+    assert report.deleted == 0 and report.skipped_watch_owned == 2
+    assert all((root / name).is_dir() for name in owned)
+
+
 def test_prune_finished_jobs_never_follows_symlinks_or_touches_non_job_files(tmp_path: Path, monkeypatch) -> None:
     jobs_dir = tmp_path / "jobs"
     jobs_dir.mkdir()

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
 from uuid import uuid4
 
+from core.read_attribution import track_read_op
 from core.caller_context import CALLER_CONTEXT_ENV_NAMES
 from core.control_requests import OPERATIONS, ControlRequest, failure, result
 
@@ -488,6 +489,7 @@ async def _agent_run_request(controller, request: ControlRequest, args, run_sync
     loop = asyncio.get_running_loop()
     # Admission, file access, configuration and SQLite all run off the loop. The
     # second deadline check is inside the worker, after any executor queue wait.
+    @track_read_op("cli_admit")
     def enqueue():
         from vibe import cli
         from vibe.authorization import invocation_authority

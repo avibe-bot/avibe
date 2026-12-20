@@ -7,12 +7,13 @@ monkeypatch seams on ``storage.background``.
 
 from __future__ import annotations
 
+from bisect import insort
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from sqlalchemy import bindparam, case, func, insert, select, text, update
 from sqlalchemy.engine import Connection, CursorResult
 
-from core.read_attribution import track_read_op
+from core.read_attribution import count_logical, track_read_op
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import try_read_index
 from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
@@ -21,6 +22,39 @@ from storage.pagination import PageRequest, PageResult
 
 if TYPE_CHECKING:
     from storage.background import DefinitionWriteExpectation
+
+
+class DefinitionReceipt:
+    """One call's post-image. Consume only after a committed True return."""
+
+    def __init__(self, definition_id: str, kind: str):
+        self.definition_id = definition_id
+        self.kind = kind
+        self.row = None
+        self.captured = False
+
+    def capture(self, conn: Connection, definition_id: str) -> None:
+        if definition_id != self.definition_id:
+            raise ValueError("unexpected definition receipt")
+        d = run_definitions.c
+        self.row = conn.execute(select(run_definitions).where(
+            d.id == definition_id, d.definition_type == self.kind,
+            d.retired_at.is_(None), d.deleted_at.is_(None),
+        )).mappings().one_or_none()
+        self.captured = True
+
+    def patch(self, baseline: list[tuple] | None) -> list[tuple] | None:
+        if baseline is None or not self.captured:
+            return None
+        # Never refresh other IDs from a new snapshot: another writer may have
+        # committed before or after this write, including an exact ABA restore.
+        columns = run_definitions.c.keys()
+        ident, created = columns.index("id"), columns.index("created_at")
+        rows = [row for row in baseline if row[ident] != self.definition_id]
+        if self.row is not None:
+            insort(rows, tuple(self.row.values()), key=lambda row: (row[created], row[ident]))
+        count_logical("definition_compare", self_patched=1)
+        return rows
 
 
 def _reconcile_browser_successors(conn, definition_id):
@@ -142,6 +176,7 @@ class _BackgroundDefinitionsMixin:
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
         retry_busy: bool = False,
+        receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """Write a whole scheduled-task row. ``False`` means the write was REFUSED.
 
@@ -155,6 +190,7 @@ class _BackgroundDefinitionsMixin:
         def write():
             return self._upsert_definition(
                 self._scheduled_task_values(payload),
+                receipt=receipt,
                 expect=expect,
                 definition_type="scheduled task",
                 expected_enabled_agent_id=expected_enabled_agent_id,
@@ -418,6 +454,7 @@ class _BackgroundDefinitionsMixin:
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         extra_predicates: Sequence[Any] = (),
+        receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """Write a whole watch row. ``False`` means the write was REFUSED.
 
@@ -428,6 +465,7 @@ class _BackgroundDefinitionsMixin:
 
         return self._upsert_definition(
             self._watch_values(payload),
+            receipt=receipt,
             expect=expect,
             definition_type="watch",
             expected_enabled_agent_id=expected_enabled_agent_id,
@@ -541,6 +579,7 @@ class _BackgroundDefinitionsMixin:
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         extra_predicates: Sequence[Any] = (),
+        receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """The one full-row ``run_definitions`` write, guarded once for both types."""
         bg = _background()
@@ -569,6 +608,8 @@ class _BackgroundDefinitionsMixin:
             )
             if written:
                 _reconcile_browser_successors(conn, values["id"])
+                if receipt is not None:
+                    receipt.capture(conn, values["id"])
             return written
 
     def upsert_watch_with_queued_run(
@@ -578,6 +619,7 @@ class _BackgroundDefinitionsMixin:
         expect: DefinitionWriteExpectation | None,
         run_payload: dict[str, Any],
         extra_predicates: Sequence[Any] = (),
+        receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """A guarded watch stamp and the outbox row it authorises, ONE transaction.
 
@@ -631,6 +673,8 @@ class _BackgroundDefinitionsMixin:
             )
             bg.enqueue_run_in_connection(conn, run_values)
             _reconcile_browser_successors(conn, values["id"])
+            if receipt is not None:
+                receipt.capture(conn, values["id"])
         return True
 
     def upsert_scheduled_task_with_queued_run(
@@ -643,6 +687,7 @@ class _BackgroundDefinitionsMixin:
         expected_uncanceled_run_id: Optional[str] = None,
         expected_schedule_generation: Optional[dict[str, str]] = None,
         expected_terminal_run_id: Optional[str] = None,
+        receipt: DefinitionReceipt | None = None,
     ) -> bool:
         """A guarded task stamp and the outbox row it authorises, ONE transaction.
 
@@ -767,4 +812,10 @@ class _BackgroundDefinitionsMixin:
                     raise ValueError("repeat failure decision requires its command run")
             return True
 
-        return bg._retry_run_update_write(self.engine, write)
+        def write_with_receipt(conn: Connection) -> bool:
+            written = write(conn)
+            if written and receipt is not None:
+                receipt.capture(conn, payload["id"])
+            return written
+
+        return bg._retry_run_update_write(self.engine, write_with_receipt)

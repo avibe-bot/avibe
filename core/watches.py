@@ -49,6 +49,7 @@ from core.runtime_work import (
     RuntimeWorkRegistrationToken,
 )
 from core.scheduled_tasks import TaskExecutionRequest, TaskExecutionStore
+from storage.background_definitions import DefinitionReceipt
 from storage.background import (
     COMMAND_TIMED_OUT_METADATA_KEY,
     DEFINITION_CYCLE_COLUMNS,
@@ -643,6 +644,8 @@ class ManagedWatchStore:
             (watch_activation_unchanged(require_activation),) if require_activation is not None else ()
         )
         with self._mirror_lock:
+            receipt = DefinitionReceipt(watch.id, "watch")
+            baseline, self._resident_rows = self._resident_rows, None
             try:
                 if self._sqlite is None:
                     if queued_run is not None:
@@ -654,6 +657,7 @@ class ManagedWatchStore:
                 elif queued_run is None:
                     landed = self._sqlite.upsert_watch(
                         watch.to_dict(),
+                        receipt=receipt,
                         expect=expect,
                         expected_enabled_agent_id=expected_enabled_agent_id,
                         expected_reference_agent_id=expected_reference_agent_id,
@@ -662,14 +666,28 @@ class ManagedWatchStore:
                 else:
                     landed = self._sqlite.upsert_watch_with_queued_run(
                         watch.to_dict(), expect=expect, run_payload=queued_run, extra_predicates=activation_guard,
+                        receipt=receipt,
                     )
             except Exception:
                 self._reload_after_lost_write(watch.id)
                 raise
-            if landed:
+            if not landed:
+                self._reload_after_lost_write(watch.id)
+            elif not receipt.captured:
                 _publish_snapshot()
             else:
-                self.load()
+                try:
+                    if receipt.row is None:
+                        self._unpublish(watch.id)
+                    else:
+                        item = self._sqlite.resident_definition(receipt.row, self._sqlite._watch_from_row)
+                        watch = ManagedWatch.from_dict(item)
+                        _publish_snapshot()
+                    if not self._reload_required:
+                        self._resident_rows = receipt.patch(baseline)
+                except Exception:
+                    # The outbox may have committed. Repair, never authorize replay.
+                    self._reload_after_lost_write(watch.id)
         if not landed:
             return False
         if bookkeeping:
@@ -2089,7 +2107,7 @@ class ManagedWatchService:
 
     def _write_runtime_state_payload(self, payload: dict[str, Any]) -> None:
         count_watch("snapshot_persist")
-        with self._store_worker_lock:
+        with self._store_worker_lock, track_read_op("watch_snapshot"):
             self.runtime_store.write(payload)
 
     def _write_runtime_state(self) -> None:

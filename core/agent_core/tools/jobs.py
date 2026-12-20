@@ -70,6 +70,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 import psutil
 
+from core.read_attribution import track_read_op
 from core.agent_core.tools import windows_files, windows_job
 from core.agent_core.tools.base import CallInstance, JobStatus
 from core.agent_core.tools.paths import os_reason, read_in_worker, run_to_end
@@ -752,6 +753,7 @@ class LocalJobHost:
             await asyncio.sleep(delay)
             delay = min(delay * 2, 0.1)
 
+    @track_read_op("job_output")
     def output(self, job_id: str, since: int = 0) -> tuple[bytes, int]:
         """At most ``OUTPUT_CHUNK_BYTES`` of raw output after offset ``since``; call again until empty.
 
@@ -1011,7 +1013,7 @@ class LocalJobHost:
                     break
                 if stream.tell() == size:
                     break
-                candidates: list[tuple[int, str, _JobStamp]] = []
+                inspected = []
                 for _ in range(min(max_jobs - examined, _PRUNE_SETTLE_PAGE)):
                     position = stream.tell()
                     if time.monotonic() >= deadline:
@@ -1027,18 +1029,38 @@ class LocalJobHost:
                     try:
                         inspection = self._inspect_prunable(name, cutoff, report, live_candidates=live_candidates)
                         if inspection is not None:
-                            if settled(inspection.meta):
-                                candidates.append((position, name, inspection.stamp))
-                            else:
-                                report.skipped["unsettled"] += 1
+                            inspected.append((position, name, inspection))
                     except (KeyError, FileNotFoundError):
                         report.skipped["vanished"] += 1
                     except (ValueError, NotADirectoryError):
                         report.skipped["invalid"] += 1
                     except OSError:
                         report.skipped["io_error"] += 1
-                # Check Watch ownership *after* durable results, as before, but share the query
-                # for this page instead of scanning Watch definitions separately for each job.
+                # Don't hydrate a result that can't release a watched job. This
+                # early veto does not replace the post-settlement J5 check.
+                protected = (
+                    unsettled_watches([name for _, name, _ in inspected]) if inspected and unsettled_watches else set()
+                )
+                candidates: list[tuple[int, str, _JobStamp]] = []
+                for position, name, inspection in inspected:
+                    if name in protected:
+                        report.skipped["watch_owned"] += 1
+                        continue
+                    if time.monotonic() >= deadline:
+                        stream.seek(position)
+                        stop = "time_cap"
+                        break
+                    try:
+                        if settled(inspection.meta):
+                            candidates.append((position, name, inspection.stamp))
+                        else:
+                            report.skipped["unsettled"] += 1
+                    except (KeyError, FileNotFoundError):
+                        report.skipped["vanished"] += 1
+                    except (ValueError, NotADirectoryError):
+                        report.skipped["invalid"] += 1
+                    except OSError:
+                        report.skipped["io_error"] += 1
                 owned = unsettled_watches([name for _, name, _ in candidates]) if candidates and unsettled_watches else set()
                 for index, (position, name, stamp) in enumerate(candidates):
                     if name in owned:
