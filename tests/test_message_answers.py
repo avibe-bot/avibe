@@ -685,11 +685,23 @@ def test_winner_lookup_excludes_refusal_history_and_legacy_refusals_are_not_save
 
 
 @pytest.mark.parametrize("failure", ["unavailable", "timeout", "lost_ack"])
-def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, monkeypatch, failure):
-    """MESSAGE-DELIVERY-340: uncertain acceptance retains exclusive answer ownership."""
+@pytest.mark.parametrize('free', [False, True])
+def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, monkeypatch, failure, free):
+    """MESSAGE-DELIVERY-340: a reservation fences contenders but is not evidence of admission."""
+    from storage import session_digest, session_envelopes
     from vibe import internal_client
 
     r = answer_route
+    mid = r['question']['id']
+    with r['engine'].begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        session_envelopes.record(conn, session_id=r['session'], message_id=mid,
+                                 envelope={'subject': 'Continue?'}, created_at=r['question']['created_at'])
+
+    def answered_at():
+        with r['engine'].connect() as conn:
+            return conn.exec_driver_sql('SELECT answered_at FROM session_envelopes WHERE message_id=?', (mid,)).scalar_one()
+
     real_dispatch = internal_client.dispatch_async
 
     async def failed(payload):
@@ -700,11 +712,13 @@ def test_dispatch_failure_releases_only_proven_unaccepted_answers(answer_route, 
         raise internal_client.InternalServerTimeout("ack lost")
 
     monkeypatch.setattr(internal_client, "dispatch_async", failed)
-    assert r["post"]().status_code in (502, 504)
+    assert r["post"](free=free).status_code in (502, 504)
+    assert answered_at() is None
     monkeypatch.setattr(internal_client, "dispatch_async", real_dispatch)
-    replay = r["post"]().get_json()["answer"]
+    replay = r["post"](free=free).get_json()["answer"]
     assert replay["outcome"] == "duplicate"
     assert replay["original_outcome"] == ("accepted" if failure == "lost_ack" else None)
+    assert bool(answered_at()) is (failure == 'lost_ack')
     contender = r["post"]("second")
     if failure == "unavailable":
         assert contender.get_json()["answer"]["outcome"] == "accepted"

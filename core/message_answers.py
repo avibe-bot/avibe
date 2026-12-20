@@ -274,14 +274,11 @@ def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str
             delivery_id=delivery_id,
         )
     )
-    if not answer.quick:
-        from storage.envelopes import record_answer
-
-        record_answer(conn, session_id, answer.request_id)
 
 
 def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> tuple[dict[str, Any], bool]:
     from storage.delivery_states import policy_for
+    from storage.envelopes import record_answer
 
     saved = conn.execute(select(operations.c.receipt_json).where(_key(session_id, principal, answer))).scalar_one()
     if saved is not None:
@@ -310,6 +307,8 @@ def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_
             )
         )
     )
+    # Reservation alone is not evidence. Lost acknowledgements take this same path on replay.
+    record_answer(conn, session_id, answer.request_id)
     return receipt, True
 
 
