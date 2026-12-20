@@ -1,6 +1,7 @@
 """Open envelopes are explicit state, not an inference from conversation history."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import cache
 import json
@@ -51,9 +52,12 @@ def _resolvers(conn, context, mask):
     return chat, lane
 
 
-def lanes_for_sessions(conn: Connection, session_ids: Iterable[str], *, context: AuthorizationContext) -> dict:
+def lanes_for_sessions(conn: Connection, session_ids: Iterable[str], *, context: AuthorizationContext,
+                       _snapshot=None) -> dict:
     context = require_instance_role(context, 'member')
-    with context_visibility.scope(conn) as mask:
+    # Reuse the caller's visibility scope rather than replacing SQLite's
+    # membership functions in the middle of an envelope read.
+    with (_snapshot or context_visibility.scope(conn)) as mask:
         if not session_digest.enabled(conn):
             return {}
         chat, lane = _resolvers(conn, context, mask)
@@ -97,10 +101,8 @@ def is_open(conn: Connection, sid: str, mid: str) -> bool:
     ).first())
 
 
-def _rows(conn, mask, resolvers, limit, sid=None):
+def _rows(conn, mask, chat, limit, sid=None):
     from core.message_answers import revision
-
-    chat, lane = resolvers
     where, args = ('', ()) if sid is None else ('AND session_id=?', (sid,))
     # Limit physical open candidates too, even if a caller cannot read any of them.
     window = 2048 if sid is None else 256
@@ -131,7 +133,7 @@ def _rows(conn, mask, resolvers, limit, sid=None):
         if not all(isinstance(label, str) for label in options):
             options = []
         rows.append(dict(
-            message_id=mid, session_id=sid, session_title=session.title, **lane(sid),
+            message_id=mid, session_id=sid, session_title=session.title,
             subject=q.subject, expects=q.expects, when=q.when_, created_at=q.created_at,
             answered_at=_answered_at(conn, mask, sid, mid), revision=revision(options),
             buttons=[label[:80] for label in options[:8]],
@@ -141,22 +143,33 @@ def _rows(conn, mask, resolvers, limit, sid=None):
 
 
 def open_rows(conn: Connection, context: AuthorizationContext, limit: int = _LIMIT) -> dict:
-    context = require_instance_role(context, 'member')
-    with context_visibility.scope(conn) as mask:
-        if not session_digest.enabled(conn):
-            return {'enabled': False, 'rows': []}
-        rows, truncated = _rows(conn, mask, _resolvers(conn, context, mask), max(0, min(limit, _LIMIT)))
-        return {'enabled': True, 'rows': rows, 'truncated': truncated}
+    return open_for_sessions(conn, None, context=context, limit=limit)
 
 
-def open_for_sessions(conn: Connection, session_ids: Iterable[str], *, context: AuthorizationContext | None = None) -> dict:
-    """Internal callers may use invocation authority. HTTP callers must pass the reader."""
+def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, context: AuthorizationContext | None = None,
+                      limit: int = _LIMIT) -> dict:
+    """Named Sessions get independent pages; None selects one global inbox page.
+
+    Keep both on the same visibility snapshot through lane projection. HTTP callers
+    must pass the reader; internal readers may use invocation authority.
+    """
     context = require_instance_role(context, 'member')
+    limit = max(0, min(limit, _LIMIT))
     with context_visibility.scope(conn) as mask:
         if not session_digest.enabled(conn):
-            return {}
-        resolvers = _resolvers(conn, context, mask)
-        return {sid: _rows(conn, mask, resolvers, _LIMIT, sid)[0] for sid in dict.fromkeys(session_ids) if sid}
+            return {'enabled': False, 'rows': []} if session_ids is None else {}
+        chat, _ = _resolvers(conn, context, mask)
+        ids = [None] if session_ids is None else dict.fromkeys(sid for sid in session_ids if sid)
+        pages = {sid: _rows(conn, mask, chat, limit, sid) for sid in ids}
+        represented = {row['session_id'] for rows, _ in pages.values() for row in rows}
+        lanes = lanes_for_sessions(conn, represented, context=context, _snapshot=nullcontext(mask))
+        for rows, _ in pages.values():
+            for row in rows:
+                row.update(lanes[row['session_id']])
+        if session_ids is None:
+            rows, truncated = pages[None]
+            return {'enabled': True, 'rows': rows, 'truncated': truncated}
+        return {sid: rows for sid, (rows, _) in pages.items()}
 
 
 def change(conn: Connection, context: AuthorizationContext, mid: str, *, reopen: bool, check_target) -> str:
