@@ -24,12 +24,18 @@ def test_day_window_seeks_every_history_source_before_sorting(state_db):
         for i in range(100):
             _response(conn, str(i), '2026-01-01T00:00:00Z', cache=None, usage=None, context_seq=i + 1)
         conn.create_function('cache_observation', 8, lambda *args: '{}')
-        for sql, sources in [(cache_window_sql(DAY, END), 3), (freshness_sql(DAY, END, None), 1)]:
+        for sql, sources, message_index in [
+            (cache_window_sql(DAY, END), 3, 'ix_messages_author_created'),
+            (cache_window_sql(DAY, END, session_id='ses-cache'), 3, 'ix_messages_session_created_id (session_id=?'),
+            (freshness_sql(DAY, END, None), 1, None),
+        ]:
             plan = [row[3] for row in conn.execute('EXPLAIN QUERY PLAN ' + sql)]
             reads = [p for p in plan if 'ix_messages_' in p or 'ix_agent_events_' in p]
             assert len(reads) == sources, plan
             assert all(p.startswith('SEARCH ') and 'created_at>? AND created_at<?' in p for p in reads), plan
             assert not any(p.startswith(('SCAN main.messages', 'SCAN m ', 'SCAN e ', 'SCAN main.agent_events')) for p in plan), plan
+            if message_index:
+                assert any(message_index in p for p in reads), plan
 
 
 def test_creation_window_compares_across_edge_and_marks_unseen_legacy_baseline(state_db, capsys):

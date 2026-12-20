@@ -4470,10 +4470,9 @@ def _assert_live_reads_seek_agent_runs_indexes(db_path: Path, *, route: str) -> 
 def _head_shaped_unversioned_db(tmp_path: Path, name: str = "vibe.sqlite") -> Path:
     """A models-born database: head tables and columns, no ``alembic_version``.
 
-    This is the shape ``metadata.create_all`` produces, which is what every
-    ``background_tables_ready`` consumer accepts as ready — and it lacks all three
-    ``agent_runs`` expression indexes, because ``storage/models.py`` cannot express
-    them.
+    ``background_tables_ready`` accepts the tables and columns alone. Remove
+    all three managed performance indexes, including the plain streak key that
+    ``metadata.create_all`` now supplies, to exercise the full repair path.
     """
 
     db_path = tmp_path / name
@@ -4617,6 +4616,12 @@ def test_head_schema_repair_installs_agent_runs_expression_indexes(tmp_path: Pat
             name: _index_sql(conn, name)
             for name in (settled_index, owed_notice_index, streak_index)
         }
+        # Check before 0126 can hide an obsolete CREATE INDEX in the repair path.
+        assert not conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN "
+            "('ix_agent_runs_definition_created', 'ix_agent_runs_session_status', 'ix_agent_runs_source_actor', "
+            "'ix_agent_runs_sender_status', 'ix_run_definitions_session')"
+        ).fetchall()
     # Byte-equal to the full replay, because the repair path executes the migrations'
     # own DDL rather than a copy of it. The owed-notice index in particular must be the
     # 0041 shape — the 0040 survivor seeded above has to be gone.

@@ -96,6 +96,30 @@ def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
         'op.create_table("extra")',
         'op.execute("UPDATE items SET value = NULL")',
         'op.drop_table("items")',
+        'op.drop_index("ix_unknown", table_name="agent_runs", if_exists=True)',
+        'op.drop_index("ix_messages_session_created", table_name="messages", if_exists=True)',
+        'op.drop_index("uq_agent_runs_delivery", table_name="agent_runs", if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_created", table_name="agent_runs", if_exists=True)',
+        'op.drop_index("ix_run_definitions_type_enabled", table_name="run_definitions", if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", table_name="run_definitions", if_exists=True)',
+        'op.drop_index("ix_background_tasks_session", table_name="agent_runs", if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", table_name="agent_runs")',
+        'op.drop_index("ix_agent_runs_session_status", table_name="agent_runs", if_exists=False)',
+        'op.drop_index("ix_agent_runs_session_status", table_name="agent_runs", if_exists=1)',
+        'op.drop_index("ix_agent_runs_session_status", table_name="agent_runs", if_exists=None)',
+        'op.drop_index("ix_agent_runs_session_status", table_name="agent_runs", if_exists=True, schema="main")',
+        'op.drop_index("ix_agent_runs_session_status", "agent_runs", if_exists=True, postgresql_concurrently=True)',
+        'op.drop_index("ix_agent_runs_session_status", "agent_runs", if_exists=True, _reverse=None)',
+        'op.drop_index("ix_agent_runs_session_status", "agent_runs", if_exists=True, **{})',
+        'op.drop_index("ix_agent_runs_session_status", "agent_runs", if_exists=False, if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", "agent_runs", table_name="agent_runs", if_exists=True)',
+        'op.drop_index("ix_agent_runs_" + "session_status", "agent_runs", if_exists=True)',
+        'op.drop_index(index_name, "agent_runs", if_exists=True)',
+        'op.drop_index(sa.text("ix_agent_runs_session_status"), "agent_runs", if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", table_name=owner, if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", "agent_runs", if_exists=not False)',
+        'if True:\n    op.drop_index("ix_agent_runs_session_status", "agent_runs", if_exists=True)',
         'op.rename_table("items", "new_items")',
         'op.alter_column("items", "value", nullable=False)',
         "helper()",
@@ -111,6 +135,12 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
     assert decision.declared == "additive"
     assert decision.permitted == "breaking"
     assert decision.reason
+
+
+def test_redundant_background_index_drops_are_mechanically_additive():
+    versions = Path(__file__).resolve().parents[1] / "storage/alembic/versions"
+    decision = classify_migration(versions / "20261220_0126_drop_redundant_background_indexes.py")
+    assert decision.permitted == "additive", decision.reason
 
 
 def test_job_watch_owner_only_allows_the_frozen_index():

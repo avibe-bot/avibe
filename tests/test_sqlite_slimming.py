@@ -723,7 +723,7 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
     engine, db_path = slim_db
     _set_legacy_auto_vacuum_none(engine)
     with engine.begin() as conn:
-        # Simulate historical DB with the 3 orphan legacy indexes on agent_runs.
+        # Rename orphans can survive on both tables in a pre-0126 home.
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_background_runs_session_created ON agent_runs (session_id, created_at)"
         )
@@ -733,6 +733,11 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
         conn.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS ix_background_runs_status ON agent_runs (status)"
         )
+        conn.exec_driver_sql(
+            "CREATE INDEX ix_background_tasks_type_enabled ON run_definitions (definition_type, enabled)"
+        )
+        conn.exec_driver_sql("CREATE INDEX ix_background_tasks_session ON run_definitions (session_id)")
+        conn.exec_driver_sql("CREATE INDEX ix_background_tasks_updated ON run_definitions (updated_at)")
         _insert_session(conn, "ses_big", status="archived", last_active_at=_NOW)
         for i in range(60):
             _insert_message(
@@ -750,7 +755,11 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
 
     plan = sqlite_slimming.plan_slim(engine, now=_NOW)
     assert plan["auto_vacuum"] == 0
-    assert sorted(plan["orphan_legacy_indexes"]) == sorted(sqlite_slimming.ORPHAN_LEGACY_INDEXES)
+    expected = [
+        "ix_background_runs_session_created", "ix_background_runs_status", "ix_background_runs_task_created",
+        "ix_background_tasks_session", "ix_background_tasks_type_enabled", "ix_background_tasks_updated",
+    ]
+    assert plan["orphan_legacy_indexes"] == expected
 
     res = sqlite_slimming.run_slim(
         engine,
@@ -765,7 +774,7 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
     assert comp["auto_vacuum_before"] == 0
     assert comp["auto_vacuum_after"] == 2
     assert comp["auto_vacuum_mode"] == "INCREMENTAL"
-    assert sorted(comp["dropped_indexes"]) == sorted(sqlite_slimming.ORPHAN_LEGACY_INDEXES)
+    assert comp["dropped_indexes"] == expected
     assert comp["reclaimed_bytes"] > 0
     assert db_path.stat().st_size < size_before_compact
 
@@ -774,9 +783,7 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
             row[0]
             for row in conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
         }
-        # All 3 orphan legacy indexes gone, while ix_messages_session_created MUST remain!
-        for orphan in sqlite_slimming.ORPHAN_LEGACY_INDEXES:
-            assert orphan not in indexes
+        assert indexes.isdisjoint(expected)
         assert "ix_messages_session_created" in indexes
         assert int(conn.exec_driver_sql("PRAGMA auto_vacuum").scalar() or 0) == 2
 
@@ -804,6 +811,29 @@ def test_offline_compact_drops_only_orphan_indexes_enables_incremental_and_shrin
     assert ret["deleted_rows"] == 80
     assert ret["incremental_reclaimed_pages"] > 0
     assert db_path.stat().st_size < size_after_growth
+
+
+def test_orphan_cleanup_checks_each_owner_and_estimates_its_own_rows(slim_db) -> None:
+    engine, _ = slim_db
+    with engine.begin() as conn:
+        # Simulate two right names on the wrong tables, and a modern pre-0126 index.
+        conn.exec_driver_sql("CREATE INDEX ix_background_tasks_session ON agent_runs (session_id)")
+        conn.exec_driver_sql("CREATE INDEX ix_background_runs_status ON run_definitions (enabled)")
+        conn.exec_driver_sql("CREATE INDEX ix_run_definitions_session ON run_definitions (session_id)")
+        conn.exec_driver_sql("CREATE INDEX ix_background_tasks_updated ON run_definitions (updated_at)")
+        conn.exec_driver_sql(
+            "INSERT INTO run_definitions (rowid, id, definition_type, enabled, created_at, updated_at, metadata_json) "
+            "VALUES (1, 'a', 'watch', 1, '1', '1', '{}'), (10000, 'b', 'watch', 1, '2', '2', '{}')"
+        )
+    plan = sqlite_slimming.plan_slim(engine, now=_NOW)
+    assert plan["orphan_legacy_indexes"] == ["ix_background_tasks_updated"]
+    assert plan["legacy_indexes_bytes"] > 65536  # Not the one-page minimum for empty agent_runs.
+    result = sqlite_slimming.run_slim(engine, compact=True, free_space_margin_bytes=0, now=_NOW)
+    assert result["compaction"]["dropped_indexes"] == ["ix_background_tasks_updated"]
+    with engine.connect() as conn:
+        assert {"ix_background_tasks_session", "ix_background_runs_status", "ix_run_definitions_session"} <= (
+            sqlite_slimming._existing_indexes(conn)
+        )
 
 
 def test_retention_maybe_compact_also_upgrades_auto_vacuum_to_incremental(slim_db) -> None:

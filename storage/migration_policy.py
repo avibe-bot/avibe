@@ -24,6 +24,7 @@ from storage.job_watch_index import (
     UNRELEASED_JOB_WATCH_INDEX,
     UNRELEASED_JOB_WATCH_PREDICATE,
 )
+from storage.redundant_background_indexes import REDUNDANT_BACKGROUND_INDEXES
 
 CompatibilityClass = Literal["additive", "breaking"]
 _CLASS_FIELD = "MIGRATION_COMPATIBILITY"
@@ -64,6 +65,7 @@ _METADATA_FIELDS = {
 }
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
+    "drop_index": {"table_name", "schema", "if_exists"},
     "create_table": {"schema", "if_not_exists"},
     "add_column": {"schema"},
     "execute": set(),
@@ -308,6 +310,11 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             {keyword.arg for keyword in call.keywords}
         ) != len(call.keywords):
             raise UnprovenMigration("unclassified operation option/expression")
+        if fn.attr == "drop_index" and (
+            any(not isinstance(arg, ast.Constant) for arg in call.args)
+            or any(not isinstance(keyword.value, ast.Constant) for keyword in call.keywords)
+        ):
+            raise UnprovenMigration("drop_index requires literal arguments")
         # Only 0123 may embed a constructor in the index key list.
         # Decode its three keys; _operation_safe checks the entire operation.
         if (
@@ -332,6 +339,10 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             operation = ops.ExecuteSQLOp(args[0])
         elif fn.attr == "create_index":
             operation = ops.CreateIndexOp(*args, **kwargs)
+        elif fn.attr == "drop_index":
+            if type(kwargs.get("if_exists")) is not bool:
+                raise UnprovenMigration("if_exists must be a literal boolean")
+            operation = ops.DropIndexOp(*args, **kwargs)
         elif fn.attr == "add_column":
             operation = ops.AddColumnOp(*args, **kwargs)
             if guard is not None:
@@ -451,6 +462,15 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         return True
     if operation.schema is not None or type(operation.table_name) is not str or not operation.table_name:
         return False
+    if isinstance(operation, ops.DropIndexOp):
+        # SQLite drops by name alone. Require the exact 0126 owner as well;
+        # neither arbitrary non-unique drops nor other dialect options are safe.
+        return (
+            type(operation.index_name) is str
+            and operation.if_exists is True
+            and not operation.kw
+            and (operation.table_name, operation.index_name) in REDUNDANT_BACKGROUND_INDEXES
+        )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
         # Only the two frozen, CASE-guarded job Watch shapes are proven safe.
