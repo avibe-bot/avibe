@@ -26,7 +26,7 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
   const whiteboardEnabled = useWhiteboardEnabled();
   const callerEnabled = options.enabled ?? whiteboardEnabled;
-  const api = useApi();
+  const { connectWorkbenchEvents } = useApi();
 
   // `null` = not yet checked, `true` = active, `false` = server reported off (404/403/enabled:false).
   const [serverEnabled, setServerEnabled] = useState<boolean | null>(null);
@@ -104,17 +104,25 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
     void runFetch();
   }, [callerEnabled, runFetch]);
 
-  // Refresh on the same SSE signals as `useAsks` with zero polling loop.
+  // Refresh on SSE lifecycle and status signals (including turn.start / session.status so
+  // working dots update as soon as a Session starts running) with zero polling loop.
+  // Subscribe only while enabled and the server has not explicitly reported off (`false`).
+  const sseActive = callerEnabled && serverEnabled !== false;
   useEffect(() => {
-    if (!callerEnabled) return;
+    if (!sseActive) return;
     const refreshIfNotDisabled = () => {
       if (serverEnabledRef.current !== false) void runFetch();
     };
-    return api.connectWorkbenchEvents({
+    return connectWorkbenchEvents({
       onConnected: refreshIfNotDisabled,
       onInboxSessionUpdated: refreshIfNotDisabled,
+      onTurnStart: refreshIfNotDisabled,
       onTurnEnd: refreshIfNotDisabled,
+      onSessionStatus: refreshIfNotDisabled,
       onSessionActivity: refreshIfNotDisabled,
+      onRunsUpdated: refreshIfNotDisabled,
+      onDefinitionsUpdated: refreshIfNotDisabled,
+      onQueueUpdated: refreshIfNotDisabled,
       onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
         fetchGenerationRef.current += 1;
@@ -125,7 +133,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
         void runFetch();
       },
     });
-  }, [api, callerEnabled, runFetch]);
+  }, [connectWorkbenchEvents, runFetch, sseActive]);
 
   const isEnabled = callerEnabled && serverEnabled === true;
 

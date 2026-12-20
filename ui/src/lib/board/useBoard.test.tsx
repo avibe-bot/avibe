@@ -15,10 +15,12 @@ import { useBoard } from './useBoard';
 
 const mockApiFetch = vi.hoisted(() => vi.fn());
 let eventHandlers: WorkbenchEventHandlers | null = null;
+const mockDisconnect = vi.hoisted(() => vi.fn());
 const mockConnectWorkbenchEvents = vi.hoisted(() =>
   vi.fn((handlers: WorkbenchEventHandlers) => {
     eventHandlers = handlers;
     return () => {
+      mockDisconnect();
       if (eventHandlers === handlers) eventHandlers = null;
     };
   }),
@@ -155,6 +157,7 @@ describe('useBoard', () => {
     eventHandlers = null;
     mockApiFetch.mockReset();
     mockConnectWorkbenchEvents.mockClear();
+    mockDisconnect.mockClear();
   });
 
   afterEach(() => {
@@ -174,24 +177,18 @@ describe('useBoard', () => {
     ['404', jsonResponse({ error: 'not_found' }, 404)],
     ['403', jsonResponse({ error: 'forbidden' }, 403)],
     ['enabled:false', jsonResponse({ enabled: false, bots: [], sessions: [] }, 200)],
-  ])('treats %s from GET /api/board as off and ignores SSE signals', async (_label, response) => {
+  ])('treats %s from GET /api/board as off and disconnects SSE', async (_label, response) => {
     mockApiFetch.mockResolvedValueOnce(response);
 
     const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
-    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mockDisconnect).toHaveBeenCalledTimes(1));
     expect(mockApiFetch).toHaveBeenCalledWith('/api/board', expect.anything());
     expect(result.current.enabled).toBe(false);
-
-    act(() => {
-      eventHandlers?.onInboxSessionUpdated?.({} as never);
-      eventHandlers?.onTurnEnd?.({ session_id: 'ses_1' });
-      eventHandlers?.onSessionActivity?.({} as never);
-      eventHandlers?.onBotsChanged?.({} as never);
-    });
+    expect(eventHandlers).toBeNull();
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('loads data when sessionWhiteboard is true and refreshes on SSE signals', async () => {
+  it('loads data when sessionWhiteboard is true and refreshes when a session starts running or changes state', async () => {
     mockApiFetch
       .mockResolvedValueOnce(
         jsonResponse({
@@ -203,7 +200,7 @@ describe('useBoard', () => {
       .mockResolvedValueOnce(
         jsonResponse({
           enabled: true,
-          bots: [{ handle: 'pm', name: '产品经理', sentence: '刚更新' }],
+          bots: [{ handle: 'pm', name: '产品经理', sentence: '开始跑了' }],
           sessions: [
             {
               session_id: 'ses_go',
@@ -219,6 +216,26 @@ describe('useBoard', () => {
             },
           ],
         }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          enabled: true,
+          bots: [{ handle: 'pm', name: '产品经理', sentence: '刚更新' }],
+          sessions: [
+            {
+              session_id: 'ses_go',
+              title: '搜索改造',
+              lane_bot_handle: 'pm',
+              dispatched_by_title: null,
+              state: 'done',
+              state_source: 'system',
+              state_at: '2026-12-20T12:05:00Z',
+              line: null,
+              waits_on: null,
+              blocked: false,
+            },
+          ],
+        }),
       );
 
     const { result } = renderHook(() => useBoard(), { wrapper: makeWrapper(true) });
@@ -226,11 +243,17 @@ describe('useBoard', () => {
     expect(result.current.bots[0]!.sentence).toBe('在带 2.5');
     expect(result.current.sessions).toHaveLength(0);
 
+    // Scheduled / background turn start or status transition refreshes immediately.
     act(() => {
-      eventHandlers?.onTurnEnd?.({ session_id: 'ses_go' });
+      eventHandlers?.onSessionStatus?.({ session_id: 'ses_go', agent_status: 'running' });
     });
+    await waitFor(() => expect(result.current.sessions[0]?.state).toBe('go'));
+    expect(result.current.bots[0]!.sentence).toBe('开始跑了');
 
-    await waitFor(() => expect(result.current.sessions).toHaveLength(1));
+    act(() => {
+      eventHandlers?.onTurnStart?.({ session_id: 'ses_go' });
+    });
+    await waitFor(() => expect(result.current.sessions[0]?.state).toBe('done'));
     expect(result.current.bots[0]!.sentence).toBe('刚更新');
   });
 

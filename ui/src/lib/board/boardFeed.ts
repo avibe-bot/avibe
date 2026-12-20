@@ -25,7 +25,8 @@ export interface BoardBot {
 export interface BoardSession {
   session_id: string;
   title: string;
-  lane_bot_handle: string;
+  /** Bot handle whose lane this Session belongs to, or null when in no Bot's lane. */
+  lane_bot_handle: string | null;
   dispatched_by_title: string | null;
   state: BoardPhase;
   state_source: BoardStateSource;
@@ -88,7 +89,7 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
   const obj = raw as RawObject;
   const sessionId = optionalString(obj.session_id);
   const laneBotHandle = optionalString(obj.lane_bot_handle);
-  if (!sessionId || !laneBotHandle || !isBoardPhase(obj.state)) return null;
+  if (!sessionId || !isBoardPhase(obj.state)) return null;
 
   return {
     session_id: sessionId,

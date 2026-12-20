@@ -34,7 +34,10 @@ export interface GlanceDotColumn {
 }
 
 export interface GlanceLane {
-  handle: string;
+  /** Stable lane key (Bot handle, or `'other'` for a future non-Bot lane). */
+  id: string;
+  /** Bot handle, or null for a lane with no Bot (reserved for future 其他会话 without reshaping Glance). */
+  handle: string | null;
   name: string;
   sentence: string | null;
   avatar: BotAvatar | null;
@@ -64,6 +67,8 @@ export interface DeriveGlanceInput {
   bots: readonly BoardBot[];
   sessions: readonly BoardSession[];
   asks: readonly EnvelopeRow[];
+  /** False while `/api/inbox/envelopes` has not succeeded yet; prevents showing 「没有事找你」 on unconfirmed data. */
+  asksReady?: boolean;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
 }
@@ -84,6 +89,7 @@ export function deriveGlance({
   bots,
   sessions,
   asks,
+  asksReady = true,
   avatarFor,
   nameFor,
 }: DeriveGlanceInput): GlanceViewModel {
@@ -91,6 +97,7 @@ export function deriveGlance({
   const sessionsByBot = new Map<string, BoardSession[]>();
 
   for (const session of sessions) {
+    if (!session.lane_bot_handle) continue;
     if (session.blocked) warmSessionIds.add(session.session_id);
     const list = sessionsByBot.get(session.lane_bot_handle);
     if (list) list.push(session);
@@ -132,6 +139,7 @@ export function deriveGlance({
     const sentence = bot.sentence?.trim() ? bot.sentence.trim() : null;
 
     return {
+      id: bot.handle,
       handle: bot.handle,
       name: nameFor ? nameFor(bot.handle, bot.name) : bot.name,
       sentence,
@@ -145,8 +153,9 @@ export function deriveGlance({
   });
 
   const openReplyCount = open(asks).length;
-  const allClear = openReplyCount === 0;
-  const visible = bots.length > 0 && (sessions.length > 0 || asks.length > 0);
+  const allClear = asksReady && openReplyCount === 0;
+  const hasLaneSessions = lanes.some((lane) => lane.columns.length > 0);
+  const visible = bots.length > 0 && (hasLaneSessions || asks.length > 0);
 
   return {
     lanes,

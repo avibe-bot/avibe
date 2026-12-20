@@ -50,13 +50,14 @@ function GlanceMountActive({
         bots: board.bots,
         sessions: board.sessions,
         asks: asks.rows,
+        asksReady: asks.enabled,
         avatarFor: (handle) => botForHandle(handle)?.avatar ?? null,
         nameFor: (handle, fallback) => {
           const found = botForHandle(handle);
           return found ? displayName(found) : fallback;
         },
       }),
-    [asks.rows, board.bots, board.sessions, botForHandle, displayName],
+    [asks.enabled, asks.rows, board.bots, board.sessions, botForHandle, displayName],
   );
 
   const handleOpenAsk = useCallback(
@@ -71,21 +72,27 @@ function GlanceMountActive({
   );
 
   const renderTail = useCallback(
-    (lane: GlanceLane, trigger: React.ReactElement) => (
-      <AsksListPopover
-        open={openBotHandle === lane.handle}
-        onOpenChange={(nextOpen) => setOpenBotHandle(nextOpen ? lane.handle : null)}
-        botHandle={lane.handle}
-        enabled
-        asksState={asks}
-        align="end"
-        trigger={trigger}
-      />
-    ),
+    (lane: GlanceLane, trigger: React.ReactElement) => {
+      if (lane.handle === null) return trigger;
+      return (
+        <AsksListPopover
+          open={openBotHandle === lane.handle}
+          onOpenChange={(nextOpen) => setOpenBotHandle(nextOpen ? lane.handle : null)}
+          botHandle={lane.handle}
+          enabled
+          asksState={asks}
+          align="end"
+          trigger={trigger}
+        />
+      );
+    },
     [asks, openBotHandle],
   );
 
-  if (!board.enabled || !viewModel.visible) return null;
+  const keepOpenForList =
+    openBotHandle !== null && board.bots.some((bot) => bot.handle === openBotHandle);
+
+  if (!board.enabled || (!viewModel.visible && !keepOpenForList)) return null;
 
   return (
     <Glance

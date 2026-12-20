@@ -290,6 +290,111 @@ describe('GlanceMount interactive wiring', () => {
       expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_signing?msg=pm_1'),
     );
   });
+
+  it('does not show 没有事找你 while /api/inbox/envelopes has failed or has not confirmed enabled', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [makeSession('ses_go', 'pm', 'go')],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ error: 'unavailable' }, 503);
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <GlanceMount />
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('现场')).toBeTruthy());
+    await waitFor(() =>
+      expect(mockApiFetch.mock.calls.some(([url]) => url === '/api/inbox/envelopes')).toBe(true),
+    );
+    expect(screen.queryByText('没有事找你')).toBeNull();
+  });
+
+  it('keeps the open asks list and its Undo footer mounted when clearing the final ask with zero sessions', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({
+          enabled: true,
+          rows: [
+            makeAsk('pm_only', 'pm', {
+              expects: 'read',
+              subject: '2.5rc1 三个平台都已打包',
+            }),
+          ],
+          truncated: false,
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <GlanceMount />
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('1 条看一眼')).toBeTruthy());
+
+    // Open pm's list and clear the last remaining ask.
+    fireEvent.click(screen.getByText('1 条看一眼'));
+    await waitFor(() => expect(screen.getByText('产品经理 找你')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '清掉' }));
+
+    // The open list stays mounted with the Undo footer so the user can undo the clear.
+    await waitFor(() =>
+      expect(document.querySelector('[data-asks-undo]')?.textContent).toContain(
+        '清掉了「2.5rc1 三个平台都已打包」',
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+    await waitFor(() => expect(screen.getByText('2.5rc1 三个平台都已打包')).toBeTruthy());
+
+    // Clearing again and closing the popover then hides the now-empty summary cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '清掉' }));
+    await waitFor(() =>
+      expect(document.querySelector('[data-asks-undo]')?.textContent).toContain(
+        '清掉了「2.5rc1 三个平台都已打包」',
+      ),
+    );
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(container.querySelector('[data-glance]')).toBeNull());
+  });
 });
 
 describe('InboxPage mount gating', () => {

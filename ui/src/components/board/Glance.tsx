@@ -115,8 +115,8 @@ export interface GlanceProps {
   /** Render working dots still at full opacity (used by static design captures). */
   still?: boolean;
   onOpenAsk?: (ask: GlanceAskItem) => void;
-  /** Fallback click handler for a Bot's tail when `renderTail` is not provided. */
-  onOpenList?: (botHandle: string) => void;
+  /** Fallback click handler for a lane's tail when `renderTail` is not provided. */
+  onOpenList?: (botHandle: string | null) => void;
   /** Bot handle whose 找你 list popover/sheet is currently open (keeps the popover mounted if the tail clears while open). */
   openListBotHandle?: string | null;
   /** Wrap each Bot's tail button (e.g. inside `AsksListPopover` as its trigger). */
@@ -142,13 +142,13 @@ function BotStrip({
   isSheetBottom: boolean;
   keepListMounted: boolean;
   onOpenAsk?: (ask: GlanceAskItem) => void;
-  onOpenList?: (botHandle: string) => void;
+  onOpenList?: (botHandle: string | null) => void;
   renderTail?: (lane: GlanceLane, trigger: React.ReactElement) => React.ReactNode;
 }) {
   const { t } = useTranslation();
   const tailText = formatAskTail(lane.tail, t);
   const below = lane.topAsks.length > 0 || tailText !== null;
-  const face = <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} />;
+  const face = lane.handle !== null ? <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} /> : null;
   const name = (
     <b className={clsx('truncate font-bold tracking-tight text-foreground', phone ? 'text-lg' : 'text-base')}>
       {lane.name}
@@ -160,7 +160,7 @@ function BotStrip({
       <TailButton
         text={tailText}
         phone={phone}
-        botHandle={lane.handle}
+        botHandle={lane.id}
         onClick={renderTail ? undefined : () => onOpenList?.(lane.handle)}
       />
     ) : keepListMounted && renderTail ? (
@@ -169,7 +169,7 @@ function BotStrip({
 
   return (
     <div
-      data-glance-bot={lane.handle}
+      data-glance-bot={lane.id}
       className={clsx(
         isSheetBottom ? BOTTOM_STRIP : STRIP,
         'flex flex-col',
@@ -275,12 +275,12 @@ export function Glance({
 
       {lanes.map((lane, index) => (
         <BotStrip
-          key={lane.handle}
+          key={lane.id}
           lane={lane}
           phone={phone}
           still={still}
           isSheetBottom={!hasHandle && index === lanes.length - 1}
-          keepListMounted={openListBotHandle === lane.handle}
+          keepListMounted={lane.handle !== null && openListBotHandle === lane.handle}
           onOpenAsk={onOpenAsk}
           onOpenList={onOpenList}
           renderTail={renderTail}

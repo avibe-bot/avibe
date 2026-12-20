@@ -178,5 +178,26 @@ describe('deriveGlance', () => {
       asks: [],
     });
     expect(noBots.visible).toBe(false);
+
+    // Unconfirmed asks feed (`asksReady: false`) never claims all-clear even with empty rows.
+    const unconfirmed = deriveGlance({
+      bots: [bot('pm', '产品经理')],
+      sessions: [session('s1', 'pm', 'go')],
+      asks: [],
+      asksReady: false,
+    });
+    expect(unconfirmed.visible).toBe(true);
+    expect(unconfirmed.allClear).toBe(false);
+
+    // Sessions with no Bot lane (`lane_bot_handle: null`) are omitted for now.
+    const orphanOnly = deriveGlance({
+      bots: [bot('pm', '产品经理')],
+      sessions: [
+        { ...session('s_orphan', 'pm', 'go'), lane_bot_handle: null },
+      ],
+      asks: [],
+    });
+    expect(orphanOnly.visible).toBe(false);
+    expect(orphanOnly.lanes[0]!.columns).toEqual([]);
   });
 });
