@@ -13,6 +13,7 @@ import { useBots } from '@/context/BotsContext';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import {
   BoardMorphController,
+  OTHER_SESSIONS_LANE_KEY,
   deriveBoard,
   deriveGlance,
   useAsks,
@@ -241,7 +242,7 @@ export interface LivePageProps {
   onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   openListBotHandle?: string | null;
   renderAsksTrigger?: (
-    botHandle: string,
+    botHandle: string | null,
     trigger: React.ReactElement,
     options?: LiveAsksTriggerOptions,
   ) => React.ReactNode;
@@ -421,21 +422,19 @@ export function LivePage({
   }, [open, phone]);
   const renderGlanceTail = React.useCallback(
     (lane: GlanceLane, trigger: React.ReactElement) =>
-      renderAsksTrigger && lane.handle !== null ? renderAsksTrigger(lane.handle, trigger) : trigger,
+      renderAsksTrigger ? renderAsksTrigger(lane.handle, trigger) : trigger,
     [renderAsksTrigger],
   );
 
   const renderDesktopBoardAsks = React.useCallback(
     (lane: BoardLane, trigger: React.ReactElement) =>
-      renderAsksTrigger && lane.bot !== null ? renderAsksTrigger(lane.bot, trigger) : trigger,
+      renderAsksTrigger ? renderAsksTrigger(lane.bot, trigger) : trigger,
     [renderAsksTrigger],
   );
 
   const renderSheetBoardAsks = React.useCallback(
     (lane: BoardLane, trigger: React.ReactElement) =>
-      renderAsksTrigger && lane.bot !== null
-        ? renderAsksTrigger(lane.bot, trigger, { sheet: true })
-        : trigger,
+      renderAsksTrigger ? renderAsksTrigger(lane.bot, trigger, { sheet: true }) : trigger,
     [renderAsksTrigger],
   );
 
@@ -619,6 +618,7 @@ function LiveBoardMountActive({
   still = false,
   className,
 }: Omit<LiveBoardMountProps, 'enabled'>) {
+  const { t } = useTranslation();
   const isMobile = useIsMobile();
   const phone = phoneOverride ?? isMobile;
   const location = useLocation();
@@ -630,7 +630,7 @@ function LiveBoardMountActive({
   const board = useBoard({ enabled: true });
   const asks = useAsks({ enabled: true });
   const minute = useMinute();
-  const [openBotHandle, setOpenBotHandle] = React.useState<string | null>(null);
+  const [openLaneKey, setOpenLaneKey] = React.useState<string | null>(null);
   const [morphing, setMorphing] = React.useState(false);
   const lastAsksTriggerRef = React.useRef<HTMLButtonElement | null>(null);
   const liveBackCloseRef = React.useRef<(() => void) | null>(null);
@@ -647,6 +647,12 @@ function LiveBoardMountActive({
     [botForHandle, displayName],
   );
 
+  const keepOtherLane =
+    openLaneKey === OTHER_SESSIONS_LANE_KEY &&
+    asks.lastDismissed !== null &&
+    (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === null;
+  const otherName = t('live.asks.others');
+
   const glanceVm = React.useMemo(
     () =>
       deriveGlance({
@@ -656,8 +662,10 @@ function LiveBoardMountActive({
         asksReady: asks.enabled,
         avatarFor,
         nameFor,
+        otherName,
+        keepOtherLane,
       }),
-    [asks.enabled, asks.rows, avatarFor, board.bots, board.sessions, nameFor],
+    [asks.enabled, asks.rows, avatarFor, board.bots, board.sessions, keepOtherLane, nameFor, otherName],
   );
 
   const boardVm = React.useMemo(
@@ -668,12 +676,17 @@ function LiveBoardMountActive({
         asks: asks.rows,
         avatarFor,
         nameFor,
+        otherName,
+        keepOtherLane,
       }),
-    [asks.rows, avatarFor, board.bots, board.sessions, nameFor],
+    [asks.rows, avatarFor, board.bots, board.sessions, keepOtherLane, nameFor, otherName],
   );
 
   const keepOpenForList =
-    openBotHandle !== null && board.bots.some((bot) => bot.handle === openBotHandle);
+    openLaneKey !== null &&
+    (openLaneKey === OTHER_SESSIONS_LANE_KEY
+      ? glanceVm.lanes.some((lane) => lane.id === OTHER_SESSIONS_LANE_KEY)
+      : board.bots.some((bot) => bot.handle === openLaneKey));
   const visible = board.enabled && ((glanceVm.visible && boardVm.visible) || keepOpenForList);
 
   // Never strand the Inbox hidden if the board feed turns off or empties while open.
@@ -685,7 +698,7 @@ function LiveBoardMountActive({
 
   const handleOpenChange = React.useCallback(
     (nextOpen: boolean) => {
-      setOpenBotHandle(null);
+      setOpenLaneKey(null);
       lastAsksTriggerRef.current = null;
       onOpenChange(nextOpen);
     },
@@ -695,7 +708,7 @@ function LiveBoardMountActive({
   const handleOpenList = React.useCallback(
     (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => {
       lastAsksTriggerRef.current = triggerEl ?? null;
-      setOpenBotHandle(botHandle);
+      setOpenLaneKey(botHandle ?? OTHER_SESSIONS_LANE_KEY);
     },
     [],
   );
@@ -706,7 +719,7 @@ function LiveBoardMountActive({
         ? unsavedChanges.authorizeRouteAction()
         : { runNavigation: (go: () => void) => go() };
       if (!authorization) return;
-      setOpenBotHandle(null);
+      setOpenLaneKey(null);
       lastAsksTriggerRef.current = null;
       // Consume the board's extra Inbox history entry when navigating away to a chat so
       // pressing Back from that chat returns directly to closed Inbox with no duplicate entry.
@@ -734,7 +747,7 @@ function LiveBoardMountActive({
     [navigateAuthorized],
   );
 
-  const restoreSheetTriggerFocus = React.useCallback((botHandle: string, event: Event) => {
+  const restoreSheetTriggerFocus = React.useCallback((laneKey: string, event: Event) => {
     event.preventDefault();
     const saved = lastAsksTriggerRef.current;
     lastAsksTriggerRef.current = null;
@@ -745,7 +758,7 @@ function LiveBoardMountActive({
     const boardLayer = document.querySelector<HTMLElement>('[data-live-layer="board"]');
     const fallbackTrigger = Array.from(
       boardLayer?.querySelectorAll<HTMLButtonElement>('[data-board-asks]') ?? [],
-    ).find((el) => el.dataset.boardAsks === botHandle && !el.closest('[inert]'));
+    ).find((el) => el.dataset.boardAsks === laneKey && !el.closest('[inert]'));
     const fallback =
       fallbackTrigger ??
       boardLayer?.querySelector<HTMLElement>('[data-live-handle="open"]') ??
@@ -754,26 +767,27 @@ function LiveBoardMountActive({
   }, []);
 
   const renderAsksTrigger = React.useCallback(
-    (botHandle: string, trigger: React.ReactElement, options?: LiveAsksTriggerOptions) => {
+    (botHandle: string | null, trigger: React.ReactElement, options?: LiveAsksTriggerOptions) => {
+      const laneKey = botHandle ?? OTHER_SESSIONS_LANE_KEY;
       const useSheet = options?.sheet === true;
       return (
         <AsksListPopover
-          open={openBotHandle === botHandle}
-          onOpenChange={(nextOpen) => setOpenBotHandle(nextOpen ? botHandle : null)}
+          open={openLaneKey === laneKey}
+          onOpenChange={(nextOpen) => setOpenLaneKey(nextOpen ? laneKey : null)}
           botHandle={botHandle}
           enabled
           phone={useSheet ? true : undefined}
           asksState={asks}
           align="end"
           onCloseAutoFocus={
-            useSheet ? (event) => restoreSheetTriggerFocus(botHandle, event) : undefined
+            useSheet ? (event) => restoreSheetTriggerFocus(laneKey, event) : undefined
           }
           replaceNavigation={onBoardHistoryEntry}
           trigger={trigger}
         />
       );
     },
-    [asks, openBotHandle, restoreSheetTriggerFocus],
+    [asks, onBoardHistoryEntry, openLaneKey, restoreSheetTriggerFocus],
   );
 
   const handleMountBackClose = React.useCallback(() => {
@@ -805,7 +819,7 @@ function LiveBoardMountActive({
           onOpenAsk={handleOpenAsk}
           onOpenSession={handleOpenSession}
           onOpenList={asks.enabled ? handleOpenList : undefined}
-          openListBotHandle={openBotHandle}
+          openListBotHandle={openLaneKey}
           renderAsksTrigger={asks.enabled ? renderAsksTrigger : undefined}
           manageHistory={false}
           onMorphingChange={setMorphing}

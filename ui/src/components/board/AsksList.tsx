@@ -38,7 +38,8 @@ const isPressingTier = (tier: AskTier): tier is 'blocked' | 'today' =>
   tier === 'blocked' || tier === 'today';
 
 export interface AsksListBot {
-  handle: string;
+  /** Bot handle, or `null` for 「其他会话」 (renders title without a Bot face). */
+  handle: string | null;
   name: string;
   avatar: BotAvatar | null;
 }
@@ -215,7 +216,7 @@ export function AsksList({
       data-asks-list=""
     >
       <header className={clsx('flex shrink-0 items-center gap-2.5 pb-3 pt-4', phone ? 'px-5' : 'px-5.5')}>
-        {bot && <BotFace avatar={bot.avatar} name={bot.name} size={24} />}
+        {bot && bot.handle !== null && <BotFace avatar={bot.avatar} name={bot.name} size={24} />}
         <h2 className="min-w-0 truncate text-base font-bold tracking-tight text-foreground">
           {bot ? t('live.asks.of', { name: bot.name }) : t('live.asks.title')}
         </h2>
@@ -256,7 +257,7 @@ export function AsksList({
                         row={row}
                         tier={tier}
                         who={formatAskAuthor(row, {
-                          scopedBotHandle: bot?.handle ?? null,
+                          scopedBotHandle: bot ? bot.handle : undefined,
                           botNameFor,
                         })}
                         phone={phone}

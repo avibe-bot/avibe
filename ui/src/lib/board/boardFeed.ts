@@ -5,6 +5,12 @@ import { apiFetch } from '@/lib/apiFetch';
 
 export const BOARD_PATH = '/api/board';
 
+/**
+ * Stable collision-free lane key for 「其他会话」 (Sessions in no Bot's lane).
+ * Bot handles must begin with an ASCII letter (`[a-z]`), so `__other__` can never collide with a Bot.
+ */
+export const OTHER_SESSIONS_LANE_KEY = '__other__';
+
 /** The four columns of 现场 in display order: 卡住, 推进中, 等待中, 今天完成. */
 export type BoardPhase = 'stuck' | 'go' | 'wait' | 'done';
 /** Alias aligned with `ui/design/kit/board/marks.tsx`. */

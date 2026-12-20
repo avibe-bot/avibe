@@ -311,13 +311,14 @@ export interface LaneHeadProps {
   compact?: boolean;
   asks?: boolean;
   keepListMounted?: boolean;
-  onOpenList?: (botHandle: string, triggerEl?: HTMLButtonElement | null) => void;
+  onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
 }
 
 /**
- * A Bot's lane head: avatar, name, optional sentence (desktop), and 「N 件找你」
- * opening that Bot's 找你 list.
+ * A lane's head: Bot avatar, name, optional sentence (desktop), and 「N 件找你」
+ * opening that lane's 找你 list. The last lane, 「其他会话」, has no face and no sentence:
+ * on desktop an empty 28 px spacer aligns its name with the Bots' names; compact/phone sits at the left edge.
  */
 export function LaneHead({
   lane,
@@ -327,43 +328,50 @@ export function LaneHead({
   onOpenList,
   renderAsks,
 }: LaneHeadProps) {
-  const botHandle = lane.bot;
+  const { t } = useTranslation();
+  const isBot = lane.bot !== null;
+  const displayName = isBot ? lane.name : lane.name || t('live.asks.others');
   const asksTrigger =
-    asks && botHandle !== null && lane.askCount > 0 ? (
+    asks && lane.askCount > 0 ? (
       <LaneAsksButton
         n={lane.askCount}
-        botHandle={botHandle}
+        botHandle={lane.key}
         onClick={
           renderAsks
             ? undefined
-            : (event) => onOpenList?.(botHandle, event.currentTarget)
+            : (event) => onOpenList?.(lane.bot, event.currentTarget)
         }
       />
-    ) : asks && botHandle !== null && keepListMounted && renderAsks ? (
+    ) : asks && keepListMounted && renderAsks ? (
       <span aria-hidden="true" className="ml-auto block size-0" />
     ) : null;
 
   return (
     <div className={clsx('flex min-w-0 items-center', compact ? 'gap-2' : 'gap-2.75')}>
-      {(lane.bot !== null || lane.avatar !== null) && (
+      {isBot ? (
         <span
           data-live-bot-face={lane.key}
           data-live-m={`face:${lane.key}`}
           data-live-ms=""
           className="inline-flex shrink-0"
         >
-          <BotFace avatar={lane.avatar} name={lane.name} size={compact ? 24 : 28} />
+          <BotFace avatar={lane.avatar} name={displayName} size={compact ? 24 : 28} />
         </span>
-      )}
+      ) : !compact ? (
+        <span aria-hidden="true" className="size-7 shrink-0" />
+      ) : null}
       {compact ? (
         <span className="flex min-w-0 flex-1">
           <b
             data-live-bot-name={lane.key}
             data-live-m={`name:${lane.key}`}
             data-live-ms=""
-            className="truncate text-scope-row font-semibold tracking-tight text-foreground"
+            className={clsx(
+              'truncate text-scope-row font-semibold tracking-tight',
+              isBot ? 'text-foreground' : 'text-muted',
+            )}
           >
-            {lane.name}
+            {displayName}
           </b>
         </span>
       ) : (
@@ -371,9 +379,14 @@ export function LaneHead({
           data-live-bot-name={lane.key}
           data-live-m={`name:${lane.key}`}
           data-live-ms=""
-          className="max-w-48 shrink truncate text-base font-bold tracking-tight text-foreground"
+          className={clsx(
+            'max-w-48 shrink truncate tracking-tight',
+            isBot
+              ? 'text-base font-bold text-foreground'
+              : 'text-scope-lead font-semibold text-muted',
+          )}
         >
-          {lane.name}
+          {displayName}
         </b>
       )}
       {!compact && lane.sentence !== null && (
@@ -403,7 +416,7 @@ export interface BoardProps {
   still?: boolean;
   now?: number;
   onOpenSession?: (sessionId: string) => void;
-  onOpenList?: (botHandle: string, triggerEl?: HTMLButtonElement | null) => void;
+  onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   openListBotHandle?: string | null;
   renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
   className?: string;
@@ -471,11 +484,12 @@ export function Board({
         ))}
       </div>
       {lanes.map((lane) => {
+        const laneName = lane.bot === null ? lane.name || t('live.asks.others') : lane.name;
         const hasSessions = BOARD_PHASES.some((phase) => lane.columns[phase].sessions.length > 0);
         return (
           <section
             key={lane.key}
-            aria-label={lane.name}
+            aria-label={laneName}
             data-live-bot={lane.key}
             data-live-plate={`bot:${lane.key}`}
             data-live-look={LANE_LOOK}
@@ -488,7 +502,7 @@ export function Board({
             <LaneHead
               lane={lane}
               asks={asks}
-              keepListMounted={lane.bot !== null && openListBotHandle === lane.bot}
+              keepListMounted={openListBotHandle !== null && openListBotHandle === lane.key}
               onOpenList={onOpenList}
               renderAsks={renderAsks}
             />
@@ -755,7 +769,7 @@ export interface BoardPhoneProps {
   still?: boolean;
   now?: number;
   onOpenSession?: (sessionId: string) => void;
-  onOpenList?: (botHandle: string, triggerEl?: HTMLButtonElement | null) => void;
+  onOpenList?: (botHandle: string | null, triggerEl?: HTMLButtonElement | null) => void;
   renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
   onCollapse?: () => void;
   className?: string;
@@ -903,11 +917,12 @@ export function BoardPhone({
               </p>
             )}
             {entries.map(({ lane, sessions }) => {
+              const laneName = lane.bot === null ? lane.name || t('live.asks.others') : lane.name;
               const askOnly = sessions.length === 0;
               return (
                 <section
                   key={lane.key}
-                  aria-label={lane.name}
+                  aria-label={laneName}
                   data-live-bot={lane.key}
                   data-live-platehint={`bot:${lane.key}`}
                   data-live-asks-only={askOnly ? 'true' : undefined}
@@ -946,13 +961,11 @@ export function BoardPhone({
 
   const asksSheets =
     asks && renderAsks
-      ? lanes.map((lane) =>
-          lane.bot !== null ? (
-            <React.Fragment key={lane.key}>
-              {renderAsks(lane, <span aria-hidden="true" className="hidden" />)}
-            </React.Fragment>
-          ) : null,
-        )
+      ? lanes.map((lane) => (
+          <React.Fragment key={lane.key}>
+            {renderAsks(lane, <span aria-hidden="true" className="hidden" />)}
+          </React.Fragment>
+        ))
       : null;
 
   if (embedded) {

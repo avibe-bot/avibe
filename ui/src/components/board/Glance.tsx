@@ -203,30 +203,40 @@ function BotStrip({
   renderTail?: (lane: GlanceLane, trigger: React.ReactElement) => React.ReactNode;
 }) {
   const { t } = useTranslation();
+  const isBot = lane.handle !== null;
+  const displayName = isBot ? lane.name : lane.name || t('live.asks.others');
   const tailText = formatAskTail(lane.tail, t);
   const below = lane.topAsks.length > 0 || tailText !== null;
-  const face =
-    lane.handle !== null ? (
-      <span
-        data-live-bot-face={lane.id}
-        data-live-m={`face:${lane.id}`}
-        data-live-ms=""
-        className="inline-flex shrink-0"
-      >
-        <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} />
-      </span>
-    ) : null;
+  // The last lane, 其他会话 (Sessions in no Bot's lane), has no face and no sentence: on desktop an
+  // empty 30 px spacer aligns its name with the Bots' names; on phone the name sits at the left edge.
+  const face = isBot ? (
+    <span
+      data-live-bot-face={lane.id}
+      data-live-m={`face:${lane.id}`}
+      data-live-ms=""
+      className="inline-flex shrink-0"
+    >
+      <BotFace avatar={lane.avatar} name={displayName} size={phone ? 36 : 30} />
+    </span>
+  ) : !phone ? (
+    <span aria-hidden="true" className="size-7.5 shrink-0" />
+  ) : null;
   const name = (
     <b
       data-live-bot-name={lane.id}
       data-live-m={`name:${lane.id}`}
       data-live-ms=""
       className={clsx(
-        'truncate font-bold tracking-tight text-foreground',
-        phone ? 'text-lg' : 'max-w-48 text-base',
+        'truncate tracking-tight',
+        isBot ? 'font-bold text-foreground' : 'font-semibold text-muted',
+        isBot
+          ? phone
+            ? 'text-lg'
+            : 'max-w-48 text-base'
+          : clsx('text-scope-lead', !phone && 'max-w-48'),
       )}
     >
-      {lane.name}
+      {displayName}
     </b>
   );
 
@@ -247,7 +257,7 @@ function BotStrip({
   return (
     <div
       role="group"
-      aria-label={lane.name}
+      aria-label={displayName}
       data-glance-bot={lane.id}
       data-live-bot={lane.id}
       data-live-plate={`bot:${lane.id}`}
@@ -407,7 +417,7 @@ export function Glance({
           phone={phone}
           still={still}
           isSheetBottom={!hasHandle && index === lanes.length - 1}
-          keepListMounted={lane.handle !== null && openListBotHandle === lane.handle}
+          keepListMounted={openListBotHandle !== null && openListBotHandle === lane.id}
           onOpenAsk={onOpenAsk}
           onOpenList={onOpenList}
           renderTail={renderTail}

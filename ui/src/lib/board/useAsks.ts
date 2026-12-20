@@ -21,7 +21,7 @@ import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 export const DEFAULT_REPLY_HOLD_MS = 1000;
 
 export interface UseAsksOptions {
-  /** Scope rows to one Bot's lane; omit for all Bots. */
+  /** Scope rows to one Bot's lane, `null` for 其他会话 (no Bot's lane), or omit (`undefined`) for all asks. */
   botHandle?: string | null;
   /** Overrides `useWhiteboardEnabled()` (which defaults to false: zero network reads, zero SSE subscriptions). */
   enabled?: boolean;
@@ -104,7 +104,7 @@ function parseAlreadyAnswered(value: unknown): { choice: string | null } | null 
 
 export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const whiteboardEnabled = useWhiteboardEnabled();
-  const { botHandle = null, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const { botHandle, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
   const callerEnabled = enabledOverride ?? whiteboardEnabled;
   const api = useApi();
   const { connectWorkbenchEvents, sendSessionMessage } = api;
@@ -703,7 +703,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 
   const scopedLastDismissed = useMemo(() => {
     if (!isEnabled || !lastDismissed) return null;
-    if (!botHandle) return lastDismissed;
+    if (botHandle === undefined) return lastDismissed;
     return (lastDismissed.lane_bot_handle ?? lastDismissed.bot_handle) === botHandle ? lastDismissed : null;
   }, [botHandle, isEnabled, lastDismissed]);
 
@@ -727,15 +727,15 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 }
 
 /**
- * Derive a single-Bot view from a shared all-Bots `UseAsksResult` without issuing a second
- * `/api/inbox/envelopes` request. Preserves held tiers and keeps mutations synchronized between
- * the summary strip and an open `AsksListPopover`.
+ * Derive a single-lane view (one Bot handle, or `null` for 其他会话) from a shared all-asks
+ * `UseAsksResult` without issuing a second `/api/inbox/envelopes` request. Preserves held tiers
+ * and keeps mutations synchronized between the summary strip and an open `AsksListPopover`.
  */
 export function scopeAsksResult(
   asks: UseAsksResult,
   botHandle: string | null | undefined,
 ): UseAsksResult {
-  if (!botHandle) return asks;
+  if (botHandle === undefined) return asks;
   const rows = filterAsksByBot(asks.rows, botHandle);
   const groups: AskGroup[] = [];
   for (const group of asks.groups) {
