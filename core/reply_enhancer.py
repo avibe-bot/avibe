@@ -8,7 +8,10 @@ Extracts special syntaxes from agent reply text:
 2. **File links** – Markdown links whose URL starts with ``file://``
    e.g. ``[screenshot](file:///tmp/shot.png)``
 
-3. **Quick-reply buttons** – A trailing row of ``[button text]`` tokens
+3. **Message envelopes** – one trailing ``<envelope .../>`` declaration whose
+   line is removed from the displayed body and returned as structured metadata.
+
+4. **Quick-reply buttons** – A trailing row of ``[button text]`` tokens
    separated by ``|``. The preferred form starts with a ``---`` separator;
    pipe-separated rows are also accepted without it for compatibility.
    e.g. ``---\\n[👌好的] | [✅提交PR] | [先review一下]``
@@ -20,6 +23,7 @@ import logging
 import ntpath
 import os
 import re
+import unicodedata
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -389,11 +393,12 @@ class SecretRequest:
 class EnhancedReply:
     """Result of processing an agent reply through the enhancer."""
 
-    text: str  # Cleaned message text (file links & button block removed)
-    visible_text: str = ""  # Source text after silent controls are removed
+    text: str  # Cleaned message text (envelopes, file links & button block removed)
+    visible_text: str = ""  # Source text after silent controls and envelopes are removed
     files: List[FileLink] = field(default_factory=list)
     buttons: List[QuickReplyButton] = field(default_factory=list)
     secret_requests: List[SecretRequest] = field(default_factory=list)
+    envelope: Optional[dict[str, str]] = None
 
 
 @dataclass(frozen=True)
@@ -588,6 +593,14 @@ _RAW_HTML_CLOSE_TAG_RE = re.compile(
 # request — code spans are masked first.
 _SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 
+# A message envelope is deliberately line-oriented. Matching is first done against
+# the Markdown mask, so examples in fenced or inline code cannot become metadata.
+_ENVELOPE_LINE_RE = re.compile(r"^[ \t]*<envelope\b[^\r\n]*$", re.MULTILINE)
+_ENVELOPE_SYNTAX_RE = re.compile(
+    r'^[ \t]*<envelope\b(?P<attrs>(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"]*")*)[ \t]*/>[ \t]*$'
+)
+_ENVELOPE_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"')
+
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -603,7 +616,7 @@ def process_reply(
 ) -> EnhancedReply:
     """Parse *text* and return an ``EnhancedReply``.
 
-    The returned ``.text`` has file-link markup converted to plain labels and
+    The returned ``.text`` has envelope/file-link markup converted or removed and
     the trailing button block stripped when quick replies are enabled.
 
     When *keep_file_links* is True the ``file://`` markdown is left intact in the
@@ -616,6 +629,7 @@ def process_reply(
     explicit ``---`` button blocks retain their existing behavior.
     """
     text, markdown_mask = _strip_silent_blocks_with_mask(text)
+    envelope, text, markdown_mask = _extract_envelope(text, markdown_mask)
     visible_text = text
     secret_requests = _extract_secret_requests(text, markdown_mask)
     files = _extract_file_links(text, markdown_mask)
@@ -639,7 +653,73 @@ def process_reply(
         files=files,
         buttons=buttons,
         secret_requests=secret_requests,
+        envelope=envelope,
     )
+
+
+def _extract_envelope(
+    text: str, markdown_mask: str
+) -> tuple[dict[str, str] | None, str, str]:
+    """Extract one eligible message envelope and remove only its source line.
+
+    A second well-formed line deliberately disables extraction for the whole
+    message. Malformed lines remain ordinary message text so an author can see
+    and correct them. Eligibility is limited to the final body line, optionally
+    immediately before a trailing quick-reply block, or immediately after it.
+    """
+    candidates: list[tuple[int, int, dict[str, str]]] = []
+    for masked_match in _ENVELOPE_LINE_RE.finditer(markdown_mask):
+        start, end = masked_match.span()
+        source_line = text[start:end]
+        syntax_match = _ENVELOPE_SYNTAX_RE.fullmatch(source_line)
+        if syntax_match is None:
+            continue
+        attrs: dict[str, str] = {}
+        duplicate = False
+        for name, value in _ENVELOPE_ATTR_RE.findall(syntax_match.group("attrs")):
+            if name in attrs:
+                duplicate = True
+                break
+            attrs[name] = value
+        subject = _clean_envelope_value(attrs.get("subject", ""))
+        if duplicate or not subject:
+            continue
+        cleaned: dict[str, str] = {
+            "subject": subject[:120],
+            "expects": attrs.get("expects", "reply")
+            if attrs.get("expects") in {"reply", "read", "none"}
+            else "reply",
+            "when": attrs.get("when", "whenever")
+            if attrs.get("when") in {"blocked", "today", "whenever"}
+            else "whenever",
+        }
+        if "replaces" in attrs:
+            replaces = _clean_envelope_value(attrs["replaces"])
+            if replaces:
+                cleaned["replaces"] = replaces[:120]
+        candidates.append((start, end, cleaned))
+
+    if len(candidates) != 1:
+        return None, text, markdown_mask
+    start, end, envelope = candidates[0]
+    suffix = text[end:]
+    if suffix.strip():
+        # Normalize blank lines after the candidate before checking the ordinary
+        # trailing button grammar. This keeps both ``body + envelope + ---`` and
+        # ``body + --- + buttons + envelope`` valid without broadening placement.
+        normalized_suffix = re.sub(r"^(?:[ \t]*\r?\n)+", "\n", suffix)
+        if (
+            _BUTTON_BLOCK_RE.fullmatch(normalized_suffix) is None
+            and _UNSEPARATED_BUTTON_ROW_RE.fullmatch(normalized_suffix) is None
+        ):
+            return None, text, markdown_mask
+    return envelope, text[:start] + text[end:], markdown_mask[:start] + markdown_mask[end:]
+
+
+def _clean_envelope_value(value: str) -> str:
+    """Remove controls and collapse whitespace in an envelope attribute."""
+    without_controls = "".join(char for char in value if not unicodedata.category(char).startswith("C"))
+    return " ".join(without_controls.split())
 
 
 def strip_file_links(text: str) -> str:

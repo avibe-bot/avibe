@@ -46,7 +46,7 @@ from core.run_settlement import NON_COMPLETING_TURN_SETTLEMENTS
 from core.services import sessions as workbench_sessions_service
 from modules.im.base import MessageContext
 from core.tool_activity import SOURCE_KEY, linked_step
-from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, tool_activity_service
+from storage import agent_events_service, assistant_history, message_deliveries, messages_service, settings_service, session_envelopes as envelope_store, tool_activity_service
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import get_cached_sqlite_engine, retry_sqlite_write
 from storage.workbench_sessions_service import needs_session_agent_activity_touch
@@ -566,6 +566,7 @@ def persist_agent_message(
     text: str,
     *,
     quick_replies: Optional[list[str]] = None,
+    envelope: Optional[dict[str, str]] = None,
     result_footer: Optional[str] = None,
     citations: Optional[CitationBundle] = None,
     metadata: Optional[dict[str, Any]] = None,
@@ -586,6 +587,7 @@ def persist_agent_message(
         _persist_agent_message_attempt, _snapshot_context(context), canonical_type, text,
         **deepcopy(dict(
             quick_replies=quick_replies, result_footer=result_footer, citations=citations,
+            envelope=envelope,
             metadata=metadata, native_message_id=native_message_id, existing_row_id=existing_row_id,
             hosted=hosted, turn_reply=turn_reply, presentation=presentation,
         )),
@@ -609,6 +611,7 @@ def _persist_agent_message_attempt(
     text: str,
     *,
     quick_replies: Optional[list[str]] = None,
+    envelope: Optional[dict[str, str]] = None,
     result_footer: Optional[str] = None,
     citations: Optional[CitationBundle] = None,
     metadata: Optional[dict[str, Any]] = None,
@@ -834,6 +837,8 @@ def _persist_agent_message_attempt(
                 # render their own native buttons from the same parse).
                 if quick_replies:
                     content = {**(content or {}), "quick_replies": list(quick_replies)}
+                if envelope:
+                    content = {**(content or {}), "envelope": dict(envelope)}
                 # Keep the generated duration/token summary as structured content.
                 # IM delivery may still fold it into ``text``, while the Web
                 # transcript can render it beside the timestamp without guessing.
@@ -916,6 +921,14 @@ def _persist_agent_message_attempt(
                         metadata=metadata,
                         include_local_error_detail=True,
                     )
+                if envelope and appended_row is not None:
+                    envelope_store.record(
+                        conn,
+                        message_id=str(appended_row["id"]),
+                        session_id=row_session_id,
+                        envelope=envelope,
+                        created_at=str(appended_row["created_at"]),
+                    )
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
@@ -993,7 +1006,7 @@ def _persist_agent_message_attempt(
 
 # Display keys ``persist_agent_message`` owns in ``content_json``; ``model`` (the
 # transcript payload of a committed row) is never among them.
-_DISPLAY_CONTENT_KEYS = ("text", "kind", "quick_replies", "result_footer", "citations")
+_DISPLAY_CONTENT_KEYS = ("text", "kind", "quick_replies", "envelope", "result_footer", "citations")
 _FINAL_ROW_TYPES = ("result", "error")
 
 

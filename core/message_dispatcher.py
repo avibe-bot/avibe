@@ -3648,6 +3648,7 @@ class ConsolidatedMessageDispatcher:
                                 )
                             ]
                             or None,
+                            envelope=background_enhanced.envelope,
                             result_footer=result_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -3661,6 +3662,7 @@ class ConsolidatedMessageDispatcher:
                             target_context,
                             communication_type,
                             recorded_text,
+                            envelope=enhanced.envelope if enhanced else None,
                             result_footer=result_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -4099,6 +4101,7 @@ class ConsolidatedMessageDispatcher:
                                 for b in _written_buttons(avibe_enhanced.buttons, citations)
                             ]
                             or None,
+                            envelope=avibe_enhanced.envelope,
                             result_footer=folded_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -4112,6 +4115,7 @@ class ConsolidatedMessageDispatcher:
                             target_context,
                             communication_type,
                             persisted_result_text,
+                            envelope=enhanced.envelope if enhanced else None,
                             result_footer=folded_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -4354,6 +4358,7 @@ class ConsolidatedMessageDispatcher:
                 target_context,
                 "interim",
                 narration.text,
+                envelope=narration.envelope,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
                 presentation=decision,
