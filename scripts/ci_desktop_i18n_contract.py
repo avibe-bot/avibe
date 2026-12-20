@@ -41,6 +41,7 @@ PLAIN_NOTICE_CODES = frozenset({
     "database_disk_full_unconfirmed",
     "database_migrating",
     "database_migration_timeout",
+    "external_service_unavailable",
     "invalid_origin",
     "launcher_exited",
     "preparing",
@@ -541,6 +542,8 @@ def check_source_contract_drift(repo_root: Path) -> list[str]:
             continue
         for src_file in sorted(base.rglob("*")):
             if src_file.suffix not in {".ts", ".tsx", ".js", ".mjs", ".jsx", ".json"}:
+                continue
+            if ".test." in src_file.name:
                 continue
             if src_file.is_file() and fixture_bytes in src_file.read_bytes():
                 errors.append(

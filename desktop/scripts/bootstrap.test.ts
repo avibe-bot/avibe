@@ -88,3 +88,35 @@ test('insufficient_disk_space projects rounded GB, nothing_changed clause, and m
   assert.equal(legacy.hint, null)
   assert.equal(legacy.origin, origin)
 })
+
+test('external_service_unavailable renders the CLI-installed message in zh and en with Retry kept', async () => {
+  const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
+  const origin = 'http://127.0.0.1:5123'
+  const status = {
+    phase: 'failed' as const,
+    origin,
+    attempt: 3,
+    notice: { code: 'external_service_unavailable' },
+    retryable: true,
+  }
+
+  const zhView = projectBootstrapCard(status, zh)
+  assert.equal(zhView.message, locked.get('bootstrap.external_service_unavailable.zh'))
+  assert.equal(zhView.showRetry, true)
+  assert.equal(zhView.origin, origin)
+  assert.equal(zhView.documentTitle, zh.notRunningTitle)
+
+  const enView = projectBootstrapCard(status, en)
+  assert.equal(enView.message, locked.get('bootstrap.external_service_unavailable.en'))
+  assert.equal(enView.showRetry, true)
+  assert.equal(enView.origin, origin)
+  assert.equal(enView.documentTitle, en.notRunningTitle)
+
+  const waiting = projectBootstrapCard(
+    { phase: 'probing', origin, attempt: 2, notice: { code: 'probing', external_reconnect: true }, retryable: false },
+    zh,
+    { slow: true },
+  )
+  assert.equal(waiting.showHint, false)
+  assert.equal(waiting.hint, null)
+})

@@ -50,6 +50,10 @@ pub enum BootstrapNoticeCode {
     RuntimeStopFailed,
     LauncherExited,
     ReadyTimeout,
+    /// An adopted externally managed Runtime did not return within the wait
+    /// budget; Desktop will not start its own Runtime and keeps watching for
+    /// it to come back.
+    ExternalServiceUnavailable,
     /// The wait reached its ceiling while the service was still updating its
     /// database.
     DatabaseMigrationTimeout,
@@ -85,6 +89,8 @@ pub struct BootstrapNotice {
     pub need_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nothing_changed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_reconnect: Option<bool>,
 }
 
 impl BootstrapNotice {
@@ -97,6 +103,7 @@ impl BootstrapNotice {
             path: None,
             need_bytes: None,
             nothing_changed: None,
+            external_reconnect: None,
         }
     }
 
@@ -109,6 +116,7 @@ impl BootstrapNotice {
             path: None,
             need_bytes: None,
             nothing_changed: None,
+            external_reconnect: None,
         }
     }
 
@@ -121,6 +129,7 @@ impl BootstrapNotice {
             path: None,
             need_bytes: None,
             nothing_changed: None,
+            external_reconnect: None,
         }
     }
 
@@ -133,6 +142,7 @@ impl BootstrapNotice {
             path: Some(path),
             need_bytes: None,
             nothing_changed: None,
+            external_reconnect: None,
         }
     }
 }
@@ -169,6 +179,18 @@ impl BootstrapStatus {
         }
     }
 
+    /// Runtime preparation for an in-session reconnect to an adopted external
+    /// Runtime, suppressing the "Still starting…" slow-start hint.
+    pub fn preparing_external_reconnect() -> Self {
+        Self {
+            notice: BootstrapNotice {
+                external_reconnect: Some(true),
+                ..BootstrapNotice::new(BootstrapNoticeCode::Preparing)
+            },
+            ..Self::preparing()
+        }
+    }
+
     pub fn probing(origin: &LoopbackOrigin, attempt: u32) -> Self {
         Self {
             phase: BootstrapPhase::Probing,
@@ -176,6 +198,18 @@ impl BootstrapStatus {
             attempt,
             notice: BootstrapNotice::new(BootstrapNoticeCode::Probing),
             retryable: false,
+        }
+    }
+
+    /// Probing an adopted external Runtime during reconnect-only recovery or
+    /// Retry (Desktop is waiting to reconnect, not starting a Runtime).
+    pub fn reconnecting_external(origin: &LoopbackOrigin, attempt: u32) -> Self {
+        Self {
+            notice: BootstrapNotice {
+                external_reconnect: Some(true),
+                ..BootstrapNotice::new(BootstrapNoticeCode::Probing)
+            },
+            ..Self::probing(origin, attempt)
         }
     }
 
@@ -323,6 +357,10 @@ mod tests {
             (BootstrapNoticeCode::LauncherExited, "launcher_exited"),
             (BootstrapNoticeCode::ReadyTimeout, "ready_timeout"),
             (
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "external_service_unavailable",
+            ),
+            (
                 BootstrapNoticeCode::DatabaseMigrationTimeout,
                 "database_migration_timeout",
             ),
@@ -364,6 +402,21 @@ mod tests {
         for (code, expected) in cases {
             assert_eq!(serde_json::to_value(code).expect("code serializes"), expected);
         }
+    }
+
+    #[test]
+    fn external_reconnect_flag_serializes_only_when_set_and_keeps_five_top_level_keys() {
+        let origin = LoopbackOrigin::parse("http://127.0.0.1:5123").expect("a loopback origin");
+        let plain = serde_json::to_value(BootstrapStatus::probing(&origin, 1)).expect("plain");
+        assert!(plain["notice"].get("external_reconnect").is_none());
+
+        let reconnect = serde_json::to_value(BootstrapStatus::reconnecting_external(&origin, 2)).expect("reconnect");
+        assert_eq!(reconnect["phase"], "probing");
+        assert_eq!(reconnect["notice"]["code"], "probing");
+        assert_eq!(reconnect["notice"]["external_reconnect"], true);
+        let mut keys: Vec<&str> = reconnect.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["attempt", "notice", "origin", "phase", "retryable"]);
     }
 
     #[test]

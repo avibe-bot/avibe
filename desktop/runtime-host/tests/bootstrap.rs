@@ -46,6 +46,8 @@ enum Served {
     Nothing,
     /// Something answers, but readiness cannot be proven.
     Starting,
+    /// The service is backing up, migrating, or validating its database.
+    Migrating,
     /// A ready Controller carrying this desktop identity, or none.
     Ready(Option<String>),
     /// The Controller carries this identity, but its UI runs another one.
@@ -100,6 +102,7 @@ impl HealthProbe for FakeProbe {
         match served {
             Served::Nothing => Presence::Absent,
             Served::Starting => Presence::Unknown,
+            Served::Migrating => Presence::Migrating,
             Served::Ready(None) => Presence::Unmanaged,
             Served::Ready(Some(runtime_id)) => classify(runtime_id, true),
             Served::UiMismatch(runtime_id) => classify(runtime_id, false),
@@ -1727,4 +1730,1158 @@ async fn the_production_wait_is_bounded() {
         waited < budget + Duration::from_secs(5),
         "waited {waited:?}, which overruns the bound"
     );
+}
+
+/// After adopting an externally managed Runtime (`Presence::Unmanaged`),
+/// automatic recovery must never spawn this app's private Runtime: it only
+/// reconnect-polls across Absent/Unknown/Migrating gaps (honouring the
+/// migration pause) and re-adopts once the external Runtime returns.
+#[tokio::test(start_paused = true)]
+async fn recovery_after_adopting_external_runtime_reconnects_without_spawning() {
+    for gap in [
+        vec![Served::Nothing, Served::Nothing],
+        vec![Served::Starting, Served::Starting],
+        vec![Served::Nothing, Served::Starting, Served::Migrating],
+    ] {
+        let mut script = vec![Served::Ready(None)];
+        script.extend(gap.clone());
+        script.push(Served::Ready(None));
+
+        let launcher = FakeLauncher::bundled();
+        let host = runtime_host(FakeProbe::serving(script), launcher.clone(), fast_settings());
+
+        let initial = boot(&host, Launch).await;
+        assert_eq!(initial.phase, BootstrapPhase::Ready);
+        assert_eq!(initial.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(launcher.calls(), 0);
+        assert!(!host.has_owned_runtime());
+
+        host.release_after_readiness_loss();
+        let recorder = Recorder::default();
+        let recovered = host.bootstrap(&recorder, Recovery).await;
+
+        assert_eq!(recovered.phase, BootstrapPhase::Ready);
+        assert_eq!(recovered.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(launcher.calls(), 0, "external recovery must never spawn");
+        assert_eq!(launcher.prepares(), 0, "external recovery must never prepare a launch");
+        assert!(!host.has_launched());
+        assert!(!host.has_owned_runtime());
+        let codes: Vec<BootstrapNoticeCode> = recorder.statuses().into_iter().map(|s| s.notice.code).collect();
+        assert!(
+            !codes.contains(&BootstrapNoticeCode::Starting),
+            "reconnect-only recovery must not claim it is starting a Runtime: {codes:?}"
+        );
+        if gap.iter().any(|s| matches!(s, Served::Migrating)) {
+            assert!(
+                codes.contains(&BootstrapNoticeCode::DatabaseMigrating),
+                "migrating pause must be published during external recovery: {codes:?}"
+            );
+        }
+    }
+
+    // A migration gap longer than the ordinary ready timeout keeps polling
+    // under ReadyBudget's migrating pause and adopts when Unmanaged returns.
+    struct TimedExternalProbe {
+        phase: Mutex<Option<tokio::time::Instant>>,
+        migrating_for: Duration,
+    }
+    #[async_trait]
+    impl HealthProbe for TimedExternalProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let mut started = self.phase.lock().expect("probe clock");
+            match *started {
+                None => {
+                    *started = Some(tokio::time::Instant::now());
+                    Presence::Unmanaged
+                }
+                Some(since) if since.elapsed() < self.migrating_for => Presence::Migrating,
+                Some(_) => Presence::Unmanaged,
+            }
+        }
+    }
+
+    let launcher = FakeLauncher::bundled();
+    let settings = fast_settings();
+    let migrating_for = settings.ready_timeout + Duration::from_secs(5);
+    let probe = Arc::new(TimedExternalProbe {
+        phase: Mutex::new(None),
+        migrating_for,
+    });
+    let host = RuntimeHost::new(probe, launcher.clone(), settings);
+
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let recorder = Recorder::default();
+    let recovered = host.bootstrap(&recorder, Recovery).await;
+
+    assert_eq!(recovered.phase, BootstrapPhase::Ready);
+    assert_eq!(recovered.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(started.elapsed() >= migrating_for);
+    assert_eq!(launcher.calls(), 0);
+    assert!(recorder
+        .statuses()
+        .iter()
+        .any(|s| s.notice.code == BootstrapNoticeCode::DatabaseMigrating));
+}
+
+/// When an adopted external Runtime stays away past the readiness budget (or
+/// past the migration ceiling, or is replaced by a desktop-managed Runtime),
+/// automatic recovery fails closed with a retryable status and never spawns.
+#[tokio::test(start_paused = true)]
+async fn recovery_after_adopting_external_runtime_fails_closed_without_spawning() {
+    for outage in [Served::Nothing, Served::Starting] {
+        let launcher = FakeLauncher::bundled();
+        let settings = fast_settings();
+        let host = runtime_host(
+            FakeProbe::serving([Served::Ready(None), outage]),
+            launcher.clone(),
+            settings.clone(),
+        );
+
+        assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+        host.release_after_readiness_loss();
+
+        let started = tokio::time::Instant::now();
+        let first = host.bootstrap(&Recorder::default(), Recovery).await;
+        assert_eq!(first.phase, BootstrapPhase::Failed);
+        assert!(first.retryable);
+        assert_eq!(first.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+        assert_eq!(first.notice.seconds, None);
+        assert!(first.attempt > 1);
+        assert_eq!(started.elapsed(), settings.ready_timeout);
+        assert_eq!(launcher.calls(), 0, "outage recovery must never spawn");
+        assert_eq!(launcher.prepares(), 0);
+
+        // The external adoption fence survives begin_run() across failed recoveries
+        // and Retry alike.
+        for trigger in [Recovery, Retry] {
+            let next = boot(&host, trigger).await;
+            assert_eq!(next.phase, BootstrapPhase::Failed, "{trigger:?}");
+            assert!(next.retryable, "{trigger:?}");
+            assert_eq!(
+                next.notice.code,
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "{trigger:?}"
+            );
+            assert_eq!(launcher.calls(), 0, "{trigger:?} must never spawn");
+        }
+    }
+
+    // A migration that outlasts MIGRATION_CEILING fails closed without spawning.
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(
+        FakeProbe::serving([Served::Ready(None), Served::Migrating]),
+        launcher.clone(),
+        fast_settings(),
+    );
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let status = boot(&host, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert!(status.retryable);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::DatabaseMigrationTimeout);
+    assert_eq!(started.elapsed(), avibe_runtime_host::bootstrap::MIGRATION_CEILING);
+    assert_eq!(launcher.calls(), 0);
+
+    // If a desktop-managed Runtime (Mine or Foreign) answers during external
+    // recovery, recovery adopts only Unmanaged and fails closed without spawning.
+    for other in [Served::Ready(Some(bundle_id())), Served::Ready(Some(predecessor()))] {
+        for script in [
+            vec![Served::Ready(None), other.clone()],
+            vec![Served::Ready(None), Served::Nothing, other],
+        ] {
+            let launcher = FakeLauncher::bundled();
+            let host = runtime_host(FakeProbe::serving(script), launcher.clone(), fast_settings());
+            assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+            host.release_after_readiness_loss();
+            let status = boot(&host, Recovery).await;
+            assert_eq!(status.phase, BootstrapPhase::Failed);
+            assert!(status.retryable);
+            assert_eq!(status.notice.code, BootstrapNoticeCode::RuntimeOwnershipLost);
+            assert_eq!(launcher.calls(), 0);
+        }
+    }
+
+    // An interrupted uninstall (`forget()` after stop when backend removal is
+    // refused while the external service is absent) keeps the external fence so
+    // post-failure recovery still never spawns Desktop's private Runtime.
+    let launcher = FakeLauncher::bundled();
+    launcher.answer_remove_backends(CliOutcome::Refused {
+        reason: "install_locked".to_owned(),
+    });
+    let host = runtime_host(
+        FakeProbe::serving([Served::Ready(None), Served::Nothing]),
+        launcher.clone(),
+        fast_settings(),
+    );
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(host.remove_private_runtime(Some(&origin())).await, RemovalOutcome::Kept);
+    let post_uninstall = boot(&host, Recovery).await;
+    assert_eq!(post_uninstall.phase, BootstrapPhase::Failed);
+    assert!(post_uninstall.retryable);
+    assert_eq!(
+        post_uninstall.notice.code,
+        BootstrapNoticeCode::ExternalServiceUnavailable
+    );
+    assert_eq!(launcher.calls(), 0);
+}
+
+/// Adopting this app's own Runtime (`Presence::Mine`) leaves automatic recovery
+/// unchanged: when the Runtime disappears, Recovery may launch it again.
+#[tokio::test(start_paused = true)]
+async fn recovery_after_adopting_own_runtime_still_launches_when_absent() {
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let host = runtime_host(
+        FakeProbe::serving([
+            Served::Ready(Some(bundle_id())),
+            Served::Nothing,
+            Served::Ready(Some(bundle_id())),
+        ]),
+        launcher.clone(),
+        fast_settings(),
+    );
+
+    let initial = boot(&host, Launch).await;
+    assert_eq!(initial.phase, BootstrapPhase::Ready);
+    assert_eq!(initial.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(host.has_owned_runtime());
+    assert_eq!(launcher.calls(), 0);
+
+    host.release_after_readiness_loss();
+    let recovered = boot(&host, Recovery).await;
+    assert_eq!(recovered.phase, BootstrapPhase::Ready);
+    assert_eq!(recovered.notice.code, BootstrapNoticeCode::Ready);
+    assert!(host.has_owned_runtime());
+    assert_eq!(launcher.calls(), 1);
+    assert_eq!(launcher.handover_requests(), [false]);
+}
+
+/// After an external adoption in this app session, Retry also stays
+/// reconnect-only (never spawning when down, reconnecting when it returns),
+/// while Launch stays unchanged and adopting `Presence::Mine` clears the fence.
+#[tokio::test(start_paused = true)]
+async fn retry_after_external_adoption_never_spawns_while_launch_and_mine_clear_stay_unchanged() {
+    // First-run Launch with an absent service starts the bundled Runtime unchanged.
+    let cold_launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let cold_host = runtime_host(
+        FakeProbe::serving([Served::Nothing, Served::Ready(Some(bundle_id()))]),
+        cold_launcher.clone(),
+        fast_settings(),
+    );
+    let cold = boot(&cold_host, Launch).await;
+    assert_eq!(cold.phase, BootstrapPhase::Ready);
+    assert_eq!(cold.notice.code, BootstrapNoticeCode::Ready);
+    assert_eq!(cold_launcher.calls(), 1);
+
+    // After adopting external Unmanaged, both Recovery and Retry fail closed
+    // with ExternalServiceUnavailable without spawning when the service is
+    // down, and reconnect without spawning once Unmanaged returns.
+    struct SwitchableProbe {
+        current: Mutex<Presence>,
+    }
+    #[async_trait]
+    impl HealthProbe for SwitchableProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            self.current.lock().expect("probe").clone()
+        }
+    }
+
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let probe = Arc::new(SwitchableProbe {
+        current: Mutex::new(Presence::Unmanaged),
+    });
+    let host = RuntimeHost::new(probe.clone(), launcher.clone(), fast_settings());
+
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(!host.has_owned_runtime());
+    assert!(host.has_external_adoption());
+
+    // Service stops: passive watcher probe and reattach_external see nothing,
+    // publish nothing, and both Recovery and Retry fail closed without spawning.
+    *probe.current.lock().expect("probe") = Presence::Absent;
+    host.release_after_readiness_loss();
+    assert!(!host.is_external_origin_ready(&origin()).await);
+    let silent = Recorder::default();
+    assert!(host.reattach_external(&silent, &origin()).await.is_none());
+    assert!(silent.statuses().is_empty());
+    assert_eq!(launcher.calls(), 0);
+    assert_eq!(launcher.prepares(), 0);
+
+    for trigger in [Recovery, Retry] {
+        let failed = boot(&host, trigger).await;
+        assert_eq!(failed.phase, BootstrapPhase::Failed, "{trigger:?}");
+        assert!(failed.retryable, "{trigger:?}");
+        assert_eq!(
+            failed.notice.code,
+            BootstrapNoticeCode::ExternalServiceUnavailable,
+            "{trigger:?}"
+        );
+        assert_eq!(launcher.calls(), 0, "{trigger:?} must not spawn");
+        assert_eq!(launcher.prepares(), 0, "{trigger:?} must not prepare a launch");
+    }
+
+    // Passive watcher ignores desktop-managed presences and only reattaches
+    // once Unmanaged returns (never preparing or spawning).
+    *probe.current.lock().expect("probe") = Presence::Foreign {
+        runtime_id: predecessor(),
+        ready: true,
+    };
+    assert!(!host.is_external_origin_ready(&origin()).await);
+    assert!(host.reattach_external(&Recorder::default(), &origin()).await.is_none());
+    *probe.current.lock().expect("probe") = Presence::Unmanaged;
+    assert!(host.is_external_origin_ready(&origin()).await);
+    let reattached = host
+        .reattach_external(&Recorder::default(), &origin())
+        .await
+        .expect("reattach adopts ready Unmanaged");
+    assert_eq!(reattached.phase, BootstrapPhase::Ready);
+    assert_eq!(reattached.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(launcher.calls(), 0);
+    assert_eq!(launcher.prepares(), 0);
+
+    // Retry reconnects cleanly once Unmanaged returns (no spawn).
+    let reconnected = boot(&host, Retry).await;
+    assert_eq!(reconnected.phase, BootstrapPhase::Ready);
+    assert_eq!(reconnected.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(launcher.calls(), 0);
+    assert!(!host.has_owned_runtime());
+
+    // Relaunch path (`Launch`) is unchanged: when the service is absent,
+    // `Launch` starts Desktop's bundled Runtime; adopting `Mine` clears the
+    // external fence so subsequent Recovery and Retry may launch again.
+    struct LaunchThenDropProbe {
+        launcher: Arc<FakeLauncher>,
+        drop_after_launch: AtomicBool,
+    }
+    #[async_trait]
+    impl HealthProbe for LaunchThenDropProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, expected: Option<&str>) -> Presence {
+            let launches = self.launcher.calls();
+            if launches == 0 {
+                return Presence::Absent;
+            }
+            if launches == 1 && self.drop_after_launch.load(Ordering::SeqCst) {
+                return Presence::Absent;
+            }
+            let id = bundle_id();
+            if expected == Some(id.as_str()) {
+                Presence::Mine { ready: true }
+            } else {
+                Presence::Foreign {
+                    runtime_id: id,
+                    ready: true,
+                }
+            }
+        }
+    }
+
+    let relaunch_launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let relaunch_probe = Arc::new(LaunchThenDropProbe {
+        launcher: relaunch_launcher.clone(),
+        drop_after_launch: AtomicBool::new(false),
+    });
+    let relaunch_host = RuntimeHost::new(relaunch_probe.clone(), relaunch_launcher.clone(), fast_settings());
+    let launched = boot(&relaunch_host, Launch).await;
+    assert_eq!(launched.phase, BootstrapPhase::Ready);
+    assert_eq!(launched.notice.code, BootstrapNoticeCode::Ready);
+    assert!(relaunch_host.has_owned_runtime());
+    assert_eq!(relaunch_launcher.calls(), 1);
+
+    relaunch_probe.drop_after_launch.store(true, Ordering::SeqCst);
+    relaunch_host.release_after_readiness_loss();
+    let recovered = boot(&relaunch_host, Recovery).await;
+    assert_eq!(recovered.phase, BootstrapPhase::Ready);
+    assert_eq!(recovered.notice.code, BootstrapNoticeCode::Ready);
+    assert_eq!(relaunch_launcher.calls(), 2);
+
+    // Adopting an already-running Mine via Launch clears the external fence so
+    // a later Recovery on an absent origin may launch again.
+    let direct_launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let direct_host = runtime_host(
+        FakeProbe::serving([
+            Served::Ready(None),
+            Served::Ready(Some(bundle_id())),
+            Served::Nothing,
+            Served::Ready(Some(bundle_id())),
+        ]),
+        direct_launcher.clone(),
+        fast_settings(),
+    );
+    assert_eq!(
+        boot(&direct_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    assert!(direct_host.has_external_adoption());
+    assert_eq!(
+        boot(&direct_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    assert!(direct_host.has_owned_runtime());
+    assert!(!direct_host.has_external_adoption());
+    assert_eq!(direct_launcher.calls(), 0);
+
+    direct_host.release_after_readiness_loss();
+    let direct_recovered = boot(&direct_host, Recovery).await;
+    assert_eq!(direct_recovered.phase, BootstrapPhase::Ready);
+    assert_eq!(direct_recovered.notice.code, BootstrapNoticeCode::Ready);
+    assert_eq!(direct_launcher.calls(), 1);
+}
+
+/// External recovery bounds every probe to `ReadyBudget::next_check()` and
+/// rejects results arriving at or after the deadline before observation,
+/// budget extension, or adoption, while preserving earned migration time.
+#[tokio::test(start_paused = true)]
+async fn recovery_after_adopting_external_runtime_rejects_late_probes_at_deadline_and_ceiling() {
+    struct DelayedProbe {
+        delay_from_call: usize,
+        delay: Duration,
+        before: Presence,
+        delayed: Presence,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl HealthProbe for DelayedProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return Presence::Unmanaged;
+            }
+            if call >= self.delay_from_call {
+                tokio::time::sleep(self.delay).await;
+                return self.delayed.clone();
+            }
+            self.before.clone()
+        }
+    }
+
+    // 1. Slow Unmanaged arriving past the 2 s budget (3.5 s) or right at the
+    //    2.0 s deadline must not adopt or overshoot the budget.
+    for delay in [Duration::from_secs(2), Duration::from_millis(500)] {
+        let launcher = FakeLauncher::bundled();
+        let settings = fast_settings(); // 500ms poll, 2s ready_timeout
+        let probe = Arc::new(DelayedProbe {
+            // Calls: 0=Launch(Unmanaged), 1=t0(Absent), 2=t0.5(Absent), 3=t1.0(Absent), 4=t1.5(delayed)
+            delay_from_call: 4,
+            delay,
+            before: Presence::Absent,
+            delayed: Presence::Unmanaged,
+            calls: AtomicUsize::new(0),
+        });
+        let host = RuntimeHost::new(probe, launcher.clone(), settings.clone());
+        assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+        host.release_after_readiness_loss();
+
+        let started = tokio::time::Instant::now();
+        let status = boot(&host, Recovery).await;
+        assert_eq!(status.phase, BootstrapPhase::Failed, "delay={delay:?}");
+        assert!(status.retryable);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+        assert_eq!(started.elapsed(), settings.ready_timeout, "delay={delay:?}");
+        assert_eq!(launcher.calls(), 0);
+    }
+
+    // 2. Late Migrating arriving after the 2 s deadline cannot extend an
+    //    exhausted wait.
+    let launcher = FakeLauncher::bundled();
+    let settings = fast_settings();
+    let probe = Arc::new(DelayedProbe {
+        delay_from_call: 4,
+        delay: Duration::from_secs(1),
+        before: Presence::Absent,
+        delayed: Presence::Migrating,
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::new(probe, launcher.clone(), settings.clone());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+
+    let started = tokio::time::Instant::now();
+    let status = boot(&host, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), settings.ready_timeout);
+    assert_eq!(launcher.calls(), 0);
+
+    // 3. Late Mine arriving at the deadline must be rejected BEFORE
+    //    LaunchState::observe() so it neither claims ownership nor reports
+    //    RuntimeOwnershipLost past expiry.
+    let launcher = FakeLauncher::bundled();
+    let settings = fast_settings();
+    let probe = Arc::new(DelayedProbe {
+        delay_from_call: 4,
+        delay: Duration::from_millis(500),
+        before: Presence::Absent,
+        delayed: Presence::Mine { ready: true },
+        calls: AtomicUsize::new(0),
+    });
+    let host = RuntimeHost::new(probe, launcher.clone(), settings.clone());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+
+    let started = tokio::time::Instant::now();
+    let status = boot(&host, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), settings.ready_timeout);
+    assert!(
+        !host.has_owned_runtime(),
+        "a probe rejected at deadline must not mutate ownership state"
+    );
+    assert_eq!(launcher.calls(), 0);
+
+    // 4. Slow Unmanaged completing at 1802 s on the 1800 s migration ceiling
+    //    must be rejected at the exact 1800 s ceiling.
+    struct CeilingDelayedProbe {
+        recovery_started: Mutex<Option<tokio::time::Instant>>,
+    }
+    #[async_trait]
+    impl HealthProbe for CeilingDelayedProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let elapsed = {
+                let mut started = self.recovery_started.lock().expect("clock");
+                let Some(since) = *started else {
+                    *started = Some(tokio::time::Instant::now());
+                    return Presence::Unmanaged;
+                };
+                since.elapsed()
+            };
+            if elapsed + Duration::from_secs(1) >= avibe_runtime_host::bootstrap::MIGRATION_CEILING {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                return Presence::Unmanaged;
+            }
+            Presence::Migrating
+        }
+    }
+
+    let launcher = FakeLauncher::bundled();
+    let probe = Arc::new(CeilingDelayedProbe {
+        recovery_started: Mutex::new(None),
+    });
+    let host = RuntimeHost::new(probe, launcher.clone(), fast_settings());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+
+    let started = tokio::time::Instant::now();
+    let status = boot(&host, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert!(status.retryable);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::DatabaseMigrationTimeout);
+    assert_eq!(started.elapsed(), avibe_runtime_host::bootstrap::MIGRATION_CEILING);
+    assert_eq!(launcher.calls(), 0);
+
+    // 5. Earned migration time (5 s) is preserved after Migrating ends, then
+    //    strictly bounded at 5 s + 2 s = 7 s against a late Unmanaged probe.
+    struct EarnedMigrationProbe {
+        recovery_started: Mutex<Option<tokio::time::Instant>>,
+    }
+    #[async_trait]
+    impl HealthProbe for EarnedMigrationProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let elapsed = {
+                let mut started = self.recovery_started.lock().expect("clock");
+                let Some(since) = *started else {
+                    *started = Some(tokio::time::Instant::now());
+                    return Presence::Unmanaged;
+                };
+                since.elapsed()
+            };
+            if elapsed < Duration::from_secs(5) {
+                Presence::Migrating
+            } else if elapsed >= Duration::from_millis(6500) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Presence::Unmanaged
+            } else {
+                Presence::Absent
+            }
+        }
+    }
+
+    let launcher = FakeLauncher::bundled();
+    let probe = Arc::new(EarnedMigrationProbe {
+        recovery_started: Mutex::new(None),
+    });
+    let host = RuntimeHost::new(probe, launcher.clone(), fast_settings());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+
+    let started = tokio::time::Instant::now();
+    let status = boot(&host, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert!(status.retryable);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), Duration::from_secs(7));
+    assert_eq!(launcher.calls(), 0);
+}
+
+/// Adopting an external Runtime on `127.0.0.1:5123` scopes the reconnect-only
+/// fence to that origin: rebinding via Recovery to a newly configured endpoint
+/// (`127.0.0.1:5124`) that is already serving ready `Mine` adopts it normally
+/// instead of failing with `RuntimeOwnershipLost`.
+#[tokio::test(start_paused = true)]
+async fn recovery_rebind_to_new_origin_adopts_ready_mine_normally() {
+    const REBOUND_ORIGIN: &str = "http://127.0.0.1:5124";
+
+    #[derive(Clone)]
+    struct RebindLauncher {
+        endpoint: Arc<Mutex<LoopbackOrigin>>,
+        runtime_id: String,
+        launches: Arc<AtomicUsize>,
+    }
+    impl RuntimeLauncher for RebindLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    impl ResolvedRuntimeLauncher for RebindLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(self.endpoint.lock().expect("endpoint").clone())
+        }
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: LaunchWatch::exited(LaunchExit::Started),
+            })
+        }
+        fn expected_runtime_id(&self) -> Option<&str> {
+            Some(&self.runtime_id)
+        }
+    }
+
+    struct PerOriginProbe {
+        on_5123: Mutex<Presence>,
+        on_5124: Mutex<Presence>,
+    }
+    #[async_trait]
+    impl HealthProbe for PerOriginProbe {
+        async fn presence(&self, origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            if origin.as_str() == REBOUND_ORIGIN {
+                self.on_5124.lock().expect("5124").clone()
+            } else {
+                self.on_5123.lock().expect("5123").clone()
+            }
+        }
+    }
+
+    let endpoint = Arc::new(Mutex::new(origin()));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(RebindLauncher {
+        endpoint: endpoint.clone(),
+        runtime_id: bundle_id(),
+        launches: launches.clone(),
+    });
+    let probe = Arc::new(PerOriginProbe {
+        on_5123: Mutex::new(Presence::Unmanaged),
+        on_5124: Mutex::new(Presence::Mine { ready: true }),
+    });
+    let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+
+    let initial = boot(&host, Launch).await;
+    assert_eq!(initial.phase, BootstrapPhase::Ready);
+    assert_eq!(initial.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(initial.origin, TEST_ORIGIN);
+    assert!(!host.has_owned_runtime());
+
+    // Endpoint rebinds from :5123 to :5124 where ready Mine is already serving.
+    *endpoint.lock().expect("endpoint") = LoopbackOrigin::parse(REBOUND_ORIGIN).expect("5124");
+    host.release_after_readiness_loss();
+    let rebound = boot(&host, Recovery).await;
+    assert_eq!(rebound.phase, BootstrapPhase::Ready);
+    assert_eq!(rebound.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(rebound.origin, REBOUND_ORIGIN);
+    assert!(host.has_owned_runtime());
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    // Adopting Mine on :5124 cleared the external fence, so a later Recovery on
+    // an absent origin may launch normally.
+    *probe.on_5124.lock().expect("5124") = Presence::Absent;
+    host.release_after_readiness_loss();
+    let _ = boot(&host, Recovery).await;
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+}
+
+/// A port change on the same Avibe home (`:5123` -> `:5124`) while the external
+/// service is down must never spawn Desktop's private Runtime on Recovery or
+/// Retry: the no-launch fence is scoped to the home, not the port. Only
+/// adopting `Mine`, an explicit `Launch`, or proving a genuinely different
+/// home permits launching.
+#[tokio::test(start_paused = true)]
+async fn absent_port_rebind_on_same_home_never_spawns_on_recovery_or_retry() {
+    const REBOUND_ORIGIN: &str = "http://127.0.0.1:5124";
+
+    #[derive(Clone)]
+    struct HomeAwareLauncher {
+        endpoint: Arc<Mutex<LoopbackOrigin>>,
+        home: Arc<Mutex<Option<PathBuf>>>,
+        runtime_id: String,
+        prepares: Arc<AtomicUsize>,
+        launches: Arc<AtomicUsize>,
+    }
+    impl RuntimeLauncher for HomeAwareLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    impl ResolvedRuntimeLauncher for HomeAwareLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(self.endpoint.lock().expect("endpoint").clone())
+        }
+        fn runtime_home(&self) -> Option<PathBuf> {
+            self.home.lock().expect("home").clone()
+        }
+        fn prepare_launch(&self) {
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+        }
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: LaunchWatch::exited(LaunchExit::Started),
+            })
+        }
+        fn expected_runtime_id(&self) -> Option<&str> {
+            Some(&self.runtime_id)
+        }
+    }
+
+    struct PerOriginProbe {
+        on_5123: Mutex<Presence>,
+        on_5124: Mutex<Presence>,
+    }
+    #[async_trait]
+    impl HealthProbe for PerOriginProbe {
+        async fn presence(&self, origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            if origin.as_str() == REBOUND_ORIGIN {
+                self.on_5124.lock().expect("5124").clone()
+            } else {
+                self.on_5123.lock().expect("5123").clone()
+            }
+        }
+    }
+
+    let origin_5124 = LoopbackOrigin::parse(REBOUND_ORIGIN).expect("5124");
+
+    let temp_homes = temp_root("external-home-fence");
+    let shared_home = temp_homes.join("shared-home");
+    std::fs::create_dir_all(&shared_home).expect("shared home");
+
+    // 1. Both explicit same-home and unknown-home (`None`) fail closed across
+    //    a port rebind from :5123 to :5124 when both ports are Absent.
+    for home_value in [Some(shared_home.clone()), None] {
+        let endpoint = Arc::new(Mutex::new(origin()));
+        let home = Arc::new(Mutex::new(home_value.clone()));
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(HomeAwareLauncher {
+            endpoint: endpoint.clone(),
+            home: home.clone(),
+            runtime_id: bundle_id(),
+            prepares: prepares.clone(),
+            launches: launches.clone(),
+        });
+        let probe = Arc::new(PerOriginProbe {
+            on_5123: Mutex::new(Presence::Unmanaged),
+            on_5124: Mutex::new(Presence::Absent),
+        });
+        let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+
+        assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+        assert!(host.has_external_adoption());
+
+        // Move config to :5124 while both ports are Absent.
+        *endpoint.lock().expect("endpoint") = origin_5124.clone();
+        *probe.on_5123.lock().expect("5123") = Presence::Absent;
+        host.release_after_readiness_loss();
+
+        for trigger in [Recovery, Retry] {
+            let status = boot(&host, trigger).await;
+            assert_eq!(status.phase, BootstrapPhase::Failed, "{home_value:?} {trigger:?}");
+            assert!(status.retryable, "{home_value:?} {trigger:?}");
+            assert_eq!(
+                status.notice.code,
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "{home_value:?} {trigger:?}"
+            );
+            assert_eq!(status.origin, REBOUND_ORIGIN, "{home_value:?} {trigger:?}");
+            assert!(status.attempt > 1, "must reconnect-poll {home_value:?} {trigger:?}");
+            assert_eq!(prepares.load(Ordering::SeqCst), 0, "{home_value:?} {trigger:?}");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "{home_value:?} {trigger:?}");
+        }
+
+        // Passive watcher reattaches cleanly once the CLI service starts on :5124.
+        *probe.on_5124.lock().expect("5124") = Presence::Unmanaged;
+        assert!(host.is_external_origin_ready(&origin_5124).await);
+        let reattached = host
+            .reattach_external(&Recorder::default(), &origin_5124)
+            .await
+            .expect("passive watcher reattaches on rebound external origin");
+        assert_eq!(reattached.phase, BootstrapPhase::Ready);
+        assert_eq!(reattached.origin, REBOUND_ORIGIN);
+        assert_eq!(prepares.load(Ordering::SeqCst), 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        // Retry on a rebound origin already serving ready Mine adopts Mine
+        // normally without spawning and clears the fence.
+        *probe.on_5124.lock().expect("5124") = Presence::Absent;
+        *endpoint.lock().expect("endpoint") = origin();
+        *probe.on_5123.lock().expect("5123") = Presence::Mine { ready: true };
+        let adopted_mine = boot(&host, Retry).await;
+        assert_eq!(adopted_mine.phase, BootstrapPhase::Ready);
+        assert_eq!(adopted_mine.notice.code, BootstrapNoticeCode::Adopted);
+        assert!(host.has_owned_runtime());
+        assert!(!host.has_external_adoption());
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. When a genuinely different canonicalizable home is proved
+    //    (`Some(home_a) != Some(home_b)`), Recovery on that new home may launch.
+    let home_a = temp_homes.join("home-a");
+    let home_b = temp_homes.join("home-b");
+    std::fs::create_dir_all(&home_a).expect("home_a");
+    std::fs::create_dir_all(&home_b).expect("home_b");
+    let endpoint = Arc::new(Mutex::new(origin()));
+    let home = Arc::new(Mutex::new(Some(home_a)));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(HomeAwareLauncher {
+        endpoint: endpoint.clone(),
+        home: home.clone(),
+        runtime_id: bundle_id(),
+        prepares: prepares.clone(),
+        launches: launches.clone(),
+    });
+    let probe = Arc::new(PerOriginProbe {
+        on_5123: Mutex::new(Presence::Unmanaged),
+        on_5124: Mutex::new(Presence::Absent),
+    });
+    let host = RuntimeHost::new(probe, launcher, fast_settings());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+
+    *endpoint.lock().expect("endpoint") = origin_5124.clone();
+    *home.lock().expect("home") = Some(home_b);
+    host.release_after_readiness_loss();
+    let _ = boot(&host, Recovery).await;
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+    // 3. Uncanonicalizable homes (missing multi-level ancestors) fail closed
+    //    instead of lifting the launch fence.
+    let uncanon_a = temp_homes.join("missing-parent-a").join("avibe");
+    let uncanon_b = temp_homes.join("missing-parent-b").join("avibe");
+    let endpoint = Arc::new(Mutex::new(origin()));
+    let home = Arc::new(Mutex::new(Some(uncanon_a)));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(HomeAwareLauncher {
+        endpoint: endpoint.clone(),
+        home: home.clone(),
+        runtime_id: bundle_id(),
+        prepares: prepares.clone(),
+        launches: launches.clone(),
+    });
+    let probe = Arc::new(PerOriginProbe {
+        on_5123: Mutex::new(Presence::Unmanaged),
+        on_5124: Mutex::new(Presence::Absent),
+    });
+    let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    *endpoint.lock().expect("endpoint") = origin_5124.clone();
+    *home.lock().expect("home") = Some(uncanon_b);
+    *probe.on_5123.lock().expect("5123") = Presence::Absent;
+    host.release_after_readiness_loss();
+    let failed = boot(&host, Recovery).await;
+    assert_eq!(failed.phase, BootstrapPhase::Failed);
+    assert_eq!(failed.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    // 4. Mid-session legacy home migration (`~/.vibe_remote -> ~/.avibe` with
+    //    back-symlink) plus an offline port change (`5123 -> 5124`): re-
+    //    canonicalizing the adopted home recognizes they are the same directory
+    //    and keeps both Recovery and Retry reconnect-only.
+    #[cfg(unix)]
+    {
+        let migrated_root = temp_homes.join("mid-session-migration");
+        let legacy = migrated_root.join(".vibe_remote");
+        let modern = migrated_root.join(".avibe");
+        std::fs::create_dir_all(&legacy).expect("legacy home");
+        let endpoint = Arc::new(Mutex::new(origin()));
+        let home = Arc::new(Mutex::new(Some(legacy.clone())));
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(HomeAwareLauncher {
+            endpoint: endpoint.clone(),
+            home: home.clone(),
+            runtime_id: bundle_id(),
+            prepares: prepares.clone(),
+            launches: launches.clone(),
+        });
+        let probe = Arc::new(PerOriginProbe {
+            on_5123: Mutex::new(Presence::Unmanaged),
+            on_5124: Mutex::new(Presence::Absent),
+        });
+        let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+        assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+
+        // Migrate `.vibe_remote` -> `.avibe` with back-symlink and move port.
+        std::fs::rename(&legacy, &modern).expect("rename legacy to modern");
+        std::os::unix::fs::symlink(&modern, &legacy).expect("back-symlink");
+        *endpoint.lock().expect("endpoint") = origin_5124;
+        *home.lock().expect("home") = Some(modern);
+        *probe.on_5123.lock().expect("5123") = Presence::Absent;
+        host.release_after_readiness_loss();
+
+        for trigger in [Recovery, Retry] {
+            let status = boot(&host, trigger).await;
+            assert_eq!(status.phase, BootstrapPhase::Failed, "{trigger:?}");
+            assert_eq!(
+                status.notice.code,
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "{trigger:?}"
+            );
+            assert_eq!(prepares.load(Ordering::SeqCst), 0, "{trigger:?}");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "{trigger:?}");
+        }
+    }
+
+    std::fs::remove_dir_all(temp_homes).ok();
+}
+
+/// During a fenced external wait:
+/// - `Recovery` ends after 30 s of consecutive `Absent` (`ExternalServiceUnavailable`),
+/// - `Retry` ends within its short 3 s consecutive-`Absent` grace,
+/// - `Unknown` keeps the full 120 s budget and resets consecutive `Absent` time,
+/// - intermediate probing statuses mark `external_reconnect = Some(true)` so
+///   the UI suppresses the 15 s "Still starting" hint.
+#[tokio::test(start_paused = true)]
+async fn external_recovery_and_retry_enforce_absent_grace_and_reset_on_non_absent() {
+    let prod = RuntimeHostSettings::default(); // 150ms poll, 120s ready_timeout
+
+    // 1. Recovery with 30 s consecutive Absent ends at 30 s (not 120 s) and
+    //    marks external_reconnect on probing statuses.
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(
+        FakeProbe::serving([Served::Ready(None), Served::Nothing]),
+        launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+
+    let recorder = Recorder::default();
+    let started = tokio::time::Instant::now();
+    let status = host.bootstrap(&recorder, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert!(status.retryable);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    assert_eq!(launcher.calls(), 0);
+    assert!(
+        recorder
+            .statuses()
+            .iter()
+            .filter(|s| s.phase == BootstrapPhase::Probing)
+            .all(|s| s.notice.external_reconnect == Some(true)),
+        "external reconnect probing statuses must carry external_reconnect=true"
+    );
+
+    // 2. Retry with consecutive Absent returns within its short 3 s grace.
+    let retry_started = tokio::time::Instant::now();
+    let retry_status = boot(&host, Retry).await;
+    assert_eq!(retry_status.phase, BootstrapPhase::Failed);
+    assert!(retry_status.retryable);
+    assert_eq!(
+        retry_status.notice.code,
+        BootstrapNoticeCode::ExternalServiceUnavailable
+    );
+    assert_eq!(retry_started.elapsed(), Duration::from_secs(3));
+    assert_eq!(launcher.calls(), 0);
+
+    // 3. Recovery with Unknown keeps the full 120 s budget.
+    let unknown_launcher = FakeLauncher::bundled();
+    let unknown_host = runtime_host(
+        FakeProbe::serving([Served::Ready(None), Served::Starting]),
+        unknown_launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(
+        boot(&unknown_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    unknown_host.release_after_readiness_loss();
+
+    let unknown_started = tokio::time::Instant::now();
+    let unknown_status = boot(&unknown_host, Recovery).await;
+    assert_eq!(unknown_status.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        unknown_status.notice.code,
+        BootstrapNoticeCode::ExternalServiceUnavailable
+    );
+    assert_eq!(unknown_started.elapsed(), prod.ready_timeout);
+    assert_eq!(unknown_launcher.calls(), 0);
+
+    // 4. Absent for 20 s then Unknown resets the consecutive-Absent grace:
+    //    (a) stays Unknown until 45 s then Unmanaged => adopts at 45 s;
+    //    (b) Unknown from 20..24 s then Absent again => ends at 24 + 30 = 54 s.
+    struct TimedScriptProbe {
+        recovery_started: Mutex<Option<tokio::time::Instant>>,
+        mode: &'static str,
+    }
+    #[async_trait]
+    impl HealthProbe for TimedScriptProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let elapsed = {
+                let mut started = self.recovery_started.lock().expect("clock");
+                let Some(since) = *started else {
+                    *started = Some(tokio::time::Instant::now());
+                    return Presence::Unmanaged;
+                };
+                since.elapsed()
+            };
+            match self.mode {
+                "adopt_at_45s" => {
+                    if elapsed < Duration::from_secs(20) {
+                        Presence::Absent
+                    } else if elapsed < Duration::from_secs(45) {
+                        Presence::Unknown
+                    } else {
+                        Presence::Unmanaged
+                    }
+                }
+                "reset_then_absent_at_24s" => {
+                    if elapsed < Duration::from_secs(20) {
+                        Presence::Absent
+                    } else if elapsed < Duration::from_secs(24) {
+                        Presence::Unknown
+                    } else {
+                        Presence::Absent
+                    }
+                }
+                "retry_unknown_then_ready_at_10s" => {
+                    if elapsed < Duration::from_secs(10) {
+                        Presence::Unknown
+                    } else {
+                        Presence::Unmanaged
+                    }
+                }
+                _ => Presence::Absent,
+            }
+        }
+    }
+
+    let reset_launcher = FakeLauncher::bundled();
+    let reset_host = RuntimeHost::new(
+        Arc::new(TimedScriptProbe {
+            recovery_started: Mutex::new(None),
+            mode: "adopt_at_45s",
+        }),
+        reset_launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(
+        boot(&reset_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    reset_host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let adopted = boot(&reset_host, Recovery).await;
+    assert_eq!(adopted.phase, BootstrapPhase::Ready);
+    assert_eq!(adopted.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(started.elapsed() >= Duration::from_secs(45));
+    assert_eq!(reset_launcher.calls(), 0);
+
+    let reset_timeout_launcher = FakeLauncher::bundled();
+    let reset_timeout_host = RuntimeHost::new(
+        Arc::new(TimedScriptProbe {
+            recovery_started: Mutex::new(None),
+            mode: "reset_then_absent_at_24s",
+        }),
+        reset_timeout_launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(
+        boot(&reset_timeout_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    reset_timeout_host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let timed_out = boot(&reset_timeout_host, Recovery).await;
+    assert_eq!(timed_out.phase, BootstrapPhase::Failed);
+    assert_eq!(timed_out.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), Duration::from_secs(54));
+    assert_eq!(reset_timeout_launcher.calls(), 0);
+
+    // 5. Retry when the external service IS starting (Unknown, not Absent) keeps
+    //    waiting past the 3 s Absent grace and adopts once ready.
+    let retry_unknown_launcher = FakeLauncher::bundled();
+    let retry_unknown_host = RuntimeHost::new(
+        Arc::new(TimedScriptProbe {
+            recovery_started: Mutex::new(None),
+            mode: "retry_unknown_then_ready_at_10s",
+        }),
+        retry_unknown_launcher.clone(),
+        prod,
+    );
+    assert_eq!(
+        boot(&retry_unknown_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    retry_unknown_host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let retried = boot(&retry_unknown_host, Retry).await;
+    assert_eq!(retried.phase, BootstrapPhase::Ready);
+    assert_eq!(retried.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(retry_unknown_launcher.calls(), 0);
+
+    // 6. Late Unmanaged probe completing past the 30 s Recovery or 3 s Retry
+    //    Absent grace is aborted at the exact grace deadline without adopting.
+    for (trigger, grace) in [
+        (Recovery, avibe_runtime_host::bootstrap::EXTERNAL_RECOVERY_ABSENT_GRACE),
+        (Retry, avibe_runtime_host::bootstrap::EXTERNAL_RETRY_ABSENT_GRACE),
+    ] {
+        struct LateAtGraceProbe {
+            started: Mutex<Option<tokio::time::Instant>>,
+            grace: Duration,
+        }
+        #[async_trait]
+        impl HealthProbe for LateAtGraceProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                let elapsed = {
+                    let mut started = self.started.lock().expect("clock");
+                    let Some(since) = *started else {
+                        *started = Some(tokio::time::Instant::now());
+                        return Presence::Unmanaged;
+                    };
+                    since.elapsed()
+                };
+                if elapsed + Duration::from_millis(300) >= self.grace {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return Presence::Unmanaged;
+                }
+                Presence::Absent
+            }
+        }
+        let late_launcher = FakeLauncher::bundled();
+        let late_host = RuntimeHost::new(
+            Arc::new(LateAtGraceProbe {
+                started: Mutex::new(None),
+                grace,
+            }),
+            late_launcher.clone(),
+            RuntimeHostSettings::default(),
+        );
+        assert_eq!(boot(&late_host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+        late_host.release_after_readiness_loss();
+        let t0 = tokio::time::Instant::now();
+        let late_status = boot(&late_host, trigger).await;
+        assert_eq!(late_status.phase, BootstrapPhase::Failed, "{trigger:?}");
+        assert_eq!(
+            late_status.notice.code,
+            BootstrapNoticeCode::ExternalServiceUnavailable,
+            "{trigger:?}"
+        );
+        assert_eq!(t0.elapsed(), grace, "{trigger:?}");
+        assert_eq!(late_launcher.calls(), 0, "{trigger:?}");
+    }
 }

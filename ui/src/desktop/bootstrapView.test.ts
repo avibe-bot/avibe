@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import en from '../i18n/en.json';
@@ -15,6 +17,12 @@ import {
 
 const enCatalog = en.desktopBootstrap as BootstrapCatalog;
 const zhCatalog = zh.desktopBootstrap as BootstrapCatalog;
+
+function loadLockedCopy(): Map<string, string> {
+  const source = readFileSync(resolve(__dirname, '../../../tests/fixtures/desktop_i18n_locked_copy.json'), 'utf8');
+  const manifest = JSON.parse(source) as { entries: Array<{ id: string; expected: string }> };
+  return new Map(manifest.entries.map((entry) => [entry.id, entry.expected]));
+}
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:5123';
 
 function status(overrides: Partial<BootstrapStatus>): BootstrapStatus {
@@ -676,5 +684,81 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       showActions: true,
       documentTitle: zhCatalog.notRunningTitle,
     });
+  });
+
+  it('suppresses the slow-start hint during external_reconnect probing while keeping it for migrations and ordinary starts', () => {
+    for (const catalog of [enCatalog, zhCatalog]) {
+      const reconnecting = projectBootstrapCard(
+        status({ phase: 'probing', notice: { code: 'probing', external_reconnect: true } }),
+        catalog,
+        { slow: true },
+      );
+      expect(reconnecting.message).toBe(catalog.notices.probing);
+      expect(reconnecting.showHint).toBe(false);
+      expect(reconnecting.hint).toBeNull();
+      expect(reconnecting.showTrack).toBe(true);
+
+      const preparingExternal = projectBootstrapCard(
+        status({ phase: 'probing', origin: '', notice: { code: 'preparing', external_reconnect: true } }),
+        catalog,
+        { slow: true },
+      );
+      expect(preparingExternal.showHint).toBe(false);
+      expect(preparingExternal.hint).toBeNull();
+
+      // Database migration hint still appears when migrating.
+      const migrating = projectBootstrapCard(
+        status({ phase: 'starting', notice: { code: 'database_migrating' } }),
+        catalog,
+        { slow: true },
+      );
+      expect(migrating.showHint).toBe(true);
+      expect(migrating.hint).toBe(catalog.notices.database_migrating);
+    }
+  });
+
+  it('renders external_service_unavailable in zh and en with the Try again button and unbroken vibe start', () => {
+    const locked = loadLockedCopy();
+    const unavailable = status({
+      phase: 'failed',
+      origin: LOOPBACK_ORIGIN,
+      notice: { code: 'external_service_unavailable' },
+      retryable: true,
+    });
+
+    const zhExpected = locked.get('bootstrap.external_service_unavailable.zh');
+    const enExpected = locked.get('bootstrap.external_service_unavailable.en');
+    expect(zhExpected).toBeTruthy();
+    expect(enExpected).toBeTruthy();
+    expect(zhCatalog.notices.external_service_unavailable).toBe(zhExpected);
+    expect(enCatalog.notices.external_service_unavailable).toBe(enExpected);
+
+    for (const [catalog, expected] of [
+      [zhCatalog, zhExpected as string],
+      [enCatalog, enExpected as string],
+    ] as const) {
+      const view = projectBootstrapCard(unavailable, catalog, { slow: true });
+      expect(view.phase).toBe('failed');
+      expect(view.message).toBe(expected);
+      expect(view.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
+      expect(view.hint).toBeNull();
+      expect(view.showHint).toBe(false);
+      expect(view.showTrack).toBe(false);
+      expect(view.origin).toBe(LOOPBACK_ORIGIN);
+      expect(view.showRetry).toBe(true);
+      expect(view.showHelp).toBe(false);
+      expect(view.showActions).toBe(true);
+      expect(view.documentTitle).toBe(catalog.notRunningTitle);
+
+      const container = document.createElement('div');
+      const card = mountBootstrapCard(container, '/logo.png');
+      applyBootstrapCardView(card, view, catalog);
+      expect(card.messageEl.textContent).toBe(expected);
+      expect(card.messageEl.querySelector('.desktop-bootstrap__command')?.textContent).toBe('vibe start');
+      expect(card.retryEl.hidden).toBe(false);
+      expect(card.retryEl.textContent).toBe(catalog.retry);
+      expect(card.helpEl.hidden).toBe(true);
+      expect(card.originEl.textContent).toBe(LOOPBACK_ORIGIN);
+    }
   });
 });

@@ -9,6 +9,7 @@ const expectedNoticeCodes = [
   'database_migration_timeout',
   'device_recovery_busy',
   'device_recovery_failed',
+  'external_service_unavailable',
   'insufficient_disk_space',
   'invalid_origin',
   'launcher_exited',

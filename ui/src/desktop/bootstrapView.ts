@@ -25,6 +25,7 @@ export type PlainNoticeCode =
   | 'runtime_stop_failed'
   | 'launcher_exited'
   | 'ready_timeout'
+  | 'external_service_unavailable'
   | 'database_migration_timeout'
   | 'workbench_navigation_failed'
   | 'database_disk_full'
@@ -54,6 +55,7 @@ export interface BootstrapNotice {
   path?: string;
   need_bytes?: number;
   nothing_changed?: boolean;
+  external_reconnect?: boolean;
 }
 
 export interface BootstrapStatus {
@@ -152,6 +154,7 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'runtime_stop_failed',
   'launcher_exited',
   'ready_timeout',
+  'external_service_unavailable',
   'database_migration_timeout',
   'workbench_navigation_failed',
   'database_disk_full',
@@ -422,10 +425,11 @@ export function projectBootstrapCard(
   // Still starting while the service updates its database: the same first
   // line, and the second line, once the wait is long, says why and what to do.
   const migrating = status.notice.code === 'database_migrating';
+  const externalReconnect = status.notice.external_reconnect === true;
   const resolved = migrating
     ? renderNoticeEntry(catalog.notices.starting, {}, supportEmail)
     : resolveNotice(status.notice, catalog, supportEmail);
-  const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready';
+  const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready' && (!externalReconnect || migrating);
   const hintParts = resolved.hintParts.length > 0
     ? resolved.hintParts
     : showSlow
