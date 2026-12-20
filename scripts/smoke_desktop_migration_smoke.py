@@ -36,11 +36,10 @@ except ImportError:  # pragma: no cover - direct invocation from scripts/
     import smoke_published_intel_desktop as intel_smoke  # type: ignore[no-redef]
 
 # ---------------------------------------------------------------------------
-# PR #5896 (head 2ced278c) frozen signal contract — single source of truth.
-# Re-sync ONLY this block if #5896 review renames a state field or log event.
+# Merged #5896 + #5924 + #5933 (dd79df8c) signal contract — single source of truth.
 # ---------------------------------------------------------------------------
 MIGRATION_CONTRACT: dict[str, Any] = {
-    "source_pr": "#5896@2ced278c",
+    "source_pr": "#5896+#5924+#5933@dd79df8c",
     "state_file_name": "desktop-migration.json",
     "schema_version": 1,
     "key_schema_version": "schema_version",
@@ -54,6 +53,7 @@ MIGRATION_CONTRACT: dict[str, Any] = {
     "journal_key_autostart_was_on": "autostart_was_on",
     "journal_key_started_at": "started_at",
     "journal_key_origin": "origin",
+    "journal_key_attempted_runtime_id": "attempted_runtime_id",
     "event_precheck": "migration.precheck",
     "event_step": "migration.step",
     "event_rollback": "migration.rollback",
@@ -91,6 +91,7 @@ def write_preseeded_in_progress_journal(
     launcher: Path,
     autostart_was_on: bool = False,
     origin: str | None = None,
+    attempted_runtime_id: str | None = None,
 ) -> Path:
     """Pre-seed an `in_progress` journal STRICTLY in the isolated Application Support dir."""
     state_path = isolated_migration_state_path(home)
@@ -102,6 +103,8 @@ def write_preseeded_in_progress_journal(
         MIGRATION_CONTRACT["journal_key_started_at"]: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         MIGRATION_CONTRACT["journal_key_origin"]: origin or f"http://127.0.0.1:{base.PORT}",
     }
+    if attempted_runtime_id is not None:
+        journal[MIGRATION_CONTRACT["journal_key_attempted_runtime_id"]] = attempted_runtime_id
     payload = {
         MIGRATION_CONTRACT["key_schema_version"]: MIGRATION_CONTRACT["schema_version"],
         MIGRATION_CONTRACT["key_homes"]: {
@@ -469,7 +472,11 @@ def _run_m2b(
         intel_smoke.require(intel_smoke.local_json("/ready").get("desktop_runtime_id") == runtime_id)
 
         state_path = write_preseeded_in_progress_journal(
-            home=home, avibe_home=avibe_home, launcher=vibe_bin, autostart_was_on=False
+            home=home,
+            avibe_home=avibe_home,
+            launcher=vibe_bin,
+            autostart_was_on=False,
+            attempted_runtime_id=runtime_id,
         )
         bootstrap_log = home / base.BOOTSTRAP_LOG_REL
         skip_lines = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()) if bootstrap_log.is_file() else 0
