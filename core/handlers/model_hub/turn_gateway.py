@@ -53,7 +53,7 @@ from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
 
 from .hosted_admission import PIN_MODEL_HEADER, PIN_SOURCE_HEADER, PIN_UNAVAILABLE_CODE, THREAD_CALLS_HEADER, read_thread_calls, thread_mode
 from .hosted_turn import TurnHostedTools
-from .request import ModelHubRequest, forwarded_caller_headers
+from .request import ModelHubRequest, VibeyStream, forwarded_caller_headers
 from .native_refusal import NativeRefusal, PendingFirstBind
 from .native_gateway import GRANT_HEADER, HANDBACK_HEADER, NativeGateway
 from .retry import RECOVERY_EXHAUSTED_CODE, RECOVERY_EXHAUSTED_MESSAGE
@@ -311,6 +311,7 @@ class _TurnExecution:
     buffered_stream: BinaryIO | None = None
     allow_buffered_replay: bool = False
     replay_audits: list[_StreamReplayAudit] = field(default_factory=list)
+    vibey_stream: VibeyStream | None = None
     resend_audit: _StreamReplayAudit | None = None
 
     def next_attempt(self) -> None:
@@ -1402,6 +1403,10 @@ class ModelHubTurnGateway:
                 translation = translate_opencode_tool_names(payload)
                 payload = translation.request
                 execution.response_tool_aliases = translation.response_aliases
+            if backend == 'vibey' and stream:
+                # A pinned or single-use handback cannot retry normally. Keep
+                # its full patience instead of cutting a healthy slow answer.
+                execution.vibey_stream = VibeyStream(patient=bool(pin_source_id or execution.plain_thread_recovery))
             async with self._stream_kept_alive(request, execution, protocol=protocol, stream=stream):
                 resolved = await self.service.resolve_with_recovery(
                     backend=backend,
@@ -1410,6 +1415,7 @@ class ModelHubTurnGateway:
                         payload,
                         protocol=protocol,
                         buffer_responses=buffer_responses,
+                        vibey_stream=execution.vibey_stream,
                         headers=caller_headers,
                         thread_calls=thread_calls,
                         plain_thread_recovery=execution.plain_thread_recovery,
@@ -1495,6 +1501,8 @@ class ModelHubTurnGateway:
                     thread_fields=exc.data.get("thread_error_fields"),
                 )
             response.headers.update(_response_origin_headers(exc))
+            if execution.vibey_stream:
+                response.headers.update(execution.vibey_stream.headers())
             return await self._through_committed_stream(execution, protocol, response)
 
         if execution.handle is not None and execution.settlement_task is None:
@@ -1671,6 +1679,8 @@ class ModelHubTurnGateway:
         # overload may have been discarded before this point; only the final
         # admitted producer supplies these downstream headers.
         origin_headers = _response_origin_headers(resolved)
+        if execution.vibey_stream:
+            origin_headers.update(execution.vibey_stream.headers())
         if resolved.outcome is not None:
             # A call that reached the resolver's own hands has already been
             # metered there; its body never becomes this gateway's to forward.

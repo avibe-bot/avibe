@@ -116,6 +116,9 @@ _LOCAL_PROJECTION_TIMEOUT_SECONDS = ENGINE_TRANSPORT_TIMEOUT_SECONDS
 # (docs/plans/model-hub-inference-deadlines.md, "Stream idle bound").
 _STREAM_IDLE_TIMEOUT_SECONDS = 120.0
 _STREAM_IDLE_BOUNDED_SOURCES = frozenset({("anthropic", "anthropic"), ("openai", "openai_responses")})
+# One provisional pre-body deadline across Vibey routes. A retry after
+# this cut uses the full caller bound, even on a different Source.
+_VIBEY_FIRST_BYTE_SECONDS = 300.0
 # Across 1,737 successful Vibey Gemini streams (2026-12-15 19:53 to 12-16 10:20 UTC+8),
 # even the longest whole request was ~240 s, an upper bound on silence. Leave
 # headroom: transcoding can drop heartbeats during healthy long thinking.
@@ -733,19 +736,22 @@ class EngineClient:
         idle_bound: float | None = None
         first_response_bound: float | None = None
         manual_read_bound: float | None = None
+        wait = getattr(request, "vibey_stream", None) if stream and silence_bound_s is not None else None
         if stream:
             measured = (
                 request_protocol == source.protocol
                 and (source.vendor, source.protocol) in _STREAM_IDLE_BOUNDED_SOURCES
             )
-            # The measured bound protects gaps between response bytes. Vibey has
-            # an explicit 600s caller-owned patience budget; use that larger
-            # budget only until the first response byte so a remote relay can
-            # finish receiving a large request body without weakening the
-            # measured 120s inter-byte protection after the stream starts.
+            # One deadline through headers AND the first body byte. A ping is
+            # enough; no model output is required. Never shorten the recovery
+            # send, or change the byte-idle rules after that first read.
             idle_bound = _STREAM_IDLE_TIMEOUT_SECONDS if measured else silence_bound_s
+            first_response_bound = idle_bound
+            if silence_bound_s is not None:
+                first_response_bound = silence_bound_s
+                if wait is not None and not wait.patient:
+                    first_response_bound = min(silence_bound_s, _VIBEY_FIRST_BYTE_SECONDS)
             if measured:
-                first_response_bound = max(idle_bound or 0.0, silence_bound_s or 0.0)
                 manual_read_bound = idle_bound
         timeout = aiohttp.ClientTimeout(
             total=None,
@@ -780,9 +786,11 @@ class EngineClient:
             trace.on_request_chunk_sent.append(request_sent)
             trace_configs.append(trace)
         session = aiohttp.ClientSession(timeout=timeout, trust_env=False, trace_configs=trace_configs)
-        prelude_deadline = (
-            time.monotonic() + first_response_bound if first_response_bound is not None else None
-        )
+        started = time.monotonic()
+        prelude_deadline = started + first_response_bound if first_response_bound is not None else None
+        if wait is not None:
+            hop = dict(source_id=source.source_id, first_byte_ms=None, first_output_ms=None, cut_ms=None)
+            wait.hops.append(hop)
         response: aiohttp.ClientResponse | None = None
         retry_after: str | None = None
         quota_reset_advice: str | None = None
@@ -991,6 +999,8 @@ class EngineClient:
                     )
                 )
             first_received = True
+            if wait is not None:
+                hop['first_byte_ms'] = round((time.monotonic() - started) * 1000)
             if not stream:
                 buffered_body = _StreamPrelude()
                 prelude = buffered_body
@@ -1047,6 +1057,8 @@ class EngineClient:
                 response_correlation_ids=response_correlation_ids,
             )
             model_output_started = wire_state.model_output_started
+            if wait is not None and model_output_started:
+                hop['first_output_ms'] = round((time.monotonic() - started) * 1000)
             if prelude_outcome is not None:
                 response.close()
                 await session.close()
@@ -1121,6 +1133,14 @@ class EngineClient:
                 raise InvokeCancelledError(wire_state) from cancelled
             raise
         except asyncio.TimeoutError as exc:
+            # On the patient retry aiohttp's own socket timer can tie our
+            # deadline. An earlier connection error, a non-2xx error body
+            # and later byte-idle failures are not first-byte cuts.
+            if (wait is not None and not first_received and response_received_at is None
+                    and prelude_deadline is not None and first_response_bound is not None
+                    and (isinstance(exc, _ReadDeadline) or time.monotonic() >= prelude_deadline)):
+                hop['cut_ms'] = round(first_response_bound * 1000)
+                wait.early_cut = not wait.patient
             logger.warning("Model Hub engine request for source %s timed out: %s", source.source_id, exc)
             if response is not None:
                 response.close()
@@ -2018,6 +2038,10 @@ class _ResponseTooLarge(Exception):
     """A response grew past the bound its request protocol sets."""
 
 
+class _ReadDeadline(asyncio.TimeoutError):
+    """Our explicit read budget elapsed, not a transport's own timeout."""
+
+
 async def _await_engine_io(awaitable: Awaitable[_IOResult], *, timeout: float | None) -> _IOResult:
     """Bound one I/O wait without losing owner cancellation to a completed read.
 
@@ -2032,7 +2056,7 @@ async def _await_engine_io(awaitable: Awaitable[_IOResult], *, timeout: float | 
     try:
         done, _ = await asyncio.wait({operation}, timeout=timeout)
         if not done:
-            raise asyncio.TimeoutError
+            raise _ReadDeadline
         return operation.result()
     except BaseException:
         operation.cancel()

@@ -6061,6 +6061,119 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     assert harness.controller.im_client.sent == ["hi"]
 
 
+@pytest.mark.parametrize('shape,stops,ending', [
+    ('hang', [300], 'answered'), ('always_400', [300], 'answered'), ('admitted', [300], 'answered'),
+    ('headers_only', [300], 'answered'), ('always_silent', [300, 600], 'cut_again'),
+    ('retry_error', [300], 'failed'), ('slow', [], 'answered'), ('ping', [], 'answered'),
+])
+async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, continuation_policy, monkeypatch,
+                                         shape, stops, ending):
+    """MH-RUNTIME-013: even an admitted retry has a deadline; a silent cut gets one patient retry."""
+    import time
+    from aiohttp import web
+    from core.agent_core.ai import _common
+    from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
+    from modules.agents.model_hub import ModelHubRuntimeRouter
+    from modules.agents.vibey.models import registry_providers
+    from storage.read_only_query import run_read_only_query
+    from tests.test_model_hub_l3 import _source
+    from tests.test_model_hub_retry_lifecycle import loopback_engine
+    from tests.test_model_hub_retry_policy import Clock
+    from tests.test_model_hub_vibey_consumer import _body, _vibey_service
+    from vibe.authorization import instance_owner_context
+    from vibe.model_hub_runtime import client as transport
+
+    source = _source('src_gemini01', 'Gemini', vendor='gemini', protocol='openai_chat')
+    source.base_url = 'https://example.invalid/v1'
+    service = _vibey_service(tmp_path, [source])
+    gateway = ModelHubTurnGateway(service)
+    monkeypatch.setattr('vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled', lambda: False)
+    continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
+    harness = _Harness(engine, tmp_path, 'telegram', [], providers=registry_providers(media_loader=None))
+    harness.controller.model_hub_runtime = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+    request = harness.request('hello')
+    request.vibe_agent_model = 'menu-alias'
+    clock = Clock()
+    service.now, service.recovery = clock.now, clock.policy()
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+
+    def network_time():
+        return clock.elapsed - sum(clock.delays)  # peer may observe close after backoff
+
+    monkeypatch.setattr(loop, 'time', lambda: real_time() + network_time())
+    monkeypatch.setattr(transport, 'time', SimpleNamespace(monotonic=network_time))
+    monkeypatch.setattr(_common, 'time', SimpleNamespace(monotonic=network_time, time_ns=time.time_ns))
+    calls, cancelled = [], []
+    reading = asyncio.Event()
+    read = transport._read_content_chunk
+
+    async def observe_read(*args, **kwargs):
+        reading.set()
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(transport, '_read_content_chunk', observe_read)
+
+    async def respond(incoming):
+        calls.append(await incoming.json())
+        index = len(calls) - int(shape == 'admitted')
+        if index == 0:
+            return web.Response(status=503)  # opens the 120 s recovery window before the first stall
+        if index == 2 and shape == 'retry_error':
+            return web.json_response({'error': {'message': 'invalid request'}}, status=400)
+        start = network_time()
+        response = web.StreamResponse(headers={'Content-Type': 'text/event-stream'})
+        try:
+            if shape in ('ping', 'headers_only'):
+                clock.advance(200)
+                await response.prepare(incoming)
+                await asyncio.wait_for(reading.wait(), 2)
+                if shape == 'ping':
+                    reading.clear()
+                    await response.write(b': ping\n\n')
+                    await asyncio.wait_for(reading.wait(), 2)  # next read: ping received
+                    clock.advance(200)
+            if shape == 'slow':
+                clock.advance(290)
+            elif (index == 1 and shape != 'ping') or shape in ('always_silent', 'always_400'):
+                clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
+                await asyncio.sleep(0.02)  # dispatch due timers and the peer close
+                if shape == 'always_400':
+                    clock.advance(100)
+                else:
+                    clock.advance(300)
+                    await asyncio.wait_for(asyncio.Event().wait(), 2)
+            await response.prepare(incoming)
+            await response.write(_body('openai_chat', True))
+            return response
+        except asyncio.CancelledError:
+            cancelled.append(network_time() - start)
+            raise
+
+    try:
+        async with loopback_engine(tmp_path, service, respond):
+            await harness.agent.handle_message(request)
+    finally:
+        await gateway.close()
+    assert len(calls) == 1 + int(bool(stops)) + int(shape == 'admitted')
+    assert cancelled == stops
+    assert (harness.controller.im_client.sent == ['answer']) == (ending == 'answered')
+    sql = (Path(__file__).resolve().parents[1] / 'docs/plans/model-hub-first-byte.sql').read_text()
+    rows = run_read_only_query(sql, db_path=Path(engine.url.database), page_request=None,
+                               user_context=instance_owner_context()).rows
+    assert len(rows) == 1 and rows[0]['measured'] == 1
+    assert rows[0]['source'] == source.id and rows[0]['protocol'] == 'openai_chat'
+    assert rows[0]['slow_same_source'] == int(shape == 'always_400')
+    if stops:
+        assert rows[0]['cuts'] == rows[0][ending] == 1
+    else:
+        assert rows[0]['cuts'] == 0
+        record, = (await harness.context_rows())[-1].payload['cache']['stream_requests']
+        hop, = record['hops']
+        assert hop['first_byte_ms'] == (200000 if shape == 'ping' else 290000)
+        assert hop['first_output_ms'] == (400000 if shape == 'ping' else 290000)
+
+
 async def test_vibey_continues_a_silent_gemini_stream_once_after_thinking(
     engine, session, tmp_path, published, continuation_policy, monkeypatch,
 ) -> None:

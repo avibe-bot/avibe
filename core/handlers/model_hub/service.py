@@ -9690,7 +9690,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if decision.action == "fallback":
                 non_retryable_failure |= decision.reason not in RETRY_DELAYS
                 if recovery_request is not None and decision.reason in RETRY_DELAYS:
-                    recovery_request.start()
+                    stream_wait = getattr(request, "vibey_stream", None)
+                    early_cut = stream_wait is not None and stream_wait.early_cut
+                    if early_cut:
+                        stream_wait.patient = True
+                        stream_wait.early_cut = False
+                    recovery_request.start(after_first_byte_cut=early_cut)
                     recovery_request.reason = decision.reason
                 elif recovery_request is not None:
                     recovery_request.non_retryable_failure = True
@@ -9921,6 +9926,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Outside the recovery walk: this one exact re-admission must never
             # turn into a wait, failover, or third send if the replacement fails.
             pending.resending = True
+            stream_wait = getattr(kwargs.get('request'), 'vibey_stream', None)
+            if stream_wait is not None:
+                stream_wait.patient = True  # the exact replay has no further retry
             try:
                 return await self.resolve(**kwargs, recovery_request=pending, exact_replay=resolved)
             except _InvocationPlanChanged:

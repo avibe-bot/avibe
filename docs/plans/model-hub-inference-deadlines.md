@@ -426,3 +426,31 @@ the 120 s per-read idle bound. Native callers retain the 120 s prelude bound.
 This is a client-side resilience margin, not proof that a relay is healthy. The
 relay still needs its own request-body idle timeout, phase diagnostics, and
 attempt-ID propagation; those changes are tracked in the relay project.
+
+## Vibey first body byte (2026-12-20)
+
+This supersedes the initial 600 s wait above for retryable Vibey HTTP streams.
+The engine client gives each admitted attempt 300 s from dispatch through
+headers to the first nonempty body chunk. A ping counts; only the existing
+protocol observer decides when model output starts. After the first byte
+all inter-byte limits are unchanged. This is not a Turn or generation limit.
+
+After a first-byte cut, the rest of that POST has the original 600 s patience
+per attempt. If an earlier error opened a recovery window that expired during
+this attempt, the short cut opens a fresh window once. No other failure renews
+it. Pinned requests, single-use handbacks and the final exact replay keep full
+patience because they cannot take ordinary recovery. No change to native
+clients, direct providers, non-streaming calls or replay permissions.
+
+For settled requests, `cache.stream_requests` records each instrumented gateway
+POST's completion and ordered engine hops (Source ID, milliseconds from engine
+dispatch to first body and observed output, and the first-byte limit if cut).
+Missing observations stay null. The final hop is the one to use for successful
+first-byte/output percentiles; do not time from the outer upload. No content,
+new rows or retention policy. Interrupted requests without a returned report,
+invalid or oversized chains and older builds lack these observations.
+
+After 24 hours run `vibe data query --sql-file docs/plans/model-hub-first-byte.sql --limit 100`.
+The route is the first cut Source, otherwise the last Source. `slow_same_source`
+flags an answer whose retry also took at least the short limit to send a byte;
+investigate before release. Missing coverage is not a clean sample.

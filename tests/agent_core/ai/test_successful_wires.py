@@ -37,8 +37,11 @@ async def test_successful_wire_counts_exact_http_bytes_and_actual_serving_source
     req = replace(_direct_request(protocol), system='snow 雪\n"', successful_wires=receipts)
     source = "src_served0001"
     hop = {"source": source, "model": req.endpoint.model_id, "api": protocol, "provider": req.endpoint.provider}
-    headers = {"x-avibe-served-hop": json.dumps(hop), "x-avibe-source-kind": kind}
+    headers = {"x-avibe-served-hop": json.dumps(hop), "x-avibe-source-kind": kind,
+               "x-avibe-stream-hops": '[{"source_id":"src_served0001","text":"not a metric"}]'}
+    req = replace(req, stream_requests=[])
     sent, events = await _run(req, lambda _: httpx.Response(200, text=body, headers=headers), None, gateway=True)
+    assert req.stream_requests == []  # never record arbitrary header content, even alongside a valid receipt
     assert len(sent) == 1 and isinstance(events[-1], Done)
     assert type(receipts[0]['sent_at_us']) is int
     assert receipts == [{"body_bytes": len(sent[0].content), "source_id": source, "source_kind": kind, 'sent_at_us': ANY}]

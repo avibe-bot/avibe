@@ -141,8 +141,11 @@ class RecoveryRequest:
     last_upstream_failure: TurnUpstreamFailure | None = None
     quota: QuotaNotice | None = None
 
-    def start(self) -> None:
-        if self.started is None:
+    def start(self, *, after_first_byte_cut: bool = False) -> None:
+        # An already-admitted send can outlive a window opened by a prior
+        # error. Only the short first-byte cut can grant a fresh window;
+        # its patient retry uses ordinary expiry even if it too goes silent.
+        if self.started is None or (after_first_byte_cut and self.expired):
             self.started = self.policy.monotonic()
             self.started_at = self.policy.now()
             self.window_end = self.started_at + timedelta(seconds=self.policy.window_seconds)
