@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from email.message import Message
 import hashlib
+import io
+import json
 from pathlib import Path
 import platform
 import re
 import signal
 import sqlite3
 import subprocess
+import urllib.error
+import urllib.request
 
 import pytest
 import yaml
@@ -70,9 +75,21 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
     triggers = wf.get("on", wf.get(True))
     assert set(triggers) == {"workflow_dispatch"}
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"release_tag"}
+    assert set(inputs) == {
+        "release_tag",
+        "mode",
+        "upgrade_release_tag",
+        "long_gap_seconds",
+        "post_gap_poll_seconds",
+    }
     assert inputs["release_tag"]["required"] is True
     assert inputs["release_tag"]["type"] == "string"
+    assert inputs["mode"]["required"] is False
+    assert inputs["mode"]["default"] == "auto"
+    assert inputs["upgrade_release_tag"]["required"] is False
+    assert inputs["upgrade_release_tag"]["default"] == ""
+    assert inputs["long_gap_seconds"]["default"] == "90"
+    assert inputs["post_gap_poll_seconds"]["default"] == "60"
 
     assert wf["permissions"] == {"contents": "read"}
     assert "secrets." not in raw
@@ -104,7 +121,14 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
     assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
 
     run_step = next(step for step in job["steps"] if "smoke_desktop_first_open_attach.py" in step.get("run", ""))
-    assert run_step["env"] == {"RELEASE_TAG": "${{ inputs.release_tag }}"}
+    assert run_step["env"] == {
+        "GITHUB_TOKEN": "${{ github.token }}",
+        "RELEASE_TAG": "${{ inputs.release_tag }}",
+        "ATTACH_MODE": "${{ inputs.mode }}",
+        "UPGRADE_RELEASE_TAG": "${{ inputs.upgrade_release_tag }}",
+        "LONG_GAP_SECONDS": "${{ inputs.long_gap_seconds }}",
+        "POST_GAP_POLL_SECONDS": "${{ inputs.post_gap_poll_seconds }}",
+    }
 
     upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert upload["if"] == "always()"
@@ -156,7 +180,7 @@ def test_verified_wheel_checks_published_sha256_and_fails_closed(monkeypatch, tm
         ],
     }
 
-    monkeypatch.setattr(intel_smoke, "api_json", lambda _path, _root: release_doc)
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: release_doc)
     monkeypatch.setattr(intel_smoke, "download", lambda _url, dest, _limit: dest.write_bytes(payload))
 
     wheel = attach.verified_wheel("gh-v3.2.15rc4", "3.2.15rc4", tmp_path)
@@ -178,7 +202,7 @@ def test_verified_wheel_checks_published_sha256_and_fails_closed(monkeypatch, tm
         attach.verified_wheel("gh-v3.2.15rc4", "3.2.15rc4", bad_size_dir)
 
     # Missing wheel asset raises MissingAsset.
-    monkeypatch.setattr(intel_smoke, "api_json", lambda _path, _root: {**release_doc, "assets": []})
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: {**release_doc, "assets": []})
     with pytest.raises(intel_smoke.MissingAsset):
         attach.verified_wheel("gh-v3.2.15rc4", "3.2.15rc4", tmp_path)
 
@@ -187,12 +211,12 @@ def test_verified_wheel_checks_published_sha256_and_fails_closed(monkeypatch, tm
         **release_doc,
         "assets": [{"name": "avibe_os-3.2.15rc4-py3-none-any.whl", "digest": "md5:1234", "size": len(payload)}],
     }
-    monkeypatch.setattr(intel_smoke, "api_json", lambda _path, _root: bad_digest_doc)
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: bad_digest_doc)
     with pytest.raises(ValueError):
         attach.verified_wheel("gh-v3.2.15rc4", "3.2.15rc4", tmp_path)
 
     # Draft release fails closed.
-    monkeypatch.setattr(intel_smoke, "api_json", lambda _path, _root: {**release_doc, "draft": True})
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: {**release_doc, "draft": True})
     with pytest.raises(ValueError):
         attach.verified_wheel("gh-v3.2.15rc4", "3.2.15rc4", tmp_path)
 
@@ -1171,8 +1195,8 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
     monkeypatch.setattr(Path, "stat", fake_stat)
     monkeypatch.setattr(intel_smoke, "command", lambda *argv, timeout=30: b"ok")
     monkeypatch.setattr(intel_smoke, "occupied", lambda: False)
-    monkeypatch.setattr(intel_smoke, "tag_commit", lambda _tag, _root: "1" * 40)
-    monkeypatch.setattr(intel_smoke, "api_json", lambda _path, _root: release_doc)
+    monkeypatch.setattr(attach, "github_tag_commit", lambda _tag, _root: "1" * 40)
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: release_doc)
 
     downloaded: list[str] = []
 
@@ -1189,6 +1213,7 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
 
     assert evidence.data["verdicts"]["wheel_verify"] == "pass"
     assert evidence.data["verdicts"]["signed_checksums"] == "missing_asset"
+    assert evidence.data["failure_reason"] == "signed_checksums_missing_asset"
     assert evidence.data["verdicts"]["dmg_checksum"] == "not_run"
     assert evidence.data["verdicts"]["script_install"] == "not_run"
     assert evidence.data["verdicts"]["app_launch"] == "not_run"
@@ -1197,3 +1222,143 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
         "Avibe_3.2.15-rc.4_aarch64-apple-darwin.SHA256SUMS",
         "Avibe_3.2.15-rc.4_aarch64-apple-darwin.SHA256SUMS.sig",
     ]
+
+
+def test_isolated_envs_never_leak_github_tokens(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_secret_token_should_not_leak")
+    monkeypatch.setenv("GH_TOKEN", "ghp_secret_token_should_not_leak")
+    _, _, _, _, service_env, desktop_env = attach._isolated_envs(tmp_path)
+    assert "GITHUB_TOKEN" not in service_env
+    assert "GH_TOKEN" not in service_env
+    assert "GITHUB_TOKEN" not in desktop_env
+    assert "GH_TOKEN" not in desktop_env
+
+
+def test_github_api_json_auth_redirect_stripping_and_closed_failure_reasons(monkeypatch, tmp_path: Path):
+    captured_requests: list[urllib.request.Request] = []
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+    class FakeOpener:
+        def __init__(self, behavior):
+            self.behavior = behavior
+
+        def open(self, req: urllib.request.Request, timeout: int = 30):
+            captured_requests.append(req)
+            return self.behavior(req)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_example_token")
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_h: FakeOpener(lambda _r: FakeResponse(b'{"tag_name":"gh-v3.2.15rc5"}')),
+    )
+    data = attach.github_api_json("releases/tags/gh-v3.2.15rc5", tmp_path)
+    assert data == {"tag_name": "gh-v3.2.15rc5"}
+    assert captured_requests[0].get_header("Authorization") == "Bearer ghs_example_token"
+    assert "Authorization" in captured_requests[0].unredirected_hdrs
+
+    # Redirect handler strips Authorization on HTTPS redirects and blocks HTTP redirects.
+    handler = attach._HttpsOnlyApiRedirectHandler()
+    redirected = handler.redirect_request(
+        captured_requests[0],
+        None,
+        302,
+        "Found",
+        Message(),
+        "https://objects.githubusercontent.com/some/path",
+    )
+    assert redirected is not None
+    assert redirected.get_header("Authorization") is None
+    with pytest.raises(attach.AttachAssertionError) as http_redir:
+        handler.redirect_request(
+            captured_requests[0],
+            None,
+            302,
+            "Found",
+            Message(),
+            "http://example.com/downgrade",
+        )
+    assert http_redir.value.reason == "github_api_non_https_redirect"
+
+    # Rate-limited 403 -> github_api_rate_limited.
+    rate_hdrs = Message()
+    rate_hdrs["X-RateLimit-Remaining"] = "0"
+
+    def raise_rate_limit(req):
+        raise urllib.error.HTTPError(req.full_url, 403, "rate limit", rate_hdrs, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_h: FakeOpener(raise_rate_limit))
+    with pytest.raises(attach.AttachAssertionError) as rl_exc:
+        attach.github_api_json("releases/tags/gh-v3.2.15rc5", tmp_path)
+    assert rl_exc.value.reason == "github_api_rate_limited"
+
+    # 404 -> MissingAsset.
+    def raise_404(req):
+        raise urllib.error.HTTPError(req.full_url, 404, "not found", Message(), io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_h: FakeOpener(raise_404))
+    with pytest.raises(intel_smoke.MissingAsset):
+        attach.github_api_json("releases/tags/gh-v3.2.15rc5", tmp_path)
+
+    # 502 -> github_api_http_502.
+    def raise_502(req):
+        raise urllib.error.HTTPError(req.full_url, 502, "bad gateway", Message(), io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_h: FakeOpener(raise_502))
+    with pytest.raises(attach.AttachAssertionError) as e502:
+        attach.github_api_json("releases/tags/gh-v3.2.15rc5", tmp_path)
+    assert e502.value.reason == "github_api_http_502"
+
+    # Network error -> github_api_network_error.
+    def raise_net(_req):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_h: FakeOpener(raise_net))
+    with pytest.raises(attach.AttachAssertionError) as net_exc:
+        attach.github_api_json("releases/tags/gh-v3.2.15rc5", tmp_path)
+    assert net_exc.value.reason == "github_api_network_error"
+
+
+@pytest.mark.parametrize(
+    ("exc_to_raise", "expected_reason"),
+    [
+        (intel_smoke.DownloadError("403"), "wheel_verify_download_error"),
+        (TimeoutError("timed out"), "wheel_verify_timeout"),
+        (subprocess.CalledProcessError(7, ["cmd"]), "wheel_verify_cmd_exit_7"),
+        (ValueError("bad digest"), "wheel_verify_ValueError"),
+    ],
+)
+def test_evidence_stage_never_leaves_failure_reason_null(exc_to_raise: Exception, expected_reason: str):
+    ev = attach.Evidence()
+    with pytest.raises(type(exc_to_raise)):
+        with ev.stage("wheel_verify"):
+            raise exc_to_raise
+    assert ev.data["verdicts"]["wheel_verify"] == "fail"
+    assert ev.data["failure_reason"] == expected_reason
+
+
+def test_main_prints_and_summarizes_non_null_failure_reason(monkeypatch, tmp_path: Path, capsys):
+    summary_file = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    def fake_run(evidence: attach.Evidence, _root: Path) -> None:
+        with evidence.stage("wheel_verify"):
+            raise attach.AttachAssertionError("github_api_rate_limited")
+
+    monkeypatch.setattr(attach, "run", fake_run)
+    rc = attach.main()
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "FAILURE_REASON=github_api_rate_limited" in out
+    assert "FAILURE_REASON=github_api_rate_limited" in summary_file.read_text(encoding="utf-8")
+    payload = json.loads((tmp_path / attach.RESULT_FILENAME).read_text(encoding="utf-8"))
+    assert payload["verdicts"]["wheel_verify"] == "fail"
+    assert payload["failure_reason"] == "github_api_rate_limited"
