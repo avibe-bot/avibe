@@ -218,28 +218,54 @@ def test_install_ps1_embeds_desktop_trampoline_marker_and_uninstall_notice_contr
     reason="Requires Windows with pwsh for live install.ps1 trampoline behavior tests",
 )
 def test_install_ps1_uninstall_keeps_desktop_trampoline_and_ignores_old_generations_live_on_windows(tmp_path):
-    """Run real install.ps1 -Uninstall against a Desktop trampoline + old retained generation."""
+    """Run real install.ps1 -Uninstall in a fully isolated profile + UV_TOOL_DIR.
+
+    Proves:
+    1. Desktop trampoline ``vibe.cmd`` is kept in place with the Desktop notice.
+    2. Old retained ``install-generations/*/bin/vibe.exe`` is NOT executed as a
+       stopper (so an older pre-#5924 generation cannot stop a live Desktop
+       runtime).
+    3. An out-of-scope fixture directory outside the test ``UV_TOOL_DIR`` is
+       completely untouched.
+    """
     ps1_path = REPO_ROOT / "install.ps1"
     profile = tmp_path / "profile"
+    local_app_data = profile / "AppData" / "Local"
+    roaming_app_data = profile / "AppData" / "Roaming"
     stable_bin = profile / ".local" / "bin"
     avibe_home = profile / ".avibe"
     old_gen_bin = avibe_home / "runtime" / "install-generations" / "old-gen-1" / "bin"
-    stable_bin.mkdir(parents=True)
-    old_gen_bin.mkdir(parents=True)
+    isolated_uv_tools = tmp_path / "isolated-uv-tools"
+    out_of_scope_tool = tmp_path / "other-uv-tools" / "avibe-os"
+    for directory in (local_app_data, roaming_app_data, stable_bin, old_gen_bin, isolated_uv_tools, out_of_scope_tool):
+        directory.mkdir(parents=True)
 
     trampoline = stable_bin / "vibe.cmd"
     trampoline.write_text(
         "@echo off\r\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\r\nrem Managed by Avibe Desktop.\r\n",
         encoding="utf-8",
     )
-    # Plant a sentinel file if an old retained generation stopper were ever executed.
-    sentinel = tmp_path / "old-gen-stop-invoked.txt"
+    # Plant an invalid PE under the retained generation: if install.ps1 ever
+    # tried to invoke it as a stopper, Stop-AvibeService would print a
+    # "'...old-gen-1\bin\vibe.exe stop' failed" warning instead of reporting
+    # "No installed vibe could be asked to stop the service."
     old_vibe = old_gen_bin / "vibe.exe"
     old_vibe.write_bytes(b"not-a-valid-pe-should-never-be-executed")
+    out_of_scope_marker = out_of_scope_tool / "keep.txt"
+    out_of_scope_marker.write_text("untouched\n", encoding="utf-8")
 
+    drive, tail = os.path.splitdrive(str(profile))
     env = dict(os.environ)
     env["USERPROFILE"] = str(profile)
+    env["HOMEDRIVE"] = drive
+    env["HOMEPATH"] = tail
+    env["LOCALAPPDATA"] = str(local_app_data)
+    env["APPDATA"] = str(roaming_app_data)
     env["UV_TOOL_BIN_DIR"] = str(stable_bin)
+    env["UV_TOOL_DIR"] = str(isolated_uv_tools)
+    env["XDG_DATA_HOME"] = str(tmp_path / "xdg-data")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg-config")
+    env["XDG_CACHE_HOME"] = str(tmp_path / "xdg-cache")
     env.pop("AVIBE_HOME", None)
     env["PATH"] = f"{stable_bin};{env.get('PATH', '')}"
 
@@ -254,5 +280,7 @@ def test_install_ps1_uninstall_keeps_desktop_trampoline_and_ignores_old_generati
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert trampoline.is_file(), "install.ps1 -Uninstall must leave Desktop trampoline vibe.cmd in place"
     assert "Avibe Desktop's vibe launcher remains at" in proc.stdout
-    assert not sentinel.exists()
+    assert "No installed vibe could be asked to stop the service." in proc.stdout
+    assert "old-gen-1" not in proc.stdout and "old-gen-1" not in proc.stderr
+    assert out_of_scope_marker.is_file(), "out-of-scope uv tools must never be touched"
     assert not (avibe_home / "runtime" / "install-generations").exists()

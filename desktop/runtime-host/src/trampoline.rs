@@ -9,7 +9,7 @@
 //! Python (`-I -B -m vibe ...`) so terminal and IDE commands survive Desktop
 //! self-updates and `prune_superseded`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -1198,28 +1198,15 @@ fn backup_and_install_windows_trampoline_core(
     atomic_write_bytes(&backup_dir.join(BACKUP_METADATA_FILE), &encoded_meta, true, None)
         .map_err(|_| TrampolineError::BackupFailed)?;
 
-    // Exclusively reserve `<dir>\vibe.cmd` without clobbering any sibling file.
-    let mut cmd_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&installed_trampoline_path)
-        .map_err(|err| {
-            if err.kind() == ErrorKind::AlreadyExists {
-                TrampolineError::Collision
-            } else {
-                TrampolineError::InstallFailed
-            }
-        })?;
-    if cmd_file
-        .write_all(trampoline_body.as_bytes())
-        .and_then(|()| cmd_file.sync_all())
-        .is_err()
-    {
-        drop(cmd_file);
-        let _ = fs::remove_file(&installed_trampoline_path);
-        return Err(TrampolineError::InstallFailed);
-    }
-    drop(cmd_file);
+    // Exclusively publish complete `<dir>\vibe.cmd` atomically without
+    // clobbering any sibling file or leaving a partial file on crash/power loss.
+    write_bytes_atomic_noclobber(&installed_trampoline_path, trampoline_body.as_bytes()).map_err(|err| {
+        if err.kind() == ErrorKind::AlreadyExists {
+            TrampolineError::Collision
+        } else {
+            TrampolineError::InstallFailed
+        }
+    })?;
 
     if !smoke_fn(&installed_trampoline_path) {
         if trampoline_matches_backup(&installed_trampoline_path, Some(&trampoline_sha256)) {
@@ -1461,7 +1448,7 @@ pub fn restore_trampoline_from_backup_for_launcher(backup_dir: &Path, expected_l
                         if sha256_hex(&bytes) != expected {
                             return false;
                         }
-                        write_bytes_no_clobber(&meta.original_path, &bytes).is_ok()
+                        write_bytes_atomic_noclobber(&meta.original_path, &bytes).is_ok()
                     }
                     Err(_) => false,
                 }
@@ -1521,13 +1508,16 @@ pub fn restore_trampoline_from_backup_for_launcher(backup_dir: &Path, expected_l
     true
 }
 
-fn write_bytes_no_clobber(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(dest)?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(dest);
-        return Err(err);
-    }
+/// Stages complete `bytes` into a same-directory temporary file, syncs it to
+/// disk, and publishes it to `dest` atomically ONLY IF `dest` does not exist
+/// (`persist_noclobber`). Never leaves a zero-byte or partial file at `dest`
+/// and never unlinks or clobbers a concurrently arrived file at `dest`.
+fn write_bytes_atomic_noclobber(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(dest).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -2120,6 +2110,21 @@ printf '\n'
             &backup_dir,
             Some(&vibe_exe)
         ));
+    }
+
+    #[test]
+    fn write_bytes_atomic_noclobber_publishes_complete_bytes_and_refuses_occupied_dest() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("vibe.exe");
+
+        // Fresh destination receives complete bytes atomically.
+        write_bytes_atomic_noclobber(&dest, b"MZ-complete-payload").expect("publish to absent dest");
+        assert_eq!(fs::read(&dest).unwrap(), b"MZ-complete-payload");
+
+        // Occupied destination fails with AlreadyExists and leaves existing bytes untouched.
+        let err = write_bytes_atomic_noclobber(&dest, b"MZ-must-not-clobber").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dest).unwrap(), b"MZ-complete-payload");
     }
 
     #[cfg(unix)]
