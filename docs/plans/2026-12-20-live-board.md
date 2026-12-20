@@ -191,8 +191,8 @@ States, each drawn on a desktop and a phone:
 | A normal day | One Bot has three (one of them stopped): two lines and 「还有 1 件」. The other has one with no hurry, a line without a mark, and 「1 条看一眼」 |
 | Nothing wants a reply | The head says 「没有事找你」. No line and no numeral is on the sheet; each Bot keeps its sentence and its dots |
 
-With no Sessions today the summary is absent and the Inbox is as it ships
-(proposed; not drawn).
+The summary is there when any Session is active today or any ask is listed. With
+neither, it is absent and the Inbox is as it ships (proposed; not drawn).
 
 Placement: the first thing under the Inbox page head; on a phone, which shows no
 page head, the first thing on the page, above the search field. It replaces the
@@ -231,6 +231,17 @@ The board shows work, not asks.
   ask marked as stopping it and is in another column, its card stays in that
   column and carries the warm dot and 「找你」 (not drawn).
 - Selected card: mint outline. Nothing else changes.
+- **「还有 N」 is a control.** It unfolds that column of that lane in place; at
+  the end of the unfolded column the same line reads 「收起」 and folds it back.
+  Same type and place as the plain line (muted; ink on hover), so the still
+  does not change. Nothing on the board is out of reach.
+- **A Bot with no Sessions today** is its lane head alone (face, name,
+  sentence, 「N 件找你」): no empty grid. A board with no Sessions at all is
+  four grey zeros over such heads, with no sentence added.
+- **A narrow board.** Below 880 px of the board's own width (four columns of at
+  least 200 px, their gaps and the lane's padding) the board takes the phone's
+  form (section 4.3), whatever the window's width: the sidebar and a side panel
+  count. It is never laid out two by two: that would cut every lane in half.
 
 ### 4.3 Board on a phone: `BoardPhone`, `Strip` (`kit/board/board.tsx`)
 
@@ -245,6 +256,17 @@ The board shows work, not asks.
   otherwise 推进中, and so on), so the first screen is never an empty column.
 - An empty column says 「这一列现在没有会话」 when it is the one in front; as the
   edge of the next column it stays blank.
+- A column is never wider than 448 px. On a phone that changes nothing; on a
+  narrow desktop board it shows one column and most of the next, not one very
+  wide card.
+- A Bot that has asks but no card in the column in front still gets its compact
+  head at the end of that column, so its 「N 件找你」 can be reached. A Bot with
+  neither is left out of the column.
+- **Many Bots.** Up to four Bots the strip has one row of dots per Bot in each
+  cell, as drawn. With five or more a cell is one field of dots in Bot order,
+  wrapping to at most three rows; the count above it stays the truth. The rows
+  were never labelled, so nothing readable is lost, and the strip stays near
+  110 px.
 - Swiping between columns is the baseline in section 8 and must not change.
 
 ### 4.4 Session panel: `SessionPanel` (`kit/board/panel.tsx`)
@@ -621,7 +643,10 @@ drag surface.
   phone a drag up pushes the board closed.
 - The arrow shows where a release would go: it points down, flattens to a bar
   half-way, and bends up past half.
-- There is no other open or close control.
+- There is no other open or close control on the screen. Back (the browser's,
+  Android's, the iOS edge swipe) closes the open board, as a tap on the pill
+  does: opening is the summary growing in place, not a page the reader went to,
+  so Back must not leave the Inbox while the board is open.
 
 ## 7. Opening and closing: the summary grows into the board
 
@@ -873,4 +898,7 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.
+- States ruled in words and not drawn: the unfolded quiet column and its
+  「收起」; a lane that is its head alone; the board in the phone's form on a
+  narrow desktop; the strip with five or more Bots (sections 4.2, 4.3).
 - What the board shows a Member of someone else's workspace.
