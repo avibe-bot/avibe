@@ -10258,5 +10258,31 @@
       "instance-ended": "实例结束了这次交接。",
       "connection-lost": "连接断开，交接已结束。"
     }
+  },
+  "live": {
+    "asks": "{{n}} 件找你",
+    "asks.title": "找你",
+    "asks.of": "{{name}} 找你",
+    "asks.more": "还有 {{n}} 件",
+    "asks.looks": "{{n}} 条看一眼",
+    "asks.replied": "你回过 {{n}} 件",
+    "asks.youReplied": "你 {{at}} 回过",
+    "asks.youRepliedWith": "你 {{at}} 回过：{{text}}",
+    "asks.clear": "清掉",
+    "asks.cleared": "清掉了「{{subject}}」",
+    "asks.undo": "撤销",
+    "asks.failed.answer": "没发出去，再点一次",
+    "asks.failed.dismiss": "没清掉，再点一次",
+    "asks.failed.undo": "没撤销，再点一次",
+    "clear": "没有事找你",
+    "when": {
+      "blocked": "停着等",
+      "today": "今天",
+      "whenever": "不急"
+    },
+    "tier": {
+      "read": "看一眼",
+      "answered": "你回过"
+    }
   }
 }
