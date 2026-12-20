@@ -132,6 +132,21 @@ prototype's.
 - The warm dot, the red dot, the waiting ring and the grey dot do not move.
 - Frames are stills: they draw the working dot at full opacity and no cue.
 
+While a card travels, nothing is drawn through it or over it (added with the
+first build, 2026-12-20; the prototype flew a quiet card translucent):
+
+- The card that changed column flies on an opaque face, a backing in
+  `live-raised` under its content from the first frame, and above everything
+  else that moves. Once it lands the backing fades out on the base duration, so
+  a quiet card settles into its translucent look. No shadow is added. Neighbours
+  that only shift inside their column keep their look.
+- A card with no place to come from (the one a fold lets in when another
+  leaves) fades in where it stands over the second half of the travel, so it
+  never appears in a slot its neighbour is still leaving. Under reduced motion
+  it is there at once.
+- A change that arrives while the summary is opening or closing waits for the
+  flight to end (section 7).
+
 ## 4. Components and their states
 
 All kit components take props only; every state a frame shows is a prop.
@@ -695,6 +710,9 @@ Rules that keep the flight readable:
 - Each piece of glass is a plate with two layers, the summary's look fading out
   and the board's fading in. No shadow or tint is animated.
 - A flight can be caught mid-way and reversed.
+- The feed stands still for the flight. The summary and the board keep the
+  Sessions they had when it began, also while the handle is held; a change is
+  applied at rest, where the card travels with its cue (section 3.1).
 
 **Numbers.** `ss(a, b)` is a smoothstep of `p` between `a` and `b`.
 
