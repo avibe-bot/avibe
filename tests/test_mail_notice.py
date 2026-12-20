@@ -1,0 +1,264 @@
+"""Mail waiting cycles across the actual supervisor, admission writer and durable Turn manager."""
+
+import asyncio
+import json
+from threading import Event
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy import event, select
+
+from config.v2_config import V2Config
+from core.agent_input import harness_label, mail_notice_text
+from core.inbox_events import bus
+from core.mail import MailError, MailStore
+from core.mail_notice import MailNoticeHandler, after_read, notify_arrival
+from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
+from core.services.agent_steering import SteerOutcome, result as steer_result
+from core.session_turns import DeliveryRequest
+from storage import message_deliveries as deliveries
+from storage.models import agent_sessions, agents, messages, runtime_records, state_meta
+from tests.test_mail import _seed
+from tests.test_session_delivery_fsm import _context, _fsm_schema_template, _rows, managers  # noqa: F401
+
+
+@pytest.fixture
+def mailbox(managers):
+    manager, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        _seed(conn)
+    return MailStore(engine, V2Config.default()), MailNoticeHandler(manager)
+
+
+def _items(handler):
+    items, more = handler.scan(limit=4, occupied=frozenset(), cursor=None)
+    assert not more
+    return [item for item in items if not item.cursor_only]
+
+
+def _send(store):
+    letter = store.create("ses_alice", "bob", "secret subject", "private body")
+    notify_arrival(store.engine, "bob")
+    return letter
+
+
+def _accept(manager, context, turn_id, backend="vibey"):
+    context.platform_specific.update(turn_token=turn_id, agent_runtime_turn_token=f"runtime-{turn_id}")
+    manager._active_identity = lambda backend, sid, logical: (logical, f"native-{logical}")
+    manager.on_native_start(context, backend=backend, runtime_key=f"key-{turn_id}", runtime_turn_id=f"runtime-{turn_id}")
+
+
+async def test_busy_bot_never_steered_and_only_current_count_reaches_dispatch_and_message(mailbox):
+    store, handler = mailbox
+    manager = handler.manager
+    active = await manager.deliver(DeliveryRequest("ses_bob", "p3", content="current"))
+    _accept(manager, _context("ses_bob"), active.turn_id)
+    for _ in range(5):
+        _send(store)
+    assert not _items(handler)
+    assert len(_rows(store.engine)) == 1
+    assert await manager.terminalize_turn(active.turn_id)
+    item, = _items(handler)
+    _send(store)  # Even the scan is too early to freeze the count.
+    manager._run = AsyncMock()
+    await handler.process(item)
+    await handler.process(item)  # stale worker
+    manager._run.assert_awaited_once()
+    session, context, text = manager._run.await_args.args[:3]
+    assert session == "ses_bob" and text == mail_notice_text(6)
+    assert harness_label(context.platform_specific) == "Mail"
+    notice, = [row for row in _rows(store.engine) if row["dispatch_text"] == text]
+    assert notice["priority"] == "p3" and notice["turn_role"] == "initial"
+    history = json.loads(notice["delivery_history_json"])["events"]
+    assert history[0]["policy"] == {"id": "default", "reason": "trigger:mail"}
+    _accept(manager, context, notice["turn_id"])
+    with store.engine.connect() as conn:
+        row = conn.execute(select(messages).where(messages.c.id == notice["id"])).mappings().one()
+        assert row["content_text"] == text and row["source"] == "harness"
+        captured = json.dumps([dict(row), notice, text, context.platform_specific], default=str)
+        assert all(value not in captured for value in ("alice", "secret subject", "private body"))
+    assert await manager.terminalize_turn(notice["turn_id"])
+    _send(store)
+    assert not _items(handler)  # delivered, no read yet
+    store.read_unread("bob", 1, "ses_bob")
+    _send(store)
+    after_read(store.engine, "bob")  # A delayed post-commit hook cannot cancel a later arrival.
+    assert len(_items(handler)) == 1
+
+
+@pytest.mark.parametrize("read", [1, 2])
+async def test_read_before_start_cancels_even_a_scanned_notice(mailbox, read):
+    store, handler = mailbox
+    _send(store)
+    _send(store)
+    item, = _items(handler)
+    store.read_unread("bob", read, "ses_bob")
+    after_read(store.engine, "bob")
+    await handler.process(item)
+    assert not _rows(store.engine) and not _items(handler)
+    assert store.unread_count("bob") == 2 - read
+
+
+@pytest.mark.parametrize("reason", ["off", "disabled", "archived", "removed"])
+async def test_stale_scan_cannot_install_callback_while_ineligible(mailbox, reason, monkeypatch):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    with store.engine.begin() as conn:
+        if reason == "off":
+            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+        elif reason == "disabled":
+            conn.execute(agents.update().where(agents.c.id == "bob").values(enabled=0))
+        elif reason == "archived":
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_bob").values(status="archived"))
+        else:
+            conn.execute(agents.update().where(agents.c.id == "bob").values(archived_at="t"))
+    handler.manager.deliver = AsyncMock()
+    await handler.process(item)
+    assert not _items(handler)
+    handler.manager.deliver.assert_not_called()
+    if reason == "off":
+        monkeypatch.setattr(bus, "publish", lambda *args: pytest.fail("switch off published a hint"))
+        notify_arrival(store.engine, "bob")
+        after_read(store.engine, "bob")
+    assert not _rows(store.engine)
+
+
+async def test_purge_and_failed_wake_do_not_leak_or_lose_mail(mailbox, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    store, handler = mailbox
+    monkeypatch.setattr(bus, "publish", lambda *args: (_ for _ in ()).throw(RuntimeError("offline")))
+    with monkeypatch.context() as clock:
+        clock.setattr("core.mail._now", lambda: datetime.now(timezone.utc) - timedelta(days=2))
+        _send(store)
+    item, = _items(handler)
+    assert store.purge(1) == 1
+    await handler.process(item)
+    assert not _rows(store.engine)
+    _send(store)
+    assert store.unread_count("bob") == 1 and len(_items(handler)) == 1
+
+
+async def test_failed_start_rolls_back_and_older_fifo_fence_is_not_bypassed(mailbox, monkeypatch):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    with monkeypatch.context() as patch:
+        patch.setattr(handler.manager, "_claim_start_batch", lambda *args, **kwargs: None)
+        await handler.process(item)
+    assert not _rows(store.engine) and _items(handler)
+    await handler.manager.deliver(DeliveryRequest("ses_bob", "p3", content="older", admission_only=True))
+    await handler.process(item)
+    assert [r["dispatch_text"] for r in _rows(store.engine)] == ["older"]
+    assert not _items(handler)
+
+
+@pytest.mark.parametrize("mode", ["arrival", "restart", "busy"])
+async def test_supervisor_wakes_idle_bot_from_arrival_or_after_restart(mailbox, managers, mode):
+    store, handler = mailbox
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    started = asyncio.Event()
+    scanned = Event()
+    original_scan = handler.scan
+    if mode == "busy":
+        active = await handler.manager.deliver(DeliveryRequest("ses_bob", "p3", content="current"))
+        _accept(handler.manager, _context("ses_bob"), active.turn_id)
+        # The fixture's capture-only runner does not project the live status.
+        with store.engine.begin() as conn:
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == "ses_bob").values(agent_status="running"))
+        _send(store)
+    if mode == "restart":
+        store.create("ses_alice", "bob", "", "")  # crash before notifying
+        handler = MailNoticeHandler(managers[1])  # separate engine on the same DB
+    else:
+        def observing_scan(**kwargs):
+            page = original_scan(**kwargs)
+            scanned.set()
+            return page
+        handler.scan = observing_scan
+
+    async def run(sid, context, text, **kwargs):
+        assert sid == "ses_bob" and text == mail_notice_text(1)
+        started.set()
+
+    handler.manager._run = run
+    supervisor.register(RuntimeWorkLane.MAIL_NOTICES, handler)
+    try:
+        await supervisor.activate()
+        if mode != "restart":
+            assert await asyncio.to_thread(scanned.wait, 5)
+            assert not started.is_set()
+        if mode == "arrival":
+            await asyncio.to_thread(_send, store)
+        elif mode == "busy":
+            assert await handler.manager.terminalize_turn(active.turn_id)
+        await asyncio.wait_for(started.wait(), timeout=5)
+    finally:
+        await supervisor.stop()
+    rows = _rows(store.engine)
+    assert len(rows) == (2 if mode == "busy" else 1)
+    assert [r["dispatch_text"] for r in rows if r["state"] == "claimed"] == [mail_notice_text(1)]
+
+
+async def test_concurrent_arrival_owns_writer_before_count_at_turn_start(mailbox, managers):
+    store, handler = mailbox
+    other = MailStore(managers[3], store.config)
+    _send(store)
+    item, = _items(handler)
+    inserting, claiming = Event(), Event()
+
+    @event.listens_for(other.engine, "before_cursor_execute")
+    def hold_writer(conn, cursor, sql, *args):
+        if sql.startswith("INSERT INTO mail_letters"):
+            inserting.set()
+            assert claiming.wait(5)
+
+    @event.listens_for(store.engine, "before_cursor_execute")
+    def competing_claim(conn, cursor, sql, *args):
+        if sql == "BEGIN IMMEDIATE":
+            claiming.set()
+
+    arrival = asyncio.create_task(asyncio.to_thread(_send, other))
+    try:
+        assert await asyncio.to_thread(inserting.wait, 5)
+        await handler.process(item)
+    finally:
+        claiming.set()
+        await arrival
+    assert [r["dispatch_text"] for r in _rows(store.engine)] == [mail_notice_text(2)]
+
+
+@pytest.mark.parametrize("priority", ["p0", "p1", "p3"])
+async def test_ordinary_inputs_have_no_late_callback_or_mail_io_with_switch_off(mailbox, priority):
+    store, handler = mailbox
+    manager = handler.manager
+    with store.engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
+    with pytest.raises(MailError, match="mailbox_disabled"):
+        _send(store)
+    assert not _items(handler)
+    with store.engine.connect() as conn:
+        assert not conn.scalar(select(runtime_records.c.id).where(runtime_records.c.record_key == "bob"))
+    text = "unchanged\nuser input  \u2603"
+    request = DeliveryRequest("ses_fsm", priority, content=text)
+    assert request.reserve_when_idle is None
+    sql = []
+    event.listen(store.engine, "before_cursor_execute", lambda conn, cur, stmt, *args: sql.append(stmt))
+    result = await manager.deliver(request)
+    assert result.turn_id
+    with store.engine.connect() as conn:
+        turn = deliveries.get_turn(conn, result.turn_id)
+        rows = deliveries.initial_deliveries_for_turn(conn, result.turn_id)
+        assert manager._prepare_turn_dispatch(_context(), turn, rows)[1] == text
+    _accept(manager, _context(), result.turn_id, "codex")
+    if priority == "p1":
+        manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+        steered = await manager.deliver(DeliveryRequest("ses_fsm", "p1", content="steer " + text))
+        assert steered.state == "accepted"
+        assert manager._steer.await_args.args[1].text == "steer " + text
+    assert await manager.terminalize_turn(result.turn_id)
+    with store.engine.connect() as conn:
+        stored = conn.scalar(select(messages.c.content_text).where(messages.c.id == result.delivery_id))
+        assert stored == text
+    assert all("mail_letters" not in stmt and "mail_notice" not in stmt for stmt in sql)
