@@ -14483,6 +14483,13 @@ async def sessions_messages_create(session_id: str):
         # This is an action, not a caller-supplied replacement prompt. Do not
         # accept attachments, identities, or quick-reply metadata alongside it.
         payload = {"text": "continue"}
+    # Answer attribution is a server fact, never a caller hint, even for a plain send.
+    incoming_metadata = payload.get('metadata') or {}
+    if not isinstance(incoming_metadata, dict):
+        return _coded_error_response('invalid_answer', 'invalid_answer', 400)
+    incoming_metadata.pop('answers_message', None)
+    incoming_metadata.pop('_answer_reference', None)
+    payload['metadata'] = incoming_metadata
     try:
         answer = message_answers.parse(payload)
     except (ValueError, TypeError, AttributeError):
@@ -14655,7 +14662,9 @@ async def sessions_messages_create(session_id: str):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, current_session, user_context)
             if answer is not None:
-                refused = message_answers.prepare(conn, session_id, web_push_user_key, answer, context=authorization)
+                refused = message_answers.prepare(
+                    conn, session_id, web_push_user_key, answer, context=authorization, metadata=incoming_metadata,
+                )
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None

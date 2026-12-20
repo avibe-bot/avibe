@@ -90,7 +90,7 @@ def _key(session_id: str, principal: str, answer: Answer):
     )
 
 
-def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None) -> dict | None:
+def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, metadata=None) -> dict | None:
     """Return refusal/replay or legacy passthrough; None reserves an answer Delivery."""
     existing = conn.execute(select(operations).where(_key(session_id, principal, answer))).mappings().first()
     if existing:
@@ -136,7 +136,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
     target = conn.execute(
         select(
             messages.c.author, messages.c.content_json, messages.c.created_at, messages.c.delivered_at,
-            messages.c.type, messages.c.context_seq,
+            messages.c.type, messages.c.context_seq, messages.c.content_text,
             literal_column(MESSAGE_TURN_ID_SQL).label("question_turn_id"),
         )
         .where(messages.c.id == answer.request_id, messages.c.session_id == session_id)
@@ -148,7 +148,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
     # Only the authenticated chat POST passes its reader, after rechecking
     # send rights under this writer lock. A guessed id on a discarded branch
     # must never grant the exception, even if the envelope record survived.
-    open_text = False
+    visible = open_text = False
     if context is not None and context.has_role('member') and session_digest.enabled(conn):
         from storage import envelopes
 
@@ -156,7 +156,9 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
             visible = envelopes.visible_target(
                 mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
             ) and inbox_questions._chat(conn, context, session_id) is not None
-        if not visible and not answer.legacy:
+        if not visible:
+            if answer.legacy:
+                return {'legacy_passthrough': True}
             return refuse('not_found', 404)
         open_text = visible and not answer.quick and envelopes.is_open(conn, session_id, answer.request_id)
     content = json.loads(target["content_json"] or "{}")
@@ -197,8 +199,17 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         if answer.legacy:
             return {"legacy_passthrough": True}
         return {"status": 400, "body": {"error": {"code": "invalid_answer"}}}
-    if answer.legacy:
+    def admit():
+        if visible and metadata is not None:
+            from core.agent_input import answer_reference
+
+            metadata['answers_message'] = answer.request_id
+            text = target['content_text'] or content.get('text') or ''
+            metadata['_answer_reference'] = answer_reference(target['created_at'], str(text))
         return None
+
+    if answer.legacy:
+        return admit()
     order_value = messages_service.transcript_order_value()
     target_order = target.get("delivered_at") or target["created_at"]
     newer = conn.execute(
@@ -238,7 +249,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
     # live input still owns ordering and must settle before this reservation.
     if (newer and not open_text) or pending:
         return refuse("stale", 409)
-    return None
+    return admit()
 
 
 def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> None:

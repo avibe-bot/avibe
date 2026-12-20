@@ -512,6 +512,48 @@ def test_legacy_unmatched_quick_reply_keeps_original_dispatch_response(answer_ro
     assert target is None or "quick_reply_chosen" not in target["content"]
 
 
+@pytest.mark.parametrize('kind', ['text', 'tap', 'legacy', 'ordinary', 'off'])
+def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route, kind):
+    """A forged prefix, replay lookup or mixed queue batch must not misattribute the answer."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from core.handlers.message_handler import MessageHandler
+    from modules.im import MessageContext
+    from storage import message_deliveries as deliveries, session_digest
+    from storage.models import messages
+
+    r = answer_route
+    mid = r['question']['id']
+    with r['engine'].begin() as conn:
+        session_digest.update_settings(conn, {'enabled': kind != 'off'})
+        conn.execute(messages.update().where(messages.c.id == mid).values(content_text='"hello"\x01\u202e\nnot the first line'))
+    metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'}}
+    if kind in ('tap', 'legacy'):
+        metadata['quick_reply_for'] = mid
+    response = r['post'](free=kind in ('text', 'off'), legacy=kind in ('legacy', 'ordinary'), metadata=metadata)
+    assert response.status_code in (201, 202)
+    with r['engine'].begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == mid).values(content_text='later edit'))
+        stored = json.loads(conn.execute(select(messages.c.metadata_json).where(
+            messages.c.session_id == r['session'], messages.c.author == 'user')).scalar_one())
+    if kind in ('ordinary', 'off'):
+        assert 'answers_message' not in stored and '_answer_reference' not in stored
+        return
+    assert stored['answers_message'] == mid
+    assert '_answer_reference' not in deliveries.public_message_metadata(stored)
+    assert deliveries.message_merge_identity({'metadata': stored}) != deliveries.message_merge_identity(
+        {'metadata': {**stored, 'answers_message': 'different'}})
+    context = MessageContext(user_id='u', channel_id='c', platform='avibe', platform_specific={'message_metadata': stored})
+    handler = SimpleNamespace(_input_user_name=AsyncMock(return_value='Alex'))
+    prepared = asyncio.run(MessageHandler.prepare_input_metadata(handler, context, human=True))
+    lines = prepared.render('yes', SimpleNamespace()).splitlines()
+    stamp = datetime.fromisoformat(r['question']['created_at'].replace('Z', '+00:00')).astimezone().strftime('%H:%M')
+    assert [line for line in lines if line.startswith('[Answers:')] == [f'''[Answers: your message of {stamp}: "'hello'"]''']
+    assert lines[-1] == 'yes'
+
+
 def test_ordinary_composer_send_advances_draft(answer_route):
     """MESSAGE-DELIVERY-340: only an ordinary composer send advances its draft."""
     from storage import message_deliveries as deliveries
