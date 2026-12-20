@@ -280,12 +280,19 @@ def test_assert_attach_invariants_passes_on_matching_snapshots_and_allowlisted_l
         ("service_dead", "service_not_alive"),
         ("ui_dead", "ui_not_alive"),
         ("avibe_file_appeared", "avibe_files_changed"),
+        ("desktop_file_under_config", "avibe_files_changed"),
+        ("new_top_level_dir", "avibe_files_changed"),
+        ("file_inside_bots", "avibe_files_changed"),
+        ("non_pyc_inside_pycache", "avibe_files_changed"),
+        ("symlink_under_ui_assets", "avibe_files_changed"),
         ("avibe_file_removed", "avibe_files_changed"),
         ("sqlite_modified_in_place", "avibe_entries_modified"),
         ("mode_changed_on_sqlite", "avibe_entries_modified"),
         ("mode_changed_on_allowlisted_log", "avibe_entries_modified"),
+        ("mode_changed_on_update_state", "avibe_entries_modified"),
         ("swapped_symlink_on_sqlite", "avibe_entries_modified"),
         ("swapped_symlink_on_allowlisted_log", "avibe_entries_modified"),
+        ("swapped_symlink_on_wal", "avibe_entries_modified"),
         ("config_hash_changed", "config_sha256_changed"),
         ("launch_agent_appeared", "launch_agents_changed"),
         ("real_launch_agent_appeared", "launch_agents_changed"),
@@ -319,6 +326,21 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         ui_alive = False
     elif mutation == "avibe_file_appeared":
         after_tree["state/unexpected.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
+    elif mutation == "desktop_file_under_config":
+        after_tree["config/desktop.json"] = attach.FileEntry(kind="file", mode=0o600, sha256="b" * 64)
+    elif mutation == "new_top_level_dir":
+        after_tree["desktop-state"] = attach.FileEntry(kind="dir", mode=0o755)
+        after_tree["desktop-state/marker.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
+    elif mutation == "file_inside_bots":
+        after_tree["bots/main/injected.txt"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
+    elif mutation == "non_pyc_inside_pycache":
+        after_tree["runtime/install-generations/gen1/lib/__pycache__/evil.py"] = attach.FileEntry(
+            kind="file", mode=0o644, sha256="b" * 64
+        )
+    elif mutation == "symlink_under_ui_assets":
+        after_tree["runtime/ui-assets/files/evil.js"] = attach.FileEntry(
+            kind="symlink", mode=0o777, link_target="/etc/passwd"
+        )
     elif mutation == "avibe_file_removed":
         del after_tree["state/vibe.sqlite"]
     elif mutation == "sqlite_modified_in_place":
@@ -327,10 +349,15 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         after_tree["state/vibe.sqlite"] = replace(after_tree["state/vibe.sqlite"], mode=0o600)
     elif mutation == "mode_changed_on_allowlisted_log":
         after_tree["logs/vibe_ui.log"] = replace(after_tree["logs/vibe_ui.log"], mode=0o600)
+    elif mutation == "mode_changed_on_update_state":
+        before.avibe_tree["state/update_state.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="1" * 64)
+        after_tree["state/update_state.json"] = attach.FileEntry(kind="file", mode=0o600, sha256="1" * 64)
     elif mutation == "swapped_symlink_on_sqlite":
         after_tree["state/vibe.sqlite"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.db")
     elif mutation == "swapped_symlink_on_allowlisted_log":
         after_tree["logs/vibe_ui.log"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.log")
+    elif mutation == "swapped_symlink_on_wal":
+        after_tree["state/vibe.sqlite-wal"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.wal")
     elif mutation == "config_hash_changed":
         after = replace(after, config_sha256="b" * 64)
     elif mutation == "launch_agent_appeared":
@@ -373,6 +400,10 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
     assert exc_info.value.reason == expected_reason
     if mutation == "avibe_file_appeared":
         assert exc_info.value.details["added_avibe_files"] == ["state/unexpected.json"]
+    if mutation == "desktop_file_under_config":
+        assert exc_info.value.details["added_avibe_files"] == ["config/desktop.json"]
+    if mutation == "new_top_level_dir":
+        assert exc_info.value.details["added_avibe_files"] == ["desktop-state", "desktop-state/marker.json"]
     if mutation in {"sqlite_modified_in_place", "mode_changed_on_sqlite", "swapped_symlink_on_sqlite"}:
         assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
     if mutation in {"mode_changed_on_allowlisted_log", "swapped_symlink_on_allowlisted_log"}:
@@ -383,6 +414,102 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         assert exc_info.value.details["added_launchctl_labels"] == ["bot.avibe.autostart"]
     if mutation == "foreign_launchctl_label_appeared":
         assert exc_info.value.details["added_launchctl_labels"] == ["com.example.helper"]
+
+
+def test_control_phase_and_ambient_classification_accepts_run_50582995104_ambient_writes():
+    before_tree = _base_avibe_tree()
+    before_tree["config/.config.json.lock"] = attach.FileEntry(kind="file", mode=0o600, sha256="1" * 64)
+    before_tree["runtime/model-hub/engine/lifecycle-status.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="2" * 64)
+    before_tree["state/update_state.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="3" * 64)
+    before = replace(_base_snapshot(), avibe_tree=before_tree)
+
+    # Control phase (GET / + read-only probes without Desktop) materializes UI assets and bots/main.
+    control_tree = dict(before_tree)
+    control_tree["runtime/ui-assets"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_tree["runtime/ui-assets/files"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_tree["runtime/ui-assets/files/ChatPage-DI0DTloq.js"] = attach.FileEntry(kind="file", mode=0o644, sha256="c" * 64)
+    control_tree["bots"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_tree["bots/main"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_after = replace(before, avibe_tree=control_tree)
+
+    # Desktop phase sees the control-explained paths plus ambient pyc/telemetry/WAL/status updates.
+    after_tree = dict(control_tree)
+    after_tree[
+        "runtime/install-generations/1797742407-1450-8743/uv/tools/avibe-os/lib/python3.15/site-packages/vibe/__pycache__/event_websocket.cpython-315.pyc"
+    ] = attach.FileEntry(kind="file", mode=0o644, sha256="d" * 64)
+    after_tree["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="e" * 64)
+    after_tree["runtime/remote-access-tunnel-quality-history.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="f" * 64)
+    after_tree["config/.config.json.lock"] = replace(after_tree["config/.config.json.lock"], sha256="a" * 64)
+    after_tree["runtime/model-hub/engine/lifecycle-status.json"] = replace(
+        after_tree["runtime/model-hub/engine/lifecycle-status.json"], sha256="b" * 64
+    )
+    after_tree["state/update_state.json"] = replace(after_tree["state/update_state.json"], sha256="c" * 64)
+    after_tree["state/vibe.sqlite-wal"] = replace(after_tree["state/vibe.sqlite-wal"], sha256="d" * 64)
+    after = replace(before, avibe_tree=after_tree)
+
+    summary = attach.assert_attach_invariants(
+        before, after, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG, control_after=control_after
+    )
+    cls = summary["diff_classification"]
+    assert cls["control_explained_counts"] == {"added": 5, "removed": 0, "modified": 0}
+    assert cls["ambient_allowlisted_counts"] == {"added": 3, "modified": 4}
+    assert cls["unexplained_added"] == []
+    assert cls["unexplained_removed"] == []
+    assert cls["unexplained_modified"] == []
+
+    md = attach.render_diff_summary_markdown({"tag": "gh-v3.2.15rc4", "diff_summary": summary})
+    assert "Control-explained" in md
+    assert "Service ambient allowlisted" in md
+    assert "| Unexplained (strict fail) | 0 | 0 | 0 | none |" in md
+
+    # Any unexplained Desktop-like file written alongside ambient paths still fails closed.
+    bad_tree = dict(after_tree)
+    bad_tree["config/desktop-prefs.json"] = attach.FileEntry(kind="file", mode=0o600, sha256="9" * 64)
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=bad_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert exc_info.value.reason == "avibe_files_changed"
+    assert exc_info.value.details["diff_classification"]["unexplained_added"] == ["config/desktop-prefs.json"]
+
+
+    # Changing mode on a file created during control (even an ambient path) must fail closed.
+    control_with_tq = dict(control_tree)
+    control_with_tq["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="e" * 64)
+    chmod_after_tree = dict(after_tree)
+    chmod_after_tree["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(kind="file", mode=0o777, sha256="e" * 64)
+    with pytest.raises(attach.AttachAssertionError) as chmod_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=chmod_after_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=replace(before, avibe_tree=control_with_tq),
+        )
+    assert chmod_exc.value.reason == "avibe_entries_modified"
+    assert chmod_exc.value.details["diff_classification"]["unexplained_modified"] == [
+        "runtime/remote-access-tunnel-quality.json"
+    ]
+
+
+def test_run_control_probes_fetches_root_first_page_and_fails_if_not_html(monkeypatch):
+    fetched: list[str] = []
+
+    def fake_get(path: str):
+        fetched.append(path)
+        if path == "/":
+            return 200, "text/html; charset=utf-8", b'<!doctype html><html><div id="root"></div></html>'
+        return 200, "application/json", b"{}"
+
+    monkeypatch.setattr(attach, "local_http_get", fake_get)
+    monkeypatch.setattr(intel_smoke, "local_json", lambda _p: {"status": "ok"})
+    statuses = attach.run_control_probes(duration_seconds=0.0)
+    assert statuses["/"] == 200
+    assert fetched[0] == "/"
+    assert set(attach.CONTROL_HTTP_PATHS) <= set(fetched)
+
+    # Non-HTML or non-200 on `/` must fail closed.
+    monkeypatch.setattr(attach, "local_http_get", lambda _p: (503, "text/plain", b"down"))
+    with pytest.raises(ValueError):
+        attach.run_control_probes(duration_seconds=0.0)
 
 
 def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mutations(tmp_path: Path):
