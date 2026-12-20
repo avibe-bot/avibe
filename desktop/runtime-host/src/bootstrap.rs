@@ -111,6 +111,14 @@ impl ReadyBudget {
         }
     }
 
+    fn reconnecting(&self, origin: &LoopbackOrigin, attempt: u32) -> BootstrapStatus {
+        if self.migrating {
+            BootstrapStatus::migrating(origin, attempt)
+        } else {
+            BootstrapStatus::probing(origin, attempt)
+        }
+    }
+
     /// The timeout as the window states it: that the database update outlasted
     /// the ceiling, the whole wait once the ceiling ended it otherwise, or the
     /// ordinary budget.
@@ -262,6 +270,11 @@ struct LaunchState {
     /// The launcher whose Runtime identity the served Controller last carried.
     /// It is the only stop authority, and it is re-read from every probe.
     owner: Option<Arc<dyn ResolvedRuntimeLauncher>>,
+    /// The shell last adopted an externally managed Runtime (`Presence::Unmanaged`).
+    /// Automatic recovery (`BootstrapTrigger::Recovery`) may only reconnect to
+    /// it and must never spawn this app's own Runtime; only adopting
+    /// `Presence::Mine` clears this fence, and it survives `begin_run()`.
+    adopted_external: bool,
     /// The shell has evidence that a Runtime may still be alive, whether or not
     /// it is this shell's.
     runtime_may_be_running: bool,
@@ -320,6 +333,7 @@ impl LaunchState {
     fn forget(&mut self) {
         self.retire_claim();
         *self = LaunchState {
+            adopted_external: self.adopted_external,
             stopping: self.stopping,
             epoch: self.epoch,
             ..LaunchState::default()
@@ -572,9 +586,16 @@ impl RuntimeHost {
 
     /// Runs the state machine once and returns its terminal status.
     pub async fn bootstrap(&self, sink: &dyn StatusSink, trigger: BootstrapTrigger) -> BootstrapStatus {
-        let run = self.launched_runtime().begin_run();
+        let (run, adopted_external) = {
+            let mut state = self.launched_runtime();
+            let run = state.begin_run();
+            (run, state.adopted_external)
+        };
+        let reconnect_external_only = trigger == BootstrapTrigger::Recovery && adopted_external;
         publish(sink, BootstrapStatus::preparing());
-        let (origin, resolved_launcher, observed_presence) = match self.resolve_for_bootstrap(run, sink, trigger).await
+        let (origin, resolved_launcher, observed_presence) = match self
+            .resolve_for_bootstrap(run, sink, trigger, reconnect_external_only)
+            .await
         {
             Ok(BootstrapResolution::Adopted(status)) => return status,
             Ok(BootstrapResolution::Endpoint {
@@ -617,8 +638,25 @@ impl RuntimeHost {
             None => self.observe_presence(run, &origin, resolved_launcher.as_ref()).await,
         };
         match presence {
+            Presence::Unmanaged => {
+                return self
+                    .adopt(
+                        sink,
+                        &origin,
+                        (run, attempt),
+                        presence,
+                        resolved_launcher.as_ref(),
+                        BootstrapNoticeCode::Adopted,
+                    )
+                    .await;
+            }
+            _ if reconnect_external_only => {
+                return self
+                    .wait_for_external_reconnect(sink, run, &origin, resolved_launcher.as_ref(), attempt, presence)
+                    .await;
+            }
             Presence::Mine { ready: true } if replaces_own => {}
-            Presence::Mine { ready: true } | Presence::Unmanaged => {
+            Presence::Mine { ready: true } => {
                 return self
                     .adopt(
                         sink,
@@ -793,6 +831,74 @@ impl RuntimeHost {
         )
     }
 
+    /// Waits for an adopted external Runtime (`Presence::Unmanaged`) to return
+    /// during automatic recovery without ever spawning this app's Runtime.
+    ///
+    /// Reuses [`ReadyBudget`] and its database-migration pause. Adopts only
+    /// `Presence::Unmanaged`; if a desktop-managed Runtime replaces it or the
+    /// budget expires, fails closed with a retryable status.
+    async fn wait_for_external_reconnect(
+        &self,
+        sink: &dyn StatusSink,
+        run: u64,
+        origin: &LoopbackOrigin,
+        launcher: Option<&Arc<dyn ResolvedRuntimeLauncher>>,
+        mut attempt: u32,
+        initial_presence: Presence,
+    ) -> BootstrapStatus {
+        if !self.receipt_run_current(run) {
+            return publish(sink, receipt_invalid(origin, attempt));
+        }
+        if matches!(initial_presence, Presence::Mine { .. } | Presence::Foreign { .. }) {
+            return publish(sink, ownership_lost(origin, attempt));
+        }
+
+        let mut budget = ReadyBudget::new(self.settings.ready_timeout);
+        if budget.observe(initial_presence == Presence::Migrating) {
+            publish(sink, budget.reconnecting(origin, attempt));
+        }
+
+        while !budget.expired() {
+            let remaining = budget.next_check().saturating_duration_since(Instant::now());
+            sleep(self.settings.poll_interval.min(remaining)).await;
+            if !self.receipt_run_current(run) {
+                return publish(sink, receipt_invalid(origin, attempt));
+            }
+            attempt += 1;
+            let presence = self.observe_presence(run, origin, launcher).await;
+            if !self.receipt_run_current(run) {
+                return publish(sink, receipt_invalid(origin, attempt));
+            }
+            budget.observe(presence == Presence::Migrating);
+            match presence {
+                Presence::Unmanaged => {
+                    return self
+                        .adopt(
+                            sink,
+                            origin,
+                            (run, attempt),
+                            presence,
+                            launcher,
+                            BootstrapNoticeCode::Adopted,
+                        )
+                        .await;
+                }
+                Presence::Mine { .. } | Presence::Foreign { .. } => {
+                    return publish(sink, ownership_lost(origin, attempt));
+                }
+                Presence::Absent | Presence::Unknown | Presence::Migrating => {}
+            }
+            if !budget.expired() {
+                publish(sink, budget.reconnecting(origin, attempt));
+            }
+        }
+
+        publish(
+            sink,
+            BootstrapStatus::failed(origin, attempt, budget.timeout_notice(), true),
+        )
+    }
+
     async fn wait_for_startup_receipt(
         &self,
         sink: &dyn StatusSink,
@@ -961,6 +1067,7 @@ impl RuntimeHost {
         run: u64,
         sink: &dyn StatusSink,
         trigger: BootstrapTrigger,
+        reconnect_external_only: bool,
     ) -> Result<BootstrapResolution, LaunchError> {
         if let Some(origin) = self.settings.origin_override.as_deref() {
             return LoopbackOrigin::parse(origin)
@@ -985,13 +1092,18 @@ impl RuntimeHost {
             let expected = resolved.expected_runtime_id();
             let identified = expected.is_some();
             let presence = self.probe.presence(&hint_origin, expected).await;
-            if can_fast_adopt(
-                &presence,
-                identified,
-                trigger,
-                cfg!(target_os = "macos"),
-                resolved.wants_runtime_replaced(),
-            ) {
+            let fast_adoptable = if reconnect_external_only {
+                presence == Presence::Unmanaged
+            } else {
+                can_fast_adopt(
+                    &presence,
+                    identified,
+                    trigger,
+                    cfg!(target_os = "macos"),
+                    resolved.wants_runtime_replaced(),
+                )
+            };
+            if fast_adoptable {
                 if !self.receipt_run_current(run) {
                     return Ok(BootstrapResolution::Adopted(publish(
                         sink,
@@ -1059,6 +1171,11 @@ impl RuntimeHost {
             let mut state = self.launched_runtime();
             if state.stopping || state.epoch != run {
                 return publish(sink, receipt_invalid(origin, attempt));
+            }
+            match presence {
+                Presence::Unmanaged => state.adopted_external = true,
+                Presence::Mine { .. } => state.adopted_external = false,
+                _ => {}
             }
             state.adoption = Some(Adoption {
                 origin: origin.clone(),
@@ -2873,6 +2990,71 @@ mod tests {
             Some([other_hint.to_owned(), ORIGIN.to_owned()].as_slice()),
             "mismatching hint origin must still probe authoritative endpoint before launch()"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_path_external_recovery_adopts_only_unmanaged_and_never_spawns() {
+        struct SequenceProbe {
+            script: Vec<Presence>,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl HealthProbe for SequenceProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.script[idx.min(self.script.len() - 1)].clone()
+            }
+        }
+
+        let runtime_id = "b".repeat(64);
+        let launcher = FastPathLauncher::new(Some(ORIGIN), Some(&runtime_id), false);
+        let probe = Arc::new(SequenceProbe {
+            script: vec![
+                // 1. Launch fast-adopts Unmanaged.
+                Presence::Unmanaged,
+                // 2. Recovery fast-adopts Unmanaged without endpoint().
+                Presence::Unmanaged,
+                // 3. Recovery sees Mine on hint: must not fast-adopt Mine, fails closed.
+                Presence::Mine { ready: true },
+                // 4. Recovery sees Absent on hint, then Unmanaged during reconnect poll.
+                Presence::Absent,
+                Presence::Unmanaged,
+            ],
+            calls: AtomicUsize::new(0),
+        });
+        let host = RuntimeHost::new(
+            probe,
+            Arc::new(launcher.clone()),
+            RuntimeHostSettings {
+                poll_interval: Duration::from_millis(10),
+                ready_timeout: Duration::from_secs(2),
+                ..RuntimeHostSettings::default()
+            },
+        );
+
+        let initial = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(initial.phase, BootstrapPhase::Ready);
+        assert_eq!(initial.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(launcher.endpoint_calls(), 0);
+
+        let fast_recovered = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+        assert_eq!(fast_recovered.phase, BootstrapPhase::Ready);
+        assert_eq!(fast_recovered.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(launcher.endpoint_calls(), 0);
+        assert_eq!(launcher.launch_calls(), 0);
+
+        let mine_rejected = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+        assert_eq!(mine_rejected.phase, BootstrapPhase::Failed);
+        assert!(mine_rejected.retryable);
+        assert_eq!(mine_rejected.notice.code, BootstrapNoticeCode::RuntimeOwnershipLost);
+        assert_eq!(launcher.endpoint_calls(), 1);
+        assert_eq!(launcher.launch_calls(), 0);
+
+        let polled_recovered = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+        assert_eq!(polled_recovered.phase, BootstrapPhase::Ready);
+        assert_eq!(polled_recovered.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(launcher.endpoint_calls(), 2);
+        assert_eq!(launcher.launch_calls(), 0);
     }
 }
 
