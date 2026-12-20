@@ -270,11 +270,13 @@ struct LaunchState {
     /// The launcher whose Runtime identity the served Controller last carried.
     /// It is the only stop authority, and it is re-read from every probe.
     owner: Option<Arc<dyn ResolvedRuntimeLauncher>>,
-    /// The shell last adopted an externally managed Runtime (`Presence::Unmanaged`).
-    /// Automatic recovery (`BootstrapTrigger::Recovery`) may only reconnect to
-    /// it and must never spawn this app's own Runtime; only adopting
-    /// `Presence::Mine` clears this fence, and it survives `begin_run()`.
-    adopted_external: bool,
+    /// The loopback origin of the last externally managed Runtime
+    /// (`Presence::Unmanaged`) this shell adopted. Automatic recovery
+    /// (`BootstrapTrigger::Recovery`) targeting this same origin may only
+    /// reconnect and must never spawn this app's own Runtime; only adopting
+    /// `Presence::Mine` clears this fence, and it survives `begin_run()` and
+    /// `forget()`.
+    adopted_external_origin: Option<LoopbackOrigin>,
     /// The shell has evidence that a Runtime may still be alive, whether or not
     /// it is this shell's.
     runtime_may_be_running: bool,
@@ -333,7 +335,7 @@ impl LaunchState {
     fn forget(&mut self) {
         self.retire_claim();
         *self = LaunchState {
-            adopted_external: self.adopted_external,
+            adopted_external_origin: self.adopted_external_origin.clone(),
             stopping: self.stopping,
             epoch: self.epoch,
             ..LaunchState::default()
@@ -586,15 +588,17 @@ impl RuntimeHost {
 
     /// Runs the state machine once and returns its terminal status.
     pub async fn bootstrap(&self, sink: &dyn StatusSink, trigger: BootstrapTrigger) -> BootstrapStatus {
-        let (run, adopted_external) = {
+        let (run, adopted_external_origin) = {
             let mut state = self.launched_runtime();
             let run = state.begin_run();
-            (run, state.adopted_external)
+            (run, state.adopted_external_origin.clone())
         };
-        let reconnect_external_only = trigger == BootstrapTrigger::Recovery && adopted_external;
+        let external_recovery_origin = (trigger == BootstrapTrigger::Recovery)
+            .then_some(adopted_external_origin)
+            .flatten();
         publish(sink, BootstrapStatus::preparing());
         let (origin, resolved_launcher, observed_presence) = match self
-            .resolve_for_bootstrap(run, sink, trigger, reconnect_external_only)
+            .resolve_for_bootstrap(run, sink, trigger, external_recovery_origin.as_ref())
             .await
         {
             Ok(BootstrapResolution::Adopted(status)) => return status,
@@ -610,6 +614,9 @@ impl RuntimeHost {
                 )
             }
         };
+        let reconnect_external_only = external_recovery_origin
+            .as_ref()
+            .is_some_and(|external| *external == origin);
         let identified = resolved_launcher
             .as_ref()
             .is_some_and(|launcher| launcher.expected_runtime_id().is_some());
@@ -853,6 +860,7 @@ impl RuntimeHost {
             return publish(sink, ownership_lost(origin, attempt));
         }
 
+        let expected = launcher.and_then(|launcher| launcher.expected_runtime_id());
         let mut budget = ReadyBudget::new(self.settings.ready_timeout);
         if budget.observe(initial_presence == Presence::Migrating) {
             publish(sink, budget.reconnecting(origin, attempt));
@@ -864,11 +872,19 @@ impl RuntimeHost {
             if !self.receipt_run_current(run) {
                 return publish(sink, receipt_invalid(origin, attempt));
             }
+            if budget.expired() {
+                break;
+            }
+            let deadline = budget.next_check();
             attempt += 1;
-            let presence = self.observe_presence(run, origin, launcher).await;
+            let presence = match tokio::time::timeout_at(deadline, self.probe.presence(origin, expected)).await {
+                Ok(presence) if Instant::now() < deadline => presence,
+                _ => break,
+            };
             if !self.receipt_run_current(run) {
                 return publish(sink, receipt_invalid(origin, attempt));
             }
+            self.launched_runtime().observe(run, &presence, launcher);
             budget.observe(presence == Presence::Migrating);
             match presence {
                 Presence::Unmanaged => {
@@ -893,6 +909,9 @@ impl RuntimeHost {
             }
         }
 
+        if !self.receipt_run_current(run) {
+            return publish(sink, receipt_invalid(origin, attempt));
+        }
         publish(
             sink,
             BootstrapStatus::failed(origin, attempt, budget.timeout_notice(), true),
@@ -1067,7 +1086,7 @@ impl RuntimeHost {
         run: u64,
         sink: &dyn StatusSink,
         trigger: BootstrapTrigger,
-        reconnect_external_only: bool,
+        external_recovery_origin: Option<&LoopbackOrigin>,
     ) -> Result<BootstrapResolution, LaunchError> {
         if let Some(origin) = self.settings.origin_override.as_deref() {
             return LoopbackOrigin::parse(origin)
@@ -1092,7 +1111,8 @@ impl RuntimeHost {
             let expected = resolved.expected_runtime_id();
             let identified = expected.is_some();
             let presence = self.probe.presence(&hint_origin, expected).await;
-            let fast_adoptable = if reconnect_external_only {
+            let same_external_origin = external_recovery_origin.is_some_and(|external| *external == hint_origin);
+            let fast_adoptable = if same_external_origin {
                 presence == Presence::Unmanaged
             } else {
                 can_fast_adopt(
@@ -1173,8 +1193,8 @@ impl RuntimeHost {
                 return publish(sink, receipt_invalid(origin, attempt));
             }
             match presence {
-                Presence::Unmanaged => state.adopted_external = true,
-                Presence::Mine { .. } => state.adopted_external = false,
+                Presence::Unmanaged => state.adopted_external_origin = Some(origin.clone()),
+                Presence::Mine { .. } => state.adopted_external_origin = None,
                 _ => {}
             }
             state.adoption = Some(Adoption {
@@ -3055,6 +3075,161 @@ mod tests {
         assert_eq!(polled_recovered.notice.code, BootstrapNoticeCode::Adopted);
         assert_eq!(launcher.endpoint_calls(), 2);
         assert_eq!(launcher.launch_calls(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fast_path_external_recovery_scopes_fence_to_adopted_origin_and_verifies_authoritative_endpoint() {
+        const REBOUND_ORIGIN: &str = "http://127.0.0.1:5124";
+
+        #[derive(Clone)]
+        struct DynamicOriginLauncher {
+            hint: Arc<Mutex<Option<LoopbackOrigin>>>,
+            endpoint: Arc<Mutex<LoopbackOrigin>>,
+            runtime_id: String,
+            endpoint_calls: Arc<AtomicUsize>,
+            launch_calls: Arc<AtomicUsize>,
+        }
+        impl RuntimeLauncher for DynamicOriginLauncher {
+            fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        impl ResolvedRuntimeLauncher for DynamicOriginLauncher {
+            fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+                self.endpoint_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.endpoint.lock().expect("endpoint").clone())
+            }
+            fn fast_origin_hint(&self) -> Option<LoopbackOrigin> {
+                self.hint.lock().expect("hint").clone()
+            }
+            fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+                self.launch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(LaunchedRuntime {
+                    pid: 4242,
+                    watch: LaunchWatch::exited(LaunchExit::Started),
+                })
+            }
+            fn expected_runtime_id(&self) -> Option<&str> {
+                Some(&self.runtime_id)
+            }
+        }
+
+        struct OriginProbe {
+            answers: Mutex<std::collections::HashMap<String, Presence>>,
+        }
+        #[async_trait::async_trait]
+        impl HealthProbe for OriginProbe {
+            async fn presence(&self, origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                self.answers
+                    .lock()
+                    .expect("answers")
+                    .get(origin.as_str())
+                    .cloned()
+                    .unwrap_or(Presence::Absent)
+            }
+        }
+
+        let origin_5123 = LoopbackOrigin::parse(ORIGIN).expect("5123");
+        let origin_5124 = LoopbackOrigin::parse(REBOUND_ORIGIN).expect("5124");
+        let runtime_id = "b".repeat(64);
+        let settings = RuntimeHostSettings {
+            poll_interval: Duration::from_millis(100),
+            ready_timeout: Duration::from_secs(1),
+            ..RuntimeHostSettings::default()
+        };
+
+        // 1. Unverified hint moves to :5124 (Absent), while authoritative
+        //    endpoint() still points to :5123 (Absent). Recovery must NOT
+        //    infer permission to spawn from the unverified :5124 hint.
+        let launcher = DynamicOriginLauncher {
+            hint: Arc::new(Mutex::new(Some(origin_5123.clone()))),
+            endpoint: Arc::new(Mutex::new(origin_5123.clone())),
+            runtime_id: runtime_id.clone(),
+            endpoint_calls: Arc::new(AtomicUsize::new(0)),
+            launch_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let probe = Arc::new(OriginProbe {
+            answers: Mutex::new(std::collections::HashMap::from([(
+                ORIGIN.to_owned(),
+                Presence::Unmanaged,
+            )])),
+        });
+        let host = RuntimeHost::new(probe.clone(), Arc::new(launcher.clone()), settings.clone());
+
+        let initial = host.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await;
+        assert_eq!(initial.phase, BootstrapPhase::Ready);
+        assert_eq!(initial.origin, ORIGIN);
+
+        *launcher.hint.lock().expect("hint") = Some(origin_5124.clone());
+        probe
+            .answers
+            .lock()
+            .expect("answers")
+            .insert(ORIGIN.to_owned(), Presence::Absent);
+
+        let mismatch_recovery = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+        assert_eq!(mismatch_recovery.phase, BootstrapPhase::Failed);
+        assert_eq!(mismatch_recovery.notice.code, BootstrapNoticeCode::ReadyTimeout);
+        assert_eq!(mismatch_recovery.origin, ORIGIN);
+        assert_eq!(launcher.endpoint_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            launcher.launch_calls.load(Ordering::SeqCst),
+            0,
+            "an unverified hint must never authorize spawning on the adopted external origin"
+        );
+
+        // 2. Rebind to :5124 serving ready Mine: validated hint (:5124 != :5123)
+        //    adopts Mine normally instead of failing with RuntimeOwnershipLost.
+        *launcher.endpoint.lock().expect("endpoint") = origin_5124.clone();
+        probe
+            .answers
+            .lock()
+            .expect("answers")
+            .insert(REBOUND_ORIGIN.to_owned(), Presence::Mine { ready: true });
+
+        let rebound = host.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+        assert_eq!(rebound.phase, BootstrapPhase::Ready);
+        assert_eq!(rebound.notice.code, BootstrapNoticeCode::Adopted);
+        assert_eq!(rebound.origin, REBOUND_ORIGIN);
+        assert!(host.has_owned_runtime());
+        assert_eq!(launcher.launch_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Rebinding to Unmanaged on :5124 updates the external origin to :5124
+        //    so subsequent Recovery on :5124 is reconnect-only.
+        let launcher2 = DynamicOriginLauncher {
+            hint: Arc::new(Mutex::new(Some(origin_5123.clone()))),
+            endpoint: Arc::new(Mutex::new(origin_5123.clone())),
+            runtime_id,
+            endpoint_calls: Arc::new(AtomicUsize::new(0)),
+            launch_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let probe2 = Arc::new(OriginProbe {
+            answers: Mutex::new(std::collections::HashMap::from([
+                (ORIGIN.to_owned(), Presence::Unmanaged),
+                (REBOUND_ORIGIN.to_owned(), Presence::Unmanaged),
+            ])),
+        });
+        let host2 = RuntimeHost::new(probe2.clone(), Arc::new(launcher2.clone()), settings);
+        assert_eq!(
+            host2.bootstrap(&DiscardStatus, BootstrapTrigger::Launch).await.origin,
+            ORIGIN
+        );
+        *launcher2.hint.lock().expect("hint") = Some(origin_5124.clone());
+        *launcher2.endpoint.lock().expect("endpoint") = origin_5124;
+        assert_eq!(
+            host2.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await.origin,
+            REBOUND_ORIGIN
+        );
+        probe2
+            .answers
+            .lock()
+            .expect("answers")
+            .insert(REBOUND_ORIGIN.to_owned(), Presence::Absent);
+        let failed = host2.bootstrap(&DiscardStatus, BootstrapTrigger::Recovery).await;
+        assert_eq!(failed.phase, BootstrapPhase::Failed);
+        assert_eq!(failed.notice.code, BootstrapNoticeCode::ReadyTimeout);
+        assert_eq!(failed.origin, REBOUND_ORIGIN);
+        assert_eq!(launcher2.launch_calls.load(Ordering::SeqCst), 0);
     }
 }
 
