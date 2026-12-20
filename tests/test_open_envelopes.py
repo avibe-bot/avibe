@@ -141,7 +141,14 @@ async def test_abandoned_envelope_not_in_either_read(engine, session, transcript
         _ask(conn, session, 'gone', 120)
         assert len(envelopes.open_rows(conn, MEMBER)['rows']) == 2
     context_return.switch(engine, session, first, save_present=True)
-    with engine.connect() as conn:
+    with engine.begin() as conn:
+        from core import message_answers
+        from storage.agent_session_rows import reserve_write_lock
+
+        reserve_write_lock(conn)
+        answer = message_answers.parse(dict(in_reply_to='gone', text='Yes', operation_id='old', revision=revision(['yes', 'no'])))
+        refusal = message_answers.prepare(conn, session, 'p', answer, context=OWNER)
+        assert refusal['status'] == 404
         assert [r['message_id'] for r in envelopes.open_rows(conn, OWNER)['rows']] == ['kept']
         assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [session])[session]] == ['kept']
 

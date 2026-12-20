@@ -193,6 +193,50 @@ def test_stale_and_missing_answers_do_not_dispatch(answer_route, cause):
     assert r["dispatches"] == []
 
 
+@pytest.mark.parametrize('case', ['buttons', 'no_buttons', 'quick', 'bad_revision', 'pending', 'closed', 'off', 'wrong_chat'])
+def test_only_explicit_text_on_an_open_row_may_cross_newer_messages(answer_route, case):
+    """MESSAGE-DELIVERY-340: no change to ordering, identity, revision, or single-winner rules."""
+    from storage import envelopes, message_deliveries as deliveries, messages_service, session_digest, session_envelopes
+    from storage.models import messages
+    from tests.test_inbox_questions import OWNER, _chat, _message
+
+    r = answer_route
+    sid, mid = r['session'], r['question']['id']
+    with r['engine'].begin() as conn:
+        session_digest.update_settings(conn, {'enabled': case != 'off'})
+        if case == 'no_buttons':
+            conn.execute(messages.update().where(messages.c.id == mid).values(content_json='{}'))
+        session_envelopes.record(conn, session_id=sid, message_id=mid, envelope={'subject': 'Continue?'},
+                                 created_at=r['question']['created_at'])
+        newer = messages_service.append(conn, session_id=sid, scope_id=r['scope'], author='agent',
+                                        platform='avibe', message_type='result', source='agent', text='Later')
+        if case == 'pending':
+            deliveries.enqueue_queued(conn, scope_id=r['scope'], session_id=sid, text='queued')
+        if case == 'closed':
+            session_envelopes.record(conn, session_id=sid, message_id=None, envelope={'closes': 'Continue?'},
+                                     created_at=newer['created_at'])
+        if case == 'wrong_chat':
+            _chat(conn, 'other')
+            _message(conn, 'other', 'elsewhere')
+            mid = 'elsewhere'
+    args = {} if case == 'quick' else {'in_reply_to': mid}
+    if case in ('bad_revision', 'no_buttons'):
+        args['revision'] = revision([])
+    response = r['post'](free=case != 'quick', **args)
+    if case not in ('buttons', 'no_buttons'):
+        assert response.status_code == (404 if case == 'wrong_chat' else 409)
+        assert response.get_json()['answer']['outcome'] == ('not_found' if case == 'wrong_chat' else 'stale')
+        assert not r['dispatches']
+        return
+    assert response.get_json()['answer']['outcome'] == 'accepted'
+    assert r['post'](free=True, **args).get_json()['answer']['outcome'] == 'duplicate'
+    assert r['post']('again', free=True, **args).get_json()['answer']['outcome'] == 'already_handled'
+    assert len(r['dispatches']) == 1
+    with r['engine'].connect() as conn:
+        row, = envelopes.open_rows(conn, OWNER)['rows']
+        assert row['answered_at'] and row['chosen'] is None
+
+
 def test_queued_input_accepted_after_question_makes_answer_stale(answer_route, monkeypatch):
     from datetime import datetime, timedelta
     from storage import message_deliveries as deliveries

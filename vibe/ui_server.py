@@ -14655,7 +14655,7 @@ async def sessions_messages_create(session_id: str):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, current_session, user_context)
             if answer is not None:
-                refused = message_answers.prepare(conn, session_id, web_push_user_key, answer)
+                refused = message_answers.prepare(conn, session_id, web_push_user_key, answer, context=authorization)
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None

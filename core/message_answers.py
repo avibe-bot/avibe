@@ -14,7 +14,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, literal_column, or_, select
 
-from storage import message_deliveries as deliveries, messages_service
+from storage import context_visibility, inbox_questions, message_deliveries as deliveries, messages_service, session_digest
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import MESSAGE_TURN_ID_SQL, message_answer_operations as operations, message_deliveries, messages
 
@@ -90,7 +90,7 @@ def _key(session_id: str, principal: str, answer: Answer):
     )
 
 
-def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | None:
+def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None) -> dict | None:
     """Return refusal/replay or legacy passthrough; None reserves an answer Delivery."""
     existing = conn.execute(select(operations).where(_key(session_id, principal, answer))).mappings().first()
     if existing:
@@ -136,6 +136,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
     target = conn.execute(
         select(
             messages.c.author, messages.c.content_json, messages.c.created_at, messages.c.delivered_at,
+            messages.c.type, messages.c.context_seq,
             literal_column(MESSAGE_TURN_ID_SQL).label("question_turn_id"),
         )
         .where(messages.c.id == answer.request_id, messages.c.session_id == session_id)
@@ -144,6 +145,20 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
         if answer.legacy:
             return {"legacy_passthrough": True}
         return refuse("not_found", 404)
+    # Only the authenticated chat POST passes its reader, after rechecking
+    # send rights under this writer lock. A guessed id on a discarded branch
+    # must never grant the exception, even if the envelope record survived.
+    open_text = False
+    if context is not None and context.has_role('member') and session_digest.enabled(conn):
+        from storage import envelopes
+
+        with context_visibility.scope(conn, session_id) as mask:
+            visible = envelopes.visible_target(
+                mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
+            ) and inbox_questions._chat(conn, context, session_id) is not None
+        if not visible and not answer.legacy:
+            return refuse('not_found', 404)
+        open_text = visible and not answer.quick and envelopes.is_open(conn, session_id, answer.request_id)
     content = json.loads(target["content_json"] or "{}")
     chosen = content.get("quick_reply_chosen")
     winner = (
@@ -170,7 +185,9 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
             ),
         )
     options = content.get("quick_replies")
-    if not isinstance(options, list) or not options:
+    if open_text and options is None:
+        options = []
+    if not isinstance(options, list) or (not options and not open_text):
         if answer.legacy:
             return {"legacy_passthrough": True}
         return refuse("stale", 409)
@@ -217,7 +234,9 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
             message_deliveries.c.turn_id.is_distinct_from(question_turn_id),
         ))
     pending = conn.execute(pending_query).first()
-    if newer or pending:
+    # A named open question outlives intervening conversation. An unaccepted
+    # live input still owns ordering and must settle before this reservation.
+    if (newer and not open_text) or pending:
         return refuse("stale", 409)
     return None
 
