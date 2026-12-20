@@ -266,6 +266,38 @@ async def test_partial_purge_does_not_hide_arrival_after_exhaustion(mailbox, mon
     assert len(_items(handler)) == 1
 
 
+async def test_claim_refreshes_boundary_after_scan_before_last_renotice(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    for _ in range(2):
+        retry, = _items(handler)
+        await handler.process(retry)
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+
+    item, = _items(handler)  # Scan the final re-notice before its writer claim.
+    between = _send(store)
+    await handler.process(item)
+    payload = _marker_payload(store)
+    assert payload["renotice_count"] == 3
+    assert payload["cycle_last_letter"]["id"] == between.id
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    assert not _items(handler)  # The between-scan arrival was included in the claim.
+    _send(store)  # Only an arrival after that claim re-arms the exhausted cycle.
+    assert len(_items(handler)) == 1
+
+
 async def test_read_clears_an_exhausted_retry_cycle(mailbox):
     store, handler = mailbox
     _send(store)
