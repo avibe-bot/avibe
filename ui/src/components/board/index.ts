@@ -43,4 +43,5 @@ export {
   type LivePageProps,
 } from './LivePage';
 export { PhaseDot, PhaseMark, type PhaseDotProps, type PhaseMarkProps } from './PhaseDot';
+export { ReplyChip, type ReplyChipProps } from './ReplyChip';
 export { WarmDot, WhenMark } from './WhenMark';

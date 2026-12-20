@@ -80,3 +80,30 @@ export {
   type BoardViewModel,
   type DeriveBoardInput,
 } from './deriveBoard';
+export {
+  BOARD_REPLY_STATE_KEY,
+  BoundReplyOperationTracker,
+  SESSION_DRAFT_REPLY_STORAGE_PREFIX,
+  SessionDraftReplyCache,
+  buildBoundReplyPayload,
+  canArmReplyForAsk,
+  classifyBoundReplyResponse,
+  createBoardReplyLocationState,
+  isArmedReplyAsk,
+  newReplyOperationId,
+  readBoardReplyLocationState,
+  sessionDraftReplyCache,
+  stripBoardReplyLocationState,
+  toArmedReplyAsk,
+  type ArmedReplyAsk,
+  type BoardReplyLocationState,
+  type BoundReplyOperationKey,
+  type BoundReplyRequestBody,
+  type BoundReplyResponseOutcome,
+} from './replyDraft';
+export {
+  useArmedReply,
+  type BoundSendTicket,
+  type UseArmedReplyOptions,
+  type UseArmedReplyResult,
+} from './useArmedReply';

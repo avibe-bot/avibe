@@ -60,9 +60,13 @@ export interface ComposeProps {
   sendsNow?: boolean;
   /** Who a message spoken by holding the composer goes to. */
   voiceTarget: VoiceTarget;
+  /** Armed 找你 ask that the next send answers, or null. */
+  replyTarget?: ComposerProps['replyTarget'];
+  /** Dismiss the armed reply chip. */
+  onDismissReply?: ComposerProps['onDismissReply'];
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget, replyTarget, onDismissReply }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -118,6 +122,8 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         // Where a hold would record, the Bot's line also names the gesture.
         holdPlaceholder={botName ? t('voice.composer.botPlaceholder', { name: botName }) : undefined}
         voiceTarget={voiceTarget}
+        replyTarget={replyTarget}
+        onDismissReply={onDismissReply}
         autoFocus={!readOnly}
       />
     </div>

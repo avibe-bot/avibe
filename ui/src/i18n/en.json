@@ -10301,6 +10301,12 @@
     "tier": {
       "read": "Worth a look",
       "answered": "You replied"
+    },
+    "reply": {
+      "to": "Reply to",
+      "remove": "Send as an ordinary message",
+      "stale": "This ask has changed. Send again as an ordinary message.",
+      "conflict": "Not sent. Try again."
     }
   }
 }

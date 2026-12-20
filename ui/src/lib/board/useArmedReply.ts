@@ -1,0 +1,306 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+
+import { useApi } from '@/context/ApiContext';
+
+import { envelopesApi } from './envelopesApi';
+import {
+  BoundReplyOperationTracker,
+  readBoardReplyLocationState,
+  sessionDraftReplyCache,
+  stripBoardReplyLocationState,
+  type ArmedReplyAsk,
+} from './replyDraft';
+
+export interface UseArmedReplyOptions {
+  sessionId: string | undefined;
+  /** True only when the board feature is enabled (`useWhiteboardEnabled()`). Inert when false. */
+  enabled: boolean;
+  /** True when the session can receive composer messages (not archived/system/read-only). */
+  writable: boolean;
+}
+
+export interface BoundSendTicket {
+  sessionId: string;
+  reply: ArmedReplyAsk;
+  operationId: string;
+  clearGeneration: number;
+}
+
+export interface UseArmedReplyResult {
+  /** Currently armed reply for this chat's composer, or null. */
+  armedReply: ArmedReplyAsk | null;
+  /** Latest ref for synchronous reads inside send handlers. */
+  armedReplyRef: React.MutableRefObject<ArmedReplyAsk | null>;
+  /** Dismiss the chip (`×`): clears draft persistence and resets retry tracking. */
+  dismissReply: () => void;
+  /**
+   * Optimistically claim the armed reply for an outgoing composer send.
+   * Returns a ticket (with fresh or retried `operationId`) if armed, or null if ordinary send.
+   */
+  beginBoundSend: (text: string) => BoundSendTicket | null;
+  /** Commit an accepted bound send (clears retry `operation_id`). */
+  confirmBoundSend: () => void;
+  /** Drop the armed reply permanently after `409 stale` or archive (clears retry `operation_id`). */
+  discardBoundSend: () => void;
+  /**
+   * Restore the armed reply after a failed send if nothing replaced it meanwhile.
+   * Pass `resetOperationId: true` on `409 operation_conflict` so the next attempt gets a fresh UUID.
+   */
+  restoreBoundSend: (ticket: BoundSendTicket, opts?: { resetOperationId?: boolean }) => void;
+  /** Disarm immediately if this message was answered locally (e.g. a quick-reply button tap in chat). */
+  markMessageAnswered: (messageId: string) => void;
+}
+
+/**
+ * Manages the chat composer's armed 找你 reply chip:
+ * - Arms ONLY when coming from a 找你 row (`location.state.boardReply`), or restored from
+ *   this session's unsent draft cache (`sessionDraftReplyCache`) — never from `?msg=` alone.
+ * - Inert when `enabled` is false (board off) or `!writable` (zero network calls, zero SSE).
+ * - Watches `GET /api/inbox/envelopes` while armed and automatically clears the chip if the
+ *   ask is closed, cleared, or answered meanwhile.
+ */
+export function useArmedReply({
+  sessionId,
+  enabled,
+  writable,
+}: UseArmedReplyOptions): UseArmedReplyResult {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const { connectWorkbenchEvents } = useApi();
+
+  const deepLinkMessageId = searchParams.get('msg');
+  const active = enabled && writable && Boolean(sessionId);
+  const incoming = active && sessionId
+    ? readBoardReplyLocationState(location.state, sessionId, deepLinkMessageId)
+    : null;
+  const syncKey = `${active ? '1' : '0'}:${sessionId ?? ''}:${location.key}`;
+
+  const [opTracker] = useState(() => new BoundReplyOperationTracker());
+  const [state, setState] = useState<{ syncKey: string; reply: ArmedReplyAsk | null }>(() => ({
+    syncKey,
+    reply: !active || !sessionId ? null : (incoming ?? sessionDraftReplyCache.read(sessionId)),
+  }));
+
+  if (state.syncKey !== syncKey) {
+    setState({
+      syncKey,
+      reply: !active || !sessionId ? null : (incoming ?? sessionDraftReplyCache.read(sessionId)),
+    });
+  }
+
+  const armedReply = active ? state.reply : null;
+  const armedReplyRef = useRef<ArmedReplyAsk | null>(armedReply);
+  const sessionIdRef = useRef(sessionId);
+  const mountedRef = useRef(true);
+  const verifyInFlightRef = useRef(false);
+  const verifyPendingRef = useRef(false);
+  const verifyAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    armedReplyRef.current = armedReply;
+  }, [armedReply]);
+
+  useEffect(() => {
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      verifyAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Persist an incoming row handoff and strip `boardReply` from router history state
+  // while preserving `?msg=`, or clear retry tracking when inactive/unarmed.
+  useEffect(() => {
+    if (!active || !sessionId) {
+      opTracker.clear();
+      return;
+    }
+    const nextIncoming = readBoardReplyLocationState(location.state, sessionId, deepLinkMessageId);
+    if (nextIncoming) {
+      sessionDraftReplyCache.write(sessionId, nextIncoming);
+      opTracker.clear();
+      const nextState = stripBoardReplyLocationState(location.state);
+      navigate(`${location.pathname}${location.search}${location.hash}`, {
+        replace: true,
+        state: nextState,
+      });
+      return;
+    }
+    if (!sessionDraftReplyCache.read(sessionId)) {
+      opTracker.clear();
+    }
+  }, [
+    active,
+    deepLinkMessageId,
+    location.hash,
+    location.key,
+    location.pathname,
+    location.search,
+    location.state,
+    navigate,
+    opTracker,
+    sessionId,
+  ]);
+
+  const setArmedReplyValue = useCallback((next: ArmedReplyAsk | null) => {
+    armedReplyRef.current = next;
+    setState((prev) => ({ syncKey: prev.syncKey, reply: next }));
+  }, []);
+
+  const clearForSession = useCallback((targetSessionId: string | undefined) => {
+    if (targetSessionId) {
+      sessionDraftReplyCache.clear(targetSessionId);
+    }
+    opTracker.clear();
+    if (mountedRef.current && targetSessionId === sessionIdRef.current) {
+      setArmedReplyValue(null);
+    }
+  }, [opTracker, setArmedReplyValue]);
+
+  const dismissReply = useCallback(() => {
+    clearForSession(sessionIdRef.current);
+  }, [clearForSession]);
+
+  const markMessageAnswered = useCallback((messageId: string) => {
+    const current = armedReplyRef.current;
+    if (!current || current.messageId !== messageId) return;
+    clearForSession(current.sessionId);
+  }, [clearForSession]);
+
+  // Verify the armed ask is still open and unanswered; auto-clear if closed meanwhile.
+  const verifyArmedAsk = useCallback(async () => {
+    const current = armedReplyRef.current;
+    if (!active || !sessionId || !current || current.sessionId !== sessionId) return;
+    if (verifyInFlightRef.current) {
+      verifyPendingRef.current = true;
+      return;
+    }
+    verifyInFlightRef.current = true;
+    try {
+      do {
+        verifyPendingRef.current = false;
+        const snapshot = armedReplyRef.current;
+        if (!snapshot || snapshot.sessionId !== sessionIdRef.current) break;
+        const controller = new AbortController();
+        verifyAbortRef.current = controller;
+        try {
+          const result = await envelopesApi.list(controller.signal);
+          if (controller.signal.aborted || !mountedRef.current) continue;
+          const live = armedReplyRef.current;
+          if (!live || live.sessionId !== snapshot.sessionId || live.messageId !== snapshot.messageId) {
+            continue;
+          }
+          if (!result.enabled) {
+            clearForSession(live.sessionId);
+            continue;
+          }
+          const match = result.rows.find(
+            (row) => row.message_id === live.messageId && row.session_id === live.sessionId,
+          );
+          if (!match || match.expects !== 'reply' || Boolean(match.answered_at)) {
+            clearForSession(live.sessionId);
+          } else if (!live.revision && match.revision) {
+            const updated: ArmedReplyAsk = { ...live, revision: match.revision };
+            sessionDraftReplyCache.write(live.sessionId, updated);
+            setArmedReplyValue(updated);
+          }
+        } catch {
+          // Keep the armed chip on transient network errors; never drop blindly offline.
+        }
+      } while (verifyPendingRef.current && mountedRef.current && armedReplyRef.current !== null);
+    } finally {
+      verifyInFlightRef.current = false;
+    }
+  }, [active, clearForSession, sessionId, setArmedReplyValue]);
+
+  const armedKey = active && armedReply ? `${armedReply.sessionId}:${armedReply.messageId}` : null;
+
+  useEffect(() => {
+    if (!armedKey || !sessionId) {
+      verifyAbortRef.current?.abort();
+      verifyPendingRef.current = false;
+      return;
+    }
+    void verifyArmedAsk();
+    const recheck = () => {
+      void verifyArmedAsk();
+    };
+    const recheckIfSession = (data?: { session_id?: string | null }) => {
+      if (!data?.session_id || data.session_id === sessionId) {
+        void verifyArmedAsk();
+      }
+    };
+    return connectWorkbenchEvents({
+      onConnected: recheck,
+      onInboxSessionUpdated: recheck,
+      onTurnEnd: recheckIfSession,
+      onSessionActivity: recheckIfSession,
+      onMessageNew: recheckIfSession,
+      onMessageUpdated: recheckIfSession,
+      onBotsChanged: recheck,
+      onAuthorizationChanged: recheck,
+    });
+  }, [armedKey, connectWorkbenchEvents, sessionId, verifyArmedAsk]);
+
+  const beginBoundSend = useCallback((text: string): BoundSendTicket | null => {
+    const current = armedReplyRef.current;
+    const sid = sessionIdRef.current;
+    if (!active || !sid || !current || current.sessionId !== sid) return null;
+    const operationId = opTracker.operationIdFor({
+      sessionId: sid,
+      messageId: current.messageId,
+      revision: current.revision,
+      text,
+    });
+    const clearGeneration = sessionDraftReplyCache.clear(sid);
+    setArmedReplyValue(null);
+    return {
+      sessionId: sid,
+      reply: current,
+      operationId,
+      clearGeneration,
+    };
+  }, [active, opTracker, setArmedReplyValue]);
+
+  const confirmBoundSend = useCallback(() => {
+    opTracker.clear();
+  }, [opTracker]);
+
+  const discardBoundSend = useCallback(() => {
+    opTracker.clear();
+  }, [opTracker]);
+
+  const restoreBoundSend = useCallback((
+    ticket: BoundSendTicket,
+    opts?: { resetOperationId?: boolean },
+  ) => {
+    if (opts?.resetOperationId) {
+      opTracker.clear();
+    }
+    const restored = sessionDraftReplyCache.writeIfGeneration(
+      ticket.sessionId,
+      ticket.clearGeneration,
+      ticket.reply,
+    );
+    if (restored && mountedRef.current && sessionIdRef.current === ticket.sessionId) {
+      setArmedReplyValue(ticket.reply);
+    }
+  }, [opTracker, setArmedReplyValue]);
+
+  return {
+    armedReply,
+    armedReplyRef,
+    dismissReply,
+    beginBoundSend,
+    confirmBoundSend,
+    discardBoundSend,
+    restoreBoundSend,
+    markMessageAnswered,
+  };
+}
