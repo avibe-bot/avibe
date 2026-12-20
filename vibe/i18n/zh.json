@@ -1212,6 +1212,19 @@
     "adminOnly": "🔒 仅管理员可以修改 Bot 设置。如需权限请联系管理员。"
   },
   "computer": {
+    "dialog": {
+      "app_dialog": "{app} 弹出了一个窗口，请在 Mac 上处理。",
+      "system_privacy": "操作 {app} 时，macOS 弹出了隐私授权提示，请在 Mac 上处理。",
+      "credential": "凭据提示挡住了 {app}，请在 Mac 上处理。",
+      "unknown": "有个弹窗挡住了 {app}，请在 Mac 上处理。",
+      "targetApp": "当前应用",
+      "cleared": "弹窗已关闭。我已核对原窗口，会继续下一步；遇到异常会停下。",
+      "waitTimeout": "90 秒内无法确认弹窗已关闭。停在原步骤，请对方在 Mac 上处理后回复。",
+      "probeUnavailable": "当前驱动无法确认弹窗已关闭。停在原步骤，请对方在 Mac 上处理。",
+      "runtimeChanged": "等待期间 Computer Use 运行状态发生变化。停在原步骤。",
+      "readbackUnavailable": "读回结果未确认上一步。停在原步骤，说明原窗口显示的状态。",
+      "readbackDenied": "读回结果显示请求被拒。停在原步骤并报告拒绝。"
+    },
     "cli": {
       "error": {
         "cannotReadArgsJson": "无法读取 --args-json 文件：{error}",

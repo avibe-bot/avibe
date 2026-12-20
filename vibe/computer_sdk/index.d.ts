@@ -123,6 +123,16 @@ export interface WindowHandle {
     options?: WaitOptions | number,
   ): Promise<ElementHandle>;
   observe(options?: ActionOptions): Promise<Record<string, unknown>>;
+  /**
+   * Wait for the known blocker of this window to close. Use your app-specific
+   * readback to decide whether the previous step succeeded. Return "ready"
+   * only when the fresh original-window observation supports continuing.
+   * The SDK never repeats an action.
+   */
+  waitForDialog(
+    readBack: (observation: Record<string, unknown>) =>
+      "ready" | "denied" | "unknown" | Promise<"ready" | "denied" | "unknown">,
+  ): Promise<Record<string, unknown>>;
   /** Bring this exact window to the front and leave it there. */
   activate(): Promise<Effect>;
   /** macOS only; requires a driver that exposes invoke_menu. */

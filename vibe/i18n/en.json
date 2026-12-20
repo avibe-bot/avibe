@@ -1212,6 +1212,19 @@
     "adminOnly": "🔒 Only admins can change bot settings. Contact an admin if you need access."
   },
   "computer": {
+    "dialog": {
+      "app_dialog": "{app} has opened a dialog. Please respond to it on the Mac.",
+      "system_privacy": "macOS is asking for a privacy decision while I’m working in {app}. Please respond on the Mac.",
+      "credential": "A credential prompt is blocking {app}. Please handle it on the Mac.",
+      "unknown": "A dialog is blocking {app}. Please handle it on the Mac.",
+      "targetApp": "the app",
+      "cleared": "The dialog has closed. I checked the original window and will continue with the next step. I’ll stop if I see anything unexpected.",
+      "waitTimeout": "The dialog was not confirmed closed within 90 seconds. Stop at the current step and ask for a reply after someone handles the dialog on the Mac.",
+      "probeUnavailable": "The driver cannot confirm the dialog closed. Stop at the current step and ask for manual handling on the Mac.",
+      "runtimeChanged": "Computer Use changed during the wait. Stop at the current step.",
+      "readbackUnavailable": "The readback did not confirm the previous step. Stop and report what the original window shows.",
+      "readbackDenied": "The readback reports that the request was denied. Stop at the current step and report the denial."
+    },
     "cli": {
       "error": {
         "cannotReadArgsJson": "Cannot read the --args-json file: {error}",

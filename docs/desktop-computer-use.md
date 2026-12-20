@@ -118,17 +118,23 @@ the grant, use the Quit & Reopen recovery above without rebuilding it.
 
 ## Dialogs that need manual handling
 
-Some app dialogs are visible in screenshots but missing from macOS
-Accessibility. Avibe makes a bounded lookup through explicit app and window
-relationships. When native evidence correlates a blocking dialog to the
-requested window, the CLI and SDK expose a `blocked_by_dialog` diagnostic. A
-failed SDK window lookup makes one additional PID-scoped current-screen query
-for the same evidence. It
-names its category and requests manual handling. Dialog content, images and
-input tokens are withheld; no new action target is created. If evidence is
-unavailable, the original window diagnostic is retained. Recovered surfaces
-remain observation-only. Handle a blocked window on your Mac, then use a fresh
-ordinary observation before any further input.
+If a Mac dialog blocks a window operation, the CLI and SDK ask once in the
+same conversation for someone at the Mac to handle it. The notice is text
+only. The person at the Mac makes the choice directly in the dialog.
+
+With an original window handle in the SDK, the agent can wait up to 90 seconds
+and read the same window again after confirming the dialog has closed. The
+agent writes a check for what success looks like in that app, then uses the
+fresh observation to decide whether to continue. Avibe posts a continuation
+notice and admits the new observation for input only if that check reports
+success. A denial, unclear result, or timeout leaves the task at the same
+step. If the agent is using the plain CLI, handle the dialog and reply in the
+same conversation when you are ready.
+
+The CLI and SDK report `blocked_by_dialog` only when native evidence links
+the dialog to the requested app or window. If that evidence is unavailable,
+Avibe keeps the original diagnostic. A blocker diagnostic itself is for
+observation only.
 
 Computer Use does not control the Dock. To remove an icon, drag it out of the
 Dock manually.

@@ -206,6 +206,12 @@ home. The suite does not launch apps or synthesize input. Enablement, GUI
 delivery, display layouts and Chrome/Safari accessibility still need a
 disposable macOS GUI session that already has the required permissions.
 
+`0004-macos-dialog-evidence.patch` supplies passive detection of exact-window
+blockers. `0006-macos-dialog-continuation.patch` uses that evidence to check for
+dismissal on the original Space. Its private read returns only a clearance
+status. The script Controller owns the wait and must take a fresh observation
+of the original window afterward. Both patches apply only to macOS.
+
 Foreground delivery is the unpatched driver's own `delivery_mode:
 "foreground"` rung, and window activation is its `bring_to_front` tool. Both
 are forwarded unchanged since #3050; neither is an implicit fallback for this

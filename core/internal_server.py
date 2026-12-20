@@ -237,6 +237,7 @@ def create_app(
         ComputerScriptSessionError,
         ComputerScriptSessionManager,
     )
+    from core.computer_cli import DIALOG_WAIT_TOOL
     from core.computer_script_interactions import (
         MAX_INTERACTION_REQUEST_BYTES,
         MAX_MESSAGE_BYTES,
@@ -271,6 +272,9 @@ def create_app(
     # A Turn that ends mid-call cancels that call; the kernel keeps its bindings.
     computer_script_sessions.add_invalidation_listener(
         computer_js_kernels.on_token_invalidated,
+    )
+    computer_script_sessions.add_invalidation_listener(
+        computer_script_interactions.on_token_invalidated,
     )
 
     # The turn registry (``session_id -> Turn``) is owned by the manager and tests
@@ -1133,6 +1137,13 @@ def create_app(
                 "session": admission.session_id,
             },
         )
+        try:
+            await computer_script_interactions.notice_cli_dialog(
+                admission, computer_server, result, arguments,
+            )
+        except (ComputerScriptSessionError, ComputerScriptInteractionError):
+            # A notification failure cannot change the original tool outcome.
+            logger.debug("Could not deliver the Computer Use dialog notice")
         return {
             "ok": result.get("isError") is not True,
             "tool": tool,
@@ -1287,11 +1298,33 @@ def create_app(
                 )
             controller.computer_use_server = computer_server
 
-        result = await computer_server.call_tool(
-            tool,
-            forwarded,
-            handle_descriptor=descriptor,
-        )
+        if tool == DIALOG_WAIT_TOOL:
+            from core.computer_script_handles import ComputerScriptHandleError
+
+            try:
+                result = await computer_script_interactions.wait_for_dialog(
+                    connection_token, computer_server, forwarded, descriptor,
+                )
+            except ComputerScriptHandleError as exc:
+                return _computer_script_interaction_error(
+                    ComputerScriptInteractionError(exc.code, status_code=400, params=exc.params)
+                )
+            except (ComputerScriptSessionError, ComputerScriptInteractionError) as exc:
+                return _computer_script_interaction_error(exc)
+        else:
+            result = await computer_server.call_tool(
+                tool,
+                forwarded,
+                handle_descriptor=descriptor,
+            )
+            try:
+                await computer_script_interactions.notice_dialog(
+                    connection_token, computer_server, result, descriptor,
+                )
+            except (ComputerScriptSessionError, ComputerScriptInteractionError):
+                # The original tool result still describes whether its action
+                # was dispatched. Delivery failure must not change that fact.
+                logger.debug("Could not deliver the Computer Use dialog notice")
         return {
             "ok": result.get("isError") is not True,
             "tool": tool,
