@@ -415,11 +415,50 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
 .live-morph-plate[data-live-handle='morph'] {
   z-index: 1;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
   pointer-events: auto;
   cursor: grab;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.live-morph-plate > i[data-live-handle-backing] {
+  pointer-events: none;
+}
+
+.live-morph-plate > i[data-live-handle-backing] > b {
+  position: absolute;
+  inset: 0;
+  display: block;
+  border-radius: inherit;
+  background: var(--color-live-raised);
+  pointer-events: none;
+}
+
+/* When a flight settles open, the handle pill's opaque flight backing fades out on
+   `--motion-duration-base` into the real glass pill so nothing is left behind at rest. */
+[data-live-handle='open'][data-live-handle-settling] {
+  isolation: isolate;
+}
+
+[data-live-handle='open'][data-live-handle-settling]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--color-live-raised);
+  pointer-events: none;
+  animation: live-fly-backing-out var(--motion-duration-base) var(--motion-ease-exit) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-live-handle='open'][data-live-handle-settling]::after {
+    display: none;
+  }
 }
 
 .live-morph-plate > i {

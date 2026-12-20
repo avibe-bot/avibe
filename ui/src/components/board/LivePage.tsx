@@ -155,8 +155,9 @@ function scrollOwner(root: HTMLElement): HTMLElement | null {
 /**
  * Mark every non-ancestor sibling up to the app root (just below `document.body`) `inert` while
  * the full-screen phone board dialog is open, leaving `document.body` portals (such as Radix
- * sheets) and the `[data-live-plates]` flight holder untouched so mid-flight closing catch and the
- * morph input shield stay hit-testable. Restores only the elements this call changed.
+ * sheets) and the `[data-live-plates]` / `[data-live-handle-layer]` flight holders untouched so
+ * mid-flight closing catch and the morph input shield stay hit-testable. Restores only the
+ * elements this call changed.
  */
 function inertSiblingsOutside(target: HTMLElement): () => void {
   const touched: HTMLElement[] = [];
@@ -168,7 +169,8 @@ function inertSiblingsOutside(target: HTMLElement): () => void {
         child !== node &&
         child instanceof HTMLElement &&
         !child.inert &&
-        !child.hasAttribute('data-live-plates')
+        !child.hasAttribute('data-live-plates') &&
+        !child.hasAttribute('data-live-handle-layer')
       ) {
         child.inert = true;
         touched.push(child);
@@ -579,10 +581,18 @@ export function LivePage({
             data-live-handle-bar=""
             className="pointer-events-none sticky bottom-[calc(0.875rem+env(safe-area-inset-bottom))] z-20 mt-auto flex justify-center"
           >
-            <HandlePill className="pointer-events-auto" />
+            <HandlePill className="pointer-events-auto relative" />
           </div>
         </div>
       )}
+
+      {/* Moving handle overlay (empty at rest): sits above both Glance and Board layouts during
+          morph so the handle's opaque plate and words always travel together over every card. */}
+      <div
+        data-live-handle-layer=""
+        aria-hidden="true"
+        className={clsx('pointer-events-none fixed inset-0', phone ? 'z-[48]' : 'z-[35]')}
+      />
     </div>
   );
 }
