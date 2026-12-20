@@ -7,6 +7,27 @@ import pytest
 from tests.fixtures import control_files
 
 
+def test_wait_for_file_rejects_a_parseable_prefix(tmp_path, monkeypatch):
+    # Advance the slow writer only between polls: even a valid integer can be a partial PID.
+    path = tmp_path / "child.pid"
+    with path.open("w", encoding="utf-8") as writer:
+        chunks = iter(["12", "34\n"])
+
+        def write_next_chunk(seconds):
+            writer.write(next(chunks))
+            writer.flush()
+
+        monkeypatch.setattr(control_files, "sleep", write_next_chunk)
+        assert control_files.wait_for_file(path) == "1234"
+
+
+def test_wait_for_file_rejects_an_unfinished_record_at_the_deadline(tmp_path):
+    path = tmp_path / "stop.probe"
+    path.write_text("busy", encoding="utf-8")
+    with pytest.raises(AssertionError, match="stop.probe"):
+        control_files.wait_for_file(path, timeout=0)
+
+
 @pytest.mark.parametrize("case", [
     "transient", "native_sharing", "persistent", "near_deadline", "owner_exited", "not_windows", "unrelated_winerror",
 ])

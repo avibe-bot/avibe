@@ -18,7 +18,6 @@ import argparse
 import json
 import os
 import sys
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +35,7 @@ from storage.resource_access_service import (
 )
 from core.handlers import devices
 from core.mobile_health_contract import MobileError
+from tests.fixtures.control_files import wait_for_file
 from tests.test_mobile_health import channel_owner, upload_days, upload_payload  # noqa: F401 (fixture)
 from vibe.authorization import invocation_authority
 from vibe import cli
@@ -1158,11 +1158,8 @@ def test_permissions_026_a_runtime_owned_process_starts_without_the_caller(
     )
     assert process.wait(timeout=30) == 0
 
-    stdout_path = tmp_path / "service_stdout.log"
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and not stdout_path.exists():
-        time.sleep(0.05)
-    inherited = set(json.loads(stdout_path.read_text(encoding="utf-8").strip()))
+    # The child has exited, but a separate log sink still owns the write.
+    inherited = set(json.loads(wait_for_file(tmp_path / "service_stdout.log", timeout=10)))
 
     assert inherited & CALLER_CONTEXT_ENV_NAMES == set()
     # Only the caller set was removed: the rest of the environment is intact.
