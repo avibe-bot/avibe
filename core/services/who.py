@@ -259,6 +259,8 @@ class _DetailBatch:
         self.tasks: dict[str, list[str]] = {}
         self.children: dict[str, tuple[list[str], bool]] = {}
         self.digests: dict[str, dict | None] = {}
+        self.pending: dict[str, Pending] = {}
+        self.queued_counts: dict[str, int] = {}
 
 
 class Roster:
@@ -794,10 +796,19 @@ class Roster:
         opened = envelopes.open_for_sessions(self.conn, ids, context=context, overflow_totals=overflow)
         queued = set()
         for chunk in _chunks(ids, _IN_BATCH_SIZE):
-            queued.update(self.conn.exec_driver_sql(
-                "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued' "
-                f'AND session_id IN ({_placeholders(len(chunk))})', tuple(chunk),
-            ).scalars())
+            if context is None:
+                counts = self.conn.exec_driver_sql(
+                    "SELECT session_id, count(*) FROM message_deliveries WHERE state='queued' "
+                    f'AND session_id IN ({_placeholders(len(chunk))}) GROUP BY session_id', tuple(chunk),
+                )
+                for sid, count in counts:
+                    batch.queued_counts[sid] = count
+                    queued.add(sid)
+            else:
+                queued.update(self.conn.exec_driver_sql(
+                    "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued' "
+                    f'AND session_id IN ({_placeholders(len(chunk))})', tuple(chunk),
+                ).scalars())
         if context is not None and not context.is_instance_owner:
             # Like the Web queue, never surface another user's Bot inputs.
             for sid in queued.intersection(self.bots):
@@ -886,9 +897,12 @@ class Roster:
                 bodies.add(result["id"])
         self._hydrate(bodies, provenance)
         self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
-        self._prefetch_watches(valid, batch)
-        self._prefetch_tasks(valid, batch)
-        self._prefetch_children(valid, batch)
+        if self.digest_source.enabled():
+            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
+        else:
+            self._prefetch_watches(valid, batch)
+            self._prefetch_tasks(valid, batch)
+            self._prefetch_children(valid, batch)
 
     def session(self, sid):
         if self.hidden(sid):
@@ -1082,8 +1096,7 @@ class Roster:
         last = _snippet(self._bodies[reply["id"]] if reply else None, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
-        whiteboard = bool(self.digest_source.enabled())
-        pending = self.pending_for_sessions([sid], context=None, _batch=_batch)[sid] if whiteboard else None
+        pending = _batch.pending.get(sid)
         defs = list(_batch.watches[sid]) if sid in _batch.watches else [
             ("Watch", _single(r["name"] or r["id"]))
             for r in self.query(
@@ -1111,12 +1124,10 @@ class Roster:
             waits.append(
                 f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}"
             )
-        if whiteboard and pending and pending.queued:
-            queued = self.conn.exec_driver_sql(
-                "SELECT COUNT(*) FROM message_deliveries WHERE session_id=? AND state='queued'", (sid,)
-            ).scalar() or 1
+        if pending and pending.queued:
+            queued = _batch.queued_counts[sid]
             waits.append(f"queued input ({queued})")
-        if whiteboard:
+        if pending:
             waits.extend(
                 f'envelope "{_envelope_subject(row["subject"])}"'
                 for row in pending.unanswered
@@ -1134,6 +1145,11 @@ class Roster:
             more_definitions_is_lower_bound=len(defs) > COUNT_WINDOW,
             more_sessions_is_lower_bound=more_children,
         )
+        if pending:
+            waits_detail.update(
+                queued_inputs=_batch.queued_counts.get(sid, 0),
+                reply_envelopes=[item['message_id'] for item in pending.unanswered],
+            )
         if sid in self.bots or self.hidden(parent):
             parent = from_label = None
         record = _batch.digests.get(sid)
@@ -1164,7 +1180,7 @@ class Roster:
             digest=digest,
             **({
                 "open_envelopes": [_open_envelope(item, self.now) for item in pending.envelopes]
-            } if whiteboard and pending.envelopes else {}),
+            } if pending and pending.envelopes else {}),
         )
 
     def dispatch_peers(self, sender, *, active_since=None):
