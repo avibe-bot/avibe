@@ -423,7 +423,11 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
                        if s.get("uses", "").startswith("actions/checkout@"))
             dependencies = _step(job, "Install build and test dependencies")
             uv = _step(job, "Install pinned uv")
-            assert re.search(r"\b(?:uv )?pip install (?:\S+ )*-e \. build pytest\b", dependencies["run"])
+            if path.name == "publish.yml":
+                assert "uv pip install --system --require-hashes" in dependencies["run"]
+                assert dependencies["run"].strip().endswith("uv pip install --system --no-deps -e .")
+            else:
+                assert re.search(r"\b(?:uv )?pip install (?:\S+ )*-e \. build pytest\b", dependencies["run"])
             if "uv pip install" in dependencies["run"]:
                 assert steps.index(uv) < steps.index(dependencies)
             assert uv["run"] == _step(_job("publish.yml", "build"), "Install pinned uv")["run"]

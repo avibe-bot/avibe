@@ -57,8 +57,15 @@ def test_npm_publish_pins_the_trusted_publishing_cli() -> None:
     publish, = [step for step in steps if step.get("run", "").startswith("npm publish ")]
     assert steps.index(install) < steps.index(publish)
     assert "if" not in install and "continue-on-error" not in install
-    match = re.fullmatch(r'npm install -g npm@(\d+\.\d+\.\d+)\ntest "\$\(npm --version\)" = "\1"', install["run"].strip())
+    download, verify, bootstrap, refresh, check = install["run"].strip().splitlines()
+    match = re.fullmatch(
+        r"curl -fsS https://registry\.npmjs\.org/npm/-/npm-(\d+\.\d+\.\d+)\.tgz -o npm\.tgz", download,
+    )
     assert match and tuple(map(int, match[1].split("."))) >= (11, 5, 1)
+    assert re.fullmatch(r"echo '[0-9a-f]{64}  npm\.tgz' \| sha256sum -c -", verify)
+    assert bootstrap == "npm install -g --ignore-scripts --offline ./npm.tgz"
+    assert refresh == "hash -r"
+    assert check == f'test "$(npm --version)" = "{match[1]}"'
 
 
 def put(root: Path, name: str, content: str) -> Path:

@@ -458,16 +458,18 @@ jobs:
           python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
 
       - name: Install build and test dependencies
-        # uv accepts hashed constraints alongside an editable checkout. pytest
-        # comes from the tag's dev lock; build and its hook runner aren't in it.
+        # Install only pytest's dev graph (not extra plugins) and the two build
+        # tools absent from the lock. -r with --require-hashes rejects missing
+        # transitive pins; the editable source itself cannot be hash-checked.
         run: |
-          uv export --frozen --only-group dev --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
+          uv export --frozen --only-group dev --prune jsonschema --prune pytest-asyncio --no-emit-project --no-header --no-annotate --offline --no-python-downloads --quiet --output-file "$RUNNER_TEMP/dev-constraints.txt"
           grep -q '^pytest==' "$RUNNER_TEMP/dev-constraints.txt"
           cat >> "$RUNNER_TEMP/dev-constraints.txt" <<'PINS'
           build==1.6.1 --hash=sha256:ecd351a4be9d35a9eaaba244a7687143c9c7d4aea6ac964e7e7ddab20cbcf4e7
           pyproject-hooks==1.3.3 --hash=sha256:5fc53fdac9f7bd63fbcdc868fb5f90b4784d78a53a3d3388cd738b807441a20b
           PINS
-          uv pip install --system -c vibe/dependency_constraints.txt -c "$RUNNER_TEMP/dev-constraints.txt" -e . build pytest
+          uv pip install --system --require-hashes --only-binary=:all: -r vibe/dependency_constraints.txt -r "$RUNNER_TEMP/dev-constraints.txt"
+          uv pip install --system --no-deps -e .
 
       - name: Verify the published SQLite predecessor before packaging
         uses: ./release-automation/.github/actions/sqlite-predecessor-contract
