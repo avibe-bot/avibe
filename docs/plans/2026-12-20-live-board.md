@@ -71,6 +71,9 @@ English, and it looks right standing still. Motion is extra.
 - **Order.** Asks are grouped by how pressing they are, then the ones only worth
   a look, then the replied ones (section 4.5). Inside a group the newest is
   first.
+- **A request to the Vault is an ask too** (proposed; section 4.9). It is not a
+  message, but a pending request waits for the reader as surely as anything
+  does, so it is a row and a line like the others and counts in N.
 - **Only Bots have faces.** A Session has no avatar anywhere: its identity is
   its title.
 - The two quiet columns (等待中, 今天完成) use two-line cards and show at most
@@ -401,6 +404,50 @@ Open: how a Session and an ask come to belong to a matter (the Bot names them,
 or they are tagged when dispatched) is not decided. The page only needs the two
 lists.
 
+### 4.9 A request to the Vault as an ask (proposed): `Subject` (`kit/board/subject.tsx`)
+
+An Agent asked to use a secret, to sign with one, to delete one or to be given
+one, and the request waits for the reader's approval until it expires. The
+shipped Inbox lists these in a block of their own; with 现场 they are part of
+找你, so there is one place for what waits on the reader.
+
+- **Where.** In the list, a row in 停着等: the request itself is what cannot go
+  on. It is usually the newest there, so it leads. On the summary it is a line
+  with the warm dot like any other in that group, and it counts in 「还有 N 件」
+  and 「N 件找你」.
+- **Subject.** Written by the interface from the request: the shipped word for
+  its type (使用密钥, 签名, 删除请求, 填写密钥), a dot, and the secret's name in
+  the monospaced type a name has everywhere. A signing request whose summary
+  withholds the name keeps the shipped line 「签名请求 · 点审阅查看详情」.
+- **Under it**: the Session that asked, then when the request expires
+  (「28 分钟后过期」, 「6 天后过期」) in place of its age. An approval usually has
+  minutes and a secret to be given has days, so the row reads the request's own
+  expiry and assumes neither. A request with no expiry shows its age.
+- **One button**: 审阅, or 填写 when a secret is to be given, with a fingerprint
+  when approving takes the Passkey. It opens the shipped approval dialog;
+  nothing of that dialog is redrawn.
+- **No ×.** Only approving, denying or expiry end a request, so there is nothing
+  to clear and no 你回过 stage: the row leaves when the request is decided. The
+  place of × stays empty, so the buttons of a list line up.
+- **Its Session is not drawn as stopped.** An Agent may go on with other work
+  while its request waits. The Session's card says 「找你」 and keeps its own
+  mark; the warm dot is for a Session that says itself that it has stopped.
+- **A request in no Bot's lane** (from a Session of no Bot, or from the command
+  line) has no strip to sit under. The summary then ends in one more strip,
+  named 「其他会话」 instead of faced, with the same lines and tail and no
+  sentence or dots; it opens a list titled 「找你」. The same holds for a message
+  with an envelope from such a Session.
+
+The data comes from two reads that the interface joins: the list of open
+envelopes, and the pending Vault requests it reads today (which name the
+requesting Session; the lane is found the same way as for an envelope).
+
+Open, for Product: the words of the subject (the shipped type words are drawn);
+the name 「其他会话」 and whether the open board shows those asks at all; and
+pending device requests (an alarm or a reminder waiting to be confirmed on a
+device), which sit in the same shipped block and are not drawn here: waiting on
+a device is not proof of waiting on the reader.
+
 ## 5. Copy
 
 Chinese is the copy. English is a working translation whose only job so far is
@@ -436,6 +483,8 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.cleared` | 清掉了「{subject}」 | Cleared “{subject}” |
 | `live.asks.undo` | 撤销 | Undo |
 | `live.asks.toBoard` | 现场 | Board |
+| `live.asks.others` | 其他会话 | Other Sessions |
+| `live.asks.expires` | {left}后过期 | expires in {left} |
 | `live.expand` | 展开 | Open |
 | `live.collapse` | 收起 | Close |
 | `live.more` | 还有 {n} | {n} more |
@@ -450,6 +499,12 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.panel.toChat` | 去它的对话 | Open its chat |
 | `live.panel.close` | 关闭 | Close |
 | `live.matter.wrote` | {age}写的 | wrote this {age} |
+
+A request to the Vault (section 4.9) uses the shipped words:
+`vaults.requests.access`, `.sign`, `.delete` and `.provision` for its type,
+`.detailsOnReview` for a summary without a name, `.review` and `.provideAction`
+for its button. The kit carries them as `live.vault.*` only because a kit
+cannot read the product's catalogue.
 
 Gone with the one concept: `live.phase.you` (等你), `live.card.asksYou` (问你),
 `live.panel.asksYou` (它问你).
@@ -669,7 +724,7 @@ Everything else uses the existing scales.
 
 ## 11. Frames
 
-51 frames in seven files. `approved` is what the owner himself was shown in its
+62 frames in eight files. `approved` is what the owner himself was shown in its
 present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
@@ -679,6 +734,7 @@ present form.
 | `board/board` | | `desktop`, `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
+| `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `list-desktop-en`, `list-phone-en` |
 | `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
@@ -699,6 +755,8 @@ present form.
   seen them.
 - `board/decision` and `board/forms` are `proposed` because the card has no way
   in (section 4.7). They are not part of the flow and are not to be built.
+- `board/vault` is a proposal he has not seen (section 4.9). Its `open-*` frames
+  show the shipped approval dialog over the list.
 
 Some frames are drawn taller than a screen, because a frame cannot scroll:
 `board/list/desktop*` (so the whole list shows under the summary),
