@@ -47,24 +47,22 @@ WRAPPER = r"""This is a request for a status digest, not new work. Do not call t
 {question}
 
 Now: {now}
+{envelopes}
 {earlier}
 
 Answer with one JSON object and nothing else, in exactly this shape:
 
 {{"doing": "Migrating the billing export to the new schema; the dry run passed.",
  "state": "healthy-wait",
- "attention": "none",
  "refs": [
   {{"relation": "waits-on", "ref": "external", "text": "the nightly export job's 02:00 run"}},
-  {{"relation": "asks", "ref": "spoken", "text": "whether to delete the old exports after the migration"}}
  ],
  "changed": ["Dry run passed on the new schema"],
  "notes": "Nothing is blocked."}}
 
 doing is one line. changed is 1 to 3 items, what changed since your earlier digest. notes is a few sentences: why you are stuck, risks and how serious, anything else a reader should know. Use [] or "" for what you have nothing to say about. Write doing, changed, notes and the text of refs in {language}; keys, ids and values stay as shown. In strings write a line break as \n and a quote as \"; a Session or Bot mention may stay as shown above. Copy no secrets, tokens or personal data.
 state is one of advancing, healthy-wait, stuck, needs-owner, done (nothing in hand) or unknown (only when the conversation does not show it).
-attention is one of none, notice, soon (a person is needed today for the work to continue) or urgent (a person is needed now; waiting causes an irreversible loss). Most digests are none.
-relation is holds, waits-on, blocked-on or asks (a question you put to the owner or a Session, in words, that you believe is still open). ref is a PR (#123 or org/repo#123), a commit, a Session id or a request id as shown above, or owner, external or none; for asks, spoken unless an id shows above."""
+relation is holds, waits-on or blocked-on. ref is a PR (#123 or org/repo#123), a commit, a Session id or a request id as shown above, or owner, external or none."""
 
 STATES = {'advancing', 'healthy-wait', 'stuck', 'needs-owner', 'done', 'unknown'}
 ATTENTION = {'none', 'notice', 'soon', 'urgent'}
@@ -261,11 +259,39 @@ def _stamp(value: datetime) -> str:
     return stamp[:-2] + ':' + stamp[-2:]
 
 
-def question(now: datetime, previous: dict | None, language: str) -> Question:
+def _envelope_age(now: datetime, created_at: str) -> str:
+    try:
+        seconds = max(0, int((now - datetime.fromisoformat(created_at.replace('Z', '+00:00'))).total_seconds()))
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m'
+    if seconds < 48 * 3600:
+        return f'{seconds // 3600}h'
+    return f'{seconds // 86400}d'
+
+
+def _envelope_slot(now: datetime, rows) -> str:
+    if not rows:
+        return ''
+    items = []
+    for row in list(rows)[:10]:
+        subject = _line(str(row.get('subject') or ''))[:60].rstrip().replace('"', "'")
+        if subject:
+            items.append(f'"{subject}" ({row.get("expects", "reply")}, {row.get("when", "whenever")}, {_envelope_age(now, row.get("created_at", ""))})')
+    if not items:
+        return ''
+    return "Your open envelopes (rows on the user's board; only you can close them): " + '; '.join(items) + '. Say in notes which of them are no longer true.'
+
+
+def question(now: datetime, previous: dict | None, language: str, envelopes=()) -> Question:
     earlier = "You have not written a digest before."
     if previous:
         written = _stamp(datetime.fromisoformat(previous['finished_at']))
         earlier = (f"Your earlier digest, written {written}. It may be out of date: fill `changed` from the difference, "
                    f"and keep one of its claims only if the conversation above still supports it.\n{_previous(previous)}")
-    return Question(WRAPPER.format(question=QUESTION, language=language, now=_stamp(now), earlier=earlier), validate,
+    return Question(WRAPPER.format(question=QUESTION, language=language, now=_stamp(now),
+                                   envelopes=_envelope_slot(now, envelopes), earlier=earlier), validate,
                     COPY['digest.tool_refused'])

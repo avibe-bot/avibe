@@ -27,6 +27,11 @@ def _quote(text):
     return f'"{text}"'
 
 
+def _envelope_subject(value, limit=60):
+    text = _clean(str(value or "")).replace('"', "'")
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def _state(row):
     return "queued" if row["state"] == "queued" else f"{row['state']} {_age(row['state_age_seconds'])}"
 
@@ -174,7 +179,7 @@ def _digest_full(row):
         for tag in DIGEST_TAGS:
             value = digest["tags"].get(tag)
             if tag == "state":
-                value = f"{value} | {digest.get('attention') or 'none'}"
+                value = f"{value} | {digest['attention']}" if digest.get('attention') else value
             if tag == "notes" and not value:
                 continue
             body.extend(_items(tag, value))
@@ -212,6 +217,17 @@ def _session(row, *, full=False, show_waits=True):
             lines.append(f"  own line, possibly stale ({note}): {_quote(own['text'])}")
     if show_waits and (full or row["waits"]):
         lines.append("  waits: " + (" · ".join(row["waits"]) or "—"))
+    if row.get("open_envelopes"):
+        entries = []
+        for envelope in row["open_envelopes"][:3]:
+            entries.append(
+                f'"{_envelope_subject(envelope.get("subject"))}" '
+                f'({envelope.get("expects", "reply")}, {envelope.get("when", "whenever")}, '
+                f'{_age(envelope.get("age_seconds", 0))})'
+            )
+        extra = len(row["open_envelopes"]) - len(entries)
+        suffix = f" · +{extra} more" if extra else ""
+        lines.append("  open envelopes: " + " · ".join(entries) + suffix)
     if full:
         lines.append(
             f"  project: {row['project'] or '—'} · started {_clock(row['started_at'], '%m-%d %H:%M')}"

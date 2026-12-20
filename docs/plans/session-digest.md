@@ -22,9 +22,12 @@ The cache limit covers retained request bytes, not peak memory. A refresh parses
 
 The controller separately keeps the latest capture miss for up to 256 Sessions. Refresh returns `source_changed` for an unverified or mismatched source, `too_large` with `size_bytes` and `cap_bytes` for a verified upload above the limit, or `evicted` after trimming a retained input. No body is kept for a miss. A successful capture, reset or restore clears that Session’s miss; disabling digests or restarting clears all of them. Without a retained input or reason, refresh returns `no_request`. These refusals do not start a cooldown.
 
-## Read contract
+The standard digest keeps accepting and storing `attention` for older reports, but the wrapper no longer asks the model for it; `state` remains the Session's own narrative account. The wrapper also no longer asks for `asks` refs, while the reader remains compatible with older stored/model-written values. Open message envelopes are handed in as a separate bounded slot (newest ten) when the switch is enabled; they are evidence for notes, not an automatic state or closure mechanism.
 
-`storage.session_digest.enabled(conn) -> bool`; `read(conn, session_id) -> dict | None`; `read_many(conn, session_ids) -> dict[str, dict]` on a SQLAlchemy Connection. Only request visible Vibey ids. Missing rows mean no attempts. Timestamps are UTC ISO 8601.
+Each admitted digest attempt appends one row to `session_digest_runs` with its Session, UTC start/end, outcome, model, token usage, elapsed seconds and number of open envelope rows handed in. The maintenance worker deletes rows older than 90 days. `enabled_at` is written once, when the owner first turns the experiment on, and remains part of the setting object for measurement baselines.
+
+## Read contract
+ `read(conn, session_id) -> dict | None`; `read_many(conn, session_ids) -> dict[str, dict]` on a SQLAlchemy Connection. Only request visible Vibey ids. Missing rows mean no attempts. Timestamps are UTC ISO 8601.
 
 - `session_id`, `status` (`refreshing`, `ready`, `failed`), `last_attempt_at`, `cooldown_until`, `error` (short code or null).
 - `digest` (last success or null): `text`, `tags` (strings `doing`, `state`, `changed`, `notes`; `state` is the enum alone), `refs` (objects with `relation`, `ref`, `text`; unknown relations retain `raw_relation`), `raw` (unknown enum values), `attention`, `state_detail`, `warnings`, `ids_verified` (false), `started_at`, `finished_at`, `context_seq`, `projection`, `model`, `usage` (fresh `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`).
