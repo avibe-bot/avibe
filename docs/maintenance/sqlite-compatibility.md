@@ -450,8 +450,12 @@ minutes before the service can answer a request.
 
 - `STARTUP_MIGRATION_HEAVY_TABLES` covers unbounded conversation, tool, event
   and run history with wide text, JSON or search payloads: `messages`,
-  `agent_events`, `message_deliveries`, `agent_runs`, `messages_fts` and
-  all `messages_fts_*` shadow tables. Add new tables of this class here.
+  `agent_events`, `message_deliveries`, `agent_runs`, the one-per-message
+  search mapping `message_search_documents`, compressed cold payloads in
+  `payload_blobs`, the FTS5 table `message_search_fts` and its
+  `message_search_fts_*` shadow tables.
+  `messages_fts` and `messages_fts_*` are reserved under the same rule.
+  Add new tables of this class here.
   Never build indexes, rebuild tables or mutate history at startup. Move
   that work to resumable maintenance after readiness.
 - Use literal Alembic operations. The AST decoder rejects helpers, batch
@@ -466,6 +470,11 @@ minutes before the service can answer a request.
   likewise do not accumulate a wide row per event. **Measure startup on a
   large cold copy before merge**, even outside the blocked class. An install
   must never be the first timing run.
+
+Shallow test checkouts may know only older tags. Exact source fingerprints
+identify the already-shipped operations that predate this guard. A different
+revision ID or changed body does not match. Do not add new exemptions; the
+full-history job independently enforces released body immutability.
 
 ### Frozen index retirements
 

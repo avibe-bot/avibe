@@ -785,6 +785,11 @@ def test_new_branches_cannot_avoid_the_bridge(monkeypatch):
 
 
 @pytest.mark.parametrize("body", [
+    'op.create_index("ix", "message_search_documents", ["id"])',
+    'op.create_index("ix", "payload_blobs", ["sha256"])',
+    'op.create_index("ix", "message_search_fts", ["content_text"])',
+    'op.create_index("ix", "message_search_fts_data", ["id"])',
+    'op.create_index("ix", "messages_fts_idx", ["segid"])',
     'op.create_index("ix", "messages", ["id"])',
     'op.create_index(index_name="ix", table_name="AGENT_EVENTS", columns=["id"])',
     'op.add_column("agent_runs", sa.Column("v", sa.Text(), index=True))',
@@ -817,6 +822,23 @@ def test_collect_rejects_unbounded_startup_even_with_breaking_epoch(monkeypatch,
     assert len(problems) == 1 and "20990101_9999 fails heavy-table startup" in problems[0], problems
     _compatibility_graph(monkeypatch, source, released=True)
     assert guard.startup_migration_problems() == []
+
+
+@pytest.mark.parametrize("last_known", [guard.BRIDGE_REVISION, "20261125_0100", "20261201_0107"])
+def test_shallow_history_only_grandfathers_exact_shipped_bodies(monkeypatch, last_known):
+    # Unit shards fetch only selected old tags, unlike the full-history gate.
+    current = guard.working_tree_sources()
+    graph = guard.revision_graph(current)
+    shipped = {name: current[name] for rev, (name, _) in graph.items() if rev <= last_known}
+    _graphs(monkeypatch, shipped, current)
+    monkeypatch.setattr(guard, "latest_released_tag", lambda: "shallow")
+    assert guard.startup_migration_problems() == []
+
+    name, _ = graph["20261209_0108"]
+    current["new.py"] = current[name].replace("20261209_0108", "20990101_9999")
+    current[name] += "\n# edited after release\n"
+    problems = guard.startup_migration_problems()
+    assert [problem.split()[0] for problem in problems] == ["20261209_0108", "20990101_9999"]
 
 
 def test_startup_guard_permits_envelope_and_turn_successors(monkeypatch):

@@ -152,7 +152,10 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
 
 
 @pytest.mark.parametrize("table", [
-    "messages", "agent_events", "message_deliveries", "agent_runs", "messages_fts", "messages_fts_data",
+    "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
+    "messages_fts", "messages_fts_data",
+    "message_search_fts", "message_search_fts_data", "message_search_fts_idx", "message_search_fts_content",
+    "message_search_fts_docsize", "message_search_fts_config", 'main."MESSAGE_SEARCH_FTS_FUTURE"',
     'main."MESSAGES"', "[AGENT_EVENTS]", "`Agent_Runs`", "Messages_FTS_Custom", "'Message_Deliveries'",
 ])
 def test_heavy_history_index_is_never_a_new_additive_operation(table):

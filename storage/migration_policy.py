@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import re
 from typing import Literal
@@ -70,14 +71,35 @@ _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
 # partial index can read overflow pages for every row before readiness.
 # Narrow session_turns and smaller session/config tables still need timing
 # on a cold, large copy before merge; see sqlite-compatibility.md.
+# Cover both the actual FTS5 name and the reserved messages_fts family.
+_STARTUP_FTS_TABLES = frozenset({"message_search_fts", "messages_fts"})
+_STARTUP_FTS_PREFIXES = tuple(name + "_" for name in _STARTUP_FTS_TABLES)
 STARTUP_MIGRATION_HEAVY_TABLES = frozenset({
-    "messages", "agent_events", "message_deliveries", "agent_runs", "messages_fts",
+    "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
+    *_STARTUP_FTS_TABLES,
 })
-# Preserve no-copy admission for immutable, already shipped index builds.
-# The release guard checks new revisions independently of this runtime list.
-_RELEASED_HISTORY_INDEX_REVISIONS = frozenset({
-    "20261108_0079", "20261108_0081", "20261108_0082", "20261112_0084", "20261123_0099",
-    "20261130_0104", "20261201_0105", "20261209_0108", "20261213_0115", "20261216_0120",
+# Shallow shards see only selected old tags. Freeze the exact gh-v3.2.15rc7
+# bodies from the bridge onward that predate this rule and would trip it:
+# epoch transitions, history indexes and the empty payload_blobs table.
+# A renamed revision or even a comment edit loses the match. Never extend
+# this list for new migrations. The full-history gate still checks all edits.
+_PRE_GUARD_BODIES = frozenset({
+    "34a96ffc97679570fb575f0699818cf3be138f37720299f5e03381af3d7ea835",  # 0076
+    "21de9f6d7fb2b8b612fe0cfecf2773e0b6760354e8c2f8a1556bd43d1083dc37",  # 0079
+    "60a2e4e56c7fa8a069cc37f388384e714ea408444f4cff0d51b8c324e82b8dae",  # 0081
+    "bf7ffc77d28e25ea602e32825b4179122f9c5e1560bcdec323e6fa0b49e445c1",  # 0082
+    "b1b92b914f83797a72e8c10a0768459d4e84931e0f47a0850ecd278bf2d5e129",  # 0083
+    "7b7a02878081d4eb067c7b857ef1d1d2d630c55ab181654c69996660c6c860c1",  # 0084
+    "cad4775653d605fbbd372d62faff8ea1659c9f42c5d134dc31c4b917b5b7224e",  # 0086
+    "e5bd9599e03cf8b774bc9202ca9bf3cd34c6db7f6ad2e50c6786a57b7e4faa2c",  # 0089
+    "ac52341af415bd2c0611ef4ae684b7620a0f0e0e88c69b96f71734d1cc03a8b1",  # 0099
+    "263d3cd359b7c88edf336d7874351770e8819f01cd54265857c300fa955b5d3b",  # 0104
+    "2d0efe3bb4d5484aa12ac2017df175a9f38b692558447bef5b074550479aee7c",  # 0105
+    "7dcb95b315a84ccc273028bbd525e97de5a8466cfec1404d65bc1c9a6dd6a158",  # 0107
+    "1db4c6f3c4707152845bb633e636ce1bfaefe1624dc135435dd1dadb4b715215",  # 0108
+    "234502b2e8accb85f69033ec44045acc66973cc0bc2b2f6240eb7f9099738aa3",  # 0110
+    "aa7d18f187e13e6dd08a76bc57fa5cf23aea665fb0dbe874fe9b29aa44041c4e",  # 0115
+    "fdcb0e988a9e305a0f2ffd3cc8f6367546e87a3698e71a755968e722a138dde4",  # 0120
 })
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
@@ -356,10 +378,6 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
             operation = ops.ExecuteSQLOp(args[0])
         elif fn.attr == "create_index":
             operation = ops.CreateIndexOp(*args, **kwargs)
-            if _heavy_table(operation.table_name) and (
-                startup or _literal_value(tree, "revision") not in _RELEASED_HISTORY_INDEX_REVISIONS
-            ):
-                raise UnprovenMigration(f"startup index build on heavy table {operation.table_name!r}")
         elif fn.attr == "drop_index":
             if type(kwargs.get("if_exists")) is not bool:
                 raise UnprovenMigration("if_exists must be a literal boolean")
@@ -541,9 +559,13 @@ def _heavy_table(name: str) -> bool:
     # contain dots, and a qualified target can also quote the schema.
     for part in name.lower().split("."):
         table = part.strip().strip("\"'`[]")
-        if table in STARTUP_MIGRATION_HEAVY_TABLES or table.startswith("messages_fts_"):
+        if table in STARTUP_MIGRATION_HEAVY_TABLES or table.startswith(_STARTUP_FTS_PREFIXES):
             return True
     return False
+
+
+def _pre_guard_body(source: str) -> bool:
+    return hashlib.sha256(source.encode("utf-8")).hexdigest() in _PRE_GUARD_BODIES
 
 
 def startup_migration_problem(source: str) -> str | None:
@@ -553,6 +575,8 @@ def startup_migration_problem(source: str) -> str | None:
     arbitrary SQL. Connection calls, Index.create(), batch operations,
     helpers and SQL outside the exact journal trigger bundle fail closed.
     """
+    if _pre_guard_body(source):
+        return None
     try:
         operations = _emitted_operations(ast.parse(source), startup=True)
         for operation in operations:
@@ -584,6 +608,12 @@ def classify_migration_source(source: str) -> MigrationCompatibility:
         )
     try:
         operations = _emitted_operations(tree)
+        # Preserve no-copy admission for shipped indexes without relaxing
+        # the additive proof for any operation, including historical ones.
+        if not _pre_guard_body(source) and any(
+            isinstance(op, ops.CreateIndexOp) and _heavy_table(op.table_name) for op in operations
+        ):
+            raise UnprovenMigration("startup index build on a heavy table")
         if not all(_operation_safe(operation) for operation in operations):
             raise UnprovenMigration("emitted operation changes accepted writes or is not proven independent")
     except (UnprovenMigration, TypeError, ValueError, IndexError, AttributeError, sa.exc.ArgumentError) as exc:
