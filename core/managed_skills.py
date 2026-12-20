@@ -1322,7 +1322,7 @@ def _validate_portable_component(component: str) -> None:
         raise RuntimeError(f"Built-in Skill path uses a Windows-reserved name: {component!r}")
 
 
-def _snapshot_entries(root: Path) -> list[_SnapshotEntry]:
+def _snapshot_entries(root: Path, *, published: bool = False) -> list[_SnapshotEntry]:
     entries: list[_SnapshotEntry] = []
     aliases: set[str] = set()
     file_bytes = 0
@@ -1340,6 +1340,8 @@ def _snapshot_entries(root: Path) -> list[_SnapshotEntry]:
         for child in children:
             # Installers may compile Skill scripts in place; bytecode is not part of the bundled tree.
             if child.name == "__pycache__" or child.name.endswith(_GENERATED_BYTECODE_SUFFIXES):
+                if published:
+                    raise RuntimeError("Unexpected generated file in published catalog")
                 continue
             accepted_children += 1
             _validate_portable_component(child.name)
@@ -1362,6 +1364,11 @@ def _snapshot_entries(root: Path) -> list[_SnapshotEntry]:
             reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
             if reparse_flag and file_attributes & reparse_flag:
                 raise RuntimeError(f"Built-in Skill path is a reparse point: {relative}")
+            if published:
+                if child_stat.st_uid != os.geteuid():
+                    raise RuntimeError("Unexpected catalog owner")
+                if stat.S_ISDIR(child_stat.st_mode) and stat.S_IMODE(child_stat.st_mode) != 0o700:
+                    raise RuntimeError("Unexpected catalog directory permissions")
             token = _stat_token(child_stat)
             if stat.S_ISDIR(child_stat.st_mode):
                 entries.append(
@@ -1491,10 +1498,13 @@ def _source_manifest(entries: Sequence[_SnapshotEntry]) -> tuple[tuple[bytes, bo
     )
 
 
-def _assert_source_unchanged(source: Path, entries: Sequence[_SnapshotEntry], snapshot: Path) -> None:
+def _assert_source_unchanged(
+    source: Path, entries: Sequence[_SnapshotEntry], snapshot: Path,
+    *, published: Sequence[_SnapshotEntry] | None = None,
+) -> None:
     """Recheck the validated copy's bytes, not just timestamp-based identities."""
 
-    for entry in entries:
+    for index, entry in enumerate(entries):
         if entry.is_directory:
             continue
         source_fd: int | None = None
@@ -1511,6 +1521,12 @@ def _assert_source_unchanged(source: Path, entries: Sequence[_SnapshotEntry], sn
                 or copied.st_size != before.st_size
             ):
                 raise RuntimeError(changed)
+            if published is not None and (
+                _stat_token(copied) != published[index].token
+                or copied.st_nlink != 1
+                or stat.S_IMODE(copied.st_mode) != (0o644 | (before.st_mode & 0o111))
+            ):
+                raise RuntimeError(changed)
             # Buffered binary reads handle short reads without comparing different
             # chunk boundaries. Bound the work by the already-enumerated file size.
             with os.fdopen(source_fd, "rb", closefd=False) as current, os.fdopen(
@@ -1525,6 +1541,8 @@ def _assert_source_unchanged(source: Path, entries: Sequence[_SnapshotEntry], sn
                 if current.read(1) or staged.read(1):
                     raise RuntimeError(changed)
             if _stat_token(os.fstat(source_fd)) != _stat_token(before):
+                raise RuntimeError(changed)
+            if published is not None and _stat_token(os.fstat(snapshot_fd)) != _stat_token(copied):
                 raise RuntimeError(changed)
         except OSError as exc:
             raise RuntimeError(changed) from exc
@@ -1570,6 +1588,30 @@ def _remove_snapshot_staging(path: Path, *, keep: set[str] | None = None) -> Non
         path.rmdir()
 
 
+def _catalog_matches(source: Path, entries: Sequence[_SnapshotEntry], destination: Path) -> bool:
+    """Only reuse a private tree whose names, modes and actual bytes still match."""
+    if os.name != "posix":  # No equivalent proof of publication permissions here.
+        return False
+    try:
+        root = destination.lstat()
+        if not stat.S_ISDIR(root.st_mode) or stat.S_IMODE(root.st_mode) != 0o700 or root.st_uid != os.geteuid():
+            return False
+        installed = _snapshot_entries(destination, published=True)
+        if len(installed) != len(entries) or any(
+            (left.relative_bytes, left.is_directory) != (right.relative_bytes, right.is_directory)
+            for left, right in zip(entries, installed)
+        ):
+            return False
+        _validate_builtin_catalog(destination)
+        _assert_source_unchanged(source, entries, destination, published=installed)
+        return (
+            _stat_token(destination.lstat()) == _stat_token(root)
+            and _snapshot_entries(destination, published=True) == installed
+        )
+    except (OSError, RuntimeError, UnicodeError):
+        return False
+
+
 def publish_builtin_skills(
     *,
     source_root: str | Path | None = None,
@@ -1579,10 +1621,12 @@ def publish_builtin_skills(
 
     source = Path(source_root).resolve() if source_root is not None else builtin_skills_source()
     destination = (
-        Path(destination_root).expanduser().resolve()
+        Path(destination_root).expanduser().absolute()
         if destination_root is not None
-        else (paths.get_vibe_remote_dir() / "builtin-skills").expanduser().resolve()
+        else (paths.get_vibe_remote_dir() / "builtin-skills").expanduser().absolute()
     )
+    # Resolve the parent only: never publish through a substituted catalog link.
+    destination = destination.parent.resolve() / destination.name
     _validate_builtin_catalog(source)
     entries = _snapshot_entries(source)
 
@@ -1594,6 +1638,11 @@ def publish_builtin_skills(
         staging = _catalog_staging_path(destination)
         backup = _catalog_backup_path(destination)
         _remove_snapshot_staging(staging)
+        shipped = {e.relative for e in entries if e.is_directory and "/" not in e.relative}
+        if _catalog_matches(source, entries, destination):
+            # A prior publish may have stopped between the swap and pruning.
+            _remove_snapshot_staging(backup, keep=shipped)
+            return destination
         staging.mkdir(mode=0o700)
         try:
             _copy_snapshot_entries(entries, staging)
@@ -1616,7 +1665,6 @@ def publish_builtin_skills(
                 raise
             # Only after the swap: rollback needs the whole previous catalog, but
             # a fallback reader must not rediscover a retired built-in.
-            shipped = {e.relative for e in entries if e.is_directory and "/" not in e.relative}
             _remove_snapshot_staging(backup, keep=shipped)
         finally:
             if os.path.lexists(staging):

@@ -423,6 +423,7 @@ class Controller:
         # before the internal server binds. ``core.internal_server.create_app`` later
         # binds the routing-context builder + exposes the gate endpoints; the gate,
         # dispatcher, and scheduler all share this one owner's in_flight + flush state.
+        turn_started = time.monotonic()
         from core.session_turns import SessionTurnManager
 
         self.runtime_activation = RuntimeActivationRegistry()
@@ -452,7 +453,10 @@ class Controller:
         # the scheduler/watch services together.
         self._delivery_recovery_complete = asyncio.Event()
 
+        self._log_init_phase("turn_manager", turn_started)
+        hub_started = time.monotonic()
         self._init_model_hub()
+        self._log_init_phase("hub_init", hub_started)
         from core.mcp_hub.runtime import McpRuntime
 
         # Started lazily on the first MCP request; owns its own thread and loop.
@@ -465,7 +469,10 @@ class Controller:
         self._init_handlers()
 
         # Initialize agents (depends on handlers/session handler)
+        agents_started = time.monotonic()
         self._init_agents()
+        self._log_init_phase("backend_registration", agents_started)
+        stores_started = time.monotonic()
         self.agent_auth_service = AgentAuthService(self)
         from core.backend_restart import BackendRestartCoordinator
 
@@ -490,11 +497,16 @@ class Controller:
 
         # Consolidated message dispatcher
         self.message_dispatcher = ConsolidatedMessageDispatcher(self)
+        self._log_init_phase("controller_stores", stores_started)
+        scheduler_started = time.monotonic()
         self.scheduled_task_service = ScheduledTaskService(self)
         self._runtime_work_tokens.extend(
             self.scheduled_task_service.register_controller_runtime_work_lanes()
         )
+        self._log_init_phase("scheduler_init", scheduler_started)
+        watches_started = time.monotonic()
         self.watch_service = ManagedWatchService(self)
+        self._log_init_phase("watches_init", watches_started)
         self.runtime_command_watcher = RuntimeCommandWatcher(self)
         self.show_git_checkpoint_service = ShowGitCheckpointService()
 
@@ -828,6 +840,7 @@ class Controller:
 
     def _init_modules(self):
         """Initialize core modules"""
+        im_started = time.monotonic()
         runtime_clients: Dict[str, BaseIMClient] = IMFactory.create_clients(self.config)
         for platform, client in runtime_clients.items():
             client.formatter = self._create_formatter(platform)
@@ -850,6 +863,8 @@ class Controller:
         self.claude_client = ClaudeClient(self.config.claude, formatter)
 
         # Initialize managers
+        self._log_init_phase("im_clients", im_started)
+        settings_started = time.monotonic()
         self.session_manager = SessionManager()
         self.settings_manager = MultiSettingsManager(
             self._settings_platforms_for(self.enabled_platforms, self.primary_platform),
@@ -857,6 +872,7 @@ class Controller:
         )
         self.platform_settings_managers = self.settings_manager.managers
         self.sessions = self.settings_manager.sessions
+        self._log_init_phase("settings_sessions", settings_started)
         self.native_session_service = None
         self.processing_indicator = ProcessingIndicatorService(self)
         self.audio_asr_service = AudioAsrService(self.config)
@@ -1043,9 +1059,6 @@ class Controller:
     def _init_agents(self):
         from core.session_activities import SessionActivityRegistry
         from modules.agents.vibey import VibeyAgent
-        from modules.agents.claude_agent import ClaudeAgent
-        from modules.agents.codex import CodexAgent
-        from modules.agents.opencode import OpenCodeAgent
         from storage.db import get_cached_sqlite_engine
         from storage.session_activities import SQLiteSessionActivityStore
 
@@ -1058,13 +1071,20 @@ class Controller:
             ),
             activation_registry=self.runtime_activation,
         )
+        # Claude is registered unconditionally, even in workbench-only mode.
+        from modules.agents.claude_agent import ClaudeAgent
+
         self.agent_service.register(ClaudeAgent(self))
         if self.config.codex:
+            from modules.agents.codex import CodexAgent
+
             try:
                 self.agent_service.register(CodexAgent(self, self.config.codex))
             except Exception as e:
                 logger.error(f"Failed to initialize Codex agent: {e}")
         if self.config.opencode:
+            from modules.agents.opencode import OpenCodeAgent
+
             try:
                 self.agent_service.register(OpenCodeAgent(self, self.config.opencode))
             except Exception as e:
@@ -1373,6 +1393,11 @@ class Controller:
         ``vibey_recovery`` is the single owner, retrying until every Session has settled.
         """
         await self.vibey_recovery.start()
+
+    @staticmethod
+    def _log_init_phase(phase: str, started_at: float) -> None:
+        # main supplies the process-wide elapsed time origin after construction.
+        logger.info("Startup phase=%s duration_ms=%d", phase, round((time.monotonic() - started_at) * 1000))
 
     def _log_startup_phase(self, phase: str, started_at: float) -> None:
         startup_started_at = getattr(self, "_startup_started_at", started_at)
@@ -2675,6 +2700,13 @@ class Controller:
         else:
             await asyncio.gather(*pre_stops)
 
+        async def timed_stop(name: str, stop: Callable[[], Any]) -> None:
+            started = time.monotonic()
+            try:
+                await stop()
+            finally:
+                logger.info("Shutdown phase=%s_stop duration_ms=%d", name, round((time.monotonic() - started) * 1000))
+
         service_stops: list[tuple[str, asyncio.Task[None]]] = []
         for service_name in (
             "model_hub_service",
@@ -2689,7 +2721,7 @@ class Controller:
                     (
                         service_name,
                         asyncio.create_task(
-                            stop(),
+                            timed_stop(service_name, stop),
                             name=f"controller-{service_name}-stop",
                         ),
                     )
@@ -3403,7 +3435,14 @@ class Controller:
         bg_threads: list[threading.Thread] = []
 
         def _start_bg(name: str, target: Callable[[], None]) -> None:
-            thread = threading.Thread(target=target, name=name, daemon=True)
+            def timed_teardown() -> None:
+                started = time.monotonic()
+                try:
+                    target()
+                finally:
+                    logger.info("Shutdown phase=%s duration_ms=%d", name, round((time.monotonic() - started) * 1000))
+
+            thread = threading.Thread(target=timed_teardown, name=name, daemon=True)
             thread.start()
             bg_threads.append(thread)
 

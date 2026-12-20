@@ -113,6 +113,23 @@ def test_snapshot_survives_logging_shutdown_and_main_return(tmp_path):
         assert stat.S_IMODE(next(tmp_path.glob("shutdown-*.log")).stat().st_mode) == 0o600
 
 
+def test_final_marker_follows_registered_service_hooks(tmp_path):
+    result = _child(tmp_path, """
+        import sys, time
+        from pathlib import Path
+        from vibe.shutdown_diagnostics import ShutdownDiagnostics, register_shutdown_hook
+
+        diagnostics = ShutdownDiagnostics(Path(sys.argv[1]))
+        register_shutdown_hook('example', lambda: None)
+        diagnostics.start()
+        deadline = time.monotonic() + 2
+        while not diagnostics.path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    """)
+    text = next(tmp_path.glob('shutdown-*.log')).read_text()
+    assert text.index('phase=atexit_example_return') < text.index('phase=atexit_final_marker'), result.stderr
+
+
 def test_sync_phase_is_visible_before_the_caller_returns(tmp_path):
     diagnostics = shutdown_diagnostics.ShutdownDiagnostics(tmp_path)
     diagnostics.start()
