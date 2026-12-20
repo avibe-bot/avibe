@@ -216,6 +216,8 @@ export interface LivePageProps {
     trigger: React.ReactElement,
     options?: LiveAsksTriggerOptions,
   ) => React.ReactNode;
+  /** Sync open/close with Router history (defaults to true; `LiveBoardMount` lifts it above visibility gating). */
+  manageHistory?: boolean;
   className?: string;
 }
 
@@ -239,6 +241,7 @@ export function LivePage({
   onOpenList,
   openListBotHandle = null,
   renderAsksTrigger,
+  manageHistory = true,
   className,
 }: LivePageProps) {
   const { t } = useTranslation();
@@ -314,7 +317,9 @@ export function LivePage({
       data-state={open ? 'open' : 'closed'}
       className={clsx('@container relative w-full', open && !phone && 'h-full', className)}
     >
-      {inRouter && <LivePageHistorySync open={open} onOpenChange={onOpenChange} />}
+      {inRouter && manageHistory && (
+        <LivePageHistorySync open={open} onOpenChange={onOpenChange} />
+      )}
       {/* Layer A: Closed summary (`Glance`). Always mounted and measurable; capped at Inbox width on desktop. */}
       <div
         data-live-layer="glance"
@@ -597,25 +602,29 @@ function LiveBoardMountActive({
     [asks, openBotHandle, restoreSheetTriggerFocus],
   );
 
-  if (!visible) return null;
-
   return (
-    <LivePage
-      glance={glanceVm}
-      board={boardVm}
-      open={open}
-      onOpenChange={handleOpenChange}
-      phone={phone}
-      phonePicked={phonePicked}
-      still={still}
-      now={minute * 60_000}
-      onOpenAsk={handleOpenAsk}
-      onOpenSession={handleOpenSession}
-      onOpenList={asks.enabled ? handleOpenList : undefined}
-      openListBotHandle={openBotHandle}
-      renderAsksTrigger={asks.enabled ? renderAsksTrigger : undefined}
-      className={className}
-    />
+    <>
+      <LivePageHistorySync open={open && visible} onOpenChange={handleOpenChange} />
+      {visible && (
+        <LivePage
+          glance={glanceVm}
+          board={boardVm}
+          open={open}
+          onOpenChange={handleOpenChange}
+          phone={phone}
+          phonePicked={phonePicked}
+          still={still}
+          now={minute * 60_000}
+          onOpenAsk={handleOpenAsk}
+          onOpenSession={handleOpenSession}
+          onOpenList={asks.enabled ? handleOpenList : undefined}
+          openListBotHandle={openBotHandle}
+          renderAsksTrigger={asks.enabled ? renderAsksTrigger : undefined}
+          manageHistory={false}
+          className={className}
+        />
+      )}
+    </>
   );
 }
 

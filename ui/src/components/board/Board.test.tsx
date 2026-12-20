@@ -942,6 +942,82 @@ describe('LivePage dual-layout mount & toggle', () => {
     fireEvent.click(screen.getByTestId('go-back'));
     await waitFor(() => expect(screen.getByTestId('home-screen')).toBeTruthy());
   });
+
+  it('pops the board history entry when the board feed becomes empty while open', async () => {
+    let feedEnabled = true;
+    const refreshHandlers: (() => void)[] = [];
+    mockConnectWorkbenchEvents.mockImplementation(
+      (handlers: { onSessionActivity?: () => void }) => {
+        if (handlers.onSessionActivity) refreshHandlers.push(handlers.onSessionActivity);
+        return () => {};
+      },
+    );
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse(
+          feedEnabled
+            ? {
+                enabled: true,
+                bots: [makeBot('pm', '产品经理', '在带 2.5')],
+                sessions: [makeSession('ses_s1', 'pm', 'go', { title: '搜索改造' })],
+              }
+            : { enabled: true, bots: [makeBot('pm', '产品经理', '在带 2.5')], sessions: [] },
+        );
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    function MountHarness() {
+      const [open, setOpen] = React.useState(false);
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" data-testid="go-back" onClick={() => navigate(-1)}>
+            Back
+          </button>
+          <LiveBoardMount open={open} onOpenChange={setOpen} />
+        </>
+      );
+    }
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/', '/inbox']} initialIndex={1}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route path="/" element={<div data-testid="home-screen">Home</div>} />
+            <Route path="/inbox" element={<MountHarness />} />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const expandBtn = await screen.findByRole('button', { name: '展开' });
+    fireEvent.click(expandBtn);
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('open'),
+    );
+
+    // Feed empties while board is open -> LiveBoardMount hides LivePage AND pops its history entry.
+    feedEnabled = false;
+    refreshHandlers.forEach((fn) => fn());
+    await waitFor(() => expect(container.querySelector('[data-live-page]')).toBeNull());
+
+    // A single Back leaves `/inbox` immediately (no stale board history entry left behind).
+    fireEvent.click(screen.getByTestId('go-back'));
+    await waitFor(() => expect(screen.getByTestId('home-screen')).toBeTruthy());
+    mockConnectWorkbenchEvents.mockImplementation(() => () => {});
+  });
 });
 
 describe('InboxPage integration with LiveBoardMount', () => {
