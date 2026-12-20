@@ -303,6 +303,10 @@ def _connector_pids() -> set[int]:
     return pids
 
 
+class _UnverifiedHelper(ValueError):
+    """Safe to log: only the registered PID and fixed identity predicate labels."""
+
+
 def _inspect_process(process: psutil.Process, *, registered: bool, connector: bool) -> tuple[str, str, list[str], list]:
     """Require complete evidence for our helpers, retain all visible paths otherwise."""
     from vibe import runtime
@@ -318,13 +322,14 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
     exe = read(process.exe)
     argv = read(process.cmdline) or []
     files = read(process.open_files)
-    # log_sink has no PID file: the pipe outlives its launching process.
+    # A registered shebang connector has its interpreter in argv[0] and script in argv[1].
+    executables = argv[:2] if connector else argv[:1]
     tunnel = any(
         ntpath.basename(value.strip("\"'")).casefold() in {"cloudflared", "cloudflared.exe"}
-        for value in (exe or "", *argv[:1])
+        for value in (exe or "", *executables)
     )
     if connector and not tunnel and argv[1:3] != ["tunnel", "--metrics"]:
-        raise ValueError("unverified registered connector")
+        raise _UnverifiedHelper(f"registered connector pid={process.pid} failed exe/cmdline identity")
     entry = runtime._service_entry_arg_from_argv(argv)
     modules = {module for arg, module in zip(argv, argv[1:]) if arg == "-m"}
     script = ntpath.basename(entry).casefold() if entry else None
@@ -335,7 +340,8 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
         or (registered and (script == "main.py" or "main" in modules))
     )
     if registered and not runtime_entry:
-        raise ValueError("unverified registered service or UI")
+        raise _UnverifiedHelper(f"registered service/UI pid={process.pid} failed cmdline identity")
+    # log_sink has no PID file: the pipe outlives its launching process.
     if connector or tunnel or runtime_entry or "vibe.log_sink" in modules:
         if not cwd or not exe or not argv or files is None or not process.is_running():
             raise PermissionError("incomplete Avibe process evidence")
@@ -569,7 +575,8 @@ def collect_install_generations(
             try:
                 kept.update(_live_generations(root, candidates, cancel_event))
             except Exception as exc:
-                logger.warning("Install generation collection deferred: process scan (%s)", type(exc).__name__)
+                reason = str(exc) if isinstance(exc, _UnverifiedHelper) else type(exc).__name__
+                logger.warning("Install generation collection deferred: process scan (%s)", reason)
                 return []
             # Shell staging can start outside the install lock while we scan.
             idle = candidates - kept

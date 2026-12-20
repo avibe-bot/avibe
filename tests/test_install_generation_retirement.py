@@ -404,8 +404,27 @@ def test_only_anchor_inspection_denial_defers(installation, monkeypatch, role, d
     assert referenced.exists() is (role != "kernel")
 
 
+def test_registered_shebang_connector_keeps_only_its_live_generation(installation, monkeypatch):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    live = candidate(root, "live")
+    idle = candidate(root, "idle")
+    pid = os.getpid()
+    path = paths.get_runtime_remote_access_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(str(pid))
+    process = Mock(wraps=psutil.Process(), pid=pid)
+    process.is_running.return_value = True
+    process.cwd.return_value = str(live.parent)
+    process.exe.return_value = "/usr/bin/python3"
+    process.cmdline.return_value = ["/usr/bin/python3", "/path/cloudflared", "tunnel", "--metrics", "localhost:1234"]
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [idle.parent.parent]
+    assert live.exists()
+
+
 @pytest.mark.parametrize("record", ["pid-file", "candidate-file", "pid", "active", "candidate", "draining"])
-def test_unverifiable_tunnel_record_defers_even_without_visible_identity(installation, monkeypatch, record):
+def test_unverifiable_tunnel_record_defers_even_without_visible_identity(installation, monkeypatch, record, caplog):
     root, launcher = installation
     activate(root, launcher, "selected")
     idle = candidate(root, "idle")
@@ -426,15 +445,18 @@ def test_unverifiable_tunnel_record_defers_even_without_visible_identity(install
     assert collect(launcher) == [] and idle.exists()
     process.exe.side_effect = process.cmdline.side_effect = None
     process.exe.return_value = "/bin/unrelated"
-    process.cmdline.return_value = ["/bin/unrelated"]
+    process.cmdline.return_value = ["/bin/unrelated", "/private/not-cloudflared", "tunnel", "--metrics", "sensitive"]
+    caplog.clear()
     assert collect(launcher) == [] and idle.exists()  # PID reuse, not verified
+    assert caplog.text.count(f"registered connector pid={pid} failed exe/cmdline identity") == 1
+    assert "sensitive" not in caplog.text and "/private/" not in caplog.text
     process.exe.return_value = "/bin/cloudflared"
     process.cmdline.return_value = ["/bin/cloudflared", "tunnel", "run"]
     assert collect(launcher) == [idle.parent.parent]
 
 
 @pytest.mark.parametrize("record", ["service", "ui"])
-def test_stale_registered_runtime_pid_is_not_an_unrelated_process(installation, monkeypatch, record):
+def test_stale_registered_runtime_pid_is_not_an_unrelated_process(installation, monkeypatch, record, caplog):
     root, launcher = installation
     activate(root, launcher, "selected")
     idle = candidate(root, "idle")
@@ -446,6 +468,7 @@ def test_stale_registered_runtime_pid_is_not_an_unrelated_process(installation, 
     process.cmdline.return_value = [sys.executable, "-m", "something_else"]
     monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
     assert collect(launcher) == [] and idle.exists()
+    assert caplog.text.count(f"registered service/UI pid={os.getpid()} failed cmdline identity") == 1
     process.cmdline.return_value = (
         [sys.executable, "/app/vibe/service_main.py"] if record == "service"
         else runtime.ui_server_argv(sys.executable, "localhost", 1234)
