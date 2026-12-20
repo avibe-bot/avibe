@@ -248,6 +248,13 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         None
     }
 
+    /// The Avibe home directory (`AVIBE_HOME` / `~/.avibe`) this launcher
+    /// targets, when known. Used to scope the external-service launch fence
+    /// to the home directory rather than the loopback port alone.
+    fn runtime_home(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Fixed private Desktop protocol, not a general command builder. An origin-only
     /// launcher or an older implementation supplies no machine channel.
     fn claim_helper(&self) -> Option<ClaimHelperCommand> {
@@ -671,6 +678,11 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
     fn fast_origin_hint(&self) -> Option<LoopbackOrigin> {
         let avibe_home = avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref())?;
         read_fast_origin_hint(&avibe_home.join("config").join("config.json"))
+    }
+
+    fn runtime_home(&self) -> Option<PathBuf> {
+        let avibe_home = avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref())?;
+        Some(normalize_home_path(avibe_home))
     }
 
     fn prepare_launch(&self) {
@@ -1344,6 +1356,18 @@ fn expand_tilde_path(raw: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(raw))
+}
+
+fn normalize_home_path(path: PathBuf) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(&path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+            return canonical_parent.join(name);
+        }
+    }
+    path
 }
 
 fn read_fast_origin_hint(config_path: &Path) -> Option<LoopbackOrigin> {
@@ -3529,6 +3553,29 @@ mod tests {
         let oversized = root.join("oversized.json");
         std::fs::write(&oversized, vec![b' '; MAX_CONFIG_HINT_BYTES as usize + 1]).expect("write oversized");
         assert!(read_fast_origin_hint(&oversized).is_none());
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn normalize_home_path_unifies_symlinked_legacy_home_and_nonexistent_leaf() {
+        let root = scratch_dir("normalize-home");
+        let modern = root.join(".avibe");
+        std::fs::create_dir_all(&modern).expect("create modern home");
+        let canonical_modern = normalize_home_path(modern.clone());
+
+        let missing = root.join("future-home");
+        let before_create = normalize_home_path(missing.clone());
+        std::fs::create_dir_all(&missing).expect("create future home");
+        let after_create = normalize_home_path(missing);
+        assert_eq!(before_create, after_create);
+
+        #[cfg(unix)]
+        {
+            let legacy = root.join(".vibe_remote");
+            std::os::unix::fs::symlink(&modern, &legacy).expect("symlink legacy home");
+            assert_eq!(normalize_home_path(legacy), canonical_modern);
+        }
 
         std::fs::remove_dir_all(root).ok();
     }

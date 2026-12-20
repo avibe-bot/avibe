@@ -1830,17 +1830,21 @@ fn spawn_owned_bootstrap(app: AppHandle, trigger: BootstrapTrigger) {
 
 /// Passively polls an adopted externally managed Runtime origin at a slow
 /// cadence while the `ExternalServiceUnavailable` card stays on screen so
-/// running `vibe start` in a terminal reconnects automatically without
-/// spawning Desktop's own Runtime.
+/// running `vibe start` in a terminal reconnects automatically without ever
+/// resolving endpoints, preparing a launch, or spawning Desktop's own Runtime.
 fn start_external_reconnect_watcher(
     app: AppHandle,
     origin: LoopbackOrigin,
     activity: Arc<AtomicU8>,
     observed_generation: u64,
 ) {
-    let (host, generation) = {
+    let (host, latest, generation) = {
         let shell = app.state::<Shell>();
-        (shell.host.clone(), shell.monitor_generation.clone())
+        (
+            shell.host.clone(),
+            shell.latest.clone(),
+            shell.monitor_generation.clone(),
+        )
     };
 
     tauri::async_runtime::spawn(async move {
@@ -1851,20 +1855,39 @@ fn start_external_reconnect_watcher(
             {
                 break;
             }
-            if host.is_external_origin_ready(&origin).await {
-                if activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
-                    || generation.load(Ordering::SeqCst) != observed_generation
-                {
+            if !host.is_external_origin_ready(&origin).await {
+                if !host.has_external_adoption() {
                     break;
                 }
-                if spawn_bootstrap(app.clone(), BootstrapTrigger::Recovery)
-                    || activity.load(Ordering::SeqCst) != ACTIVITY_IDLE
-                {
-                    break;
-                }
-            } else if !host.has_external_adoption_for(&origin) {
+                continue;
+            }
+            if generation.load(Ordering::SeqCst) != observed_generation {
                 break;
             }
+            if !app.state::<Shell>().is_bootstrap_ready() {
+                continue;
+            }
+            if activity
+                .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                break;
+            }
+            if generation.load(Ordering::SeqCst) != observed_generation {
+                let _ =
+                    activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
+                break;
+            }
+            let sink = WindowSink {
+                app: app.clone(),
+                latest: latest.clone(),
+            };
+            if let Some(status) = host.reattach_external(&sink, &origin).await {
+                open_workbench(&app, &status, activity);
+                refresh_latest_tray(&app);
+                break;
+            }
+            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
     });
 }

@@ -1996,13 +1996,18 @@ async fn retry_after_external_adoption_never_spawns_while_launch_and_mine_clear_
 
     assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
     assert!(!host.has_owned_runtime());
-    assert!(host.has_external_adoption_for(&origin()));
+    assert!(host.has_external_adoption());
 
-    // Service stops: passive watcher probe sees false, and both Recovery and
-    // Retry fail closed without spawning.
+    // Service stops: passive watcher probe and reattach_external see nothing,
+    // publish nothing, and both Recovery and Retry fail closed without spawning.
     *probe.current.lock().expect("probe") = Presence::Absent;
     host.release_after_readiness_loss();
     assert!(!host.is_external_origin_ready(&origin()).await);
+    let silent = Recorder::default();
+    assert!(host.reattach_external(&silent, &origin()).await.is_none());
+    assert!(silent.statuses().is_empty());
+    assert_eq!(launcher.calls(), 0);
+    assert_eq!(launcher.prepares(), 0);
 
     for trigger in [Recovery, Retry] {
         let failed = boot(&host, trigger).await;
@@ -2017,18 +2022,24 @@ async fn retry_after_external_adoption_never_spawns_while_launch_and_mine_clear_
         assert_eq!(launcher.prepares(), 0, "{trigger:?} must not prepare a launch");
     }
 
-    // Passive watcher ignores desktop-managed presences and another origin,
-    // and answers true only when Unmanaged returns on the adopted origin.
+    // Passive watcher ignores desktop-managed presences and only reattaches
+    // once Unmanaged returns (never preparing or spawning).
     *probe.current.lock().expect("probe") = Presence::Foreign {
         runtime_id: predecessor(),
         ready: true,
     };
     assert!(!host.is_external_origin_ready(&origin()).await);
+    assert!(host.reattach_external(&Recorder::default(), &origin()).await.is_none());
     *probe.current.lock().expect("probe") = Presence::Unmanaged;
-    let other_origin = LoopbackOrigin::parse("http://127.0.0.1:5124").expect("5124");
-    assert!(!host.has_external_adoption_for(&other_origin));
-    assert!(!host.is_external_origin_ready(&other_origin).await);
     assert!(host.is_external_origin_ready(&origin()).await);
+    let reattached = host
+        .reattach_external(&Recorder::default(), &origin())
+        .await
+        .expect("reattach adopts ready Unmanaged");
+    assert_eq!(reattached.phase, BootstrapPhase::Ready);
+    assert_eq!(reattached.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(launcher.calls(), 0);
+    assert_eq!(launcher.prepares(), 0);
 
     // Retry reconnects cleanly once Unmanaged returns (no spawn).
     let reconnected = boot(&host, Retry).await;
@@ -2102,13 +2113,13 @@ async fn retry_after_external_adoption_never_spawns_while_launch_and_mine_clear_
         boot(&direct_host, Launch).await.notice.code,
         BootstrapNoticeCode::Adopted
     );
-    assert!(direct_host.has_external_adoption_for(&origin()));
+    assert!(direct_host.has_external_adoption());
     assert_eq!(
         boot(&direct_host, Launch).await.notice.code,
         BootstrapNoticeCode::Adopted
     );
     assert!(direct_host.has_owned_runtime());
-    assert!(!direct_host.has_external_adoption_for(&origin()));
+    assert!(!direct_host.has_external_adoption());
     assert_eq!(direct_launcher.calls(), 0);
 
     direct_host.release_after_readiness_loss();
@@ -2386,6 +2397,162 @@ async fn recovery_rebind_to_new_origin_adopts_ready_mine_normally() {
     // Adopting Mine on :5124 cleared the external fence, so a later Recovery on
     // an absent origin may launch normally.
     *probe.on_5124.lock().expect("5124") = Presence::Absent;
+    host.release_after_readiness_loss();
+    let _ = boot(&host, Recovery).await;
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
+}
+
+/// A port change on the same Avibe home (`:5123` -> `:5124`) while the external
+/// service is down must never spawn Desktop's private Runtime on Recovery or
+/// Retry: the no-launch fence is scoped to the home, not the port. Only
+/// adopting `Mine`, an explicit `Launch`, or proving a genuinely different
+/// home permits launching.
+#[tokio::test(start_paused = true)]
+async fn absent_port_rebind_on_same_home_never_spawns_on_recovery_or_retry() {
+    const REBOUND_ORIGIN: &str = "http://127.0.0.1:5124";
+
+    #[derive(Clone)]
+    struct HomeAwareLauncher {
+        endpoint: Arc<Mutex<LoopbackOrigin>>,
+        home: Arc<Mutex<Option<PathBuf>>>,
+        runtime_id: String,
+        prepares: Arc<AtomicUsize>,
+        launches: Arc<AtomicUsize>,
+    }
+    impl RuntimeLauncher for HomeAwareLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(self.clone()))
+        }
+    }
+    impl ResolvedRuntimeLauncher for HomeAwareLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(self.endpoint.lock().expect("endpoint").clone())
+        }
+        fn runtime_home(&self) -> Option<PathBuf> {
+            self.home.lock().expect("home").clone()
+        }
+        fn prepare_launch(&self) {
+            self.prepares.fetch_add(1, Ordering::SeqCst);
+        }
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: LaunchWatch::exited(LaunchExit::Started),
+            })
+        }
+        fn expected_runtime_id(&self) -> Option<&str> {
+            Some(&self.runtime_id)
+        }
+    }
+
+    struct PerOriginProbe {
+        on_5123: Mutex<Presence>,
+        on_5124: Mutex<Presence>,
+    }
+    #[async_trait]
+    impl HealthProbe for PerOriginProbe {
+        async fn presence(&self, origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            if origin.as_str() == REBOUND_ORIGIN {
+                self.on_5124.lock().expect("5124").clone()
+            } else {
+                self.on_5123.lock().expect("5123").clone()
+            }
+        }
+    }
+
+    let origin_5124 = LoopbackOrigin::parse(REBOUND_ORIGIN).expect("5124");
+
+    // 1. Both explicit same-home and unknown-home (`None`) fail closed across
+    //    a port rebind from :5123 to :5124 when both ports are Absent.
+    for home_value in [Some(PathBuf::from("/Users/test/.avibe")), None] {
+        let endpoint = Arc::new(Mutex::new(origin()));
+        let home = Arc::new(Mutex::new(home_value.clone()));
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(HomeAwareLauncher {
+            endpoint: endpoint.clone(),
+            home: home.clone(),
+            runtime_id: bundle_id(),
+            prepares: prepares.clone(),
+            launches: launches.clone(),
+        });
+        let probe = Arc::new(PerOriginProbe {
+            on_5123: Mutex::new(Presence::Unmanaged),
+            on_5124: Mutex::new(Presence::Absent),
+        });
+        let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+
+        assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+        assert!(host.has_external_adoption());
+
+        // Move config to :5124 while both ports are Absent.
+        *endpoint.lock().expect("endpoint") = origin_5124.clone();
+        *probe.on_5123.lock().expect("5123") = Presence::Absent;
+        host.release_after_readiness_loss();
+
+        for trigger in [Recovery, Retry] {
+            let status = boot(&host, trigger).await;
+            assert_eq!(status.phase, BootstrapPhase::Failed, "{home_value:?} {trigger:?}");
+            assert!(status.retryable, "{home_value:?} {trigger:?}");
+            assert_eq!(
+                status.notice.code,
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "{home_value:?} {trigger:?}"
+            );
+            assert_eq!(status.origin, REBOUND_ORIGIN, "{home_value:?} {trigger:?}");
+            assert!(status.attempt > 1, "must reconnect-poll {home_value:?} {trigger:?}");
+            assert_eq!(prepares.load(Ordering::SeqCst), 0, "{home_value:?} {trigger:?}");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "{home_value:?} {trigger:?}");
+        }
+
+        // Passive watcher reattaches cleanly once the CLI service starts on :5124.
+        *probe.on_5124.lock().expect("5124") = Presence::Unmanaged;
+        assert!(host.is_external_origin_ready(&origin_5124).await);
+        let reattached = host
+            .reattach_external(&Recorder::default(), &origin_5124)
+            .await
+            .expect("passive watcher reattaches on rebound external origin");
+        assert_eq!(reattached.phase, BootstrapPhase::Ready);
+        assert_eq!(reattached.origin, REBOUND_ORIGIN);
+        assert_eq!(prepares.load(Ordering::SeqCst), 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        // Retry on a rebound origin already serving ready Mine adopts Mine
+        // normally without spawning and clears the fence.
+        *probe.on_5124.lock().expect("5124") = Presence::Absent;
+        *endpoint.lock().expect("endpoint") = origin();
+        *probe.on_5123.lock().expect("5123") = Presence::Mine { ready: true };
+        let adopted_mine = boot(&host, Retry).await;
+        assert_eq!(adopted_mine.phase, BootstrapPhase::Ready);
+        assert_eq!(adopted_mine.notice.code, BootstrapNoticeCode::Adopted);
+        assert!(host.has_owned_runtime());
+        assert!(!host.has_external_adoption());
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. When a genuinely different home is proved (`Some(home_a) != Some(home_b)`),
+    //    Recovery on that new home is permitted to launch.
+    let endpoint = Arc::new(Mutex::new(origin()));
+    let home = Arc::new(Mutex::new(Some(PathBuf::from("/Users/test/.avibe-a"))));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(HomeAwareLauncher {
+        endpoint: endpoint.clone(),
+        home: home.clone(),
+        runtime_id: bundle_id(),
+        prepares: prepares.clone(),
+        launches: launches.clone(),
+    });
+    let probe = Arc::new(PerOriginProbe {
+        on_5123: Mutex::new(Presence::Unmanaged),
+        on_5124: Mutex::new(Presence::Absent),
+    });
+    let host = RuntimeHost::new(probe, launcher, fast_settings());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+
+    *endpoint.lock().expect("endpoint") = origin_5124;
+    *home.lock().expect("home") = Some(PathBuf::from("/Users/test/.avibe-b"));
     host.release_after_readiness_loss();
     let _ = boot(&host, Recovery).await;
     assert_eq!(launches.load(Ordering::SeqCst), 1);
