@@ -83,6 +83,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261219_0124',  # Ordinary open checks secure_issued_at in model metadata.
     '20261219_0125',  # Ordinary open and Session deletion require session_status in model metadata.
     '20261220_0128',  # Ordinary envelope writes require the additive table in model metadata.
+    '20261220_0130',  # Head admission requires session_envelopes.answered_at in model metadata.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")
