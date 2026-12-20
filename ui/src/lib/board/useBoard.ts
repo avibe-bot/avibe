@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 
 import { boardFeedApi, type BoardBot, type BoardSession } from './boardFeed';
+import { createBoardSummaryCache } from './summaryCache';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 
 export interface UseBoardOptions {
@@ -29,27 +31,7 @@ interface BoardSnapshot {
   sessions: BoardSession[];
 }
 
-// Module-level last-known snapshot keyed by `(ApiProvider instance, readerPrincipal)` so returning
-// to the Inbox renders the summary immediately without pushing the list down, then refreshes quietly.
-// WeakMap key isolates separate ApiProvider instances (frames, tests) and GCs automatically.
-const boardCacheByApi = new WeakMap<object, Map<string, BoardSnapshot>>();
-
-function readBoardCache(api: object, principal: string): BoardSnapshot | null {
-  return boardCacheByApi.get(api)?.get(principal) ?? null;
-}
-
-function writeBoardCache(api: object, principal: string, snapshot: BoardSnapshot | null): void {
-  if (!snapshot) {
-    boardCacheByApi.get(api)?.delete(principal);
-    return;
-  }
-  let byPrincipal = boardCacheByApi.get(api);
-  if (!byPrincipal) {
-    byPrincipal = new Map();
-    boardCacheByApi.set(api, byPrincipal);
-  }
-  byPrincipal.set(principal, snapshot);
-}
+const boardCache = createBoardSummaryCache<BoardSnapshot>();
 
 export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
   const whiteboardEnabled = useWhiteboardEnabled();
@@ -59,7 +41,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
   const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
   const cacheOwnerRef = useRef<object>(api);
 
-  const initialCache = callerEnabled ? readBoardCache(api, principal) : null;
+  const initialCache = callerEnabled ? boardCache.read(api, principal) : null;
 
   // `null` = not yet checked, `true` = active, `false` = server reported off (404/403/enabled:false).
   const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
@@ -93,6 +75,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       do {
         fetchPendingRef.current = false;
         const generation = ++fetchGenerationRef.current;
+        const readEpoch = getLocalSnapshotEpoch();
         const controller = new AbortController();
         abortRef.current = controller;
         if (serverEnabledRef.current === null && mountedRef.current) {
@@ -101,14 +84,20 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
         try {
           const result = await boardFeedApi.get(controller.signal);
           if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
+          if (readEpoch !== getLocalSnapshotEpoch()) continue;
           if (!result.enabled) {
-            writeBoardCache(cacheOwnerRef.current, principal, null);
+            boardCache.write(cacheOwnerRef.current, principal, null);
             serverEnabledRef.current = false;
             setServerEnabled(false);
             setBots(EMPTY_BOTS);
             setSessions(EMPTY_SESSIONS);
           } else {
-            writeBoardCache(cacheOwnerRef.current, principal, { bots: result.bots, sessions: result.sessions });
+            boardCache.write(
+              cacheOwnerRef.current,
+              principal,
+              { bots: result.bots, sessions: result.sessions },
+              readEpoch,
+            );
             serverEnabledRef.current = true;
             setServerEnabled(true);
             setBots(result.bots);
@@ -160,7 +149,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       onQueueUpdated: refreshIfNotDisabled,
       onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
-        writeBoardCache(cacheOwnerRef.current, principal, null);
+        boardCache.write(cacheOwnerRef.current, principal, null);
         fetchGenerationRef.current += 1;
         setBots(EMPTY_BOTS);
         setSessions(EMPTY_SESSIONS);

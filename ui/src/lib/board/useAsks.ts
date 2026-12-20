@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
+import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 import { prefersReducedMotion, readMotionMs } from '@/lib/motion';
 
 import { envelopesApi } from './envelopesApi';
@@ -12,6 +13,7 @@ import {
   groupAsks,
   tierOfAsk,
 } from './groupAsks';
+import { createBoardSummaryCache } from './summaryCache';
 import type { AskActionError, AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 
@@ -75,26 +77,7 @@ interface AsksSnapshot {
   truncated: boolean;
 }
 
-// Module-level last-known asks snapshot keyed by `(ApiProvider instance, readerPrincipal)` so
-// returning to the Inbox renders the summary at its final height on frame 1, then refreshes quietly.
-const asksCacheByApi = new WeakMap<object, Map<string, AsksSnapshot>>();
-
-function readAsksCache(api: object, principal: string): AsksSnapshot | null {
-  return asksCacheByApi.get(api)?.get(principal) ?? null;
-}
-
-function writeAsksCache(api: object, principal: string, snapshot: AsksSnapshot | null): void {
-  if (!snapshot) {
-    asksCacheByApi.get(api)?.delete(principal);
-    return;
-  }
-  let byPrincipal = asksCacheByApi.get(api);
-  if (!byPrincipal) {
-    byPrincipal = new Map();
-    asksCacheByApi.set(api, byPrincipal);
-  }
-  byPrincipal.set(principal, snapshot);
-}
+const asksCache = createBoardSummaryCache<AsksSnapshot>();
 
 function upsertRow(list: EnvelopeRow[], row: EnvelopeRow): EnvelopeRow[] {
   if (list.some((item) => item.message_id === row.message_id)) return list;
@@ -128,7 +111,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
   const cacheOwnerRef = useRef<object>(api);
 
-  const initialCache = callerEnabled ? readAsksCache(api, principal) : null;
+  const initialCache = callerEnabled ? asksCache.read(api, principal) : null;
 
   // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
   const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
@@ -144,6 +127,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const serverEnabledRef = useRef<boolean | null>(initialCache ? true : null);
   const allRowsRef = useRef<EnvelopeRow[]>(initialCache?.rows ?? []);
   const truncatedRef = useRef<boolean>(initialCache?.truncated ?? false);
+  const snapshotEpochRef = useRef<number>(getLocalSnapshotEpoch());
   const lastDismissedRef = useRef<EnvelopeRow | null>(null);
   const fetchInFlightRef = useRef(false);
   const fetchPendingRef = useRef(false);
@@ -256,10 +240,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 
     allRowsRef.current = next;
     setAllRows(next);
-    if (serverEnabledRef.current === true) {
-      writeAsksCache(cacheOwnerRef.current, principal, { rows: next, truncated: truncatedRef.current });
-    }
-  }, [principal]);
+  }, []);
 
   const runFetch = useCallback(async () => {
     if (!callerEnabled) return;
@@ -272,6 +253,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       do {
         fetchPendingRef.current = false;
         const generation = ++fetchGenerationRef.current;
+        const readEpoch = getLocalSnapshotEpoch();
         const readSeq = ++opSeqRef.current;
         const controller = new AbortController();
         abortRef.current = controller;
@@ -281,8 +263,9 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         try {
           const result = await envelopesApi.list(controller.signal);
           if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
+          if (readEpoch !== getLocalSnapshotEpoch()) continue;
           if (!result.enabled) {
-            writeAsksCache(cacheOwnerRef.current, principal, null);
+            asksCache.write(cacheOwnerRef.current, principal, null);
             serverEnabledRef.current = false;
             setServerEnabled(false);
             truncatedRef.current = false;
@@ -296,7 +279,14 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
             setServerEnabled(true);
             truncatedRef.current = result.truncated;
             setTruncated(result.truncated);
+            snapshotEpochRef.current = readEpoch;
             applyFetchedRows(result.rows, readSeq);
+            asksCache.write(
+              cacheOwnerRef.current,
+              principal,
+              { rows: allRowsRef.current, truncated: result.truncated },
+              readEpoch,
+            );
           }
         } catch (error) {
           if (controller.signal.aborted || !mountedRef.current) continue;
@@ -340,7 +330,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
         // Authorization changes void cached rows and may change whether the reader sees the feature.
-        writeAsksCache(cacheOwnerRef.current, principal, null);
+        asksCache.write(cacheOwnerRef.current, principal, null);
         fetchGenerationRef.current += 1;
         completedDismissalsRef.current.clear();
         pendingReopensRef.current.clear();
@@ -682,7 +672,12 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 
   useEffect(() => {
     if (isEnabled) {
-      writeAsksCache(cacheOwnerRef.current, principal, { rows: allRows, truncated });
+      asksCache.write(
+        cacheOwnerRef.current,
+        principal,
+        { rows: allRows, truncated },
+        snapshotEpochRef.current,
+      );
     }
   }, [allRows, isEnabled, principal, truncated]);
 

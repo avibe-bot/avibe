@@ -7,6 +7,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import i18n from '@/i18n';
 import { deriveGlance, type BoardBot, type BoardSession, type EnvelopeRow } from '@/lib/board';
+import { clearLocalSnapshots } from '@/lib/localSnapshots';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { InboxPage } from '@/components/workbench/InboxPage';
 
@@ -514,6 +515,14 @@ describe('GlanceMount interactive wiring', () => {
     const second = mountGlance();
     expect(second.container.querySelector('[data-glance]')).toBeTruthy();
     expect(screen.getByText('签名的密码改为保护档')).toBeTruthy();
+    second.unmount();
+
+    // Global authorization invalidation while unmounted voids both caches so returning does NOT
+    // flash previously accessible subjects or board data.
+    await clearLocalSnapshots();
+    const third = mountGlance();
+    expect(third.container.querySelector('[data-glance]')).toBeNull();
+    expect(screen.queryByText('签名的密码改为保护档')).toBeNull();
   });
 });
 
