@@ -35,7 +35,36 @@ export {
 } from './envelopesApi';
 export {
   DEFAULT_REPLY_HOLD_MS,
+  scopeAsksResult,
   useAsks,
   type UseAsksOptions,
   type UseAsksResult,
 } from './useAsks';
+export {
+  BOARD_PATH,
+  BOARD_PHASES,
+  BoardFeedApiError,
+  PHASES,
+  boardFeedApi,
+  normalizeBoardBot,
+  normalizeBoardSession,
+  type BoardBot,
+  type BoardFeedResponse,
+  type BoardPhase,
+  type BoardSession,
+  type BoardStateSource,
+  type Phase,
+} from './boardFeed';
+export { useBoard, type UseBoardOptions, type UseBoardResult } from './useBoard';
+export { useWhiteboardEnabled } from './useWhiteboardEnabled';
+export {
+  MAX_GLANCE_ASKS,
+  deriveGlance,
+  type DeriveGlanceInput,
+  type GlanceAskItem,
+  type GlanceDot,
+  type GlanceDotColumn,
+  type GlanceEnvelopeAskItem,
+  type GlanceLane,
+  type GlanceViewModel,
+} from './deriveGlance';

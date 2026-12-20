@@ -10260,6 +10260,15 @@
     }
   },
   "live": {
+    "title": "现场",
+    "expand": "展开",
+    "collapse": "收起",
+    "phase": {
+      "stuck": "卡住",
+      "go": "推进中",
+      "wait": "等待中",
+      "done": "今天完成"
+    },
     "asks": "{{n}} 件找你",
     "asks.title": "找你",
     "asks.of": "{{name}} 找你",
