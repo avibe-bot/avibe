@@ -549,6 +549,8 @@ export interface ComposerProps {
   readVoiceContext?: () => VoiceContextSource;
   /** Armed 找你 ask that the next send answers (chat page only). */
   replyTarget?: { messageId: string; subject: string } | null;
+  /** True while the previously armed ask's closed notice is shown in the chip's place. */
+  replyClosed?: boolean;
   /** Dismiss the armed 找你 reply chip so the next send is an ordinary message. */
   onDismissReply?: () => void;
   /** Polite screen-reader announcement when a reply chip arms or closes meanwhile. */
@@ -647,6 +649,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   onSearchSessions,
   readVoiceContext,
   replyTarget = null,
+  replyClosed = false,
   onDismissReply,
   replyAnnouncement = null,
 }, ref) {
@@ -1735,6 +1738,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ``value`` directly.
   const hasComposerText = useMentions ? hasText : trimmed.length > 0;
   const activeReplyTarget = disabled ? null : replyTarget;
+  const activeReplyClosed = !disabled && !activeReplyTarget && replyClosed;
   // Send on text OR a ready attachment (attachment-only runs a turn so the agent
   // reads the files); blocked while an upload is still in flight, and while
   // recording so neither the Send button nor the Enter key can fire mid-record.
@@ -2849,11 +2853,12 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       className={cn('relative mx-auto flex w-full max-w-[1080px] flex-col gap-2', holdBusy && 'z-50', className)}
     >
       {holdLayer}
-      {(activeReplyTarget || (mediaEnabled && attachments.length > 0)) && (
+      {(activeReplyTarget || activeReplyClosed || (mediaEnabled && attachments.length > 0)) && (
         <div className="flex flex-wrap gap-2">
-          {activeReplyTarget && (
+          {(activeReplyTarget || activeReplyClosed) && (
             <ReplyChip
-              subject={activeReplyTarget.subject}
+              closed={!activeReplyTarget}
+              subject={activeReplyTarget?.subject}
               onDismiss={() => {
                 onDismissReply?.();
                 focusInput();

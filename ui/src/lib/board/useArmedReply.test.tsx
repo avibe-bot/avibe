@@ -16,6 +16,7 @@ import {
   type EnvelopeRow,
   type UseArmedReplyOptions,
 } from './index';
+import { REPLY_CLOSED_NOTICE_MS } from './useArmedReply';
 
 const mockApiFetch = vi.hoisted(() => vi.fn());
 let capturedEvents: WorkbenchEventHandlers | null = null;
@@ -416,5 +417,56 @@ describe('useArmedReply', () => {
     });
     await waitFor(() => expect(result.current.armed.armedReply).toBeNull());
     expect(result.current.armed.replyNotice).toEqual({ kind: 'closed' });
+  });
+
+  it('auto-clears the closed replyNotice after 5 seconds and clears immediately via clearClosedNotice()', async () => {
+    const row = makeRow();
+    mockApiFetch.mockImplementation(async () =>
+      jsonResponse({ enabled: true, rows: [], truncated: false }),
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { result } = renderArmedReply(
+        { sessionId: 'ses_pm', enabled: true, writable: true },
+        { pathname: '/chat/ses_pm', search: '?msg=m2', state: createBoardReplyLocationState(row) },
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.armedReply).toBeNull();
+      expect(result.current.replyNotice).toEqual({ kind: 'closed' });
+
+      // Still visible right before the 5-second timeout.
+      act(() => {
+        vi.advanceTimersByTime(REPLY_CLOSED_NOTICE_MS - 1);
+      });
+      expect(result.current.replyNotice).toEqual({ kind: 'closed' });
+
+      // Leaves cleanly at 5 seconds.
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(result.current.replyNotice).toBeNull();
+
+      // Calling clearClosedNotice() before 5 seconds clears immediately.
+      const second = renderArmedReply(
+        { sessionId: 'ses_pm', enabled: true, writable: true },
+        { pathname: '/chat/ses_pm', search: '?msg=m2', state: createBoardReplyLocationState(row) },
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(second.result.current.replyNotice).toEqual({ kind: 'closed' });
+      act(() => {
+        second.result.current.clearClosedNotice();
+      });
+      expect(second.result.current.replyNotice).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
