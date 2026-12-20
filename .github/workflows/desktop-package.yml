@@ -75,6 +75,10 @@ on:
         description: Canonical gh-vX.Y.ZrcN TEST or vX.Y.Z stable tag
         required: true
         type: string
+      wheel_sha256:
+        description: Stage 1 release asset digest; empty only for legacy builders
+        required: true
+        type: string
       targets:
         description: JSON array of the target triples to build; empty builds every target
         type: string
@@ -95,9 +99,8 @@ env:
 
 jobs:
   build-workbench:
-    # Build the platform-independent Workbench (`ui/dist`) and desktop bootstrap/account
-    # UI (`desktop/dist`) bundles once on Linux and hand them to every target via an
-    # exact-ID, SHA-256-sealed artifact so macOS and Windows skip duplicate Vite builds.
+    # Build bootstrap/account UI and, only for a local wheel, Workbench once on
+    # Linux. Hand the sealed outputs to every target by exact artifact ID.
     # Acceptance branches stay isolated and never run this job.
     if: ${{ !startsWith(github.ref, 'refs/heads/acceptance/') }}
     name: Build shared UI bundles
@@ -129,11 +132,15 @@ jobs:
             ui/package-lock.json
             desktop/package-lock.json
 
-      - name: Build Workbench
+      # The shared account UI still needs ui/node_modules even on a release.
+      - name: Install shared UI dependencies
         working-directory: ui
-        run: |
-          npm ci
-          npm run build
+        run: npm ci
+
+      - name: Build Workbench
+        if: ${{ !inputs.wheel_sha256 }}
+        working-directory: ui
+        run: npm run build
 
       - name: Build bootstrap UI
         working-directory: desktop
@@ -145,6 +152,7 @@ jobs:
         id: pack_ui
         shell: bash
         env:
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
           INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
           TARGETS_INPUT: ${{ inputs.targets }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -170,11 +178,11 @@ jobs:
           if expected_input_sha and head_sha != expected_input_sha:
               raise SystemExit(f"Checkout HEAD {head_sha} does not match inputs.source_sha {expected_input_sha}")
 
-          required_entries = ["ui/dist/index.html", "desktop/dist/index.html"]
+          roots = ("desktop/dist",) if os.environ.get("WHEEL_SHA256") else ("ui/dist", "desktop/dist")
+          required_entries = [f"{root}/index.html" for root in roots]
           if (repo_root / "desktop/account/index.html").is_file():
               required_entries.append("desktop/dist/account/index.html")
 
-          roots = ("ui/dist", "desktop/dist")
           files: dict[str, dict[str, object]] = {}
           seen_casefold: set[str] = set()
           for rel_root in roots:
@@ -424,6 +432,7 @@ jobs:
       - name: Verify and unpack shared UI bundle
         shell: bash
         env:
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
           INPUT_SOURCE_SHA: ${{ inputs.source_sha }}
           EXPECTED_ARCHIVE_NAME: ${{ needs.build-workbench.outputs.archive_name }}
           EXPECTED_SOURCE_SHA: ${{ needs.build-workbench.outputs.source_sha }}
@@ -446,7 +455,8 @@ jobs:
           MAX_FILES = 50_000
           MAX_TOTAL_BYTES = 512 * 1024 * 1024
           MAX_MANIFEST_BYTES = 16 * 1024 * 1024
-          ALLOWED_PREFIXES = ("ui/dist/", "desktop/dist/")
+          roots = ("desktop/dist",) if os.environ.get("WHEEL_SHA256") else ("ui/dist", "desktop/dist")
+          ALLOWED_PREFIXES = tuple(f"{root}/" for root in roots)
 
           def is_regular(path: Path) -> bool:
               info = path.lstat()
@@ -522,7 +532,7 @@ jobs:
                   f"got {actual_bundle_hash.hexdigest()}"
               )
 
-          required_entries = ["ui/dist/index.html", "desktop/dist/index.html"]
+          required_entries = [f"{root}/index.html" for root in roots]
           if (repo_root / "desktop/account/index.html").is_file():
               required_entries.append("desktop/dist/account/index.html")
 
@@ -627,7 +637,7 @@ jobs:
                   if req not in extracted_files:
                       raise SystemExit(f"Missing required unpacked UI file: {req}")
 
-              for rel_root in ("ui/dist", "desktop/dist"):
+              for rel_root in roots:
                   staged_dir = stage_root / rel_root
                   if not staged_dir.is_dir():
                       raise SystemExit(f"Missing staged UI directory: {rel_root}")
@@ -659,6 +669,20 @@ jobs:
             --version "$AVIBE_DESKTOP_VERSION" --tag "$RELEASE_TAG" \
             --source-sha "$SOURCE_SHA" --config desktop/tauri.release.conf.json \
             --env-file "$GITHUB_ENV" --target "${{ matrix.target }}"
+
+      - name: Download the pinned Stage 1 wheel
+        if: inputs.wheel_sha256 != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          WHEEL_SHA256: ${{ inputs.wheel_sha256 }}
+        run: |
+          set -euo pipefail
+          name="avibe_os-${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS}-py3-none-any.whl"
+          gh release download "$RELEASE_TAG" --repo avibe-bot/avibe --pattern "$name" --dir "$RUNNER_TEMP"
+          printf 'AVIBE_DESKTOP_WHEEL=%s/%s\nAVIBE_DESKTOP_WHEEL_SHA256=%s\n' \
+            "$RUNNER_TEMP" "$name" "$WHEEL_SHA256" >> "$GITHUB_ENV"
 
       - name: Disable updater
         if: ${{ !inputs.updater_enabled || env.DESKTOP_CACHE_WARMUP == 'true' }}

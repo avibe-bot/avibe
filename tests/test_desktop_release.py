@@ -189,6 +189,51 @@ def rewrite_record(directory, target, *, source=None, signature=None, version=VE
     )
 
 
+def test_new_desktop_release_rejects_rebuilt_wheel_even_with_valid_checksums(tmp_path, monkeypatch):
+    tag = "gh-v3.2.15rc6"
+    version = "3.2.15-rc.6"
+    name = "avibe_os-3.2.15rc6-py3-none-any.whl"
+    directory = assemble_assets(tmp_path, tag=tag, inner_signed=True)
+    asset = {"name": name, "digest": "sha256:" + "a" * 64, "state": "uploaded", "size": 123}
+    response = {"tagName": tag, "isDraft": False, "assets": [asset]}
+    monkeypatch.setattr(subprocess, "check_output", lambda *_a, **_kw: json.dumps(response))
+    for target in release.release_targets(tag):
+        path = directory / release.asset_names(version, target)[1]
+        manifest = json.loads(path.read_bytes())
+        manifest["avibe_wheel"] = {"name": name, "sha256": "a" * 64}
+        path.write_text(json.dumps(manifest))
+        rewrite_record(directory, target, version=version)
+    release.verify(directory, tag, SOURCE)
+    for wrong in ({}, {"name": name, "sha256": "b" * 64}, {"name": "other.whl", "sha256": "a" * 64}):
+        manifest["avibe_wheel"] = wrong
+        path.write_text(json.dumps(manifest))
+        rewrite_record(directory, target, version=version)
+        with pytest.raises(ValueError, match="published wheel"):
+            release.verify(directory, tag, SOURCE)
+
+
+@pytest.mark.parametrize("tag,required", [("gh-v3.2.15rc5", False), ("gh-v3.2.15rc6", True),
+                                         ("v3.2.14", False), ("v3.2.15", True), ("gh-v3.2.16rc1", True)])
+def test_wheel_policy_replay_and_missing_release_proof(monkeypatch, tag, required):
+    calls = []
+
+    def read(cmd, **kwargs):
+        calls.append(cmd)
+        return json.dumps({"tagName": tag, "isDraft": False, "assets": assets})
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    if not required:
+        assert release.published_wheel(tag) is None
+        assert not calls
+        return
+    asset = {"name": f"avibe_os-{release.package_version_from_release_tag(tag)}-py3-none-any.whl",
+             "digest": "sha256:" + "a" * 64, "state": "uploaded", "size": 42}
+    for assets in ([], [asset, asset], [dict(asset, state="open")], [dict(asset, digest=None)],
+                   [dict(asset, digest="sha256:" + "z" * 64)], [dict(asset, name="avibe_os-wrong.whl")]):
+        with pytest.raises(ValueError, match="published wheel"):
+            release.published_wheel(tag)
+
+
 def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], text=True).strip()
 
@@ -1535,6 +1580,25 @@ def test_desktop_workflow_builds_with_the_matching_release_manifest(tmp_path, ta
     assert package == ["--target", "aarch64-apple-darwin"]
 
 
+def test_pinned_wheel_download_hands_only_the_tagged_file_and_digest_to_builder(tmp_path):
+    download = step("Download the pinned Stage 1 wheel")
+    assert download["if"] == "inputs.wheel_sha256 != ''"
+    assert download["env"]["WHEEL_SHA256"] == "${{ inputs.wheel_sha256 }}"
+    temp = tmp_path / "runner temp"
+    env = {**os.environ, "RELEASE_TAG": "gh-v3.2.15rc6", "WHEEL_SHA256": "a" * 64,
+           "GITHUB_ENV": str(tmp_path / "env"), "RUNNER_TEMP": str(temp),
+           "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS": "3.2.15rc6"}
+    subprocess.run(["bash", "-ec", 'gh() { printf "%s\\n" "$@" > args; }; ' + download["run"]],
+                   cwd=tmp_path, env=env, check=True)
+    name = "avibe_os-3.2.15rc6-py3-none-any.whl"
+    assert (tmp_path / "args").read_text().splitlines() == [
+        "release", "download", "gh-v3.2.15rc6", "--repo", "avibe-bot/avibe", "--pattern", name, "--dir", str(temp),
+    ]
+    assert (tmp_path / "env").read_text().splitlines() == [
+        f"AVIBE_DESKTOP_WHEEL={temp}/{name}", "AVIBE_DESKTOP_WHEEL_SHA256=" + "a" * 64,
+    ]
+
+
 def test_workflow_signs_every_macos_layer_before_recording():
     package = workflow("desktop-package.yml")
     triggers = package.get("on", package.get(True))
@@ -1562,6 +1626,7 @@ def test_workflow_signs_every_macos_layer_before_recording():
         assert caller["with"]["source_sha"] == "${{ needs.resolve-desktop-release.outputs.source_sha }}"
         assert caller["with"]["targets"] == f"${{{{ needs.resolve-desktop-release.outputs.{targets_output} }}}}"
         assert caller["with"]["inner_signing"] == inner_signing
+        assert caller["with"]["wheel_sha256"] == "${{ needs.release-backstop.outputs.wheel_sha256 }}"
     build = package["jobs"]["package"]
     steps = build["steps"]
     assert steps[0]["with"]["ref"] == "${{ inputs.source_sha || github.sha }}"
@@ -2166,6 +2231,7 @@ def test_shared_workbench_ui_job_boundary_and_wiring():
     "mutation",
     [
         None,
+        "published-wheel",
         "archive-digest",
         "manifest-digest",
         "source-sha",
@@ -2214,6 +2280,10 @@ def test_shared_ui_bundle_pack_and_unpack_round_trip_and_rejects_tampering(tmp_p
     binaries.mkdir()
     (binaries / "python").symlink_to(sys.executable)
     base_env = {**os.environ, "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"}
+
+    if mutation == "published-wheel":
+        shutil.rmtree(repo / "ui/dist")
+        base_env["WHEEL_SHA256"] = "a" * 64
 
     pack_temp = tmp_path / "pack-temp"
     pack_temp.mkdir()
@@ -2269,7 +2339,8 @@ def test_shared_ui_bundle_pack_and_unpack_round_trip_and_rejects_tampering(tmp_p
     # Prepare clean consumer checkout with no dist/ directories.
     consumer = tmp_path / "consumer"
     shutil.copytree(repo, consumer)
-    shutil.rmtree(consumer / "ui/dist")
+    if mutation != "published-wheel":
+        shutil.rmtree(consumer / "ui/dist")
     shutil.rmtree(consumer / "desktop/dist")
 
     unpack_temp = tmp_path / "unpack-temp"
@@ -2379,10 +2450,13 @@ def test_shared_ui_bundle_pack_and_unpack_round_trip_and_rejects_tampering(tmp_p
         text=True,
         timeout=30,
     )
-    if mutation is None:
+    if mutation in (None, "published-wheel"):
         assert unpack_result.returncode == 0, unpack_result.stderr
-        assert (consumer / "ui/dist/index.html").read_text(encoding="utf-8") == "<html>workbench</html>\n"
-        assert (consumer / "ui/dist/assets/app.js.br").read_bytes() == b"\x01\x02\x03brotli"
+        if mutation == "published-wheel":
+            assert not (consumer / "ui/dist").exists()
+        else:
+            assert (consumer / "ui/dist/index.html").read_text(encoding="utf-8") == "<html>workbench</html>\n"
+            assert (consumer / "ui/dist/assets/app.js.br").read_bytes() == b"\x01\x02\x03brotli"
         assert (consumer / "desktop/dist/index.html").read_text(encoding="utf-8") == "<html>bootstrap</html>\n"
         assert (consumer / "desktop/dist/account/index.html").read_text(encoding="utf-8") == "<html>account</html>\n"
         prebuilt = json.loads((unpack_temp / "tauri-prebuilt-ui.conf.json").read_text(encoding="utf-8"))

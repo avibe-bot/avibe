@@ -35,6 +35,7 @@ WINDOWS_DRIVER_SOURCE_SCHEMA_VERSION = 4
 WINDOWS_INNER_SOURCE_SCHEMA_VERSION = 5
 # First (major, minor, patch, rc) requiring both installed payload signatures.
 WINDOWS_INNER_SIGNING_CUTOFF = (3, 2, 11, 1)
+PUBLISHED_WHEEL_CUTOFF = (3, 2, 15, 6)
 WINDOWS_SHELL_PATH = "avibe-desktop.exe"
 WINDOWS_DRIVER_PATH = "computer-use/cua-driver.exe"
 WINDOWS_OUTER_LAYER = "installer-certum-authenticode-timestamped"
@@ -95,12 +96,36 @@ def desktop_version_from_tag(tag: str) -> str:
     return package_version.replace("rc", "-rc.")
 
 
-def requires_inner_signing(tag: str) -> bool:
+def _at_or_after(tag: str, cutoff: tuple[int, int, int, int]) -> bool:
     if match := RC_TAG.fullmatch(tag):
-        return tuple(map(int, match.groups())) >= WINDOWS_INNER_SIGNING_CUTOFF
+        return tuple(map(int, match.groups())) >= cutoff
     if match := STABLE_TAG.fullmatch(tag):
-        return tuple(map(int, match.groups())) >= WINDOWS_INNER_SIGNING_CUTOFF[:3]
+        return tuple(map(int, match.groups())) >= cutoff[:3]
     return False
+
+
+def requires_inner_signing(tag: str) -> bool:
+    return _at_or_after(tag, WINDOWS_INNER_SIGNING_CUTOFF)
+
+
+def published_wheel(tag: str) -> dict[str, str] | None:
+    """Pin the same Stage 1 asset for every target; historical builders need ui/dist instead."""
+    desktop_version_from_tag(tag)
+    if not _at_or_after(tag, PUBLISHED_WHEEL_CUTOFF):
+        return None
+    name = f"avibe_os-{package_version_from_release_tag(tag)}-py3-none-any.whl"
+    release = json.loads(subprocess.check_output([
+        "gh", "release", "view", tag, "--repo", "avibe-bot/avibe", "--json", "tagName,isDraft,assets",
+    ], text=True))
+    matches = [asset for asset in release["assets"] if asset.get("name") == name]
+    if release.get("tagName") != tag or release.get("isDraft") is not False or len(matches) != 1:
+        raise ValueError(f"Expected exactly one published wheel {name} on {tag}")
+    asset = matches[0]
+    checksum = asset.get("digest")
+    if (asset.get("state") != "uploaded" or type(asset.get("size")) is not int or asset["size"] <= 0
+            or not isinstance(checksum, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", checksum)):
+        raise ValueError(f"Invalid published wheel or SHA-256 for {name}")
+    return {"name": name, "sha256": checksum.removeprefix("sha256:")}
 
 
 def release_targets(tag: str) -> tuple[str, ...]:
@@ -129,6 +154,7 @@ def resolve(tag: str, source_sha: str | None = None) -> dict[str, str]:
             # Older tagged tooling doesn't emit this: never flip a legacy silent body on recovery.
             **({"deferred_announcement": "true"} if STABLE_TAG.fullmatch(tag) else {}),
             "package_version": package_version_from_release_tag(tag),
+            **({"published_wheel": "true"} if _at_or_after(tag, PUBLISHED_WHEEL_CUTOFF) else {}),
             "inner_signing": "true" if requires_inner_signing(tag) else "false",
             "targets": json.dumps(release_targets(tag), separators=(",", ":"))}
 
@@ -754,6 +780,7 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
         raise ValueError("Desktop asset set must contain exactly the release channel's targets and their metadata")
     if updater_enabled:
         updater['verify'](directory, tag, source_sha, PINNED_KEY)
+    wheel = published_wheel(tag)
     for target in targets:
         names = asset_names(version, target)
         for name in names:
@@ -883,7 +910,11 @@ def verify(directory: Path, tag: str, source_sha: str, *, updater_enabled: bool 
         )
         if (directory / names[3]).read_text(encoding="utf-8") != expected_signature:
             raise ValueError("Desktop release signature policy mismatch")
-        validate_manifest(json.loads((directory / names[1]).read_text(encoding="utf-8")), target, tag)
+        path = directory / names[1]
+        manifest = read_evidence(path) if wheel else json.loads(path.read_text(encoding="utf-8"))
+        validate_manifest(manifest, target, tag)
+        if wheel and manifest.get("avibe_wheel") != wheel:
+            raise ValueError(f"Desktop Runtime for {target} does not match the published wheel on {tag}")
     return [directory / name for name in sorted(expected)]
 
 
@@ -1190,6 +1221,8 @@ def main() -> None:
     resolver.add_argument("--output", type=Path, required=True)
     policy = sub.add_parser("windows-signing-policy", help="Print the inner-signing requirement for a release tag")
     policy.add_argument("--tag", required=True)
+    wheel = sub.add_parser("wheel-sha256", help="Pin the Stage 1 digest, or print an empty line for historical tags")
+    wheel.add_argument("--tag", required=True)
     build_version = sub.add_parser("verify-macos-build-version")
     build_version.add_argument(
         "--binary",
@@ -1243,6 +1276,9 @@ def main() -> None:
         tag = args["tag"]
         desktop_version_from_tag(tag)  # Noncanonical input is an error, never the outer-only policy.
         print("true" if requires_inner_signing(tag) else "false")
+    elif command == "wheel-sha256":
+        published = published_wheel(args["tag"])
+        print(published["sha256"] if published else "")
     elif command == "resolve":
         # $GITHUB_OUTPUT is shared by the whole step: append, never replace
         # outputs the step already wrote (enabled/updater_enabled).

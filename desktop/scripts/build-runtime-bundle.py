@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+from email.parser import BytesHeaderParser
 import hashlib
 import json
 import os
@@ -237,6 +238,33 @@ def verify_archived_show_manifest(archive: Path, expected: Path) -> None:
         members = [name for name in packaged.namelist() if name.endswith("/site-packages/vibe/show_runtime_manifest.json")]
         if len(members) != 1 or packaged.read(members[0]) != expected.read_bytes():
             raise SystemExit("Packaged Show Runtime manifest does not match the verified release manifest")
+
+
+def runtime_wheel(work_dir: Path, private_python: Path, expected_manifest: Path) -> Path:
+    path = os.environ.get("AVIBE_DESKTOP_WHEEL")
+    digest = os.environ.get("AVIBE_DESKTOP_WHEEL_SHA256")
+    if path is None and digest is None:
+        return build_wheel(work_dir, private_python, expected_manifest)
+    version = os.environ.get("SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS")  # desktop_release.py prepare
+    if not path or not digest or not version:
+        raise SystemExit("Incomplete Desktop release wheel inputs")
+    wheel = Path(path)
+    if wheel.name != f"avibe_os-{version}-py3-none-any.whl" or sha256(wheel) != digest:
+        raise SystemExit("Desktop release wheel name or SHA-256 mismatch")
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = f"avibe_os-{version}.dist-info/METADATA"
+        show = "vibe/show_runtime_manifest.json"
+        names = archive.namelist()
+        if [name for name in names if name.endswith(".dist-info/METADATA")] != [metadata]:
+            raise SystemExit("Unexpected Desktop release wheel metadata")
+        headers = BytesHeaderParser().parsebytes(archive.read(metadata))
+        if headers.get_all("Name") != ["avibe-os"] or headers.get_all("Version") != [version]:
+            raise SystemExit("Desktop release wheel package/version mismatch")
+        if names.count(show) != 1 or archive.read(show) != expected_manifest.read_bytes():
+            raise SystemExit("Desktop release wheel Show Runtime manifest mismatch")
+        if names.count("vibe/ui/dist/index.html") != 1:
+            raise SystemExit("Desktop release wheel requires a bundled Workbench")
+    return wheel
 
 
 def build_wheel(work_dir: Path, private_python: Path, expected_manifest: Path) -> Path:
@@ -1265,7 +1293,7 @@ def main() -> int:
                             str(expected_manifest),
                         ]
                     )
-                wheel = build_wheel(work_dir, private_python, expected_manifest)
+                wheel = runtime_wheel(work_dir, private_python, expected_manifest)
                 runtime_version = install_python_environment(
                     private_python,
                     wheel,
