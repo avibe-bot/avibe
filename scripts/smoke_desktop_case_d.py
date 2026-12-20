@@ -33,7 +33,12 @@ PRIVATE_RUNTIME_SPAWN_EVENTS = frozenset(
         "runtime.login_path",
     }
 )
+RECOVERY_ENTRY_EVENTS = frozenset({"runtime.prepare", "endpoint.query", "endpoint.fast_path.adopted"})
 RETRY_RECOVERY_TIMEOUT_WAIT_SECONDS = 150
+MAX_ENDPOINT_HELPER_DURATION_SECONDS = 20.0
+MAX_ENDPOINT_HELPER_TICKS = 20
+ENDPOINT_HELPER_PYTHON_NAME_RE = re.compile(r"^python(?:3(?:\.[0-9]+)?)?$")
+ENDPOINT_HELPER_EXACT_ARGS = ("-I", "-B", "-m", "vibe", "desktop", "endpoint", "--json")
 SAFE_BOOTSTRAP_FIELD_KEYS = frozenset({"outcome", "ms", "attempt"})
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
@@ -108,11 +113,33 @@ def _classify_role(cmd: str) -> str:
     return "other"
 
 
+def is_read_only_endpoint_helper(cmd: str, private_prefixes: tuple[str, ...]) -> bool:
+    """Match only Desktop's exact read-only `python -I -B -m vibe desktop endpoint --json` helper."""
+    stripped = cmd.strip()
+    for prefix in private_prefixes:
+        marker = prefix + "/"
+        if not stripped.startswith(marker):
+            continue
+        remainder = stripped[len(marker) :]
+        parts = remainder.split(None, 1)
+        if len(parts) != 2:
+            return False
+        rel_exe, rest = parts
+        if ".." in Path(rel_exe).parts:
+            return False
+        if ENDPOINT_HELPER_PYTHON_NAME_RE.fullmatch(Path(rel_exe).name) is None:
+            return False
+        return tuple(rest.split()) == ENDPOINT_HELPER_EXACT_ARGS
+    return False
+
+
 def _summarize_args(cmd: str, role: str) -> str:
     if role == "ui":
         return "vibe.ui_server"
     if role == "service":
         return "service_main"
+    if role == "read_only_endpoint_helper":
+        return "desktop endpoint --json"
     for marker in (
         "desktop endpoint",
         "__desktop-claim-pipe",
@@ -155,7 +182,10 @@ def parse_home_processes(ps_output: str, home: Path, avibe_home: Path) -> list[P
         if origin is None:
             continue
         rel_exe = _extract_rel_path(cmd, matched_prefixes, label)
-        role = _classify_role(cmd)
+        if origin == "desktop_private_tree" and is_read_only_endpoint_helper(cmd, private_prefixes):
+            role = "read_only_endpoint_helper"
+        else:
+            role = _classify_role(cmd)
         samples.append(
             ProcessSample(
                 pid=int(pid_str),
@@ -321,6 +351,9 @@ class ProcessPollRecorder:
         self.desktop_private_ticks = 0
         self.first_desktop_private_sec: float | None = None
         self._desktop_private_seen: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.endpoint_helper_ticks = 0
+        self._endpoint_helper_pids: dict[int, dict[str, Any]] = {}
+        self._endpoint_helper_alive_last_tick = False
         self.max_total_services = 0
         self.max_total_uis = 0
         self.ready_down_ticks = 0
@@ -334,7 +367,9 @@ class ProcessPollRecorder:
         ready = self._ready_probe()
         app_alive = bool(self._app_alive_probe())
 
-        desktop_procs = [s for s in samples if s.origin == "desktop_private_tree"]
+        desktop_all = [s for s in samples if s.origin == "desktop_private_tree"]
+        helper_procs = [s for s in desktop_all if s.role == "read_only_endpoint_helper"]
+        desktop_procs = [s for s in desktop_all if s.role != "read_only_endpoint_helper"]
         services = [s for s in samples if s.role == "service"]
         uis = [s for s in samples if s.role == "ui"]
 
@@ -346,6 +381,21 @@ class ProcessPollRecorder:
                 self.max_total_services = len(services)
             if len(uis) > self.max_total_uis:
                 self.max_total_uis = len(uis)
+
+            self._endpoint_helper_alive_last_tick = bool(helper_procs)
+            if helper_procs:
+                self.endpoint_helper_ticks += 1
+                for proc in helper_procs:
+                    rec = self._endpoint_helper_pids.get(proc.pid)
+                    if rec is None:
+                        self._endpoint_helper_pids[proc.pid] = {
+                            "first_seen_sec": sec,
+                            "last_seen_sec": sec,
+                            "ticks": 1,
+                        }
+                    else:
+                        rec["last_seen_sec"] = sec
+                        rec["ticks"] += 1
 
             if desktop_procs:
                 self.desktop_private_ticks += 1
@@ -406,6 +456,14 @@ class ProcessPollRecorder:
                 }
                 for item in sorted(self._desktop_private_seen.values(), key=lambda x: (x["first_seen_sec"], x["role"]))
             ]
+            max_helper_duration = max(
+                (round(max(item["last_seen_sec"] - item["first_seen_sec"], 0.0), 1) for item in self._endpoint_helper_pids.values()),
+                default=0.0,
+            )
+            max_helper_ticks = max(
+                (int(item["ticks"]) for item in self._endpoint_helper_pids.values()),
+                default=0,
+            )
             return {
                 "ticks": self.ticks,
                 "desktop_private_ever_appeared": bool(seen),
@@ -413,6 +471,13 @@ class ProcessPollRecorder:
                 "max_desktop_private_count": self.max_desktop_private_count,
                 "first_desktop_private_sec": self.first_desktop_private_sec,
                 "desktop_private_processes_seen": seen,
+                "read_only_endpoint_helper": {
+                    "count": len(self._endpoint_helper_pids),
+                    "ticks": self.endpoint_helper_ticks,
+                    "max_duration_sec": max_helper_duration,
+                    "max_pid_ticks": max_helper_ticks,
+                    "still_alive_at_end": self._endpoint_helper_alive_last_tick,
+                },
                 "max_total_services_seen": self.max_total_services,
                 "max_total_uis_seen": self.max_total_uis,
                 "ready_down_ticks": self.ready_down_ticks,
@@ -422,7 +487,7 @@ class ProcessPollRecorder:
             }
 
 
-def format_bootstrap_lines(text: str, *, skip_lines: int = 0, limit: int = 40) -> list[str]:
+def format_bootstrap_lines(text: str, *, skip_lines: int = 0, limit: int = 200) -> list[str]:
     lines: list[str] = []
     for raw in text.splitlines()[skip_lines:]:
         match = base.BOOTSTRAP_RECORD_RE.fullmatch(raw)
@@ -449,6 +514,41 @@ def extract_private_runtime_spawn_events(bootstrap_lines: list[str]) -> list[str
         if event in PRIVATE_RUNTIME_SPAWN_EVENTS:
             matched.append(line)
     return matched
+
+
+def analyze_desktop_attachment(variant_id: str, bootstrap_lines: list[str]) -> dict[str, Any]:
+    """Verify Desktop stayed attached or completed recovery navigation after leaving Workbench."""
+    last_recovery_idx: int | None = None
+    last_nav_success_idx: int | None = None
+    for idx, line in enumerate(bootstrap_lines):
+        event = line.split(None, 1)[0] if line.strip() else ""
+        if event in RECOVERY_ENTRY_EVENTS:
+            last_recovery_idx = idx
+        elif event == "runtime.start.navigation" and 'outcome="success"' in line:
+            last_nav_success_idx = idx
+
+    recovery_entered = last_recovery_idx is not None
+    reconnected = last_nav_success_idx is not None and (
+        last_recovery_idx is None or last_nav_success_idx > last_recovery_idx
+    )
+    if variant_id == "retry_with_service_down":
+        state = "reconnected" if reconnected else "awaiting_retry_tap_after_timeout"
+        ok = True
+    elif variant_id == "long_gap":
+        state = "reconnected" if reconnected else "recovery_unconfirmed"
+        ok = reconnected
+    elif recovery_entered:
+        state = "reconnected" if reconnected else "recovery_failed"
+        ok = reconnected
+    else:
+        state = "stayed_attached_no_recovery_triggered"
+        ok = True
+    return {
+        "state": state,
+        "recovery_entered": recovery_entered,
+        "reconnected": reconnected,
+        "ok": ok,
+    }
 
 
 def summarize_private_tree_diff(
@@ -507,6 +607,7 @@ def evaluate_variant(
     final_version: dict[str, Any],
     desktop_alive: bool,
     bootstrap_lines_during_variant: list[str],
+    final_desktop_private_count: int = 0,
     private_tree_diff: dict[str, Any] | None = None,
     upgrade_checks: dict[str, Any] | None = None,
     retry_checks: dict[str, Any] | None = None,
@@ -514,12 +615,28 @@ def evaluate_variant(
     """Evaluate one Case D variant; returns a structured PASS/FAIL verdict with exact failure reasons."""
     failures: list[str] = []
     spawn_events = extract_private_runtime_spawn_events(bootstrap_lines_during_variant)
+    attachment = analyze_desktop_attachment(variant_id, bootstrap_lines_during_variant)
     tree_diff = private_tree_diff or summarize_private_tree_diff(None, None)
+    helper_info = poll_summary.get("read_only_endpoint_helper") or {
+        "count": 0,
+        "ticks": 0,
+        "max_duration_sec": 0.0,
+        "max_pid_ticks": 0,
+        "still_alive_at_end": False,
+    }
 
     if action_exit_code != 0:
         failures.append(f"action_exit_{action_exit_code}")
     if poll_summary["desktop_private_ever_appeared"]:
         failures.append("desktop_private_runtime_appeared")
+    if (
+        helper_info.get("still_alive_at_end")
+        or (helper_info.get("max_duration_sec") or 0.0) > MAX_ENDPOINT_HELPER_DURATION_SECONDS
+        or (helper_info.get("max_pid_ticks") or 0) > MAX_ENDPOINT_HELPER_TICKS
+    ):
+        failures.append("read_only_endpoint_helper_hung")
+    if final_desktop_private_count != 0:
+        failures.append("final_desktop_private_process_alive")
     if spawn_events:
         failures.append("bootstrap_private_runtime_spawn_logged")
     if tree_diff.get("mutated"):
@@ -528,6 +645,8 @@ def evaluate_variant(
         failures.append("ready_had_desktop_runtime_id")
     if not desktop_alive or poll_summary["app_died_during_poll"]:
         failures.append("desktop_app_exited")
+    if not attachment["ok"]:
+        failures.append("desktop_did_not_reconnect")
     if final_service_pid is None or not final_service_alive:
         failures.append("final_service_not_alive")
     elif final_service_pid == initial_service_pid:
@@ -589,14 +708,25 @@ def evaluate_variant(
         )
     elif status == "pass":
         extra = ""
+        if helper_info.get("count"):
+            extra += (
+                f" read_only_endpoint_helper={helper_info['count']} "
+                f"(max {helper_info['max_duration_sec']}s / {helper_info['max_pid_ticks']} ticks, exited cleanly)."
+            )
         if retry_checks is not None:
-            extra = (
+            extra += (
                 f" service stayed down through recovery+60s hold; "
                 f"auto_reconnected_after_start={retry_checks.get('auto_reconnected_after_start')}; "
                 "UI Try-again tap not automatable on hosted runner (no Accessibility/release hook; covered by #5882 Rust tests)."
             )
+        if attachment["state"] == "reconnected":
+            desktop_conn = "Desktop stayed alive and reconnected"
+        elif attachment["state"] == "stayed_attached_no_recovery_triggered":
+            desktop_conn = "Desktop stayed alive (no recovery triggered)"
+        else:
+            desktop_conn = f"Desktop stayed alive ({attachment['state']})"
         what_desktop_did = (
-            f"Desktop stayed alive and attached; 0 trees.noindex processes, 0 spawn events, 0 private-tree mutations "
+            f"{desktop_conn}; 0 trees.noindex runtime processes, 0 spawn events, 0 private-tree mutations "
             f"over {poll_summary['ticks']}s poll; 1 script service + 1 UI ({expected_version}) on port {base.PORT}, "
             f"unmanaged /ready.{extra}"
         )
@@ -624,8 +754,10 @@ def evaluate_variant(
         "final_port_listener_count": len(final_port_listeners),
         "final_ready_unmanaged": base.is_unmanaged_ready(final_ready),
         "desktop_alive": desktop_alive,
+        "desktop_attachment": attachment,
         "poll": poll_summary,
-        "bootstrap_events_during_variant": bootstrap_lines_during_variant,
+        "read_only_endpoint_helper": helper_info,
+        "bootstrap_events_during_variant": bootstrap_lines_during_variant[:40],
         "bootstrap_private_spawn_events": spawn_events,
         "private_tree_diff": tree_diff,
         "upgrade_checks": upgrade_checks,
@@ -1108,7 +1240,10 @@ def _run_one_variant(
                 if bootstrap_log.is_file()
                 else []
             )
-            auto_reconnected = any(line.startswith("runtime.start.navigation ") for line in post_start_lines)
+            auto_reconnected = any(
+                line.startswith("runtime.start.navigation ") and 'outcome="success"' in line
+                for line in post_start_lines
+            )
             retry_checks = {
                 "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
                 "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
@@ -1129,6 +1264,7 @@ def _run_one_variant(
         final_samples = scan_home_processes(home, avibe_home)
         final_service_count = sum(1 for s in final_samples if s.role == "service")
         final_ui_count = sum(1 for s in final_samples if s.role == "ui")
+        final_desktop_private_count = sum(1 for s in final_samples if s.origin == "desktop_private_tree")
         final_service_pid = _safe_read_pid(avibe_home / "runtime/vibe.pid")
         final_ui_pid = _safe_read_pid(avibe_home / "runtime/vibe-ui.pid")
         final_service_origin = (
@@ -1170,6 +1306,7 @@ def _run_one_variant(
             final_version=final_version,
             desktop_alive=desktop_alive,
             bootstrap_lines_during_variant=variant_bootstrap_lines,
+            final_desktop_private_count=final_desktop_private_count,
             private_tree_diff=private_tree_diff,
             upgrade_checks=upgrade_checks,
             retry_checks=retry_checks,

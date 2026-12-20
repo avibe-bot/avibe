@@ -396,6 +396,8 @@ def test_evaluate_variant_retry_with_service_down_checks_hold_and_reports_honest
     }
     res_ok = case_d.evaluate_variant(**ok_kwargs)
     assert res_ok["status"] == "pass"
+    assert res_ok["desktop_attachment"]["state"] == "awaiting_retry_tap_after_timeout"
+    assert "attached" not in res_ok["what_desktop_did"]
     assert "not automatable on hosted runner" in res_ok["what_desktop_did"]
 
     bad_kwargs = _clean_variant_kwargs()
@@ -409,3 +411,157 @@ def test_evaluate_variant_retry_with_service_down_checks_hold_and_reports_honest
     res_bad = case_d.evaluate_variant(**bad_kwargs)
     assert res_bad["status"] == "fail"
     assert "service_did_not_stay_down_during_hold" in res_bad["failures"]
+
+
+def test_read_only_endpoint_helper_separated_from_private_runtime_spawns(tmp_path: Path):
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    private_root = home / case_d.PRIVATE_RUNTIME_REL
+    private_root.mkdir(parents=True)
+    (avibe_home / "runtime/install-generations").mkdir(parents=True)
+
+    # Exact helper command matches read_only_endpoint_helper; extra flags or start stay cli_helper.
+    ps_helper_only = (
+        f" 3001 1 {private_root}/3.2.15rc6/slot/bin/python -I -B -m vibe desktop endpoint --json\n"
+    )
+    samples_helper = case_d.parse_home_processes(ps_helper_only, home, avibe_home)
+    assert len(samples_helper) == 1
+    assert samples_helper[0].role == "read_only_endpoint_helper"
+    assert samples_helper[0].args_summary == "desktop endpoint --json"
+
+    ps_mixed = (
+        f" 3001 1 {private_root}/3.2.15rc6/slot/bin/python -I -B -m vibe desktop endpoint --json\n"
+        f" 3002 1 {private_root}/3.2.15rc6/slot/bin/python -I -B -m vibe start --desktop-receipt\n"
+        f" 3003 1 {private_root}/3.2.15rc6/slot/bin/python -I -B -m vibe desktop endpoint --json --extra\n"
+    )
+    samples_mixed = case_d.parse_home_processes(ps_mixed, home, avibe_home)
+    assert [(s.pid, s.role) for s in samples_mixed] == [
+        (3001, "read_only_endpoint_helper"),
+        (3002, "cli_helper"),
+        (3003, "cli_helper"),
+    ]
+
+    # Case 1: Helper alone, exits in 2s -> PASS with read_only_endpoint_helper evidence.
+    helper_ticks = iter(
+        [
+            (samples_helper, {}, True),
+            (samples_helper, {}, True),
+            (samples_helper, {}, True),
+            ([], {"product": "avibe", "ready": True}, True),
+        ]
+    )
+    cur = [None]
+    poller_ok = case_d.ProcessPollRecorder(
+        home,
+        avibe_home,
+        scanner=lambda: cur[0][0],
+        ready_probe=lambda: cur[0][1],
+        app_alive_probe=lambda: cur[0][2],
+    )
+    for sec, step in enumerate(helper_ticks):
+        cur[0] = step
+        poller_ok.poll_once(float(sec))
+    snap_ok = poller_ok.snapshot()
+    assert snap_ok["desktop_private_ever_appeared"] is False
+    assert snap_ok["read_only_endpoint_helper"] == {
+        "count": 1,
+        "ticks": 3,
+        "max_duration_sec": 2.0,
+        "max_pid_ticks": 3,
+        "still_alive_at_end": False,
+    }
+    eval_ok_kwargs = _clean_variant_kwargs()
+    eval_ok_kwargs["poll_summary"] = snap_ok
+    res_ok = case_d.evaluate_variant(**eval_ok_kwargs)
+    assert res_ok["status"] == "pass"
+    assert res_ok["read_only_endpoint_helper"]["count"] == 1
+    assert "read_only_endpoint_helper=1 (max 2.0s / 3 ticks" in res_ok["what_desktop_did"]
+
+    # Case 2: Helper + a vibe start-like process from trees.noindex -> FAIL.
+    mixed_ticks = iter(
+        [
+            (samples_mixed[:2], {}, True),
+            ([], {"product": "avibe", "ready": True}, True),
+        ]
+    )
+    poller_bad = case_d.ProcessPollRecorder(
+        home,
+        avibe_home,
+        scanner=lambda: cur[0][0],
+        ready_probe=lambda: cur[0][1],
+        app_alive_probe=lambda: cur[0][2],
+    )
+    for sec, step in enumerate(mixed_ticks):
+        cur[0] = step
+        poller_bad.poll_once(float(sec))
+    snap_bad = poller_bad.snapshot()
+    assert snap_bad["desktop_private_ever_appeared"] is True
+    assert snap_bad["read_only_endpoint_helper"]["count"] == 1
+    eval_bad_kwargs = _clean_variant_kwargs()
+    eval_bad_kwargs["poll_summary"] = snap_bad
+    res_bad = case_d.evaluate_variant(**eval_bad_kwargs)
+    assert res_bad["status"] == "fail"
+    assert "desktop_private_runtime_appeared" in res_bad["failures"]
+
+    # Case 3: Helper lingers / still alive at end -> FAIL (read_only_endpoint_helper_hung).
+    eval_hung_kwargs = _clean_variant_kwargs()
+    eval_hung_kwargs["poll_summary"] = {
+        **snap_ok,
+        "read_only_endpoint_helper": {
+            "count": 1,
+            "ticks": 25,
+            "max_duration_sec": 24.0,
+            "max_pid_ticks": 25,
+            "still_alive_at_end": True,
+        },
+    }
+    eval_hung_kwargs["final_desktop_private_count"] = 1
+    res_hung = case_d.evaluate_variant(**eval_hung_kwargs)
+    assert res_hung["status"] == "fail"
+    assert "read_only_endpoint_helper_hung" in res_hung["failures"]
+    assert "final_desktop_private_process_alive" in res_hung["failures"]
+
+
+def test_desktop_attachment_requires_reconnection_after_recovery_or_long_gap():
+    # Restart entered recovery (runtime.prepare) but never logged runtime.start.navigation -> FAIL.
+    stuck_restart = _clean_variant_kwargs()
+    stuck_restart["bootstrap_lines_during_variant"] = [
+        'runtime.prepare outcome="reused" ms="15"',
+        'endpoint.query outcome="ok" ms="300"',
+    ]
+    res_stuck = case_d.evaluate_variant(**stuck_restart)
+    assert res_stuck["status"] == "fail"
+    assert "desktop_did_not_reconnect" in res_stuck["failures"]
+    assert res_stuck["desktop_attachment"]["state"] == "recovery_failed"
+
+    # Restart entered recovery and navigated back -> PASS.
+    recovered_restart = _clean_variant_kwargs()
+    recovered_restart["bootstrap_lines_during_variant"] = [
+        'runtime.prepare outcome="reused" ms="15"',
+        'endpoint.query outcome="ok" ms="300"',
+        'runtime.start.navigation outcome="success"',
+    ]
+    res_rec = case_d.evaluate_variant(**recovered_restart)
+    assert res_rec["status"] == "pass"
+    assert res_rec["desktop_attachment"]["state"] == "reconnected"
+    assert "reconnected" in res_rec["what_desktop_did"]
+
+    # Long gap MUST show reconnection navigation; empty log or failed recovery -> FAIL.
+    stuck_gap = _clean_variant_kwargs()
+    stuck_gap["variant_id"] = "long_gap"
+    stuck_gap["bootstrap_lines_during_variant"] = []
+    res_gap_fail = case_d.evaluate_variant(**stuck_gap)
+    assert res_gap_fail["status"] == "fail"
+    assert "desktop_did_not_reconnect" in res_gap_fail["failures"]
+
+    # Long gap with recovery + successful navigation -> PASS.
+    ok_gap = _clean_variant_kwargs()
+    ok_gap["variant_id"] = "long_gap"
+    ok_gap["bootstrap_lines_during_variant"] = [
+        'runtime.prepare outcome="reused" ms="12"',
+        'endpoint.query outcome="ok" ms="250"',
+        'runtime.start.navigation outcome="success"',
+    ]
+    res_gap_ok = case_d.evaluate_variant(**ok_gap)
+    assert res_gap_ok["status"] == "pass"
+    assert res_gap_ok["desktop_attachment"]["state"] == "reconnected"
