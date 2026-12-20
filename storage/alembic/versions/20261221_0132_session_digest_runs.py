@@ -31,8 +31,10 @@ def upgrade() -> None:
     op.create_index(
         "ix_session_digest_runs_day_session", "session_digest_runs", ["started_at", "session_id"], if_not_exists=True,
     )
+    op.create_index("ix_session_digest_runs_session", "session_digest_runs", ["session_id"], if_not_exists=True)
 
 
 def downgrade() -> None:
+    op.drop_index("ix_session_digest_runs_session", table_name="session_digest_runs", if_exists=True)
     op.drop_index("ix_session_digest_runs_day_session", table_name="session_digest_runs", if_exists=True)
     op.drop_table("session_digest_runs", if_exists=True)

@@ -136,6 +136,49 @@ def test_enabled_at_is_written_once_and_keeps_unknown_sections(tmp_path):
     assert first["future"] == {"x": 1}
 
 
+def test_roster_waits_use_unanswered_rows_and_indexed_queue_counts(tmp_path, monkeypatch):
+    """Board state alone doesn't prove the roster excludes answered rows or batches queue counts."""
+    from sqlalchemy import event
+    from core.services.who import Roster
+    from storage import envelopes
+    from storage.models import message_deliveries
+    from tests.test_open_envelopes import _ask
+    from tests.test_inbox_questions import _chat, NOW, _at
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    engine = create_engine('sqlite://')
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        _chat(conn, 'worker')
+        _ask(conn, 'worker', 'pending', t=1)
+        _ask(conn, 'worker', 'done', t=2)
+        _ask(conn, 'worker', 'notice', t=3, expects='read')
+        for n in range(2):
+            conn.execute(message_deliveries.insert().values(
+                id=f'queued{n}', session_id='worker', priority='p1', state='queued', snapshot_json='{}',
+                dispatch_sha256='d', snapshot_sha256='s', submitted_at=_at(4), updated_at=_at(4),
+            ))
+        off = Roster(conn, 'worker', NOW).detail('worker')
+        assert 'open_envelopes' not in off and 'queued_inputs' not in off['waits_detail']
+        session_digest.update_settings(conn, {'enabled': True})
+        envelopes.record_answer(conn, 'worker', 'done')
+        plans = []
+
+        def capture(connection, cursor, sql, params, *args):
+            if sql.startswith('SELECT session_id, count(*) FROM message_deliveries'):
+                plans.extend(row[3] for row in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params))
+
+        event.listen(conn, 'before_cursor_execute', capture)
+        on = Roster(conn, 'worker', NOW).detail('worker')
+        assert any('SEARCH' in p and 'session_id=? AND state=?' in p for p in plans), plans
+        assert [item['message_id'] for item in on['open_envelopes']] == ['notice', 'done', 'pending']
+        assert on['waits_detail']['queued_inputs'] == 2
+        assert on['waits_detail']['reply_envelopes'] == ['pending']
+        session_digest.update_settings(conn, {'enabled': False})
+        assert Roster(conn, 'worker', NOW).detail('worker') == off
+    engine.dispose()
+
+
 def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
     path = tmp_path / "vibe.sqlite"
     conn = sqlite3.connect(path)
@@ -226,6 +269,7 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
          "closed_at": (answered + timedelta(minutes=i)).isoformat()} for i in range(21, 1, -1)
     ]
     assert report["digest_runs"]["runs"] == 1
+    assert report["envelopes"]["rows"]["answered"] == 0  # Refusals are not accepted answers.
     assert report["answers"]["stale_bound_replies"] == 2
     assert report["answers"]["stale_by_day"] == {"2026-12-12": 2}
     assert report["answers"]["stale_by_session"] == {"after": 2}

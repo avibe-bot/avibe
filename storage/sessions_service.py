@@ -70,6 +70,7 @@ from storage.models import (
     scopes,
     session_who_lines,
     session_status,
+    session_digest_runs,
     state_meta,
 )
 from storage.session_reclaim import (
@@ -3063,6 +3064,7 @@ def _delete_agent_session_rows(
         from storage import restore_points
 
         restore_points.release_session(conn, session_id)
+        conn.execute(session_digest_runs.delete().where(session_digest_runs.c.session_id == session_id))
         conn.execute(session_status.delete().where(session_status.c.session_id == session_id))
         conn.execute(session_who_lines.delete().where(session_who_lines.c.session_id == session_id))
         deleted += 1

@@ -9,7 +9,11 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any
+
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "core/prompts/message-envelope.md"
 ANSWER_LINE = "[Answers: ...]"
@@ -53,7 +57,22 @@ def open_db(home: str | None) -> sqlite3.Connection:
     path = Path(home or os.environ.get("AVIBE_HOME", "~/.avibe")).expanduser()
     if path.is_dir():
         path = path / "state" / "vibe.sqlite"
-    return sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    path = path.resolve()
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
+    # These are connection-local diagnostic views, not persistent tables.
+    if not has_table(conn, 'cache_requests') and has_table(conn, 'agent_events'):
+        from storage.cache_metrics import CACHE_VIEWS, cache_observation
+
+        def valuation(model, usage, writes, basis):
+            from core.handlers.cache_metrics import cached_prices, valuation as price
+            return json.dumps(price(model, usage, writes, cached_prices(path.parent), basis))
+
+        conn.create_function('cache_observation', 8, cache_observation, deterministic=True)
+        conn.create_function('cache_valuation', 4, valuation)
+        for name in ('_cache_rows', 'cache_requests'):
+            conn.execute(f'CREATE TEMP VIEW {name} AS {CACHE_VIEWS[name]}')
+    conn.execute('PRAGMA query_only=ON')
+    return conn
 
 
 def rows(conn: sqlite3.Connection, sql: str, args=()) -> list[sqlite3.Row]:
@@ -65,7 +84,8 @@ def rows(conn: sqlite3.Connection, sql: str, args=()) -> list[sqlite3.Row]:
 
 
 def has_table(conn: sqlite3.Connection, name: str) -> bool:
-    return bool(rows(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)))
+    return bool(rows(conn, "SELECT 1 FROM sqlite_master WHERE name=? UNION ALL "
+                           "SELECT 1 FROM sqlite_temp_master WHERE name=?", (name, name)))
 
 
 def columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -97,16 +117,20 @@ def prompt_part(conn: sqlite3.Connection, start: date, end: date, enabled_at: st
     enabled = datetime.min.replace(tzinfo=timezone.utc) if enabled_at == "baseline" else parse_instant(enabled_at)
     if enabled is None:
         return out
-    for row in rows(conn, "SELECT session_id, started_at, at, cache_read_tokens, fresh_input_tokens, input_tokens FROM cache_requests"):
-        if not row["session_id"]:
+    sql = 'SELECT session_id, started_at, at, cache_read_tokens FROM cache_requests'
+    if 'purpose' in columns(conn, 'cache_requests'):
+        sql += " WHERE purpose='conversation'"
+    conn.row_factory = sqlite3.Row
+    for row in conn.execute(sql):
+        if not row['session_id']:
             continue
-        at = row["started_at"] or row["at"]
-        instant = parse_instant(at)
-        if instant is None or instant < enabled or not day_in(at, start, end):
+        at = row['started_at'] or row['at']
+        instant = datetime.fromtimestamp(at, timezone.utc) if isinstance(at, (int, float)) else parse_instant(at)
+        if instant is None or instant < enabled or not start <= instant.astimezone().date() <= end:
             continue
         cached = min(prompt_tokens, max(0, int(row["cache_read_tokens"] or 0)))
         uncached = prompt_tokens - cached
-        day = local_day(at).isoformat()
+        day = instant.astimezone().date().isoformat()
         session = str(row["session_id"])
         out["requests"] += 1
         out["cached_tokens"] += cached
@@ -160,7 +184,9 @@ def closure_kind(conn: sqlite3.Connection, row: sqlite3.Row, end: date) -> str:
 
 
 def _surface(metadata: Any) -> str:
-    value = str((metadata or {}).get("input_surface") or "").lower() if isinstance(metadata, dict) else ""
+    terminal = metadata.get('terminal_source')
+    value = metadata.get('input_surface') or (terminal.get('surface') if isinstance(terminal, dict) else '')
+    value = str(value or '').lower()
     if "board" in value or "inbox" in value:
         return "board"
     if value in {"chat", "im", "room", "composer"} or "chat" in value:
@@ -168,33 +194,23 @@ def _surface(metadata: Any) -> str:
     return "unknown"
 
 
-def _delivery_metadata(conn: sqlite3.Connection, delivery_id: str | None) -> dict[str, Any]:
-    if not delivery_id or not has_table(conn, "message_deliveries"):
-        return {}
-    found = rows(conn, "SELECT metadata_json FROM message_deliveries WHERE id=?", (delivery_id,))
-    if not found:
-        return {}
-    try:
-        value = json.loads(found[0][0] or "{}")
-    except (TypeError, ValueError):
-        value = {}
-    return value if isinstance(value, dict) else {}
-
-
-def envelope_interactions(conn: sqlite3.Connection, message_id: str, out: dict[str, Any]) -> None:
-    if has_table(conn, "message_deliveries"):
-        for delivery in rows(conn, "SELECT metadata_json FROM message_deliveries WHERE metadata_json LIKE ?", (f"%{message_id}%",)):
-            try:
-                metadata = json.loads(delivery[0] or "{}")
-            except (TypeError, ValueError):
-                metadata = {}
-            if isinstance(metadata, dict) and metadata.get("quick_reply_for") == message_id:
-                out["rows"]["tapped"] += 1
-                out["input_surface"][_surface(metadata)] += 1
-    if has_table(conn, "message_answer_operations"):
-        for operation in rows(conn, "SELECT delivery_id FROM message_answer_operations WHERE request_id=?", (message_id,)):
-            out["rows"]["answered"] += 1
-            out["input_surface"][_surface(_delivery_metadata(conn, operation["delivery_id"]))] += 1
+def envelope_interactions(conn: sqlite3.Connection, targets: set[tuple[str, str]], out: dict[str, Any]) -> None:
+    # Only accepted messages carry these links. Refused operations and queued
+    # deliveries are not interactions; a tap can carry both links.
+    if not targets or not has_table(conn, 'messages'):
+        return
+    for row in rows(conn, """
+        SELECT session_id, metadata_json FROM messages
+        WHERE author='user' AND json_valid(metadata_json)
+          AND (json_type(metadata_json, '$.quick_reply_for')='text'
+               OR json_type(metadata_json, '$.answers_message')='text')
+    """):
+        metadata = json.loads(row['metadata_json'])
+        tap = metadata.get('quick_reply_for')
+        target = tap or metadata.get('answers_message')
+        if isinstance(target, str) and (row['session_id'], target) in targets:
+            out['rows']['tapped' if tap else 'answered'] += 1
+            out['input_surface'][_surface(metadata)] += 1
 
 
 def unmatched_closes(conn: sqlite3.Connection, start: date, end: date) -> dict[str, int]:
@@ -221,6 +237,7 @@ def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str,
         "by_day": {}, "by_session": {}, "rows": {"opened": 0, "tapped": 0, "answered": 0, "dismissed": 0},
         "input_surface": {"board": 0, "chat": 0, "unknown": 0},
     }
+    targets = set()
     after_answer = []
     for row in envelope_rows(conn):
         # The close, not the original question or its answer, belongs to this window.
@@ -250,12 +267,13 @@ def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str,
         cjk = sum("\u3400" <= char <= "\u9fff" for char in subject)
         if cjk > 30 or (not cjk and len(subject) > 60):
             out["long_subjects"] += 1
-        envelope_interactions(conn, str(row["message_id"]), out)
+        targets.add((row['session_id'], row['message_id']))
         if row["closed_by"] == "owner":
             out["rows"]["dismissed"] += 1
             if row["expects"] == "read":
                 out["rows"]["opened"] += 1
             out["input_surface"]["board"] += 1
+    envelope_interactions(conn, targets, out)
     out["author_closes_after_answer"] = len(after_answer)
     after_answer.sort(key=lambda item: item[0], reverse=True)
     out["recent_author_closes_after_answer"] = [

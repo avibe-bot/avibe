@@ -138,13 +138,16 @@ def finish(conn: Connection, sid: str, started: datetime, *, digest: dict | None
     ).rowcount)
 
 
+_PRUNE_RUNS = '''DELETE FROM session_digest_runs WHERE rowid IN (
+    SELECT rowid FROM session_digest_runs WHERE started_at < ? ORDER BY started_at LIMIT 500
+)'''
+
+
 def maintain_runs(engine, *, now: datetime | None = None) -> int:
-    """Prune digest measurements older than the fixed 90-day reporting window."""
-    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=90)).isoformat()
+    """Prune one indexed page per maintenance tick, not an unbounded writer transaction."""
+    cutoff = ((now or datetime.now(timezone.utc)).astimezone(timezone.utc) - timedelta(days=90)).isoformat()
     with engine.begin() as conn:
-        return int(conn.exec_driver_sql(
-            'DELETE FROM session_digest_runs WHERE started_at < ?', (cutoff,)
-        ).rowcount or 0)
+        return int(conn.exec_driver_sql(_PRUNE_RUNS, (cutoff,)).rowcount or 0)
 
 
 def record_run(

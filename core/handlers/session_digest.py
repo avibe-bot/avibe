@@ -63,10 +63,11 @@ def _current(conn, sid, prefix, caller, authority) -> bool:
     return carry.identity == prefix.projection and carry.floor <= prefix.context_seq
 
 
-def _open_envelopes(conn, sid):
+def _open_envelopes(engine, sid, authority):
     from storage import envelopes
 
-    return envelopes.open_for_sessions(conn, [sid], context=None).get(sid, [])[:10]
+    with engine.connect() as conn:
+        return envelopes.open_for_sessions(conn, [sid], context=authority, limit=10).get(sid, [])
 
 
 class Digests:
@@ -173,20 +174,22 @@ class Digests:
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
                 valid = current(conn)
                 finished = _now()
-                result = store.finish(conn, sid, started, digest=digest,
-                                      error=error if valid else 'stale_request') and valid
+                outcome = error if valid else 'stale_request'
+                settled = store.finish(conn, sid, started, digest=digest if valid else None, error=outcome)
+                if not settled:
+                    return False  # Reclaimed Session or superseded reservation: do not resurrect it.
                 store.record_run(
                     conn,
                     session_id=sid,
                     started_at=started,
                     finished_at=finished,
-                    outcome=('ready' if result and digest else (error or 'stale_request')),
+                    outcome=outcome or 'ready',
                     model=prefix.model,
                     usage=usage,
                     seconds=(finished - started).total_seconds(),
                     open_rows_handed_in=open_rows_handed_in,
                 )
-                return result
+                return valid
 
         # The paired cache trials support the Anthropic protocol; the transport drops
         # the optional hint for a route if a measured side request loses most of its prefix.
@@ -195,8 +198,7 @@ class Digests:
         try:
             transport = SideTransport(self.controller.model_hub_runtime.service, prefix)
             language = 'Chinese' if self.controller.config.language == 'zh' else 'English'
-            with self.engine.connect() as conn:
-                open_envelopes = _open_envelopes(conn, sid)
+            open_envelopes = await asyncio.to_thread(_open_envelopes, self.engine, sid, authority)
             open_rows_handed_in = len(open_envelopes)
             prompt = question(started, previous and previous['digest'], language, open_envelopes)
             parsed, usage = await asyncio.wait_for(ask(prompt, transport.send, guards), timeout=120)

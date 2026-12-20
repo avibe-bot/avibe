@@ -314,6 +314,7 @@ session_digest_runs = Table(
     Column("seconds", Float, nullable=False, server_default=text("0")),
     Column("open_rows_handed_in", Integer, nullable=False, server_default=text("0")),
     Index("ix_session_digest_runs_day_session", "started_at", "session_id"),
+    Index("ix_session_digest_runs_session", "session_id"),
 )
 
 runtime_records = Table(

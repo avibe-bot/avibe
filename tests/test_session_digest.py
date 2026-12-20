@@ -304,6 +304,34 @@ def test_additive_upgrade_replay_and_downgrade_leave_the_parent_intact(tmp_path)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='session_status'").fetchone()
 
 
+def test_digest_run_upgrade_retention_and_downgrade(tmp_path):
+    """Old measurements expire via a day index; a boundary-day run and its Session survive."""
+    path = tmp_path / 'runs.sqlite'
+    parent, head = '20261221_0131', '20261221_0132'
+    migrations.run_migrations(path, revision=parent)
+    migrations.run_migrations(path, revision=head)
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    database = create_engine('sqlite:///' + str(path))
+    with database.begin() as conn:
+        conn.execute(agent_sessions.insert().values(id='p', session_anchor='p', native_session_id='p',
+            status='active', agent_backend='vibey', agent_variant='default', metadata_json='{}',
+            created_at='now', updated_at='now'))
+        for age in (91, 90):
+            at = now - timedelta(days=age)
+            store.record_run(conn, session_id='p', started_at=at, finished_at=at, outcome='ready', model='m')
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + store._PRUNE_RUNS, (now.isoformat(),))]
+        assert any('ix_session_digest_runs_day_session (started_at<?)' in line for line in plan), plan
+        assert not any('SCAN session_digest_runs' in line or 'TEMP B-TREE' in line for line in plan), plan
+    assert store.maintain_runs(database, now=now) == 1
+    with database.connect() as conn:
+        assert conn.exec_driver_sql('SELECT started_at FROM session_digest_runs').scalar_one() == (now - timedelta(days=90)).isoformat()
+    database.dispose()
+    command.downgrade(migrations.alembic_config(path), parent)
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT id FROM agent_sessions').fetchone() == ('p',)
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='session_digest_runs'").fetchone()
+
+
 def test_session_reclamation_deletes_the_ledger_and_late_completion_cannot_recreate_it(engine):
     from sqlalchemy import select
     from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
@@ -312,8 +340,10 @@ def test_session_reclamation_deletes_the_ledger_and_late_completion_cannot_recre
     with engine.begin() as conn:
         store.update_settings(conn, {'enabled': True})
         assert store.reserve(conn, 'parent', now)
+        store.record_run(conn, session_id='parent', started_at=now, finished_at=now, outcome='ready', model='m')
         target = select(agent_sessions.c.id).where(agent_sessions.c.id == 'parent')
         assert _delete_agent_session_rows(conn, target, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None) == 1
+        assert not conn.exec_driver_sql('SELECT 1 FROM session_digest_runs').first()
         assert not store.finish(conn, 'parent', now, digest={'text': 'late'}, error=None)
         assert store.read(conn, 'parent') is None
 
@@ -561,6 +591,12 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
     assert side[0]['messages'][:-1] == parent[0]['messages']
     assert side[0]['messages'][-1]['role'] == 'user'
     assert all(('session_status' in sql or 'session_digest_runs' in sql) for sql in writes)
+    with engine.connect() as conn:
+        run = conn.exec_driver_sql('SELECT * FROM session_digest_runs').mappings().one()
+        assert run['outcome'] == ('vendor_cut' if hosted else 'ready')
+        assert run['session_id'] == 'parent' and run['open_rows_handed_in'] == 0
+        if not hosted:
+            assert run['output_tokens'] == 7 and run['cache_read_tokens'] == cache_read
     assert 'closed' in reads
     if hosted:
         assert 'exhausted' not in reads
