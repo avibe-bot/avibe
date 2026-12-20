@@ -425,12 +425,16 @@ def test_release_workflows_gate_predecessor_contract_before_python_packaging():
             uv = _step(job, "Install pinned uv")
             if path.name == "publish.yml":
                 assert "uv pip install --system --require-hashes" in dependencies["run"]
-                assert dependencies["run"].strip().endswith("uv pip install --system --no-deps -e .")
+                assert dependencies["run"].strip().endswith("uv pip install --system --no-deps --no-build-isolation -e .")
+                assert len(builds) == 2  # core (sdist then wheel) and the 3.0 legacy shim
+                for build in builds:
+                    assert "python -m build --no-isolation" in build["run"]
+                    assert "--skip-dependency-check" not in build["run"]
             else:
                 assert re.search(r"\b(?:uv )?pip install (?:\S+ )*-e \. build pytest\b", dependencies["run"])
             if "uv pip install" in dependencies["run"]:
                 assert steps.index(uv) < steps.index(dependencies)
-            assert uv["run"] == _step(_job("publish.yml", "build"), "Install pinned uv")["run"]
+            assert not uv.get("if") and not uv.get("continue-on-error")
             assert steps.index(checkout) < steps.index(gate)
             assert steps.index(dependencies) < steps.index(gate)
             assert steps.index(uv) < steps.index(gate)
@@ -734,8 +738,10 @@ def test_release_installer_job_provisions_the_same_uv_as_its_ci_consumer():
     setup = _step(job, "Install pinned uv")
     ci_setup = _step(lint, "Install pinned uv")
     consumer = _step(job, "Run release install and upgrade regressions")
-    assert setup["run"] == ci_setup["run"]
-    assert "--only-binary=:all: --no-deps uv==" in setup["run"]
+    pin, = re.findall(r"uv==[\d.]+", ci_setup["run"])
+    assert "--only-binary=:all: --no-deps" in setup["run"]
+    assert "--require-hashes" in setup["run"] and "--force-reinstall" in setup["run"]
+    assert re.search(rf"(?m)^{re.escape(pin)} --hash=sha256:[0-9a-f]{{64}}$", setup["run"])
     assert job["steps"].index(setup) < job["steps"].index(consumer)
     assert job["steps"].index(consumer) < job["steps"].index(_step(job, "Upload GitHub release assets"))
     for contract in (
