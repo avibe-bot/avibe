@@ -28,6 +28,8 @@ export interface WorkbenchFixtures {
   instanceRole?: InstanceRole | null;
   /** The principal the viewer's own Chat rows are written as (`local`, `remote:<sub>`). */
   readerPrincipal?: string;
+  /** True when `/api/session` reports `session_whiteboard: true` (default false). */
+  sessionWhiteboard?: boolean;
   /** The reader the local snapshot store (and its in-memory view) is kept for, as the app names it once
    *  `/api/session` answers. Unnamed unless a frame draws what that store decides: a chat opened on what
    *  its lists already know (`chat/skeleton/*`). */

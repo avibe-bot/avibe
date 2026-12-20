@@ -1,9 +1,12 @@
 // The small marks the board's components share. Shape says what kind of thing it is, colour says only how
-// pressing it is: a card's face stays neutral glass, and the one warm thing is a small flat dot on what a
-// Session has stopped for. Nothing glows: weight comes from position and font weight. Props only; these are meant to become Show Page base components.
+// pressing it is: a card's face stays neutral glass, and the one warm thing is a small flat dot. It means one
+// thing everywhere: an ask whose author has stopped until the reader answers, on the ask itself and on the
+// Session that wrote it. Nothing glows: weight comes from position and font weight. Props only; these are
+// meant to become Show Page base components.
 import { Check, Fingerprint, Hand } from 'lucide-react';
 import clsx from 'clsx';
 
+import type { When } from './asks';
 import type { QType, Urgency } from './cases';
 import { type Lang, t } from './copy';
 
@@ -46,7 +49,7 @@ export function Signature({ types, done = 0, current, small = false, className }
   );
 }
 
-/** 等你: a small flat warm dot (`--color-warm`). No glow, no ring, no pulse. */
+/** 停着等: a small flat warm dot (`--color-warm`). No glow, no ring, no pulse. */
 export function WarmDot({ className }: { className?: string }) {
   return <span className={clsx('inline-block size-2 shrink-0 rounded-full bg-warm', className)} />;
 }
@@ -69,24 +72,34 @@ export function Hold({ urgency, children, className }: { urgency: Urgency; child
   );
 }
 
-export type Phase = 'you' | 'stuck' | 'go' | 'wait' | 'done';
+/** How pressing an ask is, as its author wrote it: the warm dot when the author's work has stopped for it, a
+ *  small ink dot when it is for today, nothing when there is no hurry. `slot` keeps the mark's place empty, so
+ *  a column of lines stays aligned. */
+export function WhenMark({ when, lang = 'zh', slot = false, className }: { when: When; lang?: Lang; slot?: boolean; className?: string }) {
+  if (when === 'whenever') return slot ? <span aria-hidden className={clsx('inline-block size-2 shrink-0', className)} /> : null;
+  return <span role="img" aria-label={t(lang, `live.when.${when}`)} className={clsx('inline-block shrink-0 rounded-full', when === 'blocked' ? 'size-2 bg-warm' : 'size-1.5 bg-foreground', className)} />;
+}
+
+/** The state of a Session's work. Whether it has stopped for the reader is not a state of its own: such a
+ *  Session is waiting, and carries the warm dot (`hold`). */
+export type Phase = 'stuck' | 'go' | 'wait' | 'done';
 
 const LOOK: Record<Phase, string> = {
-  you: 'bg-warm',
   stuck: 'bg-destructive',
   go: 'bg-mint',
   wait: 'border border-mint/80',
   done: 'bg-muted/35',
 };
 
-/** A Session's state, as the mark on its card and its line: the warm dot waits on the reader, red is stuck,
- *  mint moves, a hollow ring waits, grey is done. Flat, the same in every size. Built, the mint one pulses
- *  slowly (docs/plans/2026-12-20-live-board.md §3.1); a frame draws it still. */
-export function PhaseMark({ phase, lang = 'zh', label, className }: { phase: Phase; lang?: Lang; /** What the mark says where it is not a Session's state. */ label?: string; className?: string }) {
-  return <span role="img" aria-label={label ?? t(lang, `live.phase.${phase}`)} className={clsx('inline-block size-2 shrink-0 rounded-full', LOOK[phase], className)} />;
+/** A Session's state, as the mark on its card: red is stuck, mint moves, a hollow ring waits, grey is done.
+ *  `hold`: it has stopped until the reader answers its ask, so the mark is the warm dot. Flat, the same in
+ *  every size. Built, the mint one pulses slowly (docs/plans/2026-12-20-live-board.md §3.1); a frame draws it
+ *  still. */
+export function PhaseMark({ phase, hold = false, lang = 'zh', label, className }: { phase: Phase; hold?: boolean; lang?: Lang; /** What the mark says where it is not a Session's state. */ label?: string; className?: string }) {
+  return <span role="img" aria-label={label ?? (hold ? t(lang, 'live.when.blocked') : t(lang, `live.phase.${phase}`))} className={clsx('inline-block size-2 shrink-0 rounded-full', hold ? 'bg-warm' : LOOK[phase], className)} />;
 }
 
 /** The same mark as one dot of the dot field (the summary, the phone's strip): smaller, and wordless. */
-export function PhaseDot({ phase, className }: { phase: Phase; className?: string }) {
-  return <span aria-hidden className={clsx('inline-block size-1.5 shrink-0 rounded-full', LOOK[phase], className)} />;
+export function PhaseDot({ phase, hold = false, className }: { phase: Phase; hold?: boolean; className?: string }) {
+  return <span aria-hidden className={clsx('inline-block size-1.5 shrink-0 rounded-full', hold ? 'bg-warm' : LOOK[phase], className)} />;
 }

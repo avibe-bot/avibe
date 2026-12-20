@@ -10258,5 +10258,40 @@
       "instance-ended": "The instance ended this handover.",
       "connection-lost": "The connection ended this handover."
     }
+  },
+  "live": {
+    "title": "Board",
+    "expand": "Open",
+    "collapse": "Close",
+    "phase": {
+      "stuck": "Stuck",
+      "go": "Working",
+      "wait": "Waiting",
+      "done": "Done today"
+    },
+    "asks": "{{n}} for you",
+    "asks.title": "For you",
+    "asks.of": "From {{name}}",
+    "asks.more": "{{n}} more",
+    "asks.looks": "{{n}} worth a look",
+    "asks.replied": "{{n}} you replied to",
+    "asks.youReplied": "You replied {{at}}",
+    "asks.youRepliedWith": "You replied {{at}}: {{text}}",
+    "asks.clear": "Clear",
+    "asks.cleared": "Cleared “{{subject}}”",
+    "asks.undo": "Undo",
+    "asks.failed.answer": "Not sent. Try again.",
+    "asks.failed.dismiss": "Not cleared. Try again.",
+    "asks.failed.undo": "Not undone. Try again.",
+    "clear": "Nothing for you",
+    "when": {
+      "blocked": "Stopped",
+      "today": "Today",
+      "whenever": "No rush"
+    },
+    "tier": {
+      "read": "Worth a look",
+      "answered": "You replied"
+    }
   }
 }
