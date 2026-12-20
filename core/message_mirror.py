@@ -678,7 +678,7 @@ def _persist_agent_message_attempt(
                 created_at = hidden["created_at"]
             envelope_store.record(
                 conn, message_id=existing_row_id, session_id=session_id,
-                envelope=envelope, created_at=created_at,
+                envelope=envelope, created_at=created_at, allow_open=False,
             )
         return
     metadata = presentation_metadata(presentation, metadata)

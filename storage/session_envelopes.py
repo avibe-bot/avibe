@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import unicodedata
 
 from sqlalchemy import bindparam, delete, exists, func, select, tuple_, update
 from sqlalchemy.engine import Connection, Engine
@@ -14,9 +15,21 @@ CLOSED_RETENTION_DAYS = 30
 DELETE_BATCH_ROWS = 500
 
 
+def _clean_subject_value(value: str) -> str:
+    return " ".join("".join(
+        char
+        for char in str(value or "")
+        if char.isspace()
+        or not (
+            unicodedata.category(char) in {"Cc", "Cs", "Co"}
+            or (unicodedata.category(char) == "Cf" and char not in {"\u200c", "\u200d"})
+        )
+    ).split())
+
+
 def subject_key(value: str) -> str:
     """Return the stable matching key for an envelope subject."""
-    return " ".join(str(value or "").casefold().split())
+    return _clean_subject_value(value).casefold()
 
 
 def _iso(value: datetime) -> str:
@@ -30,6 +43,7 @@ def record(
     session_id: str | None,
     envelope: dict[str, str],
     created_at: str,
+    allow_open: bool = True,
 ) -> bool | None:
     """Apply one envelope and return the explicit close result, if requested.
 
@@ -45,7 +59,7 @@ def record(
 
     # Without a committed message a silent output cannot supersede a subject:
     # only its explicit close is actionable.
-    subject = envelope.get("subject", "") if message_id else ""
+    subject = envelope.get("subject", "") if (message_id and allow_open) else ""
     subject_key_value = subject_key(subject)
     closes_key = subject_key(envelope.get("closes", ""))
     close_keys = {key for key in (subject_key_value, closes_key) if key}

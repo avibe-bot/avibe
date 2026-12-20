@@ -3346,10 +3346,18 @@ class ConsolidatedMessageDispatcher:
                         delivered=False,
                     )
                 if enhanced and enhanced.envelope:
-                    await persist_agent_message(
-                        context, communication_type, "", envelope=enhanced.envelope,
-                        existing_row_id=output_semantics.persisted_row_id,
-                    )
+                    if self._is_current_runtime_turn(context) or (
+                        visible_output_type and output_semantics.detached
+                    ):
+                        await persist_agent_message(
+                            context, communication_type, "", envelope=enhanced.envelope,
+                            existing_row_id=output_semantics.persisted_row_id,
+                        )
+                    else:
+                        logger.info(
+                            "Dropping stale silent envelope for superseded runtime turn in %s",
+                            self._get_session_key(context),
+                        )
                 # This row is the IM turn's ONLY terminal boundary — an IM turn has
                 # no durable execution owner, and ``list_turn_groups`` /
                 # ``_latest_source_message_anchor`` both close a turn on it. So a

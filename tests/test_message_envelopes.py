@@ -10,6 +10,7 @@ from alembic import command
 from sqlalchemy import event, select
 
 from core.message_dispatcher import ConsolidatedMessageDispatcher
+from core.message_output import MessageOutput
 from core.message_mirror import persist_agent_message
 from core.reply_enhancer import process_reply
 from core.web_push_notifications import maybe_notify_inbox_message
@@ -64,6 +65,8 @@ def test_remove_envelope_before_buttons_even_between_rule_and_labels(position, n
     'body\n<envelope subject="a"b"/>',
     'body\n<envelope subject="x" subject="y"/>',
     'body\n<envelope subject="one"/>\n<envelope closes="two"/>',
+    '<envelope closes="Old"/>\n<envelope subject="Next"/>',
+    '<envelope closes="Old"/>\r\n<envelope subject="Next"/>',
 ])
 def test_examples_malformed_or_multiple_declarations_remain_verbatim(source):
     parsed = process_reply(source)
@@ -165,6 +168,54 @@ async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ct
         row = conn.execute(select(session_envelopes)).one()
     assert row.closed_by == "author" and row.closed_by_message_id is None
 
+
+@pytest.mark.asyncio
+async def test_stale_silent_close_does_not_apply_to_newer_open_row(ctx, engine, monkeypatch):
+    _mirror(ctx, '<envelope subject="Old"/>')
+    newer = _mirror(ctx, '<envelope subject="Old"/>')
+    dispatcher = ConsolidatedMessageDispatcher(_StubController("avibe"))
+    monkeypatch.setattr(dispatcher, "_is_current_runtime_turn", lambda _context: False)
+
+    await dispatcher.emit_agent_message(ctx, "assistant", '<envelope closes="Old"/>', level="silent")
+
+    with engine.connect() as conn:
+        current = conn.execute(
+            select(session_envelopes).where(session_envelopes.c.message_id == newer)
+        ).one()
+        assert conn.execute(select(messages.c.content_text)).scalars().all() == ["body", "body"]
+    assert current.closed_at is None
+
+
+@pytest.mark.asyncio
+async def test_silent_subject_does_not_open_or_supersede_a_live_ask(ctx, engine):
+    old = _mirror(ctx, '<envelope subject="Old"/>')
+    draft = persist_agent_message(ctx, "assistant", "draft")["id"]
+    hidden = persist_agent_message(
+        ctx, "assistant", "", envelope=process_reply('<envelope subject="Old"/>').envelope,
+        existing_row_id=draft,
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(select(session_envelopes)).all()
+    assert hidden is None
+    assert len(rows) == 1 and rows[0].message_id == old and rows[0].closed_at is None
+
+
+
+
+@pytest.mark.asyncio
+async def test_detached_silent_close_survives_a_stale_runtime_guard(ctx, engine, monkeypatch):
+    old = _mirror(ctx, '<envelope subject="Old"/>')
+    dispatcher = ConsolidatedMessageDispatcher(_StubController("avibe"))
+    monkeypatch.setattr(dispatcher, "_is_current_runtime_turn", lambda _context: False)
+
+    await dispatcher.emit_agent_message(
+        ctx, "result", '<envelope closes="Old"/>', level="normal",
+        output=MessageOutput(detached=True),
+    )
+
+    with engine.connect() as conn:
+        row = conn.execute(select(session_envelopes).where(session_envelopes.c.message_id == old)).one()
+    assert row.closed_by == "author"
 
 @pytest.mark.parametrize("precommitted", [False, True])
 def test_replaying_a_close_preserves_the_original_match_without_closing_a_new_ask(ctx, engine, precommitted):

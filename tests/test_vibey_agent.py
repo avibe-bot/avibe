@@ -4663,6 +4663,50 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
             assert all("<envelope" not in item for item in sent)
 
 
+
+
+@pytest.mark.asyncio
+async def test_recovered_committed_final_reparses_an_envelope_before_display_override(
+    engine, session, tmp_path, monkeypatch, published,
+):
+    from dataclasses import replace
+    from storage.models import session_envelopes
+
+    raw = 'Recovered.\n<envelope subject="Ask"/>'
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(raw))]])
+    request = harness.request("answer")
+    turn_id = request.context.platform_specific["turn_token"]
+    captured = []
+
+    async def hold_settlement(run):
+        captured.append(run)
+
+    monkeypatch.setattr(harness.agent, "_settle", hold_settlement)
+    await harness.agent.handle_message(request)
+    assert captured
+    [committed] = harness.rows("result")
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert message_deliveries.rotate_restart_generation(
+            conn, turn_id, expected_version=int(turn["version"]), streak=1,
+            response_seq=committed["context_seq"],
+        )
+    harness.controller.message_dispatcher = ConsolidatedMessageDispatcher(harness.controller)
+    harness.new_agent()
+    context = _context(
+        "avibe", SESSION, turn_id=turn_id,
+        delivery_id=request.context.platform_specific["delivery_id"],
+    )
+    context.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": turn_id})
+    await harness.agent.handle_message(replace(request, context=context, message="", user_message=""))
+
+    row = next(row for row in harness.rows("result") if row["id"] == committed["id"])
+    assert "<envelope" not in row["content_text"]
+    assert json.loads(row["content_json"])["envelope"]["subject"] == "Ask"
+    with engine.connect() as conn:
+        assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == committed["id"]
+
+
 async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(engine, session, tmp_path, published):
     # A normal empty-output test cannot see the result Vibey commits *before* dispatch.
     from storage.models import session_envelopes

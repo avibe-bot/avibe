@@ -71,7 +71,40 @@ def test_automatic_attachments_preserve_reply_choices_and_content(body, count, c
         assert composed.count("<silent>") == 2
 
 
-# Each input grows by this factor between the two timed runs.
+
+
+@pytest.mark.parametrize("body", [
+    '<!--\n<envelope subject="Hidden"/>\n-->',
+    '<pre>\n<envelope subject="Hidden"/>\n</pre>',
+    '<script>\n<envelope subject="Hidden"/>\n</script>',
+    '- Example:\n  <envelope subject="Hidden"/>',
+    '1. Example:\n   <envelope subject="Hidden"/>',
+    '> Quoted:\n<envelope subject="Hidden"/>',
+])
+def test_envelopes_inside_nested_markdown_containers_remain_visible(body):
+    parsed = process_reply(body)
+    assert parsed.envelope is None and parsed.text == body
+
+
+def test_envelope_parser_rejects_unknown_attributes_and_strips_invisible_controls():
+    unknown = '<envelope subject="New" replaces="Old"/>'
+    assert process_reply(unknown).envelope is None
+    assert process_reply(unknown).text == unknown
+
+    parsed = process_reply(
+        '<envelope subject="A\\u202eB\\u200bC\\u200cD\\u200dE\\ue200F"/>'
+        .encode("utf-8").decode("unicode_escape")
+    )
+    assert parsed.envelope["subject"] == "ABC\u200cD\u200dEF"
+
+
+def test_generated_attachments_are_inserted_before_buttons_after_an_envelope():
+    body = 'Answer.\n<envelope subject="Choose"/>\n---\n[Keep] | [Revise]'
+    composed = reply_enhancer.add_reply_attachments(body, _AUTHORED_IMAGE)
+    parsed = process_reply(composed, keep_file_links=True)
+    assert [button.text for button in parsed.buttons] == ["Keep", "Revise"]
+    assert parsed.envelope["subject"] == "Choose"
+    assert [file.path for file in parsed.files] == ["/tmp/comparison.jpg"]
 _GROWTH_STEP = 8
 # Linear work grows about ``_GROWTH_STEP`` times across the step and quadratic
 # work about its square (64); the bound sits between them with room on both sides.
