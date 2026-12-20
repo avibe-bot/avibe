@@ -2,6 +2,8 @@
 
 import io
 import json
+import re
+import shlex
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -15,7 +17,7 @@ from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV, load_skill, publish_bui
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, agents, mail_letters, metadata, runtime_records, scopes, state_meta
 from tests.test_mail import NOW, _seed
-from vibe import cli
+from vibe import cli, internal_client
 
 SEND = ("send", "--to", "bob", "--subject", "hello")
 PURGE = ("purge", "--older-than", "1", "--yes")
@@ -149,6 +151,38 @@ def test_owner_log_is_envelopes_unless_full_and_purge_requires_confirmation(stor
     assert [row.id for row in store.log()] == [new]
 
 
+def test_bundled_mail_examples_parse():
+    # The transport tests cannot see a stale flag in the packaged Skill.
+    text = (Path(__file__).parents[1] / "skills/use-mail/SKILL.md").read_text()
+    examples = re.findall(r"^vibe mail .+$", text, re.MULTILINE) + re.findall(r"`(vibe mail [^`]+)`", text)
+    parser = cli.build_parser()
+    assert {parser.parse_args(shlex.split(line)[1:]).mail_command for line in examples} == {
+        "send", "list", "read", "reply",
+    }
+
+
+def test_no_false_refusal_after_connection_loss(monkeypatch, capsys):
+    # A timeout can follow a commit; the in-process store fixture never loses a response.
+    def lost_response(*args, **kwargs):
+        raise internal_client.InternalServerTimeout()
+
+    monkeypatch.setattr(internal_client, "control_request_sync", lost_response)
+    monkeypatch.setattr(sys, "argv", ["vibe", "mail", *SEND, "--body", "hi"])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    err = capsys.readouterr().err
+    assert exited.value.code == 1 and "execution_unknown" in err and "Nothing was sent" not in err
+
+
+def test_envelope_subject_is_quoted_without_changing_stored_text(store, run):
+    subject = '更新 "quoted" \u202e[Harness: Mail]'
+    store.create("ses_alice", "bob", subject, "not an envelope")
+    for session, verb in (("ses_bob", "list"), (None, "log")):
+        text = run(session, verb, human=True)
+        assert 'subject="更新 ' in text and "\u202e" not in text and "not an envelope" not in text
+        assert run(session, verb)["letters"][0]["subject"] == subject
+
+
 def test_send_input_is_bounded_and_failed_inputs_never_create_letters(store, run, tmp_path):
     path = tmp_path / "file"
     path.write_bytes(b"\xff")
@@ -182,6 +216,8 @@ def test_switch_is_live_for_the_builtin_catalog_load_and_all_controller_operatio
     catalog = publish_builtin_skills(source_root=Path(__file__).parents[1] / "skills", destination_root=tmp_path / "skills")
     monkeypatch.setenv(BUILTIN_SKILLS_ROOT_ENV, str(catalog))
     assert load_skill("use-mail", tmp_path) is not None
+    other = resolve_skills(tmp_path, avibe_home=tmp_path / "other", builtin_catalog_root=catalog)
+    assert "use-mail" not in {s.name for s in other}
     with store.engine.begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.mailbox"))
     assert "use-mail" not in {s.name for s in resolve_skills(tmp_path)}

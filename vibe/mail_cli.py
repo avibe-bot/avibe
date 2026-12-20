@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import unicodedata
 from typing import Any
 
 MAIL_SOURCE_LINE = (
@@ -13,6 +15,7 @@ MAIL_SOURCE_LINE = (
 
 _SEND_VERBS = frozenset({"send", "reply"})
 _AMBIGUOUS = frozenset({"execution_unknown", "task_command_failed"})
+_ESCAPED_CATEGORIES = frozenset({"Cf", "Cc", "Zl", "Zp"})
 _ERRORS = {
     "mailbox_disabled": "Mailbox is disabled on this instance.",
     "not_a_bot": "Only a Bot's Session has a mailbox.",
@@ -23,8 +26,8 @@ _ERRORS = {
     "mailbox_full": "The recipient Bot's inbox is at its unread letter limit.",
     "not_found": "No matching letter was found in this Bot's mailbox.",
     "owner_only": "This command is available only outside an Agent Session.",
-    "invalid_arguments": "The command arguments are invalid.",
-    "invalid_body": "The letter body could not be read as UTF-8 text.",
+    "invalid_arguments": "An argument is out of range (--older-than accepts 1 or more days; --limit accepts 0 or more).",
+    "invalid_body": "The letter body could not be read from the file or stdin as UTF-8 text.",
     "service_unavailable": "The local Avibe service is not reachable.",
 }
 _OWNED_CODES = frozenset(_ERRORS) | {"hop_limit", "rate_limited", "execution_unknown"}
@@ -57,7 +60,7 @@ def add_mail_parser(subparsers: Any) -> None:
     ls = _leaf(verbs, "list", "List letters in this Bot's mailbox", limit=True)
     ls.add_argument("--unread", action="store_true", help="Only list unread letters.")
     ls.add_argument("--sent", action="store_true", help="List letters sent by this Bot.")
-    read = _leaf(verbs, "read", "Read unread letters or specific letter ids")
+    read = _leaf(verbs, "read", "Read up to 5 unread letters or specific letter ids; marks them read")
     read.add_argument("ids", nargs="*", metavar="ID", help="Letter id(s) to read; omit for up to 5 unread.")
     reply = _leaf(verbs, "reply", "Reply to a letter in this Bot's mailbox", body=True)
     reply.add_argument("id", metavar="ID", help="Letter id to reply to.")
@@ -85,8 +88,19 @@ def error_message(code: str, verb: str, details: dict) -> str:
         else:
             message = "The sending rate limit has been reached."
     elif code == "execution_unknown":
-        outcome = "whether the letter was sent is unknown" if verb in _SEND_VERBS else "the outcome is unknown"
-        message = f"The connection to the local Avibe service ended before a reply arrived; {outcome}."
+        if verb in _SEND_VERBS:
+            message = (
+                "The connection to the local Avibe service ended before a reply arrived; "
+                "whether the letter was sent is unknown. `vibe mail list --sent` shows sent letters."
+            )
+        elif verb == "read":
+            message = (
+                "The connection to the local Avibe service ended before a reply arrived; "
+                "whether letters were marked read is unknown. "
+                "`vibe mail list` shows mailbox state and `vibe mail read ID` rereads a letter."
+            )
+        else:
+            message = "The connection to the local Avibe service ended before a reply arrived; the outcome is unknown."
     else:
         message = _ERRORS.get(code, "The mailbox request failed.")
     if verb in _SEND_VERBS and code not in _AMBIGUOUS:
@@ -97,6 +111,11 @@ def error_message(code: str, verb: str, details: dict) -> str:
 def _quote(body: str) -> str:
     from core.agent_input import im_dispatch_text
     return im_dispatch_text({}, body)
+
+
+def _quote_subject(subject: str) -> str:
+    raw = json.dumps(subject, ensure_ascii=False)
+    return "".join(json.dumps(ch)[1:-1] if unicodedata.category(ch) in _ESCAPED_CATEGORIES else ch for ch in raw)
 
 
 def print_result(verb: str, result: dict) -> None:
@@ -114,7 +133,8 @@ def print_result(verb: str, result: dict) -> None:
                 print()
             state = "read" if item["read_at"] else "unread"
             hops = f"  hops={item['hops']}" if is_log else ""
-            print(f"{item['id']}  {state}{hops}  {item['date']}  {item['from_addr']} -> {item['to_addr']}  {item['subject']}")
+            subject = _quote_subject(item["subject"])
+            print(f"{item['id']}  {state}{hops}  {item['date']}  {item['from_addr']} -> {item['to_addr']}  subject={subject}")
             if is_log and "body" in item:
                 print(_quote(item["body"]))
     elif verb == "read":
@@ -124,7 +144,7 @@ def print_result(verb: str, result: dict) -> None:
         for i, item in enumerate(letters):
             if i:
                 print()
-            print(item["source"])
+            print(item.get("source") or MAIL_SOURCE_LINE.format(from_addr=item["from_addr"]))
             print(_quote(item["body"]))
             print(f"id: {item['id']}  reply: vibe mail reply {item['id']} --body-file FILE")
         if more > 0:
@@ -158,19 +178,25 @@ def render_response(args: Any, payload: dict) -> bool:
     """Populate mail error text, render human output, or return False for ``--json``."""
     verb = args.mail_command
     if verb == "read" and payload.get("ok"):
-        for letter in payload.get("letters", ()):
-            letter["source"] = MAIL_SOURCE_LINE.format(from_addr=letter["from_addr"])
+        payload["letters"] = [
+            {
+                "source": MAIL_SOURCE_LINE.format(from_addr=letter["from_addr"]),
+                **{k: v for k, v in letter.items() if k != "source"},
+            }
+            for letter in payload.get("letters", ())
+        ]
     if not payload.get("ok"):
         code = payload.get("code", "")
         if code in _OWNED_CODES:
-            payload["error"] = error_message(code, verb, payload)
-        elif verb in _SEND_VERBS and code not in _AMBIGUOUS:
+            err = error_message(code, verb, payload)
+            payload["error"] = err
+        else:
             err = " ".join(str(payload.get("error", "")).splitlines()).strip()
-            if not err.endswith("Nothing was sent."):
-                payload["error"] = f"{err.rstrip('.')}. Nothing was sent." if err else "Nothing was sent."
+            if verb in _SEND_VERBS and code not in _AMBIGUOUS and not err.endswith("Nothing was sent."):
+                err = f"{err.rstrip('.')}. Nothing was sent." if err else "Nothing was sent."
+                payload["error"] = err
         if args.json:
             return False
-        err = " ".join(str(payload.get("error", "")).splitlines()).strip()
         print(f"{code}: {err}" if code else err, file=sys.stderr)
         return True
     if args.json:
