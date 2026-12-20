@@ -1,12 +1,14 @@
-// 现场, opened: a situation board, not a task system. Columns are states (等你 | 卡住 | 推进中 | 等待中 |
-// 今天完成), lanes are Bots, a card is a Session; a card changes column by itself when its Session's own
-// self-description changes. Nothing is dragged and nothing is created here.
-//   SessionCard   full (title, what it is doing, what it stopped for, who dispatched it) | dense (two lines,
+// 现场, opened: a situation board, not a task system. It shows work, not asks. Columns are the states of
+// work (卡住 | 推进中 | 等待中 | 今天完成), lanes are Bots, a card is a Session; a card changes column by
+// itself when its Session's own self-description changes. Nothing is dragged and nothing is created here.
+//   SessionCard   full (title, what it is doing, what it is stuck on, who dispatched it) | dense (two lines,
 //                 the two quiet columns)
 //   Board         desktop: column heads floating over the lanes
-//   BoardPhone    a strip of five counts and dots over one column, the next one showing its edge
-// The 等你 column holds only Sessions that have stopped for the reader; what a Bot itself asks sits on its
-// lane head (N 件找你). Weight comes from position and font weight; nothing glows. Props only.
+//   BoardPhone    a strip of four counts and dots over one column, the next one showing its edge
+// There is no column for "waiting on the reader": a Session that has stopped for them is a waiting one. It
+// comes first in 等待中, on a solid card, with the warm dot of its ask and a small 「找你」; a Session whose ask
+// does not stop it carries 「找你」 alone. What a Bot has for the reader in all sits on its lane head
+// (N 件找你) and opens its list. Weight comes from position and font weight; nothing glows. Props only.
 import { CornerDownRight } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -15,11 +17,11 @@ import { BotFace } from '@/components/workbench/bots/BotFace';
 import { bots } from './cases';
 import { type Lang, t } from './copy';
 import { Asks, HandleWords } from './glance';
-import { type Phase, PhaseDot, PhaseMark, Signature } from './marks';
+import { type Phase, PhaseDot, PhaseMark } from './marks';
 import { count, type Lane, PHASES, type Sess, total } from './sessions';
 
 const QUIET: Phase[] = ['wait', 'done'];
-const GRID = 'grid grid-cols-5 gap-x-3.5';
+const GRID = 'grid grid-cols-4 gap-x-3.5';
 /** A lane, the phone's strip and the column heads are the same glass; only the last two blur. */
 const GLASS = 'relative bg-linear-to-b from-surface/60 to-surface/35';
 const FLOAT = 'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float backdrop-blur-xl backdrop-saturate-150';
@@ -28,19 +30,21 @@ const FLOAT = 'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float ba
  *  Built, a card that moves to a new column gives one short cue (docs/plans/2026-12-20-live-board.md §3.1); a
  *  frame draws it at rest. */
 export function SessionCard({ session, lang = 'zh', dense = false, selected = false }: { session: Sess; lang?: Lang; dense?: boolean; selected?: boolean }) {
-  const asks = session.asks && session.phase !== 'you' && (
-    <span className="flex shrink-0 items-center gap-1 text-scope-meta font-semibold text-foreground">
-      {t(lang, 'live.card.asksYou')}
-      <Signature types={session.asks} small />
-    </span>
-  );
+  // It has something for the reader: the card says so in one word and leads to the ask. The subject is not
+  // repeated here.
+  const finds = session.finds && <span className="shrink-0 text-scope-meta font-semibold text-foreground">{t(lang, 'live.card.finds')}</span>;
   if (dense) {
     return (
-      <div className={clsx('flex flex-col gap-px rounded-xl border px-3 pb-2 pt-1.75', selected ? 'border-mint/60 bg-surface/90 shadow-live-card-open' : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet')}>
+      <div
+        className={clsx(
+          'flex flex-col gap-px rounded-xl border px-3 pb-2 pt-1.75',
+          selected ? 'border-mint/60 bg-surface/90 shadow-live-card-open' : session.hold ? 'border-surface/95 bg-surface/90 shadow-live-card' : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet',
+        )}
+      >
         <div className="flex min-w-0 items-center gap-2">
-          <PhaseMark phase={session.phase} lang={lang} />
-          <span className={clsx('min-w-0 truncate text-scope-row font-medium', session.phase === 'done' ? 'text-foreground/70' : 'text-foreground')}>{session.title}</span>
-          {asks}
+          <PhaseMark phase={session.phase} hold={session.hold} lang={lang} />
+          <span className={clsx('min-w-0 flex-1 truncate text-scope-row', session.hold ? 'font-semibold' : 'font-medium', session.phase === 'done' ? 'text-foreground/70' : 'text-foreground')}>{session.title}</span>
+          {finds}
         </div>
         <span className="truncate pl-4 text-scope-meta text-muted">{session.phase === 'wait' && session.waits ? t(lang, 'live.card.waitFor', { what: session.waits }) : session.line}</span>
       </div>
@@ -49,15 +53,14 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
   return (
     <div className={clsx('flex flex-col gap-1 rounded-xl border bg-surface/90 px-3.25 pb-2.75 pt-2.5', selected ? 'border-mint/60 shadow-live-card-open' : 'border-surface/95 shadow-live-card')}>
       <div className="flex min-w-0 items-start gap-2">
-        <PhaseMark phase={session.phase} lang={lang} className="mt-1.5" />
+        <PhaseMark phase={session.phase} hold={session.hold} lang={lang} className="mt-1.5" />
         <span className="line-clamp-2 min-w-0 text-scope-lead font-semibold leading-5 text-foreground">{session.title}</span>
         <span className="ml-auto flex h-5 shrink-0 items-center gap-2 text-scope-meta tabular-nums text-muted">
-          {asks}
+          {finds}
           {session.age}
         </span>
       </div>
       <p className="line-clamp-2 text-pretty text-scope-row leading-snug text-muted">{session.line}</p>
-      {session.stopped && <p className="text-pretty text-scope-row font-semibold leading-snug text-foreground">{session.stopped}</p>}
       {session.phase === 'stuck' && session.waits && <p className="text-pretty text-scope-row font-semibold leading-snug text-foreground">{t(lang, 'live.card.stuckOn', { what: session.waits })}</p>}
       {session.parent && (
         <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
@@ -94,7 +97,8 @@ function ColumnHead({ phase, n, lang, counts }: { phase: Phase; n: number; lang:
   );
 }
 
-/** A Bot's lane head: the Bot (its own conversation), its one line, and what it has waiting on the reader. */
+/** A Bot's lane head: the Bot (its own conversation), its one line, and how many of its asks still want a
+ *  reply from the reader (the way to its list). */
 export function LaneHead({ lane, lang, compact = false, asks = true }: { lane: Lane; lang: Lang; compact?: boolean; asks?: boolean }) {
   const bot = bots[lane.bot];
   return (
@@ -174,12 +178,12 @@ export function LivePage({ lanes, lang = 'zh', selected, panel }: { lanes: Lane[
   );
 }
 
-/** The phone's strip: the whole board as five counts with their dots (one row of dots per Bot). The picked
+/** The phone's strip: the whole board as four counts with their dots (one row of dots per Bot). The picked
  *  column is the raised cell. It stays put while the cards scroll under it. Without `counts` a cell is the
  *  column's name over its dots. */
 export function Strip({ lanes, lang, picked, counts = true, className }: { lanes: Lane[]; lang: Lang; picked: Phase; counts?: boolean; className?: string }) {
   return (
-    <div className={clsx(FLOAT, 'relative z-10 grid grid-cols-5 gap-0.75 rounded-3xl px-1.5 pb-2 pt-1.5', className)}>
+    <div className={clsx(FLOAT, 'relative z-10 grid grid-cols-4 gap-0.75 rounded-3xl px-1.5 pb-2 pt-1.5', className)}>
       {PHASES.map((phase) => {
         const n = count(lanes, phase);
         const on = picked === phase;
@@ -193,7 +197,7 @@ export function Strip({ lanes, lang, picked, counts = true, className }: { lanes
                   {lane.sessions
                     .filter((s) => s.phase === phase)
                     .map((s) => (
-                      <PhaseDot key={s.id} phase={phase} />
+                      <PhaseDot key={s.id} phase={phase} hold={s.hold} />
                     ))}
                 </span>
               ))}
@@ -206,13 +210,14 @@ export function Strip({ lanes, lang, picked, counts = true, className }: { lanes
 }
 
 /** The opened board on a phone: the strip, the picked column under it, the next column showing its edge.
+ *  It opens on the first column that has cards (`picked` left out), and returns there when closed.
  *  `embedded` is the same board as one part of a longer page: no title, no handle, as tall as its cards.
  *  `asks` is off where the page around the board already lists what waits on the reader; `counts` is off
  *  where the board is short (see `Board`). */
 export function BoardPhone({
   lanes,
   lang = 'zh',
-  picked = 'you',
+  picked = PHASES.find((phase) => count(lanes, phase) > 0) ?? PHASES[0],
   selected,
   embedded = false,
   asks = true,
@@ -236,7 +241,7 @@ export function BoardPhone({
         {groups.map(({ lane, sessions }) => (
           <section key={lane.bot} className="flex flex-col gap-2">
             <div className="px-0.5 pb-0.5">
-              <LaneHead lane={lane} lang={lang} compact asks={asks && phase === 'you'} />
+              <LaneHead lane={lane} lang={lang} compact asks={asks} />
             </div>
             {sessions.map((session) => (
               <SessionCard key={session.id} session={session} lang={lang} dense={QUIET.includes(phase)} selected={session.id === selected} />

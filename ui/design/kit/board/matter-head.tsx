@@ -32,11 +32,11 @@ export function Steps({ steps, lang = 'zh', className }: { steps: Step[]; lang?:
 }
 
 /** The head of a matter's page. `name` is the Bot's name as the reader's language has it. On a desktop it
- *  sits on the board's five columns: the words in the first two, the dates from where the third starts. */
+ *  sits on the board's four columns: the words in the first two, the dates from where the third starts. */
 export function MatterHead({ matter, name, lang = 'zh', phone = false, className }: { matter: Matter; name: string; lang?: Lang; phone?: boolean; className?: string }) {
   const bot = bots[matter.by];
   return (
-    <header className={clsx(phone ? 'flex flex-col gap-4' : 'grid grid-cols-5 items-end gap-x-3.5', className)}>
+    <header className={clsx(phone ? 'flex flex-col gap-4' : 'grid grid-cols-4 items-end gap-x-3.5', className)}>
       <div className={clsx('flex min-w-0 flex-col gap-2', !phone && 'col-span-2')}>
         <div className="flex items-center gap-2 text-scope-row text-muted">
           <BotFace avatar={bot.avatar} name={name} size={20} />
@@ -46,7 +46,7 @@ export function MatterHead({ matter, name, lang = 'zh', phone = false, className
         <h1 className={clsx('font-bold tracking-tight text-foreground', phone ? 'text-2xl' : 'text-3xl')}>{matter.title}</h1>
         <p className="text-pretty text-scope-lead leading-relaxed text-foreground">{matter.line}</p>
       </div>
-      <Steps steps={matter.steps} lang={lang} className={clsx(!phone && 'col-span-3 pb-0.5')} />
+      <Steps steps={matter.steps} lang={lang} className={clsx(!phone && 'col-span-2 pb-0.5')} />
     </header>
   );
 }

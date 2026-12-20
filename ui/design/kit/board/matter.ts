@@ -1,7 +1,8 @@
 // One matter, for the page a Bot writes about it: the 2.5 release of the invented team. A matter is a few
 // words of the Bot's own (a title, one sentence, the dates ahead) around the same live pieces the board
-// shows: what waits on the reader about it, and the Sessions working on it, whichever Bot runs them.
-import { type BotKey, type Decision, signingKey, storeShots, weekly } from './cases';
+// shows: the asks about it (找你, once), and the Sessions working on it, whichever Bot runs them.
+import { type Ask, asks, listed } from './asks';
+import type { BotKey } from './cases';
 import type { Lang } from './copy';
 import type { Phase } from './marks';
 import { type Lane, lanes } from './sessions';
@@ -23,8 +24,8 @@ export interface Matter {
   /** Where it stands, in one sentence. */
   line: string;
   steps: Step[];
-  /** What waits on the reader about it, most pressing first. */
-  asks: Decision[];
+  /** What is listed for the reader about it, most pressing first. */
+  asks: Ask[];
 }
 
 const SESSIONS: Record<BotKey, string[]> = {
@@ -47,12 +48,13 @@ export const release = (lang: Lang = 'zh'): Matter => {
     wrote: pick(['5 分钟前', '5 min ago']),
     line: pick(['主干比 2.4 多 7 个提交；rc1 三个平台都已打包。', 'Main is 7 commits ahead of 2.4; rc1 is packaged for all three platforms.']),
     steps: STEPS.map((step) => ({ label: pick(step.label), when: pick(step.when), state: step.state })),
-    asks: [signingKey, weekly, storeShots],
+    asks: listed(asks(lang).filter((ask) => ask.matter)),
   };
 };
 
-/** The board's lanes, keeping only the Sessions that work on the release. */
-export const releaseLanes = (lang: Lang = 'zh'): Lane[] =>
-  lanes(lang)
+/** The board's lanes, keeping only the Sessions that work on the release. `all` is the day (the busy one
+ *  unless a frame shows another). */
+export const releaseLanes = (lang: Lang = 'zh', all: Lane[] = lanes(lang)): Lane[] =>
+  all
     .map((lane) => ({ ...lane, sessions: lane.sessions.filter((session) => SESSIONS[lane.bot].includes(session.id)) }))
     .filter((lane) => lane.sessions.length > 0);
