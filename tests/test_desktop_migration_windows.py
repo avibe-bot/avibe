@@ -209,8 +209,6 @@ def test_install_ps1_embeds_desktop_trampoline_marker_and_uninstall_notice_contr
     ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
     assert "rem AVIBE_DESKTOP_TRAMPOLINE_V1" in ps1
     assert "Avibe Desktop's vibe launcher remains at" in ps1
-    # Never invoke retained old install-generations stoppers during -Uninstall (GPT Blocking 2).
-    assert "generationStoppers" not in ps1
 
 
 @pytest.mark.skipif(

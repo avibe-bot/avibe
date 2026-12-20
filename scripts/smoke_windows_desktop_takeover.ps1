@@ -284,6 +284,11 @@ try {
     $report.script_install_ok = $true
 
     $report.phase = 'script_service_start'
+    $baselineNodePids = @{}
+    foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -OperationTimeoutSec 10 -ErrorAction SilentlyContinue)) {
+        $baselineNodePids[[int]$row.ProcessId] = $true
+    }
+    $recordedAuxChildren = @()
     # Wait ONLY on the direct vibe.exe launcher PID (no pipe redirection, no Start-Process -Wait
     # process-tree wait that hangs on detached background daemons).
     $startExit = Run-NoPipe $stableExe @('start', '--no-open-browser') 120
@@ -383,6 +388,16 @@ marker.write_text(encoded, encoding='utf-8')
     $report.host_rehearsal = $hostSummary
     $runtimeId = $hostSummary.runtime_id
 
+    # Record exact (PID, birth time) of any auxiliary Show Runtime node.exe started
+    # during this rehearsal for $isoHome so post-tray-stop cleanup stops only recorded PIDs.
+    foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -OperationTimeoutSec 10 -ErrorAction SilentlyContinue)) {
+        $childPid = [int]$row.ProcessId
+        if ($baselineNodePids.ContainsKey($childPid)) { continue }
+        if ($row.CommandLine -and $row.CommandLine.IndexOf($isoHome, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $recordedAuxChildren += @{ pid = $childPid; birth = $row.CreationDate.ToUniversalTime() }
+        }
+    }
+
     # Phase 4: Live managed-mode vibe stop refusal from BOTH cmd.exe and PowerShell (pwsh + powershell.exe),
     # plus verification that Desktop tray stop (--expect-runtime-id) still stops the managed service!
     $report.phase = 'managed_stop_refusal'
@@ -425,12 +440,19 @@ marker.write_text(encoded, encoding='utf-8')
 
     # Phase 5: install.ps1 -Uninstall leaves Desktop trampoline in place; reinstall restores script mode!
     $report.phase = 'uninstall_and_reinstall'
-    # Stop any rehearsal-home auxiliary child (e.g. Show Runtime node.exe) scoped
-    # strictly to $isoHome before uninstall checks blocking processes for $isoHome.
-    foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -OperationTimeoutSec 10 -ErrorAction SilentlyContinue)) {
-        if ($row.CommandLine -and $row.CommandLine.IndexOf($isoHome, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            try { Stop-Process -Id ([int]$row.ProcessId) -Force -ErrorAction SilentlyContinue } catch { }
-        }
+    # Stop only the exact auxiliary Show Runtime PIDs recorded during this run (pinned handle + birth check).
+    foreach ($entry in $recordedAuxChildren) {
+        $proc = $null
+        try {
+            $proc = [Diagnostics.Process]::GetProcessById([int]$entry.pid)
+            $null = $proc.SafeHandle
+            if ($proc.HasExited) { continue }
+            $birth = $proc.StartTime.ToUniversalTime()
+            $birth = $birth.AddTicks(-($birth.Ticks % 10))
+            if ($birth -ne $entry.birth) { continue }
+            $proc.Kill()
+            $null = $proc.WaitForExit(5000)
+        } catch { } finally { if ($proc) { $proc.Dispose() } }
     }
     Start-Sleep -Seconds 2
     $trampCmd = Join-Path $isoBin 'vibe.cmd'
