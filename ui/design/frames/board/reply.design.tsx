@@ -4,6 +4,8 @@
 // the reply to that message, so its row moves to 你回过 (`list-after`); removing the piece makes the message
 // an ordinary one. It appears only for a conversation opened from a row: nothing is guessed, and a message
 // typed without it closes nothing.
+// A bound reply carries no files. While the sign is armed and a file is staged, Send is unavailable and the
+// chip row ends in the reason (`desktop-files`); either × clears it.
 // All proposals: the owner has not seen this set.
 import { Route, Routes } from 'react-router-dom';
 
@@ -14,7 +16,7 @@ import { asks, listed, replied } from '../../kit/board/asks';
 import { botList, bots } from '../../kit/board/cases';
 import type { Lang } from '../../kit/board/copy';
 import { Glance } from '../../kit/board/glance';
-import { ReplySign } from '../../kit/board/reply';
+import { ReplyNoFiles, ReplySign } from '../../kit/board/reply';
 import { lanes } from '../../kit/board/sessions';
 import { AsksList, AsksPopover } from '../../kit/board/stack';
 import { DesktopScreen } from '../../shell/DesktopScreen';
@@ -44,11 +46,12 @@ const transcript = [
 const conversation = botConversationApi(bots.pm, botList, transcript);
 const bootstrap = `/api/sessions/${id}/bootstrap`;
 /** The conversation with `draft` in its composer, as the composer reloads it. */
-const opened = (draft = '') =>
+const opened = (draft = '', staged: unknown[] = []) =>
   vaultFixtures(
     { ...api, ...conversation, [bootstrap]: { ...(conversation[bootstrap] as Record<string, unknown>), draft: { text: draft, updated_at: null } }, [`/api/sessions/${id}/browser-handovers`]: { handovers: [] } },
-    { bots: botList, botStatus: { [id]: 'running' } },
+    { bots: botList, botStatus: { [id]: 'running' }, storage: { [`avibe.session-draft-attachments.v1.${id}`]: JSON.stringify({ version: 1, generation: 1, attachments: staged }) } },
   );
+const sheet = { token: 'tok_items', name: '2.4-公告候选.md', mime: 'text/markdown', size: 3_200, kind: 'file', url: '/api/media/tok_items' };
 const fixtures = opened();
 
 const chat = withChatProviders(
@@ -68,6 +71,18 @@ const desktop = (text: string, lang: Lang = 'zh') => () => (
     <DesktopScreen page={chat} />
   </PatchedScreen>
 );
+// With a staged file the sign joins the shipped chip row, first, and the reason ends that row.
+const row = (root: HTMLElement) => root.querySelector('[data-composer-root] > .flex.flex-wrap');
+const withFile = () => (
+  <PatchedScreen
+    patches={[
+      { key: 'sign', find: row, place: 'prepend', className: 'flex min-w-0', node: <ReplySign subject={subject()} /> },
+      { key: 'why', find: row, place: 'append', className: 'flex', node: <ReplyNoFiles /> },
+    ]}
+  >
+    <DesktopScreen page={chat} />
+  </PatchedScreen>
+);
 const phone = (text: string, lang: Lang = 'zh') => () => (
   <PatchedScreen patches={[above(<ReplySign subject={text} lang={lang} />)]}>
     <PhoneConversation />
@@ -83,6 +98,7 @@ const CP = { ...DRAFT_P, route: `/chat/${id}`, fixtures };
 const designFrames: FrameSpec[] = frames([
   { ...C, name: 'desktop', title: '回一件没有按钮的事 · 桌面：从清单点开，对话停在那条消息上；输入框上方一小块写着这句话回的是哪一件，可以点 × 去掉', render: desktop(subject()) },
   { ...C, name: 'desktop-typed', title: '回一件没有按钮的事 · 桌面 · 打了字：发出去，这句话就记在那一件上', render: desktop(subject()), fixtures: opened('写前四项，第五项并进第二项；六、七不写。') },
+  { ...C, name: 'desktop-files', title: '回一件没有按钮的事 · 桌面 · 还放着一个附件：发不出去，那一排末尾写着为什么；去掉哪一个都行（这一帧里发送键仍是亮的：帧改不了已上线的输入框，做出来时它不可用）', render: withFile, fixtures: opened('写前四项，第五项并进第二项；六、七不写。', [sheet]) },
   { ...C, name: 'desktop-long', title: '回一件没有按钮的事 · 桌面 · 很长的一句：只占一行，末尾省略', render: desktop(LONG) },
   { ...CP, name: 'phone', title: '回一件没有按钮的事 · 手机', render: phone(subject()) },
   { ...CP, name: 'phone-long', title: '回一件没有按钮的事 · 手机 · 很长的一句', render: phone(LONG) },

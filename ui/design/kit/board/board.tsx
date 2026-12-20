@@ -8,7 +8,9 @@
 // There is no column for "waiting on the reader": a Session that has stopped for them is a waiting one. It
 // comes first in 等待中, on a solid card, with the warm dot of its ask and a small 「找你」; a Session whose ask
 // does not stop it carries 「找你」 alone. What a Bot has for the reader in all sits on its lane head
-// (N 件找你) and opens its list. Weight comes from position and font weight; nothing glows. Props only.
+// (N 件找你) and opens its list. Weight comes from position and font weight; nothing glows.
+// Both themes come from the tokens (`live-raised` for the face of what is raised, the `shadow-live-*` set);
+// nothing here branches on the theme. Props only.
 import { CornerDownRight } from 'lucide-react';
 import clsx from 'clsx';
 

@@ -497,6 +497,11 @@ see that it is.
   cleared, one of its buttons was tapped).
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
+- A bound reply carries no files. While the sign is armed and a file is staged,
+  Send is unavailable and the chip row ends in the reason, in muted ink:
+  「回复不能带附件」. Either × beside it (on the file, on the sign) clears the
+  line and makes Send available. Nothing is refused after the fact and nothing
+  is lost.
 
 ## 5. Copy
 
@@ -538,6 +543,7 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.toBoard` | 现场 | Board |
 | `live.reply.to` | 回复 | Reply to |
 | `live.reply.remove` | 不作为回复 | Send as an ordinary message |
+| `live.reply.noFiles` | 回复不能带附件 | A reply can’t carry files |
 | `live.asks.others` | 其他会话 | Other Sessions |
 | `live.asks.expires` | {left}后过期 | expires in {left} |
 | `live.expand` | 展开 | Open |
@@ -764,22 +770,42 @@ feel on his own phone; a build should be checked the same way.
 
 ## 10. Tokens
 
-One group in `ui/src/index.css`, light values only:
+One group in `ui/src/index.css`, with a value for each theme:
 
 | Token | Use |
 | --- | --- |
-| `--color-warm` | The dot of an ask whose author has stopped for it, and of the Session that wrote it |
+| `--color-warm` | The dot of an ask whose author has stopped for it, and of the Session that wrote it. The same in both themes |
+| `--color-live-raised` | The face of what is raised on the board: a full card (at 90%) and the picked cell of the phone's strip. White in light; in dark `#1a1b28`, one step lighter than the lane under it |
 | `--spacing-live-column`, `--spacing-live-peek` | A phone column's width and the edge of the next |
 | `--shadow-live-sheet`, `-strip`, `-foot` | The summary: the whole sheet, a strip's hairline, the handle's edge |
 | `--shadow-live-lane`, `-float`, `-cell` | A lane, a floating blurred piece, the strip's raised cell |
 | `--shadow-live-card`, `-card-quiet`, `-card-open` | A full card, a two-line card, the selected card |
 | `--shadow-live-panel` | The side panel |
 
-Everything else uses the existing scales.
+Everything else uses the existing scales. Each shadow has a light and a dark
+value (`--live-*`, set beside the product's elevations).
+
+**Dark** is the same pieces drawn by the product's dark rule, not light
+inverted:
+
+- A piece of glass has a faint white hairline around it and along its top,
+  where light has a white highlight and a blue-grey shadow.
+- Black shadows sit only under what floats: the column heads, the strip, the
+  handle, the panel, a full card.
+- A full card is lighter than its lane (`live-raised`); a quiet card is
+  see-through with a fainter ring. So a Session that has stopped for the reader
+  is still the solid card among the quiet ones.
+- The mint refraction along a bottom edge is at about half its light strength:
+  dark mint is the brighter colour.
+- Marks, text and the shipped shells (popover, sheet, dialog) are the product's
+  own in each theme.
+
+Nothing in the components branches on the theme: the difference is in the
+tokens.
 
 ## 11. Frames
 
-74 frames in nine files. `approved` is what the owner himself was shown in its
+75 frames in nine files. `approved` is what the owner himself was shown in its
 present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
@@ -790,7 +816,7 @@ present form.
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
 | `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `board-desktop`, `board-phone`, `list-desktop-en`, `list-phone-en` |
-| `board/reply` | | `desktop`, `desktop-typed`, `desktop-long`, `phone`, `phone-long`, `desktop-en`, `list-after` |
+| `board/reply` | | `desktop`, `desktop-typed`, `desktop-files`, `desktop-long`, `phone`, `phone-long`, `desktop-en`, `list-after` |
 | `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
@@ -832,12 +858,14 @@ The data in them is an invented team on the shell's demo Bots, in the
 proportions of a real busy day: 36 Sessions (1 · 5 · 17 · 13) and 19 asks (15
 want a reply, nine and six; three are only worth a look; one is replied to).
 
+Every frame is drawn in both themes. The marks are the owner's word on the
+light drawing; he has not seen any of them in dark.
+
 The frames are stills. The moving parts (the expansion, the swipe) were approved
 on a prototype outside the repository; sections 7 and 8 are their specification.
 
 ## 12. Not designed yet
 
-- Dark theme: the `live` tokens and the frames are light only.
 - English: names and wording are a working translation; 现场 has no English name.
 - A day with no Sessions at all, and loading and error states of the summary
   and of the list.
