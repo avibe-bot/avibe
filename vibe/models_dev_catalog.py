@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -20,6 +22,7 @@ from config.v2_config import (
     normalize_storable_backend_model_text,
 )
 from core.handlers.model_hub.catalog_admission import admissible_backend_model
+from core.read_attribution import count_logical, track_read_op
 from core.handlers.model_hub.identifiers import normalized_model_id
 
 
@@ -115,12 +118,48 @@ def _models_dev_url() -> str:
     ).strip()
 
 
+# A single immutable publication. Never return its mutable JSON tree.
+_snapshot: tuple[tuple, int, dict[str, Any]] | None = None
+
+
+def _identity(path: Path, info: os.stat_result) -> tuple | None:
+    if os.name == "nt" or not stat.S_ISREG(info.st_mode) or not info.st_ino:
+        return None
+    if time.time_ns() - max(info.st_mtime_ns, info.st_ctime_ns) < 2_000_000_000:
+        return None
+    return path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+@track_read_op("model_catalog_read")
 def _read_cache() -> dict[str, Any]:
+    global _snapshot
     try:
-        payload = json.loads(_cache_path().read_text(encoding="utf-8"))
-    except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+        path = _cache_path().resolve()
+        info = path.stat()
+        key = _identity(path, info)
+        cached = _snapshot
+        if key and cached and cached[:2] == (key, info.st_ctime_ns):
+            count_logical("model_catalog_read", cache_hits=1)
+            return copy.deepcopy(cached[2])
+        count_logical("model_catalog_read", cache_misses=1)
+        for _ in range(2):
+            with path.open("rb") as handle:
+                before = os.fstat(handle.fileno())
+                raw = handle.read()
+                count_logical("model_catalog_read", read_bytes=len(raw))
+            current = path.stat()
+            if (not os.path.samestat(before, current) or before.st_size != current.st_size
+                    or before.st_mtime_ns != current.st_mtime_ns or before.st_ctime_ns != current.st_ctime_ns):
+                continue  # Atomic replacement during the read; retry once.
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                return {}
+            if key and key == _identity(path, current) and info.st_ctime_ns == current.st_ctime_ns:
+                _snapshot = (key, current.st_ctime_ns, copy.deepcopy(payload))
+            return payload
+    except (OSError, UnicodeError, json.JSONDecodeError, RuntimeError):
         return {}
-    return payload if isinstance(payload, dict) else {}
+    return {}
 
 
 def _write_cache(payload: dict[str, Any]) -> None:

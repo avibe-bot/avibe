@@ -82,6 +82,7 @@ from storage.session_reclaim import (
     reconcile_explicit_overrides,
     retire_session_delivery_owners,
 )
+from storage.session_envelopes import delete_for_session as delete_session_envelopes
 from storage.settings_service import make_scope_id, upsert_scope
 
 
@@ -3051,6 +3052,7 @@ def _delete_agent_session_rows(
             agent_events.c.visibility == "trace",
             agent_events.c.event_type.in_(EVENT_TYPES),
         ))
+        delete_session_envelopes(conn, session_id)
         removed = bool(
             conn.execute(
                 agent_sessions.delete().where(agent_sessions.c.id == session_id)

@@ -1,5 +1,5 @@
-// One Session, opened from its card or its line: its whole self-description in its own words, what it asks
-// the reader, a line to ask it something, the way into its conversation. On a desktop it is a panel of glass
+// One Session, opened from its card: its whole self-description in its own words, its ask when it has
+// something for the reader (找你), a line to ask it something, the way into its conversation. On a desktop it is a panel of glass
 // at the right edge of the board (it does not move; its content slides in). On a phone it is a bottom sheet
 // (it moves, so it does not blur; the still layer behind it does). Props only.
 import { ArrowUp, ArrowUpRight, ChevronRight, MessageSquare, Mic, X } from 'lucide-react';
@@ -27,11 +27,11 @@ export function SessionPanel({
   digest?: Digest;
   lang?: Lang;
   form?: 'side' | 'sheet';
-  /** What it asks the reader: a compact decision. */
+  /** Its ask for the reader, as a line (`AskLine`): it opens the message. */
   children?: React.ReactNode;
   className?: string;
 }) {
-  const bot = bots[lane.bot];
+  const bot = lane.bot ? bots[lane.bot] : null;
   const sheet = form === 'sheet';
   return (
     <aside
@@ -44,7 +44,7 @@ export function SessionPanel({
       {sheet && <span aria-hidden className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-muted/35" />}
       <header className={clsx('flex flex-col gap-2 px-5.5 pb-4.5', sheet ? 'pt-4' : 'pt-5')}>
         <div className="flex items-center gap-2 text-scope-row text-muted">
-          <BotFace avatar={bot.avatar} name={lane.name} size={20} />
+          {bot && <BotFace avatar={bot.avatar} name={lane.name} size={20} />}
           <span className="font-semibold text-foreground">{lane.name}</span>
           {session.parent && (
             <span className="flex min-w-0 items-center gap-1.5">
@@ -56,7 +56,7 @@ export function SessionPanel({
         </div>
         <h2 className="text-xl font-bold tracking-tight text-foreground">{session.title}</h2>
         <span className="flex items-center gap-2 text-scope-row">
-          <PhaseMark phase={session.phase} lang={lang} />
+          <PhaseMark phase={session.phase} hold={session.hold} lang={lang} />
           <span className="font-semibold text-foreground">{t(lang, `live.phase.${session.phase}`)}</span>
           <span className="text-muted">· {t(lang, 'live.panel.wrote', { age: session.age })}</span>
         </span>
@@ -70,8 +70,8 @@ export function SessionPanel({
         ))}
         {children && (
           <div className="flex flex-col gap-1">
-            <span className="text-scope-meta font-medium text-muted">{t(lang, 'live.panel.asksYou')}</span>
-            <div className={clsx('-mx-5.5 border-t border-border px-1.5', !sheet && 'border-b')}>{children}</div>
+            <span className="text-scope-meta font-medium text-muted">{t(lang, 'live.panel.finds')}</span>
+            <div className={clsx('-mx-5.5 border-t border-border px-5.5 py-0.5', !sheet && 'border-b')}>{children}</div>
           </div>
         )}
       </div>

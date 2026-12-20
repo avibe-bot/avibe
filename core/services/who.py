@@ -220,6 +220,8 @@ class Roster:
         self.digest_source = digests if digests is not None else who_digest.StoreDigests(conn)
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
+        self._shared_snapshot = False
+        self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
 
@@ -555,11 +557,8 @@ class Roster:
             for row in rows:
                 batch.watches[row["session_id"]].append(("Watch", _single(row["name"] or row["id"])))
 
-    def _prefetch_tasks(self, sids, batch: _DetailBatch) -> None:
-        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.tasks]
-        if not wanted:
-            return
-        from sqlalchemy import and_, case, func, select, union_all
+    def _effective_tasks(self, owner_sid: str | None = None) -> dict[str, list[str]]:
+        from sqlalchemy import and_, case, literal_column, select
         from storage.background import definition_owner_session_id_expression
         from storage.models import agent_sessions as s_tbl, run_definitions as d
 
@@ -570,8 +569,9 @@ class Roster:
             (d.c.session_policy.is_distinct_from("create_per_run"), d.c.session_id),
             else_=None,
         )
+        rowid = literal_column("run_definitions.rowid")
         base_stmt = (
-            select(effective_owner.label("owner_sid"), d.c.id, func.substr(d.c.name, 1, 120).label("name"))
+            select(effective_owner.label("owner_sid"), d.c.id, rowid)
             .select_from(
                 d.outerjoin(
                     owner_s,
@@ -585,32 +585,45 @@ class Roster:
                 d.c.retired_at.is_(None),
             )
         )
-        raw_tasks: dict[str, list[tuple[str, str | None]]] = {sid: [] for sid in wanted}
-        for chunk in _chunks(wanted, _IN_BATCH_SIZE):
-            rows = self.conn.execute(base_stmt.where(effective_owner.in_(chunk)).limit(COUNT_WINDOW + 1)).all()
-            for owner_sid, did, name in rows:
-                bucket = raw_tasks.get(owner_sid)
-                if bucket is not None and len(bucket) <= COUNT_WINDOW:
-                    bucket.append((did, name))
-            if len(rows) > COUNT_WINDOW and len(chunk) > 1:
-                # Keep the fast single-query path bounded; if a heavy owner fills
-                # the shared COUNT_WINDOW+1 cap, finish only incomplete owners
-                # with per-owner SQL LIMIT COUNT_WINDOW+1.
-                remaining = [sid for sid in chunk if len(raw_tasks[sid]) <= COUNT_WINDOW]
-                for sid in remaining:
-                    raw_tasks[sid] = []
-                for subchunk in _chunks(remaining, _UNION_BATCH_SIZE):
-                    if len(subchunk) == 1:
-                        fallback_stmt = base_stmt.where(effective_owner == subchunk[0]).limit(COUNT_WINDOW + 1)
-                    else:
-                        fallback_stmt = union_all(
-                            *(
-                                select(base_stmt.where(effective_owner == sid).limit(COUNT_WINDOW + 1).subquery())
-                                for sid in subchunk
-                            )
-                        )
-                    for owner_sid, did, name in self.conn.execute(fallback_stmt):
-                        raw_tasks[owner_sid].append((did, name))
+        if owner_sid is not None:
+            # A targeted detail needs only the first window and overflow sentinel.
+            # Filter with the same provenance and legacy fallback as the roster.
+            stmt = base_stmt.where(effective_owner == owner_sid).order_by(rowid).limit(COUNT_WINDOW + 1)
+            return {owner_sid: [row.id for row in self.conn.execute(stmt)]}
+        # One keyset pass on (type, enabled, rowid), bounded pages even
+        # when one owner fills a whole page. Never hydrate backlog payloads.
+        owners: dict[str, list[str]] = {}
+        page = base_stmt.order_by(rowid).limit(COUNT_WINDOW + 1)
+        while True:
+            rows = self.conn.execute(page).all()
+            for sid, did, _ in rows:
+                if sid and len(bucket := owners.setdefault(sid, [])) <= COUNT_WINDOW:
+                    bucket.append(did)
+            if len(rows) <= COUNT_WINDOW:
+                return owners
+            page = base_stmt.where(rowid > rows[-1][2]).order_by(rowid).limit(COUNT_WINDOW + 1)
+
+    def _prefetch_tasks(self, sids, batch: _DetailBatch) -> None:
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.tasks]
+        if not wanted:
+            return
+        owners = self._task_owners
+        if owners is None:
+            target = wanted[0] if not self._shared_snapshot and len(wanted) == 1 else None
+            owners = self._effective_tasks(target)
+            if self._shared_snapshot:
+                self._task_owners = owners
+        preview_ids = [
+            did for sid in wanted
+            for did in owners.get(sid, ())[:max(0, 2 - len(batch.watches.get(sid, ())))]
+        ]
+        names_by_id = {}
+        for chunk in _chunks(preview_ids, _IN_BATCH_SIZE):
+            for row in self.query(
+                f"SELECT id, substr(name,1,120) name FROM run_definitions WHERE id IN ({_placeholders(len(chunk))})", *chunk
+            ):
+                names_by_id[row["id"]] = row["name"]
+        raw_tasks = {sid: [(did, names_by_id.get(did)) for did in owners.get(sid, ())] for sid in wanted}
         need_body = []
         for sid in wanted:
             slots = max(0, 2 - len(batch.watches.get(sid, ())))
@@ -953,7 +966,8 @@ class Roster:
 
     def detail(self, sid, *, _batch: _DetailBatch | None = None):
         if _batch is None:
-            self._bodies.clear()
+            if not self._shared_snapshot:
+                self._bodies.clear()
             _batch = _DetailBatch()
             self._prefetch_details([sid], _batch)
         row = self.session(sid)
@@ -1135,7 +1149,17 @@ class Roster:
 
     @track_read_op("who_snapshot")
     def snapshot(self, *, session_id=None, handle=None, all_rows=False):
+        # A roster may request several separate batches of one owner each.
+        self._shared_snapshot = session_id is None and handle is None
         self._bodies.clear()
+        try:
+            return self._snapshot(session_id=session_id, handle=handle, all_rows=all_rows)
+        finally:
+            self._shared_snapshot = False
+            self._task_owners = None
+            self._bodies.clear()
+
+    def _snapshot(self, *, session_id, handle, all_rows):
         if session_id is not None:
             return {"session": self.detail(session_id)}
         if handle is not None:

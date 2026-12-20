@@ -30,6 +30,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
+from core.read_attribution import track_read_op
 from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
@@ -867,7 +868,7 @@ def public_message_metadata(
         if isinstance(value, dict):
             return {
                 key: without_private_fields(item) for key, item in value.items()
-                if key not in {"resource_user_context", "delegated_memory_owner", _ACCEPTED_MESSAGE_KIND_KEY}
+                if key not in {"resource_user_context", "delegated_memory_owner", "_answer_reference", _ACCEPTED_MESSAGE_KIND_KEY}
                 and not str(key).startswith(("_web_push_", "_memory_"))
                 and (include_local_error_detail or key != "local_error_detail")
             }
@@ -960,6 +961,8 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
         is_voice_input(metadata),
+        # A single frozen reference cannot describe unrelated queued inputs.
+        metadata.get('answers_message') if isinstance(metadata.get('answers_message'), str) else None,
         # A batch carries one terminal label, just as it carries one input mode.
         source_label(metadata, value.get("platform")),
         # Nor do carried and fresh inputs: the carry line covers exactly what was carried.
@@ -3273,6 +3276,7 @@ def initial_deliveries_for_turn(conn: Connection, turn_id: str) -> list[dict[str
     ]
 
 
+@track_read_op("turn_history")
 def historical_initial_deliveries(conn: Connection, turn: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Recover the exact native-start batch after its current membership was cleared."""
     attempt_id = turn.get("start_attempt_id")

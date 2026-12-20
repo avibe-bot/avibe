@@ -1568,6 +1568,36 @@ class TestTextBlockCitations:
         assert second.startswith("Codex is on Windows.") and second.endswith(f"({self.WINDOWS})")
         assert [row["index"] for row in citations] == [1]
 
+    def test_an_unranged_citation_stays_before_a_trailing_envelope(self):
+        text = 'Visible answer.\n<envelope subject="Ask"/>'
+        registered, bundle = register_text_citations(
+            [("", text, [self.cite(self.WINDOWS, "The Codex app is now on Windows")])],
+            unresolved_label=UNRESOLVED,
+        )
+        body, _ = finalize_citations(registered, bundle)
+        assert "Visible answer." in body
+        assert body.index("<envelope subject=\"Ask\"/>") > body.index("Visible answer.")
+        assert body.index("Visible answer.") < body.index("https://x.com/OpenAI/status/4") < body.index("<envelope subject=\"Ask\"/>")
+
+    @pytest.mark.parametrize("text", ["\n<envelope closes=\"Ask\"/>", "   \n\n<envelope closes=\"Ask\"/>"])
+    def test_an_unranged_citation_on_envelope_only_block_stays_silent(self, text):
+        registered, bundle = register_text_citations(
+            [("", text, [self.cite(self.WINDOWS, "The Codex app is now on Windows")])],
+            unresolved_label=UNRESOLVED,
+        )
+        body, citations = finalize_citations(registered, bundle)
+        assert body == text and citations == []
+
+    def test_an_unranged_citation_after_silent_content_stays_silent(self):
+        text = '<silent>internal</silent>\n<envelope closes="Ask"/>'
+        registered, bundle = register_text_citations(
+            [("", text, [self.cite(self.WINDOWS, "The Codex app is now on Windows")])],
+            unresolved_label=UNRESOLVED,
+            transform=strip_silent_blocks,
+        )
+        body, citations = finalize_citations(registered, bundle)
+        assert body == '<envelope closes="Ask"/>' and citations == []
+
     def test_a_citation_the_display_rules_removed_leaves_no_marker_behind(self):
         """A citation in a silent block or in code cannot be shown, so nothing of it may be."""
         silent = "Visible.<silent>internal note</silent>"

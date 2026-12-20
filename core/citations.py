@@ -35,9 +35,11 @@ import idna
 
 from core.reply_enhancer import (
     MarkdownUnit,
+    _find_envelope_candidate,
     markdown_link_units,
     mask_citation_slots,
     mask_hidden_and_code,
+    mask_markdown_code,
     percent_encode,
     spell_uri,
 )
@@ -1111,10 +1113,33 @@ def register_text_citations(
         # end-of-block citation would otherwise survive past the removed text.
         if not transform(text).strip():
             citations = ()
+        trailing_envelope_anchor: int | None = None
+        trailing_envelope_silent = False
+        if any(citation.end is None for citation in citations or ()):
+            candidate = _find_envelope_candidate(text, mask_markdown_code(text))
+            if candidate is not None:
+                envelope_start, envelope_end, _ = candidate
+                if envelope_end == len(text) or (
+                    envelope_end < len(text) and not text[envelope_end:].strip("\r\n")
+                ):
+                    trailing_envelope_anchor = envelope_start
+                    while (
+                        trailing_envelope_anchor > 0
+                        and text[trailing_envelope_anchor - 1] in "\r\n"
+                    ):
+                        trailing_envelope_anchor -= 1
+                    trailing_envelope_silent = not transform(
+                        text[:trailing_envelope_anchor]
+                    ).strip()
         for citation_index, citation in enumerate(citations or ()):
             ref = f"{nonce}:t{block_index}c{citation_index}"
             sources[ref] = CitationSource(ref_id=ref, title=citation.title or "", url=citation.url)
             end = len(text) if citation.end is None else min(max(citation.end, 0), len(text))
+            if citation.end is None:
+                if trailing_envelope_silent:
+                    continue
+                if trailing_envelope_anchor is not None:
+                    end = trailing_envelope_anchor
             at.setdefault(end, []).append(ref)
         marked = text
         for offset in sorted(at, reverse=True):

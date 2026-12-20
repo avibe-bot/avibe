@@ -33,7 +33,7 @@ from core.message_output import (
 )
 from core.native_dispatch_phase import mark_backend_dispatch_attempted, mark_prewrite_recovery_required
 from core.processing_indicator import STOPPED_REACTION_EMOJI
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import process_reply
 from core.resource_governance import pids_failure_labels
 from core.run_settlement import SETTLED_BY_TURN_ONLY_RESULT
 from core.runtime_activation import RuntimeActivationIdentity, RuntimeActivationRegistry
@@ -4960,7 +4960,10 @@ class ClaudeAgent(BaseAgent):
         receipt = await emit_output(self.controller, context, Reply(emitted_text, output=output))
         if activity is None:
             return
-        if strip_silent_blocks(emitted_text).strip():
+        visible_text = process_reply(
+            emitted_text, include_quick_replies=False, keep_file_links=True,
+        ).visible_text
+        if visible_text.strip():
             self._require_activity_delivery(activity, receipt)
         self._clear_request_activities(request)
         if request is not None:
@@ -5483,7 +5486,10 @@ class ClaudeAgent(BaseAgent):
                 )
             )
         visible_text = str(text or "")
-        if not strip_silent_blocks(visible_text).strip():
+        parsed_visible = process_reply(
+            visible_text, include_quick_replies=False, keep_file_links=True,
+        )
+        if not parsed_visible.visible_text.strip() and parsed_visible.envelope is None:
             # The Turn's content-free end, or detached work's content-free answer.
             await emit_output(
                 self.controller,
@@ -5500,7 +5506,8 @@ class ClaudeAgent(BaseAgent):
             request=request,
             output=output,
         )
-        self._require_activity_delivery(activity, receipt)
+        if parsed_visible.visible_text.strip():
+            self._require_activity_delivery(activity, receipt)
 
     @staticmethod
     def _unsolicited_message_output(
@@ -5652,7 +5659,9 @@ class ClaudeAgent(BaseAgent):
                     )
                     # A silent-only reply settles without a Message, so it has no
                     # receipt; retrying it would block every later record.
-                    if not receipt.delivered and strip_silent_blocks(record.text).strip():
+                    if not receipt.delivered and process_reply(
+                        record.text, include_quick_replies=False, keep_file_links=True,
+                    ).visible_text.strip():
                         raise ActivityOutputDeliveryError(
                             "Claude detached output was not accepted", delivered=False,
                         )

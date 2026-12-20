@@ -1,0 +1,334 @@
+// Shipped 现场 opened four-column board frames (ui/design: board/board-shipped/*).
+// Renders real InboxPage + LiveBoardMount + LivePage + Board / BoardPhone backed by fixtures.api
+// (`GET /api/board` and `GET /api/inbox/envelopes`) with `sessionWhiteboard: true`, opened via
+// real pointer clicks on the summary's foot handle (`[data-live-handle="closed"]`).
+// Light theme only: `live` tokens currently define light values only (plan §12).
+import { LiveBoardMount } from '@/components/board';
+import { InboxPage } from '@/components/workbench/InboxPage';
+import type { BoardBot, BoardPhase, BoardSession, EnvelopeRow } from '@/lib/board';
+
+import { frames, type FrameSpec } from '../../frame';
+import { DESIGN_NOW } from '../../shell/clock';
+import { DesktopScreen } from '../../shell/DesktopScreen';
+import { bot, mainBot, type WorkbenchFixtures } from '../../shell/fixtures';
+import { agentsApi, teamInbox } from '../../shell/teamFixtures';
+import { settingsConfig } from '../settings/fixtures';
+import { vaultApi, vaultFixtures } from '../vault/fixtures';
+import { phoneShell } from '../workbench/fixtures';
+
+const minsAgo = (minutes: number) => new Date(DESIGN_NOW - minutes * 60_000).toISOString();
+
+const zhBots = [
+  mainBot,
+  bot('pm', '产品经理', '需求池整理与优先级', { kind: 'emoji', emoji: '🧭', hue: 42 }),
+  bot('cso', '首席安全官', '依赖与权限的安全审计，每周汇报', { kind: 'emoji', emoji: '🛡️', hue: 200 }),
+];
+
+const enBots = [
+  mainBot,
+  bot('pm', 'Product Manager', 'Backlog and priorities', { kind: 'emoji', emoji: '🧭', hue: 42 }),
+  bot('cso', 'Security Lead', 'Weekly dependency and permission audits', { kind: 'emoji', emoji: '🛡️', hue: 200 }),
+];
+
+const boardBotsZh: BoardBot[] = [
+  { handle: 'pm', name: '产品经理', sentence: '2.4 已发布；在带 2.5 和新手引导' },
+  { handle: 'cso', name: '首席安全官', sentence: '依赖、权限和密钥的收尾' },
+];
+
+const boardBotsEn: BoardBot[] = [
+  { handle: 'pm', name: 'Product Manager', sentence: '2.4 is out; running 2.5 and onboarding' },
+  { handle: 'cso', name: 'Security Lead', sentence: 'Wrapping up dependencies, permissions and keys' },
+];
+
+type T = [zh: string, en: string];
+interface RawSession {
+  id: string;
+  bot: 'pm' | 'cso';
+  state: BoardPhase;
+  title: T;
+  line: T;
+  minutesAgo: number;
+  waits?: T;
+  parent?: T;
+  blocked?: boolean;
+}
+
+const RELEASE: T = ['发布负责人', 'Release lead'];
+
+const BUSY_RAW: RawSession[] = [
+  // pm: 4 go, 10 wait (signing blocked), 9 done
+  { id: 'signing', bot: 'pm', state: 'wait', title: ['安装包签名', 'Release signing'], line: ['签名流程已整条跑通', 'Signing flow ran end to end'], minutesAgo: 24 * 60, parent: RELEASE, blocked: true },
+  { id: 'search', bot: 'pm', state: 'go', title: ['搜索改造', 'Search rework'], line: ['索引重建到一半，还要 20 分钟', 'Index rebuild half-way, 20 min left'], minutesAgo: 0 },
+  { id: 'onboard', bot: 'pm', state: 'go', title: ['新手引导', 'Onboarding'], line: ['三步引导已接上；在补空状态的文案', 'Three steps wired; writing the empty-state copy'], minutesAgo: 5 },
+  { id: 'release', bot: 'pm', state: 'go', title: RELEASE, line: ['2.5 列车：主干比 2.4 多 7 个提交', '2.5 train: main is 7 commits ahead of 2.4'], minutesAgo: 0 },
+  { id: 'designer', bot: 'pm', state: 'go', title: ['设计师', 'Designer'], line: ['在画导出页的两种排法，手机和桌面各一张', 'Drawing two layouts of the export page, phone and desktop'], minutesAgo: 0 },
+  { id: 'sync', bot: 'pm', state: 'wait', title: ['设备同步', 'Device sync'], line: ['改动已推上去', 'Change pushed'], waits: ['审读和 CI', 'review and CI'], minutesAgo: 20 },
+  { id: 'rc', bot: 'pm', state: 'wait', title: ['2.5rc1 安装包', '2.5rc1 installers'], line: ['三个平台都已打包', 'Built for three platforms'], waits: ['发布证明', 'the release proof'], minutesAgo: 60, parent: RELEASE },
+  { id: 'import', bot: 'pm', state: 'wait', title: ['数据导入', 'Data import'], line: ['解析器写完了', 'Parser written'], waits: ['样本文件', 'sample files'], minutesAgo: 120 },
+  { id: 'login', bot: 'pm', state: 'wait', title: ['登录验收', 'Sign-in acceptance'], line: ['走查脚本已备好', 'Walk script ready'], waits: ['上一个改动合入', 'the previous change to merge'], minutesAgo: 120 },
+  { id: 'store', bot: 'pm', state: 'wait', title: ['商店上架', 'Store listing'], line: ['已提交审核', 'Submitted for review'], waits: ['商店审核 · 第 3 天', 'store review · day 3'], minutesAgo: 180 },
+  { id: 'mail', bot: 'pm', state: 'wait', title: ['改名邮件走查', 'Rename email walk'], line: ['三种邮件都已改好', 'All three emails updated'], waits: ['明天 10:00', 'tomorrow 10:00'], minutesAgo: 180 },
+  { id: 'perf', bot: 'pm', state: 'wait', title: ['性能优化', 'Performance'], line: ['首屏快了三成', 'First paint 30% faster'], waits: ['下一个 RC', 'the next RC'], minutesAgo: 240 },
+  { id: 'merge', bot: 'pm', state: 'wait', title: ['合并助手', 'Merge helper'], line: ['今天合了 6 个', 'Merged 6 today'], waits: ['有可合的改动', 'something to merge'], minutesAgo: 240 },
+  { id: 'docs', bot: 'pm', state: 'wait', title: ['帮助文档', 'Help docs'], line: ['导出一节写完了', 'Export section written'], waits: ['截图定稿', 'final screenshots'], minutesAgo: 300 },
+  { id: 'export', bot: 'pm', state: 'done', title: ['导出页重做', 'Export page redo'], line: ['两种格式都已合入', 'Both formats merged'], minutesAgo: 60 },
+  { id: 'trial', bot: 'pm', state: 'done', title: ['提示文案试验', 'Prompt copy trial'], line: ['两种写法各试 30 次', 'Two wordings, 30 runs each'], minutesAgo: 60 },
+  { id: 'reads', bot: 'pm', state: 'done', title: ['三轮审读', 'Three review rounds'], line: ['两位审读各读一遍，问题都关了', 'Two reviewers read it; all findings closed'], minutesAgo: 180, parent: RELEASE },
+  { id: 'teammate', bot: 'pm', state: 'done', title: ['队友的三个改动', 'Teammate’s three changes'], line: ['审过并合入', 'Reviewed and merged'], minutesAgo: 360 },
+  { id: 'history', bot: 'pm', state: 'done', title: ['页面历史打包', 'Page history bundling'], line: ['两个改动都已合入', 'Both changes merged'], minutesAgo: 360 },
+  { id: 'image', bot: 'pm', state: 'done', title: ['图片压缩', 'Image compression'], line: ['体积小了四成', '40% smaller'], minutesAgo: 480 },
+  { id: 'qa', bot: 'pm', state: 'done', title: ['正式包复检', 'Release re-check'], line: ['08:30 复检通过', 'Passed at 08:30'], minutesAgo: 480 },
+  { id: 'drafts', bot: 'pm', state: 'done', title: ['发布草稿', 'Release drafts'], line: ['已合入', 'Merged'], minutesAgo: 540, parent: RELEASE },
+  { id: 'crash', bot: 'pm', state: 'done', title: ['崩溃上报', 'Crash reports'], line: ['两类崩溃已归并', 'Two crash groups merged'], minutesAgo: 720 },
+  // cso: 1 stuck, 1 go, 7 wait (rotate blocked), 4 done
+  { id: 'rotate', bot: 'cso', state: 'wait', title: ['密钥轮换', 'Key rotation'], line: ['第三阶段已备好；今天两个时段都过了，已取消', 'Phase 3 is ready; today’s two slots passed and were cancelled'], minutesAgo: 180, blocked: true },
+  { id: 'drill', bot: 'cso', state: 'stuck', title: ['隔离演练', 'Isolation drill'], line: ['五户隔离演练，连续两次被磁盘门禁拦下', 'Five-tenant drill, stopped twice by the disk gate'], waits: ['门禁规则 · 机器时段', 'gate rule · machine slot'], minutesAgo: 180 },
+  { id: 'verify', bot: 'cso', state: 'go', title: ['上线核验', 'Go-live check'], line: ['新版本昨晚已上线；在核对后续合入的改动，准备下周的走查', 'New version went live last night; checking later merges, preparing next week’s walk'], minutesAgo: 40 },
+  { id: 'runner', bot: 'cso', state: 'wait', title: ['构建机暴露面调查', 'Build runner exposure'], line: ['每日空跑已放行', 'Daily dry run cleared'], waits: ['定时采样', 'scheduled sampling'], minutesAgo: 26 },
+  { id: 'cert', bot: 'cso', state: 'wait', title: ['证书核验', 'Certificate check'], line: ['上线前汇报', 'Report before go-live'], waits: ['周三上午', 'Wednesday morning'], minutesAgo: 26 },
+  { id: 'monitor', bot: 'cso', state: 'wait', title: ['本机资源监控', 'Local resource monitor'], line: ['清出约 2 GB', 'Freed about 2 GB'], waits: ['资源告警', 'resource alerts'], minutesAgo: 120 },
+  { id: 'ci', bot: 'cso', state: 'wait', title: ['CI 权限收紧', 'CI permissions'], line: ['改动已备好', 'Change ready'], waits: ['周一 09:00', 'Monday 09:00'], minutesAgo: 180 },
+  { id: 'deps', bot: 'cso', state: 'wait', title: ['依赖升级', 'Dependency upgrade'], line: ['两个高危已有临时规避', 'Two high findings worked around'], waits: ['上游修复版 · 已等 2 天', 'the upstream fix · 2 days'], minutesAgo: 180 },
+  { id: 'fleet', bot: 'cso', state: 'wait', title: ['代理机队', 'Proxy fleet'], line: ['日检 46/46 通过', 'Daily check 46/46'], waits: ['每日核验', 'the daily check'], minutesAgo: 300 },
+  { id: 'disk', bot: 'cso', state: 'done', title: ['磁盘巡检', 'Disk patrol'], line: ['外置盘腾出 170 GB', 'Freed 170 GB on the external drive'], minutesAgo: 180 },
+  { id: 'gate', bot: 'cso', state: 'done', title: ['部署门禁', 'Deploy gate'], line: ['只读检查通过，81 项测试', 'Read-only checks pass, 81 tests'], minutesAgo: 240 },
+  { id: 'route', bot: 'cso', state: 'done', title: ['路由规则', 'Routing rules'], line: ['每天 04:00 断网：规则更新改成每周一次', 'Daily 04:00 outage: rule updates now weekly'], minutesAgo: 360 },
+  { id: 'secread', bot: 'cso', state: 'done', title: ['安全审读', 'Security review'], line: ['1 个高危，作者已修', '1 high finding, fixed by the author'], minutesAgo: 480 },
+];
+
+function buildSessions(lang: 'zh' | 'en', quiet = false): BoardSession[] {
+  const pick = (text: T) => text[lang === 'en' ? 1 : 0];
+  const quietWorking = new Set(['signing', 'rotate', 'drill']);
+  return BUSY_RAW.map((row) => {
+    const backToWork = quiet && quietWorking.has(row.id);
+    return {
+      session_id: row.id,
+      title: pick(row.title),
+      lane_bot_handle: row.bot,
+      dispatched_by_title: row.parent ? pick(row.parent) : null,
+      state: backToWork ? 'go' : row.state,
+      state_source: 'digest',
+      state_at: minsAgo(row.minutesAgo),
+      line: pick(row.line),
+      waits_on: backToWork ? null : row.waits ? pick(row.waits) : null,
+      blocked: backToWork ? false : row.blocked === true,
+    };
+  });
+}
+
+function askRow(
+  message_id: string,
+  lane_bot_handle: string,
+  subject: string,
+  minutesAgo: number,
+  extra: Partial<EnvelopeRow> = {},
+): EnvelopeRow {
+  return {
+    message_id,
+    session_id: extra.session_id ?? `ses_${message_id}`,
+    session_title: null,
+    lane_bot_handle,
+    bot_handle: extra.session_title ? null : lane_bot_handle,
+    dispatched_by_session_id: null,
+    dispatched_by_title: null,
+    subject,
+    expects: 'reply',
+    when: 'whenever',
+    created_at: minsAgo(minutesAgo),
+    answered_at: null,
+    buttons: [],
+    chosen: null,
+    ...extra,
+  };
+}
+
+const BUSY_ASKS_ZH: EnvelopeRow[] = [
+  // pm: 9 reply + 1 read + 1 answered
+  askRow('signing', 'pm', '安装包签名的密码改为保护档', 24 * 60, { session_id: 'signing', when: 'blocked', session_title: '安装包签名' }),
+  askRow('weekly', 'pm', '每周用量报告上不上 2.5', 180, { when: 'today' }),
+  askRow('notes', 'pm', '2.4 的更新公告写哪几项', 24 * 60),
+  askRow('reindex', 'pm', '设置里加「单个项目手动重建索引」吗', 25 * 60, { buttons: ['做', '不做'] }),
+  askRow('rounds', 'pm', '文案和界面审读也加到两轮吗', 60, { buttons: ['留在一轮', '一起提到两轮'] }),
+  askRow('shots', 'pm', '商店页的截图用哪一组', 180, { session_id: 'store', session_title: '商店上架', buttons: ['浅色', '深色'] }),
+  askRow('backup', 'pm', '把签名文件另存一份离线备份', 24 * 60, { session_id: 'signing', session_title: '安装包签名', buttons: ['做完了'] }),
+  askRow('extkey', 'pm', '把扩展的备用密钥存进密码管理器', 25 * 60, { buttons: ['做完了'] }),
+  askRow('reset', 'pm', '另一台电脑上做一次 Passkey 重置', 72 * 60, { buttons: ['做完了'] }),
+  askRow('built', 'pm', '2.5rc1 三个平台都已打包，升级测试通过', 20, { session_id: 'rc', expects: 'read', session_title: '2.5rc1 安装包' }),
+  askRow('relnotes', 'pm', '2.5rc1 的发布说明这样发可以吗', 26 * 60, { session_id: 'release', when: 'today', session_title: '发布负责人', answered_at: minsAgo(14 * 60) }),
+  // cso: 6 reply + 2 read
+  askRow('rotate', 'cso', '密钥第三阶段轮换：给一个时段', 180, { session_id: 'rotate', when: 'blocked', session_title: '密钥轮换' }),
+  askRow('token', 'cso', '删掉那枚「旧部署」令牌', 24 * 60, { when: 'today', buttons: ['我已删', '先留着'] }),
+  askRow('wrapup', 'cso', '权限收尾：这次做哪几步', 48 * 60),
+  askRow('panel', 'cso', '代理机上的旧面板删不删', 300, { session_id: 'fleet', session_title: '代理机队', buttons: ['删除', '保留'] }),
+  askRow('storekey', 'cso', '给商店签名密钥换新', 24 * 60, { buttons: ['现在换', '过审后再换'] }),
+  askRow('update', 'cso', '挑个时间装系统更新（约 15 GB，要重启）', 180, { session_id: 'disk', session_title: '磁盘巡检' }),
+  askRow('freed', 'cso', '外置盘腾出 170 GB', 180, { session_id: 'disk', expects: 'read', session_title: '磁盘巡检' }),
+  askRow('outage', 'cso', '每天 04:00 断网的原因找到了：规则更新，已改成每周一次', 360, { session_id: 'route', expects: 'read', session_title: '路由规则' }),
+];
+
+const BUSY_ASKS_EN: EnvelopeRow[] = [
+  askRow('signing', 'pm', 'Move the signing password to Protected', 24 * 60, { session_id: 'signing', when: 'blocked', session_title: 'Release signing' }),
+  askRow('weekly', 'pm', 'Weekly usage report: in 2.5 or not', 180, { when: 'today' }),
+  askRow('notes', 'pm', 'What the 2.4 announcement lists', 24 * 60),
+  askRow('reindex', 'pm', 'Add “rebuild one project’s index” to Settings?', 25 * 60, { buttons: ['Do it', 'Skip'] }),
+  askRow('rounds', 'pm', 'Two review rounds for copy and interface too?', 60, { buttons: ['Keep one', 'Two for all'] }),
+  askRow('shots', 'pm', 'Which screenshots for the store page', 180, { session_id: 'store', session_title: 'Store listing', buttons: ['Light', 'Dark'] }),
+  askRow('backup', 'pm', 'Keep an offline copy of the signing file', 24 * 60, { session_id: 'signing', session_title: 'Release signing', buttons: ['Done'] }),
+  askRow('extkey', 'pm', 'Store the extension’s standby key in the password manager', 25 * 60, { buttons: ['Done'] }),
+  askRow('reset', 'pm', 'Reset the Passkey on the other computer', 72 * 60, { buttons: ['Done'] }),
+  askRow('built', 'pm', '2.5rc1 is built for three platforms; the upgrade test passed', 20, { session_id: 'rc', expects: 'read', session_title: '2.5rc1 installers' }),
+  askRow('relnotes', 'pm', 'Are the 2.5rc1 release notes fine to publish?', 26 * 60, { session_id: 'release', when: 'today', session_title: 'Release lead', answered_at: minsAgo(14 * 60) }),
+  askRow('rotate', 'cso', 'Key rotation, phase 3: name a slot', 180, { session_id: 'rotate', when: 'blocked', session_title: 'Key rotation' }),
+  askRow('token', 'cso', 'Delete the “old deploy” token', 24 * 60, { when: 'today', buttons: ['Deleted', 'Keep it'] }),
+  askRow('wrapup', 'cso', 'Permissions wrap-up: which steps this time', 48 * 60),
+  askRow('panel', 'cso', 'Remove the old panel on the proxy host?', 300, { session_id: 'fleet', session_title: 'Proxy fleet', buttons: ['Remove', 'Keep'] }),
+  askRow('storekey', 'cso', 'Renew the store signing key', 24 * 60, { buttons: ['Now', 'After review'] }),
+  askRow('update', 'cso', 'Pick a time for the system update (15 GB, needs a restart)', 180, { session_id: 'disk', session_title: 'Disk patrol' }),
+  askRow('freed', 'cso', 'Freed 170 GB on the external drive', 180, { session_id: 'disk', expects: 'read', session_title: 'Disk patrol' }),
+  askRow('outage', 'cso', 'Found the daily 04:00 outage: rule updates, now weekly', 360, { session_id: 'route', expects: 'read', session_title: 'Routing rules' }),
+];
+
+function makeFixtures(lang: 'zh' | 'en', quiet = false): WorkbenchFixtures {
+  const bots = lang === 'en' ? boardBotsEn : boardBotsZh;
+  const roster = lang === 'en' ? enBots : zhBots;
+  const sessions = buildSessions(lang, quiet);
+  const rows = quiet ? [] : lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH;
+  const api: Record<string, unknown> = {
+    ...agentsApi,
+    ...vaultApi({ grants: [], requests: [] }),
+    '/api/devices/requests/pending': { requests: [], current_device_id: null },
+    '/api/config': { ...settingsConfig, language: lang },
+    '/api/session': { remote: true, authenticated: true, email: 'owner@example.com', session_whiteboard: true },
+    '/api/board': { enabled: true, bots, sessions },
+    '/api/inbox/envelopes': { enabled: true, rows, truncated: false },
+  };
+  return vaultFixtures(api, {
+    sessionWhiteboard: true,
+    bots: roster,
+    botStatus: { ses_pm: 'running' },
+    inboxSessions: teamInbox,
+    unreadBySession: { ses_main: 1, ses_cso: 2, ses_demo_cache: 3 },
+  });
+}
+
+const desktopInbox = () => <DesktopScreen page={<InboxPage onOpenSearch={() => {}} />} />;
+const PhoneInbox = phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />);
+const phoneInbox = () => <PhoneInbox />;
+const desktopStandaloneOpen = () => (
+  <div className="page-glow-console h-full overflow-hidden px-10 py-8 text-foreground">
+    <LiveBoardMount open onOpenChange={() => {}} phone={false} still />
+  </div>
+);
+
+const base = {
+  themes: ['light'] as ('light' | 'dark')[],
+  route: '/inbox',
+  status: 'shipped' as const,
+  reducedMotion: true,
+};
+const D = { ...base, width: 1440, height: 1000 };
+const P = { ...base, width: 390, height: 844 };
+
+const designFrames: FrameSpec[] = frames([
+  {
+    ...D,
+    name: 'desktop',
+    title: '现场（实装）· 桌面 · 忙的一天 · 展开后的四列看板：浮着的一条列头玻璃、泳道玻璃、停着等你的会话在「等待中」最前（黄点、实卡、找你），退后两列每条泳道最多 5 张',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    name: 'desktop-quiet',
+    title: '现场（实装）· 桌面 · 没有事找你 · 展开后的四列看板：卡住为 0 灰显，泳道无「N 件找你」',
+    fixtures: makeFixtures('zh', true),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...base,
+    width: 840,
+    height: 900,
+    name: 'desktop-narrow',
+    title: '现场（实装）· 窄桌面（840 px 含侧栏）· 容器宽小于 880 px 时切为条带加单列（列宽上限 448 px），侧栏保留，不挤扁四列',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    name: 'desktop-en',
+    title: '现场（实装）· 桌面 · 英文 · 展开后的四列看板',
+    fixtures: makeFixtures('en', false),
+    render: desktopStandaloneOpen,
+  },
+  {
+    ...P,
+    name: 'phone',
+    title: '现场（实装）· 手机 · 忙的一天 · 全屏覆盖顶栏与底栏，顶上一条四列计数与点阵，默认落在第一列有卡的「卡住」，右边露出「推进中」',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    name: 'phone-wait',
+    title: '现场（实装）· 手机 · 切到「等待中」：停着等你的黄点实卡在最前，其余两行卡写等谁，右边露出「今天完成」',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-count="wait"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    name: 'phone-quiet',
+    title: '现场（实装）· 手机 · 没有事找你 · 卡住为 0，自动落在第一列有卡的「推进中」',
+    fixtures: makeFixtures('zh', true),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P,
+    name: 'phone-en',
+    title: '现场（实装）· 手机 · 英文 · 四列全屏看板',
+    fixtures: makeFixtures('en', false),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D,
+    name: 'desktop-closed',
+    title: '现场（实装）· 桌面 · 展开后再点底部「收起」收回摘要，无残余内联样式',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-handle="open"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P,
+    name: 'phone-closed',
+    title: '现场（实装）· 手机 · 展开后再点底部「收起」收回摘要，恢复收件箱顶栏与底栏',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-handle="open"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D,
+    name: 'desktop-open-press',
+    title: '现场（实装）· 桌面 · 展开态下按住底部「收起」玻璃胶囊准备收回',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    press: '[data-live-handle="open"]',
+    render: desktopInbox,
+  },
+  {
+    ...P,
+    name: 'phone-open-press',
+    title: '现场（实装）· 手机 · 展开态下按住底部「收起」玻璃胶囊准备上推收回',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    press: '[data-live-handle="open"]',
+    render: phoneInbox,
+  },
+]);
+
+export default designFrames;

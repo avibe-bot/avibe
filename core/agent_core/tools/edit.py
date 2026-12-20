@@ -16,6 +16,7 @@ import json
 import os
 from typing import Any, Mapping
 
+from core.read_attribution import track_read_op
 from core.agent_core.tools.shell import SHELL_ADVICE
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
@@ -182,6 +183,7 @@ def _line_count(text: str) -> int:
     return text.count("\n") + text.count("\r") - text.count("\r\n") + 1
 
 
+@track_read_op("tool_edit_io")
 def _plan_edits(
     absolute: str, edits: list[Edit], path: str
 ) -> tuple[int, bytes, str, str, FileIdentity, tuple[int, ...], tuple[tuple[int, int], ...]]:

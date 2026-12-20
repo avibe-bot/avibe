@@ -2406,15 +2406,18 @@ class ConsolidatedMessageDispatcher:
         kind = canonical_type if canonical_type in _PRESENTED_TYPES else "assistant"
         log_kind = kind in {"system", "assistant", "toolcall"}
         narration = None
-        if kind == "assistant" and level != "process" and not background and target_context.platform == "avibe":
-            # The bubble is the agent's words like a reply, so it gets the same
-            # button parse, and only the remaining body decides if it is one.
+        can_copy = kind == "assistant" and level != "process" and not background and target_context.platform == "avibe"
+        if can_copy or (canonical_type == "assistant" and "<envelope" in (raw_text or "")):
+            # Parse once, even if the log is the only copy. Only a Web bubble
+            # interprets buttons; the envelope belongs to whichever row lands.
             narration = process_reply(
                 raw_text,
-                include_quick_replies=getattr(self.controller.config, "reply_enhancements", True),
-                allow_unseparated_quick_replies=self._supports_quick_replies(target_context),
+                include_quick_replies=can_copy and getattr(self.controller.config, "reply_enhancements", True),
+                allow_unseparated_quick_replies=can_copy and self._supports_quick_replies(target_context),
                 keep_file_links=True,
             )
+            if narration.envelope:
+                text = narration.visible_text
         presentation = PresentationInput(
             message_type=kind,
             row_type=communication_type,
@@ -2423,7 +2426,7 @@ class ConsolidatedMessageDispatcher:
             background=background,
             body=text or "",
             log_chunk=strip_file_links(materialize_citations(text, citations) or "").strip() if log_kind else "",
-            narration_body=narration.text if narration is not None else None,
+            narration_body=narration.text if can_copy else None,
             metadata=output_semantics.metadata,
             tools_deliverable=self._supports_toolcall_delivery(target_context) if kind == "toolcall" else True,
             log_editable=self._supports_message_editing(im_client, context) if log_kind else True,
@@ -3312,11 +3315,11 @@ class ConsolidatedMessageDispatcher:
             output_semantics=output_semantics,
             background=bool((context.platform_specific or {}).get("suppress_delivery")),
         )
-        # Nothing to show (``level="silent"``, or a body that is empty once silent
-        # directives are stripped) is a fact of the output, not a decision: no policy
-        # is asked, nothing is recorded or delivered, and only its lifecycle runs. The
-        # message already settled the dot above (for a terminal result), so release
-        # the SSE waiter and return BEFORE any delivery, persistence, or streaming.
+        if narration and narration.envelope:
+            enhanced = narration
+            text = narration.visible_text
+        # Content-free replies run only their lifecycle, except for a structured
+        # envelope, which must land without a visible receipt or publication.
         if presentation.content_free:
             async with self._terminal_emit(
                 context,
@@ -3342,6 +3345,19 @@ class ConsolidatedMessageDispatcher:
                         "Activity output batch recovery is incomplete",
                         delivered=False,
                     )
+                if enhanced and enhanced.envelope:
+                    if self._is_current_runtime_turn(context) or (
+                        visible_output_type and output_semantics.detached
+                    ):
+                        await persist_agent_message(
+                            context, communication_type, "", envelope=enhanced.envelope,
+                            existing_row_id=output_semantics.persisted_row_id,
+                        )
+                    else:
+                        logger.info(
+                            "Dropping stale silent envelope for superseded runtime turn in %s",
+                            self._get_session_key(context),
+                        )
                 # This row is the IM turn's ONLY terminal boundary — an IM turn has
                 # no durable execution owner, and ``list_turn_groups`` /
                 # ``_latest_source_message_anchor`` both close a turn on it. So a
@@ -3648,6 +3664,7 @@ class ConsolidatedMessageDispatcher:
                                 )
                             ]
                             or None,
+                            envelope=background_enhanced.envelope,
                             result_footer=result_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -3661,6 +3678,7 @@ class ConsolidatedMessageDispatcher:
                             target_context,
                             communication_type,
                             recorded_text,
+                            envelope=enhanced.envelope if enhanced else None,
                             result_footer=result_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -3674,6 +3692,7 @@ class ConsolidatedMessageDispatcher:
                         target_context,
                         canonical_type,
                         recorded_text,
+                        envelope=enhanced.envelope if enhanced else None,
                         metadata=output_metadata,
                         native_message_id=native_output_id,
                         citations=citations,
@@ -4099,6 +4118,7 @@ class ConsolidatedMessageDispatcher:
                                 for b in _written_buttons(avibe_enhanced.buttons, citations)
                             ]
                             or None,
+                            envelope=avibe_enhanced.envelope,
                             result_footer=folded_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -4112,6 +4132,7 @@ class ConsolidatedMessageDispatcher:
                             target_context,
                             communication_type,
                             persisted_result_text,
+                            envelope=enhanced.envelope if enhanced else None,
                             result_footer=folded_footer,
                             metadata=output_metadata,
                             native_message_id=native_output_id,
@@ -4354,6 +4375,7 @@ class ConsolidatedMessageDispatcher:
                 target_context,
                 "interim",
                 narration.text,
+                envelope=narration.envelope,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
                 presentation=decision,
@@ -4366,6 +4388,7 @@ class ConsolidatedMessageDispatcher:
             target_context,
             canonical_type,
             persist_text,
+            envelope=enhanced.envelope if enhanced and not interim_row else None,
             citations=citations,
             metadata={**(output_metadata or {}), **({TRANSCRIPT_COPY_KEY: "interim"} if interim_row else {})} or None,
             existing_row_id=existing_row_id,

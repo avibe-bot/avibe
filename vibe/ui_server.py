@@ -11018,6 +11018,20 @@ def instance_address_change():
     return _instance_address_response(body, status)
 
 
+def _session_whiteboard(context) -> bool:
+    from storage import session_digest
+
+    if not context.has_role('member'):
+        return False
+    try:
+        with _projects_engine().connect() as conn:
+            return session_digest.enabled(conn)
+    except Exception:
+        # Bootstrap also runs before the instance database is available.
+        logger.debug('Session whiteboard unavailable during bootstrap', exc_info=True)
+        return False
+
+
 @app.route("/api/session", methods=["GET"])
 def api_session():
     from vibe import remote_access
@@ -11040,6 +11054,7 @@ def api_session():
                 "remote": False,
                 "instance_kind": instance_kind,
                 "instance_role": "owner",
+                "session_whiteboard": _session_whiteboard(context),
                 "capabilities": context.capability_projection(),
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
@@ -11103,6 +11118,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "session_whiteboard": _session_whiteboard(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
                         "instance_id": config.remote_access.vibe_cloud.instance_id,
@@ -14467,6 +14483,13 @@ async def sessions_messages_create(session_id: str):
         # This is an action, not a caller-supplied replacement prompt. Do not
         # accept attachments, identities, or quick-reply metadata alongside it.
         payload = {"text": "continue"}
+    # Answer attribution is a server fact, never a caller hint, even for a plain send.
+    incoming_metadata = payload.get('metadata') or {}
+    if not isinstance(incoming_metadata, dict):
+        return _coded_error_response('invalid_answer', 'invalid_answer', 400)
+    incoming_metadata.pop('answers_message', None)
+    incoming_metadata.pop('_answer_reference', None)
+    payload['metadata'] = incoming_metadata
     try:
         answer = message_answers.parse(payload)
     except (ValueError, TypeError, AttributeError):
@@ -14639,7 +14662,10 @@ async def sessions_messages_create(session_id: str):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, current_session, user_context)
             if answer is not None:
-                refused = message_answers.prepare(conn, session_id, web_push_user_key, answer)
+                refused = message_answers.prepare(
+                    conn, session_id, web_push_user_key, answer, context=authorization, metadata=incoming_metadata,
+                    resolved_files=len(attachment_specs),
+                )
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.
                     reserved_answer = None
@@ -16062,6 +16088,70 @@ async def inbox_questions_get(starlette_request: FastAPIRequest):
         return response
 
     return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get('/api/inbox/envelopes', include_in_schema=False)
+async def inbox_envelopes_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage.envelopes import open_rows
+
+        context = getattr(g, 'authorization_context', None)
+        if context is None or not context.has_role('member'):
+            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
+        response = jsonify(await _session_db(lambda: _projects_engine().connect(), open_rows, context))
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+async def _change_envelope(starlette_request, message_id, *, reopen):
+    async def handler():
+        from core.services import sessions as workbench_sessions_service
+        from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
+        from storage.configured_assistants import configured_id
+        from storage.envelopes import change
+
+        context = getattr(g, 'authorization_context', None)
+        if context is None or not context.has_role('member'):
+            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
+
+        def apply():
+            _, _, user_context = _remote_resource_access_context()
+
+            def check_target(conn, sid):
+                session = workbench_sessions_service.get_session(
+                    conn, sid, authorization_context=context, bot_conversation=True,
+                )
+                # Dismiss and undo use the pinned resource, not a runnable backend
+                # or a default Agent that would only be selected for a new Turn.
+                if session.get('agent_id') or session.get('agent_name'):
+                    ensure_session_agent_access(conn, session, user_context=user_context, bot_conversation=True)
+                elif configured_id(session.get('agent_backend')):
+                    ensure_agent_selection_access(conn, agent_id=session['agent_backend'], user_context=user_context)
+
+            with _projects_engine().begin() as conn:
+                return change(conn, context, message_id, reopen=reopen, check_target=check_target)
+
+        try:
+            result = await asyncio.to_thread(apply)
+        except (LookupError, PermissionError):
+            result = 'not_found'
+        if result == 'ok':
+            return jsonify({'ok': True})
+        return jsonify({'error': {'code': result}}), 409 if result == 'author_closed' else 404
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post('/api/inbox/envelopes/{message_id}/dismiss', include_in_schema=False)
+async def inbox_envelope_dismiss(starlette_request: FastAPIRequest, message_id: str):
+    return await _change_envelope(starlette_request, message_id, reopen=False)
+
+
+@app.post('/api/inbox/envelopes/{message_id}/reopen', include_in_schema=False)
+async def inbox_envelope_reopen(starlette_request: FastAPIRequest, message_id: str):
+    return await _change_envelope(starlette_request, message_id, reopen=True)
 
 
 @app.route("/api/inbox", methods=["GET"])

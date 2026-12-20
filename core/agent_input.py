@@ -73,6 +73,32 @@ def format_harness_time(current: datetime) -> str:
 HARNESS_MARKER = "[Harness:"
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
+ANSWER_INPUT_LINE = '[Answers: your message of {time}: "{first_line}"]'
+
+
+def answer_reference(created_at: str, text: str) -> dict[str, str]:
+    """Freeze only the visible first line and local wall time at admission."""
+    stamp = datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone().strftime('%H:%M')
+    first = ''
+    for line in text.splitlines():
+        cleaned = ''.join(c for c in line if unicodedata.category(c) not in ('Cc', 'Cf')).strip()
+        if cleaned:
+            first = cleaned[:80]
+            break
+    return {'time': stamp, 'first_line': first.translate(str.maketrans({'"': "'", '[': '(', ']': ')', '\\': '/'}))}
+
+
+def input_answer(metadata: Any) -> Mapping[str, str] | None:
+    if not isinstance(metadata, Mapping) or not metadata.get('answers_message'):
+        return None
+    ref = metadata.get('_answer_reference')
+    if (isinstance(ref, Mapping) and isinstance(ref.get('time'), str) and re.fullmatch(r'\d\d:\d\d', ref['time'])
+            and isinstance(ref.get('first_line'), str) and len(ref['first_line']) <= 80
+            and not any(unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or c in '[]"' for c in ref['first_line'])):
+        return ref
+    return None
+
+
 #: A Bot's permanent Session id, ``ses_<handle>`` (``core.bots.BOT_HANDLE_PATTERN``).
 _BOT_SESSION = re.compile(r"ses_([a-z][a-z0-9-]{1,23})")
 
@@ -318,6 +344,7 @@ class AgentInputMetadata:
     source: str | None = None
     workbench_owner: bool = False
     im_origin: Mapping[str, Any] | None = None
+    answer: Mapping[str, str] | None = None
 
     def render(self, text: str, config: Any, *, now: datetime | None = None) -> str:
         lines: list[str] = [self.handoff.rstrip() + "\n"] if self.handoff and self.handoff.strip() else []
@@ -339,6 +366,8 @@ class AgentInputMetadata:
             name = sanitize_identity(self.user_name) if self.user_name and self.user_name.strip() else ""
             lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
         # How to read the words, so no display switch hides it.
+        if self.answer:
+            lines.append(ANSWER_INPUT_LINE.format(time=self.answer['time'], first_line=self.answer['first_line']))
         if self.voice:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:

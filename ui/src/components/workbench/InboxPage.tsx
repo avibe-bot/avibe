@@ -15,6 +15,7 @@ import type { InboxSession } from '../../context/ApiContext';
 import type { Bot } from '../../lib/bots';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxCard } from './InboxCard';
+import { LiveBoardMount } from '../board/LivePage';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
@@ -248,7 +249,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const { roster } = useBotRoster();
   const {
     capabilities,
+    sessionWhiteboard,
   } = useInstanceAuthorization();
+  const [boardOpen, setBoardOpen] = useState(false);
+  const activeBoardOpen = Boolean(sessionWhiteboard && boardOpen);
   const {
     inboxSessions,
     unreadBySession,
@@ -491,48 +495,8 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const showEmpty =
     !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 
-  return (
-    <div ref={listRef} className="mx-auto flex w-full max-w-4xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2">
-      {/* Header. A phone's tab page has none: the brand header and the tab bar say
-          where you are, and Refresh rides at the end of the toolbar below. */}
-      <div className="hidden flex-wrap items-center gap-4 md:flex">
-        <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-mint/30 bg-mint/[0.08] text-mint-ink shadow-decor-md-mint">
-          <Inbox className="size-5" />
-        </div>
-        {/* No eyebrow: it only repeated the title. */}
-        <div className="flex flex-1 flex-col">
-          <h1 className="text-2xl font-bold text-foreground">{t('workbench.inbox.title')}</h1>
-          {/* Counts that are not known yet are not zero. */}
-          {showSkeleton ? (
-            <span className="flex h-[1lh] items-center text-[13px]">
-              <Skeleton className="h-2 w-28" />
-            </span>
-          ) : showFailed ? (
-            <span className="h-[1lh] text-[13px]" />
-          ) : (
-            <p className="text-[13px] text-muted">
-              {t('workbench.inbox.headerCount', { unread: unreadSessions, total: inboxSessions.length })}
-            </p>
-          )}
-        </div>
-        <div className="flex w-full justify-end sm:w-auto">
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            className={clsx(
-              'flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-medium transition',
-              refreshing
-                ? 'cursor-wait border-edge text-muted bg-field hover:bg-field-hover'
-                : 'border-edge text-foreground bg-field hover:bg-field-hover',
-            )}
-          >
-            <RefreshCw className={clsx('size-3.5', refreshing && 'animate-spin')} />
-            {t('workbench.inbox.refresh')}
-          </button>
-        </div>
-      </div>
-
+  const inboxBody = (
+    <>
       {/* Mobile search entry: the search bar a phone app keeps at the top of a list
           (iOS, WeChat, Telegram, Lark) -- a 36px rounded field one shade off the page,
           no border or shadow, that opens the full-screen search page (ui/design:
@@ -677,6 +641,87 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             </button>
           )}
         </FlipList>
+      )}
+    </>
+  );
+
+  return (
+    <div
+      ref={listRef}
+      data-live-inbox={sessionWhiteboard ? '' : undefined}
+      className={clsx(
+        'mx-auto flex w-full flex-col gap-4 sm:gap-6',
+        !sessionWhiteboard && 'max-w-4xl pb-2 md:pt-2',
+        sessionWhiteboard && (activeBoardOpen ? 'h-full' : 'pb-2 md:pt-2'),
+      )}
+    >
+      {/* Header. A phone's tab page has none: the brand header and the tab bar say
+          where you are, and Refresh rides at the end of the toolbar below. */}
+      <div
+        data-live-inbox-header={sessionWhiteboard ? '' : undefined}
+        data-live-inbox-chrome={sessionWhiteboard ? '' : undefined}
+        className={clsx(
+          'hidden flex-wrap items-center gap-4',
+          sessionWhiteboard && 'mx-auto w-full max-w-4xl',
+          !activeBoardOpen && 'md:flex',
+        )}
+      >
+        <div className="flex size-12 shrink-0 items-center justify-center rounded-2xl border border-mint/30 bg-mint/[0.08] text-mint-ink shadow-decor-md-mint">
+          <Inbox className="size-5" />
+        </div>
+        {/* No eyebrow: it only repeated the title. */}
+        <div className="flex flex-1 flex-col">
+          <h1 className="text-2xl font-bold text-foreground">{t('workbench.inbox.title')}</h1>
+          {/* Counts that are not known yet are not zero. */}
+          {showSkeleton ? (
+            <span className="flex h-[1lh] items-center text-[13px]">
+              <Skeleton className="h-2 w-28" />
+            </span>
+          ) : showFailed ? (
+            <span className="h-[1lh] text-[13px]" />
+          ) : (
+            <p className="text-[13px] text-muted">
+              {t('workbench.inbox.headerCount', { unread: unreadSessions, total: inboxSessions.length })}
+            </p>
+          )}
+        </div>
+        <div className="flex w-full justify-end sm:w-auto">
+          <button
+            type="button"
+            onClick={onRefresh}
+            disabled={loading}
+            className={clsx(
+              'flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-[12px] font-medium transition',
+              refreshing
+                ? 'cursor-wait border-edge text-muted bg-field hover:bg-field-hover'
+                : 'border-edge text-foreground bg-field hover:bg-field-hover',
+            )}
+          >
+            <RefreshCw className={clsx('size-3.5', refreshing && 'animate-spin')} />
+            {t('workbench.inbox.refresh')}
+          </button>
+        </div>
+      </div>
+
+      {/* 现场 summary and expandable four-column board (behind session-whiteboard, default off):
+          closed summary sits first under the desktop header and above mobile search; opened,
+          takes over the desktop page (sidebar stays) or covers the full phone screen. */}
+      <LiveBoardMount open={activeBoardOpen} onOpenChange={setBoardOpen} />
+
+      {sessionWhiteboard ? (
+        <div
+          data-live-inbox-chrome=""
+          aria-hidden={activeBoardOpen || undefined}
+          inert={activeBoardOpen || undefined}
+          className={clsx(
+            'mx-auto flex w-full max-w-4xl flex-col gap-4 sm:gap-6',
+            activeBoardOpen && 'md:hidden',
+          )}
+        >
+          {inboxBody}
+        </div>
+      ) : (
+        inboxBody
       )}
     </div>
   );

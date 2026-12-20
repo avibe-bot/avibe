@@ -266,6 +266,10 @@ def test_a_mixed_turn_sends_one_receipt_without_reply_or_title(harness, scenario
             _steer_turn(conn, turn, [person])
     if person_first:
         _accept(h, *runs, finish=False, into_turn=turn)
+    from storage.session_delegations import turn_took_person_input
+
+    with h.engine.connect() as conn:
+        assert turn_took_person_input(conn, turn)
     if scenario == "two-dispatches":
         _turn_reply(h, turn, "the earlier reply")
     _turn_reply(h, turn, reply)
@@ -1415,6 +1419,56 @@ def test_live_return_seeks_skip_terminal_sender_history(harness):
         conn.execute(update(agent_runs).where(agent_runs.c.id == "live").values(source_actor="sesC"))
         conn.execute(update(agent_runs).where(agent_runs.c.id == "cb").values(source_kind="scheduler"))
         assert result() == [False, False]
+
+
+def test_hot_turn_seeks_bound_literal_and_missing_indexes(harness, monkeypatch):
+    from storage import agent_transcript as transcript, session_delegations as delegation
+    from storage.models import agent_events, message_deliveries
+
+    turn = _accept(harness, _send(harness))
+    with harness.engine.connect() as conn:
+        # Rollback-only fixture. Historical Delivery FKs are deferred; no
+        # production teardown or migration needed to exercise the query plans.
+        template = dict(conn.execute(select(message_deliveries).where(
+            message_deliveries.c.turn_id == turn)).mappings().one())
+        conn.execute(message_deliveries.insert(), [
+            {**template, "id": f"delivery{i}", "turn_id": f"turn{i}", "dedupe_key": None,
+             "message_id": f"message{i}"} for i in range(512)
+        ])
+        conn.execute(messages.insert(), [dict(
+            id=f"message{i}", session_id="sesB", platform="avibe", author="harness", type="harness", source="harness",
+            content_text="history", content_json="{}", metadata_json="{}", created_at=NOW, updated_at=NOW,
+        ) for i in range(512)])
+        conn.execute(agent_events.insert(), [dict(
+            id=f"event{i}", session_id="sesB", platform="avibe", turn_id=f"turn{i}" if i < 512 else turn,
+            sequence=i, context_seq=1024-i, event_type="tool_result", visibility="context",
+            content_json=json.dumps({"details": {"recovered": i != 513, "watch_id": None if i == 514 else f"w{i}"}}),
+            metadata_json="{}", created_at=NOW, updated_at=NOW,
+        ) for i in range(516)])
+        cases = [
+            (_person_input_query(turn), "message_deliveries", "ix_message_deliveries_turn"),
+            (transcript._recovered_watch_query("sesB", turn), "agent_events", "ix_agent_events_turn_sequence_id"),
+        ]
+        for analyzed in (False, True):
+            if analyzed:
+                conn.exec_driver_sql("ANALYZE")
+            for stmt, table, index in cases:
+                for literal in (False, True):
+                    sql = stmt.compile(dialect=conn.dialect, compile_kwargs={"literal_binds": literal, "render_postcompile": True})
+                    args = tuple(sql.params[k] for k in sql.positiontup or ())
+                    plan = [r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + str(sql), args)]
+                    assert f"SEARCH {table} USING INDEX {index} (turn_id=?)" in plan[0], plan
+                    assert not any("ix_message_deliveries_recovery_owner" in step for step in plan)
+            assert not delegation.turn_took_person_input(conn, turn)
+            assert transcript.recovered_watch_ids(conn, "sesB", turn) == ["w515", "w512"]
+            assert transcript.recovered_watch_ids(conn, "sesA", turn) == []
+        # Point at absent hints instead of changing the schema.
+        monkeypatch.setattr(delegation, "_TURN_INDEX", "absent_delivery_index")
+        monkeypatch.setattr(transcript, "_RECOVERY_TURN_INDEX", "absent_event_index")
+        assert transcript.recovered_watch_ids(conn, "sesB", turn) == ["w515", "w512"]
+        assert not delegation.turn_took_person_input(conn, turn)
+        conn.execute(update(messages).where(messages.c.id == template["message_id"]).values(author="user"))
+        assert delegation.turn_took_person_input(conn, turn)
 
 
 def test_hot_queries_are_index_keyed_without_history_sort(harness):

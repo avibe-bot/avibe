@@ -14,7 +14,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, literal_column, or_, select
 
-from storage import message_deliveries as deliveries, messages_service
+from storage import context_visibility, inbox_questions, message_deliveries as deliveries, messages_service, session_digest
 from storage.delivery_states import DELIVERY_STATE_MATRIX
 from storage.models import MESSAGE_TURN_ID_SQL, message_answer_operations as operations, message_deliveries, messages
 
@@ -32,6 +32,7 @@ class Answer:
     quick: bool
     legacy: bool
     fingerprint: str
+    file_count: int = 0
 
     def receipt(self, outcome: str | None, delivery_id=None, **extra) -> dict:
         return {
@@ -57,6 +58,9 @@ def parse(payload: dict) -> Answer | None:
     operation = payload.get("operation_id")
     rev = payload.get("revision")
     text = payload.get("text") or (payload.get("content") or {}).get("text")
+    files = (payload.get('content') or {}).get('attachments') or []
+    if free and files and text is None and payload.get('text', '') == '':
+        text = ''
     legacy = operation is None and rev is None and bool(quick)
     if (
         bool(quick)
@@ -65,12 +69,17 @@ def parse(payload: dict) -> Answer | None:
         or not target.strip()
         or len(target) > 256
         or not isinstance(text, str)
-        or not text.strip()
+        or (not text.strip() and not (files and text == ''))
         or (not legacy and (not isinstance(operation, str) or not operation.strip() or len(operation) > 128))
         or (not legacy and (not isinstance(rev, str) or len(rev) != 64))
-        or bool((payload.get("content") or {}).get("attachments"))
+        or not isinstance(files, list) or (files and quick)
+        or any(not isinstance(f, dict) or not isinstance(f.get('token'), str) or not f['token'] for f in files)
     ):
         raise ValueError("invalid_answer")
+    fingerprint = [target, rev, bool(quick), text]
+    if files:
+        # Same ordered media identity as the composer; preserve released text-only fingerprints byte for byte.
+        fingerprint.append(hashlib.sha256(json.dumps([f['token'] for f in files]).encode()).hexdigest())
     return Answer(
         target,
         operation or str(uuid.uuid4()),
@@ -78,7 +87,7 @@ def parse(payload: dict) -> Answer | None:
         text,
         bool(quick),
         legacy,
-        json.dumps([target, rev, bool(quick), text], ensure_ascii=False),
+        json.dumps(fingerprint, ensure_ascii=False), len(files),
     )
 
 
@@ -90,7 +99,7 @@ def _key(session_id: str, principal: str, answer: Answer):
     )
 
 
-def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | None:
+def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, metadata=None, resolved_files=0) -> dict | None:
     """Return refusal/replay or legacy passthrough; None reserves an answer Delivery."""
     existing = conn.execute(select(operations).where(_key(session_id, principal, answer))).mappings().first()
     if existing:
@@ -136,6 +145,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
     target = conn.execute(
         select(
             messages.c.author, messages.c.content_json, messages.c.created_at, messages.c.delivered_at,
+            messages.c.type, messages.c.context_seq, messages.c.content_text,
             literal_column(MESSAGE_TURN_ID_SQL).label("question_turn_id"),
         )
         .where(messages.c.id == answer.request_id, messages.c.session_id == session_id)
@@ -144,6 +154,25 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
         if answer.legacy:
             return {"legacy_passthrough": True}
         return refuse("not_found", 404)
+    # Only the authenticated chat POST passes its reader, after rechecking
+    # send rights under this writer lock. A guessed id on a discarded branch
+    # must never grant the exception, even if the envelope record survived.
+    visible = open_text = False
+    if context is not None and context.has_role('member') and session_digest.enabled(conn):
+        from storage import envelopes
+
+        with context_visibility.scope(conn, session_id) as mask:
+            visible = envelopes.visible_target(
+                mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
+            ) and inbox_questions._chat(conn, context, session_id) is not None
+        if not visible:
+            if answer.legacy:
+                return {'legacy_passthrough': True}
+            return refuse('not_found', 404)
+        open_text = visible and not answer.quick and envelopes.is_open(conn, session_id, answer.request_id)
+    # An accepted operation can replay after media expires. Never reserve a new partial answer.
+    if answer.file_count and (not visible or answer.file_count != resolved_files):
+        return {'status': 400, 'body': {'error': {'code': 'invalid_answer'}}}
     content = json.loads(target["content_json"] or "{}")
     chosen = content.get("quick_reply_chosen")
     winner = (
@@ -170,7 +199,9 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
             ),
         )
     options = content.get("quick_replies")
-    if not isinstance(options, list) or not options:
+    if open_text and options is None:
+        options = []
+    if not isinstance(options, list) or (not options and not open_text):
         if answer.legacy:
             return {"legacy_passthrough": True}
         return refuse("stale", 409)
@@ -180,8 +211,17 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
         if answer.legacy:
             return {"legacy_passthrough": True}
         return {"status": 400, "body": {"error": {"code": "invalid_answer"}}}
-    if answer.legacy:
+    def admit():
+        if visible and metadata is not None:
+            from core.agent_input import answer_reference
+
+            metadata['answers_message'] = answer.request_id
+            text = target['content_text'] or content.get('text') or ''
+            metadata['_answer_reference'] = answer_reference(target['created_at'], str(text))
         return None
+
+    if answer.legacy:
+        return admit()
     order_value = messages_service.transcript_order_value()
     target_order = target.get("delivered_at") or target["created_at"]
     newer = conn.execute(
@@ -217,9 +257,11 @@ def prepare(conn, session_id: str, principal: str, answer: Answer) -> dict | Non
             message_deliveries.c.turn_id.is_distinct_from(question_turn_id),
         ))
     pending = conn.execute(pending_query).first()
-    if newer or pending:
+    # A named open question outlives intervening conversation. An unaccepted
+    # live input still owns ordering and must settle before this reservation.
+    if (newer and not open_text) or pending:
         return refuse("stale", 409)
-    return None
+    return admit()
 
 
 def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> None:
@@ -238,6 +280,7 @@ def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str
 
 def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> tuple[dict[str, Any], bool]:
     from storage.delivery_states import policy_for
+    from storage.envelopes import record_answer
 
     saved = conn.execute(select(operations.c.receipt_json).where(_key(session_id, principal, answer))).scalar_one()
     if saved is not None:
@@ -266,6 +309,8 @@ def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_
             )
         )
     )
+    # Reservation alone is not evidence. Lost acknowledgements take this same path on replay.
+    record_answer(conn, session_id, answer.request_id)
     return receipt, True
 
 

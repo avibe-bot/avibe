@@ -1019,6 +1019,23 @@ messages = Table(
         text("coalesce(delivered_at, created_at)"),
         "id",
     ),
+    # Keep author/read_at as keys as well as filters: SQLite needs both to
+    # cover the probes. The unfiltered indexes above remain for rollback.
+    Index(
+        "ix_messages_unread_scope_open",
+        "platform", "type", "author", "read_at", "scope_id", "session_id",
+        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
+    ),
+    Index(
+        "ix_messages_unread_session_open",
+        "platform", "type", "author", "read_at", "session_id",
+        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
+    ),
+    Index(
+        "ix_messages_mark_read_open",
+        "session_id", "author", "read_at", text("coalesce(delivered_at, created_at)"), "id",
+        sqlite_where=text("author = 'agent' AND read_at IS NULL"),
+    ),
     Index(
         "ix_messages_inbox_activity",
         "platform",
@@ -1049,6 +1066,44 @@ messages = Table(
     CheckConstraint(
         "type not in ('queued', 'pending', 'draft', 'harness_dedupe', 'silent', 'tool_call')",
         name="ck_messages_communication_type",
+    ),
+)
+
+
+
+session_envelopes = Table(
+    "session_envelopes",
+    metadata,
+    Column("message_id", String, primary_key=True),
+    Column("session_id", String, nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("subject_key", Text, nullable=False),
+    Column("expects", String, nullable=False),
+    Column("when_", String, nullable=False),
+    Column("created_at", String, nullable=False),
+    Column("closed_at", String, nullable=True),
+    Column("closed_by", String, nullable=True),
+    Column("closed_by_message_id", String, nullable=True),
+    Column("answered_at", String, nullable=True),
+    Index(
+        "ix_session_envelopes_open_session",
+        "session_id",
+        "closed_at",
+        "created_at",
+        "message_id",
+    ),
+    Index(
+        "ix_session_envelopes_open_subject",
+        "session_id",
+        "closed_at",
+        "subject_key",
+        "created_at",
+    ),
+    Index(
+        "ix_session_envelopes_open",
+        "closed_at",
+        "created_at",
+        "message_id",
     ),
 )
 

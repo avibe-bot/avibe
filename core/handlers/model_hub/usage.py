@@ -50,6 +50,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Callable, Final, Mapping, Optional, Sequence
 
+from core.read_attribution import count_logical, track_read_op
 from config.json_time import utc_now as _utc_now
 
 from .fast_mode import FAST_SPEED
@@ -1570,7 +1571,9 @@ class BoundedUsageLedger:
 
     def _read(self) -> _LedgerRead:
         try:
-            raw = self.path.read_bytes()
+            with track_read_op("hub_state_io"):
+                raw = self.path.read_bytes()
+            count_logical("hub_state_io", read_bytes=len(raw))
         except FileNotFoundError:
             self._cached_raw_sig = None
             self._cached_tz = None

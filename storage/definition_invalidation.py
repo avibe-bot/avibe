@@ -14,6 +14,8 @@ from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING
 
+from core.read_attribution import count_logical, track_read_op
+
 if TYPE_CHECKING:
     from storage.db import SqliteInvalidationProbe
 
@@ -82,28 +84,49 @@ class DefinitionWriter(sqlite3.Connection):
         self.definition_path = self._path = None
         return super().blobopen(*args, **kwargs)
 
+    _last_large_commit_mtime: int | None = None
+
+    def _commit_transaction(self) -> None:
+        with track_read_op("db_commit") as span:
+            super().commit()
+        # Only the trailing sample tells us that the delta was large. Compare
+        # consecutive qualifying observations on this connection, not every
+        # transaction. This is a correlation signal, not a checkpoint count.
+        changed = 0
+        if span.write_delta >= 1024 * 1024 and self.definition_path is not None:
+            try:
+                current = self.definition_path.stat().st_mtime_ns
+            except OSError:
+                self._last_large_commit_mtime = None
+            else:
+                changed = int(self._last_large_commit_mtime not in (None, current))
+                self._last_large_commit_mtime = current
+        count_logical("db_commit", commits=1, main_db_mtime_changes=changed)
+
     def commit(self) -> None:
-        if self._path is None or not self.in_transaction:
+        if not self.in_transaction:
             return super().commit()
+        if self._path is None:
+            return self._commit_transaction()
         if self._definitions:
             # Authorization happens at prepare time. Reinstalling the callback
             # expires cached statements, including the next identical UPDATE.
-            super().commit()
+            self._commit_transaction()
             super().set_authorizer(self._authorize)
             self._definitions = False
             return
         if self._handles or self.row_factory is not None:
-            return super().commit()
+            return self._commit_transaction()
         with _lock:
             probes = [probe for probe, path in _probes.items() if path == self._path]
         if not probes:
-            return super().commit()
+            return self._commit_transaction()
         try:
             before = super().execute('PRAGMA data_version').fetchone()
             clean = [(p, p.clean_version()) for p in probes]
         except sqlite3.Error:
-            return super().commit()
-        super().commit()
+            return self._commit_transaction()
+        self._commit_transaction()
         try:
             observed = [(p, old, p.clean_version(require_clean=False)) for p, old in clean if old is not None]
             if before == super().execute('PRAGMA data_version').fetchone():
