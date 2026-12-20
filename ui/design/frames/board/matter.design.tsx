@@ -78,8 +78,9 @@ const hostApi = (content: string) => ({
 // of it. The iframes are 1230 × 924 in the window and 390 × 795 on the phone, so they show the top of the
 // page (it scrolls); the `page` frames are drawn taller, to show all of it.
 // The inner frame is a second load of the canvas, which the outer frame's readiness does not see: `wait`
-// gives it time.
-const inside = (name: string) => `?frame=${encodeURIComponent(`board/matter/${name}`)}&theme=light&lang=zh`;
+// gives it time. It is loaded in the theme the outer frame is drawn in.
+const theme = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('theme') === 'dark' ? 'dark' : 'light';
+const inside = (name: string) => `?frame=${encodeURIComponent(`board/matter/${name}`)}&theme=${theme}&lang=zh`;
 
 const designFrames: FrameSpec[] = frames([
   { ...DRAFT, width: 1230, height: 1200, name: 'page', title: '一件事的页面 · 桌面 · 三段：它写的那几个字和日期；这件事找你的（只出现这一次），按急缓分段；做这件事的会话，排在现场的四列上', render: view(false) },
