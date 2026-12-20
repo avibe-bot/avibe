@@ -26,10 +26,10 @@ def test_ordinary_session_keeps_the_existing_system_prompt_bytes(shell, digest):
     assert sha256(system.encode()).hexdigest() == digest
 
 
-def test_bot_room_trust_wording():
+def test_bot_room_rule_wording():
     # Approved UTF-8 wording, without a trailing newline.
     assert sha256(prompt.BOT_REPLY_RULE.encode()).hexdigest() == (
-        "f7a74e5511ade01051f36a308e91b143ff746778b3752f84ed436b11c1390d33"
+        "7065e47b0d2ca6939b7afaeba5b8e92d2a1c6a6020df7cfd924023da42314624"
     )
 
 
@@ -37,8 +37,8 @@ def test_bot_room_trust_wording():
 def test_non_bot_prompt_has_no_room_guidance(builtin_agent):
     system = prompt.system_prompt(("read", "bash"), "", builtin_agent=builtin_agent, rg=True)
     assert "[Harness: IM" not in system
-    assert "`role=admin`" not in system
-    assert "Anyone else (`member`, `unbound`)" not in system
+    assert prompt.BOT_REPLY_RULE not in system
+    assert "`role=` says who is speaking" not in system
 
 
 @pytest.mark.parametrize("value", ["true", "false"])
