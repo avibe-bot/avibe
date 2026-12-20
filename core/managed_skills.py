@@ -54,7 +54,7 @@ _LEGACY_SNAPSHOT_ID_RE = re.compile(r"^[0-9a-f]{64}$")
 _PORTABLE_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TOP_LEVEL_FIELD_RE = re.compile(r"^[^ \t#][^:]*:")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[1-9]?$|^[|>][1-9]?[+-]?$")
-_CATALOG_FIELDS = frozenset({"name", "description", "requires"})
+_CATALOG_FIELDS = frozenset({"name", "description", "requires", "requires_switch"})
 _WINDOWS_RESERVED = {
     "con",
     "prn",
@@ -84,6 +84,8 @@ class ManagedSkill:
     frontmatter_bytes: int = 0
     disable_model_invocation: bool = False
     requires: str = ""
+    requires_switch: str | None = None
+    switch_db_path: Path | None = None
 
 
 @dataclass
@@ -232,10 +234,16 @@ def _structured_frontmatter_fields(frontmatter: str) -> dict[str, str]:
 
     fields: dict[str, str] = {}
     for key_node, value_node in node.value:
-        if not isinstance(key_node, yaml.ScalarNode) or not isinstance(value_node, yaml.ScalarNode):
+        if not isinstance(key_node, yaml.ScalarNode):
             continue
         field = key_node.value.strip()
-        if field not in _CATALOG_FIELDS or field in fields:
+        if field == "requires_switch":
+            # Empty, repeated and non-scalar declarations must not become ungated.
+            fields[field] = (
+                value_node.value.strip() if field not in fields and isinstance(value_node, yaml.ScalarNode) else ""
+            )
+            continue
+        if not isinstance(value_node, yaml.ScalarNode) or field not in _CATALOG_FIELDS or field in fields:
             continue
         value = _normalize_frontmatter_value(field, value_node.value)
         if value:
@@ -347,7 +355,7 @@ def _frontmatter_fields(lines: Sequence[str]) -> dict[str, str]:
             index += 1
 
         decoded = _normalize_frontmatter_value(field, _decode_scalar(value))
-        if decoded:
+        if decoded or field == "requires_switch":
             fields[field] = decoded
 
     return fields
@@ -578,6 +586,7 @@ def _read_skill_path(
             source_directory_identity=source_directory_identity or directory_identity,
             frontmatter_bytes=body_start,
             requires=requires,
+            requires_switch=fields.get("requires_switch"),
         ),
         body_start,
     )
@@ -943,17 +952,13 @@ def resolve_skills(
         catalog_root=builtin_catalog_root,
     )
     if builtin_root is not None:
-        builtins = _scan_root(
-            builtin_root,
-            priority=(0, 0, 0),
-            budget=builtin_budget,
-            skip_catalog_noise=True,
-        )
-        # Unlike an unmet `requires`, off means absent even for explicit
-        # loads. Do not shadow a project's own Skill by the same name.
         candidates.extend(
-            skill for skill in builtins
-            if skill.name != "use-mail" or _mailbox_enabled(resolved_avibe_home if avibe_home is not None else None)
+            _scan_root(
+                builtin_root,
+                priority=(0, 0, 0),
+                budget=builtin_budget,
+                skip_catalog_noise=True,
+            )
         )
 
     compatibility_budget = _DiscoveryBudget()
@@ -1016,26 +1021,38 @@ def resolve_skills(
             )
         )
 
+    # A switch controls presence for every source, before precedence. A
+    # switched-off candidate must not shadow another Skill of the same name.
+    keys = {skill.requires_switch for skill in candidates if skill.requires_switch and skill.requires_switch.isprintable()}
+    db_path = None
+    if keys:
+        db_path = resolved_avibe_home / "state/vibe.sqlite" if avibe_home is not None else paths.get_sqlite_state_path()
+    enabled = _enabled_switches(keys, db_path)
     winners: dict[str, ManagedSkill] = {}
     for candidate in candidates:
+        if candidate.requires_switch is not None:
+            if candidate.requires_switch not in enabled:
+                continue
+            candidate = replace(candidate, switch_db_path=db_path)
         current = winners.get(candidate.name)
         if current is None or candidate.priority < current.priority:
             winners[candidate.name] = candidate
     return sorted((_with_availability(skill) for skill in winners.values()), key=lambda skill: skill.name)
 
 
-def _mailbox_enabled(home: Path | None) -> bool:
+def _enabled_switches(keys: set[str], db_path: Path | None) -> set[str]:
+    if not keys or db_path is None:
+        return set()
     try:
-        db_path = home / "state/vibe.sqlite" if home is not None else paths.get_sqlite_state_path()
         if not db_path.is_file():
-            return False
-        from core.mail import mailbox_enabled
+            return set()
         from storage.db import get_cached_sqlite_engine
+        from storage.state_switches import enabled_switches
 
         with get_cached_sqlite_engine(db_path, read_only=True).connect() as conn:
-            return mailbox_enabled(conn)
+            return enabled_switches(conn, keys)
     except Exception:
-        return False
+        return set()
 
 
 def _source_filter_enabled() -> bool:
@@ -1272,8 +1289,13 @@ def load_skill(
             loaded is None
             or loaded.name != name
             or loaded.body is None
+            or loaded.requires_switch != winner.requires_switch
             or _body_has_terminal_controls(loaded.body)
         ):
+            return None
+        # The selected catalog may predate a switch change. Never return a
+        # stale body or fall through to a different, unadvertised candidate.
+        if loaded.requires_switch is not None and not _enabled_switches({loaded.requires_switch}, winner.switch_db_path):
             return None
         if not _directory_path_still_matches(winner.directory, identity) or not _source_directory_still_matches(
             winner.source_directory or winner.directory,
@@ -1292,6 +1314,8 @@ def load_skill(
             source_directory_identity=winner.source_directory_identity,
             frontmatter_bytes=loaded.frontmatter_bytes,
             requires=loaded.requires,
+            requires_switch=loaded.requires_switch,
+            switch_db_path=winner.switch_db_path,
         )
     except OSError:
         return None

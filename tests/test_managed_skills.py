@@ -2227,6 +2227,41 @@ def _write_requiring_skill(root: Path, directory: str, name: str, requirement: s
     return skill_file
 
 
+def test_switch_on_a_project_skill_controls_catalog_and_explicit_load(tmp_path, monkeypatch, capsys):
+    """Unlike built-in availability hints, a switch also gates explicit and previously resolved loads."""
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import state_meta
+    from vibe import cli
+
+    _, cwd = _isolate_live_commands(monkeypatch, tmp_path)
+    monkeypatch.chdir(cwd)
+    key = "experimental.sketchbook"
+    path = _write_skill(cwd / ".agents/skills", "sketch", "sketch", "Draw", "Sketch body")
+    path.write_text(path.read_text().replace("name: sketch", f"name: sketch\nrequires_switch: {key}"))
+    parser = cli.build_parser()
+    args = parser.parse_args(["skill", "load", "--", "sketch"])
+    assert not resolve_skills()
+    assert cli.cmd_skill(args) == 1
+    result = capsys.readouterr()
+    assert not result.out and json.loads(result.err)["code"] == "skill_not_found"
+
+    engine = get_cached_sqlite_engine()
+    state_meta.create(engine, checkfirst=True)
+    with engine.begin() as conn:
+        conn.execute(state_meta.insert().values(key=key, value_json='{"enabled":true}', updated_at="t"))
+    for index, declaration in enumerate(("", f"[{key}]", f"{key}\nrequires_switch: {key}")):
+        malformed = _write_skill(cwd / ".agents/skills", f"bad-{index}", f"bad-{index}", "Hidden")
+        malformed.write_text(malformed.read_text().replace("description:", f"requires_switch: {declaration}\ndescription:"))
+    catalog = resolve_skills()
+    assert [s.name for s in catalog] == ["sketch"]
+    assert cli.cmd_skill(args) == 0
+    assert "Sketch body" in capsys.readouterr().out
+    with engine.begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == key).values(value_json='{"enabled":false}'))
+    assert not resolve_skills()
+    assert load_skill("sketch", resolved_skills=catalog) is None
+
+
 def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tmp_path: Path) -> None:
     ordinary_file = _write_skill(tmp_path / "skills", "ordinary", "ordinary", "Ordinary")
     flagged_file = tmp_path / "skills" / "flagged" / "SKILL.md"
