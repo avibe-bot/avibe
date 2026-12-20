@@ -4612,6 +4612,7 @@ _SHIP = 'Shipped.\n<envelope subject="Ship?"/>\n---\n[✅ Merge] | [👀 Review]
         ("avibe", True, "result"),
         ("telegram", True, "result"),
         ("avibe", False, "assistant"),
+        ("telegram", False, "assistant"),
         ("telegram", True, "assistant"),
     ],
 )
@@ -4625,6 +4626,8 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     )
     request = harness.request("ship it")
     request.context.platform_specific["suppress_delivery"] = suppressed
+    if site == "assistant" and platform == "telegram":
+        harness.controller.config.reply_enhancements = False
 
     await harness.agent.handle_message(request)
 
@@ -4645,6 +4648,19 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
         assert body["envelope"]["subject"] == "Ship?"
         if platform == "avibe":
             assert body["quick_replies"] == ["✅ Merge", "👀 Review"]
+    elif platform == "telegram":
+        # IM narration has no Web interim bubble. Its one precommitted log row
+        # must own the envelope even with buttons disabled and delivery muted.
+        from storage.models import session_envelopes
+
+        assert "<envelope" not in row["content_text"]
+        assert body["envelope"]["subject"] == "Ship?"
+        with engine.connect() as conn:
+            assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == row["id"]
+        if not suppressed:
+            sent = harness.controller.im_client.sent
+            assert any("Shipped." in item for item in sent)
+            assert all("<envelope" not in item for item in sent)
 
 
 async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(engine, session, tmp_path, published):

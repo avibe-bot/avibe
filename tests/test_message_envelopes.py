@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from alembic import command
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.message_mirror import persist_agent_message
@@ -230,6 +230,25 @@ def test_migration_up_and_down_preserves_the_additive_boundary(engine, tmp_path)
     command.upgrade(migrations.alembic_config(path), "head")
     with engine.connect() as conn:
         assert {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(session_envelopes)")} == set(session_envelopes.c.keys())
+
+
+def test_author_close_seeks_each_subject_instead_of_scanning_the_sessions_open_history(engine):
+    # Read-order indexes alone leave subject_key as a filter. Explain the actual
+    # two-key UPDATE emitted by the writer, not a hand-maintained approximation.
+    statements = []
+    with engine.begin() as conn:
+        @event.listens_for(conn, "before_cursor_execute")
+        def capture(_conn, _cursor, sql, params, _context, _many):
+            if sql.startswith("UPDATE session_envelopes "):
+                statements.append((sql, params))
+
+        store.record(conn, session_id="s", message_id="m", created_at="2026-12-20T00:00:00Z",
+                     envelope={"subject": "Next", "closes": "Old"})
+        [(sql, params)] = statements
+        plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+    details = " ".join(row[3] for row in plan)
+    assert "SEARCH session_envelopes USING INDEX ix_session_envelopes_open_subject" in details
+    assert "session_id=? AND closed_at=? AND subject_key=? AND created_at<?" in details
 
 
 @pytest.mark.parametrize("predicate, index", [

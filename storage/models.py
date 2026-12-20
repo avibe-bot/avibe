@@ -1075,6 +1075,13 @@ session_envelopes = Table(
         "message_id",
     ),
     Index(
+        "ix_session_envelopes_open_subject",
+        "session_id",
+        "closed_at",
+        "subject_key",
+        "created_at",
+    ),
+    Index(
         "ix_session_envelopes_open",
         "closed_at",
         "created_at",

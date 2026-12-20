@@ -3232,6 +3232,14 @@ class ConsolidatedMessageDispatcher:
                 ),
             )
             text = enhanced.visible_text
+        elif (
+            canonical_type == "assistant" and level != "silent"
+            and quick_reply_target.platform != "avibe" and "<envelope" in (raw_text or "")
+        ):
+            # IM narration has only the log row, never a separate Web interim
+            # copy. Strip its envelope without interpreting buttons or files.
+            enhanced = process_reply(raw_text, include_quick_replies=False, keep_file_links=True)
+            text = enhanced.visible_text
         else:
             text = strip_silent_blocks(raw_text)
         if canonical_type == "result" and output_semantics.completes_turn:
@@ -3683,6 +3691,7 @@ class ConsolidatedMessageDispatcher:
                         target_context,
                         canonical_type,
                         recorded_text,
+                        envelope=enhanced.envelope if enhanced else None,
                         metadata=output_metadata,
                         native_message_id=native_output_id,
                         citations=citations,
@@ -4378,6 +4387,7 @@ class ConsolidatedMessageDispatcher:
             target_context,
             canonical_type,
             persist_text,
+            envelope=enhanced.envelope if enhanced else None,
             citations=citations,
             metadata={**(output_metadata or {}), **({TRANSCRIPT_COPY_KEY: "interim"} if interim_row else {})} or None,
             existing_row_id=existing_row_id,

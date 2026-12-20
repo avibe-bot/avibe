@@ -33,6 +33,12 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     op.create_index(
+        "ix_session_envelopes_open_subject",
+        "session_envelopes",
+        ["session_id", "closed_at", "subject_key", "created_at"],
+        if_not_exists=True,
+    )
+    op.create_index(
         "ix_session_envelopes_open",
         "session_envelopes",
         ["closed_at", "created_at", "message_id"],
@@ -42,5 +48,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_index("ix_session_envelopes_open", table_name="session_envelopes", if_exists=True)
+    op.drop_index("ix_session_envelopes_open_subject", table_name="session_envelopes", if_exists=True)
     op.drop_index("ix_session_envelopes_open_session", table_name="session_envelopes", if_exists=True)
     op.drop_table("session_envelopes", if_exists=True)
