@@ -12,13 +12,10 @@ from sqlalchemy.engine import Connection
 from core.bots import bot_handle_for_session_id
 from storage import context_visibility, inbox_questions, project_access_service, session_digest
 from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
-from storage.db import try_read_index
-from storage.envelope_tap_index import TAP_INDEX, TAP_KEY, TAP_PREDICATE, TAP_STAMP
-from storage.messages_service import TRANSCRIPT_TYPES, canonical_message_timestamp
+from storage.messages_service import TRANSCRIPT_TYPES
 from vibe.authorization import AuthorizationContext, require_instance_role
 
 _LIMIT = 100
-_PROBE = 64
 _OPEN = 'closed_at IS NULL'
 
 
@@ -64,30 +61,15 @@ def lanes_for_sessions(conn: Connection, session_ids: Iterable[str], *, context:
         return {sid: lane(sid) for sid in session_ids if chat(sid)}
 
 
-def _answered_at(conn, mask, sid, mid):
-    # A refusal has no delivery. A retired reservation no longer owns the answer.
-    # The operation and the tap may describe the same input; prefer the latest fact.
-    stamps = []
-    for delivery, state, stamp in conn.exec_driver_sql('''
-        SELECT d.id, d.state, d.submitted_at FROM message_answer_operations a
-        JOIN message_deliveries d ON d.id=a.delivery_id AND d.session_id=a.session_id
-        WHERE a.session_id=? AND a.request_id=? AND a.delivery_id IS NOT NULL LIMIT ?
-    ''', (sid, mid, _PROBE)):
-        if state != 'retired' and (state != 'accepted' or inbox_questions._visible_delivery(conn, mask, sid, delivery)):
-            stamps.append(stamp)
-    # Pre-upgrade CLI reads may lack the partial index. Never substitute a history scan.
-    with try_read_index(TAP_INDEX):
-        for tap, seq, stamp, source, kind in conn.exec_driver_sql(f'''
-            SELECT id, context_seq, {TAP_STAMP}, source, type
-            FROM messages INDEXED BY {TAP_INDEX}
-            WHERE {TAP_PREDICATE} AND {TAP_KEY}=? AND session_id=?
-            ORDER BY {TAP_STAMP} DESC LIMIT ?
-        ''', (mid, sid, _PROBE)).all():
-            if kind in TRANSCRIPT_TYPES and source != 'harness' and (not mask or mask.message(sid, tap, seq)):
-                stamps.append(stamp)
-                break
-    # Deliveries may have second precision while Messages carry microseconds.
-    return max(filter(None, map(canonical_message_timestamp, stamps)), default=None)
+def record_answer(conn: Connection, sid: str, mid: str) -> None:
+    """Record admission under the Delivery writer lock. This never closes a row."""
+    if not session_digest.enabled(conn):
+        return
+    stamp = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    conn.exec_driver_sql(f'''
+        UPDATE session_envelopes SET answered_at=?
+        WHERE message_id=? AND session_id=? AND {_OPEN} AND (answered_at IS NULL OR answered_at<?)
+    ''', (stamp, mid, sid, stamp))
 
 
 def visible_target(mask, sid, mid, author, kind, seq):
@@ -107,7 +89,7 @@ def _rows(conn, mask, chat, limit, sid=None):
     # Limit physical open candidates too, even if a caller cannot read any of them.
     window = 2048 if sid is None else 256
     candidates = conn.exec_driver_sql(f'''
-        SELECT message_id, session_id, subject, expects, when_, created_at FROM session_envelopes
+        SELECT message_id, session_id, subject, expects, when_, created_at, answered_at FROM session_envelopes
         WHERE {_OPEN} {where} ORDER BY created_at DESC, message_id DESC LIMIT ?
     ''', (*args, window + 1)).all()
     rows = []
@@ -135,7 +117,7 @@ def _rows(conn, mask, chat, limit, sid=None):
         rows.append(dict(
             message_id=mid, session_id=sid, session_title=session.title,
             subject=q.subject, expects=q.expects, when=q.when_, created_at=q.created_at,
-            answered_at=_answered_at(conn, mask, sid, mid), revision=revision(options),
+            answered_at=q.answered_at, revision=revision(options),
             buttons=[label[:80] for label in options[:8]],
             chosen=message.chosen[:80] if isinstance(message.chosen, str) and message.chosen else None,
         ))

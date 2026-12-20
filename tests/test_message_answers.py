@@ -272,6 +272,35 @@ def test_only_explicit_text_on_an_open_row_may_cross_newer_messages(answer_route
         assert row['answered_at'] and row['chosen'] is None
 
 
+@pytest.mark.parametrize('target', ['open', 'closed', 'absent'])
+def test_web_tap_records_admission_only_on_an_open_envelope(answer_route, target):
+    """A linked tap is a display fact; operation replay cannot move its timestamp."""
+    from storage import session_digest, session_envelopes
+
+    r = answer_route
+    mid, sid = r['question']['id'], r['session']
+    with r['engine'].begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        if target != 'absent':
+            session_envelopes.record(conn, session_id=sid, message_id=mid, envelope={'subject': 'Tap'},
+                                     created_at=r['question']['created_at'])
+        if target == 'closed':
+            session_envelopes.record(conn, session_id=sid, message_id=None, envelope={'closes': 'Tap'},
+                                     created_at=r['question']['created_at'])
+    def evidence():
+        with r['engine'].connect() as conn:
+            return conn.exec_driver_sql('SELECT answered_at, closed_by FROM session_envelopes WHERE message_id=?',
+                                        (mid,)).first()
+    assert r['post']().get_json()['answer']['outcome'] == 'accepted'
+    row = evidence()
+    if target == 'open':
+        assert row.answered_at and row.closed_by is None
+    else:
+        assert row == ((None, 'author') if target == 'closed' else None)
+    assert r['post']().get_json()['answer']['outcome'] == 'duplicate'
+    assert evidence() == row
+
+
 def test_queued_input_accepted_after_question_makes_answer_stale(answer_route, monkeypatch):
     from datetime import datetime, timedelta
     from storage import message_deliveries as deliveries

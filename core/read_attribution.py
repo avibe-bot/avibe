@@ -16,7 +16,7 @@ from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from threading import Lock
+from threading import Lock, local
 from time import monotonic
 from typing import Callable, Iterator
 
@@ -34,7 +34,15 @@ class _Stats:
     last_at_monotonic: float = 0.0
 
 
-_OPS = frozenset({
+# Synchronous worker spans can hand ownership to a nested worker on the
+# same thread. Never do this for spans across awaits or copied task contexts.
+_WORKERS = frozenset({
+    "request_artifact_io", "transcript_mutate", "turn_history", "person_input", "cli_admit",
+    "delivery_tx", "terminal_tx", "run_output_tx", "mirror_tx", "watch_snapshot", "definition_compare",
+    "tool_edit_io", "tool_write_io", "job_output", "prompt_save", "model_catalog_read", "hub_state_io", "db_commit",
+})
+_worker = local()
+_OPS = _WORKERS | frozenset({
     "managed_runtime_verify", "fts_maintenance", "running_agents", "sessions_load_state",
     "watch_store_reload", "task_store_reload",
     "job_watch_precheck", "job_watch_locked_check", "scheduler_enqueue", "scheduler_tick",
@@ -49,6 +57,11 @@ _LANE_FIELDS = ("scans", "occupied_placeholders", "skipped_backoff", "release_ra
 _WATCH_FIELDS = ("reload_calls", "actual_reloads", "resident_rows", "lock_wait_ms", "reload", "fence",
                  "mark_start", "mark_result", "snapshot_persist", "state_flush_retries")
 _LOGICAL_FIELDS = {
+    "request_artifact_io": ("written_bytes", "begins", "removed", "retained"),
+    "hub_state_io": ("written_bytes", "read_bytes", "flushes", "event_appends"),
+    "model_catalog_read": ("read_bytes", "cache_hits", "cache_misses"),
+    "definition_compare": ("compares", "matches", "mismatches", "self_patched"),
+    "db_commit": ("commits", "main_db_mtime_changes"),
     "tool_read_file": ("consumed_bytes", "eof_tail_bytes"),
     "prompt_snapshot_load": ("consumed_bytes",),
     "wal_checkpoint": ("busy", "log_frames", "checkpointed_frames"),
@@ -177,8 +190,18 @@ def count_watch(key: str, value: float = 1) -> None:
             _watch[key] += value
 
 
+def count_logical(op: str, **counts: int) -> None:
+    if type(op) is str and op in _logical:
+        with _lock:
+            counters = _logical[op]
+            for key, value in counts.items():
+                if key in counters and type(value) is int and value > 0:
+                    counters[key] += value
+
+
 @dataclass(slots=True)
 class _Span:
+    write_delta: int = field(default=0, init=False)
     rows: int = 0
     consumed_bytes: int = 0
     eof_tail_bytes: int = 0
@@ -204,12 +227,30 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
     # Suppress only a nested mirror load, never an unrelated concurrent one.
     # Copied task contexts may outlive the operation that spawned them.
     owner = _reload_owner.get()
-    if owner and owner[0] == op_name and not owner[1].closed:
+    # An async scheduler owner can span a copied worker context. Do not
+    # suspend another thread's span: leave that comparison with its owner.
+    if owner and not owner[1].closed and (
+        owner[0] == op_name or (op_name == "definition_compare" and not getattr(_worker, "op", None))
+    ):
         yield span
         return
     token = _reload_owner.set((_RELOAD_OWNER[op_name], span)) if op_name in _RELOAD_OWNER else None
+    previous = getattr(_worker, "op", None)
+    worker = op_name in _WORKERS or op_name == "transcript_tool_settle"
+    if worker and previous == op_name:
+        yield span
+        return
+    # watch_reconcile can suspend; only its ContextVar follows that coroutine.
+    parent = previous if worker else None
+    sync_owner = worker or op_name == "watch_cycle"
+    if sync_owner:
+        _worker.op = op_name
     with _lock:
         before = _partition.advance()
+        if parent:
+            _partition.active[parent] -= 1
+            if not _partition.active[parent]:
+                del _partition.active[parent]
         start = monotonic()
         _sequence += 1
         ticket = _sequence if not _partition.active else None
@@ -217,6 +258,8 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
     try:
         yield span
     finally:
+        if sync_owner:
+            _worker.op = previous
         if token is not None:
             span.closed = True
             _reload_owner.reset(token)
@@ -226,6 +269,10 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
             _partition.active[op_name] -= 1
             if not _partition.active[op_name]:
                 del _partition.active[op_name]
+            if parent:
+                _partition.active[parent] += 1
+            if before is not None and after is not None:
+                span.write_delta = after[1] - before[1]
             elapsed = (end - start) * 1000
             delta = after[0] - before[0] if before is not None and after is not None else 0
             if op_name not in _stats:
@@ -244,7 +291,7 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
             if type(span.rows) is int and span.rows > 0:
                 stats.rows_returned += span.rows
             for key in _LOGICAL_FIELDS.get(op_name, ()):
-                value = getattr(span, key)
+                value = getattr(span, key, 0)
                 if type(value) is int and value > 0:
                     _logical[op_name][key] += value
 

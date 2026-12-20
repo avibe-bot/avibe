@@ -18,6 +18,7 @@ from pathlib import Path
 from time import monotonic as _monotonic
 from typing import Any, Callable, Final, Iterable, Literal, Mapping, Optional
 
+from core.read_attribution import count_logical, track_read_op
 from core.agent_core.ai.errors import redact_provider_text
 from config.json_time import utc_now_iso as _utc_now_iso
 from config.v2_config import MODEL_HUB_BACKENDS, ModelHubConfig
@@ -1301,10 +1302,11 @@ class BoundedProvenanceStore:
         path: Path,
     ) -> tuple[list[dict], tuple[int, int, int, int] | None]:
         try:
-            with path.open("r", encoding="utf-8") as handle:
+            with track_read_op("hub_state_io"), path.open("r", encoding="utf-8") as handle:
                 st = os.fstat(handle.fileno())
                 sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
                 raw = handle.read()
+                count_logical("hub_state_io", read_bytes=st.st_size)
         except OSError:
             return [], None
         try:

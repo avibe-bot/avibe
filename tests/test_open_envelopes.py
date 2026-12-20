@@ -11,7 +11,7 @@ from sqlalchemy import event
 from storage import context_return, envelopes, migrations, session_digest, session_envelopes
 from storage.db import get_cached_sqlite_engine
 from storage.migration_policy import classify_migration_source
-from storage.models import agent_sessions, message_answer_operations, message_deliveries, messages
+from storage.models import agent_sessions, session_envelopes as envelope_table
 from tests.test_context_return import _save, _turn, engine, session, transcript  # noqa: F401
 from tests.test_inbox_questions import MEMBER, NOW, OWNER, VIEWER, _at, _chat, _message, _run
 from tests.test_member_management_parity import management_http  # noqa: F401
@@ -48,47 +48,48 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         _ask(conn, 'child', 'old', -1000000, content={'quick_replies': ['Go', 'x' * 100], 'quick_reply_chosen': 'Go'})
         _ask(conn, 'child', 'read', expects='read', content={}, read_at=_at(2))
         _message(conn, 'child', 'typed', 'user', 3)
-        for sid, mid, stamp in [('child', 'tap', 2), ('parent', 'wrong', 5), ('child', 'later', 4)]:
-            _message(conn, sid, mid, 'user', stamp)
-            conn.execute(messages.update().where(messages.c.id == mid).values(metadata_json='{"quick_reply_for":"old"}'))
+        envelopes.record_answer(conn, 'child', 'old')
+        stamp = conn.exec_driver_sql("SELECT answered_at FROM session_envelopes WHERE message_id='old'").scalar_one()
+        assert stamp
         event.listen(conn, 'before_cursor_execute', plan)
         result = envelopes.open_rows(conn, OWNER)
         read, old = result['rows']
         assert read['expects'] == 'read' and read['answered_at'] is None and read['revision'] == revision([])
         assert old == dict(message_id='old', session_id='child', session_title='Chat child', bot_handle=None,
                            lane_bot_handle='lane', dispatched_by_session_id='parent', dispatched_by_title='Chat parent',
-                           subject='old', expects='reply', when='whenever', created_at=_at(-1000000), answered_at=_at(4),
+                           subject='old', expects='reply', when='whenever', created_at=_at(-1000000), answered_at=stamp,
                            buttons=['Go', 'x' * 80], chosen='Go', revision=revision(['Go', 'x' * 100]))
         assert envelopes.open_rows(conn, OWNER, 1) == {'enabled': True, 'rows': [read], 'truncated': True}
         assert envelopes.open_for_sessions(conn, ['child']) == {'child': [read, old]}
         assert envelopes.lanes_for_sessions(conn, ['ses_lane'], context=OWNER)['ses_lane']['bot_handle'] == 'lane'
         with pytest.raises(PermissionError):
             envelopes.open_rows(conn, VIEWER)
-    for index in ('ix_session_envelopes_open (', 'ix_session_envelopes_open_session', 'ix_messages_envelope_tap',
-                  'ix_message_answer_operations_winner', 'ix_agent_runs_session_parent_lookup'):
+    assert not any('message_answer_operations' in line for line in plans)
+    for index in ('ix_session_envelopes_open (', 'ix_session_envelopes_open_session', 'ix_agent_runs_session_parent_lookup'):
         assert any('SEARCH' in line and index in line for line in plans), plans
     # Shared Bot access checks consult the small Agent catalog, never transcript history.
     assert not [line for line in plans if ('SCAN ' in line and line != 'SCAN agents') or 'TEMP B-TREE' in line]
 
 
-def test_latest_tap_wins_over_a_seconds_only_delivery_in_the_same_second(isolated_state):
+def test_answer_time_advances_only_on_the_matching_open_row(isolated_state):
     with get_cached_sqlite_engine().begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
         _chat(conn, 'chat')
         _ask(conn, 'chat', 'q')
-        second = '2026-12-20T09:12:00Z'
-        later = '2026-12-20T09:12:00.501000Z'
-        conn.execute(message_deliveries.insert().values(
-            id='d', session_id='chat', priority='p1', state='queued', snapshot_json='{}',
-            dispatch_sha256='d', snapshot_sha256='s', submitted_at=second, updated_at=second,
-        ))
-        conn.execute(message_answer_operations.insert().values(
-            session_id='chat', request_id='q', principal='p', operation_id='op',
-            fingerprint='f', choice='yes', delivery_id='d',
-        ))
-        _message(conn, 'chat', 'tap', 'user', delivered_at=later)
-        conn.execute(messages.update().where(messages.c.id == 'tap').values(metadata_json='{"quick_reply_for":"q"}'))
-        assert envelopes.open_rows(conn, OWNER)['rows'][0]['answered_at'] == later
+        def stamp():
+            return conn.exec_driver_sql("SELECT answered_at FROM session_envelopes WHERE message_id='q'").scalar_one()
+
+        envelopes.record_answer(conn, 'chat', 'q')
+        session_digest.update_settings(conn, {'enabled': True})
+        envelopes.record_answer(conn, 'other', 'q')
+        assert stamp() is None
+        old = '2020-01-01T00:00:00.000000Z'
+        conn.execute(envelope_table.update().values(answered_at=old))
+        envelopes.record_answer(conn, 'chat', 'q')
+        assert stamp() > old
+        session_envelopes.record(conn, message_id=None, session_id='chat', envelope={'closes': 'q'}, created_at=_at(2))
+        last = stamp()
+        envelopes.record_answer(conn, 'chat', 'q')
+        assert stamp() == last
 
 
 def test_member_cannot_read_or_change_a_private_session_or_see_its_lane(management_http, tmp_path):
@@ -185,28 +186,26 @@ async def test_abandoned_envelope_not_in_either_read(engine, session, transcript
         assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [session])[session]] == ['kept']
 
 
-def test_tap_migration_proves_only_guarded_shape_and_preserves_legacy_writes(isolated_state, tmp_path):
-    source = (Path(__file__).parents[1] / 'storage/alembic/versions/20261220_0129_envelope_tap.py').read_text()
+def test_answer_time_migration_preserves_old_envelopes_and_adds_no_message_index(isolated_state, tmp_path):
+    source = (Path(__file__).parents[1] / 'storage/alembic/versions/20261220_0130_envelope_answer_time.py').read_text()
     assert classify_migration_source(source).permitted == 'additive'
-    for token in ('json_valid(metadata_json)', 'coalesce(delivered_at,created_at)', "author='user'"):
-        assert classify_migration_source(source.replace(token, '1')).permitted == 'breaking'
     cfg = migrations.alembic_config(tmp_path / 'state' / 'vibe.sqlite')
     engine = get_cached_sqlite_engine()
-    command.downgrade(cfg, '20261220_0128')
+    command.downgrade(cfg, '20261220_0129')
+    indexes = "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='messages' ORDER BY name"
     with engine.begin() as conn:
-        assert not conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name='ix_messages_envelope_tap'").first()
-        _chat(conn, 'chat')
-        _message(conn, 'chat', 'legacy', 'user')
-        conn.execute(messages.update().where(messages.c.id == 'legacy').values(metadata_json='{'))
+        before = conn.exec_driver_sql(indexes).all()
+        conn.exec_driver_sql('''INSERT INTO session_envelopes
+            (message_id,session_id,subject,subject_key,expects,when_,created_at)
+            VALUES ('m','chat','Old','old','reply','whenever','2026-12-20T00:00:00Z')''')
     command.upgrade(cfg, 'head')
     with engine.begin() as conn:
-        assert conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name='ix_messages_envelope_tap'").first()
-        conn.execute(messages.update().where(messages.c.id == 'legacy').values(metadata_json='oops'))
-        assert conn.exec_driver_sql("SELECT metadata_json FROM messages WHERE id='legacy'").scalar() == 'oops'
-        query = "SELECT sql FROM sqlite_master WHERE type='index' AND name='ix_messages_envelope_tap'"
-        migrated = conn.exec_driver_sql(query).scalar_one()
-    from sqlalchemy import create_engine
-
-    with create_engine('sqlite://').begin() as fresh:
-        messages.metadata.create_all(fresh, tables=[messages])
-        assert fresh.exec_driver_sql(query).scalar() == migrated
+        assert conn.exec_driver_sql(indexes).all() == before
+        assert conn.exec_driver_sql("SELECT subject,answered_at FROM session_envelopes WHERE message_id='m'").one() == ('Old', None)
+        assert set(conn.exec_driver_sql('SELECT * FROM session_envelopes LIMIT 0').keys()) == set(envelope_table.c.keys())
+        conn.execute(envelope_table.update().values(answered_at=_at(1)))
+    command.downgrade(cfg, '20261220_0129')
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql("SELECT * FROM session_envelopes WHERE message_id='m'").mappings().one()
+        assert row['subject'] == 'Old' and 'answered_at' not in row
+    command.upgrade(cfg, 'head')

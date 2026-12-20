@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional, TypeAlias, get_args
 
+from core.read_attribution import count_logical, track_read_op
 from core.message_output import plain_untrusted_text
 from vibe.i18n import t as i18n_t
 
@@ -360,7 +361,10 @@ class BoundedEventLog:
         if not self.path.exists():
             return []
         try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            with track_read_op("hub_state_io"):
+                raw = self.path.read_text(encoding="utf-8")
+            count_logical("hub_state_io", read_bytes=len(raw.encode("utf-8")))
+            payload = json.loads(raw)
         except (OSError, json.JSONDecodeError):
             return []
         if not isinstance(payload, list):
@@ -382,6 +386,7 @@ class BoundedEventLog:
             events = self._read()
             events.append(payload)
             self._write(events)
+            count_logical("hub_state_io", event_appends=1)
 
     def list(self, *, limit: int = 20, before: Optional[str] = None) -> list[dict]:
         bounded_limit = max(1, min(limit, 100))

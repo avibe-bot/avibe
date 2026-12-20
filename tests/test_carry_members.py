@@ -89,6 +89,28 @@ def _fail_turn(conn):
     )
 
 
+def test_projection_floor_is_sql_only_and_does_not_change_fork_mask(engine, monkeypatch):
+    from sqlalchemy import event
+    from storage import carry_projection as carry
+
+    with engine.begin() as conn:
+        chain = [("ses_authority", None)]
+        assert not carry.read_projection(conn, chain).occurrences
+        _batch(conn, ["first", "second"], [[], []])
+        _fail_turn(conn)
+        conn.exec_driver_sql("UPDATE messages SET context_seq=7 WHERE id='left'")
+        mask = carry.fork_mask(conn, "ses_authority", 7)
+        assert mask and not carry.fork_mask(conn, "ses_authority", 6)
+        statements = []
+        event.listen(conn, "before_cursor_execute", lambda c, cu, s, p, *_: statements.append((s, p)))
+        monkeypatch.setattr(carry, "latest", lambda *_: SimpleNamespace(seq=6))
+        assert carry.read_projection(conn, chain).occurrences == {"left": (7, tuple(mask))}
+        monkeypatch.setattr(carry, "latest", lambda *_: SimpleNamespace(seq=7))
+        assert not carry.read_projection(conn, chain).occurrences
+        assert any("m.context_seq > ?" in sql and 7 in params for sql, params in statements)
+        assert carry.fork_mask(conn, "ses_authority", 7) == mask
+
+
 def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_path):
     # Neither same-name images nor identical multi-line prompts are identities.
     body = "same\n\n---\n\nbody"

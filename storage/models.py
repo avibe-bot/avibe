@@ -21,7 +21,6 @@ from sqlalchemy import (
 )
 
 from storage.delivery_states import DELIVERY_STATES
-from storage.envelope_tap_index import TAP_INDEX, TAP_KEY, TAP_PREDICATE, TAP_STAMP
 from storage.job_watch_index import (
     JOB_WATCH_OWNER_INDEX,
     JOB_WATCH_OWNER_KEY,
@@ -1006,7 +1005,6 @@ messages = Table(
         sqlite_where=text(VIBEY_RECOVERY_INPUT_PREDICATE),
     ),
     Index("ix_who_messages_legacy", "author", "session_id", "type", "delivered_at", "created_at", "id"),
-    Index(TAP_INDEX, text(TAP_KEY), 'session_id', text(TAP_STAMP), sqlite_where=text(TAP_PREDICATE)),
     Index("ix_messages_session_created", "session_id", "created_at"),
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),
@@ -1020,6 +1018,23 @@ messages = Table(
         "read_at",
         text("coalesce(delivered_at, created_at)"),
         "id",
+    ),
+    # Keep author/read_at as keys as well as filters: SQLite needs both to
+    # cover the probes. The unfiltered indexes above remain for rollback.
+    Index(
+        "ix_messages_unread_scope_open",
+        "platform", "type", "author", "read_at", "scope_id", "session_id",
+        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
+    ),
+    Index(
+        "ix_messages_unread_session_open",
+        "platform", "type", "author", "read_at", "session_id",
+        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
+    ),
+    Index(
+        "ix_messages_mark_read_open",
+        "session_id", "author", "read_at", text("coalesce(delivered_at, created_at)"), "id",
+        sqlite_where=text("author = 'agent' AND read_at IS NULL"),
     ),
     Index(
         "ix_messages_inbox_activity",
@@ -1069,6 +1084,7 @@ session_envelopes = Table(
     Column("closed_at", String, nullable=True),
     Column("closed_by", String, nullable=True),
     Column("closed_by_message_id", String, nullable=True),
+    Column("answered_at", String, nullable=True),
     Index(
         "ix_session_envelopes_open_session",
         "session_id",

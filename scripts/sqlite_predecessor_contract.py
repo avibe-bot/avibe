@@ -71,7 +71,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     # Neither opener pins ix_messages_scope_unread. Both use ix_messages_unread_scope / ix_messages_unread_session
     # for unread counts; ix_messages_scope_created still serves _scope_has_history and the scope_id FK cascade.
     '20261220_0127',
-    '20261220_0129',  # Optional display evidence: no unindexed tap lookup on predecessor homes.
+    '20261220_0129',  # Optional partial indexes; keep the unfiltered paths for 3.2.15 rollback.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',
@@ -83,6 +83,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261219_0124',  # Ordinary open checks secure_issued_at in model metadata.
     '20261219_0125',  # Ordinary open and Session deletion require session_status in model metadata.
     '20261220_0128',  # Ordinary envelope writes require the additive table in model metadata.
+    '20261220_0130',  # Head admission requires session_envelopes.answered_at in model metadata.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}
 TABLES = ("scope_settings", "agent_sessions", "runtime_records", "run_definitions", "messages", "agent_events", "state_meta")

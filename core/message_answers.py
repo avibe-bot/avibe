@@ -274,6 +274,10 @@ def bind(conn, session_id: str, principal: str, answer: Answer, delivery_id: str
             delivery_id=delivery_id,
         )
     )
+    if not answer.quick:
+        from storage.envelopes import record_answer
+
+        record_answer(conn, session_id, answer.request_id)
 
 
 def acknowledge(conn, session_id: str, principal: str, answer: Answer, delivery_id: str) -> tuple[dict[str, Any], bool]:

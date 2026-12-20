@@ -70,6 +70,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 import psutil
 
+from core.read_attribution import track_read_op
 from core.agent_core.tools import windows_files, windows_job
 from core.agent_core.tools.base import CallInstance, JobStatus
 from core.agent_core.tools.paths import os_reason, read_in_worker, run_to_end
@@ -759,29 +760,31 @@ class LocalJobHost:
         that falls behind the kept tail jumps forward: the new offset then
         exceeds ``since + len(data)`` by the bytes dropped from disk (J4).
         """
-        head_path = self.output_path(job_id)
-        try:
-            head_size = os.path.getsize(head_path)
-        except FileNotFoundError:
-            self.meta(job_id)
-            return b"", since
-        if since < head_size:
-            with _open_for_reading(head_path, binary=True) as handle:
-                handle.seek(since)
-                data = handle.read(min(OUTPUT_CHUNK_BYTES, head_size - since))
-            return data, since + len(data)
-        try:
-            with _open_for_reading(self._path(job_id, "tail.log"), binary=True) as handle:
-                header = _TAIL_HEADER.fullmatch(handle.readline(64))
-                if header is None:
-                    raise ValueError("tail.log header")
-                tail_start = int(header.group(1))
-                start = max(since, tail_start)
-                handle.seek(start - tail_start, os.SEEK_CUR)
-                data = handle.read(OUTPUT_CHUNK_BYTES)
-        except (FileNotFoundError, ValueError):
-            return b"", since
-        return data, start + len(data)
+        # The loop watchdog identifies this method by its own code object.
+        with track_read_op("job_output"):
+            head_path = self.output_path(job_id)
+            try:
+                head_size = os.path.getsize(head_path)
+            except FileNotFoundError:
+                self.meta(job_id)
+                return b"", since
+            if since < head_size:
+                with _open_for_reading(head_path, binary=True) as handle:
+                    handle.seek(since)
+                    data = handle.read(min(OUTPUT_CHUNK_BYTES, head_size - since))
+                return data, since + len(data)
+            try:
+                with _open_for_reading(self._path(job_id, "tail.log"), binary=True) as handle:
+                    header = _TAIL_HEADER.fullmatch(handle.readline(64))
+                    if header is None:
+                        raise ValueError("tail.log header")
+                    tail_start = int(header.group(1))
+                    start = max(since, tail_start)
+                    handle.seek(start - tail_start, os.SEEK_CUR)
+                    data = handle.read(OUTPUT_CHUNK_BYTES)
+            except (FileNotFoundError, ValueError):
+                return b"", since
+            return data, start + len(data)
 
     async def kill(self, job_id: str, *, reason: str = STOP_KILLED) -> None:
         """Terminate the job's process tree, background children included, if it is provably the job's.

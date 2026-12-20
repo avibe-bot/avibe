@@ -14785,6 +14785,10 @@ async def sessions_messages_create(session_id: str):
                 ).delivery
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row["id"])
+                if reserved_answer.quick:
+                    from storage.envelopes import record_answer
+
+                    record_answer(conn, session_id, reserved_answer.request_id)
             if not (answer_action or retry_for or keep_draft):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id)

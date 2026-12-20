@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, ContextManager, Iter
 from sqlalchemy import and_, bindparam, exists, func, literal, or_, select, text, update
 from sqlalchemy.engine import Connection, Engine
 
+from core.read_attribution import track_read_op
 from config.json_time import utc_now_iso as _utc_now_iso
 from core.delivery_target import normalize_message_kind
 from core.agent_input import AgentInputMetadata, harness_hint, harness_source, im_dispatch_text
@@ -2640,6 +2641,7 @@ class SessionTurnManager:
                     ):
                         return _NO_WAKE_OUTCOME
 
+                    @track_read_op("delivery_tx")
                     def _wake_tx() -> tuple[str | None, frozenset[str], bool]:
                         owner = start_owner
                         if (
@@ -3068,6 +3070,7 @@ class SessionTurnManager:
         )
 
     @classmethod
+    @track_read_op("delivery_tx")
     def _claim_start_batch(
         cls,
         conn: Connection,
@@ -4192,6 +4195,7 @@ class SessionTurnManager:
             observed_turn_id = str(turn["id"])
             observed_native_id = identity[1]
 
+            @track_read_op("delivery_tx")
             def _bind_observed_native() -> tuple[dict[str, Any] | None, tuple[str, str] | None]:
                 with self._sqlite_engine().begin() as conn:
                     reserve_write_lock(conn)
@@ -4299,6 +4303,7 @@ class SessionTurnManager:
                     )
                 )
 
+                @track_read_op("delivery_tx")
                 def _admit_p3_tx() -> tuple[
                     DeliveryResult | None,
                     dict[str, Any] | None,
@@ -4760,6 +4765,7 @@ class SessionTurnManager:
                 ):
                     start_owner = replace(start_owner, admitted=False)
 
+                @track_read_op("delivery_tx")
                 def _admit_p1_tx() -> tuple[
                     DeliveryResult | None,
                     dict[str, Any] | None,
@@ -5202,6 +5208,7 @@ class SessionTurnManager:
                 ):
                     start_owner = replace(start_owner, admitted=False)
 
+                @track_read_op("delivery_tx")
                 def _promote_fifo_head_tx() -> tuple[
                     DeliveryResult | None,
                     list[dict[str, Any]],
@@ -5685,6 +5692,7 @@ class SessionTurnManager:
         browser = getattr(self, "browser_channel", None)
         accepted_delivery_ids: tuple[str, ...] = ()
 
+        @track_read_op("delivery_tx")
         def _persist_steer_receipt() -> tuple[
             DeliveryResult | None,
             bool,
@@ -5901,6 +5909,7 @@ class SessionTurnManager:
                 tx_session_id,
             )
 
+        @track_read_op("delivery_tx")
         def _persist_steer_recovery_fence() -> None:
             with self._sqlite_engine().begin() as conn:
                 reserve_write_lock(conn)
@@ -6921,6 +6930,7 @@ class SessionTurnManager:
         resolved_backend = self._context_backend(resolved)
         shared_bot_inputs = [row for row in deliveries if delivery_store.web_bot_conversation_identity(row) is not None]
 
+        @track_read_op("delivery_tx")
         def validate_start():
             # Shared-bot starts wait on a file-backed watermark and take the
             # write lock off-loop before checking authority. Ordinary starts
@@ -8498,6 +8508,7 @@ class SessionTurnManager:
         # Without execution proof keep the existing bounded restart policy.
         return ("restart_unknown_start", None) if restart else None
 
+    @track_read_op("terminal_tx")
     def _run_terminalize_transaction(
         self,
         *,
@@ -10484,6 +10495,7 @@ class SessionTurnManager:
                 exc_info=True,
             )
 
+    @track_read_op("delivery_tx")
     def _commit_native_start_db(
         self,
         *,

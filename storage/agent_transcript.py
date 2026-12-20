@@ -103,7 +103,7 @@ from core.agent_core.messages import (
 from storage import agent_events_service, media_service, message_deliveries as delivery_store, messages_service, session_cache
 from storage.agent_session_rows import reserve_write_lock
 from storage.context_boundary import latest as latest_return
-from storage.db import retry_sqlite_write
+from storage.db import retry_sqlite_write, try_read_index
 from storage.delivery_states import CLAIMABLE_QUEUE_STATES, FENCE_STATES
 from storage.message_deliveries import TURN_OWNER_STATES
 from storage.models import (
@@ -757,7 +757,7 @@ class SQLiteTranscriptStore:
 
     def _commit(self, work: Callable[[Connection], _T]) -> _T:
         def attempt() -> _T:
-            with self._engine.begin() as conn:
+            with track_read_op("transcript_mutate"), self._engine.begin() as conn:
                 reserve_write_lock(conn)
                 return work(conn)
 
@@ -980,6 +980,7 @@ def resolve_fork_point(
     return latest_cut(entries, unended_input_seq=unended)
 
 
+@track_read_op("turn_history")
 def _unended_input_seq(conn: Connection, session_id: str, entries: Sequence[ContextEntry]) -> Optional[int]:
     """The first input of the earliest unfinished Turn (C-10 ``fork.md`` section 2).
 
@@ -1242,6 +1243,24 @@ def call_instance_result(
     return _event_entry(row["session_id"], row)
 
 
+_RECOVERY_TURN_INDEX = "ix_agent_events_turn_sequence_id"
+
+
+def _recovered_watch_query(session_id: str, turn_id: str, *, pinned: bool = True):
+    from core.agent_core.agent.recovery import RECOVERED
+
+    # The session/type/seq index avoids a sort by visiting the entire Session.
+    # Sort only this Turn's matching results instead.
+    hint = f" INDEXED BY {_RECOVERY_TURN_INDEX}" if pinned else ""
+    return text(
+        f"SELECT content_json FROM agent_events{hint} WHERE session_id=:sid AND turn_id=:tid "
+        "AND event_type=:kind AND visibility=:visibility AND json_extract(content_json,:recovered)=1 "
+        "AND json_extract(content_json,'$.details.watch_id') IS NOT NULL ORDER BY context_seq"
+    ).bindparams(sid=session_id, tid=turn_id, kind=_EVENT_TYPE_BY_KIND["tool_result"],
+                 visibility=CONTEXT_VISIBILITY, recovered=f"$.details.{RECOVERED}")
+
+
+@track_read_op("turn_history")
 def recovered_watch_ids(conn: Connection, session_id: str, turn_id: str) -> list[str]:
     """The Watches recovery handed a Turn's open calls to (``recovery.md`` T2), in context order.
 
@@ -1249,21 +1268,13 @@ def recovered_watch_ids(conn: Connection, session_id: str, turn_id: str) -> list
     the foreground window) was already reported to the model, so it is not work the
     Turn lost.
     """
-    from core.agent_core.agent.recovery import RECOVERED
+    def read(*, pinned: bool) -> list[str]:
+        rows = conn.execute(_recovered_watch_query(session_id, turn_id, pinned=pinned)).scalars()
+        return [str(json.loads(raw)["details"]["watch_id"]) for raw in rows]
 
-    rows = conn.execute(
-        select(agent_events.c.content_json)
-        .where(
-            agent_events.c.session_id == session_id,
-            agent_events.c.turn_id == turn_id,
-            agent_events.c.event_type == _EVENT_TYPE_BY_KIND["tool_result"],
-            agent_events.c.visibility == CONTEXT_VISIBILITY,
-            func.json_extract(agent_events.c.content_json, f"$.details.{RECOVERED}") == 1,
-            func.json_extract(agent_events.c.content_json, "$.details.watch_id").is_not(None),
-        )
-        .order_by(agent_events.c.context_seq)
-    ).scalars()
-    return [str(json.loads(raw)["details"]["watch_id"]) for raw in rows]
+    with try_read_index(_RECOVERY_TURN_INDEX):
+        return read(pinned=True)
+    return read(pinned=False)
 
 
 # A response that stopped this way is never final: the loop commits the partial a failed
@@ -1455,6 +1466,7 @@ def _context_rows(conn: Connection, session_id: str, bound: Optional[int], *, af
     return entries
 
 
+@track_read_op("turn_history")
 def _turn_context_entries(conn: Connection, session_id: str, turn_id: str) -> list[ContextEntry]:
     """Read one Turn through its owner indexes, without loading Session history or forks."""
     entries: list[ContextEntry] = []

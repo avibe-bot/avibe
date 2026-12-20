@@ -227,7 +227,7 @@ def test_list_inbox_sessions_defers_display_and_turn_subqueries_past_limit(
         assert any("ix_message_deliveries_message" in s for s in post_limit_steps), post_limit_steps
         assert any("LIST SUBQUERY" in s for s in post_limit_steps), post_limit_steps
         if not with_precomputed_unread:
-            assert any("ix_messages_unread_session" in s for s in post_limit_steps), post_limit_steps
+            assert any("COVERING INDEX ix_messages_unread_session_open (" in s for s in post_limit_steps), post_limit_steps
         assert not any(s.startswith("SCAN messages") for s in steps), steps
     finally:
         engine.dispose()

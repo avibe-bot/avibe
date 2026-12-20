@@ -160,6 +160,46 @@ def test_frozen_index_drops_are_mechanically_additive(filename):
     assert decision.permitted == "additive", decision.reason
 
 
+@pytest.mark.parametrize("name, keys", [
+    ("unread_scope", '"platform", "type", "author", "read_at", "scope_id", "session_id"'),
+    ("unread_session", '"platform", "type", "author", "read_at", "session_id"'),
+    ("mark_read", '"session_id", "author", "read_at", sa.text("coalesce(delivered_at, created_at)"), "id"'),
+])
+def test_open_message_indexes_require_exact_keys_predicate_and_flags(name, keys):
+    predicate = "author = 'agent' AND read_at IS NULL"
+    if name != "mark_read":
+        predicate += " AND type <> 'assistant'"
+    where = f', sqlite_where=sa.text("{predicate}")'
+    body = (
+        f'op.create_index("ix_messages_{name}_open", "messages", [{keys}], '
+        f'unique=False, if_not_exists=True{where})'
+    )
+    assert classify_migration_source(migration(body)).permitted == "additive"
+    changes = [
+        ('"messages"', '"other"'), ("_open", "_other"), ('"session_id"', '"scope_id"'),
+        ('"author", "read_at"', '"read_at", "author"'), ('"author", ', ""),
+        ('"author"', 'sa.text("author")'), (keys, keys + ', "id"'),
+        (where, ""), ("sqlite_where=sa.text", "sqlite_where="),
+        ("'agent'", "'user'"), ("IS NULL", "IS NOT NULL"), ("IS NULL", "IS NULL OR 1"),
+        ("unique=False", "unique=True"), ("unique=False, ", ""), ("unique=False", "unique=0"),
+        ("if_not_exists=True", "if_not_exists=False"), (", if_not_exists=True", ""),
+        ("if_not_exists=True", "if_not_exists=1"), (where, where + ', schema="main"'),
+        (where, where + ", schema=None"), (where, where + ", postgresql_concurrently=True"),
+    ]
+    if name == "mark_read":
+        changes.extend([
+            ("delivered_at, created_at", "created_at, delivered_at"), ("coalesce", "ifnull"),
+            ("sa.text(", "("), ('"id"', 'sa.text("id")'),
+            ("IS NULL", "IS NULL AND type <> 'assistant'"),
+        ])
+    else:
+        changes.extend([(" AND type <> 'assistant'", ""), ("'assistant'", "'result'"), ("<>", "!=")])
+    for old, new in changes:
+        forged = body.replace(old, new, 1)
+        assert forged != body
+        assert classify_migration_source(migration(forged)).permitted == "breaking", forged
+
+
 def test_job_watch_owner_only_allows_the_frozen_index():
     path = Path(__file__).resolve().parents[1] / "storage/alembic/versions/20261218_0123_job_watch_owner_index.py"
     source = path.read_text(encoding="utf-8")
