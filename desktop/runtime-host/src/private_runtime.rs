@@ -303,6 +303,17 @@ impl PrivateRuntimeBundle {
     /// install root. Those are superseded by the same rule: whatever is not a
     /// slot of the served id goes.
     pub fn prune_superseded(&self, active_root: &Path) -> Result<(), PrivateRuntimeError> {
+        self.prune_superseded_preserving(active_root, None)
+    }
+
+    /// Like [`Self::prune_superseded`], while also preserving `extra_keep_root`
+    /// (for example the Runtime tree named by an existing `current-runtime.json`
+    /// when publishing an updated pointer fails, per N5).
+    pub fn prune_superseded_preserving(
+        &self,
+        active_root: &Path,
+        extra_keep_root: Option<&Path>,
+    ) -> Result<(), PrivateRuntimeError> {
         let outside_root = || {
             PrivateRuntimeError::Install(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -332,13 +343,23 @@ impl PrivateRuntimeBundle {
         if !real_directory(&self.install_root)? {
             return Ok(());
         }
-        prune_trees(&self.trees_root, active_version, digest_prefix, None)?;
+        let extra_keep_canonical = extra_keep_root.and_then(|p| fs::canonicalize(p).ok());
+        prune_trees(
+            &self.trees_root,
+            active_version,
+            digest_prefix,
+            None,
+            extra_keep_root,
+            extra_keep_canonical.as_deref(),
+        )?;
         if self.trees_root != self.install_root {
             prune_trees(
                 &self.install_root,
                 active_version,
                 digest_prefix,
                 Some(&self.trees_root),
+                extra_keep_root,
+                extra_keep_canonical.as_deref(),
             )?;
         }
         Ok(())
@@ -349,14 +370,26 @@ impl PrivateRuntimeBundle {
     pub fn remove_all(&self) -> Result<(), PrivateRuntimeError> {
         let lock = install_root_lock(&self.install_root);
         let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reconcile terminal trampolines and retire `current-runtime.json`
+        // BEFORE deleting the private Runtime trees (B2).
+        crate::trampoline::reconcile_trampolines_on_uninstall(&self.install_root);
         if !real_directory(&self.install_root)? {
             return Ok(());
         }
         fs::remove_dir_all(&self.install_root).map_err(PrivateRuntimeError::Install)
     }
 
+    pub fn bundle_dir(&self) -> &Path {
+        &self.bundle_dir
+    }
+
     pub fn install_root(&self) -> &Path {
         &self.install_root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trees_root(&self) -> &Path {
+        &self.trees_root
     }
 
     pub fn manifest_runtime_version(&self) -> Result<String, PrivateRuntimeError> {
@@ -563,11 +596,25 @@ fn normalize_lock_key(path: &Path) -> PathBuf {
 
 /// Removes every entry of `root` except the two slots of the served id and
 /// `keep`.
+fn path_contains_keep(path: &Path, extra_keep: Option<&Path>, extra_keep_canonical: Option<&Path>) -> bool {
+    if extra_keep.is_some_and(|k| k == path || k.starts_with(path)) {
+        return true;
+    }
+    if let (Some(keep_canon), Ok(path_canon)) = (extra_keep_canonical, fs::canonicalize(path)) {
+        if keep_canon == path_canon || keep_canon.starts_with(&path_canon) {
+            return true;
+        }
+    }
+    false
+}
+
 fn prune_trees(
     root: &Path,
     active_version: &OsStr,
     digest_prefix: &str,
     keep: Option<&Path>,
+    extra_keep: Option<&Path>,
+    extra_keep_canonical: Option<&Path>,
 ) -> Result<(), PrivateRuntimeError> {
     if !real_directory(root)? {
         return Ok(());
@@ -588,7 +635,8 @@ fn prune_trees(
         if keep == Some(path.as_path()) {
             continue;
         }
-        if path == active_version {
+        let holds_extra_keep = path_contains_keep(&path, extra_keep, extra_keep_canonical);
+        if path == active_version || holds_extra_keep {
             if !real_directory(&path)? {
                 continue;
             }
@@ -603,7 +651,9 @@ fn prune_trees(
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(PrivateRuntimeError::Install(error)),
                 };
-                if !served_slots.contains(&candidate) {
+                if !served_slots.contains(&candidate)
+                    && !path_contains_keep(&candidate, extra_keep, extra_keep_canonical)
+                {
                     remove_install_path(&candidate)?;
                 }
             }
@@ -1989,5 +2039,43 @@ pub(crate) mod tests {
         assert!(active.root.is_dir());
 
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn prune_superseded_preserves_sibling_current_runtime_pointer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_dir = temp.path().join("bot.avibe.desktop");
+        let bundle_dir = temp.path().join("bundle");
+        let install_root = app_dir.join("runtime");
+        let bundle = PrivateRuntimeBundle::new(bundle_dir.clone(), install_root.clone());
+        let trees_root = bundle.trees_root().to_path_buf();
+        fs::create_dir_all(&bundle_dir).unwrap();
+
+        let active_root = trees_root.join("3.2.15").join("aaaaaaaaaaaaaaaa");
+        let old_root = trees_root.join("3.2.14").join("bbbbbbbbbbbbbbbb");
+        fs::create_dir_all(active_root.join("python/bin")).unwrap();
+        fs::create_dir_all(&old_root).unwrap();
+
+        let pointer_path = crate::trampoline::pointer_path_for_install_root(&install_root).unwrap();
+        let pointer = crate::trampoline::CurrentRuntimePointer::new(
+            "3.2.15".into(),
+            "a".repeat(64),
+            active_root.clone(),
+            active_root.join("python/bin/python3"),
+            active_root.join("tools/bin/node"),
+            active_root.join("tools/npm/bin/npm-cli.js"),
+            app_dir.join("backends"),
+        );
+        crate::trampoline::write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
+
+        bundle.prune_superseded(&active_root).expect("prune");
+
+        assert!(active_root.is_dir(), "active slot must remain");
+        assert!(!old_root.exists(), "superseded slot must be pruned");
+        assert_eq!(
+            crate::trampoline::read_current_runtime_pointer(&pointer_path),
+            Some(pointer),
+            "current-runtime.json must survive prune_superseded untouched"
+        );
     }
 }

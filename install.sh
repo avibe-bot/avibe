@@ -182,6 +182,12 @@ is_transient_bin_dir() {
     return 1
 }
 
+is_desktop_trampoline() {
+    # Regular executable shell wrapper installed by Avibe Desktop take-over.
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] &&
+        LC_ALL=C head -n 5 "$1" 2>/dev/null | LC_ALL=C grep -q '^# AVIBE_DESKTOP_TRAMPOLINE_V1$'
+}
+
 is_avibe_launcher() {
     # pip and uv generate this console script from vibe._fast_cli:main (or
     # legacy vibe.cli:main, including vibe-remote installs). Inspect it; never
@@ -212,6 +218,9 @@ marked_launcher_generation() {
 
 is_reusable_launcher() {
     local generation=""
+    if is_desktop_trampoline "$1"; then
+        return 0
+    fi
     if generation="$(marked_launcher_generation "$1")"; then
         [ -e "$1" ] || return 0
         # A retained home still owns its live public launcher.
@@ -538,9 +547,13 @@ uv_tool_install() {
     local previous_target=""
     local source_snapshot=""
     local repair_generation=""
+    local was_desktop_trampoline=0
     if ! launcher_destination_is_available "$stable_bin_dir"; then
         warn "Refusing to replace an unrecognized vibe entrypoint in $stable_bin_dir"
         return 1
+    fi
+    if is_desktop_trampoline "$stable_bin_dir/vibe"; then
+        was_desktop_trampoline=1
     fi
     if [ -L "$stable_bin_dir/vibe" ] && [ ! -e "$stable_bin_dir/vibe" ]; then
         repair_generation="$(marked_launcher_generation "$stable_bin_dir/vibe")" || return 1
@@ -562,7 +575,7 @@ uv_tool_install() {
         rm -rf -- "$generation_root"
         return 1
     fi
-    if [ -z "$repair_generation" ] && [ -e "$stable_bin_dir/vibe" ]; then
+    if [ -z "$repair_generation" ] && [ -e "$stable_bin_dir/vibe" ] && ! is_desktop_trampoline "$stable_bin_dir/vibe"; then
         previous_target="$(resolve_binary_path "$stable_bin_dir/vibe" || true)"
         local current_protocol=""
         current_protocol="$(
@@ -622,6 +635,16 @@ uv_tool_install() {
         # activation as if we were still bootstrapping an empty destination.
         if [ -n "$repair_generation" ] && { [ -e "$stable_bin_dir/vibe" ] ||
             [ "$(marked_launcher_generation "$stable_bin_dir/vibe")" != "$repair_generation" ]; }; then
+            warn "Refusing to replace a changed vibe entrypoint in $stable_bin_dir"
+            rm -rf -- "$generation_root"
+            return 1
+        fi
+        # Likewise, if the destination was an Avibe Desktop trampoline before
+        # uv staging, recheck that nothing replaced it with a non-trampoline
+        # entrypoint while staging ran.
+        if [ "$was_desktop_trampoline" -eq 1 ] &&
+            { [ -e "$stable_bin_dir/vibe" ] || [ -L "$stable_bin_dir/vibe" ]; } &&
+            ! is_desktop_trampoline "$stable_bin_dir/vibe"; then
             warn "Refusing to replace a changed vibe entrypoint in $stable_bin_dir"
             rm -rf -- "$generation_root"
             return 1
@@ -1561,6 +1584,10 @@ report_remaining_vibe() {
             return 0
         fi
     done
+    if is_desktop_trampoline "$remaining"; then
+        info "Avibe Desktop's vibe launcher remains at $remaining. It belongs to the Avibe desktop app, so this installer left it in place."
+        return 0
+    fi
     if ! is_avibe_launcher "$remaining"; then
         info "Another vibe command remains at $remaining. This installer did not install it, so it was left in place."
         return 0

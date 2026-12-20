@@ -53,6 +53,12 @@ pub const DESKTOP_NPM_CLI_ENV: &str = "AVIBE_DESKTOP_NPM_CLI";
 /// Identifies the mutable root for app-private agent backends.
 pub const DESKTOP_BACKENDS_ROOT_ENV: &str = "AVIBE_DESKTOP_BACKENDS_ROOT";
 
+/// Identifies the installed Desktop app's bundled runtime resource directory
+/// (inside `Avibe.app/Contents/Resources/runtime` on macOS or the Desktop
+/// install directory on Windows) so plain `vibe stop` can verify whether the
+/// managing Desktop app is still installed.
+pub const DESKTOP_APP_BUNDLE_DIR_ENV: &str = "AVIBE_DESKTOP_APP_BUNDLE_DIR";
+
 /// How the shell starts a Runtime.
 ///
 /// `start` is idempotent: it brings up what is missing without stopping what is
@@ -343,6 +349,12 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
 
     fn prune_superseded(&self) {}
 
+    /// Atomically publishes `<app_local_data_dir>/current-runtime.json` for
+    /// this bundled Runtime slot so terminal `vibe` trampolines follow updates.
+    fn publish_current_runtime_pointer(&self) -> bool {
+        false
+    }
+
     /// Read-only database revision pre-check using this launcher's Runtime
     /// against `avibe_home/state/vibe.sqlite` before stopping a live external
     /// service.
@@ -541,6 +553,7 @@ impl RuntimeLauncher for InstalledVibeLauncher {
             command: RuntimeCommand::installed(self.resolve_executable()?),
             expected_runtime_id: None,
             cleanup: None,
+            pointer: None,
             // A development shell drives an install it does not own and has no
             // application data directory to write diagnostics into.
             log: BootstrapLog::disabled(),
@@ -583,6 +596,19 @@ impl RuntimeLauncher for BundledVibeLauncher {
             });
         }
         let runtime_id = runtime.runtime_id.clone();
+        let app_bundle_dir = self.bundle.bundle_dir().to_path_buf();
+        let pointer = self.bundle.manifest_runtime_version().ok().map(|version| {
+            crate::trampoline::CurrentRuntimePointer::new(
+                version,
+                runtime_id.clone(),
+                runtime.root.clone(),
+                runtime.python.clone(),
+                runtime.node.clone(),
+                runtime.npm_cli.clone(),
+                self.backend_root.clone(),
+            )
+            .with_app_bundle_dir(app_bundle_dir.clone())
+        });
         Ok(Arc::new(ResolvedVibeExecutable {
             command: RuntimeCommand::private(
                 runtime.root.clone(),
@@ -591,9 +617,11 @@ impl RuntimeLauncher for BundledVibeLauncher {
                 runtime.npm_cli,
                 self.backend_root.clone(),
                 &runtime_id,
+                Some(app_bundle_dir),
             ),
             expected_runtime_id: Some(runtime_id),
             cleanup: Some((self.bundle.clone(), runtime.root)),
+            pointer,
             log: self.log.clone(),
             login_path: OnceLock::new(),
             wants_runtime_replaced: AtomicBool::new(false),
@@ -650,6 +678,7 @@ struct ResolvedVibeExecutable {
     command: RuntimeCommand,
     expected_runtime_id: Option<String>,
     cleanup: Option<(PrivateRuntimeBundle, PathBuf)>,
+    pointer: Option<crate::trampoline::CurrentRuntimePointer>,
     log: BootstrapLog,
     /// The `PATH` this attempt's Runtime start inherits. See `login_path`.
     login_path: OnceLock<LoginPath>,
@@ -846,18 +875,14 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         )
     }
 
-    fn stop_for_home(&self, _runtime_id: &str, avibe_home: &Path) -> CliOutcome {
-        // Use home-scoped `vibe stop` (NOT `--expect-runtime-id`, which scans
-        // ALL processes of this user carrying the bundle archive SHA across
-        // every AVIBE_HOME). Because `self.command` is the private bundle
-        // carrying `AVIBE_DESKTOP_RUNTIME_ID` and running from the bundle tree,
-        // `cmd_stop()` enforces `desktop_caller_provenance()` on ONLY
-        // `avibe_home`'s service, UI, opencode, and connector — refusing with
-        // exit 3 if any process of `avibe_home` is foreign, and never touching
-        // another home running this same Desktop build.
+    fn stop_for_home(&self, runtime_id: &str, avibe_home: &Path) -> CliOutcome {
+        // Dedicated Desktop-only home-scoped rollback stop (`vibe desktop
+        // stop-home --expect-runtime-id <id>`, stamped with `AVIBE_DESKTOP_SHELL=1`
+        // by `lifecycle_command`), keeping Desktop rollback dispatch strictly
+        // separate from user-facing `vibe stop`.
         run_lifecycle_verb(
             &self.command,
-            &HOME_SCOPED_STOP_ARGS,
+            &home_scoped_stop_arguments(runtime_id),
             Some(avibe_home),
             false,
             &self.log,
@@ -884,9 +909,48 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         self.log.record(event, &[]);
     }
 
+    fn publish_current_runtime_pointer(&self) -> bool {
+        let (Some((bundle, _)), Some(pointer)) = (&self.cleanup, &self.pointer) else {
+            return false;
+        };
+        let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
+            return false;
+        };
+        let ok = crate::trampoline::write_current_runtime_pointer(&pointer_path, pointer).is_ok();
+        self.log.record(
+            "runtime.pointer",
+            &[("outcome", if ok { "ok" } else { "failed" }.to_owned())],
+        );
+        ok
+    }
+
     fn prune_superseded(&self) {
-        if let Some((bundle, active_root)) = &self.cleanup {
+        let Some((bundle, active_root)) = &self.cleanup else {
+            return;
+        };
+        // Always advance `current-runtime.json` to the proved active slot
+        // BEFORE deleting superseded Runtime trees.
+        if self.publish_current_runtime_pointer() {
             let _ = bundle.prune_superseded(active_root);
+            return;
+        }
+        // Pointer publish failed (e.g. future schema_version 2 after downgrade,
+        // disk full, or unreadable pointer). Prune everything EXCEPT the active
+        // tree and any tree the existing pointer names; skip pruning entirely
+        // only when an existing pointer cannot be read (N5).
+        let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
+            return;
+        };
+        match std::fs::symlink_metadata(&pointer_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = bundle.prune_superseded(active_root);
+                return;
+            }
+            Err(_) => return,
+            Ok(_) => {}
+        }
+        if let Some(pointed_root) = crate::trampoline::read_pointer_runtime_root_any_schema(&pointer_path) {
+            let _ = bundle.prune_superseded_preserving(active_root, Some(&pointed_root));
         }
     }
 
@@ -940,6 +1004,7 @@ impl RuntimeCommand {
         npm_cli: PathBuf,
         backends_root: PathBuf,
         runtime_id: &str,
+        app_bundle_dir: Option<PathBuf>,
     ) -> Self {
         // Only the relocatable vibe entry point belongs on the shared PATH.
         // In particular, exposing bundled Node pairs an external npm shebang
@@ -966,21 +1031,27 @@ impl RuntimeCommand {
                 OsString::from("-m"),
                 OsString::from("vibe"),
             ],
-            environment: vec![
-                (OsString::from("VIBE_SHOW_RUNTIME_NODE_BIN"), node.into_os_string()),
-                (OsString::from(DESKTOP_NPM_CLI_ENV), npm_cli.into_os_string()),
-                (
-                    OsString::from(DESKTOP_BACKENDS_ROOT_ENV),
-                    backends_root.into_os_string(),
-                ),
-                (OsString::from(DESKTOP_MANAGED_RUNTIME_ENV), OsString::from("1")),
-                (OsString::from(DESKTOP_RUNTIME_ROOT_ENV), runtime_root.into_os_string()),
-                (OsString::from("AVIBE_DESKTOP_RUNTIME_ID"), OsString::from(runtime_id)),
-                // For descendants: child interpreters the Runtime starts do not
-                // all run under `-I`, and those do honour this. The `-B` above is
-                // what covers this process itself.
-                (OsString::from("PYTHONDONTWRITEBYTECODE"), OsString::from("1")),
-            ],
+            environment: {
+                let mut env = vec![
+                    (OsString::from("VIBE_SHOW_RUNTIME_NODE_BIN"), node.into_os_string()),
+                    (OsString::from(DESKTOP_NPM_CLI_ENV), npm_cli.into_os_string()),
+                    (
+                        OsString::from(DESKTOP_BACKENDS_ROOT_ENV),
+                        backends_root.into_os_string(),
+                    ),
+                    (OsString::from(DESKTOP_MANAGED_RUNTIME_ENV), OsString::from("1")),
+                    (OsString::from(DESKTOP_RUNTIME_ROOT_ENV), runtime_root.into_os_string()),
+                    (OsString::from("AVIBE_DESKTOP_RUNTIME_ID"), OsString::from(runtime_id)),
+                    // For descendants: child interpreters the Runtime starts do not
+                    // all run under `-I`, and those do honour this. The `-B` above is
+                    // what covers this process itself.
+                    (OsString::from("PYTHONDONTWRITEBYTECODE"), OsString::from("1")),
+                ];
+                if let Some(bundle_dir) = app_bundle_dir {
+                    env.push((OsString::from(DESKTOP_APP_BUNDLE_DIR_ENV), bundle_dir.into_os_string()));
+                }
+                env
+            },
             path_prefix: vec![cli_dir],
             withholds_inherited_python: true,
         }
@@ -1945,7 +2016,9 @@ fn stop_arguments(runtime_id: &str) -> [&str; 3] {
     ["stop", "--expect-runtime-id", runtime_id]
 }
 
-const HOME_SCOPED_STOP_ARGS: [&str; 1] = ["stop"];
+fn home_scoped_stop_arguments(runtime_id: &str) -> [&str; 4] {
+    ["desktop", "stop-home", "--expect-runtime-id", runtime_id]
+}
 
 /// Runs one lifecycle verb to completion and reads its verdict.
 ///
@@ -2933,6 +3006,7 @@ mod tests {
             command: RuntimeCommand::installed(executable),
             expected_runtime_id: Some("a".repeat(64)),
             cleanup: None,
+            pointer: None,
             log: BootstrapLog::disabled(),
             login_path: OnceLock::new(),
             wants_runtime_replaced: AtomicBool::new(false),
@@ -3202,6 +3276,7 @@ mod tests {
             tree.join("tools/npm/bin/npm-cli.js"),
             dir.join("backends"),
             &"a".repeat(64),
+            None,
         );
         let mut process = Command::new(&command.executable);
         for (name, value) in &command.environment {
@@ -3258,6 +3333,7 @@ mod tests {
             tree.join("tools/npm/bin/npm-cli.js"),
             dir.join("backends"),
             &"a".repeat(64),
+            None,
         );
         let inherited = [
             (
@@ -3638,6 +3714,7 @@ mod tests {
             npm_cli,
             backends_root,
             &"a".repeat(64),
+            None,
         );
         let path_entries: Vec<_> = env::split_paths(&command.path(Some(&inherited)).expect("private PATH")).collect();
         assert_eq!(path_entries, [runtime_root.join("bin"), PathBuf::from("/usr/bin")]);
@@ -3739,6 +3816,7 @@ mod tests {
             tree.join("tools/npm/bin/npm-cli.js"),
             dir.join("backends"),
             &"a".repeat(64),
+            None,
         );
         let login_path = env::join_paths([&external]).expect("test-owned PATH");
 
@@ -3760,6 +3838,7 @@ mod tests {
             PathBuf::from("/private/runtime/tools/npm/bin/npm-cli.js"),
             PathBuf::from("/private/backends"),
             &"a".repeat(64),
+            None,
         );
         let login_path = env::join_paths(["/login/nvm/bin", "/usr/bin"]).expect("PATH");
 
@@ -4048,7 +4127,8 @@ mod tests {
         apply_clean_external_env(&mut command, inherited);
         let removed: Vec<String> = command
             .get_envs()
-            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
         for forbidden in [
             "AVIBE_DESKTOP_RUNTIME_ID",
@@ -4131,12 +4211,10 @@ mod tests {
     }
 
     #[test]
-    fn home_scoped_stop_never_passes_bundle_wide_expect_runtime_id() {
-        assert_eq!(HOME_SCOPED_STOP_ARGS, ["stop"]);
-        assert!(
-            !HOME_SCOPED_STOP_ARGS.contains(&"--expect-runtime-id"),
-            "home-scoped rollback stop must never pass bundle-wide --expect-runtime-id"
-        );
+    fn home_scoped_stop_uses_distinct_desktop_subcommand() {
+        let id = "a".repeat(64);
+        let args = home_scoped_stop_arguments(&id);
+        assert_eq!(args, ["desktop", "stop-home", "--expect-runtime-id", id.as_str()]);
     }
 
     #[test]
@@ -4551,5 +4629,69 @@ mod tests {
             .success());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn prune_superseded_keeps_pointed_tree_and_prunes_others_or_skips_when_pointer_unreadable() {
+        let root = scratch_dir("prune-n5-pointer-fail");
+        let app_dir = root.join("bot.avibe.desktop");
+        let install_root = app_dir.join("runtime");
+        let trees_root = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone())
+            .trees_root()
+            .to_path_buf();
+        let stale_tree = trees_root.join("3.2.13").join("0000000000000000");
+        let pointed_tree = trees_root.join("3.2.14").join("1111111111111111");
+        let new_tree = trees_root.join("3.2.15").join("2222222222222222");
+        std::fs::create_dir_all(&stale_tree).unwrap();
+        std::fs::create_dir_all(&pointed_tree).unwrap();
+        std::fs::create_dir_all(&new_tree).unwrap();
+        std::fs::write(stale_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+        std::fs::write(pointed_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+        std::fs::write(new_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+
+        let pointer_path = crate::trampoline::pointer_path_for_install_root(&install_root).unwrap();
+        let make_resolved = |bundle: PrivateRuntimeBundle| ResolvedVibeExecutable {
+            command: RuntimeCommand::installed(new_tree.join("python/bin/python3")),
+            expected_runtime_id: Some("b".repeat(64)),
+            cleanup: Some((bundle, new_tree.clone())),
+            pointer: Some(crate::trampoline::CurrentRuntimePointer::new(
+                "3.2.15".into(),
+                "b".repeat(64),
+                new_tree.clone(),
+                new_tree.join("python/bin/python3"),
+                new_tree.join("tools/bin/node"),
+                new_tree.join("tools/npm/bin/npm-cli.js"),
+                app_dir.join("backends"),
+            )),
+            log: BootstrapLog::disabled(),
+            login_path: OnceLock::new(),
+            wants_runtime_replaced: AtomicBool::new(false),
+        };
+
+        // Case 1: newer schema_version 2 points to `pointed_tree` -> publish fails,
+        // `pointed_tree` and `new_tree` are KEPT, while `stale_tree` IS pruned (N5).
+        let payload = serde_json::json!({
+            "schema_version": 2,
+            "runtime_root": pointed_tree.to_string_lossy(),
+        });
+        std::fs::write(&pointer_path, payload.to_string()).unwrap();
+        let resolved = make_resolved(PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone()));
+        assert!(!resolved.publish_current_runtime_pointer());
+        resolved.prune_superseded();
+        assert!(pointed_tree.exists(), "tree named by existing pointer must be kept");
+        assert!(new_tree.exists(), "active tree must be kept");
+        assert!(!stale_tree.exists(), "unrelated stale tree must still be pruned");
+
+        // Case 2: pointer is unreadable/corrupt directory -> skip prune entirely!
+        let stale_tree2 = trees_root.join("3.2.12").join("3333333333333333");
+        std::fs::create_dir_all(&stale_tree2).unwrap();
+        std::fs::remove_file(&pointer_path).unwrap();
+        std::fs::create_dir_all(&pointer_path).unwrap();
+        resolved.prune_superseded();
+        assert!(
+            stale_tree2.exists() && pointed_tree.exists(),
+            "unreadable pointer must skip pruning entirely"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }
