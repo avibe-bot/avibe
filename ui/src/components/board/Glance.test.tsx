@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import i18n from '@/i18n';
-import { deriveGlance, type BoardBot, type BoardSession, type EnvelopeRow } from '@/lib/board';
+import { OTHER_SESSIONS_LANE_KEY, deriveGlance, type BoardBot, type BoardSession, type EnvelopeRow } from '@/lib/board';
 import { clearLocalSnapshots } from '@/lib/localSnapshots';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 import { InboxPage } from '@/components/workbench/InboxPage';
@@ -598,5 +598,82 @@ describe('InboxPage mount gating', () => {
     expect(
       Boolean(glance.compareDocumentPosition(searchBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
+  });
+
+  it('renders the 其他会话 strip last with a 30 px desktop spacer, no phone spacer, muted semibold name, dots, and null-lane asks', async () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions: BoardSession[] = [
+      makeSession('pm_go', 'pm', 'go'),
+      { ...makeSession('other_stuck', 'pm', 'stuck'), lane_bot_handle: null, title: '构建失败' },
+      { ...makeSession('other_go', 'pm', 'go'), lane_bot_handle: null, title: '给域名续费' },
+    ];
+    const asks: EnvelopeRow[] = [
+      {
+        ...makeAsk('other_1', 'pm', { when: 'blocked', subject: '确认生产部署窗口' }),
+        lane_bot_handle: null,
+        bot_handle: null,
+        session_id: 'other_stuck',
+        session_title: '构建失败',
+      },
+      {
+        ...makeAsk('other_2', 'pm', { when: 'today', subject: '是否清理旧备份' }),
+        lane_bot_handle: null,
+        bot_handle: null,
+        session_id: 'other_go',
+        session_title: '给域名续费',
+      },
+      {
+        ...makeAsk('other_3', 'pm', { when: 'whenever', subject: '下周复盘议题' }),
+        lane_bot_handle: null,
+        bot_handle: null,
+        session_id: 'other_go',
+        session_title: '给域名续费',
+      },
+    ];
+
+    const vm = deriveGlance({ bots, sessions, asks, otherName: '其他会话' });
+    const { container, rerender } = render(
+      <Glance lanes={vm.lanes} allClear={vm.allClear} phone={false} still />,
+    );
+
+    const strips = Array.from(container.querySelectorAll<HTMLElement>('[data-glance-bot]'));
+    expect(strips.map((el) => el.dataset.glanceBot)).toEqual(['pm', OTHER_SESSIONS_LANE_KEY]);
+
+    const otherStrip = strips[1]!;
+    expect(otherStrip.querySelector('[data-live-bot-face]')).toBeNull();
+    expect(otherStrip.querySelector('[data-live-bot-sentence]')).toBeNull();
+    // Desktop has an empty 30 px (size-7.5) aria-hidden spacer aligning the name with Bots.
+    const spacer = otherStrip.querySelector('span[aria-hidden="true"].size-7\\.5');
+    expect(spacer).not.toBeNull();
+    const otherNameEl = otherStrip.querySelector<HTMLElement>(
+      `[data-live-bot-name="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    expect(otherNameEl.textContent).toBe('其他会话');
+    expect(otherNameEl.className).toContain('text-scope-lead');
+    expect(otherNameEl.className).toContain('font-semibold');
+    expect(otherNameEl.className).toContain('text-muted');
+    expect(otherStrip.querySelectorAll('[data-live-dot-phase]')).toHaveLength(2);
+    expect(otherStrip.textContent).toContain('确认生产部署窗口');
+    expect(otherStrip.textContent).toContain('是否清理旧备份');
+    expect(otherStrip.textContent).toContain('还有 1 件');
+
+    // Phone omits the 30 px spacer so the name sits at the strip's left edge.
+    rerender(<Glance lanes={vm.lanes} allClear={vm.allClear} phone still />);
+    const phoneOtherStrip = container.querySelector<HTMLElement>(
+      `[data-glance-bot="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    expect(phoneOtherStrip.querySelector('span[aria-hidden="true"].size-7\\.5')).toBeNull();
+    expect(
+      phoneOtherStrip.querySelector(`[data-live-bot-name="${OTHER_SESSIONS_LANE_KEY}"]`)?.textContent,
+    ).toBe('其他会话');
+
+    // English catalog renders "Other Sessions" when otherName is resolved from i18n.
+    await i18n.changeLanguage('en');
+    const vmEn = deriveGlance({ bots, sessions, asks });
+    rerender(<Glance lanes={vmEn.lanes} allClear={vmEn.allClear} phone={false} still />);
+    expect(
+      container.querySelector(`[data-live-bot-name="${OTHER_SESSIONS_LANE_KEY}"]`)?.textContent,
+    ).toBe('Other Sessions');
+    await i18n.changeLanguage('zh');
   });
 });

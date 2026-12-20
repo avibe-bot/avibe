@@ -43,10 +43,10 @@ const boardBotsEn: BoardBot[] = [
 type T = [zh: string, en: string];
 interface RawSession {
   id: string;
-  bot: 'pm' | 'cso';
+  bot: 'pm' | 'cso' | null;
   state: BoardPhase;
   title: T;
-  line: T;
+  line: T | null;
   minutesAgo: number;
   waits?: T;
   parent?: T;
@@ -96,18 +96,32 @@ const BUSY_RAW: RawSession[] = [
   { id: 'secread', bot: 'cso', state: 'done', title: ['安全审读', 'Security review'], line: ['1 个高危，作者已修', '1 high finding, fixed by the author'], minutesAgo: 480 },
 ];
 
-function buildSessions(lang: 'zh' | 'en', quiet = false): BoardSession[] {
+const OTHER_RAW: RawSession[] = [
+  { id: 'other-build', bot: null, state: 'stuck', title: ['导出脚本构建失败', 'Export script build failed'], line: null, minutesAgo: 14 },
+  { id: 'renew', bot: null, state: 'go', title: ['给域名续费', 'Renew the domain'], line: null, minutesAgo: 8 },
+  { id: 'cdn', bot: null, state: 'wait', title: ['刷新线上 CDN 缓存', 'Purge the CDN cache'], line: null, minutesAgo: 9 },
+  { id: 'paper', bot: null, state: 'done', title: ['读论文：检索增强', 'Reading: retrieval augmentation'], line: null, minutesAgo: 180 },
+  { id: 'invoices', bot: null, state: 'done', title: ['整理十二月发票', 'Sort the December invoices'], line: null, minutesAgo: 180 },
+];
+
+function buildSessions(lang: 'zh' | 'en', quiet = false, includeOther = false): BoardSession[] {
   const pick = (text: T) => text[lang === 'en' ? 1 : 0];
   const quietWorking = new Set(['signing', 'rotate', 'drill']);
   const openAsksBySession = new Map<string, number>();
+  const allAsks = includeOther
+    ? [...(lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH), ...(lang === 'en' ? OTHER_ASKS_EN : OTHER_ASKS_ZH)]
+    : lang === 'en'
+      ? BUSY_ASKS_EN
+      : BUSY_ASKS_ZH;
   if (!quiet) {
-    for (const row of lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH) {
+    for (const row of allAsks) {
       if (row.expects === 'reply' && !row.answered_at) {
         openAsksBySession.set(row.session_id, (openAsksBySession.get(row.session_id) ?? 0) + 1);
       }
     }
   }
-  return BUSY_RAW.map((row) => {
+  const source = includeOther ? [...BUSY_RAW, ...OTHER_RAW] : BUSY_RAW;
+  return source.map((row) => {
     const backToWork = quiet && quietWorking.has(row.id);
     return {
       session_id: row.id,
@@ -115,9 +129,9 @@ function buildSessions(lang: 'zh' | 'en', quiet = false): BoardSession[] {
       lane_bot_handle: row.bot,
       dispatched_by_title: row.parent ? pick(row.parent) : null,
       state: backToWork ? 'go' : row.state,
-      state_source: 'digest',
+      state_source: row.line ? 'digest' : 'system',
       state_at: minsAgo(row.minutesAgo),
-      line: pick(row.line),
+      line: row.line ? pick(row.line) : null,
       waits_on: backToWork ? null : row.waits ? pick(row.waits) : null,
       blocked: backToWork ? false : row.blocked === true,
       asks_open: backToWork ? 0 : (openAsksBySession.get(row.id) ?? 0),
@@ -127,7 +141,7 @@ function buildSessions(lang: 'zh' | 'en', quiet = false): BoardSession[] {
 
 function askRow(
   message_id: string,
-  lane_bot_handle: string,
+  lane_bot_handle: string | null,
   subject: string,
   minutesAgo: number,
   extra: Partial<EnvelopeRow> = {},
@@ -197,11 +211,49 @@ const BUSY_ASKS_EN: EnvelopeRow[] = [
   askRow('outage', 'cso', 'Found the daily 04:00 outage: rule updates, now weekly', 360, { session_id: 'route', expects: 'read', session_title: 'Routing rules' }),
 ];
 
-function makeFixtures(lang: 'zh' | 'en', quiet = false): WorkbenchFixtures {
+const OTHER_ASKS_ZH: EnvelopeRow[] = [
+  askRow('other-cdn', null, '刷新线上 CDN 缓存前要清回源吗', 21, {
+    session_id: 'cdn',
+    when: 'blocked',
+    session_title: '刷新线上 CDN 缓存',
+  }),
+  askRow('other-domain', null, '主域名续费 1 年还是 3 年', 50, {
+    session_id: 'renew',
+    when: 'today',
+    session_title: '给域名续费',
+  }),
+  askRow('other-invoice', null, '十二月发票归档到哪个目录', 180, {
+    session_id: 'invoices',
+    when: 'whenever',
+    session_title: '整理十二月发票',
+  }),
+];
+
+const OTHER_ASKS_EN: EnvelopeRow[] = [
+  askRow('other-cdn', null, 'Purge origin cache before clearing CDN?', 21, {
+    session_id: 'cdn',
+    when: 'blocked',
+    session_title: 'Purge the CDN cache',
+  }),
+  askRow('other-domain', null, 'Renew the main domain for 1 or 3 years?', 50, {
+    session_id: 'renew',
+    when: 'today',
+    session_title: 'Renew the domain',
+  }),
+  askRow('other-invoice', null, 'Which folder for the December invoices?', 180, {
+    session_id: 'invoices',
+    when: 'whenever',
+    session_title: 'Sort the December invoices',
+  }),
+];
+
+function makeFixtures(lang: 'zh' | 'en', quiet = false, includeOther = false): WorkbenchFixtures {
   const bots = lang === 'en' ? boardBotsEn : boardBotsZh;
   const roster = lang === 'en' ? enBots : zhBots;
-  const sessions = buildSessions(lang, quiet);
-  const rows = quiet ? [] : lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH;
+  const sessions = buildSessions(lang, quiet, includeOther);
+  const baseRows = lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH;
+  const otherRows = lang === 'en' ? OTHER_ASKS_EN : OTHER_ASKS_ZH;
+  const rows = quiet ? [] : includeOther ? [...baseRows, ...otherRows] : baseRows;
   const api: Record<string, unknown> = {
     ...agentsApi,
     ...vaultApi({ grants: [], requests: [] }),
@@ -237,6 +289,10 @@ const base = {
 };
 const D = { ...base, width: 1440, height: 1000 };
 const P = { ...base, width: 390, height: 844 };
+
+const BOTH_THEMES: ('light' | 'dark')[] = ['light', 'dark'];
+const D_OTHER = { ...base, themes: BOTH_THEMES, width: 1440, height: 1240 };
+const P_OTHER = { ...base, themes: BOTH_THEMES, width: 390, height: 960 };
 
 const designFrames: FrameSpec[] = frames([
   {
@@ -336,6 +392,69 @@ const designFrames: FrameSpec[] = frames([
     fixtures: makeFixtures('zh', false),
     click: ['[data-live-handle="closed"]'],
     press: '[data-live-handle="open"]',
+    render: phoneInbox,
+  },
+  {
+    ...D_OTHER,
+    name: 'desktop-other',
+    title: '现场（实装）· 桌面 · 含「其他会话」末条泳道：无头像、无那句话、30 px/28 px 对齐占位、卡住计数含失败项目会话',
+    fixtures: makeFixtures('zh', false, true),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
+    ...D_OTHER,
+    name: 'desktop-other-en',
+    title: '现场（实装）· 桌面 · 英文 · 含 Other Sessions 末条泳道',
+    fixtures: makeFixtures('en', false, true),
+    render: desktopStandaloneOpen,
+  },
+  {
+    ...P_OTHER,
+    name: 'phone-other',
+    title: '现场（实装）· 手机 · 含「其他会话」泳道：卡住列计数 2，末组为「其他会话」（左缘对齐、无占位）',
+    fixtures: makeFixtures('zh', false, true),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    name: 'phone-other-en',
+    title: '现场（实装）· 手机 · 英文 · 含 Other Sessions 泳道',
+    fixtures: makeFixtures('en', false, true),
+    click: ['[data-live-handle="closed"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D_OTHER,
+    height: 1020,
+    name: 'glance-other',
+    title: '现场（实装）· 摘要 · 桌面 · 含「其他会话」末条：30 px 占位对齐伙伴名、固定点列、两条找你与「还有 1 件」',
+    fixtures: makeFixtures('zh', false, true),
+    render: desktopInbox,
+  },
+  {
+    ...D_OTHER,
+    height: 1020,
+    name: 'glance-other-en',
+    title: '现场（实装）· 摘要 · 桌面 · 英文 · 含 Other Sessions 末条',
+    fixtures: makeFixtures('en', false, true),
+    render: desktopInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1060,
+    name: 'glance-other-phone',
+    title: '现场（实装）· 摘要 · 手机 · 含「其他会话」末条：无占位左缘对齐、点阵、两条找你与「还有 1 件」',
+    fixtures: makeFixtures('zh', false, true),
+    render: phoneInbox,
+  },
+  {
+    ...P_OTHER,
+    height: 1060,
+    name: 'glance-other-phone-en',
+    title: '现场（实装）· 摘要 · 手机 · 英文 · 含 Other Sessions 末条',
+    fixtures: makeFixtures('en', false, true),
     render: phoneInbox,
   },
 ]);

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import type { BoardBot, BoardPhase, BoardSession } from './boardFeed';
+import { BOARD_PHASES, OTHER_SESSIONS_LANE_KEY, type BoardBot, type BoardPhase, type BoardSession } from './boardFeed';
 import { DEFAULT_QUIET_FOLD, deriveBoard, firstNonEmptyPhase } from './deriveBoard';
+import { deriveGlance } from './deriveGlance';
 import type { EnvelopeRow } from './types';
 
 function bot(handle: string, name: string, sentence: string | null = null): BoardBot {
@@ -31,7 +32,7 @@ function session(
 
 function ask(
   message_id: string,
-  lane_bot_handle: string,
+  lane_bot_handle: string | null,
   overrides: Partial<EnvelopeRow> = {},
 ): EnvelopeRow {
   return {
@@ -63,19 +64,29 @@ describe('deriveBoard', () => {
         session('s_go_2', 'cso', 'go', { line: '核对后续合入' }),
         session('s_wait_1', 'pm', 'wait', { waits_on: '审读和 CI' }),
         session('s_done_1', 'pm', 'done', { line: '已合入' }),
-        // Sessions with no Bot lane (null or unknown handle) are omitted until #5903 is decided.
+        // Sessions with a null lane form the last lane (其他会话); unknown non-null handles are omitted.
         session('s_orphan', 'unknown_bot', 'stuck'),
         session('s_null_lane', null, 'go'),
       ],
       asks: [],
+      otherName: '其他会话',
     });
 
     expect(vm.visible).toBe(true);
+    // Title count counts Bots only, while totalSessions includes 其他会话.
     expect(vm.botCount).toBe(2);
-    expect(vm.totalSessions).toBe(5);
-    expect(vm.counts).toEqual({ stuck: 1, go: 2, wait: 1, done: 1 });
+    expect(vm.totalSessions).toBe(6);
+    expect(vm.counts).toEqual({ stuck: 1, go: 3, wait: 1, done: 1 });
     expect(vm.firstNonEmptyPhase).toBe('stuck');
-    expect(vm.lanes.map((l) => l.bot)).toEqual(['pm', 'cso']);
+    expect(vm.lanes.map((l) => l.bot)).toEqual(['pm', 'cso', null]);
+    expect(vm.lanes[2]).toMatchObject({
+      bot: null,
+      key: OTHER_SESSIONS_LANE_KEY,
+      name: '其他会话',
+      sentence: null,
+      avatar: null,
+      askCount: 0,
+    });
     expect(vm.lanes[1]!.sentence).toBeNull();
     expect(vm.lanes[1]!.columns.stuck.sessions[0]).toMatchObject({
       id: 's_stuck',
@@ -242,5 +253,143 @@ describe('deriveBoard', () => {
       waitsOn: null,
       parent: null,
     });
+  });
+
+  it('omits the 其他会话 lane when idle and shows it for null-lane-only feeds (with or without Bots)', () => {
+    const idleOther = deriveBoard({
+      bots: [bot('pm', '产品经理')],
+      sessions: [session('s_pm', 'pm', 'go')],
+      asks: [],
+    });
+    expect(idleOther.lanes.map((l) => l.bot)).toEqual(['pm']);
+
+    // Null-lane sessions only with zero Bots configured still makes the board visible.
+    const nullSessionsOnly = deriveBoard({
+      bots: [],
+      sessions: [
+        session('s_fail', null, 'stuck', { title: 'Failed project run' }),
+        session('s_done', null, 'done', { title: 'Quick script' }),
+      ],
+      asks: [],
+      otherName: '其他会话',
+    });
+    expect(nullSessionsOnly.visible).toBe(true);
+    expect(nullSessionsOnly.botCount).toBe(0);
+    expect(nullSessionsOnly.totalSessions).toBe(2);
+    expect(nullSessionsOnly.counts).toEqual({ stuck: 1, go: 0, wait: 0, done: 1 });
+    expect(nullSessionsOnly.firstNonEmptyPhase).toBe('stuck');
+    expect(nullSessionsOnly.lanes).toHaveLength(1);
+    expect(nullSessionsOnly.lanes[0]!.key).toBe(OTHER_SESSIONS_LANE_KEY);
+
+    // Null-lane ask only (zero sessions today) still draws the lane so the ask is reachable.
+    const nullAskOnly = deriveBoard({
+      bots: [],
+      sessions: [],
+      asks: [ask('a_null', null, { session_id: 's_cli', session_title: 'CLI run', when: 'today' })],
+      otherName: '其他会话',
+    });
+    expect(nullAskOnly.visible).toBe(true);
+    expect(nullAskOnly.botCount).toBe(0);
+    expect(nullAskOnly.totalSessions).toBe(0);
+    expect(nullAskOnly.lanes).toHaveLength(1);
+    expect(nullAskOnly.lanes[0]!.askCount).toBe(1);
+  });
+
+  it('keeps board counts, lanes, title totals, and glance dots in exact agreement over a mixed Bots + null-lane feed', () => {
+    const bots = [bot('pm', '产品经理', '在带 2.5'), bot('cso', '首席安全官', '安全收尾')];
+    const sessions: BoardSession[] = [
+      // Bot pm: 1 go, 2 wait (1 blocked), 1 done
+      session('pm_go', 'pm', 'go', { title: '搜索改造' }),
+      session('pm_wait_blk', 'pm', 'wait', { title: '安装包签名', blocked: true, asks_open: 1 }),
+      session('pm_wait', 'pm', 'wait', { title: '设备同步' }),
+      session('pm_done', 'pm', 'done', { title: '导出页' }),
+      // Bot cso: 1 stuck, 1 done
+      session('cso_stuck', 'cso', 'stuck', { title: '隔离演练' }),
+      session('cso_done', 'cso', 'done', { title: '磁盘巡检' }),
+      // Null-lane (其他会话): 1 stuck (the walk 2a bug!), 1 go, 6 wait (1 blocked -> tests fold=5), 1 done
+      session('other_stuck', null, 'stuck', { title: '项目构建失败' }),
+      session('other_go', null, 'go', { title: '给域名续费', asks_open: 1 }),
+      session('other_wait_1', null, 'wait', { title: '刷新 CDN 缓存' }),
+      session('other_wait_2', null, 'wait', { title: '等构建 2' }),
+      session('other_wait_3', null, 'wait', { title: '等构建 3' }),
+      session('other_wait_4', null, 'wait', { title: '等构建 4' }),
+      session('other_wait_5', null, 'wait', { title: '等构建 5' }),
+      session('other_wait_blk', null, 'wait', { title: '手动发布脚本', blocked: true, asks_open: 1 }),
+      session('other_done', null, 'done', { title: '整理十二月发票' }),
+    ];
+    const asks: EnvelopeRow[] = [
+      ask('a_pm', 'pm', { session_id: 'pm_wait_blk', when: 'blocked', session_title: '安装包签名' }),
+      ask('a_other_1', null, {
+        session_id: 'other_wait_blk',
+        when: 'blocked',
+        session_title: '手动发布脚本',
+      }),
+      ask('a_other_2', null, {
+        session_id: 'other_go',
+        when: 'today',
+        session_title: '给域名续费',
+      }),
+      ask('a_other_3', null, {
+        session_id: 'other_wait_1',
+        when: 'whenever',
+        session_title: '刷新 CDN 缓存',
+      }),
+      ask('a_other_read', null, {
+        session_id: 'other_done',
+        expects: 'read',
+        session_title: '整理十二月发票',
+      }),
+    ];
+
+    const board = deriveBoard({ bots, sessions, asks, otherName: '其他会话' });
+    const glance = deriveGlance({ bots, sessions, asks, otherName: '其他会话' });
+
+    // Visibility & lane ordering agree 1:1 (Bots first, 其他会话 last).
+    expect(board.visible).toBe(true);
+    expect(glance.visible).toBe(board.visible);
+    expect(board.lanes.map((l) => l.key)).toEqual(['pm', 'cso', OTHER_SESSIONS_LANE_KEY]);
+    expect(glance.lanes.map((l) => l.id)).toEqual(board.lanes.map((l) => l.key));
+
+    // Page title counts Bots only, while totalSessions equals every Session in the mixed feed.
+    expect(board.botCount).toBe(bots.length);
+    expect(board.totalSessions).toBe(sessions.length);
+
+    // Per-column counts equal both the sum across all rendered lanes and the raw feed totals.
+    for (const phase of BOARD_PHASES) {
+      const feedPhaseCount = sessions.filter((s) => s.state === phase).length;
+      const boardLaneSum = board.lanes.reduce((sum, l) => sum + l.columns[phase].sessions.length, 0);
+      const glanceDotSum = glance.lanes.reduce((sum, l) => {
+        const col = l.columns.find((c) => c.phase === phase);
+        return sum + (col ? col.dots.length : 0);
+      }, 0);
+      expect(board.counts[phase]).toBe(feedPhaseCount);
+      expect(boardLaneSum).toBe(feedPhaseCount);
+      expect(glanceDotSum).toBe(feedPhaseCount);
+    }
+
+    // Both stuck Sessions (cso_stuck + other_stuck) are counted in 卡住, so firstNonEmptyPhase is 'stuck'.
+    expect(board.counts.stuck).toBe(2);
+    expect(board.firstNonEmptyPhase).toBe('stuck');
+
+    // 其他会话 lane uses the same ordering (blocked first) and quiet fold (5 shown, 1 overflow).
+    const otherBoardLane = board.lanes[2]!;
+    expect(otherBoardLane.askCount).toBe(3);
+    expect(otherBoardLane.columns.wait.sessions).toHaveLength(6);
+    expect(otherBoardLane.columns.wait.shown).toHaveLength(5);
+    expect(otherBoardLane.columns.wait.overflowCount).toBe(1);
+    expect(otherBoardLane.columns.wait.shown[0]).toMatchObject({
+      id: 'other_wait_blk',
+      hold: true,
+      hasAsk: true,
+    });
+
+    // Summary dots, warm session ids, top 2 asks, and tail agree for 其他会话.
+    const otherGlanceLane = glance.lanes[2]!;
+    expect(otherGlanceLane.counts.reply).toBe(3);
+    expect(otherGlanceLane.counts.read).toBe(1);
+    expect(otherGlanceLane.topAsks.map((a) => a.id)).toEqual(['a_other_1', 'a_other_2']);
+    expect(otherGlanceLane.tail).toEqual({ kind: 'reply', count: 1 });
+    expect([...glance.warmSessionIds].sort()).toEqual(['other_wait_blk', 'pm_wait_blk']);
+    expect(glance.openReplyCount).toBe(4);
   });
 });

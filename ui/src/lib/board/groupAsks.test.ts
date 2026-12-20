@@ -150,30 +150,36 @@ describe('askCounts and askTail', () => {
 });
 
 describe('filterAsksByBot, askMessagePath, and formatAskAuthor', () => {
-  it('filters rows to one Bot lane with fallback to bot_handle', () => {
+  it('filters rows by Bot handle, scopes null to no-Bot lane rows, and keeps undefined unscoped', () => {
     const rows = [
       makeRow({ message_id: '1', lane_bot_handle: 'pm', bot_handle: 'pm' }),
       makeRow({ message_id: '2', lane_bot_handle: 'pm', bot_handle: null }),
       makeRow({ message_id: '3', lane_bot_handle: null, bot_handle: 'main' }),
       makeRow({ message_id: '4', lane_bot_handle: 'main', bot_handle: null }),
+      makeRow({ message_id: '5', lane_bot_handle: null, bot_handle: null, session_title: 'CDN purge' }),
     ];
     expect(filterAsksByBot(rows, 'pm').map((r) => r.message_id)).toEqual(['1', '2']);
     expect(filterAsksByBot(rows, 'main').map((r) => r.message_id)).toEqual(['3', '4']);
-    expect(filterAsksByBot(rows, null).map((r) => r.message_id)).toEqual(['1', '2', '3', '4']);
+    expect(filterAsksByBot(rows, null).map((r) => r.message_id)).toEqual(['5']);
+    expect(filterAsksByBot(rows, undefined).map((r) => r.message_id)).toEqual(['1', '2', '3', '4', '5']);
+    expect(listed(rows, null).map((r) => r.message_id)).toEqual(['5']);
   });
 
   it('builds the chat deep-link path with ?msg=<message_id>', () => {
     expect(askMessagePath({ session_id: 'ses/1', message_id: 'msg 2' })).toBe('/chat/ses%2F1?msg=msg%202');
   });
 
-  it('formats who raised the ask for single-Bot and all-Bots scopes', () => {
+  it('formats who raised the ask for single-Bot, 其他会话 (null lane), and all-Bots scopes', () => {
     const botOwn = makeRow({ lane_bot_handle: 'pm', bot_handle: 'pm', session_title: 'Product' });
     const dispatched = makeRow({ lane_bot_handle: 'pm', bot_handle: null, session_title: 'Release signing' });
+    const otherLane = makeRow({ lane_bot_handle: null, bot_handle: null, session_title: 'CDN purge' });
     const names = (handle: string | null) => (handle === 'pm' ? '产品伙伴' : handle);
 
     expect(formatAskAuthor(botOwn, { scopedBotHandle: 'pm', botNameFor: names })).toBeNull();
     expect(formatAskAuthor(dispatched, { scopedBotHandle: 'pm', botNameFor: names })).toBe('Release signing');
+    expect(formatAskAuthor(otherLane, { scopedBotHandle: null, botNameFor: names })).toBe('CDN purge');
     expect(formatAskAuthor(botOwn, { botNameFor: names })).toBe('产品伙伴');
     expect(formatAskAuthor(dispatched, { botNameFor: names })).toBe('产品伙伴 › Release signing');
+    expect(formatAskAuthor(otherLane, { botNameFor: names })).toBe('CDN purge');
   });
 });

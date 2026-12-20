@@ -10281,6 +10281,7 @@
     "asks": "{{n}} 件找你",
     "asks.title": "找你",
     "asks.of": "{{name}} 找你",
+    "asks.others": "其他会话",
     "asks.more": "还有 {{n}} 件",
     "asks.looks": "{{n}} 条看一眼",
     "asks.replied": "你回过 {{n}} 件",

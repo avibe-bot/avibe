@@ -9,6 +9,7 @@ import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationCon
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import i18n from '@/i18n';
 import {
+  OTHER_SESSIONS_LANE_KEY,
   deriveBoard,
   deriveGlance,
   type BoardBot,
@@ -1265,6 +1266,133 @@ describe('InboxPage integration with LiveBoardMount', () => {
     fireEvent.click(screen.getByRole('link', { name: /搜索改造/ }));
     await waitFor(() =>
       expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_search'),
+    );
+  });
+
+  it('renders the 其他会话 lane on desktop and phone with matching counts, Bots-only title count, and opens 其他会话 找你 from lane head', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [
+            makeSession('ses_pm_stuck', 'pm', 'stuck', { title: '隔离演练' }),
+            makeSession('ses_pm_go', 'pm', 'go', { title: '搜索改造' }),
+            {
+              ...makeSession('ses_other_stuck', 'pm', 'stuck', { title: '构建流水线失败' }),
+              lane_bot_handle: null,
+              asks_open: 1,
+            },
+            {
+              ...makeSession('ses_other_done', 'pm', 'done', { title: '整理十二月发票' }),
+              lane_bot_handle: null,
+            },
+          ],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({
+          enabled: true,
+          rows: [
+            {
+              ...makeAsk('other_ask_1', 'pm', {
+                session_id: 'ses_other_stuck',
+                when: 'today',
+                subject: '重跑失败的构建吗',
+              }),
+              lane_bot_handle: null,
+              bot_handle: null,
+              session_title: '构建流水线失败',
+            },
+          ],
+          truncated: false,
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const { container, unmount } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <LiveBoardMount open phone={false} onOpenChange={() => {}} />
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('1 位伙伴 · 4 个会话')).toBeTruthy());
+    // Both stuck Sessions (1 Bot + 1 null-lane) are counted in 卡住.
+    const boardLayer = container.querySelector<HTMLElement>('[data-live-layer="board"]')!;
+    expect(boardLayer.querySelector('[data-live-count="stuck"]')?.textContent).toContain('2');
+    expect(boardLayer.querySelector('[data-live-count="done"]')?.textContent).toContain('1');
+
+    const otherLane = boardLayer.querySelector<HTMLElement>(
+      `[data-live-bot="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    expect(otherLane).not.toBeNull();
+    expect(otherLane.querySelector('[data-live-bot-face]')).toBeNull();
+    expect(otherLane.querySelector('[data-live-bot-sentence]')).toBeNull();
+    expect(otherLane.querySelector('span[aria-hidden="true"].size-7')).not.toBeNull();
+    const otherNameEl = otherLane.querySelector<HTMLElement>(
+      `[data-live-bot-name="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    expect(otherNameEl.textContent).toBe('其他会话');
+    expect(otherNameEl.className).toContain('text-scope-lead');
+    expect(otherNameEl.className).toContain('font-semibold');
+    expect(otherNameEl.className).toContain('text-muted');
+    expect(otherLane.textContent).toContain('构建流水线失败');
+
+    // Clicking 「1 件找你」 on 其他会话 opens the 「其他会话 找你」 list popover.
+    const asksBtn = otherLane.querySelector<HTMLButtonElement>(
+      `[data-board-asks="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    expect(asksBtn.textContent).toContain('1 件找你');
+    fireEvent.click(asksBtn);
+    await waitFor(() => expect(screen.getByText('其他会话 找你')).toBeTruthy());
+    const asksList = document.querySelector<HTMLElement>('[data-asks-list]')!;
+    expect(asksList.textContent).toContain('重跑失败的构建吗');
+    unmount();
+
+    // Phone board: no spacer on compact lane head, Strip counts include 其他会话, sheet opens cleanly.
+    const phoneView = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <LiveBoardMount open phone onOpenChange={() => {}} />
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('1 位伙伴 · 4 个会话')).toBeTruthy());
+    const phoneBoard = phoneView.container.querySelector<HTMLElement>('[data-live-board="phone"]')!;
+    expect(phoneBoard.querySelector('[data-live-count="stuck"]')?.textContent).toContain('2');
+    const phoneOtherGroup = phoneBoard.querySelector<HTMLElement>(
+      `[data-live-column="stuck"] [data-live-bot="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    expect(phoneOtherGroup).not.toBeNull();
+    expect(phoneOtherGroup.querySelector('span[aria-hidden="true"].size-7')).toBeNull();
+    expect(phoneOtherGroup.querySelector('[data-live-bot-face]')).toBeNull();
+
+    const phoneAsksBtn = phoneOtherGroup.querySelector<HTMLButtonElement>(
+      `[data-board-asks="${OTHER_SESSIONS_LANE_KEY}"]`,
+    )!;
+    fireEvent.click(phoneAsksBtn);
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: '其他会话 找你' })).toBeTruthy(),
     );
   });
 });
