@@ -233,6 +233,31 @@ describe('useArmedReply', () => {
     expect(sessionDraftReplyCache.read('ses_pm')).toBeNull();
   });
 
+  it('preserves the armed chip when an envelope list response is truncated and omits the ask', async () => {
+    const row = makeRow();
+    const otherRow = makeRow({ message_id: 'm99', subject: '另一件' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [otherRow], truncated: true }))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [otherRow], truncated: false }));
+
+    const { result } = renderArmedReply(
+      { sessionId: 'ses_pm', enabled: true, writable: true },
+      { pathname: '/chat/ses_pm', search: '?msg=m2', state: createBoardReplyLocationState(row) },
+    );
+
+    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
+    // Truncated list omitting m2 must NOT clear the armed chip or its draft cache.
+    expect(result.current.armedReply?.messageId).toBe('m2');
+    expect(sessionDraftReplyCache.read('ses_pm')?.messageId).toBe('m2');
+
+    // A subsequent complete list (`truncated: false`) omitting m2 proves it closed and clears it.
+    act(() => {
+      capturedEvents?.onInboxSessionUpdated?.({ session_id: 'ses_pm' } as never);
+    });
+    await waitFor(() => expect(result.current.armedReply).toBeNull());
+    expect(sessionDraftReplyCache.read('ses_pm')).toBeNull();
+  });
+
   it('tracks operation_id reuse on retryable failure and resets on operation_conflict', async () => {
     const row = makeRow();
     mockApiFetch.mockResolvedValue(jsonResponse({ enabled: true, rows: [row], truncated: false }));

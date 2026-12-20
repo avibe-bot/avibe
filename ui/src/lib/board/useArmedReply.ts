@@ -48,6 +48,11 @@ export interface UseArmedReplyResult {
    * Pass `resetOperationId: true` on `409 operation_conflict` so the next attempt gets a fresh UUID.
    */
   restoreBoundSend: (ticket: BoundSendTicket, opts?: { resetOperationId?: boolean }) => void;
+  /**
+   * Restore a bound reply recovered from an unacknowledged send after reload/teardown,
+   * re-seeding its `operation_id` so retrying the recovered text reuses it.
+   */
+  recoverBoundReply: (reply: ArmedReplyAsk & { operationId: string }, text: string) => void;
   /** Disarm immediately if this message was answered locally (e.g. a quick-reply button tap in chat). */
   markMessageAnswered: (messageId: string) => void;
 }
@@ -203,7 +208,12 @@ export function useArmedReply({
           const match = result.rows.find(
             (row) => row.message_id === live.messageId && row.session_id === live.sessionId,
           );
-          if (!match || match.expects !== 'reply' || Boolean(match.answered_at)) {
+          if (!match) {
+            // Only a complete list proves absence means the ask closed; a truncated page may omit it.
+            if (!result.truncated) {
+              clearForSession(live.sessionId);
+            }
+          } else if (match.expects !== 'reply' || Boolean(match.answered_at)) {
             clearForSession(live.sessionId);
           } else if (!live.revision && match.revision) {
             const updated: ArmedReplyAsk = { ...live, revision: match.revision };
@@ -293,6 +303,30 @@ export function useArmedReply({
     }
   }, [opTracker, setArmedReplyValue]);
 
+  const recoverBoundReply = useCallback((
+    recovered: ArmedReplyAsk & { operationId: string },
+    text: string,
+  ) => {
+    if (!active || sessionIdRef.current !== recovered.sessionId) return;
+    // Do not clobber a newer reply target the user already armed in this chat.
+    if (armedReplyRef.current) return;
+    const reply: ArmedReplyAsk = {
+      sessionId: recovered.sessionId,
+      messageId: recovered.messageId,
+      subject: recovered.subject,
+      revision: recovered.revision,
+    };
+    sessionDraftReplyCache.write(reply.sessionId, reply);
+    opTracker.seed({
+      sessionId: reply.sessionId,
+      messageId: reply.messageId,
+      revision: reply.revision,
+      text,
+      operationId: recovered.operationId,
+    });
+    setArmedReplyValue(reply);
+  }, [active, opTracker, setArmedReplyValue]);
+
   return {
     armedReply,
     armedReplyRef,
@@ -301,6 +335,7 @@ export function useArmedReply({
     confirmBoundSend,
     discardBoundSend,
     restoreBoundSend,
+    recoverBoundReply,
     markMessageAnswered,
   };
 }

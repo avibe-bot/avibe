@@ -14,6 +14,7 @@ import {
   type EnvelopeRow,
 } from '../../lib/board';
 import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localSnapshots';
+import { UNACKNOWLEDGED_SEND_PREFIX, type UnacknowledgedSend } from '../../lib/unacknowledgedSends';
 import type { ComposerAttachment, ComposerProps } from './Composer';
 
 const mocks = vi.hoisted(() => ({
@@ -513,5 +514,62 @@ describe('ChatPage reply chip integration', () => {
     expect(mocks.composer!.replyTarget).toBeNull();
     const envelopeCalls = mocks.apiFetch.mock.calls.filter(([p]) => p === '/api/inbox/envelopes');
     expect(envelopeCalls).toHaveLength(0);
+  });
+
+  it('recovers the reply chip and reuses operation_id when a bound send is torn down mid-flight', async () => {
+    const sentBodies: Record<string, unknown>[] = [];
+    installDefaultApi((body) => {
+      sentBodies.push(body);
+      return jsonRes({
+        id: 'u_recovered',
+        text: body.text,
+        author: 'user',
+        type: 'user',
+        content: {},
+        metadata: body.metadata ?? {},
+        created_at: '2026-12-20T10:09:00Z',
+        updated_at: '2026-12-20T10:09:00Z',
+      }, 201);
+    });
+
+    // Simulate a previous tab torn down while a bound POST was in flight (unacknowledged record
+    // left in localStorage with no live Web Lock, and sessionDraftReplyCache already cleared).
+    const recoveredRecord: UnacknowledgedSend = {
+      version: 1,
+      sessionId: SESSION,
+      clientId: 'cli_lost_1',
+      principal: 'remote:user-a',
+      text: '写前四项',
+      attachments: [],
+      sentAt: Date.now() - 5_000,
+      boundReply: {
+        sessionId: SESSION,
+        messageId: 'm2',
+        subject: askRow.subject,
+        revision: REV,
+        operationId: 'op-recovered-123',
+      },
+    };
+    window.localStorage.setItem(
+      `${UNACKNOWLEDGED_SEND_PREFIX}${encodeURIComponent(SESSION)}:${encodeURIComponent(recoveredRecord.clientId)}`,
+      JSON.stringify(recoveredRecord),
+    );
+
+    renderChat(`/chat/${SESSION}`);
+
+    // Recovery restores the reply chip alongside the unacknowledged draft.
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+    expect(sessionDraftReplyCache.read(SESSION)?.messageId).toBe('m2');
+
+    // Retrying the recovered words sends bound with the exact recovered operation_id.
+    await act(async () => {
+      const ok = await mocks.composer!.onSend('写前四项');
+      expect(ok).not.toBe(false);
+    });
+    expect(sentBodies).toHaveLength(1);
+    expect(sentBodies[0]!.in_reply_to).toBe('m2');
+    expect(sentBodies[0]!.operation_id).toBe('op-recovered-123');
+    expect(sentBodies[0]!.revision).toBe(REV);
+    expect((sentBodies[0]!.metadata as Record<string, unknown>).input_surface).toBe('board');
   });
 });

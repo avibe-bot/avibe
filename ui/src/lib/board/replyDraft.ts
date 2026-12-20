@@ -392,6 +392,11 @@ export class BoundReplyOperationTracker {
     return operationId;
   }
 
+  /** Restore a persisted in-flight operation id so retrying an unacknowledged send reuses it. */
+  seed(entry: BoundReplyOperationKey & { operationId: string }): void {
+    this.current = { ...entry };
+  }
+
   clear(): void {
     this.current = null;
   }

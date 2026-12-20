@@ -356,6 +356,7 @@ export const ChatPage: React.FC = () => {
     confirmBoundSend,
     discardBoundSend,
     restoreBoundSend,
+    recoverBoundReply,
     markMessageAnswered,
   } = useArmedReply({
     sessionId,
@@ -2034,7 +2035,9 @@ export const ChatPage: React.FC = () => {
         }
         pass.sends.delete(clientId);
         pass.streamed.delete(clientId);
-        composerRef.current.withdrawUnsent(send);
+        if (composerRef.current.withdrawUnsent(send) && send.boundReply) {
+          markMessageAnswered(send.boundReply.messageId);
+        }
       }
       if (!pass.retry || pass.running) return;
     }
@@ -2133,6 +2136,9 @@ export const ChatPage: React.FC = () => {
             tryAgain();
             return false;
           }
+          if (stored.boundReply) {
+            recoverBoundReply(stored.boundReply, stored.text);
+          }
           current.sends.set(stored.clientId, stored);
           return true;
         });
@@ -2144,7 +2150,7 @@ export const ChatPage: React.FC = () => {
         current.running = false;
       }
     })();
-  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api]);
+  }, [sessionId, hydratedTranscriptSessionId, writable, messages, queue, readerPrincipal, readerProvisional, restoreRetry, api, recoverBoundReply, markMessageAnswered]);
 
   // The fire-and-forget turn survives browser disconnects, so a freshly loaded /
   // reconnected page asks the controller whether a turn is still in flight and
@@ -2963,6 +2969,17 @@ export const ChatPage: React.FC = () => {
             ...(a.width !== undefined ? { width: a.width } : {}),
             ...(a.height !== undefined ? { height: a.height } : {}),
           })),
+          ...(boundTicket
+            ? {
+                boundReply: {
+                  sessionId: boundTicket.reply.sessionId,
+                  messageId: boundTicket.reply.messageId,
+                  subject: boundTicket.reply.subject,
+                  revision: boundTicket.reply.revision,
+                  operationId: boundTicket.operationId,
+                },
+              }
+            : {}),
         });
       }
       // The row is drawn once, where the send goes (owner, 2026-11-12): it must
