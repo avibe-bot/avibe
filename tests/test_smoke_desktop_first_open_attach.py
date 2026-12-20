@@ -57,7 +57,7 @@ def _base_snapshot() -> attach.AttachSnapshot:
         config_sha256=VALID_CONFIG_HASH,
         launch_agents={},
         real_launch_agents={},
-        launchctl_avibe_labels=(),
+        launchctl_labels=("com.apple.Finder",),
     )
 
 
@@ -220,20 +220,27 @@ def test_bootstrap_log_parser_requires_ordered_real_records():
     assert attach.bootstrap_attach_complete(failed_nav)[0] is False
 
 
-def test_parse_launchctl_avibe_labels_ignores_transient_desktop_app_and_catches_persistent_agents():
+def test_parse_launchctl_labels_compares_all_domain_labels_excluding_exact_transient_desktop_app():
     sample = (
         "gui/501 = {\n"
         "\tservices = {\n"
         "\t\t   977      - \tcom.apple.Finder\n"
         "\t\t  4205      - \tapplication.bot.avibe.desktop.123456.789012\n"
+        "\t\t     0      - \tapplication.bot.avibe.desktop.evil\n"
         "\t\t     0      - \tbot.avibe.autostart\n"
+        "\t\t     0      - \tcom.example.helper\n"
         "\t}\n"
         "\tdisabled services = {\n"
-        "\t\t\"bot.avibe.disabled\" => enabled\n"
+        '\t\t"com.example.disabled" => enabled\n'
         "\t}\n"
         "}\n"
     )
-    assert attach.parse_launchctl_avibe_labels(sample) == ("bot.avibe.autostart",)
+    assert attach.parse_launchctl_labels(sample) == (
+        "application.bot.avibe.desktop.evil",
+        "bot.avibe.autostart",
+        "com.apple.Finder",
+        "com.example.helper",
+    )
 
 
 def test_assert_attach_invariants_passes_on_matching_snapshots_and_allowlisted_log_growth():
@@ -283,6 +290,7 @@ def test_assert_attach_invariants_passes_on_matching_snapshots_and_allowlisted_l
         ("launch_agent_appeared", "launch_agents_changed"),
         ("real_launch_agent_appeared", "launch_agents_changed"),
         ("launchctl_label_appeared", "launchctl_labels_changed"),
+        ("foreign_launchctl_label_appeared", "launchctl_labels_changed"),
         ("ready_has_desktop_runtime_id", "ready_has_desktop_runtime_id"),
         ("ready_has_desktop_ui_runtime_id", "ready_has_desktop_runtime_id"),
         ("ready_false", "ready_not_ready"),
@@ -336,7 +344,9 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
             real_launch_agents={"bot.avibe.autostart.plist": attach.FileEntry(kind="file", mode=0o644, sha256="c" * 64)},
         )
     elif mutation == "launchctl_label_appeared":
-        after = replace(after, launchctl_avibe_labels=("bot.avibe.autostart",))
+        after = replace(after, launchctl_labels=(*before.launchctl_labels, "bot.avibe.autostart"))
+    elif mutation == "foreign_launchctl_label_appeared":
+        after = replace(after, launchctl_labels=(*before.launchctl_labels, "com.example.helper"))
     elif mutation == "ready_has_desktop_runtime_id":
         ready["desktop_runtime_id"] = "c" * 64
     elif mutation == "ready_has_desktop_ui_runtime_id":
@@ -371,6 +381,8 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         assert exc_info.value.details["added_launch_agents"] == ["bot.avibe.autostart.plist"]
     if mutation == "launchctl_label_appeared":
         assert exc_info.value.details["added_launchctl_labels"] == ["bot.avibe.autostart"]
+    if mutation == "foreign_launchctl_label_appeared":
+        assert exc_info.value.details["added_launchctl_labels"] == ["com.example.helper"]
 
 
 def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mutations(tmp_path: Path):
@@ -449,6 +461,21 @@ def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mu
     after_real_plist = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
     with pytest.raises(attach.AttachAssertionError) as exc_info:
         attach.assert_attach_invariants(before, after_real_plist, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+    assert exc_info.value.reason == "launch_agents_changed"
+    assert exc_info.value.details["added_launch_agents"] == ["bot.avibe.autostart.plist"]
+
+    # Using an immutable pre-install real_launch_agents_override catches a plist
+    # written during install.sh/vibe start even before before_snapshot settles.
+    pre_install_real = {}
+    before_with_preinstall = attach.take_snapshot(
+        avibe_home,
+        launch_agents,
+        real_launch_agents_override=pre_install_real,
+    )
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.assert_attach_invariants(
+            before_with_preinstall, after_real_plist, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG
+        )
     assert exc_info.value.reason == "launch_agents_changed"
     assert exc_info.value.details["added_launch_agents"] == ["bot.avibe.autostart.plist"]
     real_plist.unlink()
@@ -591,7 +618,7 @@ def test_request_appkit_quit_real_darwin_returns_false_for_missing_pid():
 
 def test_quit_app_gracefully_requires_terminate_call_exit_zero_and_empty_group(monkeypatch):
     quit_calls: list[tuple[int, str]] = []
-    group_members: list[tuple[int, ...]] = [()]
+    group_entries: list[dict[int, str]] = [{}]
 
     class FakeProc:
         def __init__(self, *, pid: int = 7777, poll_result: int | None = None, wait_result: int | Exception = 0) -> None:
@@ -605,6 +632,7 @@ def test_quit_app_gracefully_requires_terminate_call_exit_zero_and_empty_group(m
         def wait(self, timeout: float | None = None) -> int:
             if isinstance(self._wait_result, Exception):
                 raise self._wait_result
+            self._poll_result = self._wait_result
             return self._wait_result
 
     def fake_request(pid: int, *, expected_bundle_id: str = attach.DESKTOP_BUNDLE_ID) -> bool:
@@ -612,63 +640,76 @@ def test_quit_app_gracefully_requires_terminate_call_exit_zero_and_empty_group(m
         return True
 
     monkeypatch.setattr(attach, "request_appkit_quit", fake_request)
-    monkeypatch.setattr(attach, "pgid_member_pids", lambda _pgid: group_members[0])
+    monkeypatch.setattr(attach, "pgid_member_entries", lambda _pgid: dict(group_entries[0]))
 
-    attach.quit_app_gracefully(FakeProc(pid=7777, wait_result=0), 7777)  # type: ignore[arg-type]
+    known = {7777: "Sun Dec 20 12:00:00 2026"}
+    attach.quit_app_gracefully(FakeProc(pid=7777, wait_result=0), 7777, known)  # type: ignore[arg-type]
     assert quit_calls == [(7777, "bot.avibe.desktop")]
 
     # Abrupt SIGTERM termination must NOT pass the graceful-quit gate.
     with pytest.raises(attach.AttachAssertionError) as sig_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=-signal.SIGTERM), 7777)  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=-signal.SIGTERM), 7777, dict(known))  # type: ignore[arg-type]
     assert sig_exc.value.reason == f"app_quit_exit_{-signal.SIGTERM}"
 
     # Non-zero exit must fail.
     with pytest.raises(attach.AttachAssertionError) as exit_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=1), 7777)  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=1), 7777, dict(known))  # type: ignore[arg-type]
     assert exit_exc.value.reason == "app_quit_exit_1"
 
     # Hanging on a modal quit dialog must fail on timeout.
     with pytest.raises(attach.AttachAssertionError) as timeout_exc:
         attach.quit_app_gracefully(
-            FakeProc(wait_result=subprocess.TimeoutExpired(cmd="avibe", timeout=30)), 7777  # type: ignore[arg-type]
+            FakeProc(wait_result=subprocess.TimeoutExpired(cmd="avibe", timeout=30)),  # type: ignore[arg-type]
+            7777,
+            dict(known),
         )
     assert timeout_exc.value.reason == "app_quit_timeout"
 
     # Surviving descendant in the app process group must fail.
-    group_members[0] = (7778,)
+    group_entries[0] = {7778: "Sun Dec 20 12:00:01 2026"}
     clock = iter([0.0, 5.0, 11.0])
     monkeypatch.setattr(attach.time, "monotonic", lambda: next(clock, 12.0))
     monkeypatch.setattr(attach.time, "sleep", lambda _s: None)
     with pytest.raises(attach.AttachAssertionError) as desc_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=0), 7777)  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=0), 7777, dict(known))  # type: ignore[arg-type]
     assert desc_exc.value.reason == "app_descendants_remain"
 
     # Refused quit request (or missing terminate call) must fail before waiting.
-    group_members[0] = ()
+    group_entries[0] = {}
     monkeypatch.setattr(attach, "request_appkit_quit", lambda _pid, **_kw: False)
     with pytest.raises(attach.AttachAssertionError) as req_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=0), 7777)  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=0), 7777, dict(known))  # type: ignore[arg-type]
     assert req_exc.value.reason == "app_quit_request_failed"
 
 
-def test_process_group_parsing_and_cleanup_kills_descendants(monkeypatch):
-    ps_out = "  100   100\n 7777  7777\n 7778  7777\n 7779  8888\n"
-    assert attach.parse_ps_pgid_members(ps_out, 7777) == (7777, 7778)
-    assert attach.parse_ps_pgid_members(ps_out, 9999) == ()
+def test_process_group_parsing_and_cleanup_kills_descendants_and_refuses_reused_pgid(monkeypatch):
+    ps_out = (
+        "  100   100 Sun Dec 20 11:00:00 2026\n"
+        " 7777  7777 Sun Dec 20 12:00:00 2026\n"
+        " 7778  7777 Sun Dec 20 12:00:01 2026\n"
+        " 7779  8888 Sun Dec 20 12:00:02 2026\n"
+    )
+    assert attach.parse_ps_pgid_entries(ps_out, 7777) == {
+        7777: "Sun Dec 20 12:00:00 2026",
+        7778: "Sun Dec 20 12:00:01 2026",
+    }
+    assert attach.parse_ps_pgid_entries(ps_out, 9999) == {}
 
     signals_sent: list[tuple[int, int]] = []
+    known = {7777: "Sun Dec 20 12:00:00 2026", 7778: "Sun Dec 20 12:00:01 2026"}
 
     def fake_killpg(pgid: int, sig: int) -> None:
         signals_sent.append((pgid, sig))
 
-    def fake_members(_pgid: int) -> tuple[int, ...]:
+    def fake_members(_pgid: int) -> dict[int, str]:
         if any(sig == signal.SIGKILL for _, sig in signals_sent):
-            return ()
-        return (7777, 7778)
+            return {}
+        return dict(known)
 
     class FakeProc:
-        def __init__(self) -> None:
-            self.alive = True
+        def __init__(self, *, alive: bool = True, pid: int = 7777) -> None:
+            self.alive = alive
+            self.pid = pid
 
         def poll(self):
             return None if self.alive else -signal.SIGKILL
@@ -680,17 +721,26 @@ def test_process_group_parsing_and_cleanup_kills_descendants(monkeypatch):
             raise subprocess.TimeoutExpired(cmd="avibe", timeout=timeout or 1)
 
     monkeypatch.setattr(attach.os, "killpg", fake_killpg)
-    monkeypatch.setattr(attach, "pgid_member_pids", fake_members)
+    monkeypatch.setattr(attach, "pgid_member_entries", fake_members)
     monkeypatch.setattr(attach.time, "sleep", lambda _s: None)
 
-    attach.cleanup_app_process_group(FakeProc(), 7777, timeout=0.01)  # type: ignore[arg-type]
+    attach.cleanup_app_process_group(FakeProc(), 7777, dict(known), timeout=0.01)  # type: ignore[arg-type]
     assert signals_sent == [(7777, signal.SIGTERM), (7777, signal.SIGKILL)]
 
-    # If a descendant stubbornly remains even after SIGKILL, cleanup must fail closed.
-    monkeypatch.setattr(attach, "pgid_member_pids", lambda _pgid: (7778,))
+    # If a verified descendant stubbornly remains even after SIGKILL, cleanup must fail closed.
+    monkeypatch.setattr(attach, "pgid_member_entries", lambda _pgid: {7778: "Sun Dec 20 12:00:01 2026"})
     with pytest.raises(attach.AttachAssertionError) as exc_info:
-        attach.cleanup_app_process_group(None, 7777, timeout=0.01)
+        attach.cleanup_app_process_group(FakeProc(alive=False), 7777, dict(known), timeout=0.01)  # type: ignore[arg-type]
     assert exc_info.value.reason == "app_descendants_remain"
+
+    # Negative (PID/PGID reuse): app exited and an unrelated process with a different
+    # lstart now holds pgid 7777 -> MUST refuse to signal and report reuse.
+    signals_sent.clear()
+    monkeypatch.setattr(attach, "pgid_member_entries", lambda _pgid: {7777: "Sun Dec 20 12:30:00 2026"})
+    with pytest.raises(attach.AttachAssertionError) as reuse_exc:
+        attach.cleanup_app_process_group(FakeProc(alive=False), 7777, dict(known), timeout=0.01)  # type: ignore[arg-type]
+    assert reuse_exc.value.reason == "app_pgid_reused_refused_signal"
+    assert signals_sent == []
 
 
 def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch, tmp_path: Path):
@@ -722,6 +772,7 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
         return orig_stat(self, *args, **kwargs)
 
     monkeypatch.setattr(attach.os, "getuid", lambda: 501)
+    monkeypatch.setattr(attach, "real_user_launch_agents_dir", lambda: tmp_path / "real-la")
     monkeypatch.setattr(Path, "stat", fake_stat)
     monkeypatch.setattr(intel_smoke, "command", lambda *argv, timeout=30: b"ok")
     monkeypatch.setattr(intel_smoke, "occupied", lambda: False)
