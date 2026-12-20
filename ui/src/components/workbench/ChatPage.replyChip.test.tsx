@@ -316,6 +316,10 @@ beforeEach(async () => {
   vi.stubGlobal('WebSocket', MockWebSocket);
   vi.stubGlobal('EventSource', MockEventSource);
   vi.stubGlobal('ResizeObserver', MockResizeObserver);
+  // Deep-linking to ?msg= centers the target row in a rAF callback; jsdom lacks
+  // both CSS.escape and Element.prototype.scrollIntoView.
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
+  Element.prototype.scrollIntoView = vi.fn();
   setLocalSnapshotPrincipal('remote:user-a');
   await clearLocalSnapshots();
 });
