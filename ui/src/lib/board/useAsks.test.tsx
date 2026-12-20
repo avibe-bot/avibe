@@ -515,4 +515,52 @@ describe('useAsks', () => {
     });
     expect(result.current.groups[0]!.rows.map((r) => r.message_id)).toEqual(['m2', 'm1']);
   });
+
+  it('serializes a second dismissal behind an in-flight reopen so reopen cannot leave the row open on the server', async () => {
+    const r1 = row({ message_id: 'm1', subject: 'Toggle ask' });
+    let resolveReopen!: (res: Response) => void;
+    const reopenPromise = new Promise<Response>((resolve) => {
+      resolveReopen = resolve;
+    });
+
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false })) // GET
+      .mockResolvedValueOnce(jsonResponse({ ok: true })) // 1st dismiss
+      .mockReturnValueOnce(reopenPromise) // undo -> reopen (pending)
+      .mockResolvedValueOnce(jsonResponse({ ok: true })); // 2nd dismiss (must wait for reopen)
+
+    const { result } = renderHook(() => useAsks({ enabled: true }));
+    await waitFor(() => expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']));
+
+    await act(async () => {
+      expect(await result.current.dismiss('m1')).toBe(true);
+    });
+
+    // Click Undo (reopen POST is now in flight).
+    let undoDone!: Promise<boolean>;
+    act(() => {
+      undoDone = result.current.undo();
+    });
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
+    expect(mockApiFetch).toHaveBeenCalledTimes(3);
+    expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/m1/reopen', { method: 'POST' });
+
+    // Before reopen completes, user dismisses m1 again.
+    let secondDismissDone!: Promise<boolean>;
+    act(() => {
+      secondDismissDone = result.current.dismiss('m1');
+    });
+    expect(result.current.rows).toEqual([]);
+    // Second dismiss MUST wait for the in-flight reopen before sending POST .../dismiss.
+    expect(mockApiFetch).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      resolveReopen(jsonResponse({ ok: true }));
+      await undoDone;
+      expect(await secondDismissDone).toBe(true);
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(4);
+    expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/m1/dismiss', { method: 'POST' });
+    expect(result.current.rows).toEqual([]);
+  });
 });

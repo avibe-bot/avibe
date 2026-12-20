@@ -10,6 +10,7 @@ import type { TranslationKey } from '@/i18n/types';
 import {
   formatAskAuthor,
   type AskActionError,
+  type AskActionKind,
   type AskGroup,
   type AskTier,
   type EnvelopeRow,
@@ -25,6 +26,12 @@ const TIER_LABEL_KEY: Record<AskTier, TranslationKey> = {
   whenever: 'live.when.whenever',
   read: 'live.tier.read',
   answered: 'live.tier.answered',
+};
+
+const ACTION_ERROR_KEY: Record<AskActionKind, TranslationKey> = {
+  answer: 'live.asks.failed.answer',
+  dismiss: 'live.asks.failed.dismiss',
+  undo: 'live.asks.failed.undo',
 };
 
 const isPressingTier = (tier: AskTier): tier is 'blocked' | 'today' =>
@@ -282,7 +289,7 @@ export function AsksList({
             phone ? 'px-5' : 'px-5.5',
           )}
         >
-          {t('live.asks.failed')}
+          {t(ACTION_ERROR_KEY[actionError.action])}
         </div>
       )}
 

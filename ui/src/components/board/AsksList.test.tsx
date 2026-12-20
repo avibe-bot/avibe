@@ -249,4 +249,36 @@ describe('AsksListContainer and AsksListPopover', () => {
     const restoredBtn = screen.getByRole('button', { name: '做' });
     expect(document.activeElement).toBe(restoredBtn);
   });
+
+  it('renders action-specific failure copy in zh and en above the undo line', async () => {
+    const r1 = row({ message_id: 'm1', subject: '测试行' });
+    const { rerender } = render(
+      <AsksList groups={groupAsks([r1], NOW)} actionError={{ messageId: 'm1', action: 'dismiss' }} now={NOW} />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('没清掉，再点一次');
+
+    rerender(
+      <AsksList
+        groups={[]}
+        lastDismissed={r1}
+        actionError={{ messageId: 'm1', action: 'undo' }}
+        now={NOW}
+      />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('没撤销，再点一次');
+
+    await i18n.changeLanguage('en');
+    rerender(
+      <AsksList groups={groupAsks([r1], NOW)} actionError={{ messageId: 'm1', action: 'answer' }} now={NOW} />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('Not sent. Try again.');
+    rerender(
+      <AsksList groups={groupAsks([r1], NOW)} actionError={{ messageId: 'm1', action: 'dismiss' }} now={NOW} />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('Not cleared. Try again.');
+    rerender(
+      <AsksList groups={[]} lastDismissed={r1} actionError={{ messageId: 'm1', action: 'undo' }} now={NOW} />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('Not undone. Try again.');
+  });
 });

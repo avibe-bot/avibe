@@ -114,14 +114,14 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const fetchGenerationRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
-  // Optimistic mutation bookkeeping so concurrent refreshes and dismiss/undo races stay consistent.
+  // Optimistic mutation bookkeeping so concurrent refreshes and dismiss/reopen races stay serialized.
   const opSeqRef = useRef(0);
+  const latestOpRef = useRef<Map<string, number>>(new Map());
   const pendingDismissalsRef = useRef<Set<string>>(new Set());
   const completedDismissalsRef = useRef<Map<string, number>>(new Map());
   const pendingReopensRef = useRef<Map<string, EnvelopeRow>>(new Map());
   const completedReopensRef = useRef<Map<string, { row: EnvelopeRow; seq: number }>>(new Map());
-  const inFlightDismissRef = useRef<Map<string, Promise<boolean>>>(new Map());
-  const undoneDismissalsRef = useRef<Set<string>>(new Set());
+  const inFlightMutationRef = useRef<Map<string, Promise<{ serverClosed: boolean }>>>(new Map());
   const pendingAnswersRef = useRef<Map<string, { answered_at: string; chosen: string; inFlight: boolean }>>(new Map());
   const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const holdTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -320,9 +320,10 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       const target = allRowsRef.current.find((row) => row.message_id === messageId);
       if (!target || pendingDismissalsRef.current.has(messageId)) return false;
 
+      const opId = ++opSeqRef.current;
+      latestOpRef.current.set(messageId, opId);
       clearHoldTimer(messageId);
       setActionError(null);
-      undoneDismissalsRef.current.delete(messageId);
       pendingReopensRef.current.delete(messageId);
       completedReopensRef.current.delete(messageId);
       pendingDismissalsRef.current.add(messageId);
@@ -361,16 +362,29 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         setAllRows(filtered);
       }
 
-      const opPromise = (async (): Promise<boolean> => {
-        try {
-          await envelopesApi.dismiss(messageId);
-          if (!undoneDismissalsRef.current.has(messageId)) {
+      // Serialize behind any in-flight mutation (e.g. reopen) on the same message so wire order matches intent.
+      const prior = inFlightMutationRef.current.get(messageId);
+      let succeeded = false;
+      const chainPromise = (async (): Promise<{ serverClosed: boolean }> => {
+        const prevOutcome = prior ? await prior : null;
+        if (prevOutcome?.serverClosed === true) {
+          // A prior reopen failed or author-closed, so the envelope is already closed on the server.
+          succeeded = true;
+          if (latestOpRef.current.get(messageId) === opId) {
             completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
           }
-          return true;
+          return { serverClosed: true };
+        }
+        try {
+          await envelopesApi.dismiss(messageId);
+          succeeded = true;
+          if (latestOpRef.current.get(messageId) === opId) {
+            completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
+          }
+          return { serverClosed: true };
         } catch (error) {
           console.debug('[board] dismiss envelope failed', error);
-          if (mountedRef.current && !undoneDismissalsRef.current.has(messageId)) {
+          if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
             clearExitTimer(messageId);
             setAllRows((prev) => {
               const restored = upsertRow(prev, target);
@@ -385,18 +399,21 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
               setActionError({ messageId, action: 'dismiss' });
             }
           }
-          return false;
+          return { serverClosed: false };
         } finally {
-          pendingDismissalsRef.current.delete(messageId);
+          if (latestOpRef.current.get(messageId) === opId) {
+            pendingDismissalsRef.current.delete(messageId);
+          }
         }
       })();
-      inFlightDismissRef.current.set(messageId, opPromise);
-      void opPromise.finally(() => {
-        if (inFlightDismissRef.current.get(messageId) === opPromise) {
-          inFlightDismissRef.current.delete(messageId);
+      inFlightMutationRef.current.set(messageId, chainPromise);
+      void chainPromise.finally(() => {
+        if (inFlightMutationRef.current.get(messageId) === chainPromise) {
+          inFlightMutationRef.current.delete(messageId);
         }
       });
-      return opPromise;
+      await chainPromise;
+      return succeeded;
     },
     [clearExitTimer, clearHoldTimer],
   );
@@ -406,11 +423,11 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     if (!target) return false;
     const messageId = target.message_id;
 
-    const undoSeq = ++opSeqRef.current;
+    const opId = ++opSeqRef.current;
+    latestOpRef.current.set(messageId, opId);
     setActionError(null);
     lastDismissedRef.current = null;
     setLastDismissed(null);
-    undoneDismissalsRef.current.add(messageId);
     pendingDismissalsRef.current.delete(messageId);
     completedDismissalsRef.current.delete(messageId);
     pendingReopensRef.current.set(messageId, target);
@@ -422,63 +439,79 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       return restored;
     });
 
-    // Wait for any in-flight dismiss on the same message so reopen cannot race ahead of it.
-    const inFlight = inFlightDismissRef.current.get(messageId);
-    if (inFlight) {
-      const dismissSucceeded = await inFlight;
-      if (!dismissSucceeded) {
-        pendingReopensRef.current.delete(messageId);
-        // The dismiss never took effect on the server, so the optimistic restore is already true.
-        return true;
-      }
-    }
-
-    const supersededByDismiss = () =>
-      pendingDismissalsRef.current.has(messageId)
-      || (completedDismissalsRef.current.get(messageId) ?? -1) > undoSeq;
-
-    try {
-      const result = await envelopesApi.reopen(messageId);
-      pendingReopensRef.current.delete(messageId);
-      if (!mountedRef.current || supersededByDismiss()) return false;
-      if (!result.ok) {
-        // 409 author_closed: the author has since closed it — keep it gone and say nothing more.
-        completedReopensRef.current.delete(messageId);
-        completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
-        setAllRows((prev) => {
-          const filtered = prev.filter((row) => row.message_id !== messageId);
-          allRowsRef.current = filtered;
-          return filtered;
-        });
-        return false;
-      }
-      completedReopensRef.current.set(messageId, { row: target, seq: ++opSeqRef.current });
-      setAllRows((prev) => {
-        const restored = upsertRow(prev, target);
-        allRowsRef.current = restored;
-        return restored;
-      });
-      return true;
-    } catch (error) {
-      pendingReopensRef.current.delete(messageId);
-      console.debug('[board] reopen envelope failed', error);
-      if (mountedRef.current && !supersededByDismiss()) {
-        // Roll back the optimistic restore and keep the undo line available if nothing replaced it.
-        completedReopensRef.current.delete(messageId);
-        completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
-        setAllRows((prev) => {
-          const filtered = prev.filter((row) => row.message_id !== messageId);
-          allRowsRef.current = filtered;
-          return filtered;
-        });
-        if (lastDismissedRef.current === null) {
-          lastDismissedRef.current = target;
-          setLastDismissed(target);
+    // Serialize behind any in-flight mutation (e.g. dismiss) on the same message.
+    const prior = inFlightMutationRef.current.get(messageId);
+    let succeeded = false;
+    const chainPromise = (async (): Promise<{ serverClosed: boolean }> => {
+      const prevOutcome = prior ? await prior : null;
+      if (prevOutcome?.serverClosed === false) {
+        // The prior dismiss never took effect on the server, so the optimistic restore is already true.
+        if (latestOpRef.current.get(messageId) === opId) {
+          pendingReopensRef.current.delete(messageId);
         }
-        setActionError({ messageId, action: 'undo' });
+        succeeded = true;
+        return { serverClosed: false };
       }
-      return false;
-    }
+
+      try {
+        const result = await envelopesApi.reopen(messageId);
+        if (latestOpRef.current.get(messageId) === opId) {
+          pendingReopensRef.current.delete(messageId);
+        }
+        if (!result.ok) {
+          // 409 author_closed: the author has since closed it — keep it gone and say nothing more.
+          if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
+            completedReopensRef.current.delete(messageId);
+            completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
+            setAllRows((prev) => {
+              const filtered = prev.filter((row) => row.message_id !== messageId);
+              allRowsRef.current = filtered;
+              return filtered;
+            });
+          }
+          return { serverClosed: true };
+        }
+        succeeded = true;
+        if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
+          completedReopensRef.current.set(messageId, { row: target, seq: ++opSeqRef.current });
+          setAllRows((prev) => {
+            const restored = upsertRow(prev, target);
+            allRowsRef.current = restored;
+            return restored;
+          });
+        }
+        return { serverClosed: false };
+      } catch (error) {
+        if (latestOpRef.current.get(messageId) === opId) {
+          pendingReopensRef.current.delete(messageId);
+        }
+        console.debug('[board] reopen envelope failed', error);
+        if (mountedRef.current && latestOpRef.current.get(messageId) === opId) {
+          // Roll back the optimistic restore and keep the undo line available if nothing replaced it.
+          completedReopensRef.current.delete(messageId);
+          completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
+          setAllRows((prev) => {
+            const filtered = prev.filter((row) => row.message_id !== messageId);
+            allRowsRef.current = filtered;
+            return filtered;
+          });
+          if (lastDismissedRef.current === null) {
+            lastDismissedRef.current = target;
+            setLastDismissed(target);
+          }
+          setActionError({ messageId, action: 'undo' });
+        }
+        return { serverClosed: true };
+      }
+    })();
+    inFlightMutationRef.current.set(messageId, chainPromise);
+    void chainPromise.finally(() => {
+      if (inFlightMutationRef.current.get(messageId) === chainPromise) {
+        inFlightMutationRef.current.delete(messageId);
+      }
+    });
+    await chainPromise;
+    return succeeded;
   }, [clearExitTimer]);
 
   const clearUndo = useCallback(() => {
