@@ -1,0 +1,549 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { useApi } from '@/context/ApiContext';
+import { prefersReducedMotion, readMotionMs } from '@/lib/motion';
+
+import { envelopesApi } from './envelopesApi';
+import {
+  askCounts,
+  askMessagePath,
+  filterAsksByBot,
+  groupAsks,
+  tierOfAsk,
+} from './groupAsks';
+import type { AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
+
+/** Default in-place hold after a quick-reply tap before the row moves to `你回过`. */
+export const DEFAULT_REPLY_HOLD_MS = 1000;
+
+export interface UseAsksOptions {
+  /** Scope rows to one Bot's lane; omit for all Bots. */
+  botHandle?: string | null;
+  /** When false, the hook is completely inert (no network reads, no event subscription). */
+  enabled?: boolean;
+  /** How long a tapped row stays in place showing 「你 刚刚 回过：…」 before moving to 你回过. */
+  replyHoldMs?: number;
+}
+
+export interface UseAsksResult {
+  /** True only once the endpoint reports enabled (and the caller did not disable the hook). */
+  enabled: boolean;
+  loading: boolean;
+  truncated: boolean;
+  /** Visible open rows for the current scope (excludes rows exiting or dismissed). */
+  rows: EnvelopeRow[];
+  /** Grouped rows (including any row briefly playing its collapse exit animation). */
+  groups: AskGroup[];
+  /** Counts for the current scope (excludes exiting/dismissed rows). */
+  counts: AskCounts;
+  /** Most recently dismissed row (shown in the pinned undo footer), or null. */
+  lastDismissed: EnvelopeRow | null;
+  /** Message ids currently playing their collapse exit animation. */
+  exitingIds: ReadonlySet<string>;
+  /** Message ids with an in-flight quick-reply send. */
+  answeringIds: ReadonlySet<string>;
+  /** Optimistically clear a row and POST .../dismiss; rolls back on error. */
+  dismiss: (messageId: string, opts?: { recordUndo?: boolean }) => Promise<boolean>;
+  /** Reverse the latest clear via POST .../reopen; 409 author_closed keeps it gone silently. */
+  undo: () => Promise<boolean>;
+  /** Dismiss the undo footer (for example when the popover or sheet closes). */
+  clearUndo: () => void;
+  /** Send the message's quick-reply label via `quick_reply_for`; holds in place ~1 s then moves to 你回过. */
+  answer: (messageId: string, choice: string) => Promise<boolean>;
+  /** Open a row: silently closes `expects === 'read'` rows and returns `/chat/<sid>?msg=<mid>`. */
+  openRow: (row: EnvelopeRow) => string;
+  /** Re-read `GET /api/inbox/envelopes`. */
+  refresh: () => Promise<void>;
+}
+
+const EMPTY_COUNTS: AskCounts = {
+  reply: 0,
+  blocked: 0,
+  today: 0,
+  whenever: 0,
+  read: 0,
+  answered: 0,
+  total: 0,
+};
+
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function upsertRow(list: EnvelopeRow[], row: EnvelopeRow): EnvelopeRow[] {
+  if (list.some((item) => item.message_id === row.message_id)) return list;
+  return [row, ...list];
+}
+
+function exitAnimationMs(): number {
+  if (prefersReducedMotion()) return 0;
+  return readMotionMs('--motion-duration-base');
+}
+
+export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
+  const { botHandle = null, enabled: callerEnabled = true, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const api = useApi();
+
+  // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
+  const [serverEnabled, setServerEnabled] = useState<boolean | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [truncated, setTruncated] = useState(false);
+  const [allRows, setAllRows] = useState<EnvelopeRow[]>([]);
+  const [lastDismissed, setLastDismissed] = useState<EnvelopeRow | null>(null);
+  const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
+  const [answeringIds, setAnsweringIds] = useState<Set<string>>(() => new Set());
+  const [heldTiers, setHeldTiers] = useState<Map<string, AskTier>>(() => new Map());
+
+  const mountedRef = useRef(true);
+  const serverEnabledRef = useRef<boolean | null>(null);
+  const allRowsRef = useRef<EnvelopeRow[]>([]);
+  const lastDismissedRef = useRef<EnvelopeRow | null>(null);
+  const fetchInFlightRef = useRef(false);
+  const fetchPendingRef = useRef(false);
+  const fetchGenerationRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // Optimistic mutation bookkeeping so concurrent refreshes and dismiss/undo races stay consistent.
+  const pendingDismissalsRef = useRef<Set<string>>(new Set());
+  const inFlightDismissRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const undoneDismissalsRef = useRef<Set<string>>(new Set());
+  const pendingAnswersRef = useRef<Map<string, { answered_at: string; chosen: string; inFlight: boolean }>>(new Map());
+  const exitTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const holdTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortRef.current?.abort();
+      for (const timer of exitTimersRef.current.values()) clearTimeout(timer);
+      exitTimersRef.current.clear();
+      for (const timer of holdTimersRef.current.values()) clearTimeout(timer);
+      holdTimersRef.current.clear();
+    };
+  }, []);
+
+  const clearExitTimer = useCallback((messageId: string) => {
+    const timer = exitTimersRef.current.get(messageId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      exitTimersRef.current.delete(messageId);
+    }
+    setExitingIds((prev) => {
+      if (!prev.has(messageId)) return prev;
+      const next = new Set(prev);
+      next.delete(messageId);
+      return next;
+    });
+  }, []);
+
+  const clearHoldTimer = useCallback((messageId: string) => {
+    const timer = holdTimersRef.current.get(messageId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      holdTimersRef.current.delete(messageId);
+    }
+    setHeldTiers((prev) => {
+      if (!prev.has(messageId)) return prev;
+      const next = new Map(prev);
+      next.delete(messageId);
+      return next;
+    });
+  }, []);
+
+  const applyFetchedRows = useCallback((rows: EnvelopeRow[]) => {
+    const next: EnvelopeRow[] = [];
+    for (const row of rows) {
+      if (pendingDismissalsRef.current.has(row.message_id)) continue;
+      const pendingAnswer = pendingAnswersRef.current.get(row.message_id);
+      if (pendingAnswer) {
+        if (row.answered_at) {
+          pendingAnswersRef.current.delete(row.message_id);
+          next.push(row.chosen ? row : { ...row, chosen: pendingAnswer.chosen });
+        } else if (pendingAnswer.inFlight) {
+          next.push({
+            ...row,
+            answered_at: pendingAnswer.answered_at,
+            chosen: pendingAnswer.chosen,
+          });
+        } else {
+          // Send already succeeded; keep optimistic display if read raced ahead of indexing.
+          next.push({
+            ...row,
+            answered_at: pendingAnswer.answered_at,
+            chosen: pendingAnswer.chosen,
+          });
+        }
+      } else {
+        next.push(row);
+      }
+    }
+    allRowsRef.current = next;
+    setAllRows(next);
+  }, []);
+
+  const runFetch = useCallback(async () => {
+    if (!callerEnabled) return;
+    if (fetchInFlightRef.current) {
+      fetchPendingRef.current = true;
+      return;
+    }
+    fetchInFlightRef.current = true;
+    try {
+      do {
+        fetchPendingRef.current = false;
+        const generation = ++fetchGenerationRef.current;
+        const controller = new AbortController();
+        abortRef.current = controller;
+        if (serverEnabledRef.current === null && mountedRef.current) {
+          setLoading(true);
+        }
+        try {
+          const result = await envelopesApi.list(controller.signal);
+          if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
+          if (!result.enabled) {
+            serverEnabledRef.current = false;
+            setServerEnabled(false);
+            setTruncated(false);
+            allRowsRef.current = [];
+            setAllRows([]);
+            lastDismissedRef.current = null;
+            setLastDismissed(null);
+          } else {
+            serverEnabledRef.current = true;
+            setServerEnabled(true);
+            setTruncated(result.truncated);
+            applyFetchedRows(result.rows);
+          }
+        } catch (error) {
+          if (controller.signal.aborted || !mountedRef.current) continue;
+          // Preserve current rows on transient network errors; never flip a known-on feature off.
+          console.debug('[board] failed to fetch envelopes', error);
+        } finally {
+          if (mountedRef.current && fetchGenerationRef.current === generation) {
+            setLoading(false);
+          }
+        }
+      } while (fetchPendingRef.current && mountedRef.current && callerEnabled);
+    } finally {
+      fetchInFlightRef.current = false;
+    }
+  }, [applyFetchedRows, callerEnabled]);
+
+  // Initial read when enabled; abort in-flight work if caller turns the hook off.
+  useEffect(() => {
+    if (!callerEnabled) {
+      abortRef.current?.abort();
+      fetchPendingRef.current = false;
+      serverEnabledRef.current = null;
+      return;
+    }
+    void runFetch();
+  }, [callerEnabled, runFetch]);
+
+  // Reuse WorkbenchInboxProvider's SSE signals to stay fresh with zero polling loop.
+  useEffect(() => {
+    if (!callerEnabled) return;
+    const refreshIfEnabled = () => {
+      if (serverEnabledRef.current === true) void runFetch();
+    };
+    return api.connectWorkbenchEvents({
+      onConnected: refreshIfEnabled,
+      onInboxSessionUpdated: refreshIfEnabled,
+      onTurnEnd: refreshIfEnabled,
+      onSessionActivity: refreshIfEnabled,
+      onBotsChanged: refreshIfEnabled,
+      onAuthorizationChanged: () => {
+        // Authorization changes void cached rows and may change whether the reader sees the feature.
+        fetchGenerationRef.current += 1;
+        allRowsRef.current = [];
+        setAllRows([]);
+        lastDismissedRef.current = null;
+        setLastDismissed(null);
+        serverEnabledRef.current = null;
+        setServerEnabled(null);
+        void runFetch();
+      },
+    });
+  }, [api, callerEnabled, runFetch]);
+
+  const dismiss = useCallback(
+    async (messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> => {
+      const recordUndo = opts?.recordUndo ?? true;
+      const target = allRowsRef.current.find((row) => row.message_id === messageId);
+      if (!target || pendingDismissalsRef.current.has(messageId)) return false;
+
+      clearHoldTimer(messageId);
+      undoneDismissalsRef.current.delete(messageId);
+      pendingDismissalsRef.current.add(messageId);
+
+      if (recordUndo) {
+        lastDismissedRef.current = target;
+        setLastDismissed(target);
+      }
+
+      const animMs = exitAnimationMs();
+      if (animMs > 0) {
+        setExitingIds((prev) => {
+          const next = new Set(prev);
+          next.add(messageId);
+          return next;
+        });
+        const timer = setTimeout(() => {
+          exitTimersRef.current.delete(messageId);
+          if (!mountedRef.current) return;
+          setExitingIds((prev) => {
+            if (!prev.has(messageId)) return prev;
+            const next = new Set(prev);
+            next.delete(messageId);
+            return next;
+          });
+          setAllRows((prev) => {
+            const filtered = prev.filter((row) => row.message_id !== messageId);
+            allRowsRef.current = filtered;
+            return filtered;
+          });
+        }, animMs);
+        exitTimersRef.current.set(messageId, timer);
+      } else {
+        const filtered = allRowsRef.current.filter((row) => row.message_id !== messageId);
+        allRowsRef.current = filtered;
+        setAllRows(filtered);
+      }
+
+      const opPromise = (async (): Promise<boolean> => {
+        try {
+          await envelopesApi.dismiss(messageId);
+          return true;
+        } catch (error) {
+          console.debug('[board] dismiss envelope failed', error);
+          if (mountedRef.current && !undoneDismissalsRef.current.has(messageId)) {
+            clearExitTimer(messageId);
+            setAllRows((prev) => {
+              const restored = upsertRow(prev, target);
+              allRowsRef.current = restored;
+              return restored;
+            });
+            if (lastDismissedRef.current?.message_id === messageId) {
+              lastDismissedRef.current = null;
+              setLastDismissed(null);
+            }
+          }
+          return false;
+        } finally {
+          pendingDismissalsRef.current.delete(messageId);
+        }
+      })();
+      inFlightDismissRef.current.set(messageId, opPromise);
+      void opPromise.finally(() => {
+        if (inFlightDismissRef.current.get(messageId) === opPromise) {
+          inFlightDismissRef.current.delete(messageId);
+        }
+      });
+      return opPromise;
+    },
+    [clearExitTimer, clearHoldTimer],
+  );
+
+  const undo = useCallback(async (): Promise<boolean> => {
+    const target = lastDismissedRef.current;
+    if (!target) return false;
+    const messageId = target.message_id;
+
+    lastDismissedRef.current = null;
+    setLastDismissed(null);
+    undoneDismissalsRef.current.add(messageId);
+    pendingDismissalsRef.current.delete(messageId);
+    clearExitTimer(messageId);
+
+    setAllRows((prev) => {
+      const restored = upsertRow(prev, target);
+      allRowsRef.current = restored;
+      return restored;
+    });
+
+    // Wait for any in-flight dismiss on the same message so reopen cannot race ahead of it.
+    const inFlight = inFlightDismissRef.current.get(messageId);
+    if (inFlight) {
+      const dismissSucceeded = await inFlight;
+      if (!dismissSucceeded) {
+        // The dismiss never took effect on the server, so the optimistic restore is already true.
+        return true;
+      }
+    }
+
+    try {
+      const result = await envelopesApi.reopen(messageId);
+      if (!mountedRef.current) return false;
+      if (!result.ok) {
+        // 409 author_closed: the author has since closed it — keep it gone and say nothing more.
+        setAllRows((prev) => {
+          const filtered = prev.filter((row) => row.message_id !== messageId);
+          allRowsRef.current = filtered;
+          return filtered;
+        });
+        return false;
+      }
+      return true;
+    } catch (error) {
+      console.debug('[board] reopen envelope failed', error);
+      if (mountedRef.current) {
+        // Roll back the optimistic restore and keep the undo line available if nothing replaced it.
+        setAllRows((prev) => {
+          const filtered = prev.filter((row) => row.message_id !== messageId);
+          allRowsRef.current = filtered;
+          return filtered;
+        });
+        if (lastDismissedRef.current === null) {
+          lastDismissedRef.current = target;
+          setLastDismissed(target);
+        }
+      }
+      return false;
+    }
+  }, [clearExitTimer]);
+
+  const clearUndo = useCallback(() => {
+    lastDismissedRef.current = null;
+    setLastDismissed(null);
+  }, []);
+
+  const answer = useCallback(
+    async (messageId: string, choice: string): Promise<boolean> => {
+      const target = allRowsRef.current.find((row) => row.message_id === messageId);
+      if (!target || target.answered_at || pendingAnswersRef.current.get(messageId)?.inFlight) {
+        return false;
+      }
+
+      const originalTier = tierOfAsk(target);
+      const answeredAt = new Date().toISOString();
+      pendingAnswersRef.current.set(messageId, { answered_at: answeredAt, chosen: choice, inFlight: true });
+
+      setAnsweringIds((prev) => {
+        const next = new Set(prev);
+        next.add(messageId);
+        return next;
+      });
+      setAllRows((prev) => {
+        const updated = prev.map((row) =>
+          row.message_id === messageId
+            ? { ...row, answered_at: answeredAt, chosen: choice }
+            : row,
+        );
+        allRowsRef.current = updated;
+        return updated;
+      });
+
+      if (originalTier !== 'answered' && replyHoldMs > 0) {
+        setHeldTiers((prev) => {
+          const next = new Map(prev);
+          next.set(messageId, originalTier);
+          return next;
+        });
+        const existingTimer = holdTimersRef.current.get(messageId);
+        if (existingTimer !== undefined) clearTimeout(existingTimer);
+        const timer = setTimeout(() => {
+          holdTimersRef.current.delete(messageId);
+          if (!mountedRef.current) return;
+          setHeldTiers((prev) => {
+            if (!prev.has(messageId)) return prev;
+            const next = new Map(prev);
+            next.delete(messageId);
+            return next;
+          });
+        }, replyHoldMs);
+        holdTimersRef.current.set(messageId, timer);
+      }
+
+      try {
+        await api.sendSessionMessage(target.session_id, {
+          text: choice,
+          metadata: { quick_reply_for: target.message_id },
+        });
+        const entry = pendingAnswersRef.current.get(messageId);
+        if (entry) entry.inFlight = false;
+        return true;
+      } catch (error) {
+        console.debug('[board] quick reply send failed', error);
+        pendingAnswersRef.current.delete(messageId);
+        if (mountedRef.current) {
+          clearHoldTimer(messageId);
+          setAllRows((prev) => {
+            const rolledBack = prev.map((row) =>
+              row.message_id === messageId
+                ? { ...row, answered_at: target.answered_at, chosen: target.chosen }
+                : row,
+            );
+            allRowsRef.current = rolledBack;
+            return rolledBack;
+          });
+        }
+        return false;
+      } finally {
+        if (mountedRef.current) {
+          setAnsweringIds((prev) => {
+            if (!prev.has(messageId)) return prev;
+            const next = new Set(prev);
+            next.delete(messageId);
+            return next;
+          });
+        }
+      }
+    },
+    [api, clearHoldTimer, replyHoldMs],
+  );
+
+  const openRow = useCallback(
+    (row: EnvelopeRow): string => {
+      if (row.expects === 'read' && !row.answered_at) {
+        void dismiss(row.message_id, { recordUndo: false });
+      }
+      return askMessagePath(row);
+    },
+    [dismiss],
+  );
+
+  const isEnabled = callerEnabled && serverEnabled === true;
+
+  const scopedAllRows = useMemo(
+    () => (isEnabled ? filterAsksByBot(allRows, botHandle) : []),
+    [allRows, botHandle, isEnabled],
+  );
+
+  const visibleRows = useMemo(
+    () => (exitingIds.size === 0 ? scopedAllRows : scopedAllRows.filter((row) => !exitingIds.has(row.message_id))),
+    [exitingIds, scopedAllRows],
+  );
+
+  const groups = useMemo(
+    () => (isEnabled ? groupAsks(scopedAllRows, undefined, heldTiers.size > 0 ? heldTiers : undefined) : []),
+    [heldTiers, isEnabled, scopedAllRows],
+  );
+
+  const counts = useMemo(
+    () => (isEnabled ? askCounts(visibleRows) : EMPTY_COUNTS),
+    [isEnabled, visibleRows],
+  );
+
+  const scopedLastDismissed = useMemo(() => {
+    if (!isEnabled || !lastDismissed) return null;
+    if (!botHandle) return lastDismissed;
+    return (lastDismissed.lane_bot_handle ?? lastDismissed.bot_handle) === botHandle ? lastDismissed : null;
+  }, [botHandle, isEnabled, lastDismissed]);
+
+  return {
+    enabled: isEnabled,
+    loading: callerEnabled ? loading : false,
+    truncated: isEnabled ? truncated : false,
+    rows: visibleRows,
+    groups,
+    counts,
+    lastDismissed: scopedLastDismissed,
+    exitingIds: isEnabled ? exitingIds : EMPTY_SET,
+    answeringIds: isEnabled ? answeringIds : EMPTY_SET,
+    dismiss,
+    undo,
+    clearUndo,
+    answer,
+    openRow,
+    refresh: runFetch,
+  };
+}

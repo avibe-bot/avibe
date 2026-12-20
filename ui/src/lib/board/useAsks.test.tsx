@@ -1,0 +1,309 @@
+// @vitest-environment jsdom
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { WorkbenchEventHandlers } from '@/context/ApiContext';
+
+import type { EnvelopeRow } from './types';
+import { useAsks } from './useAsks';
+
+const mockApiFetch = vi.hoisted(() => vi.fn());
+const mockSendSessionMessage = vi.hoisted(() => vi.fn());
+let eventHandlers: WorkbenchEventHandlers | null = null;
+const mockConnectWorkbenchEvents = vi.hoisted(() =>
+  vi.fn((handlers: WorkbenchEventHandlers) => {
+    eventHandlers = handlers;
+    return () => {
+      if (eventHandlers === handlers) eventHandlers = null;
+    };
+  }),
+);
+
+vi.mock('@/lib/apiFetch', () => ({
+  apiFetch: (...args: unknown[]) => mockApiFetch(...args),
+}));
+
+vi.mock('@/context/ApiContext', () => ({
+  useApi: () => ({
+    connectWorkbenchEvents: mockConnectWorkbenchEvents,
+    sendSessionMessage: mockSendSessionMessage,
+  }),
+}));
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function row(overrides: Partial<EnvelopeRow> = {}): EnvelopeRow {
+  return {
+    message_id: 'msg_1',
+    session_id: 'ses_1',
+    session_title: 'Release signing',
+    lane_bot_handle: 'pm',
+    bot_handle: null,
+    dispatched_by_session_id: null,
+    dispatched_by_title: null,
+    subject: 'Move the signing password to Protected',
+    expects: 'reply',
+    when: 'blocked',
+    created_at: '2026-12-20T10:00:00Z',
+    answered_at: null,
+    buttons: ['Do it', 'Skip'],
+    chosen: null,
+    ...overrides,
+  };
+}
+
+describe('useAsks', () => {
+  beforeEach(() => {
+    eventHandlers = null;
+    mockApiFetch.mockReset();
+    mockSendSessionMessage.mockReset();
+    mockConnectWorkbenchEvents.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('stays completely inert when enabled is false', () => {
+    const { result } = renderHook(() => useAsks({ enabled: false }));
+    expect(result.current.enabled).toBe(false);
+    expect(result.current.rows).toEqual([]);
+    expect(result.current.groups).toEqual([]);
+    expect(mockApiFetch).not.toHaveBeenCalled();
+    expect(mockConnectWorkbenchEvents).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['404', jsonResponse({ error: 'not_found' }, 404)],
+    ['403', jsonResponse({ error: 'forbidden' }, 403)],
+    ['enabled:false', jsonResponse({ enabled: false, rows: [], truncated: false }, 200)],
+  ])('treats %s from GET /api/inbox/envelopes as off and ignores inbox events', async (_label, response) => {
+    mockApiFetch.mockResolvedValueOnce(response);
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
+
+    expect(result.current.enabled).toBe(false);
+    expect(result.current.rows).toEqual([]);
+
+    // Incoming inbox events must not spam requests while the switch is off.
+    act(() => {
+      eventHandlers?.onInboxSessionUpdated?.({} as never);
+      eventHandlers?.onTurnEnd?.({ session_id: 'ses_1' });
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a missing enabled field as on when rows arrive', async () => {
+    mockApiFetch.mockResolvedValueOnce(jsonResponse({ rows: [row()], truncated: false }));
+
+    const { result } = renderHook(() => useAsks({ botHandle: 'pm' }));
+    await waitFor(() => expect(result.current.enabled).toBe(true));
+
+    expect(result.current.rows).toHaveLength(1);
+    expect(result.current.groups.map((g) => g.tier)).toEqual(['blocked']);
+    expect(result.current.counts.reply).toBe(1);
+  });
+
+  it('optimistically dismisses, records only the latest undo, and restores on undo', async () => {
+    const r1 = row({ message_id: 'm1', subject: 'First ask', created_at: '2026-12-20T10:00:00Z' });
+    const r2 = row({ message_id: 'm2', subject: 'Second ask', created_at: '2026-12-20T09:00:00Z' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(result.current.rows).toHaveLength(2));
+
+    await act(async () => {
+      await result.current.dismiss('m1');
+    });
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
+    expect(result.current.lastDismissed?.message_id).toBe('m1');
+
+    // A second dismiss replaces the undo line with the latest cleared row.
+    await act(async () => {
+      await result.current.dismiss('m2');
+    });
+    expect(result.current.rows).toEqual([]);
+    expect(result.current.lastDismissed?.message_id).toBe('m2');
+
+    // Undo restores m2 via POST .../reopen and clears the undo line.
+    await act(async () => {
+      await result.current.undo();
+    });
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
+    expect(result.current.lastDismissed).toBeNull();
+    expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/m2/reopen', { method: 'POST' });
+  });
+
+  it('rolls back an optimistic dismiss when POST .../dismiss fails', async () => {
+    const r1 = row({ message_id: 'm1' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'internal_error' }, 500));
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(result.current.rows).toHaveLength(1));
+
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.dismiss('m1');
+    });
+    expect(ok).toBe(false);
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
+    expect(result.current.lastDismissed).toBeNull();
+  });
+
+  it('handles 409 author_closed on undo silently: row stays gone and undo line stays cleared', async () => {
+    const r1 = row({ message_id: 'm1' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'author_closed' }, 409));
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(result.current.rows).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.dismiss('m1');
+    });
+    expect(result.current.lastDismissed?.message_id).toBe('m1');
+
+    let reopened = true;
+    await act(async () => {
+      reopened = await result.current.undo();
+    });
+    expect(reopened).toBe(false);
+    expect(result.current.rows).toEqual([]);
+    expect(result.current.lastDismissed).toBeNull();
+  });
+
+  it('serializes undo behind an in-flight dismiss and skips reopen if dismiss failed', async () => {
+    const r1 = row({ message_id: 'm1' });
+    let settleDismiss!: (res: Response) => void;
+    const dismissPromise = new Promise<Response>((resolve) => {
+      settleDismiss = resolve;
+    });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockReturnValueOnce(dismissPromise);
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(result.current.rows).toHaveLength(1));
+
+    let dismissDone: Promise<boolean>;
+    let undoDone: Promise<boolean>;
+    act(() => {
+      dismissDone = result.current.dismiss('m1');
+    });
+    expect(result.current.rows).toEqual([]);
+
+    act(() => {
+      undoDone = result.current.undo();
+    });
+    // Row is restored immediately and no reopen call went out before dismiss settled.
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      settleDismiss(jsonResponse({ error: 'boom' }, 500));
+      await dismissDone!;
+      expect(await undoDone!).toBe(true);
+    });
+    // Because dismiss failed on the server, reopen was never needed.
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
+  });
+
+  it('tapping a button sends quick_reply_for, holds in place for ~1 s, then moves to answered without closing', async () => {
+    vi.useFakeTimers();
+    const r1 = row({ message_id: 'm1', session_id: 'ses_pm', when: 'today', buttons: ['做', '不做'] });
+    mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }));
+    mockSendSessionMessage.mockResolvedValueOnce({ id: 'u1' });
+
+    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.enabled).toBe(true);
+
+    await act(async () => {
+      const ok = await result.current.answer('m1', '做');
+      expect(ok).toBe(true);
+    });
+
+    expect(mockSendSessionMessage).toHaveBeenCalledExactlyOnceWith('ses_pm', {
+      text: '做',
+      metadata: { quick_reply_for: 'm1' },
+    });
+    // Immediately held in original tier ('today') with answered_at and chosen set.
+    expect(result.current.groups).toHaveLength(1);
+    expect(result.current.groups[0]!.tier).toBe('today');
+    expect(result.current.groups[0]!.rows[0]!.chosen).toBe('做');
+    expect(result.current.groups[0]!.rows[0]!.answered_at).toBeTruthy();
+    expect(result.current.counts.reply).toBe(0);
+    expect(result.current.counts.answered).toBe(1);
+
+    // After the 1 s hold, the row moves down to `answered` (你回过) and stays open.
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(result.current.groups).toHaveLength(1);
+    expect(result.current.groups[0]!.tier).toBe('answered');
+    expect(result.current.rows).toHaveLength(1);
+  });
+
+  it('rolls back an optimistic button tap when sendSessionMessage fails', async () => {
+    const r1 = row({ message_id: 'm1', when: 'today', buttons: ['做', '不做'] });
+    mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }));
+    mockSendSessionMessage.mockRejectedValueOnce(new Error('network down'));
+
+    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    await waitFor(() => expect(result.current.enabled).toBe(true));
+
+    await act(async () => {
+      expect(await result.current.answer('m1', '做')).toBe(false);
+    });
+    expect(result.current.groups[0]!.tier).toBe('today');
+    expect(result.current.groups[0]!.rows[0]!.answered_at).toBeNull();
+    expect(result.current.groups[0]!.rows[0]!.chosen).toBeNull();
+  });
+
+  it('silently dismisses expects=read on openRow without showing undo, and leaves expects=reply open', async () => {
+    const readRow = row({ message_id: 'r1', session_id: 'ses_rc', expects: 'read', when: 'whenever' });
+    const replyRow = row({ message_id: 'q1', session_id: 'ses_pm', expects: 'reply', when: 'today' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [readRow, replyRow], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(result.current.rows).toHaveLength(2));
+
+    let replyUrl = '';
+    act(() => {
+      replyUrl = result.current.openRow(replyRow);
+    });
+    expect(replyUrl).toBe('/chat/ses_pm?msg=q1');
+    expect(result.current.rows).toHaveLength(2);
+
+    let readUrl = '';
+    await act(async () => {
+      readUrl = result.current.openRow(readRow);
+      await Promise.resolve();
+    });
+    expect(readUrl).toBe('/chat/ses_rc?msg=r1');
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['q1']);
+    expect(result.current.lastDismissed).toBeNull();
+    expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/r1/dismiss', { method: 'POST' });
+  });
+});
