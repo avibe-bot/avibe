@@ -72,6 +72,55 @@ def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):
     assert row['age_seconds'] == 2 * 86400
 
 
+def test_who_prints_open_envelopes_with_sent_time_in_the_instance_zone(monkeypatch):
+    """The line carries the same clock and zone as the [Now: ...] header; switch-off output stays byte for byte."""
+    import time
+
+    import pytest
+
+    from core.services import who
+    from vibe.who_output import render
+
+    if not hasattr(time, 'tzset'):
+        pytest.skip('requires process timezone support')
+    now = datetime(2026, 12, 31, 19, 23, 45, tzinfo=timezone.utc)
+
+    def items():
+        return [
+            {'message_id': 'm1', 'created_at': '2026-12-29T19:23:45Z', 'subject': 'Old "call"',
+             'expects': 'reply', 'when': 'blocked'},
+            {'message_id': 'm2', 'created_at': '2026-12-31T16:23:45Z', 'subject': 'Fresh',
+             'expects': 'read', 'when': 'whenever'},
+        ]
+
+    def row(**extra):
+        return dict(
+            ref='#<sesaaaaaaaaaa>', title='T', state='idle', state_age_seconds=60, **{'from': None},
+            own_line=None, doing='Goal', last=None, project=None, started_at=None, last_active_at=None,
+            waits=[], **extra,
+        )
+
+    def text(r):
+        return render({'session': r})
+
+    try:
+        with monkeypatch.context() as tz:
+            tz.setenv('TZ', 'UTC-05:45')
+            time.tzset()
+            on = text(row(open_envelopes=[who._open_envelope(i, now) for i in items()]))
+            off = text(row())
+    finally:
+        time.tzset()
+    line = [ln for ln in on.splitlines() if 'open envelopes' in ln]
+    assert line == ['  open envelopes: "Old \'call\'" (reply, blocked, 12-30 01:08, 2d ago)'
+                    ' · "Fresh" (read, whenever, 12-31 22:08, 3h ago)']
+    assert [ln for ln in on.splitlines() if ln not in line] == off.splitlines()
+    assert 'envelope' not in off
+    # A backend that sends no sent_time keeps today's line apart from the word "ago".
+    legacy = text(row(open_envelopes=[{'subject': 'x', 'expects': 'reply', 'when': 'today', 'age_seconds': 3600}]))
+    assert '  open envelopes: "x" (reply, today, 1h ago)' in legacy
+
+
 def test_enabled_at_is_written_once_and_keeps_unknown_sections(tmp_path):
     engine = create_engine("sqlite:///" + str(tmp_path / "state.sqlite"))
     metadata.create_all(engine)

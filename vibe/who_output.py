@@ -27,6 +27,11 @@ def _quote(text):
     return f'"{text}"'
 
 
+def _sent_time(envelope):
+    sent = envelope.get("sent_time")
+    return f"{sent}, " if sent else ""
+
+
 def _envelope_subject(value, limit=60):
     text = _clean(str(value or "")).replace('"', "'")
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
@@ -223,7 +228,7 @@ def _session(row, *, full=False, show_waits=True):
             entries.append(
                 f'"{_envelope_subject(envelope.get("subject"))}" '
                 f'({envelope.get("expects", "reply")}, {envelope.get("when", "whenever")}, '
-                f'{_age(envelope.get("age_seconds", 0))})'
+                f'{_sent_time(envelope)}{_age(envelope.get("age_seconds", 0))} ago)'
             )
         extra = len(row["open_envelopes"]) - len(entries)
         suffix = f" · +{extra} more" if extra else ""
