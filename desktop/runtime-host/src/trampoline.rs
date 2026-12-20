@@ -2222,8 +2222,6 @@ printf '\n'
         );
         assert!(rendered.contains(r#"set "AVIBE_APP_DATA=%LOCALAPPDATA%\bot.avibe.desktop""#));
         assert!(rendered.contains("PYTHONWARNINGS="));
-        assert!(rendered.contains(":check_rel"));
-        assert!(rendered.contains(":check_python_under_root"));
     }
 
     #[cfg(windows)]
@@ -2300,6 +2298,45 @@ echo ARGS=%*\r\n",
             "{stdout}"
         );
         assert!(stdout.contains("ARGS=-I -B -m vibe status --json"), "{stdout}");
+
+        // Behavioral negative check 1: relative-path traversal (`..`) in pointer is rejected.
+        let mut traversal_ptr = pointer.clone();
+        traversal_ptr.python_rel = Some(r"..\escape\python.cmd".to_owned());
+        write_current_runtime_pointer(&pointer_path, &traversal_ptr).unwrap();
+        let bad_rel = Command::new(&vibe_cmd)
+            .args(["version", "--json"])
+            .env("LOCALAPPDATA", &fake_local_app_data)
+            .output()
+            .expect("run traversal vibe.cmd");
+        assert!(
+            !bad_rel.status.success(),
+            "trampoline must reject '..' in relative pointer field"
+        );
+
+        // Behavioral negative check 2: python outside runtime_root (without *_rel) is rejected.
+        let outside_py = root.path().join("outside.cmd");
+        fs::write(&outside_py, "@echo off\r\necho ESCAPED\r\n").unwrap();
+        let escaped_json = serde_json::json!({
+            "schema_version": CURRENT_RUNTIME_POINTER_SCHEMA_VERSION,
+            "runtime_version": "3.2.15",
+            "runtime_id": sample_runtime_id(),
+            "runtime_root": rt_root,
+            "python": outside_py,
+            "node": rt_root.join("tools").join("bin").join("node.exe"),
+            "npm_cli": rt_root.join("tools").join("npm").join("bin").join("npm-cli.js"),
+            "backends_root": app_dir.join("backends"),
+            "updated_at": "2026-12-21T00:00:00Z",
+        });
+        fs::write(&pointer_path, serde_json::to_vec_pretty(&escaped_json).unwrap()).unwrap();
+        let bad_root = Command::new(&vibe_cmd)
+            .args(["version", "--json"])
+            .env("LOCALAPPDATA", &fake_local_app_data)
+            .output()
+            .expect("run outside-root vibe.cmd");
+        assert!(
+            !bad_root.status.success(),
+            "trampoline must reject python outside runtime_root"
+        );
     }
 
     #[cfg(windows)]

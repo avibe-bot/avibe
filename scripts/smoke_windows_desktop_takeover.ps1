@@ -425,8 +425,14 @@ marker.write_text(encoded, encoding='utf-8')
 
     # Phase 5: install.ps1 -Uninstall leaves Desktop trampoline in place; reinstall restores script mode!
     $report.phase = 'uninstall_and_reinstall'
-    # Allow tray-stopped processes to release handles before uninstall checks blocking processes.
-    Start-Sleep -Seconds 3
+    # Stop any rehearsal-home auxiliary child (e.g. Show Runtime node.exe) scoped
+    # strictly to $isoHome before uninstall checks blocking processes for $isoHome.
+    foreach ($row in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -OperationTimeoutSec 10 -ErrorAction SilentlyContinue)) {
+        if ($row.CommandLine -and $row.CommandLine.IndexOf($isoHome, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            try { Stop-Process -Id ([int]$row.ProcessId) -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    Start-Sleep -Seconds 2
     $trampCmd = Join-Path $isoBin 'vibe.cmd'
     $uninstallRes = Run-Captured (Get-Command pwsh.exe).Source @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'install.ps1'), '-Uninstall') @{ AVIBE_HOME = $null }
     if ($uninstallRes.exit -ne 0) {
