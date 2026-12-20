@@ -27,6 +27,7 @@ _ERRORS = {
     "not_found": "No matching letter was found in this Bot's mailbox.",
     "owner_only": "This command is available only outside an Agent Session.",
     "invalid_arguments": "An argument is out of range (--older-than accepts 1 or more days; --limit accepts 0 or more).",
+    "file_open_failed": "The file could not be opened.",
     "invalid_body": "The letter body could not be read from the file or stdin as UTF-8 text.",
     "service_unavailable": "The local Avibe service is not reachable.",
 }
@@ -170,7 +171,11 @@ def read_body(args: argparse.Namespace) -> str | None:
         else:
             data = args.body.encode("utf-8")
         return data[:MAX_BODY_BYTES + 1].decode("utf-8", errors="replace" if len(data) > MAX_BODY_BYTES else "strict")
-    except (OSError, UnicodeError):
+    except OSError:
+        if args.body_file is not None:
+            args.body_file_open_failed = True
+        return None
+    except UnicodeError:
         return None
 
 
@@ -178,6 +183,7 @@ def render_response(args: Any, payload: dict) -> bool:
     """Populate mail error text, render human output, or return False for ``--json``."""
     verb = args.mail_command
     if verb == "read" and payload.get("ok"):
+        # Future nonlocal mail must dispatch source by route and verification.
         payload["letters"] = [
             {
                 "source": MAIL_SOURCE_LINE.format(from_addr=letter["from_addr"]),
@@ -187,6 +193,8 @@ def render_response(args: Any, payload: dict) -> bool:
         ]
     if not payload.get("ok"):
         code = payload.get("code", "")
+        if code == "invalid_body" and getattr(args, "body_file_open_failed", False):
+            code = payload["code"] = "file_open_failed"
         if code in _OWNED_CODES:
             err = error_message(code, verb, payload)
             payload["error"] = err

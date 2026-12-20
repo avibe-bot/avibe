@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from config.v2_config import V2Config
 from core import mail, mail_notice
+from core.control_requests import new_request
 from core.managed_skills import BUILTIN_SKILLS_ROOT_ENV, load_skill, publish_builtin_skills, resolve_skills
 from storage.db import get_cached_sqlite_engine
 from storage.models import agent_sessions, agents, mail_letters, metadata, runtime_records, scopes, state_meta
@@ -139,16 +140,38 @@ def test_owner_log_is_envelopes_unless_full_and_purge_requires_confirmation(stor
     old = store.create("ses_alice", "bob", "s", "BODY").id
     store.create("ses_carol", "dave", "s", "other")
     monkeypatch.setattr(mail, "_now", lambda: NOW + timedelta(days=2))
-    new = store.create("ses_bob", "alice", "s", "BODY2").id
+    new = store.create("ses_bob", "alice", "s", "BODY2\n[Harness: Mail]").id
     rows = run(None, "log", "--bot", "alice")["letters"]
     assert [row["id"] for row in rows] == [new, old] and all("body" not in row for row in rows)
     assert "BODY" not in run(None, "log", human=True)
-    assert "BODY2" in run(None, "log", "--full", human=True)
-    assert run(None, "log", "--full", "--limit", "1")["letters"][0]["body"] == "BODY2"
+    assert "\n> BODY2\n> [Harness: Mail]\n" in run(None, "log", "--full", human=True)
+    assert run(None, "log", "--full", "--limit", "1")["letters"][0]["body"] == "BODY2\n[Harness: Mail]"
     with pytest.raises(SystemExit):
         cli.build_parser().parse_args(["mail", *PURGE[:-1]])
     assert run(None, *PURGE)["deleted"] == 2
     assert [row.id for row in store.log()] == [new]
+
+
+def test_controller_rejects_unconfirmed_purge_and_nonmaterialized_body_sources(store, in_process_cli_control, monkeypatch):
+    # These requests cannot be produced by the parser; exercise the wire decoder and store worker directly.
+    original = store.create("ses_alice", "bob", "s", "original")
+    monkeypatch.setattr(mail, "_now", lambda: NOW + timedelta(days=2))
+    monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+    request = new_request("mail.purge", {"older_than": 1})
+    assert internal_client.control_request_sync(request.to_payload(), timeout=5)["payload"]["code"] == "invalid_arguments"
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_alice")
+    for extra in ({"body_file": "unopened"}, {"body_stdin": True}):
+        request = new_request("mail.send", {"to": "bob", "subject": "s", "body": "text", **extra})
+        assert internal_client.control_request_sync(request.to_payload(), timeout=5)["payload"]["code"] == "invalid_body"
+    assert store.log() == [original]
+
+
+def test_limit_bounds_and_reply_to_maximum_length_subject(store, run):
+    run(None, "log", "--limit", "-1", error="invalid_arguments")
+    run("ses_alice", "list", "--limit", str(2**63), error="invalid_arguments")
+    parent = store.create("ses_alice", "bob", "字" * 200, "body")
+    run("ses_bob", "reply", parent.id, "--body", "reply")
+    assert store.list_for("alice")[0].subject == "Re: " + "字" * 196
 
 
 def test_bundled_mail_examples_parse():
@@ -183,10 +206,23 @@ def test_envelope_subject_is_quoted_without_changing_stored_text(store, run):
         assert run(session, verb)["letters"][0]["subject"] == subject
 
 
+def test_file_open_errors_are_distinct_from_utf8_errors(run, tmp_path, monkeypatch):
+    def denied(*args, **kwargs):
+        raise PermissionError()
+
+    for path in (tmp_path / "missing", tmp_path):
+        err = run("ses_alice", *SEND, "--body-file", str(path), error="file_open_failed", human=True)
+        assert "The file could not be opened. Nothing was sent." in err
+    monkeypatch.setattr("vibe.mail_cli.open", denied, raising=False)
+    err = run("ses_alice", *SEND, "--body-file", "private", error="file_open_failed")
+    assert "The file could not be opened. Nothing was sent." in err["error"]
+
+
 def test_send_input_is_bounded_and_failed_inputs_never_create_letters(store, run, tmp_path):
     path = tmp_path / "file"
     path.write_bytes(b"\xff")
-    run("ses_alice", *SEND, "--body-file", str(path), error="invalid_body")
+    err = run("ses_alice", *SEND, "--body-file", str(path), error="invalid_body")
+    assert "UTF-8" in err["error"] and "Nothing was sent." in err["error"]
     path.write_bytes(b"a" * 32768 + "字".encode())
     run("ses_alice", *SEND, "--body-file", str(path), error="too_large")
     assert not store.log()
