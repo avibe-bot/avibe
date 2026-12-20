@@ -64,6 +64,7 @@ const REMOTE_REQUEST_TIMEOUT_MS = 35 * 60_000;
 const TERMINAL_REMOTE_PHASES = ['completed', 'failed', 'declined', 'expired'];
 // A check or setting change the host has not answered by then is reported from its receipt as it stands.
 const CONTROL_REQUEST_TIMEOUT_MS = 2 * 60_000;
+const INITIAL_VERSION_RETRY_DELAYS_MS = [5_000, 15_000, 60_000];
 
 function ShownInstanceVersion({ name, appUpdate, size }: { name: string; appUpdate: boolean; size: 'chip' | 'row' }) {
   const present = usePresentDesktopClient();
@@ -464,7 +465,9 @@ export const VersionBadge: React.FC<{
 
   // An explicit refresh skips the shared read cache, so a check the desktop app
   // just finished shows at once.
-  const checkVersion = async (fresh = false) => {
+  const checkingRef = React.useRef(false);
+  const checkVersion = async (fresh = false): Promise<boolean> => {
+    checkingRef.current = true;
     setChecking(true);
     const nativeActions = fresh && desktopShellOwnsUpdater ? desktopActions : null;
     try {
@@ -495,13 +498,38 @@ export const VersionBadge: React.FC<{
           console.error('Failed to check desktop update state:', e);
         }
       }
+      return true;
     } catch (e) {
       console.error('Failed to check version:', e);
       setVersionLoadFailed(true);
+      return false;
     } finally {
+      checkingRef.current = false;
       setChecking(false);
     }
   };
+  const checkVersionRef = React.useRef(checkVersion);
+  React.useEffect(() => {
+    checkVersionRef.current = checkVersion;
+  });
+  React.useEffect(() => {
+    if (!versionLoadFailed || versionInfo || isRemoteInDesktopClient) return;
+    let cancelled = false;
+    let timer: number | undefined;
+    let step = 0;
+    const schedule = () => {
+      const delay = INITIAL_VERSION_RETRY_DELAYS_MS[step++];
+      if (delay === undefined || cancelled) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        if (cancelled) return;
+        if (checkingRef.current) { schedule(); return; }
+        void checkVersionRef.current(true).then((ok) => { if (!ok && !cancelled) schedule(); });
+      }, delay);
+    };
+    schedule();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [isRemoteInDesktopClient, versionInfo, versionLoadFailed]);
 
   React.useEffect(() => {
     if (!desktopShellOwnsUpdater) return;
@@ -803,6 +831,10 @@ export const VersionBadge: React.FC<{
       && !upgrading && !restarting && !trackingRemoteRequest && !followedControlId && !checking,
     readBackgroundVersion,
   );
+  const retryInitialVersion = React.useCallback(() => {
+    if (!checkingRef.current) void checkVersionRef.current(true);
+  }, []);
+  useReadOnReturn(versionLoadFailed && !versionInfo && !isRemoteInDesktopClient, retryInitialVersion);
   // Opening the popover on a desktop-managed host rereads `/api/version` (never POST check) unless fresh.
   const prevPopupOpenRef = React.useRef(false);
   React.useEffect(() => {
