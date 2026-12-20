@@ -162,6 +162,30 @@ pub fn read_current_runtime_pointer(pointer_path: &Path) -> Option<CurrentRuntim
     Some(parsed)
 }
 
+/// Reads `"runtime_root"` from `pointer_path` regardless of `schema_version`
+/// (bounded regular non-symlink file), so `prune_superseded` can preserve the
+/// tree referenced by a future-schema pointer while still cleaning up older
+/// stale slots (N5).
+pub fn read_pointer_runtime_root_any_schema(pointer_path: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(pointer_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = File::open(pointer_path).ok()?;
+    let mut buf = Vec::new();
+    file.take(MAX_POINTER_READ_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_POINTER_READ_BYTES {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    let raw = val.get("runtime_root")?.as_str()?;
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
 fn read_schema_version(path: &Path) -> Option<u32> {
     let file = File::open(path).ok()?;
     let mut buf = Vec::new();

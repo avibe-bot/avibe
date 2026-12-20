@@ -328,8 +328,11 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
     app.state::<MigrationController>().set_last_outcome(outcome.clone());
 
     match (&outcome, ready_status) {
-        (TakeoverOutcome::Succeeded { .. }, Some(ready)) => {
-            // Re-enter normal Workbench monitoring on the newly owned built-in Runtime.
+        (TakeoverOutcome::Succeeded { .. }, Some(ready))
+        | (TakeoverOutcome::FailedRestoreIncomplete { .. }, Some(ready)) => {
+            // Re-enter normal Workbench monitoring on the healthy built-in Runtime
+            // (including N1: when rollback preserved the healthy bundled Runtime
+            // because restoring the original launcher failed, leaving the fence off).
             open_workbench(&app, &ready, activity);
         }
         // Pre-check refusals or pre-stop failures left the original adoption

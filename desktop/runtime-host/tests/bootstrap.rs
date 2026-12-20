@@ -3445,3 +3445,148 @@ async fn s1_rollback_never_dispatches_stop_when_home_lock_is_free_and_unmanaged_
         launcher.stops()
     );
 }
+
+/// Host-level assertions backing `docs/plans/desktop-migration-unrecovered-state-table.md`:
+/// exercises the REAL POSIX trampoline script and REAL `RuntimeHost::bootstrap(..., Retry)`
+/// under the `#5882` external fence for every unrecovered stage (1/2, 3b/4a, 4b).
+#[cfg(unix)]
+#[tokio::test]
+async fn unrecovered_state_table_rows_match_real_trampoline_and_host_retry_behavior() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    struct SharedProbe(Arc<Mutex<Presence>>);
+    #[async_trait]
+    impl HealthProbe for SharedProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join(".avibe");
+    let app_dir = tmp.path().join("Application Support").join("bot.avibe.desktop");
+    let rt_root = app_dir
+        .join("runtime")
+        .join("trees.noindex")
+        .join("3.2.15")
+        .join("aaaaaaaaaaaaaaaa");
+    let py_bin = rt_root.join("python").join("bin").join("python3");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(py_bin.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(rt_root.join("bin")).unwrap();
+    std::fs::write(rt_root.join(".avibe-runtime.json"), "{}\n").unwrap();
+    // Stub bundled python3: prints the Desktop runtime identity it would start with.
+    std::fs::write(
+        &py_bin,
+        "#!/bin/sh\nprintf 'MANAGED=%s ID=%s ARGS=%s\\n' \"${AVIBE_DESKTOP_MANAGED_RUNTIME:-}\" \"${AVIBE_DESKTOP_RUNTIME_ID:-}\" \"$*\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&py_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pointer_path = app_dir.join(avibe_runtime_host::CURRENT_RUNTIME_POINTER_FILE_NAME);
+    let pointer = avibe_runtime_host::CurrentRuntimePointer::new(
+        "3.2.15".into(),
+        bundle_id(),
+        rt_root.clone(),
+        py_bin.clone(),
+        rt_root.join("tools/bin/node"),
+        rt_root.join("tools/npm/bin/npm-cli.js"),
+        app_dir.join("backends"),
+    );
+    avibe_runtime_host::trampoline::write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
+
+    // Real script launcher (Stages 1 & 2): starts Unmanaged service without Desktop runtime id.
+    let script_vibe = tmp.path().join("bin-script").join("vibe");
+    std::fs::create_dir_all(script_vibe.parent().unwrap()).unwrap();
+    std::fs::write(
+        &script_vibe,
+        "#!/bin/sh\nprintf 'UNMANAGED_START ARGS=%s\\n' \"$*\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_vibe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Real POSIX trampoline (Stages 4a & 4b) rendered by production code.
+    let tramp_vibe = tmp.path().join("bin-tramp").join("vibe");
+    std::fs::create_dir_all(tramp_vibe.parent().unwrap()).unwrap();
+    let tramp_body = avibe_runtime_host::trampoline::render_unix_trampoline(&pointer_path).unwrap();
+    std::fs::write(&tramp_vibe, tramp_body).unwrap();
+    std::fs::set_permissions(&tramp_vibe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // --- Rows 1 & 2: script launcher intact -> `vibe start` starts Unmanaged -> fenced Retry ADOPTS! ---
+    let out_script = Command::new(&script_vibe)
+        .arg("start")
+        .env("AVIBE_HOME", &home)
+        .output()
+        .expect("run script vibe start");
+    assert!(out_script.status.success());
+    assert!(String::from_utf8_lossy(&out_script.stdout).contains("UNMANAGED_START ARGS=start"));
+
+    let probe_state = Arc::new(Mutex::new(Presence::Unmanaged));
+    let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+    let host = RuntimeHost::new(
+        Arc::new(SharedProbe(probe_state.clone())),
+        launcher.clone(),
+        fast_settings(),
+    );
+    host.arm_external_fence_for_startup_recovery(origin(), home.clone());
+    let retry_12 = boot(&host, Retry).await;
+    assert_eq!(retry_12.phase, BootstrapPhase::Ready);
+    assert_eq!(retry_12.notice.code, BootstrapNoticeCode::Adopted);
+    assert_eq!(launcher.calls(), 0, "fenced Retry must never spawn bundled runtime");
+
+    // --- Rows 3b & 4a: trampoline with VALID pointer -> `vibe start` runs bundled Mine -> fenced Retry rejects with RuntimeOwnershipLost! ---
+    let out_tramp_valid = Command::new(&tramp_vibe)
+        .arg("start")
+        .env("AVIBE_HOME", &home)
+        .env_remove("AVIBE_DESKTOP_MANAGED_RUNTIME")
+        .env_remove("AVIBE_DESKTOP_RUNTIME_ID")
+        .output()
+        .expect("run trampoline vibe start (valid pointer)");
+    assert!(
+        out_tramp_valid.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_tramp_valid.stderr)
+    );
+    let stdout_valid = String::from_utf8_lossy(&out_tramp_valid.stdout);
+    assert!(
+        stdout_valid.contains(&format!("MANAGED=1 ID={} ARGS=-I -B -m vibe start", bundle_id())),
+        "trampoline start must launch Desktop-managed Mine: {stdout_valid}"
+    );
+
+    *probe_state.lock().unwrap() = Presence::Mine { ready: true };
+    host.arm_external_fence_for_startup_recovery(origin(), home.clone());
+    let retry_4a = boot(&host, Retry).await;
+    assert_eq!(retry_4a.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        retry_4a.notice.code,
+        BootstrapNoticeCode::RuntimeOwnershipLost,
+        "fenced Retry on same_external_origin does NOT adopt Presence::Mine"
+    );
+    assert_eq!(launcher.calls(), 0);
+
+    // --- Row 4b: trampoline with MISSING pointer -> `vibe start` exits 1 pointing back to Desktop/CLI reinstall -> fenced Retry stays ExternalServiceUnavailable! ---
+    std::fs::remove_file(&pointer_path).unwrap();
+    let out_tramp_missing = Command::new(&tramp_vibe)
+        .arg("start")
+        .env("AVIBE_HOME", &home)
+        .output()
+        .expect("run trampoline vibe start (missing pointer)");
+    assert!(!out_tramp_missing.status.success());
+    let stderr_missing = String::from_utf8_lossy(&out_tramp_missing.stderr);
+    assert!(
+        stderr_missing.contains("Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script)."),
+        "trampoline error must name both repair and CLI reinstall escape hatch: {stderr_missing}"
+    );
+
+    *probe_state.lock().unwrap() = Presence::Absent;
+    host.arm_external_fence_for_startup_recovery(origin(), home.clone());
+    let retry_4b = boot(&host, Retry).await;
+    assert_eq!(retry_4b.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        retry_4b.notice.code,
+        BootstrapNoticeCode::ExternalServiceUnavailable,
+        "fenced Retry with Absent service stays on ExternalServiceUnavailable"
+    );
+    assert_eq!(launcher.calls(), 0);
+}

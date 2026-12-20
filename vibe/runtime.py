@@ -4131,11 +4131,12 @@ def is_desktop_ui(pid: int, runtime_id: str | None) -> bool | None:
 
 
 class DesktopManagedStopRefused(RuntimeError):
-    """A plain terminal ``vibe stop`` targeted a Desktop-managed Avibe service."""
+    """A plain terminal ``vibe stop`` targeted a Desktop-managed or unreadable Avibe process."""
 
-    def __init__(self, part: str) -> None:
-        super().__init__(f"the running {part} is managed by Avibe Desktop")
+    def __init__(self, part: str, reason: str = "desktop_managed") -> None:
+        super().__init__(f"cannot stop running {part} ({reason})")
         self.part = part
+        self.reason = reason
 
 
 def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
@@ -4145,6 +4146,7 @@ def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False)
     try:
         proc_env = psutil.Process(pid).environ()
     except psutil.NoSuchProcess:
+        # Process is already gone — distinct from an unreadable live process.
         return False
     except (psutil.Error, OSError):
         return None
@@ -4156,8 +4158,12 @@ def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False)
 
 
 def refuse_desktop_managed_process(pid: int, part: str, *, require_managed_flag: bool = False) -> None:
-    if _process_is_desktop_managed(pid, require_managed_flag=require_managed_flag) is True:
-        raise DesktopManagedStopRefused(part)
+    """Require affirmative unmanaged evidence (or already-exited process) before signalling."""
+    managed = _process_is_desktop_managed(pid, require_managed_flag=require_managed_flag)
+    if managed is True:
+        raise DesktopManagedStopRefused(part, "desktop_managed")
+    if managed is None:
+        raise DesktopManagedStopRefused(part, "identity_unavailable")
 
 
 def desktop_managed_target_state(
@@ -4178,8 +4184,6 @@ def desktop_managed_target_state(
         if ui_pid and pid_alive(ui_pid):
             target_pids.add(ui_pid)
     if not target_pids:
-        if desktop_service_lock_presence() is not DesktopRuntimePresence.ABSENT:
-            return "unknown"
         return "absent"
     saw_unknown = False
     for pid in sorted(target_pids):

@@ -279,7 +279,7 @@ def environment_without_caller_context(env: Optional[Mapping[str, str]] = None) 
     source = os.environ if env is None else env
     return {
         key: value for key, value in source.items()
-        if key not in CALLER_CONTEXT_ENV_NAMES
+        if key not in CALLER_CONTEXT_ENV_NAMES and key != "AVIBE_DESKTOP_SHELL"
     }
 
 

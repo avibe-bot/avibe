@@ -151,7 +151,7 @@ def test_script_cli_plain_stop_refuses_desktop_managed_target_service(
     monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
 
     managed_pid = 42420
-    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: managed_pid)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: managed_pid)
     monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
     monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
     monkeypatch.setattr(
@@ -188,7 +188,7 @@ def test_trampoline_plain_stop_against_unmanaged_script_target_refuses_by_proven
     monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
 
     script_pid = 43430
-    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: script_pid)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: script_pid)
     monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
     monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
     monkeypatch.setattr(
@@ -511,3 +511,162 @@ def test_managed_mode_vibe_start_reuses_own_runtime_and_refuses_foreign_runtime(
     assert cli._handover_superseded_desktop_runtime(allowed=False) == 3
     err = capsys.readouterr().err
     assert "Another desktop-managed Avibe Runtime is running here" in err
+
+
+# ---------------------------------------------------------------------------
+# 5. Round-2 regression guards: P0 smoke argv parser, B-unknown fail-closed,
+#    B-caller AVIBE_DESKTOP_SHELL scrub & provenance, install.sh --uninstall
+# ---------------------------------------------------------------------------
+
+
+def test_trampoline_smoke_argv_parses_with_real_cli_and_rejects_flag_version(capsys):
+    """P0 regression guard: HostTakeoverOps::verify_installed_trampoline runs
+    `vibe version --json` through the trampoline; prove the real CLI parser
+    accepts `version --json`, emits JSON with `"version"`, and rejects `--version`."""
+    import vibe
+
+    parser = cli.build_parser()
+    args = parser.parse_args(["version", "--json"])
+    assert args.command == "version"
+    assert args.json is True
+    assert cli.cmd_version(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["version"] == vibe.__version__
+
+    with pytest.raises(SystemExit) as exited:
+        parser.parse_args(["--version"])
+    assert exited.value.code == 2
+
+
+def test_plain_stop_fails_closed_when_target_process_env_is_unreadable_or_lock_owner_unknown(
+    monkeypatch, tmp_path, capsys
+):
+    """B-unknown: a plain script CLI (no desktop provenance) must REFUSE when
+    target service/UI env cannot be read (AccessDenied) OR when the service lock
+    is held by an unknown owner, AND pre-signal rechecks must refuse unreadable
+    processes while allowing already-exited NoSuchProcess targets."""
+    import psutil
+
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+    monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
+
+    stop_calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
+    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
+
+    # 1. Live owner PID whose environ() raises AccessDenied -> REFUSE (exit 3)
+    class _UnreadableProc:
+        def __init__(self, pid: int):
+            self.pid = pid
+
+        def environ(self) -> dict[str, str]:
+            raise psutil.AccessDenied(self.pid)
+
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: 44440)
+    monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
+    monkeypatch.setattr(runtime.psutil, "Process", _UnreadableProc)
+
+    assert cli.cmd_stop() == 3
+    assert stop_calls == []
+    assert "identity_unavailable" in capsys.readouterr().err
+
+    # 2. Unreadable live UI PID (no service PID, live UI pidfile whose environ() raises AccessDenied) -> REFUSE (exit 3)
+    ui_pid_file = tmp_path / "ui.pid"
+    ui_pid_file.write_text("44441", encoding="utf-8")
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: None)
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: ui_pid_file)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 44441)
+    assert cli.cmd_stop() == 3
+    assert stop_calls == []
+    assert "identity_unavailable" in capsys.readouterr().err
+
+    # 3. Pre-signal guard `refuse_desktop_managed_process`: AccessDenied raises,
+    #    NoSuchProcess (already gone) is distinct and allowed!
+    with pytest.raises(runtime.DesktopManagedStopRefused) as refused:
+        runtime.refuse_desktop_managed_process(44440, "service")
+    assert refused.value.reason == "identity_unavailable"
+
+    class _GoneProc:
+        def __init__(self, pid: int):
+            raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(runtime.psutil, "Process", _GoneProc)
+    runtime.refuse_desktop_managed_process(44440, "service")
+
+
+def test_desktop_shell_env_is_scrubbed_from_service_and_agent_envs_and_stop_home_requires_provenance(
+    monkeypatch, capsys
+):
+    """B-caller: spawned service/UI daemons (`runtime_environment`) and Agent
+    turns (`environment_without_caller_context`) must never inherit
+    `AVIBE_DESKTOP_SHELL`, so an Agent-shell environment cannot call
+    `vibe desktop stop-home`. Empty caller provenance is also refused."""
+    from core.caller_context import environment_without_caller_context
+    from vibe import login_path
+
+    host_start_env = {
+        "PATH": "/runtime/bin:/usr/bin",
+        "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
+        "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID,
+        "AVIBE_DESKTOP_SHELL": "1",
+    }
+    service_env = login_path.runtime_environment(host_start_env)
+    assert "AVIBE_DESKTOP_SHELL" not in service_env
+    assert service_env["AVIBE_DESKTOP_MANAGED_RUNTIME"] == "1"
+    assert service_env["AVIBE_DESKTOP_RUNTIME_ID"] == RUNTIME_ID
+
+    agent_env = environment_without_caller_context(host_start_env)
+    assert "AVIBE_DESKTOP_SHELL" not in agent_env
+    assert agent_env["AVIBE_DESKTOP_RUNTIME_ID"] == RUNTIME_ID
+
+    # Under the real service/Agent-shell environment, `cmd_desktop_stop_home` refuses!
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+    monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", RUNTIME_ID)
+    assert cli.cmd_desktop_stop_home(RUNTIME_ID) == 3
+    assert json.loads(capsys.readouterr().err.strip()) == {"reason": "desktop_shell_required"}
+
+    # Even with AVIBE_DESKTOP_SHELL=1, an EMPTY caller provenance (script CLI) is refused!
+    monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
+    monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
+    assert cli.cmd_desktop_stop_home(RUNTIME_ID) == 3
+    assert json.loads(capsys.readouterr().err.strip()) == {"reason": "runtime_id_mismatch"}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell test")
+def test_install_sh_uninstall_leaves_desktop_trampoline_intact_and_reports_remaining(tmp_path):
+    """End-to-end bash test (Opus S13/N6): `install.sh --uninstall` with a
+    Desktop trampoline present on PATH leaves the trampoline intact and prints
+    the remaining-Desktop-launcher notice."""
+    install_sh = REPO_ROOT / "install.sh"
+    home = tmp_path / "home"
+    bin_dir = tmp_path / "bin"
+    home.mkdir()
+    bin_dir.mkdir()
+    trampoline = bin_dir / "vibe"
+    trampoline.write_text(
+        "#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\n# Managed by Avibe Desktop.\nexit 0\n",
+        encoding="utf-8",
+    )
+    trampoline.chmod(0o755)
+
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    env["AVIBE_HOME"] = str(home / ".avibe")
+    env["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+    res = subprocess.run(
+        ["bash", str(install_sh), "--uninstall"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = res.stdout + res.stderr
+    assert trampoline.exists(), f"install.sh --uninstall must not delete Desktop trampoline: {combined}"
+    assert "AVIBE_DESKTOP_TRAMPOLINE_V1" in trampoline.read_text(encoding="utf-8")
+    assert "Avibe Desktop's vibe launcher remains" in combined, f"output={combined!r}"

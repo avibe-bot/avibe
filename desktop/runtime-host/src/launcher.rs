@@ -916,15 +916,28 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
     }
 
     fn prune_superseded(&self) {
+        let Some((bundle, active_root)) = &self.cleanup else {
+            return;
+        };
         // Always advance `current-runtime.json` to the proved active slot
-        // BEFORE deleting superseded Runtime trees. If publishing the pointer
-        // fails (e.g. disk full), preserve the superseded trees so existing
-        // terminal `vibe` trampolines never break.
-        if !self.publish_current_runtime_pointer() {
+        // BEFORE deleting superseded Runtime trees.
+        if self.publish_current_runtime_pointer() {
+            let _ = bundle.prune_superseded(active_root);
             return;
         }
-        if let Some((bundle, active_root)) = &self.cleanup {
+        // Pointer publish failed (e.g. future schema_version 2 after downgrade,
+        // disk full, or unreadable pointer). Prune everything EXCEPT the active
+        // tree and any tree the existing pointer names; skip pruning entirely
+        // only when an existing pointer cannot be read (N5).
+        let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
+            return;
+        };
+        if std::fs::symlink_metadata(&pointer_path).is_err() {
             let _ = bundle.prune_superseded(active_root);
+            return;
+        }
+        if let Some(pointed_root) = crate::trampoline::read_pointer_runtime_root_any_schema(&pointer_path) {
+            let _ = bundle.prune_superseded_preserving(active_root, Some(&pointed_root));
         }
     }
 
@@ -4594,24 +4607,23 @@ mod tests {
     }
 
     #[test]
-    fn prune_superseded_preserves_old_runtime_tree_when_pointer_publish_fails() {
-        let root = scratch_dir("prune-skips-on-pointer-fail");
+    fn prune_superseded_keeps_pointed_tree_and_prunes_others_or_skips_when_pointer_unreadable() {
+        let root = scratch_dir("prune-n5-pointer-fail");
         let app_dir = root.join("bot.avibe.desktop");
         let install_root = app_dir.join("runtime");
         let trees_root = install_root.join("trees.noindex");
-        let old_tree = trees_root.join("3.2.14").join("1111111111111111");
+        let stale_tree = trees_root.join("3.2.13").join("0000000000000000");
+        let pointed_tree = trees_root.join("3.2.14").join("1111111111111111");
         let new_tree = trees_root.join("3.2.15").join("2222222222222222");
-        std::fs::create_dir_all(&old_tree).unwrap();
+        std::fs::create_dir_all(&stale_tree).unwrap();
+        std::fs::create_dir_all(&pointed_tree).unwrap();
         std::fs::create_dir_all(&new_tree).unwrap();
-        std::fs::write(old_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+        std::fs::write(stale_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+        std::fs::write(pointed_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
         std::fs::write(new_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
 
-        // Force pointer publication failure with a newer schema_version file (B1).
         let pointer_path = crate::trampoline::pointer_path_for_install_root(&install_root).unwrap();
-        std::fs::write(&pointer_path, r#"{"schema_version": 2, "runtime_root": "/old"}"#).unwrap();
-
-        let bundle = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
-        let resolved = ResolvedVibeExecutable {
+        let make_resolved = |bundle: PrivateRuntimeBundle| ResolvedVibeExecutable {
             command: RuntimeCommand::installed(new_tree.join("python/bin/python3")),
             expected_runtime_id: Some("b".repeat(64)),
             cleanup: Some((bundle, new_tree.clone())),
@@ -4629,11 +4641,29 @@ mod tests {
             wants_runtime_replaced: AtomicBool::new(false),
         };
 
+        // Case 1: newer schema_version 2 points to `pointed_tree` -> publish fails,
+        // `pointed_tree` and `new_tree` are KEPT, while `stale_tree` IS pruned (N5).
+        let payload = serde_json::json!({
+            "schema_version": 2,
+            "runtime_root": pointed_tree.to_string_lossy(),
+        });
+        std::fs::write(&pointer_path, payload.to_string()).unwrap();
+        let resolved = make_resolved(PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone()));
         assert!(!resolved.publish_current_runtime_pointer());
         resolved.prune_superseded();
+        assert!(pointed_tree.exists(), "tree named by existing pointer must be kept");
+        assert!(new_tree.exists(), "active tree must be kept");
+        assert!(!stale_tree.exists(), "unrelated stale tree must still be pruned");
+
+        // Case 2: pointer is unreadable/corrupt directory -> skip prune entirely!
+        let stale_tree2 = trees_root.join("3.2.12").join("3333333333333333");
+        std::fs::create_dir_all(&stale_tree2).unwrap();
+        std::fs::remove_file(&pointer_path).unwrap();
+        std::fs::create_dir_all(&pointer_path).unwrap();
+        resolved.prune_superseded();
         assert!(
-            old_tree.exists(),
-            "superseded Runtime tree must be preserved when pointer publication fails"
+            stale_tree2.exists() && pointed_tree.exists(),
+            "unreadable pointer must skip pruning entirely"
         );
         std::fs::remove_dir_all(&root).ok();
     }

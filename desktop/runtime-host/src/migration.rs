@@ -791,8 +791,9 @@ pub trait TakeoverOps: Send + Sync {
     async fn install_trampoline(&self, checked_home: &Path, launcher: &Path) -> Result<PathBuf, TakeoverFailureReason>;
 
     /// Executes the newly installed trampoline once with a harmless read-only
-    /// verb (`--version`) in a clean environment to prove it runs cleanly BEFORE
-    /// recording take-over completion (B4).
+    /// subcommand (`version --json`) in a clean environment and verifies its
+    /// reported version matches the published pointer BEFORE recording take-over
+    /// completion (B4 / P0).
     async fn verify_installed_trampoline(&self, launcher: &Path, checked_home: &Path) -> bool;
 
     /// Restores the original script launcher from `backup_dir` (idempotent if
@@ -1141,7 +1142,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             ExternalVerbOutcome::SpawnFailed => Some(TakeoverFailureReason::StopCommandSpawnFailed),
             _ => Some(TakeoverFailureReason::StopCommandFailed),
         };
-        let outcome = rollback(
+        return rollback(
             ops,
             store,
             &checked_home,
@@ -1150,6 +1151,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             autostart_was_on,
             None,
             false,
+            None,
             TakeoverStep::StopScript,
             reason,
             timeouts,
@@ -1157,7 +1159,6 @@ pub async fn run_takeover<O: TakeoverOps>(
             &on_progress,
         )
         .await;
-        return (outcome, None);
     }
     log.record(
         "migration.step",
@@ -1176,7 +1177,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ("outcome", "failed".into()),
             ],
         );
-        let outcome = rollback(
+        return rollback(
             ops,
             store,
             &checked_home,
@@ -1185,6 +1186,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             autostart_was_on,
             None,
             false,
+            None,
             TakeoverStep::WaitRelease,
             Some(TakeoverFailureReason::ReleaseTimedOut),
             timeouts,
@@ -1192,7 +1194,6 @@ pub async fn run_takeover<O: TakeoverOps>(
             &on_progress,
         )
         .await;
-        return (outcome, None);
     }
     log.record(
         "migration.step",
@@ -1221,7 +1222,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 "migration.step",
                 &[("step", step.as_str().into()), ("outcome", "failed".into())],
             );
-            let outcome = rollback(
+            return rollback(
                 ops,
                 store,
                 &checked_home,
@@ -1230,6 +1231,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 autostart_was_on,
                 fence_token,
                 spawned,
+                None,
                 step,
                 reason,
                 timeouts,
@@ -1237,7 +1239,6 @@ pub async fn run_takeover<O: TakeoverOps>(
                 &on_progress,
             )
             .await;
-            return (outcome, None);
         }
     };
 
@@ -1254,7 +1255,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ("outcome", "pointer_failed".into()),
             ],
         );
-        let outcome = rollback(
+        return rollback(
             ops,
             store,
             &checked_home,
@@ -1263,6 +1264,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             autostart_was_on,
             fence_token,
             true,
+            Some(ready_status),
             TakeoverStep::InstallTrampoline,
             Some(TakeoverFailureReason::PointerWriteFailed),
             timeouts,
@@ -1270,7 +1272,6 @@ pub async fn run_takeover<O: TakeoverOps>(
             &on_progress,
         )
         .await;
-        return (outcome, None);
     }
 
     if let Some(planned_backup) = ops.planned_trampoline_backup_dir(&launcher) {
@@ -1282,7 +1283,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                     ("outcome", "journal_failed".into()),
                 ],
             );
-            let outcome = rollback(
+            return rollback(
                 ops,
                 store,
                 &checked_home,
@@ -1291,6 +1292,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 autostart_was_on,
                 fence_token,
                 true,
+                Some(ready_status),
                 TakeoverStep::InstallTrampoline,
                 Some(TakeoverFailureReason::StoreWriteFailed),
                 timeouts,
@@ -1298,7 +1300,6 @@ pub async fn run_takeover<O: TakeoverOps>(
                 &on_progress,
             )
             .await;
-            return (outcome, None);
         }
     }
 
@@ -1313,7 +1314,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ],
             );
             let planned = ops.planned_trampoline_backup_dir(&launcher);
-            let outcome = rollback(
+            return rollback(
                 ops,
                 store,
                 &checked_home,
@@ -1322,6 +1323,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 autostart_was_on,
                 fence_token,
                 true,
+                Some(ready_status),
                 TakeoverStep::InstallTrampoline,
                 Some(reason),
                 timeouts,
@@ -1329,7 +1331,6 @@ pub async fn run_takeover<O: TakeoverOps>(
                 &on_progress,
             )
             .await;
-            return (outcome, None);
         }
     };
 
@@ -1343,7 +1344,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ("outcome", "smoke_failed".into()),
             ],
         );
-        let outcome = rollback(
+        return rollback(
             ops,
             store,
             &checked_home,
@@ -1352,6 +1353,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             autostart_was_on,
             fence_token,
             true,
+            Some(ready_status),
             TakeoverStep::InstallTrampoline,
             Some(TakeoverFailureReason::TrampolineInstallFailed),
             timeouts,
@@ -1359,7 +1361,6 @@ pub async fn run_takeover<O: TakeoverOps>(
             &on_progress,
         )
         .await;
-        return (outcome, None);
     }
     log.record(
         "migration.step",
@@ -1385,7 +1386,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ("outcome", "failed".into()),
             ],
         );
-        let outcome = rollback(
+        return rollback(
             ops,
             store,
             &checked_home,
@@ -1394,6 +1395,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             autostart_was_on,
             fence_token,
             true,
+            Some(ready_status),
             TakeoverStep::RecordCompleted,
             Some(TakeoverFailureReason::StoreWriteFailed),
             timeouts,
@@ -1401,7 +1403,6 @@ pub async fn run_takeover<O: TakeoverOps>(
             &on_progress,
         )
         .await;
-        return (outcome, None);
     }
 
     log.record(
@@ -1474,12 +1475,13 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
                 );
                 return JournalRecoveryOutcome::RollbackIncomplete;
             }
-            let backup_dir = if ops.is_trampoline_installed(&journal.launcher).await {
+            let (backup_dir, installed_now) = if ops.is_trampoline_installed(&journal.launcher).await {
                 // Only record a backup path that actually exists on disk (S1).
-                match journal.trampoline_backup_dir.as_deref() {
+                let existing = match journal.trampoline_backup_dir.as_deref() {
                     Some(dir) if ops.trampoline_backup_exists(dir).await => Some(dir.to_path_buf()),
                     _ => None,
-                }
+                };
+                (existing, false)
             } else {
                 if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
                     log.record(
@@ -1498,7 +1500,7 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
                     }
                 }
                 match ops.install_trampoline(checked_home, &journal.launcher).await {
-                    Ok(dir) => Some(dir),
+                    Ok(dir) => (Some(dir), true),
                     Err(_) => {
                         log.record(
                             "migration.journal_recovery",
@@ -1509,6 +1511,14 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
                 }
             };
             if !ops.verify_installed_trampoline(&journal.launcher, checked_home).await {
+                // If THIS recovery call just swapped in the trampoline and its
+                // smoke check failed, restore the backup so we leave the
+                // original script launcher intact instead of a broken shim (N2).
+                if installed_now {
+                    if let Some(ref dir) = backup_dir {
+                        let _ = ops.restore_trampoline_backup(&journal.launcher, dir).await;
+                    }
+                }
                 log.record(
                     "migration.journal_recovery",
                     &[("outcome", "incomplete_trampoline_smoke".into())],
@@ -1710,12 +1720,13 @@ async fn rollback<O: TakeoverOps>(
     autostart_was_on: bool,
     fence_token: Option<ExternalFenceToken>,
     stop_bundled: bool,
+    bundled_ready: Option<BootstrapStatus>,
     failed_step: TakeoverStep,
     reason: Option<TakeoverFailureReason>,
     timeouts: TakeoverTimeouts,
     log: &BootstrapLog,
     on_progress: &(impl Fn(TakeoverProgressStep) + Send + Sync),
-) -> TakeoverOutcome {
+) -> (TakeoverOutcome, Option<BootstrapStatus>) {
     on_progress(TakeoverProgressStep::RollingBack);
 
     // 0. If the stable script launcher was replaced (or partially replaced) by
@@ -1729,8 +1740,15 @@ async fn rollback<O: TakeoverOps>(
     };
     let launcher_verified = trampoline_restored && ops.verify_recorded_launcher(checked_home, launcher).await;
     if !launcher_verified {
-        if let Some(token) = fence_token {
-            ops.restore_external_fence(token);
+        // N1: If our healthy bundled Runtime is preserved (`bundled_ready` is
+        // `Some`), leave the `#5882` external fence OFF so Desktop continues
+        // serving `Presence::Mine` cleanly instead of triggering a fenced
+        // `Recovery` cycle (`RuntimeOwnershipLost`). Only restore the external
+        // fence when no healthy bundled Runtime is serving.
+        if bundled_ready.is_none() {
+            if let Some(token) = fence_token {
+                ops.restore_external_fence(token);
+            }
         }
         log.record(
             "migration.rollback",
@@ -1748,14 +1766,17 @@ async fn rollback<O: TakeoverOps>(
                 ),
             ],
         );
-        return TakeoverOutcome::FailedRestoreIncomplete {
-            failed_step,
-            reason: reason.or(Some(if !trampoline_restored {
-                TakeoverFailureReason::TrampolineInstallFailed
-            } else {
-                TakeoverFailureReason::TargetChanged
-            })),
-        };
+        return (
+            TakeoverOutcome::FailedRestoreIncomplete {
+                failed_step,
+                reason: reason.or(Some(if !trampoline_restored {
+                    TakeoverFailureReason::TrampolineInstallFailed
+                } else {
+                    TakeoverFailureReason::TargetChanged
+                })),
+            },
+            bundled_ready,
+        );
     }
 
     // 1. Only AFTER the original script launcher is verified back on disk,
@@ -1783,10 +1804,13 @@ async fn rollback<O: TakeoverOps>(
                 ("reason", TakeoverFailureReason::BundledRollbackFailed.as_str().into()),
             ],
         );
-        return TakeoverOutcome::FailedRestoreIncomplete {
-            failed_step,
-            reason: Some(TakeoverFailureReason::BundledRollbackFailed),
-        };
+        return (
+            TakeoverOutcome::FailedRestoreIncomplete {
+                failed_step,
+                reason: Some(TakeoverFailureReason::BundledRollbackFailed),
+            },
+            None,
+        );
     }
 
     // 2. Determine whether THIS home's script service is still serving, or
@@ -1810,10 +1834,13 @@ async fn rollback<O: TakeoverOps>(
                 ("reason", TakeoverFailureReason::ReleaseTimedOut.as_str().into()),
             ],
         );
-        return TakeoverOutcome::FailedRestoreIncomplete {
-            failed_step,
-            reason: reason.or(Some(TakeoverFailureReason::ReleaseTimedOut)),
-        };
+        return (
+            TakeoverOutcome::FailedRestoreIncomplete {
+                failed_step,
+                reason: reason.or(Some(TakeoverFailureReason::ReleaseTimedOut)),
+            },
+            None,
+        );
     };
 
     // 3. Re-adopt the verified Unmanaged service into RuntimeHost so
@@ -1856,11 +1883,12 @@ async fn rollback<O: TakeoverOps>(
         ],
     );
 
-    if restored {
+    let outcome = if restored {
         TakeoverOutcome::FailedRestored { failed_step, reason }
     } else {
         TakeoverOutcome::FailedRestoreIncomplete { failed_step, reason }
-    }
+    };
+    (outcome, None)
 }
 
 async fn wait_for_release<O: TakeoverOps>(ops: &O, checked_home: &Path, timeouts: TakeoverTimeouts) -> bool {
@@ -2187,15 +2215,62 @@ impl TakeoverOps for HostTakeoverOps {
     }
 
     async fn verify_installed_trampoline(&self, launcher: &Path, checked_home: &Path) -> bool {
-        run_external_cli_verb(
-            launcher.to_path_buf(),
-            checked_home.to_path_buf(),
-            &["--version"],
-            false,
-            self.external_verb_timeout,
-        )
+        let launcher_owned = launcher.to_path_buf();
+        let home_owned = checked_home.to_path_buf();
+        let timeout = self.external_verb_timeout;
+        let expected_version = self
+            .host
+            .private_install_root()
+            .and_then(|root| crate::trampoline::pointer_path_for_install_root(&root))
+            .and_then(|ptr| crate::trampoline::read_current_runtime_pointer(&ptr))
+            .map(|p| p.runtime_version)
+            .or_else(|| self.host.bundled_runtime_version());
+        tokio::task::spawn_blocking(move || {
+            let mut command = Command::new(&launcher_owned);
+            apply_clean_external_env(&mut command, std::env::vars_os());
+            command
+                .env(AVIBE_HOME_ENV, &home_owned)
+                .args(["version", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            match run_bounded_process(command, timeout, MAX_METADATA_BYTES) {
+                BoundedProcessResult::Exited { code: Some(0), stdout } => {
+                    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&stdout) else {
+                        return false;
+                    };
+                    let Some(actual) = value.get("version").and_then(|v| v.as_str()).map(str::trim) else {
+                        return false;
+                    };
+                    if actual.is_empty() {
+                        return false;
+                    }
+                    match expected_version.as_deref().map(str::trim) {
+                        Some(expected) if !expected.is_empty() => {
+                            if actual == expected {
+                                true
+                            } else {
+                                matches!(
+                                    (normalize_to_pep440(actual), normalize_to_pep440(expected)),
+                                    (Some(a), Some(e)) if a == e
+                                )
+                            }
+                        }
+                        _ => true,
+                    }
+                }
+                BoundedProcessResult::Exited { .. }
+                | BoundedProcessResult::TimedOut
+                | BoundedProcessResult::SpawnFailed => false,
+            }
+        })
         .await
-        .is_ok()
+        .unwrap_or(false)
     }
 
     async fn restore_trampoline_backup(&self, launcher: &Path, backup_dir: &Path) -> bool {
@@ -2349,14 +2424,12 @@ fn run_bounded_verb(mut command: Command, timeout: Duration) -> ExternalVerbOutc
     }
 }
 
-#[cfg(target_os = "macos")]
 enum BoundedProcessResult {
     Exited { code: Option<i32>, stdout: Vec<u8> },
     TimedOut,
     SpawnFailed,
 }
 
-#[cfg(target_os = "macos")]
 fn run_bounded_process(mut command: Command, timeout: Duration, max_stdout_bytes: u64) -> BoundedProcessResult {
     let Ok(mut child) = command.spawn() else {
         return BoundedProcessResult::SpawnFailed;
@@ -5286,7 +5359,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (outcome, _) = run_takeover(
+        let (outcome, kept_ready) = run_takeover(
             &ops_restore_fail,
             &store,
             &BootstrapLog::disabled(),
@@ -5302,6 +5375,14 @@ mod tests {
             }
         );
         assert!(
+            kept_ready.is_some(),
+            "keeping healthy bundled Runtime must return its Ready status (N1)"
+        );
+        assert!(
+            !ops_restore_fail.fence_restored.load(Ordering::SeqCst),
+            "keeping healthy bundled Runtime must NOT restore #5882 external fence (N1)"
+        );
+        assert!(
             !ops_restore_fail.bundled_stopped_for_rollback.load(Ordering::SeqCst),
             "must NOT tear down healthy bundled Runtime when trampoline restore fails"
         );
@@ -5309,7 +5390,7 @@ mod tests {
 
         // Case 2: record_completed fails, restore returns true, BUT restored launcher
         // fails strict verify_recorded_launcher -> must NOT stop healthy bundle or
-        // execute unverified launcher! (GPT #6)
+        // execute unverified launcher! (GPT #6 / N1)
         fs::remove_file(&store_path).unwrap();
         let ops_verify_fail = FakeTakeoverOps::new(
             home.clone(),
@@ -5319,7 +5400,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (outcome2, _) = run_takeover(
+        let (outcome2, kept_ready2) = run_takeover(
             &ops_verify_fail,
             &store,
             &BootstrapLog::disabled(),
@@ -5328,6 +5409,8 @@ mod tests {
         )
         .await;
         assert!(matches!(outcome2, TakeoverOutcome::FailedRestoreIncomplete { .. }));
+        assert!(kept_ready2.is_some());
+        assert!(!ops_verify_fail.fence_restored.load(Ordering::SeqCst));
         assert!(
             !ops_verify_fail.bundled_stopped_for_rollback.load(Ordering::SeqCst),
             "must NOT tear down healthy bundle if restored launcher fails verification"
@@ -5408,6 +5491,41 @@ mod tests {
         );
         assert!(store.has_pending_journal(&home));
 
+        // 1b. Crash happened BEFORE trampoline was installed (`trampoline_already_installed = false`),
+        //     case (a) installs it, and smoke fails -> MUST restore the backup we just created (N2)!
+        let ops_install_smoke_fail = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                trampoline_already_installed: Some(false),
+                fail_verify_trampoline: true,
+                ..Default::default()
+            },
+        );
+        *ops_install_smoke_fail.bundled_presence.lock().unwrap() = Presence::Mine { ready: true };
+        assert_eq!(
+            recover_pending_journal(
+                &ops_install_smoke_fail,
+                &store,
+                &home,
+                &journal,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert_eq!(
+            ops_install_smoke_fail.events(),
+            vec![
+                "publish_pointer",
+                "install_trampoline",
+                "verify_trampoline",
+                "restore_trampoline"
+            ]
+        );
+        assert!(store.has_pending_journal(&home));
+
         // 2. Trampoline smoke passes, but planned backup dir is missing -> completes with backup_path=None (S1)
         let ops_ok = FakeTakeoverOps::new(
             home.clone(),
@@ -5471,10 +5589,11 @@ mod tests {
         fs::create_dir_all(py_bin.parent().unwrap()).unwrap();
         fs::create_dir_all(&rt_bin).unwrap();
         fs::write(rt_root.join(".avibe-runtime.json"), "{}\n").unwrap();
-        // Stub python3 that succeeds on `-I -B -m vibe --version`.
+        // Stub python3 matching real `vibe/cli.py`: accepts `version --json`
+        // and explicitly REJECTS `--version` with exit 2 (P0 regression guard).
         fs::write(
             &py_bin,
-            "#!/bin/sh\nif [ \"$*\" = \"-I -B -m vibe --version\" ]; then echo 'avibe 3.2.15'; exit 0; fi\nexit 1\n",
+            "#!/bin/sh\nif [ \"$*\" = \"-I -B -m vibe version --json\" ]; then printf '{\"ok\":true,\"command\":\"version\",\"version\":\"3.2.15\"}\n'; exit 0; fi\nexit 2\n",
         )
         .unwrap();
         fs::set_permissions(&py_bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -5543,8 +5662,16 @@ mod tests {
         assert!(ops.is_trampoline_installed(&stable_vibe).await);
         assert!(ops.trampoline_backup_exists(&backup_dir).await);
 
-        // 2. Real HostTakeoverOps::verify_installed_trampoline actually executes the POSIX trampoline `--version`!
+        // 2. Real HostTakeoverOps::verify_installed_trampoline executes the POSIX trampoline `version --json`
+        //    and checks the reported version against `current-runtime.json`; `--version` must fail (P0).
         assert!(ops.verify_installed_trampoline(&stable_vibe, &home).await);
+        let bad_flag = Command::new(&stable_vibe)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run --version");
+        assert!(!bad_flag.success(), "stub must reject --version so P0 cannot regress");
 
         // 3. Real HostTakeoverOps::restore_trampoline_backup actually restores the original symlink on disk!
         assert!(ops.restore_trampoline_backup(&stable_vibe, &backup_dir).await);

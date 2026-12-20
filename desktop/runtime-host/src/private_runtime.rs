@@ -303,6 +303,17 @@ impl PrivateRuntimeBundle {
     /// install root. Those are superseded by the same rule: whatever is not a
     /// slot of the served id goes.
     pub fn prune_superseded(&self, active_root: &Path) -> Result<(), PrivateRuntimeError> {
+        self.prune_superseded_preserving(active_root, None)
+    }
+
+    /// Like [`Self::prune_superseded`], while also preserving `extra_keep_root`
+    /// (for example the Runtime tree named by an existing `current-runtime.json`
+    /// when publishing an updated pointer fails, per N5).
+    pub fn prune_superseded_preserving(
+        &self,
+        active_root: &Path,
+        extra_keep_root: Option<&Path>,
+    ) -> Result<(), PrivateRuntimeError> {
         let outside_root = || {
             PrivateRuntimeError::Install(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -332,13 +343,23 @@ impl PrivateRuntimeBundle {
         if !real_directory(&self.install_root)? {
             return Ok(());
         }
-        prune_trees(&self.trees_root, active_version, digest_prefix, None)?;
+        let extra_keep_canonical = extra_keep_root.and_then(|p| fs::canonicalize(p).ok());
+        prune_trees(
+            &self.trees_root,
+            active_version,
+            digest_prefix,
+            None,
+            extra_keep_root,
+            extra_keep_canonical.as_deref(),
+        )?;
         if self.trees_root != self.install_root {
             prune_trees(
                 &self.install_root,
                 active_version,
                 digest_prefix,
                 Some(&self.trees_root),
+                extra_keep_root,
+                extra_keep_canonical.as_deref(),
             )?;
         }
         Ok(())
@@ -566,11 +587,25 @@ fn normalize_lock_key(path: &Path) -> PathBuf {
 
 /// Removes every entry of `root` except the two slots of the served id and
 /// `keep`.
+fn path_contains_keep(path: &Path, extra_keep: Option<&Path>, extra_keep_canonical: Option<&Path>) -> bool {
+    if extra_keep.is_some_and(|k| k == path || k.starts_with(path)) {
+        return true;
+    }
+    if let (Some(keep_canon), Ok(path_canon)) = (extra_keep_canonical, fs::canonicalize(path)) {
+        if keep_canon == path_canon || keep_canon.starts_with(&path_canon) {
+            return true;
+        }
+    }
+    false
+}
+
 fn prune_trees(
     root: &Path,
     active_version: &OsStr,
     digest_prefix: &str,
     keep: Option<&Path>,
+    extra_keep: Option<&Path>,
+    extra_keep_canonical: Option<&Path>,
 ) -> Result<(), PrivateRuntimeError> {
     if !real_directory(root)? {
         return Ok(());
@@ -591,7 +626,8 @@ fn prune_trees(
         if keep == Some(path.as_path()) {
             continue;
         }
-        if path == active_version {
+        let holds_extra_keep = path_contains_keep(&path, extra_keep, extra_keep_canonical);
+        if path == active_version || holds_extra_keep {
             if !real_directory(&path)? {
                 continue;
             }
@@ -606,7 +642,9 @@ fn prune_trees(
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                     Err(error) => return Err(PrivateRuntimeError::Install(error)),
                 };
-                if !served_slots.contains(&candidate) {
+                if !served_slots.contains(&candidate)
+                    && !path_contains_keep(&candidate, extra_keep, extra_keep_canonical)
+                {
                     remove_install_path(&candidate)?;
                 }
             }

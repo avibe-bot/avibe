@@ -13777,14 +13777,22 @@ def _desktop_managed_stop_refusal_message() -> str:
     return i18n_t(key, "en")
 
 
+def _desktop_identity_unavailable_stop_message() -> str:
+    return (
+        "Nothing was stopped: could not verify whether the running Avibe is managed by the "
+        "Avibe desktop app (identity_unavailable)."
+    )
+
+
 def _execute_home_stop(
     *,
     provenance: frozenset[str],
     refuse_desktop_managed: bool,
+    check_provenance: bool = True,
 ) -> int:
     from vibe import runtime
 
-    if _desktop_provenance_refused("stop", runtime_ids=provenance):
+    if check_provenance and _desktop_provenance_refused("stop", runtime_ids=provenance):
         return 3
     service_was_running = _pid_file_points_to_live_process(paths.get_runtime_pid_path())
     ui_was_running = _pid_file_points_to_live_process(paths.get_runtime_ui_pid_path())
@@ -13799,8 +13807,11 @@ def _execute_home_stop(
             runtime_ids=provenance,
             refuse_desktop_managed=refuse_desktop_managed,
         )
-    except runtime.DesktopManagedStopRefused:
-        print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
+    except runtime.DesktopManagedStopRefused as refusal:
+        if refusal.reason == "identity_unavailable":
+            print(_desktop_identity_unavailable_stop_message(), file=sys.stderr)
+        else:
+            print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
         return 3
     except runtime.DesktopRuntimeClaimRefused as refusal:
         _print_provenance_refusal("stop", refusal)
@@ -13846,7 +13857,7 @@ def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
         _print_stop_json({"reason": "invalid_runtime_id"})
         return 3
     caller_provenance = desktop_caller_provenance()
-    if caller_provenance and caller_provenance != {expect_runtime_id}:
+    if caller_provenance != {expect_runtime_id}:
         _print_stop_json({"reason": "runtime_id_mismatch"})
         return 3
     return _execute_home_stop(
@@ -13878,10 +13889,14 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
     if target_state == "managed" or (target_state == "absent" and caller_managed):
         print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
         return 3
+    if target_state == "unknown":
+        print(_desktop_identity_unavailable_stop_message(), file=sys.stderr)
+        return 3
 
     return _execute_home_stop(
         provenance=provenance,
         refuse_desktop_managed=True,
+        check_provenance=False,
     )
 
 
