@@ -8081,7 +8081,8 @@ async def show_page_access_settings_read(session_id):
             400,
         )
     try:
-        api.require_show_access_settings_control(
+        await asyncio.to_thread(
+            api.require_show_access_settings_control,
             session_id,
             user_context=_request_authorization_context(),
         )
@@ -8126,7 +8127,8 @@ async def show_page_access_settings_apply(session_id):
             400,
         )
     try:
-        api.require_show_access_settings_control(
+        await asyncio.to_thread(
+            api.require_show_access_settings_control,
             session_id,
             user_context=_request_authorization_context(),
         )
@@ -17247,6 +17249,12 @@ def _show_session_event_store():
     return ShowSessionEventStore()
 
 
+def _list_show_session_events(session_id: str, *, after_id: str | None, limit: int):
+    # Replay also uses this per batch: never retain a store across a frame yield.
+    with closing(_show_session_event_store()) as store:
+        return store.list(session_id, after_id=after_id, limit=limit)
+
+
 def _show_events_payload_from_request() -> dict[str, Any]:
     payload = request.json
     return payload if isinstance(payload, dict) else {}
@@ -17511,20 +17519,25 @@ async def _show_event_response_from_payload(
     event_context = context if context is not None else authorization_context
     if public and event_context is None:
         return jsonify({"ok": False, "code": "public_show_events_login_required"}), 403
-    store = _show_session_event_store()
-    try:
-        event_payload = store.append(
-            session_id,
-            payload,
-            author=author,
-            reserve_dispatch=allow_dispatch,
-            authorization_context=event_context,
-        )
-    except Exception as exc:
-        return _show_session_event_error_response(exc)
-    finally:
-        store.close()
 
+    def append_event():
+        with closing(_show_session_event_store()) as store:
+            # Only append failures map to event errors; open/close failures propagate.
+            try:
+                event = store.append(
+                    session_id,
+                    payload,
+                    author=author,
+                    reserve_dispatch=allow_dispatch,
+                    authorization_context=event_context,
+                )
+            except Exception as exc:
+                return None, _show_session_event_error_response(exc)
+            return event, None
+
+    event_payload, error_response = await asyncio.to_thread(append_event)
+    if error_response is not None:
+        return error_response
     _publish_show_session_event(event_payload)
     if allow_dispatch and show_event_requests_dispatch(event_payload):
         # The internal endpoint returns after SessionTurnManager has either
@@ -17653,7 +17666,7 @@ async def _run_show_event_dispatch(
 
     dispatch_text = _show_event_dispatch_text(event_payload)
     if not dispatch_text.strip():
-        _retire_show_event_reservation(event_payload, reason="empty_dispatch")
+        await asyncio.to_thread(_retire_show_event_reservation, event_payload, reason="empty_dispatch")
         return _ShowEventDispatchOutcome.FAILED
 
     dispatch_payload = {
@@ -17688,7 +17701,7 @@ async def _run_show_event_dispatch(
             session_id,
             exc,
         )
-        _retire_show_event_reservation(event_payload, reason="dispatch_unavailable")
+        await asyncio.to_thread(_retire_show_event_reservation, event_payload, reason="dispatch_unavailable")
         return _ShowEventDispatchOutcome.FAILED
     except Exception:  # pragma: no cover - defensive
         logger.exception("show event dispatch acceptance is unknown")
@@ -17702,12 +17715,13 @@ async def _run_show_event_dispatch(
             session_id,
             status,
         )
-        _retire_show_event_reservation(
+        await asyncio.to_thread(
+            _retire_show_event_reservation,
             event_payload,
             reason=f"dispatch_rejected_{status}",
         )
         return _ShowEventDispatchOutcome.FAILED
-    settled = _settle_show_event_message(event_payload)
+    settled = await asyncio.to_thread(_settle_show_event_message, event_payload)
     state = str((settled or {}).get("state") or body.get("delivery_state") or "")
     if state in ADMITTED_DELIVERY_STATES:
         return _ShowEventDispatchOutcome.ACCEPTED
@@ -17746,8 +17760,6 @@ def _retire_show_event_reservation(
 def _settle_show_event_message(
     event_payload: dict[str, Any],
 ) -> dict[str, Any] | None:
-    from core.show_session_events import ShowSessionEventStore
-
     session_id = event_payload.get("session_id")
     event_id = event_payload.get("id")
     if not isinstance(session_id, str) or not session_id:
@@ -17755,11 +17767,8 @@ def _settle_show_event_message(
     if not isinstance(event_id, str) or not event_id:
         return None
 
-    store = ShowSessionEventStore()
-    try:
+    with closing(_show_session_event_store()) as store:
         settled_event = store.get_event(session_id, event_id)
-    finally:
-        store.close()
     if settled_event is None:
         return None
     event_payload.update(settled_event)
@@ -18018,22 +18027,20 @@ async def _show_events_stream(
         try:
             await fence.check()
             yield ": show events connected\n\n"
-            store = _show_session_event_store()
-            try:
-                cursor = after_id
-                while True:
-                    batch = store.list(session_id, after_id=cursor, limit=500)
-                    for payload in batch["events"]:
-                        if isinstance(payload.get("id"), str):
-                            replayed_ids.add(payload["id"])
-                        frame = format_event(payload)
-                        await fence.check()
-                        yield frame
-                    cursor = batch.get("next_after_id")
-                    if not batch["events"] or not cursor:
-                        break
-            finally:
-                store.close()
+            cursor = after_id
+            while True:
+                batch = await asyncio.to_thread(
+                    _list_show_session_events, session_id, after_id=cursor, limit=500,
+                )
+                for payload in batch["events"]:
+                    if isinstance(payload.get("id"), str):
+                        replayed_ids.add(payload["id"])
+                    frame = format_event(payload)
+                    await fence.check()
+                    yield frame
+                cursor = batch.get("next_after_id")
+                if not batch["events"] or not cursor:
+                    break
             while True:
                 try:
                     kind, raw = await asyncio.wait_for(queue.get(), timeout=15.0)
@@ -18107,23 +18114,21 @@ async def _show_events_response(
                 authorization_context=authorization_context,
                 fence=getattr(g, "show_stream_fence", None) if not public else None,
             )
-        store = _show_session_event_store()
         try:
-            try:
-                limit = int(request.args.get("limit") or 100)
-            except (TypeError, ValueError):
-                limit = 100
-            payload = store.list(session_id, after_id=request.args.get("after_id") or None, limit=limit)
-            return jsonify(
-                _show_events_list_payload(
-                    payload,
-                    public=public,
-                    public_share_id=public_share_id,
-                    remote=remote,
-                )
+            limit = int(request.args.get("limit") or 100)
+        except (TypeError, ValueError):
+            limit = 100
+        payload = await asyncio.to_thread(
+            _list_show_session_events, session_id, after_id=request.args.get("after_id") or None, limit=limit,
+        )
+        return jsonify(
+            _show_events_list_payload(
+                payload,
+                public=public,
+                public_share_id=public_share_id,
+                remote=remote,
             )
-        finally:
-            store.close()
+        )
 
     if request.method != "POST":
         return jsonify({"ok": False, "code": "method_not_allowed"}), 405
@@ -20528,7 +20533,7 @@ async def _reconcile_startup_dependencies_task() -> None:
                 show_runtime["reason"] = prewarm.reason or show_runtime.get("reason")
                 result["ok"] = False
             else:
-                targets = api.startup_show_page_prewarm_targets()
+                targets = await asyncio.to_thread(api.startup_show_page_prewarm_targets)
                 page_results = []
                 for page in targets.get("pages") or []:
                     session_id = str(page.get("session_id") or "")
