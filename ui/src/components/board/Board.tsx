@@ -1,0 +1,804 @@
+// 现场, opened: a four-column situation board (卡住 · 推进中 · 等待中 · 今天完成).
+// Lanes are Bots, a card is a Session; nothing is dragged, created, or prioritized here.
+// Matches ui/design: board/board/* and docs/plans/2026-12-20-live-board.md (§4.2, §4.3, §6, §8, §9).
+// Props-only views; data fetching and Inbox wiring live in `LivePage.tsx`.
+import * as React from 'react';
+import clsx from 'clsx';
+import { ChevronRight, CornerDownRight } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { Link, useInRouterContext } from 'react-router-dom';
+
+import { BotFace } from '@/components/workbench/bots/BotFace';
+import type { TranslationKey } from '@/i18n/types';
+import {
+  BOARD_PHASES,
+  DEFAULT_QUIET_FOLD,
+  isQuietPhase,
+  type BoardCard,
+  type BoardLane,
+  type BoardPhase,
+} from '@/lib/board';
+import { formatRelativeTime } from '@/lib/relativeTime';
+
+import { HandleWords } from './Glance';
+import { PhaseDot, PhaseMark } from './PhaseDot';
+
+/** What a Bot has waiting on the reader, as a count on its board lane head (matches kit name). */
+export function Asks({ n, className }: { n: number; className?: string }) {
+  const { t } = useTranslation();
+  if (n === 0) return null;
+  return (
+    <span
+      className={clsx(
+        'inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-scope-row font-semibold text-foreground',
+        className,
+      )}
+    >
+      {t('live.asks', { n })}
+      <ChevronRight className="size-3.5 text-muted" />
+    </span>
+  );
+}
+
+const GRID = 'grid grid-cols-4 gap-x-3.5';
+/** A lane, the phone's strip, and the column heads are the same glass; only still floating layers blur (§9). */
+const GLASS = 'relative bg-linear-to-b from-surface/60 to-surface/35';
+const FLOAT =
+  'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float backdrop-blur-xl backdrop-saturate-150';
+
+const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
+  stuck: 'live.phase.stuck',
+  go: 'live.phase.go',
+  wait: 'live.phase.wait',
+  done: 'live.phase.done',
+};
+
+function countTone(n: number, phase: BoardPhase): string {
+  if (n === 0) return 'text-muted/40';
+  return isQuietPhase(phase) ? 'text-muted' : 'text-foreground';
+}
+
+export interface SessionCardProps {
+  session: BoardCard;
+  /** True in the two quiet columns (`wait`, `done`): compact two-line card (or title alone if no self-description). */
+  dense?: boolean;
+  /** Optional selection outline (kept for kit parity; no panel opens in C1). */
+  selected?: boolean;
+  /** Render working dots still at full opacity (for static captures). */
+  still?: boolean;
+  /** Reference epoch (ms) for relative card age. */
+  now?: number;
+  /** Optional click handler; when provided, plain clicks invoke it instead of default anchor navigation. */
+  onOpen?: (sessionId: string) => void;
+  className?: string;
+}
+
+/**
+ * One Session on the board: a direct link to its chat (`/chat/<sessionId>`).
+ * Full card (`stuck`, `go`) shows mark, title (at most two lines), optional age/「找你」,
+ * optional self-description (`line`), stuck-on reason in ink, and optional 「X 派出」.
+ * Dense card (`wait`, `done`) shows mark, title, optional 「找你」, and optional 「等 X」 / `line`.
+ * A Session without `line` (and without `waitsOn` / `parent`) renders its title alone.
+ */
+export function SessionCard({
+  session,
+  dense = false,
+  selected = false,
+  still = false,
+  now,
+  onOpen,
+  className,
+}: SessionCardProps) {
+  const { t } = useTranslation();
+  const inRouter = useInRouterContext();
+  const href = `/chat/${encodeURIComponent(session.id)}`;
+
+  const handleClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!onOpen) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    onOpen(session.id);
+  };
+
+  const finds = session.hasAsk ? (
+    <span className="shrink-0 text-scope-meta font-semibold text-foreground">
+      {t('live.card.finds')}
+    </span>
+  ) : null;
+
+  let cardClassName: string;
+  let content: React.ReactNode;
+
+  if (dense) {
+    const subtitle =
+      session.phase === 'wait' && session.waitsOn
+        ? t('live.card.waitFor', { what: session.waitsOn })
+        : session.line;
+    cardClassName = clsx(
+      'group/card flex flex-col gap-px rounded-xl border px-3 pb-2 pt-1.75 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+      selected
+        ? 'border-mint/60 bg-surface/90 shadow-live-card-open'
+        : session.hold
+          ? 'border-surface/95 bg-surface/90 shadow-live-card'
+          : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet',
+      className,
+    );
+    content = (
+      <>
+        <div className="flex min-w-0 items-center gap-2">
+          <PhaseMark phase={session.phase} hold={session.hold} sessionId={session.id} still={still} />
+          <span
+            className={clsx(
+              'min-w-0 flex-1 truncate text-scope-row',
+              session.hold ? 'font-semibold' : 'font-medium',
+              session.phase === 'done' ? 'text-foreground/70' : 'text-foreground',
+            )}
+          >
+            {session.title}
+          </span>
+          {finds}
+        </div>
+        {subtitle && <span className="truncate pl-4 text-scope-meta text-muted">{subtitle}</span>}
+      </>
+    );
+  } else {
+    const age = session.stateAt ? formatRelativeTime(session.stateAt, t, now) : null;
+    cardClassName = clsx(
+      'group/card flex flex-col gap-1 rounded-xl border bg-surface/90 px-3.25 pb-2.75 pt-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+      selected ? 'border-mint/60 shadow-live-card-open' : 'border-surface/95 shadow-live-card',
+      className,
+    );
+    content = (
+      <>
+        <div className="flex min-w-0 items-start gap-2">
+          <PhaseMark
+            phase={session.phase}
+            hold={session.hold}
+            sessionId={session.id}
+            still={still}
+            className="mt-1.5"
+          />
+          <span className="line-clamp-2 min-w-0 text-scope-lead font-semibold leading-5 text-foreground">
+            {session.title}
+          </span>
+          {(finds || age) && (
+            <span className="ml-auto flex h-5 shrink-0 items-center gap-2 text-scope-meta tabular-nums text-muted">
+              {finds}
+              {age}
+            </span>
+          )}
+        </div>
+        {session.line && (
+          <p className="line-clamp-2 text-pretty text-scope-row leading-snug text-muted">
+            {session.line}
+          </p>
+        )}
+        {session.phase === 'stuck' && session.waitsOn && (
+          <p className="text-pretty text-scope-row font-semibold leading-snug text-foreground">
+            {t('live.card.stuckOn', { what: session.waitsOn })}
+          </p>
+        )}
+        {session.parent && (
+          <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
+            <CornerDownRight className="size-3 shrink-0" />
+            <span className="truncate">{t('live.card.from', { who: session.parent })}</span>
+          </span>
+        )}
+      </>
+    );
+  }
+
+  const commonProps = {
+    'data-live-session': session.id,
+    'data-live-card': session.id,
+    'data-phase': session.hold ? 'blocked' : session.phase,
+    onClick: handleClick,
+    className: cardClassName,
+  };
+
+  if (inRouter) {
+    return (
+      <Link to={href} {...commonProps}>
+        {content}
+      </Link>
+    );
+  }
+
+  return (
+    <a href={href} {...commonProps}>
+      {content}
+    </a>
+  );
+}
+
+interface ColumnHeadProps {
+  phase: BoardPhase;
+  n: number;
+  counts: boolean;
+}
+
+/**
+ * One column's head in the desktop floating capsule: count, static state mark, and column name.
+ * Without `counts` (e.g. a short Matter board), shows the mark and name alone.
+ */
+function ColumnHead({ phase, n, counts }: ColumnHeadProps) {
+  const { t } = useTranslation();
+  if (!counts) {
+    return (
+      <span
+        data-live-count={phase}
+        className={clsx(
+          'flex items-center gap-1.75 text-scope-row',
+          n === 0 ? 'font-medium text-muted/60' : 'font-semibold text-foreground',
+        )}
+      >
+        <PhaseMark phase={phase} still className={clsx(n === 0 && 'opacity-35')} />
+        {t(PHASE_LABEL_KEY[phase])}
+      </span>
+    );
+  }
+  return (
+    <div data-live-count={phase} className="flex items-baseline gap-3">
+      <span
+        className={clsx(
+          'text-scope-title font-bold tabular-nums leading-none tracking-tight',
+          countTone(n, phase),
+        )}
+      >
+        {n}
+      </span>
+      <span className="flex items-center gap-1.75 text-scope-row font-medium text-muted">
+        <PhaseMark phase={phase} still />
+        {t(PHASE_LABEL_KEY[phase])}
+      </span>
+    </div>
+  );
+}
+
+interface LaneAsksButtonProps extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'children'> {
+  n: number;
+  botHandle: string;
+}
+
+const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
+  function LaneAsksButton({ n, botHandle, className, ...props }, ref) {
+    return (
+      <button
+        ref={ref}
+        type="button"
+        data-board-asks={botHandle}
+        data-live-bot-asks={botHandle}
+        {...props}
+        className={clsx(
+          'ml-auto inline-flex shrink-0 items-center rounded-md py-0.5 transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+          className,
+        )}
+      >
+        <Asks n={n} />
+      </button>
+    );
+  },
+);
+
+export interface LaneHeadProps {
+  lane: BoardLane;
+  compact?: boolean;
+  asks?: boolean;
+  keepListMounted?: boolean;
+  onOpenList?: (botHandle: string) => void;
+  renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
+}
+
+/**
+ * A Bot's lane head: avatar, name, optional sentence (desktop), and 「N 件找你」
+ * opening that Bot's 找你 list.
+ */
+export function LaneHead({
+  lane,
+  compact = false,
+  asks = true,
+  keepListMounted = false,
+  onOpenList,
+  renderAsks,
+}: LaneHeadProps) {
+  const botHandle = lane.bot;
+  const asksTrigger =
+    asks && botHandle !== null && lane.askCount > 0 ? (
+      <LaneAsksButton
+        n={lane.askCount}
+        botHandle={botHandle}
+        onClick={renderAsks ? undefined : () => onOpenList?.(botHandle)}
+      />
+    ) : asks && botHandle !== null && keepListMounted && renderAsks ? (
+      <span aria-hidden="true" className="ml-auto block size-0" />
+    ) : null;
+
+  return (
+    <div className={clsx('flex min-w-0 items-center', compact ? 'gap-2' : 'gap-2.75')}>
+      {(lane.bot !== null || lane.avatar !== null) && (
+        <span data-live-bot-face={lane.key} className="inline-flex shrink-0">
+          <BotFace avatar={lane.avatar} name={lane.name} size={compact ? 24 : 28} />
+        </span>
+      )}
+      <b
+        data-live-bot-name={lane.key}
+        className={clsx(
+          'shrink-0 tracking-tight text-foreground',
+          compact ? 'text-scope-row font-semibold' : 'text-base font-bold',
+        )}
+      >
+        {lane.name}
+      </b>
+      {!compact && lane.sentence !== null && (
+        <span
+          data-live-bot-sentence={lane.key}
+          className="min-w-0 truncate text-scope-row text-muted"
+        >
+          {lane.sentence}
+        </span>
+      )}
+      {asksTrigger && (renderAsks ? renderAsks(lane, asksTrigger) : asksTrigger)}
+    </div>
+  );
+}
+
+export interface BoardProps {
+  lanes: readonly BoardLane[];
+  counts: Record<BoardPhase, number>;
+  selected?: string;
+  /** Quiet-column card cap per lane on desktop (default 5). */
+  fold?: number;
+  asks?: boolean;
+  showCounts?: boolean;
+  still?: boolean;
+  now?: number;
+  onOpenSession?: (sessionId: string) => void;
+  onOpenList?: (botHandle: string) => void;
+  openListBotHandle?: string | null;
+  renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
+  className?: string;
+}
+
+/**
+ * Desktop four-column board: one floating glass capsule of column heads above one sheet of
+ * glass per Bot. Quiet columns (`wait`, `done`) show at most `fold` (5) cards per lane then 「还有 N」.
+ */
+export function Board({
+  lanes,
+  counts,
+  selected,
+  fold = DEFAULT_QUIET_FOLD,
+  asks = true,
+  showCounts = true,
+  still = false,
+  now,
+  onOpenSession,
+  onOpenList,
+  openListBotHandle = null,
+  renderAsks,
+  className,
+}: BoardProps) {
+  const { t } = useTranslation();
+  const effectiveFold = Math.max(0, Math.floor(fold));
+
+  return (
+    <div data-live-board="desktop" className={clsx('flex flex-col gap-3', className)}>
+      <div
+        data-live-head=""
+        className={clsx(
+          FLOAT,
+          GRID,
+          'sticky top-3 z-10 -mx-2 rounded-3xl px-6.5',
+          showCounts ? 'pb-3.5 pt-3.25' : 'py-3.5',
+        )}
+      >
+        {BOARD_PHASES.map((phase) => (
+          <ColumnHead key={phase} phase={phase} n={counts[phase]} counts={showCounts} />
+        ))}
+      </div>
+      {lanes.map((lane) => (
+        <section
+          key={lane.key}
+          data-live-bot={lane.key}
+          className={clsx(
+            GLASS,
+            'flex flex-col gap-3 rounded-3xl px-4.5 pb-4 pt-3.25 shadow-live-lane',
+          )}
+        >
+          <LaneHead
+            lane={lane}
+            asks={asks}
+            keepListMounted={lane.bot !== null && openListBotHandle === lane.bot}
+            onOpenList={onOpenList}
+            renderAsks={renderAsks}
+          />
+          <div className={GRID}>
+            {BOARD_PHASES.map((phase) => {
+              const column = lane.columns[phase];
+              const shown = column.quiet ? column.sessions.slice(0, effectiveFold) : column.sessions;
+              const overflow = column.sessions.length - shown.length;
+              return (
+                <div
+                  key={phase}
+                  data-live-column={phase}
+                  className="flex min-w-0 flex-col gap-1.75"
+                >
+                  {shown.map((session) => (
+                    <SessionCard
+                      key={session.id}
+                      session={session}
+                      dense={column.quiet}
+                      selected={session.id === selected}
+                      still={still}
+                      now={now}
+                      onOpen={onOpenSession}
+                    />
+                  ))}
+                  {overflow > 0 && (
+                    <span className="px-3.25 pt-px text-scope-meta text-muted">
+                      {t('live.more', { n: overflow })}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ))}
+    </div>
+  );
+}
+
+export interface HandlePillProps {
+  onClick?: () => void;
+  className?: string;
+}
+
+/**
+ * The floating glass pill at the bottom centre of the opened board (`136 × 44`, 「收起」).
+ */
+export function HandlePill({ onClick, className }: HandlePillProps) {
+  const { t } = useTranslation();
+  return (
+    <button
+      type="button"
+      data-live-handle="open"
+      aria-label={t('live.collapse')}
+      onClick={onClick}
+      className={clsx(
+        FLOAT,
+        'press press-surface grid h-11 w-34 place-items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+        className,
+      )}
+    >
+      <HandleWords open />
+    </button>
+  );
+}
+
+export function PageTitle({
+  bots,
+  sessions,
+  phone = false,
+}: {
+  bots: number;
+  sessions: number;
+  phone?: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <header className={clsx('flex items-baseline gap-2.5', phone && 'px-5.5 pb-3 pt-4')}>
+      <h1 className="text-3xl font-bold tracking-tight text-foreground">{t('live.title')}</h1>
+      <span className="text-scope-lead text-muted">{t('live.count', { bots, sessions })}</span>
+    </header>
+  );
+}
+
+export interface StripProps {
+  lanes: readonly BoardLane[];
+  counts: Record<BoardPhase, number>;
+  picked: BoardPhase;
+  showCounts?: boolean;
+  still?: boolean;
+  onPick?: (phase: BoardPhase) => void;
+  className?: string;
+}
+
+/**
+ * Phone sticky strip: the whole board as four counts with per-Bot dot rows; the picked
+ * column is the raised cell. Tapping a cell smoothly scrolls the phone board to that column.
+ */
+export function Strip({
+  lanes,
+  counts,
+  picked,
+  showCounts = true,
+  still = false,
+  onPick,
+  className,
+}: StripProps) {
+  const { t, i18n } = useTranslation();
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
+
+  return (
+    <div
+      data-live-head=""
+      className={clsx(
+        FLOAT,
+        'z-10 grid grid-cols-4 gap-0.75 rounded-3xl px-1.5 pb-2 pt-1.5',
+        className,
+      )}
+    >
+      {BOARD_PHASES.map((phase) => {
+        const n = counts[phase];
+        const on = picked === phase;
+        return (
+          <button
+            key={phase}
+            type="button"
+            data-live-count={phase}
+            data-picked={on ? 'true' : undefined}
+            aria-pressed={on}
+            onClick={() => onPick?.(phase)}
+            className={clsx(
+              'flex min-w-0 flex-col gap-1.25 rounded-2xl pb-2.25 pt-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+              isZh ? 'px-2' : 'px-1.25',
+              on && 'bg-linear-to-b from-surface to-surface/75 shadow-live-cell',
+            )}
+          >
+            {showCounts && (
+              <span
+                className={clsx(
+                  'text-2xl font-bold tabular-nums leading-none tracking-tight',
+                  countTone(n, phase),
+                )}
+              >
+                {n}
+              </span>
+            )}
+            <span
+              className={clsx(
+                'overflow-hidden whitespace-nowrap text-scope-meta',
+                on ? 'font-semibold text-foreground' : 'text-muted',
+              )}
+            >
+              {t(PHASE_LABEL_KEY[phase])}
+            </span>
+            <span className="flex flex-col gap-1">
+              {lanes.map((lane) => (
+                <span key={lane.key} className="flex min-h-1.5 flex-wrap gap-0.75">
+                  {lane.columns[phase].sessions.map((session) => (
+                    <PhaseDot
+                      key={session.id}
+                      phase={phase}
+                      hold={session.hold}
+                      sessionId={session.id}
+                      still={still}
+                    />
+                  ))}
+                </span>
+              ))}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface BoardPhoneProps {
+  lanes: readonly BoardLane[];
+  counts: Record<BoardPhase, number>;
+  botCount: number;
+  totalSessions: number;
+  firstNonEmptyPhase: BoardPhase;
+  /** True when the phone board is open; closing returns it to `firstNonEmptyPhase`. */
+  open?: boolean;
+  /** Optional explicit starting/forced column (used by tests and static captures). */
+  picked?: BoardPhase;
+  selected?: string;
+  embedded?: boolean;
+  asks?: boolean;
+  showCounts?: boolean;
+  still?: boolean;
+  now?: number;
+  onOpenSession?: (sessionId: string) => void;
+  onOpenList?: (botHandle: string) => void;
+  openListBotHandle?: string | null;
+  renderAsks?: (lane: BoardLane, trigger: React.ReactElement) => React.ReactNode;
+  onCollapse?: () => void;
+  className?: string;
+}
+
+const SCROLL_PADDING_LEFT = 16;
+
+/**
+ * Opened phone board (plan §4.3 & §8):
+ * - Sticky `Strip` on top; one column at 85% width (`basis-live-column`) with native scroll-snap
+ *   and the next column peeking on the right (`last:mr-live-peek`).
+ * - Lands synchronously on `firstNonEmptyPhase` before the first frame and returns there when closed.
+ * - An empty column displays 「这一列现在没有会话」 only when it is the active column in front;
+ *   as a peeking next column it remains blank.
+ */
+export function BoardPhone({
+  lanes,
+  counts,
+  botCount,
+  totalSessions,
+  firstNonEmptyPhase,
+  open = true,
+  picked: pickedOverride,
+  selected,
+  embedded = false,
+  asks = true,
+  showCounts = true,
+  still = false,
+  now,
+  onOpenSession,
+  onOpenList,
+  openListBotHandle = null,
+  renderAsks,
+  onCollapse,
+  className,
+}: BoardPhoneProps) {
+  const { t } = useTranslation();
+  const verticalRef = React.useRef<HTMLDivElement>(null);
+  const scrollerRef = React.useRef<HTMLDivElement>(null);
+  const [prevOpen, setPrevOpen] = React.useState(open);
+  const [userPicked, setUserPicked] = React.useState<BoardPhase | null>(null);
+  if (prevOpen !== open) {
+    setPrevOpen(open);
+    if (userPicked !== null) setUserPicked(null);
+  }
+  const picked = pickedOverride ?? (open ? (userPicked ?? firstNonEmptyPhase) : firstNonEmptyPhase);
+
+  const placeAtPhase = React.useCallback((phase: BoardPhase, smooth: boolean) => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    const index = BOARD_PHASES.indexOf(phase);
+    const col = el.children[index] as HTMLElement | undefined;
+    if (!col) return;
+    const left = Math.max(0, col.offsetLeft - SCROLL_PADDING_LEFT);
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (smooth && !prefersReduced && typeof el.scrollTo === 'function') {
+      el.scrollTo({ left, behavior: 'smooth' });
+    } else {
+      el.scrollLeft = left;
+    }
+  }, []);
+
+  // Place synchronously before paint on open (and reset back to the first non-empty column on close).
+  React.useLayoutEffect(() => {
+    const target = pickedOverride ?? firstNonEmptyPhase;
+    placeAtPhase(target, false);
+    if (!open && verticalRef.current) {
+      verticalRef.current.scrollTop = 0;
+    }
+  }, [open, pickedOverride, firstNonEmptyPhase, placeAtPhase]);
+
+  const handlePick = React.useCallback(
+    (phase: BoardPhase) => {
+      setUserPicked(phase);
+      placeAtPhase(phase, true);
+    },
+    [placeAtPhase],
+  );
+
+  const handleScroll = React.useCallback(() => {
+    if (!open) return;
+    const el = scrollerRef.current;
+    if (!el) return;
+    const cols = Array.from(el.children) as HTMLElement[];
+    if (cols.length === 0) return;
+    let best = 0;
+    let bestDist = Math.abs(cols[0].offsetLeft - SCROLL_PADDING_LEFT - el.scrollLeft);
+    for (let i = 1; i < cols.length; i += 1) {
+      const dist = Math.abs(cols[i].offsetLeft - SCROLL_PADDING_LEFT - el.scrollLeft);
+      if (dist < bestDist) {
+        best = i;
+        bestDist = dist;
+      }
+    }
+    const nextPhase = BOARD_PHASES[best];
+    if (nextPhase) setUserPicked(nextPhase);
+  }, [open]);
+
+  const columnsStrip = (
+    <div
+      ref={scrollerRef}
+      data-live-scroller=""
+      onScroll={handleScroll}
+      className={clsx(
+        'flex snap-x snap-mandatory gap-2.5 overflow-x-auto scroll-pl-4 px-4 pt-3.5 [scrollbar-width:none] [-webkit-overflow-scrolling:touch] [&::-webkit-scrollbar]:hidden',
+        embedded ? 'pb-4' : 'pb-37.5',
+      )}
+    >
+      {BOARD_PHASES.map((phase) => {
+        const groups = lanes
+          .map((lane) => ({ lane, sessions: lane.columns[phase].sessions }))
+          .filter((group) => group.sessions.length > 0);
+        const front = picked === phase;
+        return (
+          <div
+            key={phase}
+            data-live-column={phase}
+            className="flex min-w-0 shrink-0 grow-0 basis-live-column snap-start flex-col gap-4 last:mr-live-peek"
+          >
+            {groups.length === 0 && front && (
+              <p className="px-1 py-4.5 text-scope-row text-muted">{t('live.empty')}</p>
+            )}
+            {groups.map(({ lane, sessions }) => (
+              <section key={lane.key} data-live-bot={lane.key} className="flex flex-col gap-2">
+                <div className="px-0.5 pb-0.5">
+                  <LaneHead
+                    lane={lane}
+                    compact
+                    asks={asks}
+                    keepListMounted={front && lane.bot !== null && openListBotHandle === lane.bot}
+                    onOpenList={onOpenList}
+                    renderAsks={front ? renderAsks : undefined}
+                  />
+                </div>
+                {sessions.map((session) => (
+                  <SessionCard
+                    key={session.id}
+                    session={session}
+                    dense={isQuietPhase(phase)}
+                    selected={session.id === selected}
+                    still={still}
+                    now={now}
+                    onOpen={onOpenSession}
+                  />
+                ))}
+              </section>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <div data-live-board="phone" className={clsx('relative flex flex-col', className)}>
+        <Strip
+          lanes={lanes}
+          counts={counts}
+          picked={picked}
+          showCounts={showCounts}
+          still={still}
+          onPick={handlePick}
+          className="sticky top-2 mx-2.5"
+        />
+        {columnsStrip}
+      </div>
+    );
+  }
+
+  return (
+    <div data-live-board="phone" className={clsx('relative flex h-full flex-col', className)}>
+      <div ref={verticalRef} className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+        <PageTitle bots={botCount} sessions={totalSessions} phone />
+        <Strip
+          lanes={lanes}
+          counts={counts}
+          picked={picked}
+          showCounts={showCounts}
+          still={still}
+          onPick={handlePick}
+          className="sticky top-2 mx-2.5"
+        />
+        {columnsStrip}
+      </div>
+      <HandlePill
+        onClick={onCollapse}
+        className="absolute bottom-[calc(0.875rem+env(safe-area-inset-bottom))] left-1/2 z-20 -translate-x-1/2"
+      />
+    </div>
+  );
+}

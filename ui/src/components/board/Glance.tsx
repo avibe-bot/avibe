@@ -147,9 +147,15 @@ function BotStrip({
   const { t } = useTranslation();
   const tailText = formatAskTail(lane.tail, t);
   const below = lane.topAsks.length > 0 || tailText !== null;
-  const face = lane.handle !== null ? <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} /> : null;
+  const face =
+    lane.handle !== null ? (
+      <span data-live-bot-face={lane.id} className="inline-flex shrink-0">
+        <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} />
+      </span>
+    ) : null;
   const name = (
     <b
+      data-live-bot-name={lane.id}
       className={clsx(
         'truncate font-bold tracking-tight text-foreground',
         phone ? 'text-lg' : 'max-w-48 text-base',
@@ -178,6 +184,7 @@ function BotStrip({
       role="group"
       aria-label={lane.name}
       data-glance-bot={lane.id}
+      data-live-bot={lane.id}
       className={clsx(
         isSheetBottom ? BOTTOM_STRIP : STRIP,
         'flex flex-col',
@@ -192,7 +199,9 @@ function BotStrip({
             <span className="flex min-w-0 flex-1">{name}</span>
           </div>
           {lane.sentence !== null && (
-            <p className="line-clamp-2 pt-1.75 text-scope-lead text-muted">{lane.sentence}</p>
+            <p data-live-bot-sentence={lane.id} className="line-clamp-2 pt-1.75 text-scope-lead text-muted">
+              {lane.sentence}
+            </p>
           )}
           {lane.columns.length > 0 && (
             <div className="pt-2.75">
@@ -211,7 +220,10 @@ function BotStrip({
               {name}
             </div>
             {lane.sentence !== null && (
-              <p className="ml-3.5 min-w-0 flex-1 truncate text-scope-row text-muted @[700px]:mr-7">
+              <p
+                data-live-bot-sentence={lane.id}
+                className="ml-3.5 min-w-0 flex-1 truncate text-scope-row text-muted @[700px]:mr-7"
+              >
                 {lane.sentence}
               </p>
             )}
@@ -267,6 +279,7 @@ export function Glance({
       className={clsx('@container flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}
     >
       <div
+        data-live-head=""
         className={clsx(
           'relative bg-linear-to-b from-surface/90 to-surface/70',
           lanes.length === 0 && !hasHandle && 'shadow-live-foot',
@@ -311,6 +324,7 @@ export function Glance({
         <button
           type="button"
           data-glance-handle=""
+          data-live-handle="closed"
           onClick={onExpand}
           aria-label={t('live.expand')}
           className={clsx(

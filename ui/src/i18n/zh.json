@@ -10261,8 +10261,17 @@
   },
   "live": {
     "title": "现场",
+    "count": "{{bots}} 位伙伴 · {{sessions}} 个会话",
     "expand": "展开",
     "collapse": "收起",
+    "more": "还有 {{n}}",
+    "empty": "这一列现在没有会话",
+    "card": {
+      "from": "{{who}} 派出",
+      "stuckOn": "卡在 {{what}}",
+      "waitFor": "等 {{what}}",
+      "finds": "找你"
+    },
     "phase": {
       "stuck": "卡住",
       "go": "推进中",
