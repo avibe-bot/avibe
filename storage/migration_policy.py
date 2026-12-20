@@ -26,6 +26,9 @@ from storage.job_watch_index import (
 )
 from storage.redundant_background_indexes import REDUNDANT_BACKGROUND_INDEXES
 
+_TAP_INDEX = "ix_messages_envelope_tap"
+_TAP_KEY = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.quick_reply_for') END"
+
 CompatibilityClass = Literal["additive", "breaking"]
 _CLASS_FIELD = "MIGRATION_COMPATIBILITY"
 _MISSING = object()
@@ -318,15 +321,15 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             or any(not isinstance(keyword.value, ast.Constant) for keyword in call.keywords)
         ):
             raise UnprovenMigration("drop_index requires literal arguments")
-        # Only 0123 may embed a constructor in the index key list.
+        # Only the frozen Watch and linked tap indexes may embed constructors.
         # Decode its three keys; _operation_safe checks the entire operation.
         if (
             fn.attr == "create_index" and len(call.args) == 3
-            and isinstance(call.args[0], ast.Constant) and call.args[0].value == JOB_WATCH_OWNER_INDEX
+            and isinstance(call.args[0], ast.Constant) and call.args[0].value in (JOB_WATCH_OWNER_INDEX, _TAP_INDEX)
             and isinstance(call.args[2], ast.List) and len(call.args[2].elts) == 3
         ):
             keys = [_value(key) for key in call.args[2].elts]
-            args = [JOB_WATCH_OWNER_INDEX, _value(call.args[1]), keys]
+            args = [call.args[0].value, _value(call.args[1]), keys]
         else:
             args = [_value(arg) for arg in call.args]
         kwargs = {keyword.arg: _value(keyword.value) for keyword in call.keywords}
@@ -476,12 +479,23 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
-        # Only the two frozen, CASE-guarded job Watch shapes are proven safe.
+        # Only frozen CASE-guarded shapes are proven safe.
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
         if not isinstance(columns, (list, tuple)) or not columns:
             return False
+        if operation.index_name == _TAP_INDEX:
+            predicate = operation.kw.get("sqlite_where")
+            return (
+                operation.table_name == "messages" and len(columns) == 3
+                and isinstance(columns[0], sa.sql.elements.TextClause) and columns[0].text == _TAP_KEY
+                and type(columns[1]) is str and columns[1] == "session_id"
+                and isinstance(columns[2], sa.sql.elements.TextClause)
+                and columns[2].text == "coalesce(delivered_at,created_at)"
+                and isinstance(predicate, sa.sql.elements.TextClause)
+                and predicate.text == f"author='user' AND {_TAP_KEY} IS NOT NULL"
+            )
         if operation.index_name == JOB_WATCH_OWNER_INDEX:
             predicate = operation.kw.get("sqlite_where")
             return (

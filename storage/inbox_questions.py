@@ -158,16 +158,8 @@ def list_questions(conn: Connection, context: AuthorizationContext) -> dict:
     return {'ok': True, 'questions': items, 'truncated': truncated}
 
 
-def vault_destination(conn: Connection, context: AuthorizationContext, mask):
-    """Return a per-list resolver. Never use a callback address as ancestry."""
-    @cache
-    def chat(sid):
-        return _chat(conn, context, sid)
-
-    @cache
-    def human(sid):
-        return next(_humans(conn, mask, sid), False)
-
+def dispatch_edge(conn: Connection, mask):
+    """Resolve the creation or named Run parent in this snapshot. Check each chat separately."""
     @cache
     def edge(sid, run_id):
         if run_id:
@@ -190,6 +182,21 @@ def vault_destination(conn: Connection, context: AuthorizationContext, mask):
             if policy in ('none', 'create', 'fork') and _visible_delivery(conn, mask, sid, delivery_id):
                 return actor, parent
         return ()
+
+    return edge
+
+
+def vault_destination(conn: Connection, context: AuthorizationContext, mask):
+    """Return a per-list resolver. Never use a callback address as ancestry."""
+    edge = dispatch_edge(conn, mask)
+
+    @cache
+    def chat(sid):
+        return _chat(conn, context, sid)
+
+    @cache
+    def human(sid):
+        return next(_humans(conn, mask, sid), False)
 
     @cache
     def resolve(sid, run_id):

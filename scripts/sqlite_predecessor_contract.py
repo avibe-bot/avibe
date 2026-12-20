@@ -71,6 +71,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     # Neither opener pins ix_messages_scope_unread. Both use ix_messages_unread_scope / ix_messages_unread_session
     # for unread counts; ix_messages_scope_created still serves _scope_has_history and the scope_id FK cascade.
     '20261220_0127',
+    '20261220_0129',  # Optional display evidence: no unindexed tap lookup on predecessor homes.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

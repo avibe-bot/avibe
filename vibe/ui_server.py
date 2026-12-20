@@ -11018,6 +11018,20 @@ def instance_address_change():
     return _instance_address_response(body, status)
 
 
+def _session_whiteboard(context) -> bool:
+    from storage import session_digest
+
+    if not context.has_role('member'):
+        return False
+    try:
+        with _projects_engine().connect() as conn:
+            return session_digest.enabled(conn)
+    except Exception:
+        # Bootstrap also runs before the instance database is available.
+        logger.debug('Session whiteboard unavailable during bootstrap', exc_info=True)
+        return False
+
+
 @app.route("/api/session", methods=["GET"])
 def api_session():
     from vibe import remote_access
@@ -11040,6 +11054,7 @@ def api_session():
                 "remote": False,
                 "instance_kind": instance_kind,
                 "instance_role": "owner",
+                "session_whiteboard": _session_whiteboard(context),
                 "capabilities": context.capability_projection(),
                 "event_stream_transport": "websocket-sse-v1",
                 # The principal this browser's Chat rows are written as, so the
@@ -11103,6 +11118,7 @@ def api_session():
                         "instance_kind": instance_kind,
                         "instance_role": context.instance_role,
                         "capabilities": context.capability_projection(),
+                        "session_whiteboard": _session_whiteboard(context),
                         "event_stream_transport": "websocket-sse-v1",
                         "authorization_state": "current",
                         "instance_id": config.remote_access.vibe_cloud.instance_id,
@@ -16062,6 +16078,64 @@ async def inbox_questions_get(starlette_request: FastAPIRequest):
         return response
 
     return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.get('/api/inbox/envelopes', include_in_schema=False)
+async def inbox_envelopes_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from storage.envelopes import open_rows
+
+        context = getattr(g, 'authorization_context', None)
+        if context is None or not context.has_role('member'):
+            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
+        response = jsonify(await _session_db(lambda: _projects_engine().connect(), open_rows, context))
+        response.headers['Cache-Control'] = 'private, no-store'
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+async def _change_envelope(starlette_request, message_id, *, reopen):
+    async def handler():
+        from storage import workbench_sessions_service
+        from storage.configured_assistants import ConfiguredAssistantRefusal
+        from storage.envelopes import change
+
+        context = getattr(g, 'authorization_context', None)
+        if context is None or not context.has_role('member'):
+            return jsonify({'ok': False, 'error': 'instance_access_forbidden'}), 403
+
+        def apply():
+            _, _, user_context = _remote_resource_access_context()
+
+            def check_target(conn, sid):
+                session = workbench_sessions_service.get_session(
+                    conn, sid, authorization_context=context, bot_conversation=True,
+                )
+                _require_workbench_send_target(conn, session, user_context)
+
+            with _projects_engine().begin() as conn:
+                return change(conn, context, message_id, reopen=reopen, check_target=check_target)
+
+        try:
+            result = await asyncio.to_thread(apply)
+        except (LookupError, PermissionError, ConfiguredAssistantRefusal, ValueError):
+            result = 'not_found'
+        if result == 'ok':
+            return jsonify({'ok': True})
+        return jsonify({'error': {'code': result}}), 409 if result == 'author_closed' else 404
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
+@app.post('/api/inbox/envelopes/{message_id}/dismiss', include_in_schema=False)
+async def inbox_envelope_dismiss(starlette_request: FastAPIRequest, message_id: str):
+    return await _change_envelope(starlette_request, message_id, reopen=False)
+
+
+@app.post('/api/inbox/envelopes/{message_id}/reopen', include_in_schema=False)
+async def inbox_envelope_reopen(starlette_request: FastAPIRequest, message_id: str):
+    return await _change_envelope(starlette_request, message_id, reopen=True)
 
 
 @app.route("/api/inbox", methods=["GET"])
