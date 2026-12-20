@@ -24,6 +24,7 @@ import {
   computeTravelSpan,
   decideReleaseTarget,
   dragProgress,
+  evaluateHandleBacking,
   evaluateHandleMorph,
   evaluateReducedCrossfade,
   planMorphPairing,
@@ -174,6 +175,22 @@ describe('boardMorph pure spring & progress math', () => {
     expect(open.collapseOpacity).toBe(1);
 
     expect(evaluateReducedCrossfade(0.3)).toEqual({ summaryOpacity: 0.7, boardOpacity: 0.3 });
+  });
+
+  it('evaluates handle opaque backing timing (ss(0.05, 0.35) forwards and backwards, base-duration open settle token)', () => {
+    // Opening from closed: 0 at sheet, smoothstep 0..1 across 0.05..0.35, 1 across 0.35..1 (and symmetrical backwards on closing).
+    expect(evaluateHandleBacking(0)).toBe(0);
+    expect(evaluateHandleBacking(0.05)).toBe(0);
+    expect(evaluateHandleBacking(0.2)).toBeCloseTo(0.5, 4);
+    expect(evaluateHandleBacking(0.3)).toBeGreaterThan(0.9);
+    expect(evaluateHandleBacking(0.35)).toBe(1);
+    expect(evaluateHandleBacking(0.7)).toBe(1);
+    expect(evaluateHandleBacking(1)).toBe(1);
+
+    // Open-pill settle backing fades out on `--motion-duration-base` in CSS.
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toContain("[data-live-handle='open'][data-live-handle-settling]::after");
+    expect(css).toContain('live-fly-backing-out var(--motion-duration-base)');
   });
 });
 
@@ -1072,6 +1089,92 @@ describe('BoardMorphController DOM lifecycle', () => {
     expect(Boolean(plates.inert)).toBe(false);
     expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
     expect(collectMorphInlineStyles(root)).toEqual([]);
+  });
+
+  it('flies handle plate and words together in [data-live-handle-layer] with opaque backing and base-duration open settle', () => {
+    vi.useFakeTimers();
+    const bots = [makeBot('pm', '产品经理')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    const animateSpy = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+    Object.defineProperty(Element.prototype, 'animate', {
+      configurable: true,
+      writable: true,
+      value: animateSpy,
+    });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    const handleLayer = root.querySelector<HTMLElement>('[data-live-handle-layer]')!;
+    mockLayoutRects(root);
+
+    // Drag open to p ~ 0.5: handle plate + cloned words live inside `[data-live-handle-layer]` (above both layouts).
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 230, timeStamp: 140 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    const morphHandle = handleLayer.querySelector<HTMLElement>('[data-live-handle="morph"]')!;
+    expect(morphHandle).toBeTruthy();
+    expect(morphHandle.querySelector('[data-live-handle-words]')).toBeTruthy();
+    const backing = morphHandle.querySelector<HTMLElement>('[data-live-handle-backing]')!;
+    expect(backing).toBeTruthy();
+    expect(Number(backing.style.opacity)).toBe(1);
+    // Both real handle word spans stay hidden while the elevated clone travels with the plate.
+    expect(root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-m="handle"]')?.style.opacity).toBe('0');
+    expect(root.querySelector<HTMLElement>('[data-live-layer="board"] [data-live-m="handle"]')?.style.opacity).toBe('0');
+    // Opening from closed did NOT run open-start WAAPI entry animation.
+    expect(animateSpy).not.toHaveBeenCalled();
+
+    // Release past 50% -> settles open; `[data-live-handle="open"]` fades its settling backing out over base duration (240ms).
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 310, timeStamp: 300 }));
+      flushFrames(90, 16, 316);
+    });
+    expect(root.dataset.state).toBe('open');
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    expect(openHandle.hasAttribute('data-live-handle-settling')).toBe(true);
+    expect(handleLayer.children).toHaveLength(0);
+
+    act(() => {
+      vi.advanceTimersByTime(240);
+    });
+    expect(openHandle.hasAttribute('data-live-handle-settling')).toBe(false);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+
+    // Start closing from open pill -> runs fast-duration (160ms) WAAPI entry fade on inner backing,
+    // and `[data-live-handle-layer]` stays non-inert on phone so it stays catchable.
+    expect(Boolean(handleLayer.inert)).toBe(false);
+    act(() => {
+      openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 1000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 200, timeStamp: 1040 }));
+    });
+    expect(animateSpy).toHaveBeenCalledTimes(1);
+    expect(animateSpy.mock.calls[0]?.[1]).toMatchObject({ duration: 160, easing: 'ease-out' });
+
+    // Finish closing -> zero settling attribute on open handle and zero leftover styles/plates.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 320, timeStamp: 1180 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 889 - 320, timeStamp: 1200 }));
+      flushFrames(90, 16, 1216);
+    });
+    expect(root.dataset.state).toBe('closed');
+    expect(openHandle.hasAttribute('data-live-handle-settling')).toBe(false);
+    expect(handleLayer.children).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    vi.useRealTimers();
   });
 
   it('supports direct controller mount/unmount cleanly without leaking window listeners', () => {

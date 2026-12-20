@@ -92,7 +92,7 @@ describe('boardFeedApi', () => {
     mockApiFetch.mockReset();
   });
 
-  it('normalizes valid bots and sessions including blocked boolean and drops malformed entries', async () => {
+  it('normalizes valid bots and sessions including blocked boolean and asks_open count (default 0) and drops malformed entries', async () => {
     mockApiFetch.mockResolvedValueOnce(
       jsonResponse({
         enabled: true,
@@ -113,6 +113,27 @@ describe('boardFeedApi', () => {
             line: '流程跑通',
             waits_on: null,
             blocked: true,
+            asks_open: 2,
+          },
+          {
+            session_id: 'ses_2',
+            title: '搜索改造',
+            lane_bot_handle: 'pm',
+            state: 'go',
+            state_source: 'system',
+            state_at: '2026-12-20T10:05:00Z',
+            line: null,
+            waits_on: null,
+            blocked: false,
+            // asks_open omitted -> tolerantly normalized to 0 (pre-E4 wire compatibility).
+          },
+          {
+            session_id: 'ses_3',
+            title: '巡检',
+            lane_bot_handle: 'cso',
+            state: 'done',
+            state_at: '2026-12-20T10:06:00Z',
+            asks_open: -3,
           },
           {
             session_id: 'ses_bad_state',
@@ -142,6 +163,33 @@ describe('boardFeedApi', () => {
         line: '流程跑通',
         waits_on: null,
         blocked: true,
+        asks_open: 2,
+      },
+      {
+        session_id: 'ses_2',
+        title: '搜索改造',
+        lane_bot_handle: 'pm',
+        dispatched_by_title: null,
+        state: 'go',
+        state_source: 'system',
+        state_at: '2026-12-20T10:05:00Z',
+        line: null,
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
+      },
+      {
+        session_id: 'ses_3',
+        title: '巡检',
+        lane_bot_handle: 'cso',
+        dispatched_by_title: null,
+        state: 'done',
+        state_source: 'system',
+        state_at: '2026-12-20T10:06:00Z',
+        line: null,
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
       },
     ]);
   });
