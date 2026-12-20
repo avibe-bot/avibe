@@ -14,13 +14,14 @@ from typing import Iterator, Sequence
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, select, union_all
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection, Engine
 
 from config.v2_config import V2Config
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from core.vibe_agents import MAIN_BOT_HANDLE
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
-from storage.models import mail_letters as letters, state_meta
+from storage.models import mail_letters as letters, runtime_records, state_meta
 
 MAX_BODY_BYTES = 32 * 1024
 MAX_SUBJECT_CHARS = 200
@@ -162,6 +163,30 @@ def _unread_count(conn: Connection, bot: str) -> int:
     ))
 
 
+NOTICE_WAITING = "mail_notice_waiting"
+NOTICE_DELIVERED = "mail_notice_delivered"
+
+
+def _notice_id(bot: str) -> str:
+    return f"mail_notice:{bot}"
+
+
+def _arm_notice(conn: Connection, bot: str, date: str, *, empty_before: bool) -> None:
+    # An arrival cannot re-arm a delivered notice until a read clears the
+    # marker, or a purge has emptied the mailbox. Never store letter data here.
+    stmt = insert(runtime_records).values(
+        id=_notice_id(bot), record_type=NOTICE_WAITING, record_key=bot,
+        payload_json="{}", created_at=date, updated_at=date,
+    )
+    if empty_before:
+        stmt = stmt.on_conflict_do_update(index_elements=["id"], set_={
+            "record_type": NOTICE_WAITING, "payload_json": "{}", "updated_at": date,
+        })
+    else:
+        stmt = stmt.on_conflict_do_nothing(index_elements=["id"])
+    conn.execute(stmt)
+
+
 def _check_rates(conn: Connection, sender: str, recipient: str, now: datetime) -> None:
     # At capacity the Nth newest letter determines when that slot opens. Wait
     # for the last binding window, not merely the first failed check.
@@ -234,7 +259,8 @@ class MailStore:
             if hops > MAX_HOPS:
                 raise MailError("hop_limit")
             _check_rates(conn, sender, target.bot, now)
-            if _unread_count(conn, target.bot) >= MAX_UNREAD:
+            unread = _unread_count(conn, target.bot)
+            if unread >= MAX_UNREAD:
                 raise MailError("mailbox_full")
 
             uid = _ulid(now)
@@ -246,6 +272,7 @@ class MailStore:
                 subject=subject, date=now.isoformat(), created_at=now.isoformat(), size_bytes=size,
             )
             conn.execute(letters.insert().values(**asdict(envelope), body=body))
+            _arm_notice(conn, target.bot, envelope.date, empty_before=not unread)
             return envelope
 
     def unread_count(self, bot: str) -> int:
@@ -274,7 +301,15 @@ class MailStore:
             if not rows:
                 return []
             mark = dict(read_at=_now().isoformat(), read_by_session=session_id)
-            conn.execute(letters.update().where(letters.c.id.in_(rows.keys())).values(**mark))
+            changed = conn.execute(letters.update().where(
+                letters.c.id.in_(rows.keys()), letters.c.read_at.is_(None),
+            ).values(**mark))
+            if changed.rowcount:
+                conn.execute(runtime_records.delete().where(runtime_records.c.id == _notice_id(bot)))
+            # Rereads refresh the hop floor but cannot cancel unrelated new mail.
+            rereads = [key for key, row in rows.items() if row["read_at"] is not None]
+            if rereads:
+                conn.execute(letters.update().where(letters.c.id.in_(rereads)).values(**mark))
             return [Letter(**(rows[key] | mark)) for key in (ids if ids is not None else rows)]
 
     def list_for(

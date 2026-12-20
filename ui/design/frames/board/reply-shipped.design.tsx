@@ -72,8 +72,9 @@ function makeFixtures(opts: {
   lang?: 'zh' | 'en';
   draft?: string;
   withFile?: boolean;
+  closed?: boolean;
 }): WorkbenchFixtures {
-  const { subject, lang = 'zh', draft = '', withFile = false } = opts;
+  const { subject, lang = 'zh', draft = '', withFile = false, closed = false } = opts;
   const botTarget = lang === 'en' ? pmEn : pmZh;
   const bots = lang === 'en' ? botsEn : botsZh;
   const transcript = lang === 'en' ? transcriptEn : transcriptZh;
@@ -139,7 +140,7 @@ function makeFixtures(opts: {
         draft: { text: draft, updated_at: null },
       },
       [`/api/sessions/${id}/browser-handovers`]: { handovers: [] },
-      '/api/inbox/envelopes': { enabled: true, rows: [row], truncated: false },
+      '/api/inbox/envelopes': { enabled: true, rows: closed ? [] : [row], truncated: false },
     },
     {
       bots,
@@ -234,6 +235,27 @@ const designFrames: FrameSpec[] = frames([
     name: 'desktop-files-en',
     title: '找你回复芯片 · 桌面 · 英文带附件',
     fixtures: makeFixtures({ subject: SUBJECT_EN, lang: 'en', draft: 'Include the first four.', withFile: true }),
+    render: renderDesktop,
+  },
+  {
+    ...D,
+    name: 'desktop-closed',
+    title: '找你回复芯片 · 桌面 · 期间这件事已结束：原地替换为灰字提示、无 ×，停留 5 秒或发出后离开',
+    fixtures: makeFixtures({ subject: SUBJECT_ZH, draft: '写前四项，第五项并进第二项；六、七不写。', closed: true }),
+    render: renderDesktop,
+  },
+  {
+    ...P,
+    name: 'phone-closed',
+    title: '找你回复芯片 · 手机 · 期间这件事已结束：原地替换为灰字提示、无 ×',
+    fixtures: makeFixtures({ subject: SUBJECT_ZH, draft: '写前四项。', closed: true }),
+    render: renderPhone,
+  },
+  {
+    ...D,
+    name: 'desktop-closed-en',
+    title: '找你回复芯片 · 桌面 · 英文 · 期间这件事已结束',
+    fixtures: makeFixtures({ subject: SUBJECT_EN, lang: 'en', draft: 'Include the first four.', closed: true }),
     render: renderDesktop,
   },
 ]);

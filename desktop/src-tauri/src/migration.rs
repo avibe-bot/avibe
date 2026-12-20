@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use avibe_runtime_host::migration::{
-    current_avibe_home, inspect_offer_status, recover_pending_journal, run_takeover, HostTakeoverOps,
-    JournalRecoveryOutcome, MigrationStore, TakeoverOfferStatus, TakeoverOutcome, TakeoverProgressStep, TakeoverStep,
-    TakeoverTimeouts,
+    current_avibe_home, inspect_offer_status, is_takeover_supported_platform, recover_pending_journal, run_takeover,
+    HostTakeoverOps, JournalRecoveryOutcome, MigrationStore, TakeoverOfferStatus, TakeoverOutcome,
+    TakeoverProgressStep, TakeoverStep, TakeoverTimeouts,
 };
 use avibe_runtime_host::{BootstrapTrigger, LoopbackOrigin};
 use tauri::{AppHandle, Manager, Webview};
@@ -94,6 +94,9 @@ impl MigrationController {
 /// `#5882` external fence was armed so initial startup must use
 /// [`BootstrapTrigger::Recovery`] instead of `Launch`.
 pub(crate) async fn recover_pending_journals_on_startup(app: &AppHandle) -> bool {
+    if !is_takeover_supported_platform() {
+        return false;
+    }
     let (store, host, diagnostics) = {
         let Some(controller) = app.try_state::<MigrationController>() else {
             return false;
@@ -172,6 +175,17 @@ fn dispatch_progress(app: &AppHandle, step: TakeoverProgressStep) {
 #[tauri::command]
 pub(crate) async fn desktop_migration_status(window: Webview, app: AppHandle) -> Result<TakeoverOfferStatus, String> {
     ensure_workbench(&window)?;
+    if !is_takeover_supported_platform() {
+        return Ok(TakeoverOfferStatus {
+            eligible: false,
+            should_prompt: false,
+            in_progress: false,
+            app_version: None,
+            runtime_version: None,
+            refusal_code: Some("unsupported_platform".to_owned()),
+            last_outcome: None,
+        });
+    }
     let (host, store, external, in_progress, last_outcome, origin_ok) = {
         let shell = app.state::<Shell>();
         let controller = app.state::<MigrationController>();
@@ -239,6 +253,9 @@ pub(crate) fn desktop_migration_dismiss(window: Webview, app: AppHandle) -> Resu
 #[tauri::command]
 pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> Result<TakeoverOutcome, String> {
     ensure_workbench(&window)?;
+    if !is_takeover_supported_platform() {
+        return Ok(TakeoverOutcome::RefusedUnsupportedPlatform);
+    }
     let (host, store, diagnostics, activity, in_progress, finished, origin, bound_home) = {
         let shell = app.state::<Shell>();
         let controller = app.state::<MigrationController>();
@@ -311,14 +328,18 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
     app.state::<MigrationController>().set_last_outcome(outcome.clone());
 
     match (&outcome, ready_status) {
-        (TakeoverOutcome::Succeeded { .. }, Some(ready)) => {
-            // Re-enter normal Workbench monitoring on the newly owned built-in Runtime.
+        (TakeoverOutcome::Succeeded { .. }, Some(ready))
+        | (TakeoverOutcome::FailedRestoreIncomplete { .. }, Some(ready)) => {
+            // Re-enter normal Workbench monitoring on the healthy built-in Runtime
+            // (including N1: when rollback preserved the healthy bundled Runtime
+            // because restoring the original launcher failed, leaving the fence off).
             open_workbench(&app, &ready, activity);
         }
         // Pre-check refusals or pre-stop failures left the original adoption
         // untouched: resume monitoring the existing external service directly.
         (
-            TakeoverOutcome::RefusedBundledUnavailable
+            TakeoverOutcome::RefusedUnsupportedPlatform
+            | TakeoverOutcome::RefusedBundledUnavailable
             | TakeoverOutcome::RefusedTargetChanged
             | TakeoverOutcome::RefusedPendingRecovery
             | TakeoverOutcome::RefusedNewerRuntime { .. }

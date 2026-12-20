@@ -40,6 +40,7 @@ pub mod receipt;
 pub mod selection;
 pub mod show_entry;
 pub mod status;
+pub mod trampoline;
 pub mod window_frame;
 
 use std::sync::Arc;
@@ -70,6 +71,10 @@ pub use private_runtime::{
     prepare_installed_runtime, PrivateRuntimeBundle, PrivateRuntimeError, RuntimeBundleManifest,
 };
 pub use status::{BootstrapNotice, BootstrapNoticeCode, BootstrapPhase, BootstrapStatus};
+pub use trampoline::{
+    is_desktop_trampoline, CurrentRuntimePointer, CURRENT_RUNTIME_POINTER_FILE_NAME, LAUNCHER_BACKUPS_DIR_NAME,
+    TRAMPOLINE_MARKER,
+};
 
 /// The host the shipped desktop shell uses: real HTTP probing, the installed
 /// `vibe` executable, and settings from the process environment.

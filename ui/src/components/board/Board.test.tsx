@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import * as React from 'react';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxPage } from '@/components/workbench/InboxPage';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { MotionPreferenceContext } from '@/lib/motion';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
 import i18n from '@/i18n';
 import {
@@ -123,7 +124,12 @@ function makeAsk(
 
 function RouteProbe() {
   const loc = useLocation();
-  return <div data-testid="route-probe">{`${loc.pathname}${loc.search}`}</div>;
+  return (
+    <>
+      <div data-testid="route-probe">{`${loc.pathname}${loc.search}`}</div>
+      <div data-testid="route-state">{JSON.stringify(loc.state ?? null)}</div>
+    </>
+  );
 }
 
 const emptyInboxState: InboxState = {
@@ -1175,6 +1181,380 @@ describe('LivePage dual-layout mount & toggle', () => {
     // Second Back leaves Inbox cleanly to `/` (no duplicate Inbox entry left behind).
     fireEvent.click(screen.getByTestId('go-back'));
     await waitFor(() => expect(screen.getByTestId('home-screen')).toBeTruthy());
+  });
+
+  it('arms boardReply location state when opening an ask row directly from Glance in LiveBoardMount (and from popover/phone sheet)', async () => {
+    const replyAsk = makeAsk('ask_1', 'pm', {
+      session_id: 'ses_signing',
+      when: 'blocked',
+      subject: '下周回归基线要补哪些平台？',
+      revision: 'rev_ask_1',
+    });
+    const readAsk = makeAsk('ask_read', 'pm', {
+      session_id: 'ses_signing',
+      expects: 'read',
+      subject: '顺便看一眼',
+      revision: 'rev_read_1',
+    });
+
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [
+            makeSession('ses_signing', 'pm', 'wait', {
+              title: '安装包签名',
+              blocked: true,
+              asks_open: 1,
+            }),
+          ],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [replyAsk, readAsk], truncated: false });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    function InboxHarness() {
+      const [open, setOpen] = React.useState(false);
+      return <LiveBoardMount open={open} onOpenChange={setOpen} />;
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route path="/inbox" element={<InboxHarness />} />
+            <Route path="/chat/:sessionId" element={<RouteProbe />} />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const askButton = await screen.findByRole('button', { name: /下周回归基线要补哪些平台/ });
+    fireEvent.click(askButton);
+
+    await waitFor(() =>
+      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_signing?msg=ask_1'),
+    );
+    expect(JSON.parse(screen.getByTestId('route-state').textContent ?? 'null')).toEqual({
+      boardReply: {
+        sessionId: 'ses_signing',
+        messageId: 'ask_1',
+        subject: '下周回归基线要补哪些平台？',
+        revision: 'rev_ask_1',
+      },
+    });
+
+    // Phone sheet path also arms the identical boardReply state, while expects=read does not.
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route
+              path="/inbox"
+              element={<LiveBoardMount open phone onOpenChange={() => {}} />}
+            />
+            <Route path="/chat/:sessionId" element={<RouteProbe />} />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const sheetTrigger = await screen.findByRole('button', { name: /1 件找你/ });
+    fireEvent.click(sheetTrigger);
+    const sheetAskRow = await screen.findByRole('button', { name: /下周回归基线要补哪些平台/ });
+    fireEvent.click(sheetAskRow);
+
+    await waitFor(() =>
+      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_signing?msg=ask_1'),
+    );
+    expect(JSON.parse(screen.getByTestId('route-state').textContent ?? 'null')).toEqual({
+      boardReply: {
+        sessionId: 'ses_signing',
+        messageId: 'ask_1',
+        subject: '下周回归基线要补哪些平台？',
+        revision: 'rev_ask_1',
+      },
+    });
+
+    // Opening an expects=read row from the asks sheet does NOT arm boardReply.
+    cleanup();
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route
+              path="/inbox"
+              element={<LiveBoardMount open phone onOpenChange={() => {}} />}
+            />
+            <Route path="/chat/:sessionId" element={<RouteProbe />} />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const sheetTriggerForRead = await screen.findByRole('button', { name: /1 件找你/ });
+    fireEvent.click(sheetTriggerForRead);
+    const readRowBtn = await screen.findByRole('button', { name: /顺便看一眼/ });
+    fireEvent.click(readRowBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_signing?msg=ask_read'),
+    );
+    expect(JSON.parse(screen.getByTestId('route-state').textContent ?? 'null')).toBeNull();
+  });
+
+  it('refreshes the board feed immediately after a local dismiss or undo from the asks list without waiting for SSE', async () => {
+    let dismissed = false;
+    let boardFetchCount = 0;
+    const askRow = makeAsk('ask_audit', 'pm', {
+      session_id: 'ses_audit',
+      when: 'blocked',
+      subject: '审计收尾确认',
+      revision: 'rev_audit',
+    });
+
+    mockApiFetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === '/api/board') {
+        boardFetchCount += 1;
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [
+            makeSession('ses_audit', 'pm', dismissed ? 'done' : 'wait', {
+              title: '审计',
+              blocked: !dismissed,
+              asks_open: dismissed ? 0 : 1,
+            }),
+          ],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({
+          enabled: true,
+          rows: dismissed ? [] : [askRow],
+          truncated: false,
+        });
+      }
+      if (url === '/api/inbox/envelopes/ask_audit/dismiss' && init?.method === 'POST') {
+        dismissed = true;
+        return jsonResponse({ ok: true });
+      }
+      if (url === '/api/inbox/envelopes/ask_audit/reopen' && init?.method === 'POST') {
+        dismissed = false;
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    function InboxHarness() {
+      const [open, setOpen] = React.useState(true);
+      return <LiveBoardMount open={open} onOpenChange={setOpen} phone={false} />;
+    }
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route path="/inbox" element={<InboxHarness />} />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() =>
+      expect(
+        container.querySelector('[data-live-column="wait"] [data-live-card="ses_audit"]'),
+      ).toBeTruthy(),
+    );
+    const fetchesBeforeDismiss = boardFetchCount;
+
+    // Open the Bot's asks popover and dismiss the ask locally.
+    fireEvent.click(screen.getByRole('button', { name: /1 件找你/ }));
+    const clearBtn = await screen.findByRole('button', { name: /清掉/ });
+    fireEvent.click(clearBtn);
+
+    // Without any SSE event, the board feed refreshes immediately and moves `ses_audit` to `done`.
+    await waitFor(() => expect(boardFetchCount).toBeGreaterThan(fetchesBeforeDismiss));
+    await waitFor(() =>
+      expect(
+        container.querySelector('[data-live-column="done"] [data-live-card="ses_audit"]'),
+      ).toBeTruthy(),
+    );
+
+    // Undo reopens the ask and refreshes the board feed back to `wait` immediately.
+    const fetchesBeforeUndo = boardFetchCount;
+    const undoBtn = await screen.findByRole('button', { name: '撤销' });
+    fireEvent.click(undoBtn);
+    await waitFor(() => expect(boardFetchCount).toBeGreaterThan(fetchesBeforeUndo));
+    await waitFor(() =>
+      expect(
+        container.querySelector('[data-live-column="wait"] [data-live-card="ses_audit"]'),
+      ).toBeTruthy(),
+    );
+  });
+
+  it('lands closed immediately with zero plates (no closing morph flight) when Back interrupts a card-to-chat navigation', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [makeSession('ses_search', 'pm', 'go', { title: '搜索改造', line: '在做' })],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    // Keep the lazy Chat route suspended to simulate real React.lazy + startTransition
+    // where InboxPage stays mounted while ChatPage loads and Back lands directly on /inbox.
+    let resolveChat!: (mod: { default: React.ComponentType }) => void;
+    const LazyChat = React.lazy(
+      () =>
+        new Promise<{ default: React.ComponentType }>((resolve) => {
+          resolveChat = resolve;
+        }),
+    );
+
+    function InboxHarness() {
+      const [open, setOpen] = React.useState(false);
+      const navigate = useNavigate();
+      return (
+        <>
+          <button
+            type="button"
+            data-testid="go-back-transition"
+            onClick={() => {
+              React.startTransition(() => {
+                navigate(-1);
+              });
+            }}
+          >
+            Back
+          </button>
+          <LiveBoardMount open={open} onOpenChange={setOpen} phone={false} />
+        </>
+      );
+    }
+
+    const rectSpy = vi
+      .spyOn(Element.prototype, 'getBoundingClientRect')
+      .mockReturnValue({
+        x: 16,
+        y: 120,
+        left: 16,
+        top: 120,
+        right: 912,
+        bottom: 520,
+        width: 896,
+        height: 400,
+        toJSON: () => ({}),
+      } as DOMRect);
+
+    try {
+      const { container } = render(
+        <MotionPreferenceContext.Provider value={false}>
+          <MemoryRouter initialEntries={['/inbox']}>
+            <InstanceAuthorizationContext.Provider
+              value={{
+                remote: false,
+                instanceKind: null,
+                instanceRole: 'owner',
+                capabilities: OWNER_INSTANCE_CAPABILITIES,
+                sessionWhiteboard: true,
+              }}
+            >
+              <React.Suspense fallback={null}>
+                <Routes>
+                  <Route path="/inbox" element={<InboxHarness />} />
+                  <Route path="/chat/:sessionId" element={<LazyChat />} />
+                </Routes>
+              </React.Suspense>
+            </InstanceAuthorizationContext.Provider>
+          </MemoryRouter>
+        </MotionPreferenceContext.Provider>,
+      );
+
+      const expandBtn = await screen.findByRole('button', { name: '展开' });
+      const livePage = container.querySelector<HTMLElement>('[data-live-page]')!;
+
+      // Open the board (with motion enabled) and let it settle at open.
+      fireEvent.click(expandBtn);
+      await waitFor(() => expect(livePage.getAttribute('data-state')).toBe('open'), {
+        timeout: 4000,
+      });
+
+      // Click a card -> starts lazy navigation to /chat/ses_search (suspended inside startTransition).
+      const card = container.querySelector<HTMLElement>('[data-live-card="ses_search"]')!;
+      act(() => {
+        React.startTransition(() => {
+          fireEvent.click(card);
+        });
+      });
+
+      // Record every data-state and plate count transition once Back is pressed.
+      const seenStates: string[] = [];
+      let maxPlatesAfterBack = 0;
+      const platesEl = container.querySelector<HTMLElement>('[data-live-plates]')!;
+      const recordNow = () => {
+        const st = livePage.getAttribute('data-state');
+        if (st && seenStates[seenStates.length - 1] !== st) seenStates.push(st);
+        maxPlatesAfterBack = Math.max(maxPlatesAfterBack, platesEl.children.length);
+      };
+      const observer = new MutationObserver(recordNow);
+      observer.observe(livePage, { attributes: true, attributeFilter: ['data-state'] });
+      observer.observe(platesEl, { childList: true });
+
+      // Press Back while InboxPage is still mounted -> MUST snap closed at once (0 plates, never `morph`).
+      fireEvent.click(screen.getByTestId('go-back-transition'));
+      recordNow();
+
+      await waitFor(() => expect(livePage.getAttribute('data-state')).toBe('closed'));
+      observer.disconnect();
+      expect(seenStates).not.toContain('morph');
+      expect(maxPlatesAfterBack).toBe(0);
+    } finally {
+      resolveChat?.({ default: () => <div /> });
+      rectSpy.mockRestore();
+    }
   });
 });
 

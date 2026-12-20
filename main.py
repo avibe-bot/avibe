@@ -341,7 +341,9 @@ def main():
         from vibe.system_secrets import controller_config
 
         controller_started_at = time.monotonic()
-        controller = Controller(controller_config(config))
+        app_config = controller_config(config)
+        logger.info("Startup phase=controller_config duration_ms=%d", round((time.monotonic() - controller_started_at) * 1000))
+        controller = Controller(app_config)
         controller.device_storage = getattr(prepare, 'device_storage', None)
         controller.device_staged_generation = getattr(prepare, 'device_staged_generation', None)
         controller._startup_started_at = process_started_at

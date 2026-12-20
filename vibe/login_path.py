@@ -270,9 +270,14 @@ def runtime_environment(env: Mapping[str, str] | None = None) -> dict[str, str]:
     resolved its ``PATH`` when it started it, and a restart carries that.
     """
 
+    from vibe.desktop_runtime import DESKTOP_SHELL_ENV
     from vibe.upgrade import is_desktop_managed_runtime
 
     result = dict(os.environ if env is None else env)
+    # AVIBE_DESKTOP_SHELL authorizes only direct host lifecycle verbs (such as
+    # `vibe desktop stop-home`), never long-lived service/UI daemons or the
+    # Agents they spawn.
+    result.pop(DESKTOP_SHELL_ENV, None)
     if os.name == "nt" or is_desktop_managed_runtime(result):
         return result
     inherited = result.get("PATH", "")

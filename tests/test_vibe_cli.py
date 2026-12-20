@@ -1375,7 +1375,7 @@ def test_cmd_stop_fails_when_live_service_survives(monkeypatch, capsys):
 def test_cmd_stop_fails_when_lock_owner_survives_without_pidfile(monkeypatch, capsys):
     status = []
 
-    monkeypatch.setattr(vibe.runtime, "resolve_service_owner_pid", lambda include_starting=False: 1234)
+    monkeypatch.setattr(vibe.runtime, "resolve_service_owner_pid", lambda include_starting=False: fake_pid())
     monkeypatch.setattr(vibe.runtime, "ui_pid_file_points_to_running_ui", lambda: False)
     monkeypatch.setattr(runtime, "stop_service", lambda **kwargs: False)
     monkeypatch.setattr(runtime, "stop_ui", lambda **kwargs: False)

@@ -469,6 +469,20 @@ def test_a_declaration_accepts_exactly_the_body_it_pins(monkeypatch, pinned, rep
     assert bool(guard.edited_released_bodies("v0.0.0")) is reported
 
 
+def test_scoped_pin_cannot_be_reused_against_another_release(monkeypatch):
+    edited = dict(SHIPPED_GRAPH) | {"20260102_0002_linear.py": DECLARED_EDIT}
+    _declare(monkeypatch, guard.DeclaredBodyEdit(
+        revision="20260102_0002", body=guard.body_fingerprint(DECLARED_EDIT), reason="bounded", baseline="v0.0.0",
+    ))
+    _graphs(monkeypatch, SHIPPED_GRAPH, edited)
+    assert not guard.edited_released_bodies("v0.0.0")
+    assert guard.edited_released_bodies("v0.0.1")
+    _graphs(monkeypatch, SHIPPED_GRAPH, SHIPPED_GRAPH)
+    assert guard.spent_body_edit_declarations("v0.0.0")
+    _graphs(monkeypatch, edited, edited)
+    assert not guard.spent_body_edit_declarations("v0.0.1")
+
+
 def test_a_declaration_that_describes_no_edit_is_reported_as_spent(monkeypatch):
     """The property that keeps the list from becoming the allowlist this module refuses.
 
@@ -770,8 +784,76 @@ def test_new_branches_cannot_avoid_the_bridge(monkeypatch):
     assert any("does not descend" in item for item in guard.migration_compatibility_problems())
 
 
+@pytest.mark.parametrize("body", [
+    'op.create_index("ix", "message_search_documents", ["id"])',
+    'op.create_index("ix", "payload_blobs", ["sha256"])',
+    'op.create_index("ix", "message_search_fts", ["content_text"])',
+    'op.create_index("ix", "message_search_fts_data", ["id"])',
+    'op.create_index("ix", "messages_fts_idx", ["segid"])',
+    'op.create_index("ix", "messages", ["id"])',
+    'op.create_index(index_name="ix", table_name="AGENT_EVENTS", columns=["id"])',
+    'op.add_column("agent_runs", sa.Column("v", sa.Text(), index=True))',
+    'op.add_column("messages", sa.Column("v", sa.Text(), sa.CheckConstraint("v IS NULL")))',
+    'op.batch_alter_table("message_deliveries", recreate="always")',
+    'op.drop_table("messages_fts_data")',
+    'op.rename_table("messages", "old_messages")',
+    'sa.Index("ix", sa.table("messages", sa.column("id")).c.id).create(op.get_bind())',
+    'op.execute(\'CREATE UNIQUE INDEX IF NOT EXISTS ix ON "Messages"(id)\')',
+    'op.execute(sa.text("CREATE /* comment */ INDEX ix ON [agent_runs](id)"))',
+    'op.get_bind().exec_driver_sql("REINDEX")',
+    'connection.execute("UPDATE agent_events SET v = 1")',
+    'op.execute("DELETE FROM main.messages_fts_content")',
+    'op.execute("INSERT INTO message_deliveries SELECT * FROM old")',
+    'op.execute("VACUUM main")',
+    'op.execute("ALTER TABLE [messages] RENAME TO old")',
+    'op.execute("DROP TABLE IF EXISTS `AGENT_EVENTS`")',
+    'op.execute(f"UPDATE {target} SET id=1")',
+    'op.create_index("ix", computed_name(), ["id"])',
+    'helper()',
+])
+def test_collect_rejects_unbounded_startup_even_with_breaking_epoch(monkeypatch, body):
+    source = 'import sqlalchemy as sa\nMIGRATION_SAFETY = "copy"\n' + _new_compatibility_revision(
+        "breaking", body, "COMPATIBILITY_EPOCH = 2",
+    )
+    _compatibility_graph(monkeypatch, source)
+    monkeypatch.setattr(guard, "fresh_install_tables", lambda: guard.HEAD_TABLES)
+    monkeypatch.setattr(guard, "releases_with_state_but_no_graph", lambda: [])
+    _, problems, _ = guard.collect_problems(include_upgrade=False)
+    assert len(problems) == 1 and "20990101_9999 fails heavy-table startup" in problems[0], problems
+    _compatibility_graph(monkeypatch, source, released=True)
+    assert guard.startup_migration_problems() == []
+
+
+@pytest.mark.parametrize("last_known", [guard.BRIDGE_REVISION, "20261125_0100", "20261201_0107"])
+def test_shallow_history_only_grandfathers_exact_shipped_bodies(monkeypatch, last_known):
+    # Unit shards fetch only selected old tags, unlike the full-history gate.
+    current = guard.working_tree_sources()
+    graph = guard.revision_graph(current)
+    shipped = {name: current[name] for rev, (name, _) in graph.items() if rev <= last_known}
+    _graphs(monkeypatch, shipped, current)
+    monkeypatch.setattr(guard, "latest_released_tag", lambda: "shallow")
+    assert guard.startup_migration_problems() == []
+
+    name, _ = graph["20261209_0108"]
+    current["new.py"] = current[name].replace("20261209_0108", "20990101_9999")
+    current[name] += "\n# edited after release\n"
+    problems = guard.startup_migration_problems()
+    assert [problem.split()[0] for problem in problems] == ["20261209_0108", "20990101_9999"]
+
+
+def test_startup_guard_permits_envelope_and_turn_successors(monkeypatch):
+    sources = guard.working_tree_sources()
+    shipped = {name: body for name, body in sources.items() if not name.startswith(("20261220_0130_", "20261221_0131_"))}
+    assert len(shipped) == len(sources) - 2
+    _graphs(monkeypatch, shipped, sources)
+    monkeypatch.setattr(guard, "latest_released_tag", lambda: "gh-v3.2.15rc7")
+    assert guard.startup_migration_problems() == []
+    assert guard.migration_compatibility_problems() == []
+
+
 @requires_release_history
 def test_real_graph_has_only_proven_compatibility_declarations():
+    assert guard.startup_migration_problems() == []
     assert guard.migration_compatibility_problems() == []
 
 
@@ -1731,6 +1813,51 @@ def test_no_released_revision_has_been_rechained():
 
 
 @requires_release_history
+def test_rc7_indexes_survive_real_successors_and_released_openers(tmp_path):
+    from alembic import command
+    from storage import importer, migrations
+
+    if not {"gh-v3.2.15rc6", "gh-v3.2.15rc7"} <= set(RELEASE_HISTORY):
+        pytest.skip("requires rc6 and rc7 tags")
+    rc7 = tmp_path / "rc7"
+    rc6 = tmp_path / "rc6"
+    guard._released_tree("gh-v3.2.15rc7", rc7)
+    guard._released_tree("gh-v3.2.15rc6", rc6)
+    path = tmp_path / "state/vibe.sqlite"
+
+    def optional_indexes():
+        with closing(sqlite3.connect(path)) as db:
+            return {name: (sql, page) for name, sql, page in db.execute(
+                "SELECT name, sql, rootpage FROM sqlite_master WHERE tbl_name='messages' "
+                "AND type='index' AND name GLOB '*_open'"
+            )}
+
+    guard._released_writer(rc7, tmp_path, "initialize")
+    assert guard.stamped_revision(path) == "20261220_0129"
+    original = optional_indexes()
+    assert original.keys() == {
+        "ix_messages_unread_scope_open", "ix_messages_unread_session_open", "ix_messages_mark_read_open",
+    }
+    cfg = migrations.alembic_config(path)
+    command.downgrade(cfg, "20261220_0128")
+    assert optional_indexes() == original
+    command.upgrade(cfg, "20261220_0129")
+    for target in ("20261220_0130", "20261221_0131"):
+        assert migrations.run_migrations(path, revision=target).backup_omitted
+        assert guard.stamped_revision(path) == target
+        assert optional_indexes() == original
+    importer.ensure_sqlite_state(db_path=path, state_dir=path.parent)
+    assert migrations.background_tables_ready(path)
+    with closing(sqlite3.connect(path)) as db:
+        assert migrations._compatible_schema_problem(db) is None
+    stamp = guard.stamped_revision(path)
+    for tree in (rc6, rc7):
+        guard._released_writer(tree, tmp_path, "initialize")
+        assert guard.stamped_revision(path) == stamp
+        assert optional_indexes() == original
+
+
+@requires_release_history
 def test_supported_releases_reach_head_over_populated_databases(capsys):
     """Each tag inside the support window must reach current head with its own populated database."""
     with capsys.disabled():  # Publish the support window and per-tag evidence in the CI job log.
@@ -1745,7 +1872,8 @@ def test_post_cut_openers_on_installed_graph(tmp_path):
 
 def test_collect_problems_reports_failed_post_cut_probe(monkeypatch):
     for name in ('releases_with_state_but_no_graph', 'rechained_revisions', 'edited_released_bodies',
-                 'spent_body_edit_declarations', 'migration_safety_problems', 'migration_compatibility_problems'):
+                 'spent_body_edit_declarations', 'startup_migration_problems',
+                 'migration_safety_problems', 'migration_compatibility_problems'):
         monkeypatch.setattr(guard, name, lambda *args: [])
     monkeypatch.setattr(guard, 'fresh_install_tables', lambda: guard.HEAD_TABLES)
     monkeypatch.setattr(guard, 'new_slot_collisions', lambda baseline: {})

@@ -17,6 +17,7 @@ _INTENT_BY_PRIORITY: dict[DeliveryPriority, DeliveryIntent] = {
 _INTENT_BY_TRIGGER: dict[str, DeliveryIntent] = {
     "im": "steer",
     "scheduled": "queue",
+    "mail": "queue",
     "task_run": "queue",
     "watch": "steer",
     "hook": "steer",

@@ -152,6 +152,7 @@ class MigrationPreflight:
     move_after_parent: bool = False
     committed_cut_hop: tuple[str, str] | None = None
     direct_backup_edge: DirectBackupEdge | None = None
+    background_ready: bool = False
 
 
 PRE_CUT_HEAD_TABLES = INITIAL_TABLES | {
@@ -923,7 +924,7 @@ def _configure_fresh_empty_database(
 
 def preflight_database(
     db_path: Path, *, cfg: Config | None = None, revision: str = "head", read_only: bool = False,
-    application_open: bool = True,
+    application_open: bool = True, _background_open: bool = False,
 ) -> MigrationPreflight:
     """Refuse incompatible state before backup, repair, import or index rebuild.
 
@@ -933,8 +934,10 @@ def preflight_database(
     A non-application inspection of the capped parent need not use head models;
     this exception is read-only and never applies to an unknown or installed head.
     """
+    global _last_background_admission
     from storage.device_migration_target import device_boundary, target
 
+    background_key = None
     cfg = cfg or alembic_config(db_path)
     binding = _migration_binding(db_path, cfg)
     db_path = binding.path if binding is not None else resolve_sqlite_path(db_path)
@@ -987,6 +990,26 @@ def preflight_database(
                 else:
                     effective_revision, move_after_parent = cut.down_revision, True
             target_revisions = {item.revision for item in script.get_revisions(effective_revision)}
+            if (
+                _background_open and read_only and application_open and revision == 'head'
+                and binding is not None and epoch is not None and cut is not None
+                and current_revisions == installed_heads == target_revisions and len(installed_heads) == 1
+            ):
+                # Only the ordinary epoch-owned head. Re-evaluate the binding,
+                # graph, device target and stamps even on a hit. A schema cookie
+                # alone can repeat after a restore; compare the actual DDL too.
+                background_key = (
+                    os.getpid(), binding.original, binding.path, binding.identity, script,
+                    cut.revision, epoch, effective_revision, frozenset(current_revisions),
+                    conn.execute('PRAGMA schema_version').fetchone(),
+                    tuple(conn.execute('SELECT type, name, tbl_name, sql FROM sqlite_schema')),
+                )
+                binding.check()
+                if background_key == _last_background_admission:
+                    return MigrationPreflight(
+                        effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
+                        compatibility_epoch=epoch, background_ready=True,
+                    )
             if cut is not None and epoch is not None and current_revisions != target_revisions:
                 from storage.device_migration_target import cut_epoch
                 if epoch >= cut_epoch(cut):
@@ -1078,6 +1101,13 @@ def preflight_database(
                 ).fetchone()
                 backup_omitted = _epoch3_omission_recorded(receipt[0] if receipt else None)
                 imports_complete = completed_sqlite_imports(conn)
+            if background_key is not None and _head_schema_ready(conn, tables, background_only=True):
+                binding.check()
+                _last_background_admission = background_key
+                return MigrationPreflight(
+                    effective_revision=effective_revision, stored_revisions=frozenset(current_revisions),
+                    compatibility_epoch=epoch, background_ready=True,
+                )
     except (CommandError, RevisionError, CompatibilityEpochError) as exc:
         from vibe import __version__
 
@@ -1176,6 +1206,23 @@ def _compatible_schema_problem(conn: sqlite3.Connection, *, script: ScriptDirect
         ).fetchone():
             return f"compatible schema is missing required index {index}"
     return None
+
+
+# One immutable positive observation, never a connection or a writer capability.
+# Concurrent misses may duplicate work; no caller trusts an unmatched observation.
+_last_background_admission: tuple | None = None
+
+
+def background_store_current(db_path: Path) -> bool:
+    """Prove both table and index admission on one snapshot, or use ordinary repair."""
+    try:
+        return preflight_database(db_path, read_only=True, _background_open=True).background_ready
+    except IncompatibleDatabaseRevisionError:
+        return False
+    except sqlite3.OperationalError as exc:
+        if _needs_hot_journal_recovery(exc, db_path.expanduser().resolve()):
+            return False
+        raise
 
 
 def background_tables_ready(db_path: Path | None = None) -> bool:

@@ -17,7 +17,7 @@ from core.mail import Address, MailError, MailStore, instance_label, mailbox_ena
 from storage import migrations
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.db import create_sqlite_engine
-from storage.models import agent_sessions, agents, mail_letters, metadata, scopes, state_meta
+from storage.models import agent_sessions, agents, mail_letters, metadata, runtime_records, scopes, state_meta
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 
 NOW = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
@@ -47,7 +47,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(mail, "_now", lambda: NOW)
     engine = create_sqlite_engine(tmp_path / "mail.db")
     try:
-        metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters])
+        metadata.create_all(engine, tables=[state_meta, agents, scopes, agent_sessions, mail_letters, runtime_records])
         with engine.begin() as conn:
             _seed(conn)
         yield MailStore(engine, V2Config.default())

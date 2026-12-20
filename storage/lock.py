@@ -4,6 +4,8 @@ import logging
 import os
 import threading
 import time
+from ctypes import POINTER, Structure, c_size_t, c_void_p
+from ctypes.wintypes import DWORD
 from pathlib import Path
 from types import TracebackType
 from typing import Callable, IO, Literal, Optional, Type
@@ -279,6 +281,37 @@ def _acquire_file_lock(
         raise
 
 
+def migration_lock_busy(db_path: Path) -> bool:
+    return migration_lock_state(db_path) in ('held', 'unknown')
+
+
+def migration_lock_state(db_path: Path) -> LockHolderState:
+    """Read the migration lock without creating it or altering its PID/ownership.
+
+    Use a separate *shared* handle so concurrent probes never block one another.
+    Only absence or a successful lease proves availability. In particular a
+    zero-timeout MigrationFileLock would re-enter on its owning thread.
+    """
+    try:
+        path = migration_lock_path_for(db_path)
+        key = _state_key(path)
+        with _registry_lock:
+            state = _states.get(key)
+            if state is not None and state.depth:
+                return 'held'
+        try:
+            handle = open(path, 'r', encoding='utf-8')
+        except FileNotFoundError:
+            return 'missing'
+        lease = _try_shared_lease(handle, distinguish_errors=True)
+        if lease is None:
+            return 'held'
+        lease.close()
+        return 'free'
+    except OSError:
+        return 'unknown'
+
+
 def try_shared_file_lease(lock_path: Path) -> IO[str] | None:
     """Try the shared side of MigrationFileLock. Close the handle to release it.
 
@@ -286,31 +319,44 @@ def try_shared_file_lease(lock_path: Path) -> IO[str] | None:
     finish on a different thread. Do not unlink the underlying lock path.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_path, 'a+', encoding='utf-8')
+    return _try_shared_lease(open(lock_path, 'a+', encoding='utf-8'))
+
+
+# Older ctypes caches pointer types indefinitely. Reuse a single class even
+# though the Windows kernel entry point is resolved lazily.
+class _WinOverlapped(Structure):
+    _fields_ = [('internal', c_size_t), ('internal_high', c_size_t),
+                ('offset', DWORD), ('offset_high', DWORD), ('event', c_void_p)]
+
+
+_WIN_OVERLAPPED_PTR = POINTER(_WinOverlapped)
+
+
+def _try_shared_lease(handle: IO[str], *, distinguish_errors: bool = False) -> IO[str] | None:
     try:
         handle.seek(0)
         if os.name == 'nt':
-            from ctypes import byref, c_size_t, c_void_p, get_last_error, POINTER, Structure, WinDLL, WinError
-            from ctypes.wintypes import BOOL, DWORD, HANDLE
+            from ctypes import byref, get_last_error, WinDLL, WinError
+            from ctypes.wintypes import BOOL, HANDLE
             from msvcrt import get_osfhandle
 
             # CRT LK_NBRLCK aliases the exclusive nonblocking lock. LockFileEx
             # without LOCKFILE_EXCLUSIVE_LOCK is a real shared byte-range lock.
-            class Overlapped(Structure):
-                _fields_ = [('internal', c_size_t), ('internal_high', c_size_t),
-                            ('offset', DWORD), ('offset_high', DWORD), ('event', c_void_p)]
-
             lock = WinDLL('kernel32', use_last_error=True).LockFileEx
-            lock.argtypes = (HANDLE, DWORD, DWORD, DWORD, DWORD, POINTER(Overlapped))
+            lock.argtypes = (HANDLE, DWORD, DWORD, DWORD, DWORD, _WIN_OVERLAPPED_PTR)
             lock.restype = BOOL
-            if not lock(get_osfhandle(handle.fileno()), 1, 0, 1, 0, byref(Overlapped())):
+            if not lock(get_osfhandle(handle.fileno()), 1, 0, 1, 0, byref(_WinOverlapped())):
                 raise WinError(get_last_error())
         else:
             import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError:
+    except BaseException as exc:
         handle.close()
-        return None
+        if isinstance(exc, OSError):
+            # Only a real lock conflict can be explained by backup housekeeping.
+            if not distinguish_errors or isinstance(exc, BlockingIOError) or getattr(exc, 'winerror', None) == 33:
+                return None
+        raise
     return handle
 
 

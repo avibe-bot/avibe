@@ -19,7 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, bindparam, case, delete, func, literal, literal_column, or_, select, text, union_all, update
+from sqlalchemy import and_, bindparam, case, delete, func, literal, or_, select, text, union_all, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DatabaseError
 
@@ -1888,23 +1888,22 @@ _INBOX_SETTLES_REPLY_TYPES = types_with("inboxSettlesReply")
 _DETACHED_COMPLETION_TYPES = types_with("detachedCompletion")
 _UNREAD_TYPES = types_with("unread")
 
-# Spell out 0129's partial predicates. SQLite can't infer the assistant
-# exclusion from a bound catalog kind. Mark-read also covers assistants.
-_OPEN_AGENT = and_(messages.c.author == literal_column("'agent'"), messages.c.read_at.is_(None))
-_OPEN_BADGE = and_(_OPEN_AGENT, messages.c.type != literal_column("'assistant'"))
-
 
 def _unread_catalog_predicates() -> tuple[Any, ...]:
     # Each probe pins every key before session_id to a single value, so SQLite
     # can group in index order even when the catalog gains another unread type.
-    return tuple(and_(_OPEN_BADGE, messages.c.type == kind) for kind in _UNREAD_TYPES)
+    return tuple(
+        and_(messages.c.author == "agent", messages.c.read_at.is_(None), messages.c.type == kind)
+        for kind in _UNREAD_TYPES
+    )
 
 
 def _workspace_notice_unread_predicate() -> Any | None:
     if NOTIFY_TYPE in _UNREAD_TYPES:
         return None
     return and_(
-        _OPEN_BADGE,
+        messages.c.author == "agent",
+        messages.c.read_at.is_(None),
         messages.c.type == NOTIFY_TYPE,
         messages.c.session_id == WORKSPACE_NOTICE_SESSION_ID,
         func.json_extract(
@@ -2060,12 +2059,12 @@ def unread_summary(
     Projects both maps with the exact same inclusion semantics as calling
     :func:`unread_counts` and :func:`unread_counts_by_session` back-to-back:
 
-    - Catalog unread rows can use ``COVERING INDEX ix_messages_unread_scope_open``
+    - Catalog unread rows scan ``COVERING INDEX ix_messages_unread_scope`` once
       grouped by ``(scope_id, session_id)`` (or ``(platform, scope_id, session_id)``
       when ``platform is None``) with ``HAVING _session_not_excluded()`` — zero
       table heap lookups and zero ``TEMP B-TREE``.
     - Workspace notices (when ``notify`` is not in ``_UNREAD_TYPES``) are
-      appended via ``UNION ALL`` with a session seek on ``ix_messages_unread_session_open`` and
+      appended via ``UNION ALL`` pinned on ``ix_messages_unread_session`` and
       contribute only to ``unread_by_session``, matching :func:`unread_counts`.
     - When ``scope_ids`` is restricted, ``by_scope`` filters on
       ``messages.scope_id`` (preserving null-session and legacy orphan rows)
@@ -2700,7 +2699,11 @@ def _mark_session_read_filters(
     *,
     until_message_id: Optional[str] = None,
 ) -> tuple[Any, ...]:
-    filters: list[Any] = [messages.c.session_id == session_id, _OPEN_AGENT]
+    filters: list[Any] = [
+        messages.c.session_id == session_id,
+        messages.c.author == "agent",
+        messages.c.read_at.is_(None),
+    ]
     if until_message_id:
         anchor = conn.execute(
             select(transcript_order_value()).where(messages.c.id == until_message_id)
@@ -2708,7 +2711,7 @@ def _mark_session_read_filters(
         if anchor is not None:
             order_value = transcript_order_value()
             # Explicit <= bound lets SQLite range-seek on the expression key of
-            # ix_messages_mark_read_open before tie-breaking on id <= until_message_id.
+            # ix_messages_mark_read before tie-breaking on id <= until_message_id.
             filters.append(order_value <= anchor)
             filters.append(
                 or_(
@@ -2732,7 +2735,7 @@ def has_unread_for_mark_read(
 
     Shares the exact ``WHERE`` predicate with :func:`mark_session_read` (all
     platforms, all agent message types, and ``until_message_id`` cutoff) via
-    covering index ``ix_messages_mark_read_open`` so callers can skip acquiring a
+    covering index ``ix_messages_mark_read`` so callers can skip acquiring a
     SQLite write lock on no-op mark-read requests with identical semantics.
     """
 

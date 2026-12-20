@@ -322,7 +322,12 @@ def _health_delay():
 
 
 async def _poll(probe, operation, event, label):
+    from vibe import runtime
+
     while True:
+        if await asyncio.to_thread(runtime.database_migration_in_progress):
+            await asyncio.sleep(1)
+            continue
         # Clear BEFORE the scan: a commit racing the read must wake the next scan.
         event.clear()
         try:

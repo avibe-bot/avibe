@@ -34,6 +34,7 @@ _DESKTOP_INTERPRETER_DIRS = (("python", "bin"), ("python",))
 DESKTOP_NODE_BIN_ENV = "VIBE_SHOW_RUNTIME_NODE_BIN"
 DESKTOP_NPM_CLI_ENV = "AVIBE_DESKTOP_NPM_CLI"
 DESKTOP_BACKENDS_ROOT_ENV = "AVIBE_DESKTOP_BACKENDS_ROOT"
+DESKTOP_APP_BUNDLE_DIR_ENV = "AVIBE_DESKTOP_APP_BUNDLE_DIR"
 # Set by the desktop launcher on every Runtime it starts; no code branches on it.
 DESKTOP_SHELL_ENV = "AVIBE_DESKTOP_SHELL"
 # Every process a backend install starts carries this, so a process scan tells

@@ -1069,23 +1069,6 @@ messages = Table(
         text("coalesce(delivered_at, created_at)"),
         "id",
     ),
-    # Keep author/read_at as keys as well as filters: SQLite needs both to
-    # cover the probes. The unfiltered indexes above remain for rollback.
-    Index(
-        "ix_messages_unread_scope_open",
-        "platform", "type", "author", "read_at", "scope_id", "session_id",
-        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
-    ),
-    Index(
-        "ix_messages_unread_session_open",
-        "platform", "type", "author", "read_at", "session_id",
-        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
-    ),
-    Index(
-        "ix_messages_mark_read_open",
-        "session_id", "author", "read_at", text("coalesce(delivered_at, created_at)"), "id",
-        sqlite_where=text("author = 'agent' AND read_at IS NULL"),
-    ),
     Index(
         "ix_messages_inbox_activity",
         "platform",

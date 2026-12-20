@@ -24,6 +24,7 @@ from config.atomic_io import read_snapshot
 from core.process_isolation import isolated_subprocess_kwargs
 from vibe import internal_client, macos_session_diagnostics, runtime
 from vibe.desktop_runtime import (
+    DESKTOP_APP_BUNDLE_DIR_ENV,
     DESKTOP_BACKENDS_ROOT_ENV,
     DESKTOP_NODE_BIN_ENV,
     DESKTOP_NPM_CLI_ENV,
@@ -67,6 +68,7 @@ _DESKTOP_IDENTITY_ENV = (
     DESKTOP_RUNTIME_ROOT_ENV,
     DESKTOP_BACKENDS_ROOT_ENV,
     DESKTOP_NPM_CLI_ENV,
+    DESKTOP_APP_BUNDLE_DIR_ENV,
 )
 _DESKTOP_LAUNCH_ENV = (*_DESKTOP_IDENTITY_ENV, DESKTOP_NODE_BIN_ENV, "PATH")
 OUTSIDE_DESKTOP_SESSION_WARNING = (
@@ -759,7 +761,6 @@ def _run_restart_job(
             # The old runtime has stopped; no successor is confirmed yet.
             outcome["running_version"] = None
         write("starting service")
-        start_runtime_started_at = time.monotonic()
         service_start = runtime.ProcessStartInfo()
         ui_start = runtime.ProcessStartInfo()
 
@@ -781,8 +782,11 @@ def _run_restart_job(
             return failure
 
         try:
+            join_started_at = time.monotonic()
             if env_prewarm is not None:
                 env_prewarm.join()
+            mark_duration("login_path_join_seconds", join_started_at)
+            start_runtime_started_at = time.monotonic()
             started = _start_runtime_processes(start_ui=restart_ui, service_start=service_start, ui_start=ui_start)
             new_pid, ui_pid = started.service_pid, started.ui_pid
         except runtime.DesktopRuntimeClaimRefused as exc:

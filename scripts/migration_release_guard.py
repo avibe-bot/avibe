@@ -29,6 +29,7 @@ reason, and nothing needs an old Python environment -- ``env.py`` reads
     _graph()                      for in the historical graph inventory
     migration_safety_problems()   each post-latest-release revision has one finite, explicit
                                   migration-safety attestation
+    startup_migration_problems()  new revisions cannot scan or rewrite wide history at startup
     migration_compatibility      new additive declarations are mechanically proven;
     _problems()                   breaking revisions declare a higher literal epoch
 
@@ -114,7 +115,7 @@ from packaging.version import InvalidVersion, Version
 from scripts.release_package_version import package_version_from_release_tag
 from scripts.sqlite_predecessor_contract import _probe_env, run_probe
 from storage.compatibility import BRIDGE_REVISION
-from storage.migration_policy import classify_migration_source, declared_migration_epoch
+from storage.migration_policy import classify_migration_source, declared_migration_epoch, startup_migration_problem
 from storage.migrations import (
     HEAD_ONLY_REQUIRED_COLUMNS,
     HEAD_REQUIRED_COLUMNS,
@@ -1064,31 +1065,42 @@ class DeclaredBodyEdit:
     revision: str
     body: str
     reason: str
+    baseline: str | None = None
 
 
-DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = ()
+DECLARED_BODY_EDITS: tuple[DeclaredBodyEdit, ...] = (
+    DeclaredBodyEdit(
+        revision="20261220_0129",
+        body="8c0e4799f598f6fb38c718dff01fb73736df118072faf8ef8fd7f084d2147aae",
+        reason=(
+            "Avoid a multi-minute startup scan. No code pins or requires the three partial indexes; "
+            "all unfiltered paths remain and rc7 databases keep their optional indexes untouched."
+        ),
+        baseline="gh-v3.2.15rc7",
+    ),
+)
 
 
-def _declared_body_edits() -> dict[str, DeclaredBodyEdit]:
-    return {declared.revision: declared for declared in DECLARED_BODY_EDITS}
+def _declared_body_edits(baseline: str) -> dict[str, DeclaredBodyEdit]:
+    # Scope temporary pins to the release that needs them. A candidate tag
+    # on this same commit must neither inherit the permission nor spend it.
+    return {edit.revision: edit for edit in DECLARED_BODY_EDITS if edit.baseline in (None, baseline)}
 
 
 def spent_body_edit_declarations(baseline: str | None = None) -> list[str]:
     """Declarations that no longer describe an edit, which is how the list stays short.
 
-    A declaration is spent the moment a release ships the body it pinned: the baseline
-    moves to that release, shipped and current agree, and ``edited_released_bodies`` has
-    nothing left to accept. Reporting that keeps ``DECLARED_BODY_EDITS`` holding only
-    edits made since the last release, so it never becomes the standing allowlist the
-    rest of this module refuses to keep -- and an entry written for an edit that was
-    never made, or reverted before shipping, fails here rather than sitting ready to
-    excuse a future one.
+    A declaration scoped to a specific baseline is active only for comparisons
+    against that tag. Check active declarations for reverted or unmade edits;
+    a candidate tag never inherits its predecessor's permission. Remove the
+    inactive pin after publication. Unscoped declarations are spent as soon
+    as a release ships their replacement and must be removed.
     """
     baseline = baseline or latest_released_tag()
     current = released_bodies(working_tree_sources())
     shipped = released_bodies(released_sources(baseline))
     problems = []
-    for revision, declared in sorted(_declared_body_edits().items()):
+    for revision, declared in sorted(_declared_body_edits(baseline).items()):
         if revision in shipped and revision in current and shipped[revision][1] != current[revision][1]:
             continue
         problems.append(
@@ -1135,7 +1147,7 @@ def edited_released_bodies(baseline: str | None = None) -> list[str]:
     the narrow declared form is the safer one to hold.
     """
     baseline = baseline or latest_released_tag()
-    declared = _declared_body_edits()
+    declared = _declared_body_edits(baseline)
     current = released_bodies(working_tree_sources())
     problems = []
     for revision, (shipped_name, source) in sorted(released_bodies(released_sources(baseline)).items()):
@@ -1214,6 +1226,20 @@ def migration_safety_problems() -> list[str]:
         ))
     ]
 
+    return problems
+
+
+def startup_migration_problems() -> list[str]:
+    """Check every new upgrade, regardless of safety label, bridge or epoch."""
+    shipped = revision_graph(released_sources(latest_released_tag()))
+    sources = working_tree_sources()
+    current = revision_graph(sources)
+    problems = []
+    for revision in sorted(current.keys() - shipped.keys()):
+        name, _ = current[revision]
+        reason = startup_migration_problem(sources[name])
+        if reason is not None:
+            problems.append(f"{revision} fails heavy-table startup migration guard: {reason}")
     return problems
 
 
@@ -2960,6 +2986,7 @@ def collect_problems(
     problems.extend(spent_body_edit_declarations(baseline))
 
     problems.extend(migration_safety_problems())
+    problems.extend(startup_migration_problems())
     problems.extend(migration_compatibility_problems())
 
     if include_upgrade:

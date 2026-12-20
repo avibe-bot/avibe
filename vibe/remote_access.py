@@ -2008,8 +2008,11 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
         from storage import remote_access_authorization_service
 
         request_instance_id = str(cloud.instance_id)
+        # Keep reporting transport health, but never publish a binding change
+        # from a heartbeat that couldn't sample the original generation.
+        migrating = runtime.database_migration_in_progress()
         request_binding_generation = (
-            remote_access_authorization_service.current_instance_binding_generation(
+            None if migrating else remote_access_authorization_service.current_instance_binding_generation(
                 ensure=False
             )
         )
@@ -2056,7 +2059,7 @@ def report_runtime_status(config: V2Config | None = None, event: str = "heartbea
         _replace_active_hostnames(config, result.get("active_hostnames"))
         instance_address.note_generation_hint(result.get("hostname_generation"))
         reported_kind = _normalized_instance_kind(result.get("instance_kind"))
-        if reported_kind is not None:
+        if reported_kind is not None and not migrating and not runtime.database_migration_in_progress():
             # Capture-before-IO: overlapping heartbeats can arrive out of
             # order. A late Personal response must CAS-fail against a newer
             # Organization generation rather than rewrite the live binding.
@@ -2531,16 +2534,19 @@ def sync_authorization_revision_once(
             config,
             result.get("authorization_revision"),
         )
-        try:
-            from storage import remote_access_authorization_service
+        # The pairing-scoped watermark must still advance for revocation. Only
+        # extend SQLite outage grace on a fresh post-migration observation.
+        if not runtime.database_migration_in_progress():
+            try:
+                from storage import remote_access_authorization_service
 
-            remote_access_authorization_service.mark_matching_revision_checked(
-                instance_id=str(config.remote_access.vibe_cloud.instance_id),
-                authorization_revision=revision,
-                checked_at=int(time.time()),
-            )
-        except Exception:
-            logger.warning("Authorization revision context update failed", exc_info=True)
+                remote_access_authorization_service.mark_matching_revision_checked(
+                    instance_id=str(config.remote_access.vibe_cloud.instance_id),
+                    authorization_revision=revision,
+                    checked_at=int(time.time()),
+                )
+            except Exception:
+                logger.warning("Authorization revision context update failed", exc_info=True)
         if not fallback:
             observation = "accepted"
         return {"ok": True, "authorization_revision": revision}
@@ -2653,6 +2659,14 @@ def start_authorization_revision_polling(
         retry_delay = 1
         retry_at = 0.
         while True:
+            # Pairing replay/reset can publish a new binding in SQLite. Keep
+            # the watermark transport, but defer replay and credential verdicts.
+            if runtime.database_migration_in_progress():
+                monitor.reset()
+                if not reset_in_progress():
+                    sync_authorization_revision_once(monitor=None)
+                time.sleep(max(1, interval_seconds))
+                continue
             pending = True
             if time.monotonic() >= retry_at:
                 try:
@@ -3005,6 +3019,8 @@ def _sync_one_organization(
     if not isinstance(intents, list):
         return {"organization_id": organization, "ok": False, "error": "resource_acl_device_invalid_response"}
 
+    if runtime.database_migration_in_progress():
+        return {'organization_id': organization, 'ok': False, 'error': 'database_migrating'}
     applied = 0
     rejected = 0
     acknowledged = 0
@@ -3164,6 +3180,8 @@ def sync_resource_acl_once(
     policy rows supply a conservative index baseline.
     """
 
+    if runtime.database_migration_in_progress():
+        return {"ok": False, "error": "database_migrating"}
     if not _RESOURCE_ACL_SYNC_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "resource_acl_sync_in_progress"}
     try:
@@ -3230,6 +3248,11 @@ def start_resource_acl_sync_polling(
     def loop() -> None:
         while True:
             result = sync_resource_acl_once()
+            if result.get('error') == 'database_migrating' or any(
+                org.get('error') == 'database_migrating' for org in result.get('organizations') or ()
+            ):
+                time.sleep(1)
+                continue
             if not result.get("ok") and result.get("error") not in {
                 "resource_acl_sync_not_configured",
                 "resource_acl_sync_in_progress",

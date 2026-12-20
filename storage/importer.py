@@ -144,7 +144,8 @@ def _installed_schema_epoch() -> int:
     return declared_compatibility_epoch(script, set(script.get_heads()))
 
 
-def _valid_import_receipts(values: tuple, *, allow_missing_deferred: bool = False) -> bool:
+def _valid_import_receipts(values: tuple, *, allow_missing_deferred: bool = False,
+                           pending_instance: str | None = None) -> bool:
     try:
         for value in values[:2]:
             timestamp = json.loads(value)
@@ -158,8 +159,11 @@ def _valid_import_receipts(values: tuple, *, allow_missing_deferred: bool = Fals
         return (
             isinstance(marker, dict)
             and type(marker.get("schema_version")) is int
-            and (marker.get("state"), marker["schema_version"])
-            in {("completed", 3), ("sealed_unattributed", 2)}
+            and (
+                (marker.get("state"), marker["schema_version"]) in {("completed", 3), ("sealed_unattributed", 2)}
+                or (bool(pending_instance) and marker.get('state') == 'pending'
+                    and marker['schema_version'] == 2 and marker.get('instance_id') == pending_instance)
+            )
         )
     except (TypeError, ValueError):
         return False
@@ -181,11 +185,17 @@ def completed_sqlite_imports(conn: sqlite3.Connection, *, additive_upgrade_db: P
     return _valid_import_receipts(row)
 
 
-def probe_current_sqlite_state(db_path: Path | None = None) -> bool:
-    return _probe_current_sqlite_state(db_path, previously_ensured=False)
+def probe_current_sqlite_state(db_path: Path | None = None, *, pending_instance: str | None = None) -> bool:
+    """Read-only proof; only push attestation can tolerate a pending kind backfill.
+
+    A paired home can legitimately await its own resource-context backfill
+    after all schema work completed. Never treat this as general admission.
+    """
+    return _probe_current_sqlite_state(db_path, previously_ensured=False, pending_instance=pending_instance)
 
 
 def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: bool,
+                                pending_instance: str | None = None,
                                 installed: tuple[str, int] | None = None) -> bool:
     """Check existing completion receipts without acquiring a lock, engine, or repair.
 
@@ -250,7 +260,7 @@ def _probe_current_sqlite_state(db_path: Path | None, *, previously_ensured: boo
             if previously_ensured:
                 return True
             receipts = rows[0][1:5]
-            if _valid_import_receipts(receipts):
+            if _valid_import_receipts(receipts, pending_instance=pending_instance):
                 return True
             if receipts[2] is None and _valid_import_receipts(receipts, allow_missing_deferred=True):
                 from storage.resource_access_service import unpaired_deferred_import_is_noop

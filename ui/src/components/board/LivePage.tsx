@@ -14,6 +14,7 @@ import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import {
   BoardMorphController,
   OTHER_SESSIONS_LANE_KEY,
+  buildAskOpenNavigation,
   deriveBoard,
   deriveGlance,
   useAsks,
@@ -127,7 +128,8 @@ function LivePageHistorySync({
   ]);
 
   const prevOnTokenRef = React.useRef(onTokenEntry);
-  React.useEffect(() => {
+  // Run before paint so a history-restore Back lands closed on frame 0 with zero open/morph flash.
+  React.useLayoutEffect(() => {
     const wasOnToken = prevOnTokenRef.current;
     prevOnTokenRef.current = onTokenEntry;
 
@@ -250,8 +252,8 @@ export interface LivePageProps {
   manageHistory?: boolean;
   /** Optional flight-state observer for parents that lift `LivePageHistorySync`. */
   onMorphingChange?: (morphing: boolean) => void;
-  /** Optional ref populated with a Back-close handler that reverses an active flight mid-way. */
-  backCloseRef?: React.MutableRefObject<(() => void) | null>;
+  /** Optional ref populated with a Back-close handler (smooth reversal or immediate history-restore close). */
+  backCloseRef?: React.MutableRefObject<((options?: { immediate?: boolean }) => void) | null>;
   className?: string;
 }
 
@@ -367,13 +369,20 @@ export function LivePage({
     controllerRef.current?.syncOpen(open);
   }, [open]);
 
-  const handleBackClose = React.useCallback(() => {
-    if (controllerRef.current) {
-      controllerRef.current.cancelDragAndClose();
-    } else {
-      onOpenChangeRef.current(false);
-    }
-  }, [onOpenChangeRef]);
+  const handleBackClose = React.useCallback(
+    (options?: { immediate?: boolean }) => {
+      if (controllerRef.current) {
+        if (options?.immediate) {
+          controllerRef.current.closeImmediately();
+        } else {
+          controllerRef.current.cancelDragAndClose();
+        }
+      } else {
+        onOpenChangeRef.current(false);
+      }
+    },
+    [onOpenChangeRef],
+  );
 
   React.useLayoutEffect(() => {
     if (!backCloseRef) return undefined;
@@ -633,7 +642,14 @@ function LiveBoardMountActive({
   const [openLaneKey, setOpenLaneKey] = React.useState<string | null>(null);
   const [morphing, setMorphing] = React.useState(false);
   const lastAsksTriggerRef = React.useRef<HTMLButtonElement | null>(null);
-  const liveBackCloseRef = React.useRef<(() => void) | null>(null);
+  const liveBackCloseRef = React.useRef<((options?: { immediate?: boolean }) => void) | null>(null);
+  const navigatedAwayRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!open && !morphing) {
+      navigatedAwayRef.current = false;
+    }
+  }, [morphing, open]);
 
   const avatarFor = React.useCallback(
     (handle: string) => botForHandle(handle)?.avatar ?? null,
@@ -700,6 +716,7 @@ function LiveBoardMountActive({
     (nextOpen: boolean) => {
       setOpenLaneKey(null);
       lastAsksTriggerRef.current = null;
+      navigatedAwayRef.current = false;
       onOpenChange(nextOpen);
     },
     [onOpenChange],
@@ -713,8 +730,14 @@ function LiveBoardMountActive({
     [],
   );
 
-  const navigateAuthorized = React.useCallback(
-    (target: string) => {
+  const markNavigatedAwayIfOpen = React.useCallback(() => {
+    if (open || morphing || onBoardHistoryEntry) {
+      navigatedAwayRef.current = true;
+    }
+  }, [morphing, onBoardHistoryEntry, open]);
+
+  const runAuthorizedNavigation = React.useCallback(
+    (buildNav: () => { to: string; options?: { replace?: boolean; state?: unknown } }) => {
       const authorization = unsavedChanges
         ? unsavedChanges.authorizeRouteAction()
         : { runNavigation: (go: () => void) => go() };
@@ -723,28 +746,41 @@ function LiveBoardMountActive({
       lastAsksTriggerRef.current = null;
       // Consume the board's extra Inbox history entry when navigating away to a chat so
       // pressing Back from that chat returns directly to closed Inbox with no duplicate entry.
-      authorization.runNavigation(() =>
-        navigate(target, onBoardHistoryEntry ? { replace: true } : undefined),
-      );
+      authorization.runNavigation(() => {
+        const nav = buildNav();
+        const replace = nav.options?.replace ?? onBoardHistoryEntry;
+        const navOptions =
+          replace || nav.options?.state !== undefined
+            ? {
+                ...(replace ? { replace: true } : {}),
+                ...(nav.options?.state !== undefined ? { state: nav.options.state } : {}),
+              }
+            : undefined;
+        markNavigatedAwayIfOpen();
+        navigate(nav.to, navOptions);
+      });
     },
-    [navigate, onBoardHistoryEntry, unsavedChanges],
+    [markNavigatedAwayIfOpen, navigate, onBoardHistoryEntry, unsavedChanges],
   );
 
   const handleOpenAsk = React.useCallback(
     (ask: GlanceAskItem) => {
       if (ask.kind === 'envelope') {
-        const target = asks.openRow(ask.envelope);
-        navigateAuthorized(target);
+        runAuthorizedNavigation(() =>
+          buildAskOpenNavigation(ask.envelope, asks.openRow, {
+            replace: onBoardHistoryEntry,
+          }),
+        );
       }
     },
-    [asks, navigateAuthorized],
+    [asks, onBoardHistoryEntry, runAuthorizedNavigation],
   );
 
   const handleOpenSession = React.useCallback(
     (sessionId: string) => {
-      navigateAuthorized(`/chat/${encodeURIComponent(sessionId)}`);
+      runAuthorizedNavigation(() => ({ to: `/chat/${encodeURIComponent(sessionId)}` }));
     },
-    [navigateAuthorized],
+    [runAuthorizedNavigation],
   );
 
   const restoreSheetTriggerFocus = React.useCallback((laneKey: string, event: Event) => {
@@ -782,17 +818,20 @@ function LiveBoardMountActive({
           onCloseAutoFocus={
             useSheet ? (event) => restoreSheetTriggerFocus(laneKey, event) : undefined
           }
+          onBeforeNavigate={markNavigatedAwayIfOpen}
           replaceNavigation={onBoardHistoryEntry}
           trigger={trigger}
         />
       );
     },
-    [asks, onBoardHistoryEntry, openLaneKey, restoreSheetTriggerFocus],
+    [asks, markNavigatedAwayIfOpen, onBoardHistoryEntry, openLaneKey, restoreSheetTriggerFocus],
   );
 
   const handleMountBackClose = React.useCallback(() => {
+    const immediate = navigatedAwayRef.current;
+    navigatedAwayRef.current = false;
     if (liveBackCloseRef.current) {
-      liveBackCloseRef.current();
+      liveBackCloseRef.current(immediate ? { immediate: true } : undefined);
     } else {
       handleOpenChange(false);
     }
