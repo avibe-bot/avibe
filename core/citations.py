@@ -35,9 +35,11 @@ import idna
 
 from core.reply_enhancer import (
     MarkdownUnit,
+    _find_envelope_candidate,
     markdown_link_units,
     mask_citation_slots,
     mask_hidden_and_code,
+    mask_markdown_code,
     percent_encode,
     spell_uri,
 )
@@ -1115,6 +1117,21 @@ def register_text_citations(
             ref = f"{nonce}:t{block_index}c{citation_index}"
             sources[ref] = CitationSource(ref_id=ref, title=citation.title or "", url=citation.url)
             end = len(text) if citation.end is None else min(max(citation.end, 0), len(text))
+            if citation.end is None:
+                candidate = _find_envelope_candidate(text, mask_markdown_code(text))
+                if candidate is not None:
+                    envelope_start, envelope_end, _ = candidate
+                    if envelope_end == len(text) or (
+                        envelope_end < len(text) and not text[envelope_end:].strip("\r\n")
+                    ):
+                        newline_width = 0
+                        if envelope_start >= 2 and text[envelope_start - 2:envelope_start] == "\r\n":
+                            newline_width = 2
+                        elif envelope_start >= 1 and text[envelope_start - 1] in "\r\n":
+                            newline_width = 1
+                        end = envelope_start - newline_width
+                        if end == 0 and envelope_start == 0:
+                            continue
             at.setdefault(end, []).append(ref)
         marked = text
         for offset in sorted(at, reverse=True):

@@ -600,6 +600,7 @@ _ENVELOPE_SYNTAX_RE = re.compile(
     r'^[ \t]*<envelope\b(?P<attrs>(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"]*")*)[ \t]*/>[ \t]*$'
 )
 _ENVELOPE_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"')
+_ENVELOPE_ALLOWED_ATTRS = frozenset({"subject", "closes", "expects", "when"})
 
 
 # ---------------------------------------------------------------------------
@@ -667,41 +668,7 @@ def _extract_envelope(
     and correct them. Never inspect the button grammar before removing the line:
     the declaration may itself contain button labels and separators.
     """
-    if "<envelope" not in markdown_mask:
-        return None, text, markdown_mask
-    candidate = None
-    for masked_match in _ENVELOPE_LINE_RE.finditer(markdown_mask):
-        start, end = masked_match.span()
-        source_line = text[start:end]
-        syntax_match = _ENVELOPE_SYNTAX_RE.fullmatch(source_line)
-        if syntax_match is None:
-            continue
-        attrs: dict[str, str] = {}
-        duplicate = False
-        for name, value in _ENVELOPE_ATTR_RE.findall(syntax_match.group("attrs")):
-            if name in attrs:
-                duplicate = True
-                break
-            attrs[name] = value
-        subject = _clean_envelope_value(attrs.get("subject", ""))
-        closes = _clean_envelope_value(attrs.get("closes", ""))
-        if duplicate or (not subject and not closes):
-            continue
-        cleaned: dict[str, str] = {}
-        if subject:
-            cleaned["subject"] = subject[:120]
-        if closes:
-            cleaned["closes"] = closes[:120]
-        cleaned["expects"] = attrs.get("expects", "reply")
-        if cleaned["expects"] not in {"reply", "read"}:
-            cleaned["expects"] = "reply"
-        cleaned["when"] = attrs.get("when", "whenever")
-        if cleaned["when"] not in {"blocked", "today", "whenever"}:
-            cleaned["when"] = "whenever"
-        if candidate is not None:
-            return None, text, markdown_mask
-        candidate = start, end, cleaned
-
+    candidate = _find_envelope_candidate(text, markdown_mask)
     if candidate is None:
         return None, text, markdown_mask
     start, end, envelope = candidate
@@ -713,10 +680,77 @@ def _extract_envelope(
     return envelope, text[:start] + text[end:], markdown_mask[:start] + markdown_mask[end:]
 
 
+def _find_envelope_candidate(
+    text: str, markdown_mask: str,
+) -> tuple[int, int, dict[str, str]] | None:
+    """Find one valid top-level envelope without mutating its source."""
+    if "<envelope" not in markdown_mask:
+        return None
+    line_offsets = [0]
+    line_offsets.extend(match.end() for match in re.finditer(r"\r\n|\r|\n", text))
+    block_tokens = _BLOCK_MARKDOWN.parse(text)
+    candidate = None
+    for masked_match in _ENVELOPE_LINE_RE.finditer(markdown_mask):
+        start, end = masked_match.span()
+        source_line = text[start:end]
+        syntax_match = _ENVELOPE_SYNTAX_RE.fullmatch(source_line)
+        if syntax_match is None:
+            continue
+        candidate_line = bisect_left(line_offsets, start + 1) - 1
+        blocked = False
+        for token in block_tokens:
+            if token.map is None or not (token.map[0] <= candidate_line < token.map[1]):
+                continue
+            block_start = line_offsets[token.map[0]]
+            if token.type == "inline" and token.level > 1:
+                blocked = True
+                break
+            if token.type == "html_block" and (token.level > 0 or block_start < start):
+                blocked = True
+                break
+        if blocked:
+            continue
+        attrs: dict[str, str] = {}
+        duplicate = False
+        unknown = False
+        for name, value in _ENVELOPE_ATTR_RE.findall(syntax_match.group("attrs")):
+            if name in attrs:
+                duplicate = True
+                break
+            if name not in _ENVELOPE_ALLOWED_ATTRS:
+                unknown = True
+            attrs[name] = value
+        subject = _clean_envelope_value(attrs.get("subject", ""))
+        closes = _clean_envelope_value(attrs.get("closes", ""))
+        if duplicate or unknown or (not subject and not closes):
+            continue
+        cleaned: dict[str, str] = {}
+        if subject:
+            cleaned["subject"] = subject[:120].rstrip()
+        if closes:
+            cleaned["closes"] = closes[:120].rstrip()
+        cleaned["expects"] = attrs.get("expects", "reply")
+        if cleaned["expects"] not in {"reply", "read"}:
+            cleaned["expects"] = "reply"
+        cleaned["when"] = attrs.get("when", "whenever")
+        if cleaned["when"] not in {"blocked", "today", "whenever"}:
+            cleaned["when"] = "whenever"
+        if candidate is not None:
+            return None
+        candidate = start, end, cleaned
+    return candidate
+
+
 def _clean_envelope_value(value: str) -> str:
-    """Remove controls and collapse whitespace in an envelope attribute."""
+    """Remove controls, invisible formatting, and PUA characters from a title."""
     without_controls = "".join(
-        char for char in value if char.isspace() or unicodedata.category(char) != "Cc"
+        char
+        for char in value
+        if char.isspace()
+        or not (
+            unicodedata.category(char) in {"Cc", "Cs", "Co"}
+            or (unicodedata.category(char) == "Cf" and char not in {"\u200c", "\u200d"})
+        )
     )
     return " ".join(without_controls.split())
 
@@ -739,19 +773,35 @@ def add_reply_attachments(text: str, links: str) -> str:
         _trim_blank_boundary_lines_with_mask(visible, _remove_ranges(mask, ranges))
         if ranges else (text, mask)
     )
+    body_source = body
+    envelope_candidate = _find_envelope_candidate(body_source, mask)
+    envelope_range = None
+    if envelope_candidate is not None:
+        envelope_start, envelope_end, _ = envelope_candidate
+        remove_end = envelope_end + (
+            2 if body_source.startswith("\r\n", envelope_end)
+            else int(body_source.startswith("\n", envelope_end))
+        )
+        if envelope_start == 0 and body_source.startswith("---", remove_end):
+            remove_end = envelope_end
+        envelope_range = (envelope_start, remove_end)
+        body = _remove_ranges(body_source, [envelope_range])
+        mask = _remove_ranges(mask, [envelope_range])
     buttons, prefix = _extract_buttons(body, mask)
     if not buttons:
         return f"{text.rstrip()}\n\n{links}"
 
-    # Insert into the original source so its silent controls still reach the
-    # dispatcher intact. Map the cut back through trimming and control removal.
+    # Insert into the original source so its silent controls and envelope still
+    # reach the dispatcher intact. Map the cut through trimming, envelope
+    # removal, and silent-control removal.
     cut = len(prefix)
-    if ranges:
-        cut += visible.index(body)
-        for start, end in ranges:
-            if start > cut:
-                break
-            cut += end - start
+    if envelope_range is not None and envelope_range[0] <= cut:
+        cut += envelope_range[1] - envelope_range[0]
+    cut += visible.index(body_source)
+    for start, end in ranges:
+        if start > cut:
+            break
+        cut += end - start
     return f"{text[:cut].rstrip()}\n\n{links}\n{text[cut:]}"
 
 

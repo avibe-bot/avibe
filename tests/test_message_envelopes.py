@@ -183,6 +183,19 @@ async def test_stale_silent_close_does_not_apply_to_newer_open_row(ctx, engine, 
     assert current.closed_at is None
 
 
+@pytest.mark.asyncio
+async def test_silent_subject_does_not_open_or_supersede_a_live_ask(ctx, engine):
+    old = _mirror(ctx, '<envelope subject="Old"/>')
+    hidden = persist_agent_message(
+        ctx, "assistant", "", envelope=process_reply('<envelope subject="Old"/>').envelope,
+        existing_row_id=old,
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(select(session_envelopes)).all()
+    assert hidden is None
+    assert len(rows) == 1 and rows[0].closed_at is None
+
+
 @pytest.mark.parametrize("precommitted", [False, True])
 def test_replaying_a_close_preserves_the_original_match_without_closing_a_new_ask(ctx, engine, precommitted):
     _mirror(ctx, '<envelope subject="Old"/>')

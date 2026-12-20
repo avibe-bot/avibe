@@ -218,7 +218,18 @@ async def test_restored_poll_does_not_resend_a_persisted_superseded_reply(monkey
     assert _reply_emits(restored) == [] and _assistant_emits(restored) == []
 
 
-async def test_an_undelivered_reply_is_not_recorded_as_emitted(monkeypatch):
+async def test_envelope_only_superseded_reply_is_emitted_for_its_close_and_not_replayed(monkeypatch):
+    monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
+    envelope = '<envelope closes="Old"/>'
+    persisted: dict = {}
+    agent = _agent([], persisted)
+    final_text = await _live_poll(_turn(envelope, "Callbacks noted."), agent)
+
+    assert final_text == "Callbacks noted."
+    assert envelope in [call.args[2] for call in agent.controller.emit_agent_message.await_args_list]
+    assert "reply-a" in persisted.get("emitted_assistant_messages", [])
+
+
     """MESSAGE-DELIVERY-335: a reply the dispatcher could not deliver (no message id) is not
     recorded as emitted, so a restored poll still owes it; the Turn still settles on the
     steer's answer (a reply whose every send failed is not retried)."""

@@ -140,6 +140,32 @@ async def test_generation_end_preserves_terminal_recovery_owner_and_gate(ending)
             await asyncio.gather(retry, return_exceptions=True)
 
 
+
+
+@pytest.mark.asyncio
+async def test_envelope_only_activity_result_executes_without_delivery_retry():
+    agent, service = _build_agent()
+    key = "envelope-only:/tmp/work"
+    context = context_for(key)
+    activity = service.activities.start(
+        backend="claude",
+        runtime_key=key,
+        session_id="ses-local-only",
+        activity_id="task",
+        kind="background_task",
+        run_id="run-origin",
+    )
+    assert activity is not None
+    agent.emit_result_message = AsyncMock(return_value=DeliveryReceipt(None))
+    agent._require_activity_delivery = lambda *_args: pytest.fail("envelope-only output must not require a delivery receipt")
+
+    await agent._emit_activity_result(
+        context, activity, '<envelope closes="Old"/>', detached=True, completes_turn=False,
+    )
+
+    agent.emit_result_message.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("synthetic_successor", [False, True])
 async def test_human_phase_and_successor_cannot_overwrite_or_be_released_by_old_retry(synthetic_successor):

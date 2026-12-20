@@ -16,7 +16,7 @@ from core.message_context import build_context_session_key
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.processing_indicator import STOPPED_REACTION_EMOJI
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import process_reply
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import bind_persisted_launch, launch_for_context
 from modules.im import MessageContext
@@ -488,14 +488,32 @@ class OpenCodePollLoop:
                 replies.append((message_id, text))
 
         final_text = self._agent._extract_response_text(settlement_message)
+        parsed_replies = [
+            (
+                message_id,
+                text,
+                process_reply(text, include_quick_replies=False, keep_file_links=True),
+            )
+            for message_id, text in replies
+        ]
         visible = [
             (message_id, text)
-            for message_id, text in replies
-            if strip_silent_blocks(text).strip()
+            for message_id, text, parsed in parsed_replies
+            if parsed.visible_text.strip()
         ]
-        if not strip_silent_blocks(final_text or "").strip() and visible:
-            _, final_text = visible.pop()
-        for message_id, text in visible:
+        emittable = [
+            (message_id, text, parsed)
+            for message_id, text, parsed in parsed_replies
+            if parsed.visible_text.strip() or parsed.envelope is not None
+        ]
+        settlement_reply_id = None
+        if not process_reply(
+            final_text or "", include_quick_replies=False, keep_file_links=True,
+        ).visible_text.strip() and visible:
+            settlement_reply_id, final_text = visible.pop()
+        for message_id, text, parsed in emittable:
+            if message_id == settlement_reply_id:
+                continue
             logger.info(
                 "Emitting superseded OpenCode reply %s before settling on %s",
                 message_id,
@@ -513,7 +531,7 @@ class OpenCodePollLoop:
                     ),
                 ),
             )
-            if not receipt.delivered:
+            if not receipt.delivered and parsed.visible_text.strip():
                 logger.warning(
                     "OpenCode reply %s was not delivered; it stays unrecorded as emitted",
                     message_id,
