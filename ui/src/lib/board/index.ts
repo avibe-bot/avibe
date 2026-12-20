@@ -132,3 +132,31 @@ export {
   useArrivalCue,
   type ArrivalCueTone,
 } from './useArrivalCue';
+export {
+  BOARD_REPLY_STATE_KEY,
+  BoundReplyOperationTracker,
+  SESSION_DRAFT_REPLY_STORAGE_PREFIX,
+  SessionDraftReplyCache,
+  buildBoundReplyPayload,
+  canArmReplyForAsk,
+  classifyBoundReplyResponse,
+  createBoardReplyLocationState,
+  isArmedReplyAsk,
+  newReplyOperationId,
+  readBoardReplyLocationState,
+  sessionDraftReplyCache,
+  stripBoardReplyLocationState,
+  toArmedReplyAsk,
+  type ArmedReplyAsk,
+  type BoardReplyLocationState,
+  type BoundReplyOperationKey,
+  type BoundReplyRequestBody,
+  type BoundReplyResponseOutcome,
+} from './replyDraft';
+export {
+  useArmedReply,
+  type ArmedReplyNotice,
+  type BoundSendTicket,
+  type UseArmedReplyOptions,
+  type UseArmedReplyResult,
+} from './useArmedReply';

@@ -10301,6 +10301,15 @@
     "tier": {
       "read": "Worth a look",
       "answered": "You replied"
+    },
+    "reply": {
+      "to": "Reply to",
+      "group": "Reply to {{subject}}",
+      "armed": "Replying to {{subject}}",
+      "closed": "This is closed. Your message will send normally.",
+      "remove": "Send as an ordinary message",
+      "stale": "This has changed. Send again as an ordinary message.",
+      "conflict": "Not sent. Try again."
     }
   }
 }

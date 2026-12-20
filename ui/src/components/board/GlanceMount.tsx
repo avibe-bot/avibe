@@ -6,6 +6,7 @@ import { useNavigate } from 'react-router-dom';
 
 import { useBots } from '@/context/BotsContext';
 import {
+  createBoardReplyLocationState,
   deriveGlance,
   useAsks,
   useBoard,
@@ -64,8 +65,9 @@ function GlanceMountActive({
     (ask: GlanceAskItem) => {
       if (ask.kind === 'envelope') {
         const target = asks.openRow(ask.envelope);
+        const state = createBoardReplyLocationState(ask.envelope);
         setOpenBotHandle(null);
-        navigate(target);
+        navigate(target, state ? { state } : undefined);
       }
     },
     [asks, navigate],

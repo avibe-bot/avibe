@@ -1,4 +1,5 @@
 import { apiFetch } from '../apiFetch';
+import { sessionDraftReplyCache } from '../board/replyDraft';
 import { subscribeLocalSnapshotForget, subscribeLocalSnapshotPrincipal } from '../localSnapshots';
 import { onPageReactivated } from '../pageActivity';
 import { sessionDraftAttachmentsCache } from '../sessionDraftAttachmentsCache';
@@ -32,6 +33,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
   const clearSessionDraftCaches = (sessionId: string) => {
     sessionDraftPersistence.clearSession(sessionId);
     sessionDraftAttachmentsCache.clear(sessionId);
+    sessionDraftReplyCache.clearIfPresent(sessionId);
     forgetSessionUnacknowledgedSends(sessionId);
   };
 
@@ -133,6 +135,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       sealedByOtherTab = false;
       sessionDraftPersistence.discardAll();
       sessionDraftAttachmentsCache.discardAll();
+      sessionDraftReplyCache.discardAll();
       transport.clearReadCache();
     };
     // A plain read of who the instance says the reader is. It must not go through
@@ -152,6 +155,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
             sealedByOtherTab = false;
             sessionDraftPersistence.reopen();
             sessionDraftAttachmentsCache.reopen();
+            sessionDraftReplyCache.reopen();
           }
         })
         .catch(() => undefined)
@@ -163,6 +167,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
       if (!next) return;
       sessionDraftPersistence.reopen();
       sessionDraftAttachmentsCache.reopen();
+      sessionDraftReplyCache.reopen();
     });
     const onStorage = (event: StorageEvent) => {
       if (event.key !== null && event.key !== SIGN_OUT_GENERATION_KEY) return;

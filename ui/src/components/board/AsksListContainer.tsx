@@ -9,6 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useBots } from '@/context/BotsContext';
 import {
+  createBoardReplyLocationState,
   scopeAsksResult,
   useAsks,
   useWhiteboardEnabled,
@@ -89,8 +90,13 @@ export function AsksListContainer({
   const handleOpen = React.useCallback(
     (row: EnvelopeRow) => {
       const target = asks.openRow(row);
+      const state = createBoardReplyLocationState(row);
       onAfterOpen?.();
-      navigate(target, replaceNavigation ? { replace: true } : undefined);
+      const navOptions =
+        replaceNavigation || state
+          ? { ...(replaceNavigation ? { replace: true } : {}), ...(state ? { state } : {}) }
+          : undefined;
+      navigate(target, navOptions);
     },
     [asks, navigate, onAfterOpen, replaceNavigation],
   );
