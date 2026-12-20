@@ -56,7 +56,8 @@ const settings = (state: TakeoverRowState) => () => (
 );
 
 // The owner saw the dialog and the card states in light Chinese on 2026-12-21 and approved them with
-// their new words. He left details of this size to Product, who approved the Settings row the same night.
+// their new words. He left details of this size to Product, who approved the Settings row and the second
+// and third form of the unrecovered card the same night.
 const W = { width: 1200, height: 760, status: 'approved' as const, route: '/inbox', fixtures: workbench };
 const C = { width: 880, height: 600, status: 'approved' as const };
 const S = { width: 1440, height: 1140, status: 'approved' as const, route: '/settings/general', fixtures: settingsFixtures() };
@@ -74,8 +75,8 @@ const designFrames: FrameSpec[] = frames([
   { ...W, name: 'finished', title: '接管 · 完成：壳自己打开工作台（现在由内置的 Avibe 提供），一条提示，不用再点什么', fixtures: finished, render: over() },
   { ...W, name: 'failed-restored', title: '接管 · 没能完成、已恢复：工作台回来了（还是命令行版），一句话，一个「关闭」；以后从设置再试', render: dialog('failed') },
   { ...C, name: 'unrecovered', title: '接管 · 没能完成、也没能恢复（少见），命令行版的启动器还在：壳的卡片，先说要做什么，再说发生了什么；「重试」', render: card('unrecovered') },
-  { ...C, status: 'proposed', name: 'unrecovered-desktop', title: '接管 · 没能完成、也没能恢复，而桌面端自己的 Avibe 或它的 vibe 命令已经换上：终端里的 vibe start 帮不上，所以说另一句真话：退出桌面端再打开。没有「重试」（它接不上任何东西）', render: card('unrecoveredDesktop') },
-  { ...C, status: 'proposed', name: 'unrecovered-reinstall', title: '接管 · 没能完成、也没能恢复，而桌面端的 vibe 命令已经换上、却指不到任何东西：只有重新安装能解。那一行安装命令就在卡片上（可以选中复制，和安装文档里的是同一行）；「重试」', render: card('unrecoveredReinstall') },
+  { ...C, name: 'unrecovered-desktop', title: '接管 · 没能完成、也没能恢复，而桌面端自己的 Avibe 或它的 vibe 命令已经换上：终端里的 vibe start 帮不上，所以说另一句真话：退出桌面端再打开。没有「重试」（它接不上任何东西）', render: card('unrecoveredDesktop') },
+  { ...C, name: 'unrecovered-reinstall', title: '接管 · 没能完成、也没能恢复，而桌面端的 vibe 命令已经换上、却指不到任何东西：只有重新安装能解。那一行安装命令就在卡片上（可以选中复制，和安装文档里的是同一行）；「重试」', render: card('unrecoveredReinstall') },
   { ...C, name: 'recovering', title: '启动 · 上次切换没做完：壳先恢复，说的是这件事，不用泛泛的「正在准备」；不写时长（通常几秒，最坏几分钟，都保证不了）', render: card('recovering') },
   { ...W, name: 'declined', title: '接管 · 暂不切换之后：就是工作台，窗口模式，不再问，哪里都不留提示', render: over() },
   { ...S, name: 'settings-offer', title: '设置 › 常规 · 连着命令行版 Avibe：这一行是以后再切换的入口，按下打开同一个弹窗', render: settings('offer') },
