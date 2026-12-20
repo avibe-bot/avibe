@@ -118,8 +118,9 @@ def _rows(conn, mask, chat, limit, sid=None):
             message_id=mid, session_id=sid, session_title=session.title,
             subject=q.subject, expects=q.expects, when=q.when_, created_at=q.created_at,
             answered_at=q.answered_at, revision=revision(options),
-            buttons=[label[:80] for label in options[:8]],
-            chosen=message.chosen[:80] if isinstance(message.chosen, str) and message.chosen else None,
+            # Labels are submission values: only presentation may shorten them.
+            buttons=options[:8],
+            chosen=message.chosen if isinstance(message.chosen, str) and message.chosen else None,
         ))
     return rows, False
 

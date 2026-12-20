@@ -45,7 +45,9 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         _run(conn, 'child', 'parent', 'r2', 'r1')
         _chat(conn, 'archived', status='archived')
         _ask(conn, 'archived', 'hidden', 9)
-        _ask(conn, 'child', 'old', -1000000, content={'quick_replies': ['Go', 'x' * 100], 'quick_reply_chosen': 'Go'})
+        # Distinct reply values can share their first 80 characters. The wire value is the tap identity.
+        labels = ['x' * 80 + suffix for suffix in 'abcdefghi']
+        _ask(conn, 'child', 'old', -1000000, content={'quick_replies': labels, 'quick_reply_chosen': labels[1]})
         _ask(conn, 'child', 'read', expects='read', content={}, read_at=_at(2))
         _message(conn, 'child', 'typed', 'user', 3)
         envelopes.record_answer(conn, 'child', 'old')
@@ -58,7 +60,7 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         assert old == dict(message_id='old', session_id='child', session_title='Chat child', bot_handle=None,
                            lane_bot_handle='lane', dispatched_by_session_id='parent', dispatched_by_title='Chat parent',
                            subject='old', expects='reply', when='whenever', created_at=_at(-1000000), answered_at=stamp,
-                           buttons=['Go', 'x' * 80], chosen='Go', revision=revision(['Go', 'x' * 100]))
+                           buttons=labels[:8], chosen=labels[1], revision=revision(labels))
         assert envelopes.open_rows(conn, OWNER, 1) == {'enabled': True, 'rows': [read], 'truncated': True}
         assert envelopes.open_for_sessions(conn, ['child']) == {'child': [read, old]}
         assert envelopes.lanes_for_sessions(conn, ['ses_lane'], context=OWNER)['ses_lane']['bot_handle'] == 'lane'
