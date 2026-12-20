@@ -68,6 +68,9 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261217_0121',  # Job-watch reads retry unpinned via try_read_index on pre-upgrade homes.
     '20261218_0123',  # Historical job owner lookup does not require its expression index.
     '20261220_0126',  # Unpinned non-unique duplicates/prefixes: no new schema or change to old reads/writes.
+    # Neither opener pins ix_messages_scope_unread. Both use ix_messages_unread_scope / ix_messages_unread_session
+    # for unread counts; ix_messages_scope_created still serves _scope_has_history and the scope_id FK cascade.
+    '20261220_0127',
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

@@ -114,11 +114,22 @@ def test_background_index_upgrade_and_round_trip(tmp_path: Path, legacy: bool) -
             assert definitions == [("d", "s"), ("old", "s")]
 
 
-def test_only_fresh_bootstrap_reclaims_retired_index_pages(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("parent", "revision", "retired"), [
+    (_PARENT, _REVISION, "ix_agent_runs_session_status"),
+    (_REVISION, "20261220_0127", "ix_messages_scope_unread"),
+])
+def test_only_fresh_bootstrap_reclaims_retired_index_pages(
+    tmp_path: Path, monkeypatch, parent: str, revision: str, retired: str,
+) -> None:
     existing = tmp_path / "existing.sqlite"
-    migrations.run_migrations(existing, revision=_PARENT)
+    migrations.run_migrations(existing, revision=parent)
     with closing(sqlite3.connect(existing)) as db, db:
+        assert retired in _indexes(db)
         db.execute(_INSERT_RUN, ("r", "d", "s", "running", "a", "1", "1"))
+        db.execute(
+            "INSERT INTO messages (id, platform, author, type, content_json, metadata_json, created_at, updated_at) "
+            "VALUES ('m', 'avibe', 'agent', 'result', '{}', '{}', '1', '1')"
+        )
 
     # The API checks the fresh result, but cannot detect vacuum work added to
     # existing upgrades. Observe real SQLite statements on both paths.
@@ -133,16 +144,19 @@ def test_only_fresh_bootstrap_reclaims_retired_index_pages(tmp_path: Path, monke
     monkeypatch.setattr(sqlite3, "connect", traced_connect)
     monkeypatch.setattr(sqlite3.dbapi2, "connect", traced_connect)
     fresh = tmp_path / "fresh.sqlite"
-    migrations.run_migrations(fresh, revision=_REVISION)
+    migrations.run_migrations(fresh, revision=revision)
     with closing(sqlite3.connect(fresh)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (revision,)
+        assert retired not in _indexes(db)
         assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
         assert db.execute("PRAGMA freelist_count").fetchone() == (0,)
     assert vacuums
 
     vacuums.clear()
-    migrations.run_migrations(existing, revision=_REVISION)
+    migrations.run_migrations(existing, revision=revision)
     with closing(sqlite3.connect(existing)) as db:
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (_REVISION,)
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (revision,)
+        assert retired not in _indexes(db)
         assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
         assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0
     assert not vacuums

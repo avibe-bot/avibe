@@ -63,6 +63,9 @@ _METADATA_FIELDS = {
     "MIGRATION_SAFETY",
     "COMPATIBILITY_EPOCH",
 }
+# Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
+REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
+_ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
     "drop_index": {"table_name", "schema", "if_exists"},
@@ -463,13 +466,13 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
     if operation.schema is not None or type(operation.table_name) is not str or not operation.table_name:
         return False
     if isinstance(operation, ops.DropIndexOp):
-        # SQLite drops by name alone. Require the exact 0126 owner as well;
+        # SQLite drops by name alone. Require the exact frozen owner as well;
         # neither arbitrary non-unique drops nor other dialect options are safe.
         return (
             type(operation.index_name) is str
             and operation.if_exists is True
             and not operation.kw
-            and (operation.table_name, operation.index_name) in REDUNDANT_BACKGROUND_INDEXES
+            and (operation.table_name, operation.index_name) in _ADDITIVE_INDEX_DROPS
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
