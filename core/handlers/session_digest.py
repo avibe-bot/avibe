@@ -64,10 +64,8 @@ def _current(conn, sid, prefix, caller, authority) -> bool:
 
 
 def _open_envelopes(conn, sid):
-    try:
-        from storage import envelopes
-    except ImportError:
-        return []
+    from storage import envelopes
+
     return envelopes.open_for_sessions(conn, [sid], context=None).get(sid, [])[:10]
 
 

@@ -1120,8 +1120,7 @@ class Roster:
         if whiteboard:
             waits.extend(
                 f'envelope "{_envelope_subject(row["subject"])}"'
-                for row in pending.envelopes
-                if row.get("expects") == "reply"
+                for row in pending.unanswered
             )
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
