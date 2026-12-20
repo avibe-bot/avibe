@@ -24,6 +24,7 @@ from config.atomic_io import read_snapshot
 from core.process_isolation import isolated_subprocess_kwargs
 from vibe import internal_client, macos_session_diagnostics, runtime
 from vibe.desktop_runtime import (
+    DESKTOP_APP_BUNDLE_DIR_ENV,
     DESKTOP_BACKENDS_ROOT_ENV,
     DESKTOP_NODE_BIN_ENV,
     DESKTOP_NPM_CLI_ENV,
@@ -67,6 +68,7 @@ _DESKTOP_IDENTITY_ENV = (
     DESKTOP_RUNTIME_ROOT_ENV,
     DESKTOP_BACKENDS_ROOT_ENV,
     DESKTOP_NPM_CLI_ENV,
+    DESKTOP_APP_BUNDLE_DIR_ENV,
 )
 _DESKTOP_LAUNCH_ENV = (*_DESKTOP_IDENTITY_ENV, DESKTOP_NODE_BIN_ENV, "PATH")
 OUTSIDE_DESKTOP_SESSION_WARNING = (

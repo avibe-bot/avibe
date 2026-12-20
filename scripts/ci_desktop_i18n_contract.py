@@ -571,6 +571,7 @@ def _validate_locked_copy_manifest(
     en: dict[str, Any],
     zh: dict[str, Any],
     manifest_path: Path,
+    repo_root: Path | None = None,
 ) -> int:
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -585,7 +586,20 @@ def _validate_locked_copy_manifest(
         errors.append(f"locked copy manifest ({manifest_path}) must contain a non-empty 'entries' list")
         return 0
 
-    catalogs = {"en": en, "zh": zh}
+    catalogs = {"ui/src/i18n": {"en": en, "zh": zh}}
+    if repo_root is not None:
+        backend_catalogs: dict[str, dict[str, Any]] = {}
+        for lang in ("en", "zh"):
+            backend_path = repo_root / "vibe" / "i18n" / f"{lang}.json"
+            if backend_path.is_file():
+                try:
+                    loaded = json.loads(backend_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        backend_catalogs[lang] = loaded
+                except Exception as exc:
+                    errors.append(f"failed to parse vibe/i18n/{lang}.json ({backend_path}): {exc}")
+        if len(backend_catalogs) == 2:
+            catalogs["vibe/i18n"] = backend_catalogs
     seen_ids: set[str] = set()
     checked = 0
     for idx, entry in enumerate(entries):
@@ -593,6 +607,7 @@ def _validate_locked_copy_manifest(
             errors.append(f"locked copy manifest entry[{idx}] must be an object")
             continue
         entry_id = entry.get("id")
+        catalog_name = entry.get("catalog", "ui/src/i18n")
         locale = entry.get("locale")
         key = entry.get("key")
         expected = entry.get("expected")
@@ -604,7 +619,10 @@ def _validate_locked_copy_manifest(
             errors.append(f"locked copy manifest duplicate entry id: {entry_id!r}")
             continue
         seen_ids.add(entry_id)
-        if locale not in catalogs:
+        if not isinstance(catalog_name, str) or catalog_name not in catalogs:
+            errors.append(f"locked copy manifest [{entry_id}] invalid catalog: {catalog_name!r}")
+            continue
+        if locale not in catalogs[catalog_name]:
             errors.append(f"locked copy manifest [{entry_id}] invalid locale: {locale!r}")
             continue
         if not isinstance(key, str) or not key:
@@ -620,7 +638,7 @@ def _validate_locked_copy_manifest(
             continue
 
         checked += 1
-        ok, raw_val = _get_dotted(catalogs[locale], key)
+        ok, raw_val = _get_dotted(catalogs[catalog_name][locale], key)
         if not ok or not isinstance(raw_val, str):
             errors.append(
                 f"locked copy missing [id={entry_id}] ({locale}.json:{key}): key not found or not a string"
@@ -857,7 +875,7 @@ def validate_catalogs(
         errors.append("desktopBootstrap.providerCallback.done must be localized (en != zh)")
 
     # 9. Single-source-of-truth exact locked-sentence manifest shared with Desktop tests.
-    locked_count = _validate_locked_copy_manifest(errors, en, zh, manifest_file)
+    locked_count = _validate_locked_copy_manifest(errors, en, zh, manifest_file, repo_root=repo_root)
 
     return errors, len(checked_keys), locked_count
 
