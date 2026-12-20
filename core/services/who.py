@@ -198,7 +198,7 @@ _LATEST_INPUT_SPECS = (("user", "user"), ("harness", "annotation"))
 
 @dataclass(frozen=True)
 class Pending:
-    """A Session's own wait facts. Only reply envelopes keep it on the board."""
+    """A Session's wait facts, retaining answered rows only for display."""
 
     watches: tuple[str, ...]
     tasks: tuple[str, ...]
@@ -208,13 +208,16 @@ class Pending:
     envelopes: tuple[dict, ...]
 
     @property
+    def unanswered(self) -> tuple[dict, ...]:
+        return tuple(row for row in self.envelopes if row['expects'] == 'reply' and row['answered_at'] is None)
+
+    @property
     def blocked(self) -> bool:
-        return any(row['when'] == 'blocked' for row in self.envelopes)
+        return any(row['when'] == 'blocked' for row in self.unanswered)
 
     @property
     def waiting(self) -> bool:
-        return bool(self.watches or self.tasks or self.children or self.queued
-                    or any(row['expects'] == 'reply' for row in self.envelopes))
+        return bool(self.watches or self.tasks or self.children or self.queued or self.unanswered)
 
 
 class _DetailBatch:

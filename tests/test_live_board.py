@@ -108,6 +108,35 @@ def test_running_then_day_eligibility_then_failure_then_fresh_digest_then_wait_o
     assert cards['other']['line'] is cards['other']['waits_on'] is None
 
 
+def test_only_an_unanswered_blocking_reply_stops_an_idle_session_even_after_failure(db):
+    # A tap used to leave a failed Turn stuck behind a yellow mark, and a
+    # running Session with the same ask must keep its count but not its mark.
+    session_digest.update_settings(db, {'enabled': True})
+    for sid, outcome, when in (('running', None, 'blocked'), ('failure', 'failed', 'blocked'),
+                               ('waiting', 'completed', 'today'), ('done', 'completed', 'blocked')):
+        session(db, sid)
+        _turn(db, sid, outcome)
+        message(db, sid, sid, 'result', 'Question', _stamp(OLD))
+        db.execute(session_envelopes.insert().values(
+            message_id=sid, session_id=sid, subject='Ask', subject_key='ask', created_at=_stamp(OLD),
+            expects='reply', when_=when,
+        ))
+
+    def places():
+        return {sid: (c['state'], c['blocked'], c['asks_open']) for sid, c in _cards(db).items()}
+
+    assert places() == {
+        'running': ('go', False, 1), 'failure': ('wait', True, 1),
+        'waiting': ('wait', False, 1), 'done': ('wait', True, 1),
+    }
+    db.exec_driver_sql('UPDATE session_envelopes SET answered_at=?', (_stamp(NOW),))
+    assert places() == {
+        'running': ('go', False, 0), 'failure': ('stuck', False, 0),
+        'waiting': ('done', False, 0), 'done': ('done', False, 0),
+    }
+    assert db.exec_driver_sql('SELECT count(*) FROM session_envelopes WHERE closed_at IS NULL').scalar() == 4
+
+
 def test_old_sessions_share_roster_waits_and_only_queued_inputs_or_open_reply_envelopes_add_waits(db):
     session_digest.update_settings(db, {'enabled': True})
     for sid in ('watch', 'owner', 'target', 'sender', 'child', 'accepted', 'queued', 'reply', 'read', 'closed'):
