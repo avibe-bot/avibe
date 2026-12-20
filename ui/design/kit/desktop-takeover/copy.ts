@@ -1,8 +1,10 @@
 // Words for the Desktop take-over frames (ui/design: desktop/takeover/*). Chinese: the dialog (title,
 // body, small line, buttons), the refusals, the restored failure and the Settings row are Product's
-// text as the owner read it (2026-12-20); `progress` is the engine writer's proposal; `offered` lines
-// are new and wait for the owner. English is a working translation. The builder moves all of it into
-// the product's catalogs.
+// text as the owner read it (2026-12-20), with the section named as the product names it (常规);
+// `progress` is the engine writer's proposal; the `offered` lines were new with these frames and the
+// owner approved them on the card and the toast (2026-12-21), while the two for the managed row are
+// still to pass by him. English is a working translation and needs a copy read. The builder moves all
+// of it into the product's catalogs.
 export interface TakeoverCopy {
   title: string;
   body: [string, string];

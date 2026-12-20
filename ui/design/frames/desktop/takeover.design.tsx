@@ -1,5 +1,5 @@
 // Avibe Desktop over a command-line install: the one-time ask to take over, and every state a person
-// can meet after it (proposed, 2026-12-21). Someone who installed Avibe by the script opens Avibe
+// can meet after it (2026-12-21; macOS only in 3.2.15). Someone who installed Avibe by the script opens Avibe
 // Desktop; the Workbench attaches as a window onto his service, and Desktop asks once whether it should
 // manage Avibe from now on. The ask and what it can answer without touching anything are the Workbench's
 // own dialog. From the moment the service is stopped until the built-in one serves the Workbench, the
@@ -55,8 +55,10 @@ const settings = (state: TakeoverRowState) => () => (
   </PatchedScreen>
 );
 
-const W = { width: 1200, height: 760, status: 'proposed' as const, route: '/inbox', fixtures: workbench };
-const C = { width: 880, height: 600, status: 'proposed' as const };
+// The owner saw the dialog and the card states in light Chinese on 2026-12-21 and approved them with
+// their new words; the Settings row is still to pass by him.
+const W = { width: 1200, height: 760, status: 'approved' as const, route: '/inbox', fixtures: workbench };
+const C = { width: 880, height: 600, status: 'approved' as const };
 const S = { width: 1440, height: 1140, status: 'proposed' as const, route: '/settings/general', fixtures: settingsFixtures() };
 
 const designFrames: FrameSpec[] = frames([
