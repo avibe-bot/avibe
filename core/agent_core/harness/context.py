@@ -123,8 +123,12 @@ CLEARED_PLACEHOLDER = (
     "[Old tool result cleared to save context. Re-run the tool or re-read the file if you need it again.]"
 )
 
-#: Checkpoint admission and follow-up ceiling. A first max-effort request may use spare room after admission.
+#: Admission and ordinary follow-up ceiling. The first request can spend spare room at any effort.
 CHECKPOINT_MAX_TOKENS = 64_000
+#: Time since the last failed length recovery before a fresh threshold probe is allowed.
+CHECKPOINT_LENGTH_COOLDOWN_S = 3_600
+#: A ~26 KiB checkpoint can exceed 8,192 tokens in CJK. Never override a known smaller model limit.
+UNKNOWN_CHECKPOINT_OUTPUT = 16_384
 CHECKPOINT_TRUNCATED = (
     "[Output truncated to fit this checkpoint turn: showing about {shown} of {total} tokens. "
     "Read a smaller range if you need more.]"
@@ -698,11 +702,20 @@ def output_tokens(capabilities: ModelCapabilities, configured: int) -> int:
     """``O`` of a conversation request: the hop's ``max_output_tokens`` (8,192 when unknown), capped by the
     Agent's output budget."""
     hop = capabilities.max_output_tokens
-    return min(configured, DEFAULT_MAX_OUTPUT_TOKENS if hop is None else hop)
+    if hop is None:
+        hop = min(DEFAULT_MAX_OUTPUT_TOKENS, (capabilities.context_window or DEFAULT_CONTEXT_WINDOW) // 4)
+    return min(configured, hop)
+
+
+def checkpoint_output_limit(capabilities: ModelCapabilities, configured: int) -> int:
+    """Checkpoint output before admission and follow-up caps. Unknown is not an explicit 8K limit."""
+    if capabilities.max_output_tokens is None:
+        return min(configured, UNKNOWN_CHECKPOINT_OUTPUT, (capabilities.context_window or DEFAULT_CONTEXT_WINDOW) // 4)
+    return output_tokens(capabilities, configured)
 
 
 def checkpoint_max_tokens(capabilities: ModelCapabilities, configured: int) -> int:
-    """A checkpoint's output reserve and follow-up cap: ``min(64,000, O)`` (section 6)."""
+    """Admission reserve, before any measured growth (section 6)."""
     return min(CHECKPOINT_MAX_TOKENS, output_tokens(capabilities, configured))
 
 

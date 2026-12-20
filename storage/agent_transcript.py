@@ -147,6 +147,12 @@ WHERE session_id = :session_id AND event_type = :event_type
 ORDER BY created_at DESC, id DESC LIMIT 1
 """
 
+CHECKPOINT_LENGTHS_SQL = """
+SELECT metadata_json FROM agent_events
+WHERE session_id = :session_id AND event_type = 'fork_turn'
+ORDER BY created_at DESC, id DESC LIMIT 1
+"""
+
 CACHE_STATE_SQL = """
 SELECT provider, model, record_json
 FROM session_cache_state
@@ -308,7 +314,18 @@ class SQLiteTranscriptStore:
         with self._engine.begin() as conn:
             if not conn.connection.dbapi_connection.in_transaction:
                 conn.exec_driver_sql("BEGIN")
-            return read_runtime(conn, session_id)
+            runtime, publications = read_runtime(conn, session_id)
+            # Session-local, never inherited. Read only the tiny metadata, not a checkpoint's entire
+            # thinking/tool transcript. The newest audit without a retry hint supersedes all older ones.
+            raw = conn.execute(text(CHECKPOINT_LENGTHS_SQL), {"session_id": session_id}).scalar()
+            if raw:
+                try:
+                    metadata = json.loads(raw)
+                except (TypeError, ValueError, RecursionError):
+                    metadata = None
+                if isinstance(metadata, dict) and isinstance(metadata.get("checkpoint_lengths"), dict):
+                    runtime = replace(runtime, checkpoint_lengths=metadata["checkpoint_lengths"])
+            return runtime, publications
 
     async def load_turn(self, session_id: str, turn_id: str) -> Sequence[ContextEntry]:
         """Load one durable Turn's own context, excluding older history and fork ancestry."""
@@ -711,6 +728,8 @@ class SQLiteTranscriptStore:
                 platform=origin.platform,
                 event_type=_AUDIT_EVENT_TYPE[kind],
                 content=session_cache.compact_payload(conn, session_id, data),
+                metadata=({"checkpoint_lengths": data["checkpoint_lengths"]}
+                          if kind == "fork_turn" and "checkpoint_lengths" in data else None),
                 agent_name=origin.agent_name,
                 backend=origin.backend,
                 turn_id=origin.turn_id,

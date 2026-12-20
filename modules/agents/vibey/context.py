@@ -65,6 +65,10 @@ def budgeted(selection: Any) -> Any:
     from dataclasses import replace as _replace
 
     capabilities = selection.capabilities
+    # Preserve absence: the loop applies the same quarter-window bound, but a checkpoint can use
+    # more room than a conversation on an unknown hop, never on one explicitly limited to 8,192.
+    if capabilities.max_output_tokens is None:
+        return selection
     return _replace(selection, capabilities=_replace(capabilities, max_output_tokens=output_budget(capabilities)))
 
 

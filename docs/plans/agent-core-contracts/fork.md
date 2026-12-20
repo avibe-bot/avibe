@@ -182,15 +182,15 @@ because they are rendered into the prompt (C-9 §6).
 
 **F2 (warm side turns).**
 
-- A side turn sends the caller's endpoint, system prompt, tool definitions, tool choice, and reasoning settings
-  unchanged.
+- A side turn sends the caller's endpoint, system prompt, tool definitions and tool choice unchanged. Reasoning
+  also matches except for C-9 §6's one lower-effort retry after a length stop, which can lose the cache hit.
 - Its messages begin with the caller's latest request's messages, rehydrated messages included, through the cut,
   byte for byte.
 - It narrows capability when a call executes, never in the tool list. Removing a denied tool from the request would
   shift every byte after it.
 - That includes a native hosted tool's declaration (`../vibey-hosted-tools.md` §4.1). The provider runs such a call
   upstream, so the policy cannot deny it at execution: a side turn may make one, billed like any other. A side turn's
-  prompt asks for its reply, and a warm prefix on every checkpoint is worth more than that rare call.
+  prompt asks for its reply, and normally keeping the prefix warm is worth more than that rare call.
 
 **Warm fork Sessions.**
 
@@ -317,8 +317,8 @@ turn runs inside the caller's run, in these steps:
    - It is composed by the caller's request builder (`_built`, `loop.py:622-649`) from the caller's rehydrated
      messages (hook state, which are not rows; C-5 §3 step 6), then `prefix(caller, (latest, units))`, then `prompt`,
      then the turn so far, as `_fork` composes it today (`loop.py:1284-1302`).
-   - It uses the caller's endpoint, system prompt, tool definitions, and reasoning settings. `max_tokens` comes from
-     the spec per route, with C-9 §6's first-request extension for max-effort checkpoints.
+   - It uses the caller's endpoint, system prompt and tools. Reasoning stays the same except on C-9 §6's bounded
+     retry after a length stop. At any effort, first-request growth preserves both the margin and follow-up cap.
    - The request actually composed is budgeted. One that cannot fit is never sent, and the turn fails as an overflow.
    - The dry run that decides whether to start (`side_turn_fits`; C-9's `_fork_fits`, `:1304-1309`) composes the same
      request, rehydrated messages included (C-9 §10, invariant 1).
@@ -360,7 +360,8 @@ turn runs inside the caller's run, in these steps:
    - its purpose, policy, point, and `detail` (required: the purpose's own fields, checked when the side turn is
      built);
    - every attempt's message, from the ledger, the turn's tool results, and a repair's follow-up;
-   - its usage, rounds, outcome, and error, and the problem a repair named;
+   - its usage, rounds, outcome, error, the problem a repair named and optional Session-local checkpoint length
+     action, timestamp and window key (C-9 §10; never inherited by a fork Session);
    - the id of the folded row.
 
 Rules that hold for every side turn:
@@ -510,7 +511,7 @@ through `reserve_forked_session`:
 
 - When to compact: the trigger, the overflow ladder, and the bounds.
 - Which prefix to use: the whole view for a normal checkpoint, or `units` from `rolling_cut` for a rolling one.
-- The checkpoint request and its `min(64,000, O)` reserve (C-9 §6).
+- The checkpoint admission reserve, first-request output room and length recovery (C-9 §§6, 10).
 - The validator (the side turn's check, with its one repair), the row, and the events.
 
 Behavior does not change. The C-9 tests pass, with only the audit kind renamed.
@@ -572,7 +573,7 @@ already provide, plus work outside fork.
 | ID | Invariant | Owner | Proof |
 | --- | --- | --- | --- |
 | F1 | A fork's messages through its cut equal `prefix(source, point)`, and a fork Session gets the same bytes on every request, whatever either Session commits later | harness, storage | a source with checkpoints and edits both before and after the cut, plus a cut before a later checkpoint; after N commits in each Session, the child's projection through `as_of` serializes equal to `project(source, fork_point=as_of)` |
-| F2 | A side turn's first request has the caller's endpoint, system prompt, tool definitions, tool choice, and reasoning settings, and its messages begin with the caller's latest request through the cut | agent | the stub's request log, for normal and rolling side turns |
+| F2 | A side turn matches the caller's endpoint, system prompt, tool definitions and choice, and reasoning (except C-9 §6's effort retry); its messages begin with the caller's latest request through the cut | agent | the stub's request log for normal, retry and rolling side turns |
 | F3 | Every fork point is settled; a fork never inherits an open call, and never settles or looks up a call it did not make (settled calls are inherited as history, F1) | harness, storage, service, adapters | a user's fork while the live Turn is mid tool batch gets exactly the previous ended Turn's prefix; a stopped and a failed previous Turn are legal cuts; nothing of the live Turn (input, calls, responses) reaches the child; every unfinished Turn (§2's definition: live, an open call awaiting T2, or an accepted input awaiting T3) is cut out whole; a Vibey self-fork keeps the live Turn's input and finished steps and no open call; `--fork-session` naming the caller's own Session is a user's fork; the internal API refuses an unsettled or out-of-range point, accepts 0, and is refused for a native source; native fork tests pass unchanged (§11) |
 | F4 | A fork Session owns nothing an ancestor started: jobs, Watches, Tasks, runs, scratch stay with the Session that started them. A side turn starts nothing: its calls have no call instance | vibey, service, agent | a child of a source with a live job Watch neither lists it nor receives its follow-up, and its first input carries the notice; a side turn's `bash` call starts no job even when a policy allowed it |
 | F5 | A fork Session never writes a row of its source. A side turn writes only its audit row and, after the reply, what its fold commits | agent, storage | the source's rows before and after a child's Turns; the caller's rows after a failed and after a successful side turn |
@@ -654,6 +655,8 @@ class SideTurn:
     repair: Optional[Callable[[str], UserMessage]] = None  # the one corrective follow-up; comes with check
     files: Mapping[str, str] = {}                          # scratch files the turn starts with
     refused: Optional[str] = None                          # why the purpose could not prepare it: fails at once
+    skip_units: int = 0                                    # omit whole units only on overflow
+    length_key: Optional[str] = None                       # checkpoint retry scope, C-9 §10
 
 @dataclass(frozen=True)
 class SideTurnResult:
@@ -694,8 +697,9 @@ The `ForkTurn` audit (`agent_events.event_type = 'fork_turn'`, `visibility = 'au
 | `outcome` | `completed` or `failed` |
 | `messages` | as in `CheckpointTurn` |
 
-Its optional fields are `error`, `folded_event_id`, `rounds`, `usage`, and `repair` (the problem the one corrective
-follow-up named, §7 step 4).
+Its optional fields are `error`, `folded_event_id`, `rounds`, `usage`, `repair` (the problem the corrective
+follow-up named, §7 step 4) and `checkpoint_lengths` (`{key, action: lower|grow|cool, at}`; `at` in epoch seconds).
+The last field is also in the audit metadata for a single indexed latest-row read, without loading messages.
 
 ## 16. Contract delta at freeze
 

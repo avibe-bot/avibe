@@ -12,6 +12,7 @@ import asyncio
 import time
 from collections import deque
 from copy import deepcopy
+from dataclasses import replace
 from typing import AsyncIterator, Callable, Mapping, Optional, Sequence
 
 from core.agent_core.agent.hooks import AgentInput, Snapshot
@@ -150,7 +151,9 @@ class InMemoryTranscriptStore:
     async def load_for_run(self, session_id: str):
         from core.agent_core.harness.runtime import compact_runtime
 
-        return compact_runtime(await self.load(session_id))
+        runtime = compact_runtime(await self.load(session_id))
+        last = next((payload for owner, _, payload in reversed(self.audits) if owner == session_id), {})
+        return replace(runtime, checkpoint_lengths=deepcopy(last.get("checkpoint_lengths")))
 
     async def load_cache_attempts(self, session_id: str) -> Sequence[Mapping]:
         from core.agent_core.harness.cache_metrics import CacheTracker

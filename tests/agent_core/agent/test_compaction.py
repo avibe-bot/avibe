@@ -383,7 +383,7 @@ async def _wire(request):
     "limits,read,asked",
     [
         ((64_000, 32_000, 4_096), 6_000, 4_096),  # O up to 64,000: the conversation's own output cap
-        ((400_000, 272_000, 128_000), 33_000, 64_000),  # T = 132,000; above 64,000 a checkpoint asks for 64,000
+        ((400_000, 272_000, 128_000), 33_000, None),  # high effort: partially extended
     ],
     ids=["O 4,096", "O 128,000"],
 )
@@ -405,6 +405,9 @@ async def test_the_fork_is_a_byte_identical_prefix_on_every_protocol_wire(protoc
     await run(agent)
     previous, fork = model.requests[3], model.requests[4]
     assert is_checkpoint(fork) and fork.reasoning_effort == "high"
+    if asked is None:
+        asked = input_limit - request_tokens(fork.system, fork.tools, fork.messages) - 8_160 - 64_000
+        assert 64_000 < asked < output
     assert (previous.max_tokens, fork.max_tokens) == (output, asked)
     previous_settings, previous_items = await _wire(previous)
     fork_settings, fork_items = await _wire(fork)
@@ -724,9 +727,9 @@ async def test_a_threshold_checkpoint_the_provider_refuses_for_its_window_rolls(
     assert events[-1].reason == "completed"
 
 
-#: Checkpoint turns that fail without a repair: a length stop, and a provider error.
+#: Non-length failures keep the independent per-Run budget; they don't consume a Session retry.
 FAILURES = [
-    [Done(assistant(CHECKPOINT, stop_reason="length"))],
+    [Done(assistant(CHECKPOINT, stop_reason="refusal"))],
     [ProviderError("server", "upstream failed", False)],
 ]
 
@@ -800,7 +803,7 @@ async def test_failing_checkpoints_stop_after_two_in_a_run_and_the_next_run_trie
     assert len(model.checkpoint_requests) == 2 and len(model.conversation_requests) == 8
     assert not [row for row in await store.load("session") if row.kind == "compaction"]
     assert [event.error.split(":")[0] for event in events if isinstance(event, CompactionFailed)] == [
-        "The checkpoint turn stopped with length and no usable checkpoint.",
+        "The checkpoint turn stopped with refusal and no usable checkpoint.",
         "server",
     ]
     assert [audit["outcome"] for _, _, audit in store.audits] == ["failed"] * 2
@@ -1091,7 +1094,7 @@ def _calls(request) -> list[str]:
     return [call.id for message in request.messages if isinstance(message, AssistantMessage) for call in message.tool_calls]
 
 
-async def test_a_threshold_checkpoint_on_a_1m_route_asks_for_64k_and_can_fit_at_T():
+async def test_a_threshold_checkpoint_on_a_1m_route_without_effort_uses_spare_room_at_T():
     store = InMemoryTranscriptStore()
     size = await at_threshold(store, MILLION, 811_000, [100_000] * 8, max_tokens=128_000)
     model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]])
@@ -1100,8 +1103,9 @@ async def test_a_threshold_checkpoint_on_a_1m_route_asks_for_64k_and_can_fit_at_
     (fork,) = model.checkpoint_requests
     # At T exactly, the fork leaves room for the prompt and estimation error as well as its output.
     assert request_tokens(fork.system, fork.tools, fork.messages[:-1]) == 811_000
-    assert fork.max_tokens == 64_000
-    assert request_tokens(fork.system, fork.tools, fork.messages) + 64_000 <= 1_000_000
+    measured = request_tokens(fork.system, fork.tools, fork.messages)
+    assert fork.reasoning_effort is None and 64_000 < fork.max_tokens < 95_000
+    assert measured + fork.max_tokens + 64_000 + 30_000 == 1_000_000
     finished = [(event.reason, event.mode) for event in events if isinstance(event, CompactionFinished)]
     assert finished == [("threshold", "normal")]
     assert [request.max_tokens for request in model.conversation_requests] == [128_000]  # the conversation asks for O
@@ -1113,14 +1117,14 @@ MAX_EFFORT = replace(
 )
 
 
-@pytest.mark.parametrize("limit,estimate,expected", [(128_000, 830_000, 128_000), (None, 870_000, 8_192)])
+@pytest.mark.parametrize("limit,estimate,expected", [(128_000, 830_000, None), (None, 870_000, 8_192), (8_192, 870_000, 8_192)])
 async def test_max_effort_checkpoint_respects_the_hop_output_limit(limit, estimate, expected):
     selection = replace(MAX_EFFORT, capabilities=replace(MAX_EFFORT.capabilities, max_output_tokens=limit))
     store = InMemoryTranscriptStore()
     size = await at_threshold(store, selection, estimate, [100_000] * 8, max_tokens=128_000)
 
     def consolidate(request):
-        if limit is None:
+        if limit is None or limit <= 8_192:
             return [Done(assistant(CHECKPOINT))]
         thinking = ThinkingBlock(tokens(64_000))
         if request.max_tokens <= 64_000:
@@ -1135,27 +1139,207 @@ async def test_max_effort_checkpoint_respects_the_hop_output_limit(limit, estima
     (fork,) = model.checkpoint_requests
     (conversation,) = model.conversation_requests
     assert request_tokens(fork.system, fork.tools, fork.messages[:-1]) == estimate
-    assert fork.max_tokens == conversation.max_tokens == expected
+    if expected is None:
+        expected = 1_000_000 - request_tokens(fork.system, fork.tools, fork.messages) - 30_000 - 64_000
+        assert 64_000 < expected < 76_000
+    assert fork.max_tokens == expected
+    assert conversation.max_tokens == (limit or 8_192)
     assert fork.reasoning_effort == conversation.reasoning_effort == "max"
     assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
     assert CHECKPOINT_BODY in checkpoint_message(conversation)
 
 
-async def test_max_effort_checkpoint_spends_only_spare_room_and_keeps_the_follow_up():
-    model = Model(reads(4), [call("read", "peek", path="f"), [Done(assistant(CHECKPOINT))]])
-    tool = sized_reader(*([217_000] * 4), 80_000)
-    agent = make_agent(model, selection=MAX_EFFORT, tools=[tool], max_tokens=128_000, reasoning_effort="max")
-    events = await run(agent)
+@pytest.mark.parametrize("case", ["normal", "rolling", "pending", "refused", "same_turn"])
+async def test_undeclared_hard_8k_limit_still_allows_tools_and_overflow_recovery(case):
+    route = replace(MILLION, capabilities=replace(MILLION.capabilities, max_output_tokens=None))
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, route, 870_000, [100_000] * 8, max_tokens=128_000)
+    replies = deque([call("read", "peek"), [Done(assistant(CHECKPOINT))]])
+    if case in ("pending", "refused", "same_turn"):
+        replies.appendleft(_length_stop)
+
+    def strict(request):
+        if request.max_tokens > 8_192:
+            return [ProviderError("invalid_request", "max_tokens must be at most 8192", False, status=400)]
+        reply = replies.popleft()
+        return reply(request) if callable(reply) else reply
+
+    model = Model([[Done(assistant("ok"))]] * 4, [strict] * 4)
+
+    async def send(row, count):
+        agent = make_agent(model, store=store, selection=route, tools=[reader("")], max_tokens=128_000)
+        events = await run(agent, tokens(count), row=row)
+        assert events[-1].reason == "completed"
+        return [event.mode for event in events if isinstance(event, CompactionFinished)]
+
+    expected = []
+    if case in ("pending", "refused", "same_turn"):
+        assert await send("first", size) == []
+        expected.append(8_192)
+        if case == "refused":
+            assert await send("probe", 10) == []
+            assert await send("cooling", 10) == []
+            expected.append(16_384)
+        size = 0
+    if case == "same_turn":
+        # A refused probe must not suppress rolling when the parent then overflows in this very request.
+        model.conversation.appendleft([OVERFLOW])
+        assert await send("probe-then-overflow", 10) == ["rolling"]
+        expected.append(16_384)
+    elif case == "normal":
+        assert await send("threshold", size) == ["normal"]
+    else:
+        assert await send("overflow", size + 130_000) == ["rolling"]
+    assert [r.max_tokens for r in model.checkpoint_requests] == [*expected, 8_192, 8_192]
+    assert CHECKPOINT_BODY in checkpoint_message(model.conversation_requests[-1])
+
+
+@pytest.mark.parametrize("configured,expected,after_tool", [(128_000, 16_384, False), (10_000, 10_000, True)])
+async def test_missing_output_limit_leaves_room_for_the_block_on_one_length_retry(configured, expected, after_tool):
+    route = replace(MILLION, capabilities=replace(MILLION.capabilities, max_output_tokens=None))
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, route, 870_000, [100_000] * 8, max_tokens=configured)
+    before = [call("read", "first")] if after_tool else []
+    model = Model([[Done(assistant("ok"))]] * 2, [*before, _length_stop, call("read", "peek"), [Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, store=store, selection=route, tools=[reader("")], max_tokens=configured)
+    assert (await run(agent, tokens(size), row="crossing"))[-1].reason == "completed"
+    events = await run(agent, row="retry")
+    assert [r.max_tokens for r in model.checkpoint_requests] == [8_192] * (1 + len(before)) + [expected, expected]
+    assert [r.max_tokens for r in model.conversation_requests] == [8_192, 8_192]
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+
+
+@pytest.mark.parametrize("estimate,spend", [(830_000, 50_000), (830_000, None), (868_000, 50_000)])
+async def test_max_effort_checkpoint_spends_only_spare_room_and_keeps_the_follow_up(estimate, spend):
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, MAX_EFFORT, estimate, [100_000] * 8, max_tokens=128_000)
+
+    def peek(request):
+        call = ToolCallBlock("peek", "read", {"path": "f"})
+        # The tool name and compact arguments take four tokens. Spend the whole extension.
+        thinking = ThinkingBlock(tokens((spend or request.max_tokens) - 4))
+        return [Done(AssistantMessage((thinking, call), assistant().origin, "tool_use"))]
+
+    model = Model([[Done(assistant("done"))]], [peek, [Done(assistant(CHECKPOINT))]])
+    tool = reader(tokens(80_000))
+    agent = make_agent(model, store=store, selection=MAX_EFFORT, tools=[tool], max_tokens=128_000, reasoning_effort="max")
+    events = await run(agent, tokens(size), row="crossing")
     first, second = model.checkpoint_requests
     measured = request_tokens(first.system, first.tools, first.messages)
-    assert 64_000 < first.max_tokens < 128_000
-    assert measured + first.max_tokens + 30_000 == 1_000_000
-    # The tool result is priced against the actual first request, not the smaller follow-up cap.
-    assert 28_000 < message_tokens(second.messages[-1]) <= 29_000
+    assert request_tokens(first.system, first.tools, first.messages[:-1]) == estimate
+    if estimate == 868_000:
+        assert first.max_tokens == 64_000  # no spare room: never shrink the ordinary reserve
+    else:
+        assert measured + first.max_tokens + 64_000 + 30_000 == 1_000_000
+        assert first.max_tokens > 64_000
+    assert [ctx.tool_call_id for _, ctx in tool.calls][-1] == "peek"
+    assert second.messages[-1].content[-1].text.startswith("[Output truncated")
+    # The truncated result should fill all but the 1k tool slack and at most two rounding tokens.
+    room = 1_000_000 - measured - (spend or first.max_tokens) - 64_000 - 1_000
+    assert room - 2 <= message_tokens(second.messages[-1]) <= room
     assert second.max_tokens == 64_000
     assert first.reasoning_effort == second.reasoning_effort == "max"
     assert request_tokens(second.system, second.tools, second.messages) + second.max_tokens <= 1_000_000
     assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+
+
+FABLE = replace(
+    MAX_EFFORT, endpoint=replace(ENDPOINT, model_id="claude-fable-5-2"),
+    capabilities=replace(MAX_EFFORT.capabilities, reasoning_efforts=("max", "high", "xhigh")),
+)
+
+
+def _length_stop(request):
+    usage = Usage(output_tokens=request.max_tokens, reasoning_tokens=request.max_tokens)
+    return [Done(replace(assistant("", stop_reason="length"), usage=usage))]
+
+
+@pytest.mark.parametrize("change", ["effort", "model", "source", "window", "expiry", "backwards", "overflow", "retry_error", "legacy"])
+async def test_two_checkpoint_lengths_survive_fresh_agents_but_not_a_new_route_or_window(change):
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, FABLE, 830_000, [100_000] * 8, max_tokens=128_000)
+    retry = FAILURES[1] if change == "retry_error" else _length_stop
+    model = Model([[Done(assistant("ok"))]] * 6, [_length_stop, retry, [Done(assistant(CHECKPOINT))]])
+
+    now = 10_000
+
+    def fresh(selection=FABLE, effort="max"):
+        return make_agent(
+            model, store=store, tools=[reader("")], selection=selection, max_tokens=128_000, reasoning_effort=effort,
+            context=ContextConfig(clock=lambda: now),
+        )
+
+    for i, now in enumerate([10_000, 10_600, 11_000, 13_600, 14_199]):
+        events = await run(fresh(), tokens(size) if not i else "next", row=f"turn-{i}")
+        assert events[-1].reason == "completed"
+    assert [r.reasoning_effort for r in model.checkpoint_requests] == ["max", "xhigh"]
+    assert [r.reasoning_effort for r in model.conversation_requests] == ["max"] * 5
+    assert not any(row.kind == "compaction" for row in await store.load("session"))
+
+    selection = FABLE
+    if change == "backwards":
+        now = 10_599  # the retry's timestamp now lies one second in the future
+    if change == "legacy":
+        store.audits[-1][2]["checkpoint_lengths"].pop("at", None)
+    if change in ("expiry", "retry_error"):
+        now = 14_200  # 60 minutes from the retry, not the first stop or the most recent skip
+    if change == "source":
+        selection = replace(selection, endpoint=replace(selection.endpoint, source_id="other"))
+    if change == "model":
+        selection = replace(selection, endpoint=replace(ENDPOINT, model_id="other-model"))
+    if change == "window":
+        selection = replace(selection, capabilities=replace(selection.capabilities, context_window=990_000))
+    effort = "high" if change == "effort" else "max"
+    events = await run(fresh(selection, effort), tokens(50_000) if change == "overflow" else "next", row="reset")
+    assert events[-1].reason == "completed"
+    if change == "overflow":
+        assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["rolling"]
+        assert len(model.checkpoint_requests[-1].messages) < len(model.checkpoint_requests[0].messages)
+        assert model.checkpoint_requests[-1].reasoning_effort == "max"
+    else:
+        assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+        assert model.checkpoint_requests[-1].reasoning_effort == effort
+
+
+async def test_window_length_below_the_cap_cools_immediately_despite_a_lower_effort():
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, FABLE, 830_000, [100_000] * 8, max_tokens=128_000)
+    short = replace(assistant("", stop_reason="length"), usage=Usage(output_tokens=1_000))
+    model = Model([[Done(assistant("ok"))]] * 2, [[Done(short)], [Done(assistant(CHECKPOINT))]])
+    for row, value in [("crossing", tokens(size)), ("cooling", "next")]:
+        agent = make_agent(model, store=store, selection=FABLE, tools=[reader("")], max_tokens=128_000, reasoning_effort="max")
+        assert (await run(agent, value, row=row))[-1].reason == "completed"
+    assert [r.reasoning_effort for r in model.checkpoint_requests] == ["max"]
+    assert (await store.load_for_run("session")).checkpoint_lengths["action"] == "cool"
+
+
+async def test_checkpoint_length_without_a_lower_effort_cools_immediately_then_probes_normally():
+    model = Model(after_checkpoint(), [_length_stop, [Done(assistant(CHECKPOINT))]])
+    now = 10_000
+    agent = make_agent(model, tools=[reader(tokens(3_000))], selection=ROOMY, context=ContextConfig(clock=lambda: now))
+    await run(agent)
+    await cross(agent)
+    model.conversation.extend([[Done(assistant("done"))]] * 2)
+    now += 3_599
+    assert (await run(agent, row="next-turn"))[-1].reason == "completed"
+    assert len(model.checkpoint_requests) == 1
+    now += 1
+    events = await run(agent, row="probe")
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+    assert CHECKPOINT_BODY in checkpoint_message(model.conversation_requests[-1])
+
+
+async def test_length_retry_uses_one_lower_effort_through_tools_then_restores_the_original_effort():
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, FABLE, 830_000, [100_000] * 8, max_tokens=128_000)
+    model = Model(reads(1), [_length_stop, call("read", "peek", path="f"), [Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, store=store, selection=FABLE, tools=[reader("")], max_tokens=128_000, reasoning_effort="max")
+    events = await run(agent, tokens(size), row="crossing")
+    assert [r.reasoning_effort for r in model.checkpoint_requests] == ["max", "xhigh", "xhigh"]
+    assert [r.reasoning_effort for r in model.conversation_requests] == ["max", "max"]
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+    assert [a[2]["outcome"] for a in store.audits] == ["failed", "completed"]
+    assert (await store.load_for_run("session")).checkpoint_lengths is None
 
 
 async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batches():
@@ -1170,9 +1354,9 @@ async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batch
     refused, sent = model.conversation_requests[-2:]
     assert normal.messages[:-1] == refused.messages and _calls(rolling) == ["r4", "r5", "r6", "r7"]
     assert "Older messages were omitted" in rolling.messages[-1].content[0].text
+    assert 64_000 < normal.max_tokens < 128_000 and rolling.max_tokens == 128_000
     for fork in (normal, rolling):
-        assert fork.max_tokens == 64_000
-        assert request_tokens(fork.system, fork.tools, fork.messages) + 64_000 <= 1_000_000
+        assert request_tokens(fork.system, fork.tools, fork.messages) + fork.max_tokens + 64_000 + 30_000 <= 1_000_000
     assert _calls(sent) == ["r7"] and CHECKPOINT_BODY in checkpoint_message(sent)
     assert {request.max_tokens for request in model.conversation_requests} == {128_000}
     assert events[-1].reason == "completed"
