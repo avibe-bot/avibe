@@ -129,7 +129,7 @@ const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
 const STDERR_DRAIN: Duration = Duration::from_secs(2);
 const MAX_ENDPOINT_BYTES: u64 = 4096;
 const MAX_CONFIG_HINT_BYTES: u64 = 2 * 1024 * 1024;
-const AVIBE_HOME_ENV: &str = "AVIBE_HOME";
+pub(crate) const AVIBE_HOME_ENV: &str = "AVIBE_HOME";
 const AVIBE_HOME_DIRNAME: &str = ".avibe";
 const LEGACY_HOME_DIRNAME: &str = ".vibe_remote";
 const DEFAULT_UI_SETUP_PORT: u16 = 5123;
@@ -288,6 +288,17 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
         self.launch(hand_over)
     }
 
+    /// Launches this Runtime explicitly bound to `avibe_home` (`AVIBE_HOME`)
+    /// without relying on the ambient process environment.
+    fn launch_with_ready_timeout_for_home(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        _avibe_home: &Path,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        self.launch_with_ready_timeout(hand_over, ready_timeout)
+    }
+
     /// The provenance id of the Runtime this launcher starts, if it has one.
     /// Only a Runtime serving this id is this launcher's own.
     fn expected_runtime_id(&self) -> Option<&str> {
@@ -306,6 +317,12 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
     /// Stops the Runtime whose identity is `runtime_id`, and nothing else.
     fn stop(&self, _runtime_id: &str) -> CliOutcome {
         CliOutcome::Unrunnable
+    }
+
+    /// Stops the Runtime whose identity is `runtime_id` on an explicitly pinned
+    /// `AVIBE_HOME`, used during take-over rollback reconciliation.
+    fn stop_for_home(&self, runtime_id: &str, _avibe_home: &Path) -> CliOutcome {
+        self.stop(runtime_id)
     }
 
     /// Deletes the app-private backend root under every install claim.
@@ -660,6 +677,73 @@ impl ResolvedVibeExecutable {
     }
 }
 
+impl ResolvedVibeExecutable {
+    fn launch_inner(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        avibe_home_override: Option<&Path>,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        // Only this shell's own Runtime is started by a CLI of its version,
+        // which knows the flag and exits by the handover contract.
+        let identified = self.expected_runtime_id.is_some();
+        let hand_over = hand_over && identified;
+        let login_path = self.login_path();
+        let started = Instant::now();
+        let mut child = if identified {
+            spawn_detached_with_receipt(
+                &self.command,
+                hand_over,
+                login_path,
+                Some(ready_timeout),
+                avibe_home_override,
+            )
+        } else {
+            spawn_detached(&self.command, hand_over, login_path, avibe_home_override)
+        }
+        .map_err(LaunchError::Spawn)?;
+        let pid = child.id();
+        let watch = if identified {
+            let stdout = child.stdout.take().ok_or_else(|| {
+                let _ = child.kill();
+                let _ = child.wait();
+                LaunchError::Spawn(std::io::Error::other("desktop startup receipt pipe was not created"))
+            })?;
+            LaunchWatch::with_receipt(StartupReceiptStream::spawn(stdout, self.log.clone()))
+        } else {
+            LaunchWatch::default()
+        };
+
+        // Reap the launcher process so it cannot linger as a zombie. `vibe start`
+        // returns once the Runtime daemons are up; those daemons are grandchildren
+        // and are entirely unaffected by this wait. `std::process::Child` never
+        // kills on drop, so the Runtime survives the shell exiting.
+        //
+        // The wait was already happening; recording its verdict costs nothing and
+        // is the only place the shell can learn that the launcher died.
+        let reaped = watch.clone();
+        let log = self.log.clone();
+        std::thread::spawn(move || {
+            let mut child = child;
+            if let Ok(status) = child.wait() {
+                let exit = LaunchExit::of(status.code(), identified, hand_over);
+                log.record(
+                    "runtime.start",
+                    &[
+                        ("outcome", format!("{exit:?}")),
+                        ("exit", status.to_string()),
+                        ("hand_over", hand_over.to_string()),
+                        ("ms", started.elapsed().as_millis().to_string()),
+                    ],
+                );
+                reaped.record(exit);
+            }
+        });
+
+        Ok(LaunchedRuntime { pid, watch })
+    }
+}
+
 impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
     fn claim_helper(&self) -> Option<ClaimHelperCommand> {
         let runtime = &self.command;
@@ -723,57 +807,16 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         hand_over: bool,
         ready_timeout: Duration,
     ) -> Result<LaunchedRuntime, LaunchError> {
-        // Only this shell's own Runtime is started by a CLI of its version,
-        // which knows the flag and exits by the handover contract.
-        let identified = self.expected_runtime_id.is_some();
-        let hand_over = hand_over && identified;
-        let login_path = self.login_path();
-        let started = Instant::now();
-        let mut child = if identified {
-            spawn_detached_with_receipt(&self.command, hand_over, login_path, Some(ready_timeout))
-        } else {
-            spawn_detached(&self.command, hand_over, login_path)
-        }
-        .map_err(LaunchError::Spawn)?;
-        let pid = child.id();
-        let watch = if identified {
-            let stdout = child.stdout.take().ok_or_else(|| {
-                let _ = child.kill();
-                let _ = child.wait();
-                LaunchError::Spawn(std::io::Error::other("desktop startup receipt pipe was not created"))
-            })?;
-            LaunchWatch::with_receipt(StartupReceiptStream::spawn(stdout, self.log.clone()))
-        } else {
-            LaunchWatch::default()
-        };
+        self.launch_inner(hand_over, ready_timeout, None)
+    }
 
-        // Reap the launcher process so it cannot linger as a zombie. `vibe start`
-        // returns once the Runtime daemons are up; those daemons are grandchildren
-        // and are entirely unaffected by this wait. `std::process::Child` never
-        // kills on drop, so the Runtime survives the shell exiting.
-        //
-        // The wait was already happening; recording its verdict costs nothing and
-        // is the only place the shell can learn that the launcher died.
-        let reaped = watch.clone();
-        let log = self.log.clone();
-        std::thread::spawn(move || {
-            let mut child = child;
-            if let Ok(status) = child.wait() {
-                let exit = LaunchExit::of(status.code(), identified, hand_over);
-                log.record(
-                    "runtime.start",
-                    &[
-                        ("outcome", format!("{exit:?}")),
-                        ("exit", status.to_string()),
-                        ("hand_over", hand_over.to_string()),
-                        ("ms", started.elapsed().as_millis().to_string()),
-                    ],
-                );
-                reaped.record(exit);
-            }
-        });
-
-        Ok(LaunchedRuntime { pid, watch })
+    fn launch_with_ready_timeout_for_home(
+        &self,
+        hand_over: bool,
+        ready_timeout: Duration,
+        avibe_home: &Path,
+    ) -> Result<LaunchedRuntime, LaunchError> {
+        self.launch_inner(hand_over, ready_timeout, Some(avibe_home))
     }
 
     fn expected_runtime_id(&self) -> Option<&str> {
@@ -785,13 +828,30 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
     }
 
     fn stop(&self, runtime_id: &str) -> CliOutcome {
-        run_lifecycle_verb(&self.command, &stop_arguments(runtime_id), &self.log, "runtime.stop")
+        run_lifecycle_verb(
+            &self.command,
+            &stop_arguments(runtime_id),
+            None,
+            &self.log,
+            "runtime.stop",
+        )
+    }
+
+    fn stop_for_home(&self, runtime_id: &str, avibe_home: &Path) -> CliOutcome {
+        run_lifecycle_verb(
+            &self.command,
+            &stop_arguments(runtime_id),
+            Some(avibe_home),
+            &self.log,
+            "runtime.stop",
+        )
     }
 
     fn remove_backends(&self) -> CliOutcome {
         run_lifecycle_verb(
             &self.command,
             &REMOVE_BACKENDS_ARGS,
+            None,
             &self.log,
             "runtime.remove_backends",
         )
@@ -1001,7 +1061,7 @@ pub(crate) fn apply_clean_external_env(
 }
 
 /// Canonicalized Avibe home directory from the current process environment.
-pub(crate) fn current_avibe_home() -> Option<PathBuf> {
+pub fn current_avibe_home() -> Option<PathBuf> {
     let avibe_home = avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref())?;
     normalize_home_path(&avibe_home)
 }
@@ -1009,24 +1069,27 @@ pub(crate) fn current_avibe_home() -> Option<PathBuf> {
 /// Read-only Alembic/SQLite preflight using the bundled Python interpreter
 /// (`mode=ro`, zero writes) so an ahead-of-app database is refused before
 /// stopping the running script service.
+/// Inspects `preflight_database(..., read_only=True)` and rejects BOTH
+/// `IncompatibleDatabaseRevisionError` AND any future unknown stamp where
+/// `compatible_open` is `True` (exit code 3 -> `Ahead`). Any missing import,
+/// lock error, crash, or timeout maps to `Unavailable` and fails closed.
+pub(crate) const READONLY_DB_PREFLIGHT_SCRIPT: &str = concat!(
+    "import sys\n",
+    "from config import paths\n",
+    "from storage.migrations import preflight_database, IncompatibleDatabaseRevisionError\n",
+    "try:\n",
+    "    result = preflight_database(paths.get_sqlite_state_path(), read_only=True)\n",
+    "except IncompatibleDatabaseRevisionError:\n",
+    "    sys.exit(3)\n",
+    "if getattr(result, 'compatible_open', False):\n",
+    "    sys.exit(3)\n",
+);
+
 fn run_readonly_database_revision_check(
     runtime: &RuntimeCommand,
     avibe_home: &Path,
 ) -> crate::migration::DatabaseRevisionCheck {
-    const SCRIPT: &str = concat!(
-        "import sys; ",
-        "from config import paths; ",
-        "from storage.migrations import preflight_database, IncompatibleDatabaseRevisionError
-",
-        "try:
-",
-        "    preflight_database(paths.get_sqlite_state_path(), read_only=True)
-",
-        "except IncompatibleDatabaseRevisionError:
-",
-        "    sys.exit(3)
-",
-    );
+    const SCRIPT: &str = READONLY_DB_PREFLIGHT_SCRIPT;
     let mut command = Command::new(&runtime.executable);
     // Run `-I -B -c <SCRIPT>` directly on the bundled Python interpreter
     // (dropping `-m vibe` from prefix_args).
@@ -1504,6 +1567,11 @@ pub(crate) fn normalize_home_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn origin_hint_for_home(avibe_home: &Path) -> Option<LoopbackOrigin> {
+    read_fast_origin_hint(&avibe_home.join("config").join("config.json"))
+        .or_else(|| LoopbackOrigin::parse(&format!("http://127.0.0.1:{DEFAULT_UI_SETUP_PORT}")).ok())
+}
+
 fn read_fast_origin_hint(config_path: &Path) -> Option<LoopbackOrigin> {
     let file = std::fs::File::open(config_path).ok()?;
     if !file.metadata().ok()?.is_file() {
@@ -1613,8 +1681,9 @@ fn spawn_detached(
     runtime: &RuntimeCommand,
     hand_over: bool,
     login_path: &LoginPath,
+    avibe_home_override: Option<&Path>,
 ) -> std::io::Result<std::process::Child> {
-    spawn_detached_with_receipt(runtime, hand_over, login_path, None)
+    spawn_detached_with_receipt(runtime, hand_over, login_path, None, avibe_home_override)
 }
 
 fn spawn_detached_with_receipt(
@@ -1622,6 +1691,7 @@ fn spawn_detached_with_receipt(
     hand_over: bool,
     login_path: &LoginPath,
     receipt_timeout: Option<Duration>,
+    avibe_home_override: Option<&Path>,
 ) -> std::io::Result<std::process::Child> {
     let inherited_path = match login_path {
         LoginPath::Resolved(path) => Some(path.as_os_str()),
@@ -1632,6 +1702,9 @@ fn spawn_detached_with_receipt(
         .as_ref()
         .map_or_else(|| START_ARGS.to_vec(), |args| args.iter().map(String::as_str).collect());
     let mut command = lifecycle_command(runtime, &args, inherited_path);
+    if let Some(home) = avibe_home_override {
+        command.env(AVIBE_HOME_ENV, home);
+    }
     if receipt_timeout.is_some() {
         command.stdout(Stdio::piped());
     }
@@ -1652,9 +1725,18 @@ fn stop_arguments(runtime_id: &str) -> [&str; 3] {
 /// The verb owns its graceful and forced-stop budgets. An outer deadline would
 /// kill this coordinator while the Runtime is still shutting down, and the
 /// caller would then act against services that are still alive.
-fn run_lifecycle_verb(runtime: &RuntimeCommand, args: &[&str], log: &BootstrapLog, event: &str) -> CliOutcome {
+fn run_lifecycle_verb(
+    runtime: &RuntimeCommand,
+    args: &[&str],
+    avibe_home_override: Option<&Path>,
+    log: &BootstrapLog,
+    event: &str,
+) -> CliOutcome {
     let started = Instant::now();
     let mut command = lifecycle_command(runtime, args, None);
+    if let Some(home) = avibe_home_override {
+        command.env(AVIBE_HOME_ENV, home);
+    }
     // The verdict is on stderr. It stays in this process and the log.
     command.stderr(Stdio::piped());
     let mut child = match command.spawn() {
@@ -3392,7 +3474,7 @@ mod tests {
         let runtime = RuntimeCommand::installed(executable);
         let login_path = env::join_paths(["/login/nvm/bin", "/usr/bin", "/bin"]).expect("PATH");
 
-        let mut child = spawn_detached(&runtime, false, &LoginPath::Resolved(login_path.clone())).expect("start");
+        let mut child = spawn_detached(&runtime, false, &LoginPath::Resolved(login_path.clone()), None).expect("start");
         child.wait().expect("fake start exits");
 
         assert_eq!(wait_for_file(&recording), login_path.to_string_lossy());
@@ -3696,7 +3778,7 @@ mod tests {
         let root = scratch_dir("normalize-home");
         let modern = root.join(".avibe");
         std::fs::create_dir_all(&modern).expect("create modern home");
-        let canonical_modern = normalize_home_path(&modern).expect("canonical modern home");
+        let _canonical_modern = normalize_home_path(&modern).expect("canonical modern home");
 
         let missing = root.join("future-home");
         let before_create = normalize_home_path(&missing).expect("canonical parent + leaf");
@@ -3711,7 +3793,7 @@ mod tests {
         {
             let legacy = root.join(".vibe_remote");
             std::os::unix::fs::symlink(&modern, &legacy).expect("symlink legacy home");
-            assert_eq!(normalize_home_path(&legacy), Some(canonical_modern));
+            assert_eq!(normalize_home_path(&legacy), Some(_canonical_modern));
         }
 
         std::fs::remove_dir_all(root).ok();
@@ -3757,5 +3839,66 @@ mod tests {
             );
         }
         assert!(!removed.iter().any(|k| k == "HOME"));
+    }
+
+    #[test]
+    fn readonly_db_preflight_script_rejects_compatible_open_future_stamp_and_unavailable() {
+        assert!(READONLY_DB_PREFLIGHT_SCRIPT.contains("compatible_open"));
+        assert!(READONLY_DB_PREFLIGHT_SCRIPT.contains("read_only=True"));
+        assert!(READONLY_DB_PREFLIGHT_SCRIPT.contains("sys.exit(3)"));
+        // Verify with python3 (when present) that compatible_open=True exits 3,
+        // compatible_open=False exits 0, IncompatibleDatabaseRevisionError exits 3,
+        // and any other exception exits non-zero (not 0 or 3).
+        let Some(python) = ["python3", "python"].into_iter().find(|cmd| {
+            Command::new(cmd)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }) else {
+            return;
+        };
+        let root = scratch_dir("db-preflight-script");
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("storage")).unwrap();
+        std::fs::write(
+            root.join("config/paths.py"),
+            "def get_sqlite_state_path():\n    return 'dummy.sqlite'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("storage/migrations.py"),
+            concat!(
+                "import os\n",
+                "class IncompatibleDatabaseRevisionError(Exception): pass\n",
+                "class _Preflight:\n",
+                "    def __init__(self, compatible_open): self.compatible_open = compatible_open\n",
+                "def preflight_database(path, read_only=False):\n",
+                "    assert read_only is True\n",
+                "    mode = os.environ['TEST_PREFLIGHT_MODE']\n",
+                "    if mode == 'ok': return _Preflight(False)\n",
+                "    if mode == 'future': return _Preflight(True)\n",
+                "    if mode == 'incompat': raise IncompatibleDatabaseRevisionError('ahead')\n",
+                "    raise RuntimeError('locked')\n",
+            ),
+        )
+        .unwrap();
+
+        let run = |mode: &str| {
+            let mut cmd = Command::new(python);
+            cmd.env("PYTHONPATH", &root)
+                .env("TEST_PREFLIGHT_MODE", mode)
+                .args(["-c", READONLY_DB_PREFLIGHT_SCRIPT])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.status().expect("run python").code()
+        };
+        assert_eq!(run("ok"), Some(0));
+        assert_eq!(run("future"), Some(3));
+        assert_eq!(run("incompat"), Some(3));
+        let err_code = run("error");
+        assert!(err_code != Some(0) && err_code != Some(3), "{err_code:?}");
+        std::fs::remove_dir_all(root).ok();
     }
 }

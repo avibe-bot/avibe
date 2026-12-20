@@ -57,8 +57,10 @@ pub use launcher::{
     DESKTOP_NPM_CLI_ENV, DESKTOP_RUNTIME_ROOT_ENV, UV_TOOL_BIN_DIR_ENV, VIBE_PATH_ENV,
 };
 pub use migration::{
-    DatabaseRevisionCheck, HostTakeoverOps, LauncherVerificationError, MigrationStore, TakeoverOfferStatus,
-    TakeoverOutcome, TakeoverProgressStep, TakeoverStep, TakeoverTimeouts, MIGRATION_STATE_FILE_NAME,
+    current_avibe_home, recover_pending_journal, AutostartState, DatabaseRevisionCheck, ExternalVerbOutcome,
+    HostTakeoverOps, InProgressTakeoverJournal, JournalRecoveryOutcome, LauncherVerificationError, LockState,
+    MigrationStore, TakeoverFailureReason, TakeoverOfferStatus, TakeoverOutcome, TakeoverProgressStep, TakeoverStep,
+    TakeoverTimeouts, MIGRATION_STATE_FILE_NAME,
 };
 pub use origin::{
     is_shell_ui_url, wait_for_shell_ui_url, LoopbackOrigin, OriginError, ShellUiUrlWaitError, DEV_SERVER_PORT,

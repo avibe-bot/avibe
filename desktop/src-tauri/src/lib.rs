@@ -1193,20 +1193,35 @@ const SESSION_END_STOP_LIMIT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "macos")]
 fn stop_for_session_end(app: &AppHandle) -> Option<impl std::future::Future<Output = ()>> {
     let shell = app.state::<Shell>();
+    let takeover_in_progress = app
+        .try_state::<migration::MigrationController>()
+        .is_some_and(|controller| controller.is_in_progress());
     let stop = shell.host.has_owned_runtime() && claim_runtime_stop(&shell.activity);
     let host = shell.host.clone();
     let cleanup = claim_exit_cleanup(app);
     let app = app.clone();
     authorize_exit(&app);
-    if !cleanup && !stop {
+    if !cleanup && !stop && !takeover_in_progress {
         return None;
     }
     Some(async move {
         let _ = tokio::time::timeout(SESSION_END_STOP_LIMIT, async {
+            if takeover_in_progress {
+                let wait = app
+                    .try_state::<migration::MigrationController>()
+                    .and_then(|controller| controller.wait_until_idle());
+                if let Some(wait) = wait {
+                    wait.await;
+                }
+            }
             if cleanup {
                 shutdown_computer_use(&app).await;
             }
-            if stop {
+            if stop
+                || (takeover_in_progress
+                    && host.has_owned_runtime()
+                    && claim_runtime_stop(&app.state::<Shell>().activity))
+            {
                 let _ = host.stop_owned_runtime().await;
             }
         })
@@ -2461,7 +2476,10 @@ fn start_bootstrap_when_shell_url_ready(
                     return;
                 }
                 updater::check(app.clone(), false);
-                let _ = spawn_bootstrap(app, BootstrapTrigger::Launch);
+                tauri::async_runtime::spawn(async move {
+                    migration::recover_pending_journals_on_startup(&app).await;
+                    let _ = spawn_bootstrap(app, BootstrapTrigger::Launch);
+                });
             }
             Err(error) => {
                 #[cfg(feature = "bundled-runtime")]
