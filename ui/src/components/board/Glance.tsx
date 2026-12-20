@@ -6,11 +6,16 @@
 // Props-only view; no network reads or effects.
 import * as React from 'react';
 import clsx from 'clsx';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
 import { BotFace } from '@/components/workbench/bots/BotFace';
-import type { GlanceAskItem, GlanceDotColumn, GlanceLane } from '@/lib/board';
+import {
+  chevronPath,
+  type GlanceAskItem,
+  type GlanceDotColumn,
+  type GlanceLane,
+} from '@/lib/board';
 
 import { AskLine } from './AskLine';
 import {
@@ -21,16 +26,53 @@ import {
 } from './glanceHelpers';
 import { PhaseDot } from './PhaseDot';
 
-const STRIP = 'relative bg-linear-to-b from-surface/65 to-surface/55 shadow-live-strip';
-const BOTTOM_STRIP = 'relative bg-linear-to-b from-surface/65 to-surface/55 shadow-live-foot';
+const HEAD_LOOK = 'bg-linear-to-b from-surface/90 to-surface/70';
+const HEAD_ONLY_LOOK = 'bg-linear-to-b from-surface/90 to-surface/70 shadow-live-foot';
+const STRIP_LOOK = 'bg-linear-to-b from-surface/65 to-surface/55 shadow-live-strip';
+const BOTTOM_STRIP_LOOK = 'bg-linear-to-b from-surface/65 to-surface/55 shadow-live-foot';
+const FOOT_LOOK = 'bg-linear-to-b from-surface/60 to-surface/50 shadow-live-foot';
+const STRIP = `relative ${STRIP_LOOK}`;
+const BOTTOM_STRIP = `relative ${BOTTOM_STRIP_LOOK}`;
 
-/** The handle words: 「展开」 when closed, 「收起」 when open (used by the optional `onExpand` handle). */
+/** The handle arrow and words: 「展开」 when closed, 「收起」 when open; arrow flattens mid-flight (plan §6). */
 export function HandleWords({ open: opened }: { open: boolean }) {
   const { t } = useTranslation();
   return (
-    <span className="inline-flex items-center gap-1.5 text-scope-row font-semibold leading-none text-foreground">
-      <ChevronDown className={clsx('size-4 text-muted', opened && 'rotate-180')} />
-      {t(opened ? 'live.collapse' : 'live.expand')}
+    <span
+      data-live-m="handle"
+      className="pointer-events-none inline-flex items-center gap-1.5 text-scope-row font-semibold leading-none text-foreground"
+    >
+      <svg
+        data-live-handle-chev=""
+        width={18}
+        height={18}
+        viewBox="0 0 18 18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth={2.2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+        className="size-4.5 shrink-0 text-muted transition-colors group-hover/handle:text-foreground"
+      >
+        <path d={chevronPath(opened ? -1 : 1)} />
+      </svg>
+      <span className="inline-grid">
+        <span
+          data-live-handle-word="expand"
+          aria-hidden={opened || undefined}
+          className={clsx('col-start-1 row-start-1 whitespace-nowrap', opened && 'opacity-0')}
+        >
+          {t('live.expand')}
+        </span>
+        <span
+          data-live-handle-word="collapse"
+          aria-hidden={!opened || undefined}
+          className={clsx('col-start-1 row-start-1 whitespace-nowrap', !opened && 'opacity-0')}
+        >
+          {t('live.collapse')}
+        </span>
+      </span>
     </span>
   );
 }
@@ -38,10 +80,12 @@ export function HandleWords({ open: opened }: { open: boolean }) {
 /** A Bot's Sessions as one row of wordless dots in column order (卡住, 推进中, 等待中, 今天完成),
  *  with one concise screen-reader summary label on the enclosing `role="img"` element. */
 function DotField({
+  botId,
   columns,
   phone,
   still,
 }: {
+  botId: string;
   columns: readonly GlanceDotColumn[];
   phone: boolean;
   still: boolean;
@@ -61,13 +105,20 @@ function DotField({
       {columns.map((column) => (
         <span key={column.phase} data-dot-column={column.phase} className="flex flex-wrap items-center gap-0.75">
           {column.dots.map((dot) => (
-            <PhaseDot
+            <i
               key={dot.sessionId}
-              phase={dot.phase}
-              hold={dot.hold}
-              sessionId={dot.sessionId}
-              still={still}
-            />
+              data-live-m={`dot:${dot.sessionId}`}
+              data-live-dot-bot={botId}
+              data-live-dot-phase={dot.phase}
+              className="inline-flex shrink-0 not-italic"
+            >
+              <PhaseDot
+                phase={dot.phase}
+                hold={dot.hold}
+                sessionId={dot.sessionId}
+                still={still}
+              />
+            </i>
           ))}
         </span>
       ))}
@@ -90,6 +141,7 @@ const TailButton = React.forwardRef<HTMLButtonElement, TailButtonProps>(function
       ref={ref}
       type="button"
       data-glance-tail={botHandle}
+      data-live-m={`tail:${botHandle}`}
       {...props}
       className={clsx(
         GLANCE_LINE_ROW,
@@ -149,13 +201,20 @@ function BotStrip({
   const below = lane.topAsks.length > 0 || tailText !== null;
   const face =
     lane.handle !== null ? (
-      <span data-live-bot-face={lane.id} className="inline-flex shrink-0">
+      <span
+        data-live-bot-face={lane.id}
+        data-live-m={`face:${lane.id}`}
+        data-live-ms=""
+        className="inline-flex shrink-0"
+      >
         <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} />
       </span>
     ) : null;
   const name = (
     <b
       data-live-bot-name={lane.id}
+      data-live-m={`name:${lane.id}`}
+      data-live-ms=""
       className={clsx(
         'truncate font-bold tracking-tight text-foreground',
         phone ? 'text-lg' : 'max-w-48 text-base',
@@ -185,8 +244,11 @@ function BotStrip({
       aria-label={lane.name}
       data-glance-bot={lane.id}
       data-live-bot={lane.id}
+      data-live-plate={`bot:${lane.id}`}
+      data-live-look={isSheetBottom ? BOTTOM_STRIP_LOOK : STRIP_LOOK}
       className={clsx(
         isSheetBottom ? BOTTOM_STRIP : STRIP,
+        isSheetBottom && 'rounded-b-3xl',
         'flex flex-col',
         phone ? 'px-5.5 pt-4' : 'px-6 pt-4 @[700px]:px-9',
         below ? 'pb-2' : phone ? 'pb-3.5' : 'pb-4',
@@ -199,13 +261,17 @@ function BotStrip({
             <span className="flex min-w-0 flex-1">{name}</span>
           </div>
           {lane.sentence !== null && (
-            <p data-live-bot-sentence={lane.id} className="line-clamp-2 pt-1.75 text-scope-lead text-muted">
+            <p
+              data-live-bot-sentence={lane.id}
+              data-live-m={`say:${lane.id}`}
+              className="line-clamp-2 pt-1.75 text-scope-lead text-muted"
+            >
               {lane.sentence}
             </p>
           )}
           {lane.columns.length > 0 && (
             <div className="pt-2.75">
-              <DotField columns={lane.columns} phone still={still} />
+              <DotField botId={lane.id} columns={lane.columns} phone still={still} />
             </div>
           )}
         </>
@@ -222,6 +288,7 @@ function BotStrip({
             {lane.sentence !== null && (
               <p
                 data-live-bot-sentence={lane.id}
+                data-live-m={`say:${lane.id}`}
                 className="ml-3.5 min-w-0 flex-1 truncate text-scope-row text-muted @[700px]:mr-7"
               >
                 {lane.sentence}
@@ -230,7 +297,7 @@ function BotStrip({
           </div>
           {lane.columns.length > 0 ? (
             <span className="flex pl-10.5 pt-2 @[700px]:w-71 @[700px]:shrink-0 @[700px]:pl-0 @[700px]:pt-0">
-              <DotField columns={lane.columns} phone={false} still={still} />
+              <DotField botId={lane.id} columns={lane.columns} phone={false} still={still} />
             </span>
           ) : (
             <span
@@ -272,23 +339,31 @@ export function Glance({
   const headingId = React.useId();
   const hasHandle = Boolean(onExpand);
 
+  const headOnly = lanes.length === 0 && !hasHandle;
+
   return (
     <section
       data-glance=""
+      data-live-plate="sheet"
+      data-live-look="shadow-live-sheet"
       aria-labelledby={headingId}
       className={clsx('@container flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}
     >
       <div
         data-live-head=""
+        data-live-plate="head"
+        data-live-look={headOnly ? HEAD_ONLY_LOOK : HEAD_LOOK}
         className={clsx(
-          'relative bg-linear-to-b from-surface/90 to-surface/70',
-          lanes.length === 0 && !hasHandle && 'shadow-live-foot',
+          'relative rounded-t-3xl',
+          HEAD_LOOK,
+          headOnly && 'rounded-b-3xl shadow-live-foot',
           phone ? 'px-5.5 pb-3 pt-4.5' : 'px-6 pb-3.5 pt-5 @[700px]:px-9',
         )}
       >
         <span
+          data-live-plate-sheen=""
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 bg-linear-to-br from-surface/75 to-transparent to-30%"
+          className="pointer-events-none absolute inset-0 rounded-[inherit] bg-linear-to-br from-surface/75 to-transparent to-30%"
         />
         <div className="relative flex items-center justify-between gap-4">
           <h2
@@ -298,10 +373,14 @@ export function Glance({
               phone ? 'leading-7' : 'leading-7.5',
             )}
           >
-            {t('live.title')}
+            <span data-live-m="title" data-live-ms="" className="inline-block">
+              {t('live.title')}
+            </span>
           </h2>
           {allClear && (
-            <span className="whitespace-nowrap text-scope-row text-muted">{t('live.clear')}</span>
+            <span data-live-m="out" className="whitespace-nowrap text-scope-row text-muted">
+              {t('live.clear')}
+            </span>
           )}
         </div>
       </div>
@@ -325,10 +404,14 @@ export function Glance({
           type="button"
           data-glance-handle=""
           data-live-handle="closed"
+          data-live-plate="foot"
+          data-live-look={FOOT_LOOK}
           onClick={onExpand}
+          aria-expanded={false}
           aria-label={t('live.expand')}
           className={clsx(
-            'press press-surface relative grid w-full place-items-center bg-linear-to-b from-surface/60 to-surface/50 shadow-live-foot focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            'group/handle press press-surface relative grid w-full cursor-grab touch-none select-none place-items-center rounded-b-3xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            FOOT_LOOK,
             phone ? 'h-12' : 'h-11.5',
           )}
         >

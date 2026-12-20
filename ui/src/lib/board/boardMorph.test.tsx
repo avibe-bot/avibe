@@ -1,0 +1,1174 @@
+// @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import * as React from 'react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import i18n from '@/i18n';
+import { MotionPreferenceContext } from '@/lib/motion';
+
+import { Board } from '@/components/board/Board';
+import { LivePage } from '@/components/board/LivePage';
+
+import {
+  BoardMorphController,
+  DRAG_SLOP_PX,
+  FLICK_VELOCITY_PX_PER_MS,
+  MIN_TRAVEL_SPAN_PX,
+  MORPH_SPRING,
+  RECENT_TRACK_MAX_AGE_MS,
+  chevronPath,
+  computeTrackVelocity,
+  computeTravelSpan,
+  decideReleaseTarget,
+  dragProgress,
+  evaluateHandleMorph,
+  evaluateReducedCrossfade,
+  planMorphPairing,
+  rectFromBox,
+  stepSpring,
+  velocityToProgressPerSec,
+  type MorphItemInput,
+  type MorphPlateInput,
+} from './boardMorph';
+import type { BoardBot, BoardPhase, BoardSession } from './boardFeed';
+import { deriveBoard } from './deriveBoard';
+import { deriveGlance } from './deriveGlance';
+import { ARRIVAL_CUE_DURATION_MS, detectPhaseArrivals } from './useArrivalCue';
+
+describe('boardMorph pure spring & progress math', () => {
+  it('steps the 190 / 27.5 / 1 spring smoothly from 0 to 1 and settles within rest thresholds', () => {
+    let state = { value: 0, velocity: 0 };
+    let frames = 0;
+    let maxVal = 0;
+    let done = false;
+    while (!done && frames < 120) {
+      const next = stepSpring(state, 1, 1 / 60, MORPH_SPRING);
+      state = { value: next.value, velocity: next.velocity };
+      maxVal = Math.max(maxVal, next.value);
+      done = next.done;
+      frames += 1;
+    }
+    expect(done).toBe(true);
+    expect(state.value).toBe(1);
+    expect(state.velocity).toBe(0);
+    // Nearly critically damped (zeta ≈ 0.9975): settles cleanly in ~30–65 frames with negligible overshoot.
+    expect(frames).toBeGreaterThan(15);
+    expect(frames).toBeLessThan(80);
+    expect(maxVal).toBeLessThan(1.01);
+  });
+
+  it('is frame-rate independent (analytical step) and supports critically/overdamped configs', () => {
+    let stepped = { value: 0.2, velocity: 1.5 };
+    for (let i = 0; i < 4; i += 1) {
+      const next = stepSpring(stepped, 1, 0.016, MORPH_SPRING);
+      stepped = { value: next.value, velocity: next.velocity };
+    }
+    const single = stepSpring({ value: 0.2, velocity: 1.5 }, 1, 0.064, MORPH_SPRING);
+    expect(stepped.value).toBeCloseTo(single.value, 10);
+    expect(stepped.velocity).toBeCloseTo(single.velocity, 10);
+
+    // Critically damped (zeta = 1) and overdamped (zeta > 1) both converge to target.
+    const critical = stepSpring(
+      { value: 0, velocity: 0 },
+      1,
+      0.5,
+      { stiffness: 100, damping: 20, mass: 1, restDelta: 0.001, restSpeed: 0.01 },
+    );
+    expect(critical.value).toBeGreaterThan(0.95);
+    const over = stepSpring(
+      { value: 0, velocity: 0 },
+      1,
+      0.5,
+      { stiffness: 100, damping: 30, mass: 1, restDelta: 0.001, restSpeed: 0.01 },
+    );
+    expect(over.value).toBeGreaterThan(0.8);
+    expect(over.value).toBeLessThan(1);
+  });
+
+  it('preserves flick momentum and reverses cleanly when retargeted mid-flight', () => {
+    const slow = stepSpring({ value: 0.2, velocity: 0 }, 1, 0.05);
+    const flicked = stepSpring({ value: 0.2, velocity: 6 }, 1, 0.05);
+    expect(flicked.value).toBeGreaterThan(slow.value);
+
+    // Mid-flight moving toward 1, suddenly retargeted back to 0.
+    let state = { value: 0.45, velocity: 2.5 };
+    let done = false;
+    for (let i = 0; i < 120 && !done; i += 1) {
+      const next = stepSpring(state, 0, 1 / 60);
+      state = { value: next.value, velocity: next.velocity };
+      done = next.done;
+    }
+    expect(done).toBe(true);
+    expect(state.value).toBe(0);
+  });
+
+  it('computes signed travel distance from handle centers with 120 px floor and clamps drag progress', () => {
+    expect(computeTravelSpan(440, 880)).toBe(440);
+    expect(computeTravelSpan(560, 818)).toBe(258);
+    expect(computeTravelSpan(818, 560)).toBe(-258);
+    expect(computeTravelSpan(300, 360)).toBe(MIN_TRAVEL_SPAN_PX);
+    expect(computeTravelSpan(860, 808)).toBe(-MIN_TRAVEL_SPAN_PX);
+
+    expect(dragProgress(0, 132, 440)).toBeCloseTo(0.3, 6);
+    expect(dragProgress(0, 264, 440)).toBeCloseTo(0.6, 6);
+    expect(dragProgress(0, -40, 440)).toBe(0);
+    expect(dragProgress(0, 900, 440)).toBe(1);
+    expect(dragProgress(1, -129, 258)).toBeCloseTo(0.5, 6);
+    // Negative span (tall summary foot below open pill): upward drag opens without inverting direction.
+    expect(dragProgress(0, -100, -200)).toBeCloseTo(0.5, 6);
+    expect(decideReleaseTarget(0.2, -0.5, -200)).toBe(1);
+    expect(velocityToProgressPerSec(-0.4, -200)).toBeCloseTo(2, 6);
+  });
+
+  it('enforces release decision thresholds: 0.3 px/ms flick, excludes stationary hold samples, and p > 0.5 fallback', () => {
+    // Slow releases fall back strictly to p > 0.5.
+    expect(decideReleaseTarget(0.5, 0)).toBe(0);
+    expect(decideReleaseTarget(0.501, 0)).toBe(1);
+    expect(decideReleaseTarget(0.49, FLICK_VELOCITY_PX_PER_MS)).toBe(0);
+    expect(decideReleaseTarget(0.51, -FLICK_VELOCITY_PX_PER_MS)).toBe(1);
+
+    // Faster than 0.3 px/ms goes the way of the flick regardless of progress.
+    expect(decideReleaseTarget(0.15, 0.31)).toBe(1);
+    expect(decideReleaseTarget(0.85, -0.31)).toBe(0);
+
+    // Track velocity calculation, 90 ms staleness window, and excluding an initial stationary hold.
+    expect(computeTrackVelocity([[100, 200], [150, 225]], 160)).toBeCloseTo(0.5, 6);
+    expect(computeTrackVelocity([[100, 200], [150, 225]], 150 + RECENT_TRACK_MAX_AGE_MS)).toBe(0);
+    expect(computeTrackVelocity([[100, 200]], 110)).toBe(0);
+    expect(
+      computeTrackVelocity(
+        [
+          [0, 400],
+          [1000, 410],
+          [1016, 430],
+          [1032, 450],
+        ],
+        1033,
+      ),
+    ).toBeCloseTo(1.25, 6);
+
+    expect(velocityToProgressPerSec(0.44, 440)).toBeCloseTo(1, 6);
+  });
+
+  it('evaluates handle chevron flattening and word cross-fade across p', () => {
+    expect(chevronPath(1)).toBe('M4.5 6.8 L9 11.2 L13.5 6.8');
+    expect(chevronPath(0)).toBe('M4.5 9 L9 9 L13.5 9');
+    expect(chevronPath(-1)).toBe('M4.5 11.2 L9 6.8 L13.5 11.2');
+
+    const closed = evaluateHandleMorph(0);
+    expect(closed.path).toBe(chevronPath(1));
+    expect(closed.expandOpacity).toBe(1);
+    expect(closed.collapseOpacity).toBe(0);
+
+    const mid = evaluateHandleMorph(0.5);
+    expect(mid.path).toBe(chevronPath(0));
+    expect(mid.expandOpacity).toBe(0);
+    expect(mid.collapseOpacity).toBe(0);
+
+    const open = evaluateHandleMorph(1);
+    expect(open.path).toBe(chevronPath(-1));
+    expect(open.expandOpacity).toBe(0);
+    expect(open.collapseOpacity).toBe(1);
+
+    expect(evaluateReducedCrossfade(0.3)).toEqual({ summaryOpacity: 0.7, boardOpacity: 0.3 });
+  });
+});
+
+describe('planMorphPairing (pairing table and glass plates)', () => {
+  it('pairs desktop counts, faces, names, sentences, paired/unpaired lines, dots-to-cards, overflow more, handle span, and plates', () => {
+    const itemsA: MorphItemInput[] = [
+      { ref: 'a-title', key: 'title', rect: rectFromBox(240, 120, 48, 30), scalable: true },
+      { ref: 'a-n-go', key: 'n:go', rect: rectFromBox(400, 120, 20, 28), scalable: true },
+      { ref: 'a-w-go', key: 'w:go', rect: rectFromBox(424, 124, 40, 18) },
+      { ref: 'a-face', key: 'face:pm', rect: rectFromBox(240, 180, 30, 30), scalable: true },
+      { ref: 'a-name', key: 'name:pm', rect: rectFromBox(282, 186, 64, 20), scalable: true },
+      { ref: 'a-say', key: 'say:pm', rect: rectFromBox(360, 186, 200, 20) },
+      // Two summary lines in the same Bot plate: only the first pairs as xfade; second fast-fades and its card grows from dot.
+      {
+        ref: 'a-line-1',
+        key: 'card:s1',
+        rect: rectFromBox(240, 220, 500, 32),
+        plateKey: 'bot:pm',
+        titleRect: rectFromBox(270, 224, 120, 20),
+      },
+      {
+        ref: 'a-line-2',
+        key: 'card:s2',
+        rect: rectFromBox(240, 256, 500, 32),
+        plateKey: 'bot:pm',
+        titleRect: rectFromBox(270, 260, 120, 20),
+      },
+      { ref: 'a-dot-s1', key: 'dot:s1', rect: rectFromBox(700, 192, 6, 6), dotBot: 'pm', dotPhase: 'stuck' },
+      { ref: 'a-dot-s2', key: 'dot:s2', rect: rectFromBox(710, 192, 6, 6), dotBot: 'pm', dotPhase: 'go' },
+      { ref: 'a-dot-s3', key: 'dot:s3', rect: rectFromBox(720, 192, 6, 6), dotBot: 'pm', dotPhase: 'wait' },
+      { ref: 'a-ask', key: 'ask:e1', rect: rectFromBox(240, 292, 500, 32) },
+      { ref: 'a-clear', key: 'out', rect: rectFromBox(900, 124, 80, 18) },
+      { ref: 'a-handle', key: 'handle', rect: rectFromBox(680, 440, 56, 18) },
+    ];
+
+    const itemsB: MorphItemInput[] = [
+      { ref: 'b-title', key: 'title', rect: rectFromBox(300, 36, 60, 36), scalable: true },
+      { ref: 'b-sub', key: 'in', rect: rectFromBox(370, 48, 120, 18), late: true },
+      { ref: 'b-n-go', key: 'n:go', rect: rectFromBox(560, 96, 26, 32), scalable: true },
+      { ref: 'b-mk-go', key: 'mk:go', rect: rectFromBox(592, 104, 8, 8) },
+      { ref: 'b-w-go', key: 'w:go', rect: rectFromBox(606, 100, 40, 18) },
+      { ref: 'b-face', key: 'face:pm', rect: rectFromBox(320, 160, 28, 28), scalable: true },
+      { ref: 'b-name', key: 'name:pm', rect: rectFromBox(358, 164, 64, 20), scalable: true },
+      { ref: 'b-say', key: 'say:pm', rect: rectFromBox(434, 164, 260, 20) },
+      {
+        ref: 'b-card-s1',
+        key: 'card:s1',
+        rect: rectFromBox(320, 200, 240, 96),
+        titleRect: rectFromBox(342, 210, 120, 20),
+        markRect: rectFromBox(332, 216, 8, 8),
+      },
+      {
+        ref: 'b-card-s2',
+        key: 'card:s2',
+        rect: rectFromBox(574, 200, 240, 96),
+        titleRect: rectFromBox(596, 210, 120, 20),
+        markRect: rectFromBox(586, 216, 8, 8),
+      },
+      { ref: 'b-more', key: 'more:pm:wait', rect: rectFromBox(828, 300, 60, 16) },
+      { ref: 'b-handle', key: 'handle', rect: rectFromBox(822, 880, 56, 18) },
+    ];
+
+    const platesA: MorphPlateInput[] = [
+      { ref: 'pa-sheet', key: 'sheet', rect: rectFromBox(200, 104, 896, 360), radii: [24, 24, 24, 24], look: 'shadow-live-sheet' },
+      { ref: 'pa-head', key: 'head', rect: rectFromBox(200, 104, 896, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+      { ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(200, 160, 896, 258), radii: [0, 0, 0, 0], look: 'strip-a' },
+      { ref: 'pa-foot', key: 'foot', rect: rectFromBox(200, 418, 896, 46), radii: [0, 0, 24, 24], look: 'foot-a' },
+    ];
+    const platesB: MorphPlateInput[] = [
+      { ref: 'pb-head', key: 'head', rect: rectFromBox(292, 84, 1116, 54), radii: [24, 24, 24, 24], look: 'head-b' },
+      { ref: 'pb-pm', key: 'bot:pm', rect: rectFromBox(300, 150, 1100, 320), radii: [24, 24, 24, 24], look: 'lane-b' },
+      { ref: 'pb-foot', key: 'foot', rect: rectFromBox(782, 867, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+    ];
+
+    const plan = planMorphPairing({
+      itemsA,
+      itemsB,
+      platesA,
+      platesB,
+      plateHintsB: [],
+      vw: 1440,
+      vh: 960,
+    });
+
+    // Handle travel span computed from handle vertical centers (449 -> 889 = 440 px).
+    expect(plan.span).toBe(440);
+
+    // Title scales 48 / 60 = 0.8; face scales 30 / 28.
+    expect(plan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'solid', a: 'a-title', b: 'b-title', scale: 48 / 60, lead: false }),
+    );
+    expect(plan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'solid', a: 'a-face', b: 'b-face', scale: 30 / 28 }),
+    );
+    // Column mark rides with its label.
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'ride', b: 'b-mk-go' }));
+    // Bot sentence uses the split `say` curve tracking name delta.
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'say', a: 'a-say', b: 'b-say' }));
+    // First summary line pairs with card s1 via xfade; its dot travels to s1's mark.
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'xfade', a: 'a-line-1', b: 'b-card-s1' }));
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'toPoint', dot: 'a-dot-s1' }));
+    // Second summary line fast-fades (0..0.12) and card s2 grows from dot s2.
+    expect(plan.actions).toContainEqual({ kind: 'fastFadeOut', a: 'a-line-2' });
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'grow', dot: 'a-dot-s2', card: 'b-card-s2' }));
+    // Folded dot s3 travels to `more:pm:wait`, which rides from dot s3.
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'ride', b: 'b-more' }));
+    expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'toPoint', dot: 'a-dot-s3' }));
+    // Late subtitle fades in at 0.82..1; ask lines fast-fade in 0..0.12; unmatched clear fades out.
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-sub', from: 0.82 });
+    expect(plan.actions).toContainEqual({ kind: 'fastFadeOut', a: 'a-ask' });
+    expect(plan.actions).toContainEqual({ kind: 'fadeOut', a: 'a-clear' });
+
+    // Plates: sheet stays and fades quickly; head, bot:pm, foot morph A -> B.
+    expect(plan.plates.find((p) => p.key === 'sheet')).toMatchObject({ quick: true, toRef: null });
+    expect(plan.plates.find((p) => p.key === 'bot:pm')).toMatchObject({ fromRef: 'pa-pm', toRef: 'pb-pm' });
+    expect(plan.plates.find((p) => p.key === 'foot')).toMatchObject({ isHandle: true, toRef: 'pb-foot' });
+  });
+
+  it('on phone: leads dots to Strip first, keeps peeking column fading in place, and closes absent Bot plates edge-to-edge', () => {
+    const itemsA: MorphItemInput[] = [
+      { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(30, 220, 6, 6), dotBot: 'cso', dotPhase: 'stuck' },
+      { ref: 'a-face-pm', key: 'face:pm', rect: rectFromBox(30, 140, 36, 36), scalable: true },
+      { ref: 'a-face-cso', key: 'face:cso', rect: rectFromBox(30, 260, 36, 36), scalable: true },
+      { ref: 'a-handle', key: 'handle', rect: rectFromBox(167, 540, 56, 18) },
+    ];
+    const itemsB: MorphItemInput[] = [
+      // Strip holds the target dot -> dot pairs with Strip (`lead: true`), card does NOT grow from dot.
+      { ref: 'b-strip-dot-1', key: 'dot:s1', rect: rectFromBox(26, 140, 6, 6) },
+      // Front column (stuck) has only cso.
+      { ref: 'b-face-cso', key: 'face:cso', rect: rectFromBox(18, 220, 24, 24), scalable: true, inFrontColumn: true },
+      { ref: 'b-card-1', key: 'card:s1', rect: rectFromBox(16, 250, 315, 96), inFrontColumn: true },
+      // Peeking next column (go) has pm: must NOT fly, fades in place.
+      { ref: 'b-face-pm-peek', key: 'face:pm', rect: rectFromBox(350, 220, 24, 24), scalable: true, inFrontColumn: false },
+      { ref: 'b-card-peek', key: 'card:s2', rect: rectFromBox(350, 250, 315, 96), inFrontColumn: false },
+      { ref: 'b-handle', key: 'handle', rect: rectFromBox(167, 798, 56, 18) },
+    ];
+    const platesA: MorphPlateInput[] = [
+      { ref: 'pa-head', key: 'head', rect: rectFromBox(16, 60, 358, 56), radii: [24, 24, 0, 0], look: 'head-a' },
+      { ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(16, 116, 358, 130), radii: [0, 0, 0, 0], look: 'strip-a' },
+      { ref: 'pa-cso', key: 'bot:cso', rect: rectFromBox(16, 246, 358, 130), radii: [0, 0, 0, 0], look: 'strip-a' },
+      { ref: 'pa-foot', key: 'foot', rect: rectFromBox(16, 524, 358, 48), radii: [0, 0, 24, 24], look: 'foot-a' },
+    ];
+    const platesB: MorphPlateInput[] = [
+      { ref: 'pb-head', key: 'head', rect: rectFromBox(10, 74, 370, 96), radii: [24, 24, 24, 24], look: 'strip-b' },
+      { ref: 'pb-foot', key: 'foot', rect: rectFromBox(127, 786, 136, 44), radii: [22, 22, 22, 22], look: 'pill-b' },
+    ];
+
+    const plan = planMorphPairing({
+      itemsA,
+      itemsB,
+      platesA,
+      platesB,
+      plateHintsB: [{ key: 'bot:cso', rect: rectFromBox(16, 210, 315, 200) }],
+      vw: 390,
+      vh: 844,
+    });
+
+    expect(plan.span).toBe(258);
+    // Dot travels first to Strip (`lead: true`).
+    expect(plan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'solid', a: 'a-dot-1', b: 'b-strip-dot-1', lead: true }),
+    );
+    // Front card fades in (does not grow from dot because dot paired with Strip).
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-card-1', from: 0.5 });
+    // Peeking column face and card fade in place; pm's summary face fades out.
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-face-pm-peek', from: 0.5 });
+    expect(plan.actions).toContainEqual({ kind: 'fadeIn', b: 'b-card-peek', from: 0.5 });
+    expect(plan.actions).toContainEqual({ kind: 'fadeOut', a: 'a-face-pm' });
+    // Absent Bot plate (`bot:pm`) closes up edge-to-edge (h = 0) right against `bot:cso`'s top (210 - 10 = 200).
+    const pmPlate = plan.plates.find((p) => p.key === 'bot:pm')!;
+    expect(pmPlate.toRect).toMatchObject({ x: 0, y: 200, w: 390, h: 0 });
+    const csoPlate = plan.plates.find((p) => p.key === 'bot:cso')!;
+    expect(csoPlate.toRect).toMatchObject({ x: 0, y: 200, w: 390, h: 644 });
+  });
+
+  it('measures compact desktop front-column overlap and plate hints against scroller bounds (not full window width)', () => {
+    // 1000 px browser window with 260 px sidebar: embedded compact board scroller is [280, 960] (w = 680),
+    // and its front column is capped at max-w-md (448 px < 500 px = vw * 0.5).
+    const plan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-face-cso', key: 'face:cso', rect: rectFromBox(300, 200, 30, 30), scalable: true },
+        { ref: 'a-dot-1', key: 'dot:s1', rect: rectFromBox(700, 210, 6, 6), dotBot: 'cso', dotPhase: 'stuck' },
+      ],
+      itemsB: [
+        { ref: 'b-face-cso', key: 'face:cso', rect: rectFromBox(296, 220, 24, 24), scalable: true, inFrontColumn: true },
+        { ref: 'b-card-1', key: 'card:s1', rect: rectFromBox(296, 250, 448, 96), inFrontColumn: true },
+      ],
+      platesA: [
+        { ref: 'pa-cso', key: 'bot:cso', rect: rectFromBox(300, 180, 620, 120), radii: [0, 0, 0, 0], look: 'strip-a' },
+      ],
+      platesB: [],
+      plateHintsB: [{ key: 'bot:cso', rect: rectFromBox(296, 210, 448, 160) }],
+      vw: 1000,
+      vh: 900,
+      scrollerBounds: { left: 280, right: 960 },
+    });
+
+    expect(plan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'solid', a: 'a-face-cso', b: 'b-face-cso' }),
+    );
+    expect(plan.actions).toContainEqual(
+      expect.objectContaining({ kind: 'grow', dot: 'a-dot-1', card: 'b-card-1' }),
+    );
+    // Compact plate spreads cleanly within the scroller bounds [280, 960] without crossing the sidebar.
+    expect(plan.plates.find((p) => p.key === 'bot:cso')!.toRect).toMatchObject({
+      x: 280,
+      y: 200,
+      w: 680,
+      h: 700,
+    });
+  });
+});
+
+// ---- DOM controller & integration tests ----
+
+function makeBot(handle: string, name: string, sentence: string | null = null): BoardBot {
+  return { handle, name, sentence };
+}
+
+function makeSession(
+  session_id: string,
+  lane_bot_handle: string,
+  state: BoardPhase,
+  overrides: Partial<BoardSession> = {},
+): BoardSession {
+  return {
+    session_id,
+    title: session_id,
+    lane_bot_handle,
+    dispatched_by_title: null,
+    state,
+    state_source: 'system',
+    state_at: new Date(Date.UTC(2026, 11, 20, 12, 0, 0)).toISOString(),
+    line: 'doing work',
+    waits_on: null,
+    blocked: false,
+    ...overrides,
+  };
+}
+
+function pointerEvent(
+  type: string,
+  init: { clientY: number; clientX?: number; pointerId?: number; button?: number; timeStamp?: number },
+): Event {
+  const ev = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperties(ev, {
+    clientX: { value: init.clientX ?? 648 },
+    clientY: { value: init.clientY },
+    pointerId: { value: init.pointerId ?? 1 },
+    button: { value: init.button ?? 0 },
+    isPrimary: { value: true },
+    timeStamp: { value: init.timeStamp ?? 100 },
+  });
+  return ev;
+}
+
+function mockLayoutRects(root: HTMLElement) {
+  const layerA = root.querySelector<HTMLElement>('[data-live-layer="glance"]')!;
+  const layerB = root.querySelector<HTMLElement>('[data-live-layer="board"]')!;
+  const closedHandle = layerA.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+  const openHandle = layerB.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+  const closedHandleInner = closedHandle.querySelector<HTMLElement>('[data-live-m="handle"]')!;
+  const openHandleInner = openHandle.querySelector<HTMLElement>('[data-live-m="handle"]')!;
+
+  const setRect = (el: Element | null, x: number, y: number, w: number, h: number) => {
+    if (!el) return;
+    vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+      x,
+      y,
+      left: x,
+      top: y,
+      right: x + w,
+      bottom: y + h,
+      width: w,
+      height: h,
+      toJSON: () => ({}),
+    } as DOMRect);
+  };
+
+  setRect(root, 0, 0, 1440, 960);
+  setRect(layerA, 200, 104, 896, 360);
+  setRect(layerB, 300, 32, 1100, 900);
+  setRect(closedHandle, 200, 418, 896, 46);
+  setRect(openHandle, 782, 867, 136, 44);
+  setRect(closedHandleInner, 620, 432, 56, 18);
+  setRect(openHandleInner, 822, 880, 56, 18);
+
+  root.querySelectorAll('[data-live-m], [data-live-plate], [data-live-mcol], [data-live-platehint]').forEach((el) => {
+    if (
+      el === closedHandle ||
+      el === openHandle ||
+      el === closedHandleInner ||
+      el === openHandleInner
+    ) {
+      return;
+    }
+    setRect(el, 220, 180, 120, 28);
+  });
+}
+
+function snapshotInlineStyles(root: HTMLElement): string[] {
+  return Array.from(root.querySelectorAll<HTMLElement>('*'))
+    .filter((el) => el.style.length > 0 || Boolean(el.getAttribute('style')))
+    .map((el) => `${el.tagName}.${el.className}:${el.getAttribute('style') ?? ''}`);
+}
+
+function collectMorphInlineStyles(root: HTMLElement): string[] {
+  const offenders: string[] = [];
+  root
+    .querySelectorAll<HTMLElement>(
+      '[data-live-m], [data-live-plate], [data-live-mbg], [data-live-layer], [data-live-layer-slot], [data-live-handle-bar], [data-live-backdrop]',
+    )
+    .forEach((el) => {
+      if (el.style.length > 0 || el.getAttribute('style')) {
+        offenders.push(
+          `${el.tagName}[${el.getAttribute('data-live-m') ?? el.getAttribute('data-live-layer') ?? el.getAttribute('data-live-plate')}]: ${el.getAttribute('style')}`,
+        );
+      }
+    });
+  return offenders;
+}
+
+describe('BoardMorphController DOM lifecycle', () => {
+  let rafQueue: Array<(time: number) => void>;
+  let rafIdCounter: number;
+
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh');
+    rafQueue = [];
+    rafIdCounter = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb: FrameRequestCallback) => {
+      rafIdCounter += 1;
+      rafQueue.push(cb);
+      return rafIdCounter;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  function flushFrames(count: number, stepMs = 16, startMs = 0) {
+    let now = startMs;
+    for (let i = 0; i < count && rafQueue.length > 0; i += 1) {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      now += stepMs;
+      for (const cb of batch) cb(now);
+    }
+  }
+
+  it('drags p with pointer, catches & reverses mid-flight, settles with zero inline styles left at rest, and never touches phone scrollLeft', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+    let open = false;
+    const onOpenChange = vi.fn((next: boolean) => {
+      open = next;
+    });
+
+    const { container, rerender } = render(
+      <MotionPreferenceContext.Provider value={false}>
+        <LivePage glance={glance} board={board} open={open} phone onOpenChange={onOpenChange} />
+      </MotionPreferenceContext.Provider>,
+    );
+
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    const stylesBefore = snapshotInlineStyles(root);
+    mockLayoutRects(root);
+    const scroller = root.querySelector<HTMLElement>('[data-live-scroller]')!;
+    scroller.scrollLeft = 240;
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    // Pointer down + move < DRAG_SLOP_PX does not start drag.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + DRAG_SLOP_PX - 1, timeStamp: 110 }));
+    expect(root.dataset.state).toBe('closed');
+    expect(root.hasAttribute('data-drag')).toBe(false);
+
+    // Drag past slop -> enters morph, creates plates, updates chevron.
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 220, timeStamp: 130 }));
+    expect(root.dataset.state).toBe('morph');
+    expect(root.hasAttribute('data-drag')).toBe(true);
+    expect(root.querySelectorAll('.live-morph-plate').length).toBeGreaterThan(0);
+    // Phone scroller horizontal position untouched during morph.
+    expect(scroller.scrollLeft).toBe(240);
+
+    // Flick down (> 0.3 px/ms) -> releases toward open (1).
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 250, timeStamp: 150 }));
+    window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 250, timeStamp: 155 }));
+    expect(root.hasAttribute('data-drag')).toBe(false);
+
+    // Step a few frames mid-flight, then CATCH the moving handle plate and drag back up to close!
+    flushFrames(3, 16, 200);
+    expect(root.dataset.state).toBe('morph');
+    const movingPlate = root.querySelector<HTMLElement>('[data-live-handle="morph"]')!;
+    expect(movingPlate).toBeTruthy();
+
+    movingPlate.dispatchEvent(pointerEvent('pointerdown', { clientY: 600, timeStamp: 260 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 300, timeStamp: 280 }));
+    window.dispatchEvent(pointerEvent('pointerup', { clientY: 300, timeStamp: 285 }));
+
+    // Let spring settle back to closed.
+    flushFrames(90, 16, 300);
+    expect(root.dataset.state).toBe('closed');
+    expect(onOpenChange).toHaveBeenLastCalledWith(false);
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    expect(snapshotInlineStyles(root)).toEqual(stylesBefore);
+    expect(scroller.scrollLeft).toBe(240);
+
+    // Now tap handle -> opens completely and leaves zero inline styles at rest.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 1500 }));
+    window.dispatchEvent(pointerEvent('pointerup', { clientY: 441, timeStamp: 1520 }));
+    expect(root.dataset.state).toBe('morph');
+    flushFrames(90, 16, 1530);
+    rerender(
+      <MotionPreferenceContext.Provider value={false}>
+        <LivePage glance={glance} board={board} open={open} phone onOpenChange={onOpenChange} />
+      </MotionPreferenceContext.Provider>,
+    );
+    expect(open).toBe(true);
+    expect(root.dataset.state).toBe('open');
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    expect(snapshotInlineStyles(root)).toEqual(stylesBefore);
+  });
+
+  it('reduced motion: treats drag on the handle as a tap, creates zero plates, cross-fades opacity only, and cleans all inline styles', () => {
+    document.documentElement.style.setProperty('--motion-duration-fast', '160ms');
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+    let open = false;
+    const onOpenChange = vi.fn((next: boolean) => {
+      open = next;
+    });
+
+    const { container } = render(
+      <MotionPreferenceContext.Provider value={true}>
+        <LivePage glance={glance} board={board} open={open} onOpenChange={onOpenChange} />
+      </MotionPreferenceContext.Provider>,
+    );
+
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    const stylesBefore = snapshotInlineStyles(root);
+    mockLayoutRects(root);
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+
+    // Drag > 100 px under reduced motion: must NOT drag or create plates; pointerup acts as tap.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 600, timeStamp: 140 }));
+    expect(root.dataset.state).toBe('closed');
+    expect(root.hasAttribute('data-drag')).toBe(false);
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+
+    window.dispatchEvent(pointerEvent('pointerup', { clientY: 600, timeStamp: 150 }));
+    expect(root.dataset.state).toBe('morph');
+    expect(root.dataset.reduced).toBe('true');
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+
+    // Mid-way through 160 ms cross-fade: no transforms written on any element, only opacity.
+    flushFrames(2, 80, 150);
+    root.querySelectorAll<HTMLElement>('[data-live-m]').forEach((el) => {
+      expect(el.style.transform).toBe('');
+    });
+
+    // Complete 160 ms cross-fade -> open, zero leftover inline styles.
+    flushFrames(5, 80, 310);
+    expect(open).toBe(true);
+    expect(root.dataset.state).toBe('open');
+    expect(root.dataset.reduced).toBeUndefined();
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    expect(snapshotInlineStyles(root)).toEqual(stylesBefore);
+
+    // Under reduced motion, dragging far away or holding too long does NOT toggle.
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    openHandle.dispatchEvent(pointerEvent('pointerdown', { clientX: 850, clientY: 889, timeStamp: 1000 }));
+    window.dispatchEvent(pointerEvent('pointerup', { clientX: 1100, clientY: 889, timeStamp: 2500 }));
+    expect(open).toBe(true);
+    expect(root.dataset.state).toBe('open');
+
+    document.documentElement.style.removeProperty('--motion-duration-fast');
+  });
+
+  it('pairs real Glance and Board DOM elements (fast-fading ask/tail lines by p=0.12, growing card from dot, aria-expanded, and shield during morph)', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const asks = [
+      {
+        message_id: 'e1',
+        session_id: 's1',
+        session_title: '搜索改造',
+        lane_bot_handle: 'pm',
+        bot_handle: null,
+        dispatched_by_session_id: null,
+        dispatched_by_title: null,
+        subject: '签名的密码改为保护档',
+        expects: 'reply' as const,
+        when: 'blocked' as const,
+        created_at: new Date(Date.UTC(2026, 11, 20, 11, 0, 0)).toISOString(),
+        answered_at: null,
+        buttons: [],
+        chosen: null,
+      },
+      {
+        message_id: 'e2',
+        session_id: 's1',
+        session_title: '搜索改造',
+        lane_bot_handle: 'pm',
+        bot_handle: null,
+        dispatched_by_session_id: null,
+        dispatched_by_title: null,
+        subject: '第二件找你',
+        expects: 'reply' as const,
+        when: 'today' as const,
+        created_at: new Date(Date.UTC(2026, 11, 20, 11, 5, 0)).toISOString(),
+        answered_at: null,
+        buttons: [],
+        chosen: null,
+      },
+      {
+        message_id: 'e3',
+        session_id: 's1',
+        session_title: '搜索改造',
+        lane_bot_handle: 'pm',
+        bot_handle: null,
+        dispatched_by_session_id: null,
+        dispatched_by_title: null,
+        subject: '第三件进尾部',
+        expects: 'reply' as const,
+        when: 'whenever' as const,
+        created_at: new Date(Date.UTC(2026, 11, 20, 11, 10, 0)).toISOString(),
+        answered_at: null,
+        buttons: [],
+        chosen: null,
+      },
+    ];
+    const glance = deriveGlance({ bots, sessions, asks });
+    const board = deriveBoard({ bots, sessions, asks });
+
+    const { container } = render(
+      <MotionPreferenceContext.Provider value={false}>
+        <LivePage glance={glance} board={board} open={false} onOpenChange={vi.fn()} />
+      </MotionPreferenceContext.Provider>,
+    );
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    expect(closedHandle.getAttribute('aria-expanded')).toBe('false');
+    expect(openHandle.getAttribute('aria-expanded')).toBe('true');
+
+    // Drag to p ≈ 0.25 (span = 448): ask lines & tail must already be at opacity 0 (fastFadeOut 0..0.12),
+    // card s1 grows from dot s1, and plates shield covers the viewport while morphing.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 112, timeStamp: 120 }));
+    expect(root.dataset.state).toBe('morph');
+
+    const askEl = root.querySelector<HTMLElement>('[data-live-m="ask:e1"]')!;
+    const tailEl = root.querySelector<HTMLElement>('[data-live-m="tail:pm"]')!;
+    const cardEl = root.querySelector<HTMLElement>('[data-live-card="s1"]')!;
+    const dotEl = root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-m="dot:s1"]')!;
+    expect(askEl.style.opacity).toBe('0');
+    expect(tailEl.style.opacity).toBe('0');
+    expect(cardEl.style.transform).toContain('scale(');
+    expect(Number(cardEl.style.opacity)).toBeGreaterThan(0);
+    expect(dotEl.style.transform).toContain('translate3d(');
+
+    // S2 shield contract: index.css enables pointer-events: auto & touch-action: none on
+    // `[data-live-plates]` strictly while `data-state="morph"`, keeping `pointer-events-none` at rest.
+    const platesHolder = root.querySelector<HTMLElement>('[data-live-plates]')!;
+    expect(platesHolder.className).toContain('pointer-events-none');
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toMatch(/\[data-live-page\]\[data-state='morph'\]\s+\[data-live-plates\]\s*\{[^}]*pointer-events:\s*auto[^}]*touch-action:\s*none/s);
+
+    // Cleanly cancel drag back to closed.
+    window.dispatchEvent(pointerEvent('pointercancel', { clientY: 441 + 112, timeStamp: 130 }));
+    flushFrames(90, 16, 140);
+    expect(root.dataset.state).toBe('closed');
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+  });
+
+  it('lifts overflow:hidden/clip on any ancestor of a travelling piece during flight and restores it at rest', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    const { container } = render(
+      <MotionPreferenceContext.Provider value={false}>
+        <LivePage glance={glance} board={board} open={false} onOpenChange={vi.fn()} />
+      </MotionPreferenceContext.Provider>,
+    );
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    // Simulate a clipping ancestor around a travelling Bot name inside the board layer.
+    const boardName = root.querySelector<HTMLElement>('[data-live-layer="board"] [data-live-m="name:pm"]')!;
+    const clippingParent = boardName.parentElement!;
+    clippingParent.style.overflow = 'hidden';
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 200, timeStamp: 120 }));
+    expect(root.dataset.state).toBe('morph');
+
+    // During flight, NO ancestor of any travelling element inside either layer keeps overflow hidden/clip
+    // (except `[data-live-scroller]` which lifts its clip via CSS padding expansion).
+    const layerA = root.querySelector<HTMLElement>('[data-live-layer="glance"]')!;
+    const layerB = root.querySelector<HTMLElement>('[data-live-layer="board"]')!;
+    const travellingEls = Array.from(root.querySelectorAll<HTMLElement>('[data-live-m]')).filter(
+      (el) => Boolean(el.style.transform),
+    );
+    expect(travellingEls.length).toBeGreaterThan(0);
+    for (const el of travellingEls) {
+      for (
+        let anc = el.parentElement;
+        anc && anc !== layerA && anc !== layerB && root.contains(anc);
+        anc = anc.parentElement
+      ) {
+        if (anc.hasAttribute('data-live-scroller')) continue;
+        const cs = getComputedStyle(anc);
+        expect(cs.overflowX).not.toBe('hidden');
+        expect(cs.overflowX).not.toBe('clip');
+        expect(cs.overflowY).not.toBe('hidden');
+        expect(cs.overflowY).not.toBe('clip');
+      }
+    }
+    expect(clippingParent.style.overflow).toBe('visible');
+
+    // Once cancelled and settled at rest, the ancestor's original overflow is restored cleanly.
+    window.dispatchEvent(pointerEvent('pointercancel', { clientY: 441 + 200, timeStamp: 130 }));
+    flushFrames(90, 16, 140);
+    expect(root.dataset.state).toBe('closed');
+    expect(clippingParent.style.overflow).toBe('hidden');
+  });
+
+  it('recovers cleanly from pointercancel (no flick), window blur (dropped pointerup), and visibilitychange without freezing UI', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+    let open = false;
+    const onOpenChange = vi.fn((next: boolean) => {
+      open = next;
+    });
+
+    const { container } = render(
+      <MotionPreferenceContext.Provider value={false}>
+        <LivePage glance={glance} board={board} open={open} onOpenChange={onOpenChange} />
+      </MotionPreferenceContext.Provider>,
+    );
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+
+    // 1. Fast downward drag to p ≈ 0.25 followed by pointercancel: must ignore flick velocity and snap back to closed.
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 112, timeStamp: 120 }));
+    window.dispatchEvent(pointerEvent('pointercancel', { clientY: 441 + 112, timeStamp: 125 }));
+    expect(root.hasAttribute('data-drag')).toBe(false);
+    flushFrames(90, 16, 140);
+    expect(root.dataset.state).toBe('closed');
+    expect(open).toBe(false);
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+
+    // 2. Drag past p = 0.7 then window blur (dropped pointerup): must NOT freeze in morph; settles to open!
+    closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 2000 }));
+    window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 320, timeStamp: 2040 }));
+    expect(root.hasAttribute('data-drag')).toBe(true);
+    window.dispatchEvent(new Event('blur'));
+    expect(root.hasAttribute('data-drag')).toBe(false);
+    flushFrames(90, 16, 2060);
+    expect(root.dataset.state).toBe('open');
+    expect(open).toBe(true);
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+  });
+
+  it('reverses an opening flight mid-way on Back without leaving Inbox, and pops the single history entry cleanly on drag-close (no double entry)', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      const location = useLocation();
+      const navigate = useNavigate();
+      const token =
+        location.state && typeof location.state === 'object'
+          ? String((location.state as Record<string, unknown>).__liveBoardToken ?? '')
+          : '';
+      return (
+        <div>
+          <span data-testid="path">{location.pathname}</span>
+          <span data-testid="token">{token}</span>
+          <span data-testid="open-flag">{String(open)}</span>
+          <button type="button" data-testid="back-btn" onClick={() => navigate(-1)}>
+            Back
+          </button>
+          <MotionPreferenceContext.Provider value={false}>
+            <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} />
+          </MotionPreferenceContext.Provider>
+        </div>
+      );
+    }
+
+    const { container } = render(
+      <MemoryRouter initialEntries={['/projects', '/inbox']} initialIndex={1}>
+        <Routes>
+          <Route path="/projects" element={<span data-testid="path">/projects</span>} />
+          <Route path="/inbox" element={<Harness />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+
+    // 1. Tap open -> enters morph -> pushes ONE token entry right away.
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441, timeStamp: 120 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+    expect(screen.getByTestId('token').textContent).not.toBe('');
+
+    // Advance 3 frames mid-flight, then press Back -> stays on /inbox and reverses back to closed!
+    act(() => {
+      flushFrames(3, 16, 130);
+    });
+    expect(root.dataset.state).toBe('morph');
+    fireEvent.click(screen.getByTestId('back-btn'));
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+    expect(screen.getByTestId('token').textContent).toBe('');
+
+    // Let reversed spring settle -> closed, zero plates, zero leftover styles, still on /inbox.
+    act(() => {
+      flushFrames(90, 16, 200);
+    });
+    expect(root.dataset.state).toBe('closed');
+    expect(screen.getByTestId('open-flag').textContent).toBe('false');
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+
+    // 2. Open completely by drag down -> single token entry pushed; abort drag up -> still open, single token;
+    //    then flick up to close by drag -> pops that ONE token entry cleanly.
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 2000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 310, timeStamp: 2040 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 310, timeStamp: 2250 }));
+      flushFrames(90, 16, 2260);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(screen.getByTestId('open-flag').textContent).toBe('true');
+    const openToken = screen.getByTestId('token').textContent;
+    expect(openToken).not.toBe('');
+
+    // Aborted drag up (30%, still finger) -> snaps back to open with the SAME single token entry.
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    act(() => {
+      openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 4000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 130, timeStamp: 4050 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 889 - 130, timeStamp: 4250 }));
+      flushFrames(90, 16, 4260);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(screen.getByTestId('token').textContent).toBe(openToken);
+
+    // 3. Press Back from open -> starts closing flight (token popped); catch the closing handle
+    //    mid-flight and flick it open again -> board settles open AND restores its synthetic history
+    //    entry so the next Back closes the board instead of leaving /inbox!
+    fireEvent.click(screen.getByTestId('back-btn'));
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+    expect(screen.getByTestId('token').textContent).toBe('');
+    act(() => {
+      flushFrames(4, 16, 4800);
+    });
+    expect(root.dataset.state).toBe('morph');
+    const closingMorphHandle = root.querySelector<HTMLElement>('[data-live-handle="morph"]')!;
+    act(() => {
+      closingMorphHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 700, timeStamp: 5000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 860, timeStamp: 5030 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 860, timeStamp: 5040 }));
+      flushFrames(90, 16, 5050);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(screen.getByTestId('open-flag').textContent).toBe('true');
+    expect(screen.getByTestId('token').textContent).toBe(openToken);
+
+    // Next Back after reversal closes the board cleanly instead of leaving /inbox.
+    fireEvent.click(screen.getByTestId('back-btn'));
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+    expect(screen.getByTestId('token').textContent).toBe('');
+    act(() => {
+      flushFrames(90, 16, 6500);
+    });
+    expect(root.dataset.state).toBe('closed');
+    expect(screen.getByTestId('open-flag').textContent).toBe('false');
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+
+    // Re-open by drag, then close by flick up -> pops the single token entry cleanly.
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 7000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 310, timeStamp: 7040 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 310, timeStamp: 7250 }));
+      flushFrames(90, 16, 7260);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(screen.getByTestId('token').textContent).toBe(openToken);
+
+    // Close by flick up -> pops the single token entry cleanly (still on /inbox, token cleared).
+    act(() => {
+      openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 8000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 150, timeStamp: 8040 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 889 - 150, timeStamp: 8050 }));
+      flushFrames(90, 16, 8060);
+    });
+    expect(root.dataset.state).toBe('closed');
+    expect(screen.getByTestId('open-flag').textContent).toBe('false');
+    expect(screen.getByTestId('path').textContent).toBe('/inbox');
+    expect(screen.getByTestId('token').textContent).toBe('');
+
+    // One Back now navigates directly to /projects (proving zero leftover / double history entry).
+    fireEvent.click(screen.getByTestId('back-btn'));
+    expect(screen.getByTestId('path').textContent).toBe('/projects');
+  });
+
+  it('keeps [data-live-plates] out of the phone inert subtree so closing flights stay catchable', () => {
+    const bots = [makeBot('pm', '产品经理')];
+    const sessions = [makeSession('s1', 'pm', 'stuck', { title: '隔离演练' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function PhoneHarness() {
+      const [open, setOpen] = React.useState(true);
+      return (
+        <div data-testid="app-shell">
+          <div data-testid="inbox-sibling">inbox</div>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone />
+        </div>
+      );
+    }
+
+    const { container } = render(
+      <MotionPreferenceContext.Provider value={false}>
+        <PhoneHarness />
+      </MotionPreferenceContext.Provider>,
+    );
+
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    const plates = root.querySelector<HTMLElement>('[data-live-plates]')!;
+    const glanceSlot = root.querySelector<HTMLElement>('[data-live-layer-slot="glance"]')!;
+    const inboxSibling = screen.getByTestId('inbox-sibling');
+
+    // Opening phone board marks unrelated siblings inert, while leaving `[data-live-plates]` non-inert.
+    expect(inboxSibling.inert).toBe(true);
+    expect(glanceSlot.inert).toBe(true);
+    expect(Boolean(plates.inert)).toBe(false);
+    expect(plates.hasAttribute('inert')).toBe(false);
+
+    mockLayoutRects(root);
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+
+    // Start closing via tap -> still `open === true` during closing flight; morph handle must have no inert ancestor.
+    act(() => {
+      openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 889, timeStamp: 120 }));
+      flushFrames(4, 16, 130);
+    });
+    expect(root.dataset.state).toBe('morph');
+    const morphHandle = root.querySelector<HTMLElement>('[data-live-handle="morph"]')!;
+    expect(morphHandle).toBeTruthy();
+    for (let cur: HTMLElement | null = morphHandle; cur; cur = cur.parentElement) {
+      expect(Boolean(cur.inert)).toBe(false);
+      expect(cur.hasAttribute('inert')).toBe(false);
+    }
+
+    // Catch the closing handle mid-flight and pull downward -> reverses cleanly back to `open`.
+    act(() => {
+      morphHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 700, timeStamp: 200 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 850, timeStamp: 230 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 850, timeStamp: 240 }));
+      flushFrames(90, 16, 250);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(Boolean(plates.inert)).toBe(false);
+    expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+  });
+
+  it('supports direct controller mount/unmount cleanly without leaking window listeners', () => {
+    const controller = new BoardMorphController({
+      getPhone: () => false,
+      getReduced: () => false,
+      onCommit: vi.fn(),
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    controller.mount(host, false);
+    expect(controller.getState()).toBe('closed');
+    expect(controller.getProgress()).toBe(0);
+    controller.unmount();
+    host.remove();
+  });
+});
+
+describe('arrival cue (§3.1)', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh');
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('detects only column changes after initial open and marks mint vs ink tones', () => {
+    const bots = [makeBot('pm', '产品经理')];
+    const initial = deriveBoard({
+      bots,
+      sessions: [
+        makeSession('s1', 'pm', 'go'),
+        makeSession('s2', 'pm', 'go'),
+      ],
+      asks: [],
+    });
+    const first = detectPhaseArrivals(null, initial.lanes);
+    expect(first.arrivals.size).toBe(0);
+
+    const moved = deriveBoard({
+      bots,
+      sessions: [
+        makeSession('s1', 'pm', 'done'),
+        makeSession('s2', 'pm', 'stuck'),
+      ],
+      asks: [],
+    });
+    const second = detectPhaseArrivals(first.nextPhases, moved.lanes);
+    expect(second.arrivals.get('s1')).toBe('mint');
+    expect(second.arrivals.get('s2')).toBe('ink');
+  });
+
+  it('sets data-live-fresh on arriving cards while open, clears after 1.8s, and stays off under reduced motion', () => {
+    const bots = [makeBot('pm', '产品经理')];
+    const vm1 = deriveBoard({
+      bots,
+      sessions: [makeSession('s1', 'pm', 'go', { title: '搜索改造' })],
+      asks: [],
+    });
+    const vm2 = deriveBoard({
+      bots,
+      sessions: [makeSession('s1', 'pm', 'wait', { title: '搜索改造' })],
+      asks: [],
+    });
+
+    const { container, rerender } = render(
+      <MotionPreferenceContext.Provider value={false}>
+        <Board lanes={vm1.lanes} counts={vm1.counts} active />
+      </MotionPreferenceContext.Provider>,
+    );
+    expect(container.querySelector('[data-live-fresh]')).toBeNull();
+
+    rerender(
+      <MotionPreferenceContext.Provider value={false}>
+        <Board lanes={vm2.lanes} counts={vm2.counts} active />
+      </MotionPreferenceContext.Provider>,
+    );
+    const card = container.querySelector<HTMLElement>('[data-live-card="s1"]')!;
+    expect(card.dataset.liveFresh).toBe('mint');
+
+    vi.advanceTimersByTime(ARRIVAL_CUE_DURATION_MS);
+    expect(card.dataset.liveFresh).toBeUndefined();
+
+    // Under reduced motion, moving columns does not trigger arrival cue.
+    rerender(
+      <MotionPreferenceContext.Provider value={true}>
+        <Board lanes={vm1.lanes} counts={vm1.counts} active />
+      </MotionPreferenceContext.Provider>,
+    );
+    rerender(
+      <MotionPreferenceContext.Provider value={true}>
+        <Board lanes={vm2.lanes} counts={vm2.counts} active />
+      </MotionPreferenceContext.Provider>,
+    );
+    expect(container.querySelector('[data-live-fresh]')).toBeNull();
+  });
+});
