@@ -38,7 +38,7 @@ export type UnacknowledgedBoundReply = {
   sessionId: string;
   messageId: string;
   subject: string;
-  revision: string | null;
+  revision: string;
   operationId: string;
 };
 
@@ -90,7 +90,8 @@ function isBoundReply(value: unknown): value is UnacknowledgedBoundReply {
     && candidate.messageId.length > 0
     && typeof candidate.subject === 'string'
     && candidate.subject.trim().length > 0
-    && (candidate.revision === null || (typeof candidate.revision === 'string' && candidate.revision.length > 0))
+    && typeof candidate.revision === 'string'
+    && candidate.revision.trim().length > 0
     && typeof candidate.operationId === 'string'
     && candidate.operationId.length > 0
   );

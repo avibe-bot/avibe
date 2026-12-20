@@ -351,6 +351,7 @@ export const ChatPage: React.FC = () => {
   const {
     armedReply,
     armedReplyRef,
+    replyNotice,
     dismissReply,
     beginBoundSend,
     confirmBoundSend,
@@ -3108,13 +3109,10 @@ export const ChatPage: React.FC = () => {
           }
           return false;
         }
-        if (boundTicket && (boundOutcome === 'duplicate_failed' || boundOutcome === 'duplicate_pending')) {
+        if (boundTicket && boundOutcome === 'duplicate_failed') {
           // A retired duplicate delivery will never run: reset operation_id so the next retry
-          // dispatches fresh. A still-pending duplicate keeps the same operation_id for idempotency.
-          restoreBoundSend(boundTicket, {
-            resetOperationId: boundOutcome === 'duplicate_failed',
-          });
-          if (boundOutcome === 'duplicate_pending') onAccepted?.();
+          // dispatches fresh.
+          restoreBoundSend(boundTicket, { resetOperationId: true });
           if (body?.draft_advanced !== false) {
             void api.recoverSessionDraftAfterRejectedSend(sessionId);
           }
@@ -3124,6 +3122,16 @@ export const ChatPage: React.FC = () => {
             setError(t('live.reply.conflict'));
           }
           return false;
+        }
+        if (boundTicket && boundOutcome === 'duplicate_pending') {
+          // Server already holds this delivery: keep text and chip cleared consistently,
+          // show no error, and keep the idempotent operation_id until a terminal outcome arrives.
+          onAccepted?.();
+          if (sessionId === sessionIdRef.current) {
+            void reloadLatestMessages();
+            void refreshQueue();
+          }
+          return;
         }
         if (!response.ok) {
           if (boundTicket) restoreBoundSend(boundTicket);
@@ -4375,6 +4383,16 @@ export const ChatPage: React.FC = () => {
     [sendMessage],
   );
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
+  const handleDismissReply = useCallback(() => {
+    dismissReply();
+    focusComposerInput();
+  }, [dismissReply, focusComposerInput]);
+  const replyAnnouncement = useMemo(() => {
+    if (!replyNotice) return null;
+    return replyNotice.kind === 'armed'
+      ? t('live.reply.armed', { subject: replyNotice.subject })
+      : t('live.reply.closed');
+  }, [replyNotice, t]);
 
   const transcriptFind = useMemo(
     () =>
@@ -4912,7 +4930,8 @@ export const ChatPage: React.FC = () => {
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
           replyTarget={armedReply}
-          onDismissReply={dismissReply}
+          onDismissReply={handleDismissReply}
+          replyAnnouncement={replyAnnouncement}
           // Hidden with the rest of the chat surface in Show Page mode, which is
           // also where the header used to withdraw the picker. A Bot's route is
           // owner-only (PATCH /api/sessions/<bot_id> returns 403 otherwise).

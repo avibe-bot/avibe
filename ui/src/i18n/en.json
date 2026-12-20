@@ -10304,8 +10304,12 @@
     },
     "reply": {
       "to": "Reply to",
+      "group": "Reply to {{subject}}",
+      "armed": "Replying to {{subject}}",
+      "closed": "This is closed. Your message will send normally.",
+      "needsWords": "A reply needs a few words",
       "remove": "Send as an ordinary message",
-      "stale": "This ask has changed. Send again as an ordinary message.",
+      "stale": "This has changed. Send again as an ordinary message.",
       "conflict": "Not sent. Try again."
     }
   }

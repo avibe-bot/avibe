@@ -71,7 +71,7 @@ afterEach(() => {
 });
 
 describe('Composer reply chip', () => {
-  it('renders the reply chip above the composer box and fires onDismissReply on ×', () => {
+  it('renders accessible reply chip with touch target, announces status, and returns focus to input on ×', () => {
     const onDismissReply = vi.fn();
     render(
       providers(
@@ -81,19 +81,72 @@ describe('Composer reply chip', () => {
           onSend={vi.fn()}
           replyTarget={{ messageId: 'm2', subject: '2.4 的更新公告写哪几项' }}
           onDismissReply={onDismissReply}
+          replyAnnouncement="回复：2.4 的更新公告写哪几项"
         />,
       ),
     );
 
+    const group = screen.getByRole('group', { name: '回复：2.4 的更新公告写哪几项' });
+    expect(group.getAttribute('title')).toBe('2.4 的更新公告写哪几项');
     expect(screen.getByText('回复')).toBeTruthy();
     expect(screen.getByText('2.4 的更新公告写哪几项')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('回复：2.4 的更新公告写哪几项');
 
     // Bound reply requires non-empty text: Send is disabled while empty.
     const sendBtn = screen.getByLabelText(zh.chat.compose.send) as HTMLButtonElement;
     expect(sendBtn.disabled).toBe(true);
 
-    fireEvent.click(screen.getByLabelText(zh.live.reply.remove));
+    // × keeps visible size-5 and expands touch target on coarse pointers.
+    const dismissBtn = screen.getByLabelText(zh.live.reply.remove);
+    expect(dismissBtn.className).toContain('relative');
+    expect(dismissBtn.className).toContain('pointer-coarse:before:-inset-2.5');
+    dismissBtn.focus();
+    fireEvent.click(dismissBtn);
     expect(onDismissReply).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(screen.getByRole('textbox'));
+  });
+
+  it('shows muted live.reply.needsWords when chip is armed with files and no words; clears on typing or ×', async () => {
+    sessionDraftAttachmentsCache.write('ses_reply_test', [stagedFile]);
+    const { rerender } = render(
+      providers(
+        <Composer
+          sessionId="ses_reply_test"
+          layout="stacked"
+          onSend={vi.fn()}
+          replyTarget={{ messageId: 'm2', subject: '2.4 的更新公告写哪几项' }}
+          onDismissReply={vi.fn()}
+        />,
+      ),
+    );
+
+    await waitFor(() => expect(screen.getByText('2.4-公告候选.md')).toBeTruthy());
+    expect(screen.getByText(zh.live.reply.needsWords)).toBeTruthy();
+    expect((screen.getByLabelText(zh.chat.compose.send) as HTMLButtonElement).disabled).toBe(true);
+
+    // Typing a character clears the muted line and enables Send.
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '好' } });
+    await waitFor(() => expect(screen.queryByText(zh.live.reply.needsWords)).toBeNull());
+    expect((screen.getByLabelText(zh.chat.compose.send) as HTMLButtonElement).disabled).toBe(false);
+
+    // Clearing the text brings the line back; dismissing the chip clears it and enables Send.
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '' } });
+    await waitFor(() => expect(screen.getByText(zh.live.reply.needsWords)).toBeTruthy());
+    expect((screen.getByLabelText(zh.chat.compose.send) as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(
+      providers(
+        <Composer
+          sessionId="ses_reply_test"
+          layout="stacked"
+          onSend={vi.fn()}
+          replyTarget={null}
+          onDismissReply={vi.fn()}
+        />,
+      ),
+    );
+    await waitFor(() => expect(screen.queryByText(zh.live.reply.needsWords)).toBeNull());
+    expect((screen.getByLabelText(zh.chat.compose.send) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('places the reply chip first in the staged-files row without self-start and sends words and files together', async () => {
@@ -119,7 +172,9 @@ describe('Composer reply chip', () => {
     const replyChip = document.querySelector<HTMLElement>('[data-reply-chip]')!;
     expect(replyChip).not.toBeNull();
     expect(replyChip.className).not.toContain('self-start');
+    expect(replyChip.className).toContain('min-w-0');
     const row = replyChip.parentElement!;
+    expect(row.className).toBe('flex flex-wrap gap-2');
     expect(row.firstElementChild).toBe(replyChip);
     expect(row.children.length).toBe(2);
 
@@ -157,6 +212,7 @@ describe('Composer reply chip', () => {
 
   it('renders English copy cleanly when locale is en', async () => {
     await i18n.changeLanguage('en');
+    sessionDraftAttachmentsCache.write('ses_reply_test', [stagedFile]);
 
     render(
       providers(
@@ -171,8 +227,10 @@ describe('Composer reply chip', () => {
     );
 
     await waitFor(() => {
+      expect(screen.getByRole('group', { name: 'Reply to What the 2.4 announcement lists' })).toBeTruthy();
       expect(screen.getByText(en.live.reply.to)).toBeTruthy();
       expect(screen.getByText('What the 2.4 announcement lists')).toBeTruthy();
+      expect(screen.getByText(en.live.reply.needsWords)).toBeTruthy();
       expect(screen.getByLabelText(en.live.reply.remove)).toBeTruthy();
     });
   });

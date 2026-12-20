@@ -12,6 +12,9 @@ import {
   type ArmedReplyAsk,
 } from './replyDraft';
 
+/** Minimum gap between consecutive envelope verification reads so bursts coalesce. */
+const VERIFY_COALESCE_MS = 250;
+
 export interface UseArmedReplyOptions {
   sessionId: string | undefined;
   /** True only when the board feature is enabled (`useWhiteboardEnabled()`). Inert when false. */
@@ -27,11 +30,17 @@ export interface BoundSendTicket {
   clearGeneration: number;
 }
 
+export type ArmedReplyNotice =
+  | { kind: 'armed'; subject: string }
+  | { kind: 'closed' };
+
 export interface UseArmedReplyResult {
   /** Currently armed reply for this chat's composer, or null. */
   armedReply: ArmedReplyAsk | null;
   /** Latest ref for synchronous reads inside send handlers. */
   armedReplyRef: React.MutableRefObject<ArmedReplyAsk | null>;
+  /** Polite screen-reader status when a chip arms or is dropped because the ask closed. */
+  replyNotice: ArmedReplyNotice | null;
   /** Dismiss the chip (`×`): clears draft persistence and resets retry tracking. */
   dismissReply: () => void;
   /**
@@ -62,8 +71,8 @@ export interface UseArmedReplyResult {
  * - Arms ONLY when coming from a 找你 row (`location.state.boardReply`), or restored from
  *   this session's unsent draft cache (`sessionDraftReplyCache`) — never from `?msg=` alone.
  * - Inert when `enabled` is false (board off) or `!writable` (zero network calls, zero SSE).
- * - Watches `GET /api/inbox/envelopes` while armed and automatically clears the chip if the
- *   ask is closed, cleared, or answered meanwhile.
+ * - Watches `GET /api/inbox/envelopes` while armed (coalesced, at most one in-flight GET)
+ *   and automatically clears the chip if the ask is closed, cleared, or answered meanwhile.
  */
 export function useArmedReply({
   sessionId,
@@ -83,24 +92,46 @@ export function useArmedReply({
   const syncKey = `${active ? '1' : '0'}:${sessionId ?? ''}:${location.key}`;
 
   const [opTracker] = useState(() => new BoundReplyOperationTracker());
-  const [state, setState] = useState<{ syncKey: string; reply: ArmedReplyAsk | null }>(() => ({
-    syncKey,
-    reply: !active || !sessionId ? null : (incoming ?? sessionDraftReplyCache.read(sessionId)),
-  }));
+  const [state, setState] = useState<{
+    syncKey: string;
+    reply: ArmedReplyAsk | null;
+    notice: ArmedReplyNotice | null;
+  }>(() => {
+    const initialReply = !active || !sessionId
+      ? null
+      : (incoming ?? sessionDraftReplyCache.read(sessionId));
+    return {
+      syncKey,
+      reply: initialReply,
+      notice: incoming ? { kind: 'armed', subject: incoming.subject } : null,
+    };
+  });
 
   if (state.syncKey !== syncKey) {
+    const nextReply = !active || !sessionId
+      ? null
+      : (incoming ?? sessionDraftReplyCache.read(sessionId));
+    const sameSession = state.syncKey.split(':')[1] === (sessionId ?? '');
     setState({
       syncKey,
-      reply: !active || !sessionId ? null : (incoming ?? sessionDraftReplyCache.read(sessionId)),
+      reply: nextReply,
+      notice: incoming
+        ? { kind: 'armed', subject: incoming.subject }
+        : sameSession && nextReply
+          ? state.notice
+          : null,
     });
   }
 
   const armedReply = active ? state.reply : null;
+  const replyNotice = active ? state.notice : null;
   const armedReplyRef = useRef<ArmedReplyAsk | null>(armedReply);
   const sessionIdRef = useRef(sessionId);
   const mountedRef = useRef(true);
   const verifyInFlightRef = useRef(false);
   const verifyPendingRef = useRef(false);
+  const verifyLastEndedAtRef = useRef(0);
+  const verifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const verifyAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -116,6 +147,10 @@ export function useArmedReply({
     return () => {
       mountedRef.current = false;
       verifyAbortRef.current?.abort();
+      if (verifyTimerRef.current !== null) {
+        clearTimeout(verifyTimerRef.current);
+        verifyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -153,32 +188,43 @@ export function useArmedReply({
     sessionId,
   ]);
 
-  const setArmedReplyValue = useCallback((next: ArmedReplyAsk | null) => {
-    armedReplyRef.current = next;
-    setState((prev) => ({ syncKey: prev.syncKey, reply: next }));
-  }, []);
+  const setArmedReplyValue = useCallback(
+    (next: ArmedReplyAsk | null, notice?: ArmedReplyNotice | null) => {
+      armedReplyRef.current = next;
+      setState((prev) => ({
+        syncKey: prev.syncKey,
+        reply: next,
+        notice: notice === undefined ? prev.notice : notice,
+      }));
+    },
+    [],
+  );
 
-  const clearForSession = useCallback((targetSessionId: string | undefined) => {
+  const clearForSession = useCallback((
+    targetSessionId: string | undefined,
+    notice: ArmedReplyNotice | null = null,
+  ) => {
     if (targetSessionId) {
       sessionDraftReplyCache.clear(targetSessionId);
     }
     opTracker.clear();
     if (mountedRef.current && targetSessionId === sessionIdRef.current) {
-      setArmedReplyValue(null);
+      setArmedReplyValue(null, notice);
     }
   }, [opTracker, setArmedReplyValue]);
 
   const dismissReply = useCallback(() => {
-    clearForSession(sessionIdRef.current);
+    clearForSession(sessionIdRef.current, null);
   }, [clearForSession]);
 
   const markMessageAnswered = useCallback((messageId: string) => {
     const current = armedReplyRef.current;
     if (!current || current.messageId !== messageId) return;
-    clearForSession(current.sessionId);
+    clearForSession(current.sessionId, null);
   }, [clearForSession]);
 
   // Verify the armed ask is still open and unanswered; auto-clear if closed meanwhile.
+  // At most one GET is in flight at a time, with a single trailing call coalesced after it.
   const verifyArmedAsk = useCallback(async () => {
     const current = armedReplyRef.current;
     if (!active || !sessionId || !current || current.sessionId !== sessionId) return;
@@ -202,7 +248,7 @@ export function useArmedReply({
             continue;
           }
           if (!result.enabled) {
-            clearForSession(live.sessionId);
+            clearForSession(live.sessionId, { kind: 'closed' });
             continue;
           }
           const match = result.rows.find(
@@ -211,23 +257,38 @@ export function useArmedReply({
           if (!match) {
             // Only a complete list proves absence means the ask closed; a truncated page may omit it.
             if (!result.truncated) {
-              clearForSession(live.sessionId);
+              clearForSession(live.sessionId, { kind: 'closed' });
             }
           } else if (match.expects !== 'reply' || Boolean(match.answered_at)) {
-            clearForSession(live.sessionId);
-          } else if (!live.revision && match.revision) {
-            const updated: ArmedReplyAsk = { ...live, revision: match.revision };
-            sessionDraftReplyCache.write(live.sessionId, updated);
-            setArmedReplyValue(updated);
+            clearForSession(live.sessionId, { kind: 'closed' });
           }
         } catch {
           // Keep the armed chip on transient network errors; never drop blindly offline.
+        } finally {
+          verifyLastEndedAtRef.current = Date.now();
         }
       } while (verifyPendingRef.current && mountedRef.current && armedReplyRef.current !== null);
     } finally {
       verifyInFlightRef.current = false;
     }
-  }, [active, clearForSession, sessionId, setArmedReplyValue]);
+  }, [active, clearForSession, sessionId]);
+
+  const scheduleVerify = useCallback(() => {
+    if (verifyInFlightRef.current) {
+      verifyPendingRef.current = true;
+      return;
+    }
+    const elapsed = Date.now() - verifyLastEndedAtRef.current;
+    if (elapsed >= VERIFY_COALESCE_MS) {
+      void verifyArmedAsk();
+      return;
+    }
+    if (verifyTimerRef.current !== null) return;
+    verifyTimerRef.current = setTimeout(() => {
+      verifyTimerRef.current = null;
+      if (mountedRef.current) void verifyArmedAsk();
+    }, VERIFY_COALESCE_MS - elapsed);
+  }, [verifyArmedAsk]);
 
   const armedKey = active && armedReply ? `${armedReply.sessionId}:${armedReply.messageId}` : null;
 
@@ -235,15 +296,19 @@ export function useArmedReply({
     if (!armedKey || !sessionId) {
       verifyAbortRef.current?.abort();
       verifyPendingRef.current = false;
+      if (verifyTimerRef.current !== null) {
+        clearTimeout(verifyTimerRef.current);
+        verifyTimerRef.current = null;
+      }
       return;
     }
     void verifyArmedAsk();
     const recheck = () => {
-      void verifyArmedAsk();
+      scheduleVerify();
     };
     const recheckIfSession = (data?: { session_id?: string | null }) => {
       if (!data?.session_id || data.session_id === sessionId) {
-        void verifyArmedAsk();
+        scheduleVerify();
       }
     };
     return connectWorkbenchEvents({
@@ -251,12 +316,9 @@ export function useArmedReply({
       onInboxSessionUpdated: recheck,
       onTurnEnd: recheckIfSession,
       onSessionActivity: recheckIfSession,
-      onMessageNew: recheckIfSession,
-      onMessageUpdated: recheckIfSession,
-      onBotsChanged: recheck,
       onAuthorizationChanged: recheck,
     });
-  }, [armedKey, connectWorkbenchEvents, sessionId, verifyArmedAsk]);
+  }, [armedKey, connectWorkbenchEvents, scheduleVerify, sessionId, verifyArmedAsk]);
 
   const beginBoundSend = useCallback((text: string): BoundSendTicket | null => {
     const current = armedReplyRef.current;
@@ -269,7 +331,7 @@ export function useArmedReply({
       text,
     });
     const clearGeneration = sessionDraftReplyCache.clear(sid);
-    setArmedReplyValue(null);
+    setArmedReplyValue(null, null);
     return {
       sessionId: sid,
       reply: current,
@@ -299,7 +361,7 @@ export function useArmedReply({
       ticket.reply,
     );
     if (restored && mountedRef.current && sessionIdRef.current === ticket.sessionId) {
-      setArmedReplyValue(ticket.reply);
+      setArmedReplyValue(ticket.reply, null);
     }
   }, [opTracker, setArmedReplyValue]);
 
@@ -324,12 +386,13 @@ export function useArmedReply({
       text,
       operationId: recovered.operationId,
     });
-    setArmedReplyValue(reply);
+    setArmedReplyValue(reply, { kind: 'armed', subject: reply.subject });
   }, [active, opTracker, setArmedReplyValue]);
 
   return {
     armedReply,
     armedReplyRef,
+    replyNotice,
     dismissReply,
     beginBoundSend,
     confirmBoundSend,

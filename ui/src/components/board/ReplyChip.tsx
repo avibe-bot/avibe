@@ -21,6 +21,9 @@ export function ReplyChip({ subject, onDismiss, disabled = false }: ReplyChipPro
   const { t } = useTranslation();
   return (
     <div
+      role="group"
+      aria-label={t('live.reply.group', { subject })}
+      title={subject}
       data-reply-chip=""
       className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-edge bg-surface-2 py-1 pl-2.5 pr-1 text-xs shadow-elevation-0"
     >
@@ -34,7 +37,7 @@ export function ReplyChip({ subject, onDismiss, disabled = false }: ReplyChipPro
         onMouseDown={keepInputFocusOnMouseDown}
         onClick={onDismiss}
         aria-label={t('live.reply.remove')}
-        className="size-5 shrink-0 text-muted hover:text-foreground"
+        className="relative size-5 shrink-0 text-muted hover:text-foreground pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 pointer-coarse:before:content-['']"
       >
         <X className="size-3.5" />
       </Button>

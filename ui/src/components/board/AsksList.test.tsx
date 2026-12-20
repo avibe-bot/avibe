@@ -197,7 +197,8 @@ describe('AsksListContainer and AsksListPopover', () => {
   });
 
   it('moves focus to the next row after clear, to the restored row after undo, and navigates on click', async () => {
-    const r1 = row({ message_id: 'm1', session_id: 'ses_1', subject: '第一条', created_at: new Date(NOW - 60_000).toISOString() });
+    const rev1 = '1'.repeat(64);
+    const r1 = row({ message_id: 'm1', session_id: 'ses_1', subject: '第一条', revision: rev1, created_at: new Date(NOW - 60_000).toISOString() });
     const r2 = row({ message_id: 'm2', session_id: 'ses_2', subject: '第二条', created_at: new Date(NOW - 120_000).toISOString() });
     mockApiFetch
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }))
@@ -228,7 +229,7 @@ describe('AsksListContainer and AsksListPopover', () => {
       expect(document.activeElement?.getAttribute('data-ask-main')).toBe('m1');
     });
 
-    // Clicking the row navigates to /chat/<sid>?msg=<mid> with boardReply state for an unanswered expects=reply ask.
+    // Clicking the row navigates to /chat/<sid>?msg=<mid> with boardReply state for an unanswered expects=reply ask with revision.
     fireEvent.click(screen.getByText('第一条'));
     await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_1?msg=m1'));
     expect(JSON.parse(screen.getByTestId('route-probe').getAttribute('data-state') || 'null')).toEqual({
@@ -236,12 +237,12 @@ describe('AsksListContainer and AsksListPopover', () => {
         sessionId: 'ses_1',
         messageId: 'm1',
         subject: '第一条',
-        revision: null,
+        revision: rev1,
       },
     });
   });
 
-  it('does not attach boardReply router state when opening a read-only or already-answered row', async () => {
+  it('does not attach boardReply router state when opening a read-only, already-answered, or revisionless row', async () => {
     const readRow = row({
       message_id: 'r1',
       session_id: 'ses_read',
@@ -257,8 +258,16 @@ describe('AsksListContainer and AsksListPopover', () => {
       answered_at: new Date(NOW - 30_000).toISOString(),
       revision: 'a'.repeat(64),
     });
+    const noRevisionRow = row({
+      message_id: 'n1',
+      session_id: 'ses_norev',
+      subject: '没有版本的消息',
+      expects: 'reply',
+      answered_at: null,
+      revision: null,
+    });
     mockApiFetch
-      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [readRow, answeredRow], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [readRow, answeredRow, noRevisionRow], truncated: false }))
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
 
     const { unmount } = render(
@@ -277,7 +286,7 @@ describe('AsksListContainer and AsksListPopover', () => {
     unmount();
 
     mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [answeredRow], truncated: false }));
-    render(
+    const { unmount: unmount2 } = render(
       <MemoryRouter initialEntries={['/inbox']}>
         <Routes>
           <Route path="/inbox" element={<AsksListContainer botHandle="pm" enabled />} />
@@ -289,6 +298,22 @@ describe('AsksListContainer and AsksListPopover', () => {
     await waitFor(() => expect(screen.getByText('已回复消息')).toBeTruthy());
     fireEvent.click(screen.getByText('已回复消息'));
     await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_ans?msg=a1'));
+    expect(JSON.parse(screen.getByTestId('route-probe').getAttribute('data-state') || 'null')).toBeNull();
+    unmount2();
+
+    mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [noRevisionRow], truncated: false }));
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <Routes>
+          <Route path="/inbox" element={<AsksListContainer botHandle="pm" enabled />} />
+          <Route path="/chat/:sessionId" element={<RouteProbe />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('没有版本的消息')).toBeTruthy());
+    fireEvent.click(screen.getByText('没有版本的消息'));
+    await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_norev?msg=n1'));
     expect(JSON.parse(screen.getByTestId('route-probe').getAttribute('data-state') || 'null')).toBeNull();
   });
 

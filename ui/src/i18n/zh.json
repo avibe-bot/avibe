@@ -10304,6 +10304,10 @@
     },
     "reply": {
       "to": "回复",
+      "group": "回复：{{subject}}",
+      "armed": "回复：{{subject}}",
+      "closed": "这件事已结束，将按普通消息发送",
+      "needsWords": "回复要带一句话",
       "remove": "不作为回复",
       "stale": "这件事已经变了，可按普通消息再发",
       "conflict": "没发出去，再发一次"

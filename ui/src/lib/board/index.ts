@@ -103,6 +103,7 @@ export {
 } from './replyDraft';
 export {
   useArmedReply,
+  type ArmedReplyNotice,
   type BoundSendTicket,
   type UseArmedReplyOptions,
   type UseArmedReplyResult,

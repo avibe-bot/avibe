@@ -221,16 +221,26 @@ describe('useArmedReply', () => {
 
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
     expect(result.current.armedReply?.messageId).toBe('m2');
+    expect(result.current.replyNotice).toEqual({ kind: 'armed', subject: row.subject });
 
-    // Simulate an SSE update (e.g., author replied or button tapped on another tab).
+    // Does NOT subscribe to per-message events (S2); keeps turn/session/inbox/auth signals.
+    expect(capturedEvents?.onMessageNew).toBeUndefined();
+    expect(capturedEvents?.onMessageUpdated).toBeUndefined();
+
+    // Advance past the 250ms coalesce window and fire an authoritative turn/inbox update.
+    await new Promise((resolve) => setTimeout(resolve, 260));
     act(() => {
-      capturedEvents?.onMessageUpdated?.({ id: 'm2', session_id: 'ses_pm' } as never);
+      capturedEvents?.onTurnEnd?.({ session_id: 'ses_pm' });
+      capturedEvents?.onInboxSessionUpdated?.({ session_id: 'ses_pm' } as never);
     });
 
     await waitFor(() => {
       expect(result.current.armedReply).toBeNull();
     });
+    expect(result.current.replyNotice).toEqual({ kind: 'closed' });
     expect(sessionDraftReplyCache.read('ses_pm')).toBeNull();
+    // Burst of two events coalesced into a single refetch.
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
   });
 
   it('preserves the armed chip when an envelope list response is truncated and omits the ask', async () => {
@@ -251,10 +261,12 @@ describe('useArmedReply', () => {
     expect(sessionDraftReplyCache.read('ses_pm')?.messageId).toBe('m2');
 
     // A subsequent complete list (`truncated: false`) omitting m2 proves it closed and clears it.
+    await new Promise((resolve) => setTimeout(resolve, 260));
     act(() => {
       capturedEvents?.onInboxSessionUpdated?.({ session_id: 'ses_pm' } as never);
     });
     await waitFor(() => expect(result.current.armedReply).toBeNull());
+    expect(result.current.replyNotice).toEqual({ kind: 'closed' });
     expect(sessionDraftReplyCache.read('ses_pm')).toBeNull();
   });
 

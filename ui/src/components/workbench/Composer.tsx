@@ -551,6 +551,8 @@ export interface ComposerProps {
   replyTarget?: { messageId: string; subject: string } | null;
   /** Dismiss the armed 找你 reply chip so the next send is an ordinary message. */
   onDismissReply?: () => void;
+  /** Polite screen-reader announcement when a reply chip arms or closes meanwhile. */
+  replyAnnouncement?: string | null;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -646,6 +648,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   readVoiceContext,
   replyTarget = null,
   onDismissReply,
+  replyAnnouncement = null,
 }, ref) {
   const { t } = useTranslation();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
@@ -1732,6 +1735,9 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ``value`` directly.
   const hasComposerText = useMentions ? hasText : trimmed.length > 0;
   const activeReplyTarget = disabled ? null : replyTarget;
+  // With the chip armed, files staged, and no words yet, Send stays disabled
+  // and one muted line sits after the chips until a character is typed or × clears it.
+  const replyNeedsWords = Boolean(activeReplyTarget) && mediaEnabled && attachments.length > 0 && !hasComposerText;
   // Send on text OR (for ordinary messages) a ready attachment; a bound reply
   // may carry files alongside words, but still requires non-empty text.
   const canSubmit =
@@ -2846,11 +2852,14 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     >
       {holdLayer}
       {(activeReplyTarget || (mediaEnabled && attachments.length > 0)) && (
-        <div className="flex min-w-0 flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2">
           {activeReplyTarget && (
             <ReplyChip
               subject={activeReplyTarget.subject}
-              onDismiss={onDismissReply}
+              onDismiss={() => {
+                onDismissReply?.();
+                focusInput();
+              }}
               disabled={disabled}
             />
           )}
@@ -2888,12 +2897,17 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               </Button>
             </div>
           ))}
+          {replyNeedsWords && (
+            <span data-reply-needs-words="" className="self-center text-xs text-muted">
+              {t('live.reply.needsWords')}
+            </span>
+          )}
         </div>
       )}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
         {realtimeAnnouncement
           ? `${t('chat.compose.voicePreview')}: ${realtimeAnnouncement}`
-          : ''}
+          : replyAnnouncement ?? ''}
       </div>
       {holdHandsFreeControl}
       {stacked ? (

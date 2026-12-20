@@ -64,9 +64,11 @@ export interface ComposeProps {
   replyTarget?: ComposerProps['replyTarget'];
   /** Dismiss the armed reply chip. */
   onDismissReply?: ComposerProps['onDismissReply'];
+  /** Polite screen-reader announcement when a reply chip arms or closes meanwhile. */
+  replyAnnouncement?: ComposerProps['replyAnnouncement'];
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget, replyTarget, onDismissReply }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, onSend, onStop, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, sendsNow, voiceTarget, replyTarget, onDismissReply, replyAnnouncement }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -124,6 +126,7 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         voiceTarget={voiceTarget}
         replyTarget={replyTarget}
         onDismissReply={onDismissReply}
+        replyAnnouncement={replyAnnouncement}
         autoFocus={!readOnly}
       />
     </div>

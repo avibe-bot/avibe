@@ -58,6 +58,10 @@ describe('replyDraft arm eligibility & router state', () => {
     expect(createBoardReplyLocationState(makeRow({ answered_at: '2026-12-20T11:00:00Z' }))).toBeUndefined();
 
     expect(canArmReplyForAsk(makeRow({ subject: '   ' }))).toBe(false);
+    // Rows without a server revision cannot succeed as a bound send, so they open ordinarily.
+    expect(canArmReplyForAsk(makeRow({ revision: null }))).toBe(false);
+    expect(canArmReplyForAsk(makeRow({ revision: undefined }))).toBe(false);
+    expect(createBoardReplyLocationState(makeRow({ revision: null }))).toBeUndefined();
   });
 
   it('keys router location state by sessionId and optional ?msg= messageId, and strips cleanly', () => {
@@ -135,6 +139,14 @@ describe('SessionDraftReplyCache', () => {
     cache.reopen();
     cache.write('ses_pm', armed);
     expect(cache.read('ses_pm')).toEqual(armed);
+
+    // clearIfPresent skips writing any tombstone when nothing is cached for a session.
+    const keysBefore = store.size;
+    cache.clearIfPresent('ses_never_armed');
+    expect(store.size).toBe(keysBefore);
+    cache.clearIfPresent('ses_pm');
+    expect(cache.read('ses_pm')).toBeNull();
+    expect(store.size).toBe(0);
   });
 });
 

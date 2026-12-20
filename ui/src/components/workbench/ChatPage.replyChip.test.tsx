@@ -20,6 +20,7 @@ import type { ComposerAttachment, ComposerProps } from './Composer';
 const mocks = vi.hoisted(() => ({
   apiFetch: vi.fn(),
   composer: null as ComposerProps | null,
+  focusInput: vi.fn(),
   sessionWhiteboard: true,
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
   capabilities: {
@@ -119,6 +120,7 @@ vi.mock('./Composer', async () => {
         restoreUnsent: () => true,
         canRestoreUnsent: () => true,
         withdrawUnsent: () => true,
+        focusInput: mocks.focusInput,
       }));
       return <div data-testid="composer" />;
     },
@@ -305,6 +307,7 @@ class MockResizeObserver {
 beforeEach(async () => {
   mocks.apiFetch.mockReset();
   mocks.composer = null;
+  mocks.focusInput.mockReset();
   mocks.sessionWhiteboard = true;
   sessionDraftReplyCache.reopen();
   sessionDraftReplyCache.clear(SESSION);
@@ -488,7 +491,7 @@ describe('ChatPage reply chip integration', () => {
     expect(mocks.composer!.replyTarget).toBeNull();
     view1.unmount();
 
-    // 2. Armed from row, then dismissed via × -> ordinary send.
+    // 2. Armed from row, then dismissed via × -> returns focus to composer input and sends ordinarily.
     const view2 = renderChat({
       pathname: `/chat/${SESSION}`,
       search: '?msg=m2',
@@ -499,6 +502,7 @@ describe('ChatPage reply chip integration', () => {
       mocks.composer!.onDismissReply?.();
     });
     await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+    expect(mocks.focusInput).toHaveBeenCalledTimes(1);
     await act(async () => {
       await mocks.composer!.onSend('普通消息');
     });
@@ -636,5 +640,33 @@ describe('ChatPage reply chip integration', () => {
     });
     expect(sentBodies[2]!.operation_id).not.toBe(sentBodies[0]!.operation_id);
     await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+  });
+
+  it('clears text and chip silently without error on a still-pending duplicate (202 dispatch_pending)', async () => {
+    installDefaultApi((body) => jsonRes({
+      answer: {
+        operation_id: body.operation_id,
+        request_id: 'm2',
+        outcome: 'duplicate',
+        original_outcome: null,
+      },
+      dispatch_error: 'dispatch_pending',
+    }, 202));
+
+    renderChat({
+      pathname: `/chat/${SESSION}`,
+      search: '?msg=m2',
+      state: createBoardReplyLocationState(askRow),
+    });
+
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+
+    await act(async () => {
+      const result = await mocks.composer!.onSend('写前四项');
+      expect(result).not.toBe(false);
+    });
+
+    await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });

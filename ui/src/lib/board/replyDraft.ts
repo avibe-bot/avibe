@@ -8,7 +8,7 @@ export interface ArmedReplyAsk {
   sessionId: string;
   messageId: string;
   subject: string;
-  revision: string | null;
+  revision: string;
 }
 
 export const BOARD_REPLY_STATE_KEY = 'boardReply' as const;
@@ -35,12 +35,13 @@ type CacheState = {
 };
 
 /**
- * Only an open ask that still wants a reply (`expects === 'reply'` and not yet answered)
- * arms the composer's reply chip. `expects === 'read'`, already-answered rows, and Vault
- * rows never arm it.
+ * Only an open ask that still wants a reply (`expects === 'reply'`, not yet answered,
+ * and carrying a server `revision`) arms the composer's reply chip. Rows without a
+ * `revision`, `expects === 'read'`, already-answered rows, and Vault rows open the chat
+ * as an ordinary navigation without a chip.
  */
 export function canArmReplyForAsk(
-  row: Pick<EnvelopeRow, 'session_id' | 'message_id' | 'subject' | 'expects' | 'answered_at'> | null | undefined,
+  row: Pick<EnvelopeRow, 'session_id' | 'message_id' | 'subject' | 'expects' | 'answered_at' | 'revision'> | null | undefined,
 ): boolean {
   if (!row) return false;
   return (
@@ -52,16 +53,18 @@ export function canArmReplyForAsk(
     && row.message_id.length > 0
     && typeof row.subject === 'string'
     && row.subject.trim().length > 0
+    && typeof row.revision === 'string'
+    && row.revision.trim().length > 0
   );
 }
 
 export function toArmedReplyAsk(row: EnvelopeRow | null | undefined): ArmedReplyAsk | null {
-  if (!row || !canArmReplyForAsk(row)) return null;
+  if (!row || !canArmReplyForAsk(row) || typeof row.revision !== 'string') return null;
   return {
     sessionId: row.session_id,
     messageId: row.message_id,
     subject: row.subject,
-    revision: typeof row.revision === 'string' && row.revision.length > 0 ? row.revision : null,
+    revision: row.revision,
   };
 }
 
@@ -75,7 +78,8 @@ export function isArmedReplyAsk(value: unknown): value is ArmedReplyAsk {
     && candidate.messageId.length > 0
     && typeof candidate.subject === 'string'
     && candidate.subject.trim().length > 0
-    && (candidate.revision === null || (typeof candidate.revision === 'string' && candidate.revision.length > 0))
+    && typeof candidate.revision === 'string'
+    && candidate.revision.trim().length > 0
   );
 }
 
@@ -206,6 +210,32 @@ export class SessionDraftReplyCache {
       reply: null,
       persistenceFailed: false,
     });
+  }
+
+  /**
+   * Remove any cached reply for `sessionId` without writing a tombstone when nothing is
+   * stored (e.g. routine cache cleanup on archived chats that never had a reply armed).
+   */
+  clearIfPresent(sessionId: string): void {
+    const remembered = this.memory.get(sessionId);
+    const target = getSafeLocalStorage(this.storage);
+    let storedRaw: string | null = null;
+    if (target) {
+      try {
+        storedRaw = target.getItem(this.key(sessionId));
+      } catch {
+        storedRaw = null;
+      }
+    }
+    if (!remembered && storedRaw === null) return;
+    this.memory.delete(sessionId);
+    if (target && storedRaw !== null) {
+      try {
+        target.removeItem(this.key(sessionId));
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
   }
 
   writeIfGeneration(
@@ -361,7 +391,7 @@ export function newReplyOperationId(): string {
 export interface BoundReplyOperationKey {
   sessionId: string;
   messageId: string;
-  revision: string | null;
+  revision: string;
   text: string;
 }
 
@@ -406,7 +436,7 @@ export interface BoundReplyRequestBody {
   text: string;
   in_reply_to: string;
   operation_id: string;
-  revision?: string;
+  revision: string;
   content?: Record<string, unknown>;
   metadata: Record<string, unknown>;
 }
@@ -441,7 +471,7 @@ export function buildBoundReplyPayload(params: {
     text,
     in_reply_to: reply.messageId,
     operation_id: operationId,
-    ...(reply.revision ? { revision: reply.revision } : {}),
+    revision: reply.revision,
     ...(content ? { content } : {}),
     metadata: sanitizedMetadata,
   };

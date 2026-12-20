@@ -33,7 +33,7 @@ export function createSessionDraftsController(transport: ApiTransport) {
   const clearSessionDraftCaches = (sessionId: string) => {
     sessionDraftPersistence.clearSession(sessionId);
     sessionDraftAttachmentsCache.clear(sessionId);
-    sessionDraftReplyCache.clear(sessionId);
+    sessionDraftReplyCache.clearIfPresent(sessionId);
     forgetSessionUnacknowledgedSends(sessionId);
   };
 
