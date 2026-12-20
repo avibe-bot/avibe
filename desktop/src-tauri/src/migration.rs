@@ -348,11 +348,7 @@ pub(crate) async fn desktop_migration_status(window: Webview, app: AppHandle) ->
         let origin_ok = external
             .as_ref()
             .is_some_and(|snapshot| active_origin_matches(&shell, &snapshot.origin) && snapshot.has_launcher);
-        let has_active_origin = shell
-            .active_origin
-            .lock()
-            .ok()
-            .is_some_and(|guard| guard.is_some());
+        let has_active_origin = shell.active_origin.lock().ok().is_some_and(|guard| guard.is_some());
         (
             shell.host.clone(),
             controller.store.clone(),
@@ -524,10 +520,11 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
     app.state::<MigrationController>().invalidate_precheck_cache();
     let progress_app = app.clone();
     let progress_navigated = navigated.clone();
-    let (mut outcome, ready_status) = run_takeover(&ops, &store, &diagnostics, TakeoverTimeouts::default(), move |step| {
-        dispatch_progress(&progress_app, step, &progress_navigated)
-    })
-    .await;
+    let (mut outcome, ready_status) =
+        run_takeover(&ops, &store, &diagnostics, TakeoverTimeouts::default(), move |step| {
+            dispatch_progress(&progress_app, step, &progress_navigated)
+        })
+        .await;
 
     let was_navigated = navigated.load(Ordering::SeqCst);
     // L3: `failed_restored` counts as answered (its copy points to Settings ›
@@ -581,7 +578,8 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
         // navigate back to the Workbench so it displays the one-time dialog.
         (
             TakeoverOutcome::FailedRestored {
-                failed_step: TakeoverStep::StopScript
+                failed_step:
+                    TakeoverStep::StopScript
                     | TakeoverStep::WaitRelease
                     | TakeoverStep::StartBundled
                     | TakeoverStep::BundledReady
@@ -628,12 +626,7 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
             let unrecovered_code = notice_for_unrecovered_kind(unrecovered_kind);
             publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(unrecovered_code));
             refresh_runtime_tray(&app, TrayRuntimeState::Unreachable);
-            let _ = activity.compare_exchange(
-                ACTIVITY_BOOTSTRAP,
-                ACTIVITY_IDLE,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
+            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
 
@@ -865,11 +858,7 @@ mod tests {
         );
         // Stage 4a-i/ii: Mine { ready: true } serving under fence with trampoline + usable pointer -> Quit & reopen.
         assert_eq!(
-            notice_for_unrecovered_kind(classify_unrecovered_state(
-                &Presence::Mine { ready: true },
-                true,
-                true
-            )),
+            notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Mine { ready: true }, true, true)),
             BootstrapNoticeCode::TakeoverUnrecoveredDesktop
         );
         // Every non-serving or unusable-pointer trampoline state (4a-iii, 4b, Unknown, Mine{ready:false}) -> Reinstall CLI.

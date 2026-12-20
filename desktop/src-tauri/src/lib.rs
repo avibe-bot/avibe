@@ -1544,11 +1544,7 @@ pub(crate) fn publish_bootstrap_status(app: &AppHandle, status: BootstrapStatus)
     publish_bootstrap_status_into(app, &latest, status);
 }
 
-fn publish_bootstrap_status_into(
-    app: &AppHandle,
-    latest: &Mutex<Option<BootstrapStatus>>,
-    status: BootstrapStatus,
-) {
+fn publish_bootstrap_status_into(app: &AppHandle, latest: &Mutex<Option<BootstrapStatus>>, status: BootstrapStatus) {
     if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
         links.observe_bootstrap(&status);
     }

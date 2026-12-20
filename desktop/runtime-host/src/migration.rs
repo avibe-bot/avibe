@@ -2590,7 +2590,8 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
     in_progress: bool,
     last_outcome: Option<TakeoverOutcome>,
 ) -> TakeoverOfferStatus {
-    let (status, _) = inspect_offer_status_cached(ops, store, has_external_adoption, in_progress, last_outcome, None).await;
+    let (status, _) =
+        inspect_offer_status_cached(ops, store, has_external_adoption, in_progress, last_outcome, None).await;
     status
 }
 
