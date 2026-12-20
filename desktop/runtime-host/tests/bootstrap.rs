@@ -3590,3 +3590,649 @@ async fn unrecovered_state_table_rows_match_real_trampoline_and_host_retry_behav
     );
     assert_eq!(launcher.calls(), 0);
 }
+
+/// Host-level relaunch verification for Product's question on rows 3b, 4a, and 4b:
+/// models "Quit Avibe Desktop, then open it again" end-to-end by running
+/// `recover_pending_journal` against a real `MigrationStore`, real POSIX
+/// trampoline files, real `current-runtime.json`, and real launcher backups,
+/// followed by `RuntimeHost::bootstrap(..., Launch)` (if recovery cleared the
+/// journal) or fenced `RuntimeHost::bootstrap(..., Recovery)` (if recovery
+/// returned `RollbackIncomplete`), and executes the resulting terminal `vibe`!
+#[cfg(unix)]
+#[tokio::test]
+async fn relaunch_recovery_state_table_confirms_each_3b_4a_4b_outcome() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    use avibe_runtime_host::migration::{
+        recover_pending_journal, AutostartState, DatabaseRevisionCheck, ExternalVerbOutcome, JournalRecoveryOutcome,
+        LockState, MigrationStore, TakeoverFailureReason, TakeoverOps, TakeoverTimeouts,
+    };
+    use avibe_runtime_host::trampoline::{
+        backup_and_install_trampoline, is_desktop_trampoline_file, restore_trampoline_from_backup,
+        trampoline_backup_exists, write_current_runtime_pointer, CurrentRuntimePointer,
+    };
+
+    struct SharedProbe(Arc<Mutex<Presence>>);
+    #[async_trait]
+    impl HealthProbe for SharedProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct RealFsRelaunchOps {
+        home: PathBuf,
+        pointer_path: PathBuf,
+        pointer: CurrentRuntimePointer,
+        backup_root: PathBuf,
+        probe_state: Arc<Mutex<Presence>>,
+        lock_state: Arc<Mutex<LockState>>,
+        allow_pointer_publish: bool,
+    }
+
+    #[async_trait]
+    impl TakeoverOps for RealFsRelaunchOps {
+        fn is_supported_platform(&self) -> bool {
+            true
+        }
+        fn origin(&self) -> LoopbackOrigin {
+            origin()
+        }
+        fn bound_avibe_home(&self) -> Option<PathBuf> {
+            Some(self.home.clone())
+        }
+        fn has_bundled_runtime(&self) -> bool {
+            true
+        }
+        fn bundled_runtime_version(&self) -> Option<String> {
+            Some("3.2.15".into())
+        }
+        async fn expected_bundled_runtime_id(&self) -> Option<String> {
+            Some(bundle_id())
+        }
+        async fn fetch_script_runtime_version(&self) -> Option<String> {
+            Some("3.2.15".into())
+        }
+        async fn check_database_revision(&self, _h: &Path) -> DatabaseRevisionCheck {
+            DatabaseRevisionCheck::Compatible
+        }
+        async fn resolve_verified_script_launcher(
+            &self,
+            _h: &Path,
+        ) -> Result<PathBuf, avibe_runtime_host::LauncherVerificationError> {
+            unreachable!()
+        }
+        async fn verify_recorded_launcher(&self, _h: &Path, recorded: &Path) -> bool {
+            !is_desktop_trampoline_file(recorded) && recorded.exists()
+        }
+        async fn autostart_state(&self, _l: &Path, _h: &Path) -> AutostartState {
+            AutostartState::Disabled
+        }
+        async fn autostart_off(&self, _l: &Path, _h: &Path) -> ExternalVerbOutcome {
+            ExternalVerbOutcome::Ok
+        }
+        async fn autostart_on(&self, _l: &Path, _h: &Path) -> ExternalVerbOutcome {
+            ExternalVerbOutcome::Ok
+        }
+        async fn stop_script(&self, _l: &Path, _h: &Path) -> ExternalVerbOutcome {
+            ExternalVerbOutcome::Ok
+        }
+        async fn start_script(&self, launcher: &Path, _h: &Path) -> ExternalVerbOutcome {
+            let ok = Command::new(launcher)
+                .args(["start", "--no-open-browser"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                *self.lock_state.lock().unwrap() = LockState::Held;
+                *self.probe_state.lock().unwrap() = Presence::Unmanaged;
+                ExternalVerbOutcome::Ok
+            } else {
+                ExternalVerbOutcome::ExitedNonZero
+            }
+        }
+        async fn service_lock_state(&self, _h: &Path) -> LockState {
+            *self.lock_state.lock().unwrap()
+        }
+        async fn verify_origin_owned_by_home(&self, _h: &Path) -> bool {
+            true
+        }
+        async fn probe_presence(&self) -> Presence {
+            self.probe_state.lock().unwrap().clone()
+        }
+        async fn probe_bundled_presence(&self) -> Presence {
+            self.probe_state.lock().unwrap().clone()
+        }
+        fn clear_external_fence(&self) -> Option<avibe_runtime_host::ExternalFenceToken> {
+            None
+        }
+        fn restore_external_fence(&self, _t: avibe_runtime_host::ExternalFenceToken) {}
+        async fn restore_external_adoption(&self) -> bool {
+            true
+        }
+        async fn start_bundled(&self, _h: &Path) -> avibe_runtime_host::migration::BundledStartResult {
+            unreachable!()
+        }
+        async fn stop_bundled_for_rollback(&self, _h: &Path, _t: Duration) -> bool {
+            true
+        }
+        async fn publish_current_runtime_pointer(&self) -> bool {
+            if !self.allow_pointer_publish {
+                return false;
+            }
+            write_current_runtime_pointer(&self.pointer_path, &self.pointer).is_ok()
+        }
+        fn planned_trampoline_backup_dir(&self, launcher: &Path) -> Option<PathBuf> {
+            // Deterministic per-launcher dir matching trampoline::backup_dir_for_launcher.
+            Some(self.backup_root.join(launcher.file_name()?))
+        }
+        async fn is_trampoline_installed(&self, launcher: &Path) -> bool {
+            is_desktop_trampoline_file(launcher)
+        }
+        async fn trampoline_backup_exists(&self, backup_dir: &Path) -> bool {
+            trampoline_backup_exists(backup_dir)
+        }
+        async fn install_trampoline(&self, _h: &Path, launcher: &Path) -> Result<PathBuf, TakeoverFailureReason> {
+            backup_and_install_trampoline(launcher, &self.pointer_path, &self.backup_root)
+                .map_err(|_| TakeoverFailureReason::TrampolineInstallFailed)
+        }
+        async fn verify_installed_trampoline(&self, launcher: &Path, home: &Path) -> bool {
+            let out = Command::new(launcher)
+                .args(["version", "--json"])
+                .env("AVIBE_HOME", home)
+                .env_remove("AVIBE_DESKTOP_MANAGED_RUNTIME")
+                .env_remove("AVIBE_DESKTOP_RUNTIME_ID")
+                .output();
+            let Ok(out) = out else {
+                return false;
+            };
+            if !out.status.success() {
+                return false;
+            }
+            serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                .ok()
+                .and_then(|v| v.get("version").and_then(|s| s.as_str()).map(str::to_owned))
+                .as_deref()
+                == Some("3.2.15")
+        }
+        async fn restore_trampoline_backup(&self, launcher: &Path, backup_dir: &Path) -> bool {
+            if !is_desktop_trampoline_file(launcher) && launcher.exists() {
+                return true;
+            }
+            restore_trampoline_from_backup(backup_dir)
+        }
+    }
+
+    struct ScenarioEnv {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        store: MigrationStore,
+        pointer_path: PathBuf,
+        pointer: CurrentRuntimePointer,
+        backup_root: PathBuf,
+        gen_vibe: PathBuf,
+        stable_vibe: PathBuf,
+    }
+
+    fn make_scenario() -> ScenarioEnv {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join(".avibe");
+        let app_dir = tmp.path().join("Application Support").join("bot.avibe.desktop");
+        let rt_root = app_dir
+            .join("runtime")
+            .join("trees.noindex")
+            .join("3.2.15")
+            .join("aaaaaaaaaaaaaaaa");
+        let py_bin = rt_root.join("python").join("bin").join("python3");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(py_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(rt_root.join("bin")).unwrap();
+        std::fs::write(rt_root.join(".avibe-runtime.json"), "{}\n").unwrap();
+        std::fs::write(
+            &py_bin,
+            "#!/bin/sh\nif [ \"$*\" = \"-I -B -m vibe version --json\" ]; then printf '{\"ok\":true,\"command\":\"version\",\"version\":\"3.2.15\"}\\n'; exit 0; fi\nif [ \"$*\" = \"-I -B -m vibe start\" ]; then printf 'TRAMPOLINE_MINE_START ID=%s\\n' \"${AVIBE_DESKTOP_RUNTIME_ID:-}\"; exit 0; fi\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pointer_path = app_dir.join(avibe_runtime_host::CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let pointer = CurrentRuntimePointer::new(
+            "3.2.15".into(),
+            bundle_id(),
+            rt_root.clone(),
+            py_bin,
+            rt_root.join("tools/bin/node"),
+            rt_root.join("tools/npm/bin/npm-cli.js"),
+            app_dir.join("backends"),
+        );
+
+        let gen_vibe = tmp.path().join("gen-bin").join("vibe");
+        std::fs::create_dir_all(gen_vibe.parent().unwrap()).unwrap();
+        std::fs::write(&gen_vibe, "#!/bin/sh\necho SCRIPT_OK\nexit 0\n").unwrap();
+        std::fs::set_permissions(&gen_vibe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stable_vibe = tmp.path().join("local-bin").join("vibe");
+        std::fs::create_dir_all(stable_vibe.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&gen_vibe, &stable_vibe).unwrap();
+
+        ScenarioEnv {
+            _tmp: tmp,
+            home,
+            store: MigrationStore::new(app_dir.join(avibe_runtime_host::MIGRATION_STATE_FILE_NAME)),
+            pointer_path,
+            pointer,
+            backup_root: app_dir.join(avibe_runtime_host::LAUNCHER_BACKUPS_DIR_NAME),
+            gen_vibe,
+            stable_vibe,
+        }
+    }
+
+    let timeouts = TakeoverTimeouts {
+        release_timeout: Duration::from_secs(2),
+        rollback_ready_timeout: Duration::from_secs(2),
+        bundled_settle_timeout: Duration::from_secs(1),
+        external_verb_timeout: Duration::from_secs(5),
+        stop_settle_margin: Duration::from_secs(1),
+        poll_interval: Duration::from_millis(20),
+    };
+
+    // Helper mirroring desktop/src-tauri/src/migration.rs::recover_pending_journals_on_startup
+    // followed by initial Launch (if recovered) or fenced Recovery (if RollbackIncomplete).
+    async fn simulate_relaunch(
+        sc: &ScenarioEnv,
+        ops: &RealFsRelaunchOps,
+        probe_state: Arc<Mutex<Presence>>,
+        timeouts: TakeoverTimeouts,
+    ) -> (JournalRecoveryOutcome, BootstrapStatus) {
+        let journal = sc
+            .store
+            .load_for_home(&sc.home)
+            .and_then(|r| r.in_progress)
+            .expect("pending journal");
+        let rec =
+            recover_pending_journal(ops, &sc.store, &sc.home, &journal, &BootstrapLog::disabled(), timeouts).await;
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+        let host = RuntimeHost::new(Arc::new(SharedProbe(probe_state)), launcher, fast_settings());
+        let boot_status = if rec == JournalRecoveryOutcome::RollbackIncomplete {
+            host.arm_external_fence_for_startup_recovery(origin(), sc.home.clone());
+            boot(&host, Recovery).await
+        } else {
+            boot(&host, Launch).await
+        };
+        (rec, boot_status)
+    }
+
+    // === ROW 3b-i: Mine running, script launcher intact (pre-swap) -> Quit & reopen SUCCEEDS! ===
+    {
+        let sc = make_scenario();
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        let probe = Arc::new(Mutex::new(Presence::Mine { ready: true }));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Held)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::CompletedAlreadyRunning);
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::Adopted);
+        assert!(!sc.store.has_pending_journal(&sc.home), "journal cleared");
+        assert!(sc.pointer_path.is_file(), "pointer published");
+        assert!(is_desktop_trampoline_file(&sc.stable_vibe), "trampoline installed");
+        assert!(ops.verify_installed_trampoline(&sc.stable_vibe, &sc.home).await);
+    }
+
+    // === ROW 3b-persistent (T2): Mine running, persistent publish failure -> every launch ends in RuntimeOwnershipLost ===
+    {
+        let sc = make_scenario();
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        let probe = Arc::new(Mutex::new(Presence::Mine { ready: true }));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Held)),
+            allow_pointer_publish: false,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::RollbackIncomplete);
+        assert_eq!(status.phase, BootstrapPhase::Failed);
+        assert_eq!(
+            status.notice.code,
+            BootstrapNoticeCode::RuntimeOwnershipLost,
+            "persistent case (a) failure keeps ending in RuntimeOwnershipLost on every launch (T2)"
+        );
+        assert!(sc.store.has_pending_journal(&sc.home));
+    }
+
+    // === ROW 4a-i: Trampoline swapped, VALID pointer, Mine running -> Quit & reopen SUCCEEDS! ===
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Mine { ready: true }));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Held)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::CompletedAlreadyRunning);
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert!(!sc.store.has_pending_journal(&sc.home));
+        assert!(ops.verify_installed_trampoline(&sc.stable_vibe, &sc.home).await);
+    }
+
+    // === ROW 4a-ii: Trampoline swapped, VALID pointer, Absent, backup INTACT -> Quit & reopen ROLLS BACK cleanly! ===
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Absent));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Free)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::RolledBack);
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::Adopted);
+        assert!(!sc.store.has_pending_journal(&sc.home));
+        assert!(!is_desktop_trampoline_file(&sc.stable_vibe), "original script restored");
+        assert_eq!(std::fs::read_link(&sc.stable_vibe).unwrap(), sc.gen_vibe);
+    }
+
+    // === ROW 4a-iii: Trampoline swapped, VALID pointer, Absent, backup UNRESTORABLE (target deleted) ===
+    // First Quit & reopen ALONE loops to ExternalServiceUnavailable; running `vibe start` in terminal
+    // starts Mine, and a SECOND Quit & reopen enters case (a) and recovers cleanly!
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        std::fs::remove_file(&sc.gen_vibe).unwrap(); // backup target gone -> restore fails!
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Absent));
+        let lock = Arc::new(Mutex::new(LockState::Free));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: lock.clone(),
+            allow_pointer_publish: true,
+        };
+        let (rec1, status1) = simulate_relaunch(&sc, &ops, probe.clone(), timeouts).await;
+        assert_eq!(rec1, JournalRecoveryOutcome::RollbackIncomplete);
+        assert_eq!(status1.phase, BootstrapPhase::Failed);
+        assert_eq!(status1.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+        assert!(sc.store.has_pending_journal(&sc.home), "relaunch alone loops!");
+
+        // Terminal `vibe start` through the valid trampoline starts Mine!
+        let out = Command::new(&sc.stable_vibe)
+            .arg("start")
+            .env("AVIBE_HOME", &sc.home)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("TRAMPOLINE_MINE_START"));
+        *probe.lock().unwrap() = Presence::Mine { ready: true };
+        *lock.lock().unwrap() = LockState::Held;
+
+        // NOW Quit & reopen enters case (a), clears journal, and adopts Mine!
+        let (rec2, status2) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec2, JournalRecoveryOutcome::CompletedAlreadyRunning);
+        assert_eq!(status2.phase, BootstrapPhase::Ready);
+        assert!(!sc.store.has_pending_journal(&sc.home));
+    }
+
+    // === ROW 4b-i: Trampoline swapped, MISSING pointer, Mine running -> Quit & reopen REPUBLISHES pointer & SUCCEEDS! ===
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        std::fs::remove_file(&sc.pointer_path).unwrap(); // pointer missing before relaunch!
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Mine { ready: true }));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Held)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::CompletedAlreadyRunning);
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert!(!sc.store.has_pending_journal(&sc.home));
+        assert!(sc.pointer_path.is_file(), "case (a) republished missing pointer");
+        assert!(ops.verify_installed_trampoline(&sc.stable_vibe, &sc.home).await);
+    }
+
+    // === ROW 4b-ii: Trampoline swapped, MISSING pointer, Absent, backup INTACT -> Quit & reopen ROLLS BACK cleanly! ===
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        std::fs::remove_file(&sc.pointer_path).unwrap();
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Absent));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Free)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe, timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::RolledBack);
+        assert_eq!(status.phase, BootstrapPhase::Ready);
+        assert!(!sc.store.has_pending_journal(&sc.home));
+        assert!(!is_desktop_trampoline_file(&sc.stable_vibe));
+    }
+
+    // === ROW 4b-iii: Trampoline swapped, MISSING pointer, Absent, backup UNRESTORABLE -> TRUE CIRCLE! ===
+    // Quit & reopen loops to ExternalServiceUnavailable WITHOUT republishing pointer, and terminal
+    // `vibe start` still exits 1 pointing to Desktop/reinstall. Reinstalling CLI breaks the circle!
+    {
+        let sc = make_scenario();
+        write_current_runtime_pointer(&sc.pointer_path, &sc.pointer).unwrap();
+        let backup_dir = backup_and_install_trampoline(&sc.stable_vibe, &sc.pointer_path, &sc.backup_root).unwrap();
+        std::fs::remove_file(&sc.pointer_path).unwrap();
+        std::fs::remove_file(&sc.gen_vibe).unwrap(); // backup unrestorable!
+        assert!(sc.store.begin_in_progress(
+            &sc.home,
+            sc.stable_vibe.clone(),
+            false,
+            Some(origin().as_str().into()),
+            Some(bundle_id()),
+        ));
+        assert!(sc.store.mark_trampoline_backup(&sc.home, backup_dir));
+        let probe = Arc::new(Mutex::new(Presence::Absent));
+        let ops = RealFsRelaunchOps {
+            home: sc.home.clone(),
+            pointer_path: sc.pointer_path.clone(),
+            pointer: sc.pointer.clone(),
+            backup_root: sc.backup_root.clone(),
+            probe_state: probe.clone(),
+            lock_state: Arc::new(Mutex::new(LockState::Free)),
+            allow_pointer_publish: true,
+        };
+        let (rec, status) = simulate_relaunch(&sc, &ops, probe.clone(), timeouts).await;
+        assert_eq!(rec, JournalRecoveryOutcome::RollbackIncomplete);
+        assert_eq!(status.phase, BootstrapPhase::Failed);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+        assert!(
+            !sc.pointer_path.exists(),
+            "case (c) failure NEVER republishes missing pointer"
+        );
+        assert!(sc.store.has_pending_journal(&sc.home));
+
+        // Terminal `vibe start` still fails with repair-or-reinstall message (TRUE CIRCLE without CLI reinstall!).
+        let out = Command::new(&sc.stable_vibe)
+            .arg("start")
+            .env("AVIBE_HOME", &sc.home)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr)
+            .contains("Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script)."));
+
+        // Escape hatch: run the REAL `install.sh` trampoline-recognition + `uv_tool_install`
+        // replacement path over the broken trampoline, verify the reinstalled script launcher
+        // runs `vibe start`, and assert fenced Retry ADOPTS `Presence::Unmanaged` -> Ready!
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("repo root");
+        let install_sh = repo_root.join("install.sh");
+        let trimmed_install_sh: String = std::fs::read_to_string(&install_sh)
+            .expect("read install.sh")
+            .lines()
+            .filter(|line| line.trim() != r#"main "$@""#)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fake_uv_dir = sc._tmp.path().join("fake-uv-4b");
+        std::fs::create_dir_all(&fake_uv_dir).unwrap();
+        let fake_uv = fake_uv_dir.join("uv");
+        let fake_uv_body = r##"#!/bin/sh
+mkdir -p "$UV_TOOL_BIN_DIR"
+cat > "$UV_TOOL_BIN_DIR/vibe" <<'STUB'
+#!/bin/sh
+if [ "$1" = "__activate-install" ] && [ "$2" = "--protocol-version" ]; then
+  echo 2
+  exit 0
+fi
+if [ "$1" = "__activate-install" ]; then
+  launcher=""
+  candidate=""
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --launcher) launcher="$2"; shift 2 ;;
+      --candidate) candidate="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  ln -sf "$candidate" "$launcher"
+  exit 0
+fi
+echo REINSTALLED_OK
+exit 0
+STUB
+chmod +x "$UV_TOOL_BIN_DIR/vibe"
+exit 0
+"##;
+        std::fs::write(&fake_uv, fake_uv_body).unwrap();
+        std::fs::set_permissions(&fake_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let reinstall_script = sc._tmp.path().join("reinstall-4b.sh");
+        let stable_bin_dir = sc.stable_vibe.parent().unwrap();
+        let script_body = format!(
+            "{trimmed_install_sh}\nexport PATH=\"{}:$PATH\"\nAVIBE_RUNTIME_HOME=\"{}\"\nVIBE_TOOL_BIN_DIR=\"{}\"\nis_desktop_trampoline \"{}\" || exit 41\nuv_tool_install avibe-os\n",
+            fake_uv_dir.display(),
+            sc.home.display(),
+            stable_bin_dir.display(),
+            sc.stable_vibe.display(),
+        );
+        std::fs::write(&reinstall_script, script_body).unwrap();
+        let reinstall_out = Command::new("bash")
+            .arg(&reinstall_script)
+            .output()
+            .expect("run install.sh uv_tool_install over broken trampoline");
+        assert!(
+            reinstall_out.status.success(),
+            "install.sh must recognize and replace the broken trampoline: stdout={} stderr={}",
+            String::from_utf8_lossy(&reinstall_out.stdout),
+            String::from_utf8_lossy(&reinstall_out.stderr),
+        );
+        assert!(
+            !is_desktop_trampoline_file(&sc.stable_vibe) && sc.stable_vibe.is_symlink(),
+            "install.sh must replace broken trampoline with activated generation symlink"
+        );
+        let start_out = Command::new(&sc.stable_vibe)
+            .arg("start")
+            .env("AVIBE_HOME", &sc.home)
+            .output()
+            .expect("run reinstalled vibe start");
+        assert!(start_out.status.success());
+        assert!(String::from_utf8_lossy(&start_out.stdout).contains("REINSTALLED_OK"));
+
+        *probe.lock().unwrap() = Presence::Unmanaged;
+        let launcher = FakeLauncher::bundled_exiting(LaunchExit::Started);
+        let host = RuntimeHost::new(Arc::new(SharedProbe(probe)), launcher, fast_settings());
+        host.arm_external_fence_for_startup_recovery(origin(), sc.home.clone());
+        let after_reinstall = boot(&host, Retry).await;
+        assert_eq!(after_reinstall.phase, BootstrapPhase::Ready);
+        assert_eq!(after_reinstall.notice.code, BootstrapNoticeCode::Adopted);
+    }
+}

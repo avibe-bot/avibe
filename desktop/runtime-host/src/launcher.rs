@@ -932,9 +932,13 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
             return;
         };
-        if std::fs::symlink_metadata(&pointer_path).is_err() {
-            let _ = bundle.prune_superseded(active_root);
-            return;
+        match std::fs::symlink_metadata(&pointer_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = bundle.prune_superseded(active_root);
+                return;
+            }
+            Err(_) => return,
+            Ok(_) => {}
         }
         if let Some(pointed_root) = crate::trampoline::read_pointer_runtime_root_any_schema(&pointer_path) {
             let _ = bundle.prune_superseded_preserving(active_root, Some(&pointed_root));
