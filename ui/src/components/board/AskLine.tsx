@@ -27,7 +27,11 @@ export function AskLine({ ask, phone = false, onOpen, className }: AskLineProps)
       data-ask-kind={ask.kind}
       data-when={ask.when}
       onClick={() => onOpen?.(ask)}
-      className={clsx(GLANCE_LINE_ROW, className)}
+      className={clsx(
+        GLANCE_LINE_ROW,
+        phone && "relative before:absolute before:inset-x-0 before:-inset-y-px before:content-['']",
+        className,
+      )}
     >
       <span className={glanceMarkColumn(phone)}>
         <WhenMark when={ask.when} />

@@ -9,8 +9,14 @@ export {
   type AsksListMountProps,
   type AsksListPopoverProps,
 } from './AsksListContainer';
-export { Asks, Glance, HandleWords, type GlanceProps } from './Glance';
-export { formatAskTail, GLANCE_LINE_ROW, glanceMarkColumn, pulseDelayStyle } from './glanceHelpers';
+export { Glance, HandleWords, type GlanceProps } from './Glance';
+export {
+  formatAskTail,
+  formatDotFieldLabel,
+  GLANCE_LINE_ROW,
+  glanceMarkColumn,
+  pulseDelayStyle,
+} from './glanceHelpers';
 export { GlanceMount, type GlanceMountProps } from './GlanceMount';
-export { PhaseDot, PhaseMark, type PhaseDotProps, type PhaseMarkProps } from './PhaseDot';
+export { PhaseDot, type PhaseDotProps } from './PhaseDot';
 export { WarmDot, WhenMark } from './WhenMark';

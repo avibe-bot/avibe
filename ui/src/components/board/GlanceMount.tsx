@@ -92,7 +92,10 @@ function GlanceMountActive({
   const keepOpenForList =
     openBotHandle !== null && board.bots.some((bot) => bot.handle === openBotHandle);
 
-  if (!board.enabled || (!viewModel.visible && !keepOpenForList)) return null;
+  // Wait until both `/api/board` and `/api/inbox/envelopes` settle before showing the sheet so it
+  // mounts once at its final height instead of popping in and growing a second time.
+  if (!board.enabled || board.loading || (asks.loading && !keepOpenForList)) return null;
+  if (!viewModel.visible && !keepOpenForList) return null;
 
   return (
     <Glance

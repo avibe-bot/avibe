@@ -3,9 +3,17 @@ import type { CSSProperties } from 'react';
 import clsx from 'clsx';
 import type { TFunction } from 'i18next';
 
-import type { AskTail } from '@/lib/board';
+import type { TranslationKey } from '@/i18n/types';
+import type { AskTail, BoardPhase, GlanceDotColumn } from '@/lib/board';
 
 const PULSE_CYCLE_MS = 3200;
+
+const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
+  stuck: 'live.phase.stuck',
+  go: 'live.phase.go',
+  wait: 'live.phase.wait',
+  done: 'live.phase.done',
+};
 
 /**
  * Deterministic negative animation-delay in `[-3.2s, 0s)` derived from a Session id so a row or
@@ -32,4 +40,28 @@ export function formatAskTail(tail: AskTail, t: TFunction): string | null {
   if (tail.kind === 'reply') return t('live.asks.more', { n: tail.count });
   if (tail.kind === 'read') return t('live.asks.looks', { n: tail.count });
   return t('live.asks.replied', { n: tail.count });
+}
+
+/**
+ * Concise screen-reader summary for a Bot's wordless dot row, e.g.
+ * `推进中 4，等待中 10，今天完成 9，停着等 1` / `Working 4, Waiting 10, Done today 9, Stopped 1`.
+ */
+export function formatDotFieldLabel(
+  columns: readonly GlanceDotColumn[],
+  t: TFunction,
+  isZh: boolean,
+): string {
+  const parts: string[] = [];
+  let blockedCount = 0;
+  for (const column of columns) {
+    if (column.dots.length === 0) continue;
+    parts.push(`${t(PHASE_LABEL_KEY[column.phase])} ${column.dots.length}`);
+    for (const dot of column.dots) {
+      if (dot.hold) blockedCount += 1;
+    }
+  }
+  if (blockedCount > 0) {
+    parts.push(`${t('live.when.blocked')} ${blockedCount}`);
+  }
+  return parts.join(isZh ? '，' : ', ');
 }

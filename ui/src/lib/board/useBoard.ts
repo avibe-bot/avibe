@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { useApi } from '@/context/ApiContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 
 import { boardFeedApi, type BoardBot, type BoardSession } from './boardFeed';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
@@ -23,19 +24,51 @@ export interface UseBoardResult {
 const EMPTY_BOTS: BoardBot[] = [];
 const EMPTY_SESSIONS: BoardSession[] = [];
 
+interface BoardSnapshot {
+  bots: BoardBot[];
+  sessions: BoardSession[];
+}
+
+// Module-level last-known snapshot keyed by `(ApiProvider instance, readerPrincipal)` so returning
+// to the Inbox renders the summary immediately without pushing the list down, then refreshes quietly.
+// WeakMap key isolates separate ApiProvider instances (frames, tests) and GCs automatically.
+const boardCacheByApi = new WeakMap<object, Map<string, BoardSnapshot>>();
+
+function readBoardCache(api: object, principal: string): BoardSnapshot | null {
+  return boardCacheByApi.get(api)?.get(principal) ?? null;
+}
+
+function writeBoardCache(api: object, principal: string, snapshot: BoardSnapshot | null): void {
+  if (!snapshot) {
+    boardCacheByApi.get(api)?.delete(principal);
+    return;
+  }
+  let byPrincipal = boardCacheByApi.get(api);
+  if (!byPrincipal) {
+    byPrincipal = new Map();
+    boardCacheByApi.set(api, byPrincipal);
+  }
+  byPrincipal.set(principal, snapshot);
+}
+
 export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
   const whiteboardEnabled = useWhiteboardEnabled();
   const callerEnabled = options.enabled ?? whiteboardEnabled;
-  const { connectWorkbenchEvents } = useApi();
+  const api = useApi();
+  const { connectWorkbenchEvents } = api;
+  const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
+  const cacheOwnerRef = useRef<object>(api);
+
+  const initialCache = callerEnabled ? readBoardCache(api, principal) : null;
 
   // `null` = not yet checked, `true` = active, `false` = server reported off (404/403/enabled:false).
-  const [serverEnabled, setServerEnabled] = useState<boolean | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [bots, setBots] = useState<BoardBot[]>(EMPTY_BOTS);
-  const [sessions, setSessions] = useState<BoardSession[]>(EMPTY_SESSIONS);
+  const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
+  const [loading, setLoading] = useState<boolean>(() => callerEnabled && !initialCache);
+  const [bots, setBots] = useState<BoardBot[]>(() => initialCache?.bots ?? EMPTY_BOTS);
+  const [sessions, setSessions] = useState<BoardSession[]>(() => initialCache?.sessions ?? EMPTY_SESSIONS);
 
   const mountedRef = useRef(true);
-  const serverEnabledRef = useRef<boolean | null>(null);
+  const serverEnabledRef = useRef<boolean | null>(initialCache ? true : null);
   const fetchInFlightRef = useRef(false);
   const fetchPendingRef = useRef(false);
   const fetchGenerationRef = useRef(0);
@@ -69,11 +102,13 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
           const result = await boardFeedApi.get(controller.signal);
           if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
           if (!result.enabled) {
+            writeBoardCache(cacheOwnerRef.current, principal, null);
             serverEnabledRef.current = false;
             setServerEnabled(false);
             setBots(EMPTY_BOTS);
             setSessions(EMPTY_SESSIONS);
           } else {
+            writeBoardCache(cacheOwnerRef.current, principal, { bots: result.bots, sessions: result.sessions });
             serverEnabledRef.current = true;
             setServerEnabled(true);
             setBots(result.bots);
@@ -92,7 +127,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
     } finally {
       fetchInFlightRef.current = false;
     }
-  }, [callerEnabled]);
+  }, [callerEnabled, principal]);
 
   useEffect(() => {
     if (!callerEnabled) {
@@ -125,6 +160,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
       onQueueUpdated: refreshIfNotDisabled,
       onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
+        writeBoardCache(cacheOwnerRef.current, principal, null);
         fetchGenerationRef.current += 1;
         setBots(EMPTY_BOTS);
         setSessions(EMPTY_SESSIONS);
@@ -133,7 +169,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
         void runFetch();
       },
     });
-  }, [connectWorkbenchEvents, runFetch, sseActive]);
+  }, [connectWorkbenchEvents, principal, runFetch, sseActive]);
 
   const isEnabled = callerEnabled && serverEnabled === true;
 

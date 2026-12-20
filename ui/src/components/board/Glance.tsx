@@ -13,30 +13,18 @@ import { BotFace } from '@/components/workbench/bots/BotFace';
 import type { GlanceAskItem, GlanceDotColumn, GlanceLane } from '@/lib/board';
 
 import { AskLine } from './AskLine';
-import { formatAskTail, GLANCE_LINE_ROW, glanceMarkColumn } from './glanceHelpers';
+import {
+  formatAskTail,
+  formatDotFieldLabel,
+  GLANCE_LINE_ROW,
+  glanceMarkColumn,
+} from './glanceHelpers';
 import { PhaseDot } from './PhaseDot';
 
 const STRIP = 'relative bg-linear-to-b from-surface/65 to-surface/55 shadow-live-strip';
 const BOTTOM_STRIP = 'relative bg-linear-to-b from-surface/65 to-surface/55 shadow-live-foot';
 
-/** What a Bot has waiting on the reader, as a count (used on board lane heads; matches kit name). */
-export function Asks({ n, className }: { n: number; className?: string }) {
-  const { t } = useTranslation();
-  if (n === 0) return null;
-  return (
-    <span
-      className={clsx(
-        'inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap text-scope-row font-semibold text-foreground',
-        className,
-      )}
-    >
-      {t('live.asks', { n })}
-      <ChevronRight className="size-3.5 text-muted" />
-    </span>
-  );
-}
-
-/** The handle words: 「展开」 when closed, 「收起」 when open. */
+/** The handle words: 「展开」 when closed, 「收起」 when open (used by the optional `onExpand` handle). */
 export function HandleWords({ open: opened }: { open: boolean }) {
   const { t } = useTranslation();
   return (
@@ -47,7 +35,8 @@ export function HandleWords({ open: opened }: { open: boolean }) {
   );
 }
 
-/** A Bot's Sessions as one row of wordless dots in column order (卡住, 推进中, 等待中, 今天完成). */
+/** A Bot's Sessions as one row of wordless dots in column order (卡住, 推进中, 等待中, 今天完成),
+ *  with one concise screen-reader summary label on the enclosing `role="img"` element. */
 function DotField({
   columns,
   phone,
@@ -57,9 +46,15 @@ function DotField({
   phone: boolean;
   still: boolean;
 }) {
+  const { t, i18n } = useTranslation();
   if (columns.length === 0) return null;
+  const isZh = (i18n.resolvedLanguage ?? i18n.language ?? '').toLowerCase().startsWith('zh');
+  const label = formatDotFieldLabel(columns, t, isZh);
+
   return (
     <span
+      role="img"
+      aria-label={label}
       data-glance-dots=""
       className={clsx('flex min-w-0 flex-wrap items-center gap-y-1', phone ? 'gap-x-2' : 'gap-x-2.5')}
     >
@@ -96,7 +91,11 @@ const TailButton = React.forwardRef<HTMLButtonElement, TailButtonProps>(function
       type="button"
       data-glance-tail={botHandle}
       {...props}
-      className={clsx(GLANCE_LINE_ROW, className)}
+      className={clsx(
+        GLANCE_LINE_ROW,
+        phone && "relative before:absolute before:inset-x-0 before:-inset-y-0.75 before:content-['']",
+        className,
+      )}
     >
       <span className={glanceMarkColumn(phone)} />
       <span className="min-w-0 flex-1 text-scope-row font-semibold text-muted underline-offset-[3px] group-hover/line:text-foreground group-hover/line:underline">
@@ -150,11 +149,18 @@ function BotStrip({
   const below = lane.topAsks.length > 0 || tailText !== null;
   const face = lane.handle !== null ? <BotFace avatar={lane.avatar} name={lane.name} size={phone ? 36 : 30} /> : null;
   const name = (
-    <b className={clsx('truncate font-bold tracking-tight text-foreground', phone ? 'text-lg' : 'text-base')}>
+    <b
+      className={clsx(
+        'truncate font-bold tracking-tight text-foreground',
+        phone ? 'text-lg' : 'max-w-48 text-base',
+      )}
+    >
       {lane.name}
     </b>
   );
 
+  // When the user clears the final ask while the list popover/sheet is open, keep a tail-height
+  // anchor (non-hidden) so the popover does not jump ~40 px while the Undo footer is visible.
   const tailTrigger =
     tailText !== null ? (
       <TailButton
@@ -164,16 +170,18 @@ function BotStrip({
         onClick={renderTail ? undefined : () => onOpenList?.(lane.handle)}
       />
     ) : keepListMounted && renderTail ? (
-      <span aria-hidden="true" className="block h-0 w-full" />
+      <div data-glance-tail-anchor={lane.id} className="h-10 w-full" />
     ) : null;
 
   return (
     <div
+      role="group"
+      aria-label={lane.name}
       data-glance-bot={lane.id}
       className={clsx(
         isSheetBottom ? BOTTOM_STRIP : STRIP,
         'flex flex-col',
-        phone ? 'px-5.5 pt-4' : 'px-9 pt-4',
+        phone ? 'px-5.5 pt-4' : 'px-6 pt-4 @[700px]:px-9',
         below ? 'pb-2' : phone ? 'pb-3.5' : 'pb-4',
       )}
     >
@@ -193,21 +201,31 @@ function BotStrip({
           )}
         </>
       ) : (
-        // The name keeps its width and the sentence yields first; the dots sit in a fixed column at
-        // the end, so they line up from one Bot to the next even when a Bot has no sentence.
-        <div className="flex items-center">
-          <div className="flex min-w-0 items-center gap-3">
-            {face}
-            {name}
+        // Container-responsive desktop layout: at full sheet width (>= 700 px) one row with a fixed
+        // 284 px dot column aligned across Bots; at narrower md viewports with the sidebar open,
+        // the name keeps its width and the dot row drops cleanly below it so the name never collapses.
+        <div className="flex flex-col @[700px]:flex-row @[700px]:items-center">
+          <div className="flex min-w-0 flex-1 items-center">
+            <div className="flex shrink-0 items-center gap-3">
+              {face}
+              {name}
+            </div>
+            {lane.sentence !== null && (
+              <p className="ml-3.5 min-w-0 flex-1 truncate text-scope-row text-muted @[700px]:mr-7">
+                {lane.sentence}
+              </p>
+            )}
           </div>
-          {lane.sentence !== null ? (
-            <p className="ml-3.5 mr-7 min-w-0 flex-1 truncate text-scope-row text-muted">{lane.sentence}</p>
+          {lane.columns.length > 0 ? (
+            <span className="flex pl-10.5 pt-2 @[700px]:w-71 @[700px]:shrink-0 @[700px]:pl-0 @[700px]:pt-0">
+              <DotField columns={lane.columns} phone={false} still={still} />
+            </span>
           ) : (
-            <span aria-hidden="true" className="min-w-0 flex-1" />
+            <span
+              aria-hidden="true"
+              className="hidden @[700px]:flex @[700px]:w-71 @[700px]:shrink-0"
+            />
           )}
-          <span className="flex w-71 shrink-0">
-            <DotField columns={lane.columns} phone={false} still={still} />
-          </span>
         </div>
       )}
 
@@ -239,19 +257,20 @@ export function Glance({
   className,
 }: GlanceProps) {
   const { t } = useTranslation();
+  const headingId = React.useId();
   const hasHandle = Boolean(onExpand);
 
   return (
     <section
       data-glance=""
-      aria-label={t('live.title')}
-      className={clsx('flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}
+      aria-labelledby={headingId}
+      className={clsx('@container flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}
     >
       <div
         className={clsx(
           'relative bg-linear-to-b from-surface/90 to-surface/70',
           lanes.length === 0 && !hasHandle && 'shadow-live-foot',
-          phone ? 'px-5.5 pb-3 pt-4.5' : 'px-9 pb-3.5 pt-5',
+          phone ? 'px-5.5 pb-3 pt-4.5' : 'px-6 pb-3.5 pt-5 @[700px]:px-9',
         )}
       >
         <span
@@ -260,6 +279,7 @@ export function Glance({
         />
         <div className="relative flex items-center justify-between gap-4">
           <h2
+            id={headingId}
             className={clsx(
               'text-2xl font-bold tracking-tight text-foreground',
               phone ? 'leading-7' : 'leading-7.5',

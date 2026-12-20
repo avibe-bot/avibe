@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useApi } from '@/context/ApiContext';
+import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { prefersReducedMotion, readMotionMs } from '@/lib/motion';
 
 import { envelopesApi } from './envelopesApi';
@@ -69,6 +70,32 @@ const EMPTY_COUNTS: AskCounts = {
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
+interface AsksSnapshot {
+  rows: EnvelopeRow[];
+  truncated: boolean;
+}
+
+// Module-level last-known asks snapshot keyed by `(ApiProvider instance, readerPrincipal)` so
+// returning to the Inbox renders the summary at its final height on frame 1, then refreshes quietly.
+const asksCacheByApi = new WeakMap<object, Map<string, AsksSnapshot>>();
+
+function readAsksCache(api: object, principal: string): AsksSnapshot | null {
+  return asksCacheByApi.get(api)?.get(principal) ?? null;
+}
+
+function writeAsksCache(api: object, principal: string, snapshot: AsksSnapshot | null): void {
+  if (!snapshot) {
+    asksCacheByApi.get(api)?.delete(principal);
+    return;
+  }
+  let byPrincipal = asksCacheByApi.get(api);
+  if (!byPrincipal) {
+    byPrincipal = new Map();
+    asksCacheByApi.set(api, byPrincipal);
+  }
+  byPrincipal.set(principal, snapshot);
+}
+
 function upsertRow(list: EnvelopeRow[], row: EnvelopeRow): EnvelopeRow[] {
   if (list.some((item) => item.message_id === row.message_id)) return list;
   return [row, ...list];
@@ -96,21 +123,27 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const whiteboardEnabled = useWhiteboardEnabled();
   const { botHandle = null, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
   const callerEnabled = enabledOverride ?? whiteboardEnabled;
-  const { connectWorkbenchEvents, sendSessionMessage } = useApi();
+  const api = useApi();
+  const { connectWorkbenchEvents, sendSessionMessage } = api;
+  const principal = useInstanceAuthorization().readerPrincipal ?? '__default__';
+  const cacheOwnerRef = useRef<object>(api);
+
+  const initialCache = callerEnabled ? readAsksCache(api, principal) : null;
 
   // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
-  const [serverEnabled, setServerEnabled] = useState<boolean | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [truncated, setTruncated] = useState(false);
-  const [allRows, setAllRows] = useState<EnvelopeRow[]>([]);
+  const [serverEnabled, setServerEnabled] = useState<boolean | null>(() => (initialCache ? true : null));
+  const [loading, setLoading] = useState<boolean>(() => callerEnabled && !initialCache);
+  const [truncated, setTruncated] = useState<boolean>(() => initialCache?.truncated ?? false);
+  const [allRows, setAllRows] = useState<EnvelopeRow[]>(() => initialCache?.rows ?? []);
   const [lastDismissed, setLastDismissed] = useState<EnvelopeRow | null>(null);
   const [actionError, setActionError] = useState<AskActionError | null>(null);
   const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
   const [heldTiers, setHeldTiers] = useState<Map<string, AskTier>>(() => new Map());
 
   const mountedRef = useRef(true);
-  const serverEnabledRef = useRef<boolean | null>(null);
-  const allRowsRef = useRef<EnvelopeRow[]>([]);
+  const serverEnabledRef = useRef<boolean | null>(initialCache ? true : null);
+  const allRowsRef = useRef<EnvelopeRow[]>(initialCache?.rows ?? []);
+  const truncatedRef = useRef<boolean>(initialCache?.truncated ?? false);
   const lastDismissedRef = useRef<EnvelopeRow | null>(null);
   const fetchInFlightRef = useRef(false);
   const fetchPendingRef = useRef(false);
@@ -223,7 +256,10 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
 
     allRowsRef.current = next;
     setAllRows(next);
-  }, []);
+    if (serverEnabledRef.current === true) {
+      writeAsksCache(cacheOwnerRef.current, principal, { rows: next, truncated: truncatedRef.current });
+    }
+  }, [principal]);
 
   const runFetch = useCallback(async () => {
     if (!callerEnabled) return;
@@ -246,8 +282,10 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
           const result = await envelopesApi.list(controller.signal);
           if (!mountedRef.current || fetchGenerationRef.current !== generation) continue;
           if (!result.enabled) {
+            writeAsksCache(cacheOwnerRef.current, principal, null);
             serverEnabledRef.current = false;
             setServerEnabled(false);
+            truncatedRef.current = false;
             setTruncated(false);
             allRowsRef.current = [];
             setAllRows([]);
@@ -256,6 +294,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
           } else {
             serverEnabledRef.current = true;
             setServerEnabled(true);
+            truncatedRef.current = result.truncated;
             setTruncated(result.truncated);
             applyFetchedRows(result.rows, readSeq);
           }
@@ -272,7 +311,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     } finally {
       fetchInFlightRef.current = false;
     }
-  }, [applyFetchedRows, callerEnabled]);
+  }, [applyFetchedRows, callerEnabled, principal]);
 
   // Initial read when enabled; abort in-flight work if caller turns the hook off.
   useEffect(() => {
@@ -301,6 +340,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
         // Authorization changes void cached rows and may change whether the reader sees the feature.
+        writeAsksCache(cacheOwnerRef.current, principal, null);
         fetchGenerationRef.current += 1;
         completedDismissalsRef.current.clear();
         pendingReopensRef.current.clear();
@@ -315,7 +355,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         void runFetch();
       },
     });
-  }, [connectWorkbenchEvents, runFetch, sseActive]);
+  }, [connectWorkbenchEvents, principal, runFetch, sseActive]);
 
   const dismiss = useCallback(
     async (messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> => {
@@ -639,6 +679,12 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   );
 
   const isEnabled = callerEnabled && serverEnabled === true;
+
+  useEffect(() => {
+    if (isEnabled) {
+      writeAsksCache(cacheOwnerRef.current, principal, { rows: allRows, truncated });
+    }
+  }, [allRows, isEnabled, principal, truncated]);
 
   const scopedAllRows = useMemo(
     () => (isEnabled ? filterAsksByBot(allRows, botHandle) : []),

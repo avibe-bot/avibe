@@ -226,7 +226,7 @@ const PhoneInbox = phoneShell('/inbox', <InboxPage onOpenSearch={() => {}} />);
 const phoneInbox = () => <PhoneInbox />;
 const alone = (widthClass: string, phone: boolean) => () => (
   <div className={`page-glow-console h-full ${widthClass}`}>
-    <GlanceMount phone={phone} still className={phone ? undefined : 'mx-auto max-w-5xl'} />
+    <GlanceMount phone={phone} still className={phone ? undefined : 'mx-auto max-w-4xl'} />
   </div>
 );
 
@@ -296,6 +296,22 @@ const designFrames: FrameSpec[] = frames([
     title: '摘要（实装）· 手机 · 英文版式',
     fixtures: makeFixtures(boardBotsEn, BUSY_SESSIONS, BUSY_ASKS_EN, enBots),
     render: alone('px-3.5 py-4', true),
+  },
+  {
+    ...D,
+    width: 840,
+    name: 'desktop-md',
+    title: '摘要（实装）· 窄桌面（840px 带侧栏）：名字不压扁，点行顺到下一行',
+    fixtures: makeFixtures(boardBotsZh, BUSY_SESSIONS, BUSY_ASKS_ZH),
+    render: desktopInbox,
+  },
+  {
+    ...D,
+    reducedMotion: false,
+    name: 'desktop-pulse',
+    title: '摘要（实装）· 桌面 · 推进中圆点呼吸动效运行态（用于采样透明度）',
+    fixtures: makeFixtures(boardBotsZh, BUSY_SESSIONS, BUSY_ASKS_ZH),
+    render: desktopInbox,
   },
 ]);
 

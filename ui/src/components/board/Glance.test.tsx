@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -16,16 +16,21 @@ import { GlanceMount } from './GlanceMount';
 const mockApiFetch = vi.hoisted(() => vi.fn());
 const mockSendSessionMessage = vi.hoisted(() => vi.fn());
 const mockConnectWorkbenchEvents = vi.hoisted(() => vi.fn(() => () => {}));
+let stableApiRef: {
+  connectWorkbenchEvents: typeof mockConnectWorkbenchEvents;
+  sendSessionMessage: typeof mockSendSessionMessage;
+} | null = null;
 
 vi.mock('@/lib/apiFetch', () => ({
   apiFetch: (...args: unknown[]) => mockApiFetch(...args),
 }));
 
 vi.mock('@/context/ApiContext', () => ({
-  useApi: () => ({
-    connectWorkbenchEvents: mockConnectWorkbenchEvents,
-    sendSessionMessage: mockSendSessionMessage,
-  }),
+  useApi: () =>
+    stableApiRef ?? {
+      connectWorkbenchEvents: mockConnectWorkbenchEvents,
+      sendSessionMessage: mockSendSessionMessage,
+    },
 }));
 
 vi.mock('@/context/BotsContext', () => ({
@@ -196,6 +201,25 @@ describe('Glance view', () => {
     expect(warmDot.getAttribute('data-phase')).toBe('blocked');
     expect(warmDot.className).not.toContain('live-dot-pulse');
 
+    // Section uses aria-labelledby pointing to the h2 (no duplicate aria-label).
+    const section = container.querySelector('[data-glance]')!;
+    const heading = screen.getByRole('heading', { name: '现场' });
+    expect(section.getAttribute('aria-label')).toBeNull();
+    expect(section.getAttribute('aria-labelledby')).toBe(heading.id);
+
+    // Each Bot strip is a named group so asks and tails carry their Bot context.
+    const pmGroup = screen.getByRole('group', { name: '产品经理' });
+    expect(within(pmGroup).getByText('签名的密码改为保护档')).toBeTruthy();
+    expect(within(pmGroup).getByText('还有 1 件')).toBeTruthy();
+    const csoGroup = screen.getByRole('group', { name: '首席安全官' });
+    expect(within(csoGroup).getByText('1 条看一眼')).toBeTruthy();
+
+    // DotField carries a concise screen-reader summary while individual dots stay wordless.
+    const dotsImg = within(pmGroup).getByRole('img', {
+      name: '卡住 1，推进中 1，等待中 1，今天完成 1，停着等 1',
+    });
+    expect(dotsImg.textContent).toBe('');
+
     // Clicking an ask line calls onOpenAsk; clicking a tail calls onOpenList.
     fireEvent.click(screen.getByText('签名的密码改为保护档'));
     expect(onOpenAsk).toHaveBeenCalledWith(expect.objectContaining({ kind: 'envelope', id: 'a1' }));
@@ -217,16 +241,40 @@ describe('Glance view', () => {
     fireEvent.click(handle);
     expect(onExpand).toHaveBeenCalledTimes(1);
   });
+
+  it('localizes the DotField screen-reader summary in English', async () => {
+    await i18n.changeLanguage('en');
+    const vm = deriveGlance({
+      bots: [makeBot('pm', 'Product Manager', 'Running 2.5')],
+      sessions: [
+        makeSession('s_stuck', 'pm', 'stuck'),
+        makeSession('s_go', 'pm', 'go'),
+        makeSession('s_wait_block', 'pm', 'wait', true),
+        makeSession('s_done', 'pm', 'done'),
+      ],
+      asks: [],
+    });
+
+    render(<Glance lanes={vm.lanes} allClear={vm.allClear} />);
+    const pmGroup = screen.getByRole('group', { name: 'Product Manager' });
+    expect(
+      within(pmGroup).getByRole('img', {
+        name: 'Stuck 1, Working 1, Waiting 1, Done today 1, Stopped 1',
+      }),
+    ).toBeTruthy();
+  });
 });
 
 describe('GlanceMount interactive wiring', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('zh');
+    stableApiRef = null;
     mockApiFetch.mockReset();
     mockSendSessionMessage.mockReset();
   });
 
   afterEach(() => {
+    stableApiRef = null;
     cleanup();
   });
 
@@ -376,12 +424,17 @@ describe('GlanceMount interactive wiring', () => {
     await waitFor(() => expect(screen.getByText('产品经理 找你')).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: '清掉' }));
 
-    // The open list stays mounted with the Undo footer so the user can undo the clear.
+    // The open list stays mounted with the Undo footer and a tail-height non-hidden anchor.
     await waitFor(() =>
       expect(document.querySelector('[data-asks-undo]')?.textContent).toContain(
         '清掉了「2.5rc1 三个平台都已打包」',
       ),
     );
+    const anchor = container.querySelector('[data-glance-tail-anchor="pm"]') as HTMLElement;
+    expect(anchor).toBeTruthy();
+    expect(anchor.getAttribute('aria-hidden')).toBeNull();
+    expect(anchor.className).toContain('h-10');
+
     fireEvent.click(screen.getByRole('button', { name: '撤销' }));
     await waitFor(() => expect(screen.getByText('2.5rc1 三个平台都已打包')).toBeTruthy());
 
@@ -394,6 +447,73 @@ describe('GlanceMount interactive wiring', () => {
     );
     fireEvent.keyDown(document, { key: 'Escape' });
     await waitFor(() => expect(container.querySelector('[data-glance]')).toBeNull());
+  });
+
+  it('waits until both /api/board and /api/inbox/envelopes settle before mounting on cold load, and paints immediately from cache on return', async () => {
+    stableApiRef = {
+      connectWorkbenchEvents: mockConnectWorkbenchEvents,
+      sendSessionMessage: mockSendSessionMessage,
+    };
+
+    let resolveEnvelopes!: (res: Response) => void;
+    const pendingEnvelopes = new Promise<Response>((resolve) => {
+      resolveEnvelopes = resolve;
+    });
+
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [makeSession('ses_go', 'pm', 'go')],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return pendingEnvelopes;
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const mountGlance = () =>
+      render(
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{
+              remote: false,
+              instanceKind: null,
+              instanceRole: 'owner',
+              capabilities: OWNER_INSTANCE_CAPABILITIES,
+              sessionWhiteboard: true,
+            }}
+          >
+            <GlanceMount />
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>,
+      );
+
+    const first = mountGlance();
+    await waitFor(() =>
+      expect(mockApiFetch.mock.calls.some(([url]) => url === '/api/board')).toBe(true),
+    );
+    // Board settled, envelopes still in flight: sheet must stay hidden to avoid double pop-in.
+    expect(first.container.querySelector('[data-glance]')).toBeNull();
+
+    // Once envelopes resolves, the sheet mounts at its final height with its ask line.
+    resolveEnvelopes(
+      jsonResponse({
+        enabled: true,
+        rows: [makeAsk('pm_1', 'pm', { when: 'blocked', subject: '签名的密码改为保护档' })],
+        truncated: false,
+      }),
+    );
+    await waitFor(() => expect(screen.getByText('签名的密码改为保护档')).toBeTruthy());
+    first.unmount();
+
+    // Returning to the Inbox: new fetches are still pending, yet the cached snapshot paints immediately.
+    mockApiFetch.mockImplementation(() => new Promise<Response>(() => {}));
+    const second = mountGlance();
+    expect(second.container.querySelector('[data-glance]')).toBeTruthy();
+    expect(screen.getByText('签名的密码改为保护档')).toBeTruthy();
   });
 });
 
