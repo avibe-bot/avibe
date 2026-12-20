@@ -38,7 +38,7 @@ const page = () => (
         <MatterHead matter={matter} name={name} />
         {asks(true)}
       </div>
-      <Board lanes={lanes} asks={false} />
+      <Board lanes={lanes} asks={false} counts={false} />
     </div>
   </div>
 );
@@ -50,7 +50,7 @@ const pagePhone = () => (
       <MatterHead matter={matter} name={name} phone className="px-1.5" />
       {asks(false)}
     </div>
-    <BoardPhone lanes={lanes} embedded asks={false} />
+    <BoardPhone lanes={lanes} embedded asks={false} counts={false} />
   </div>
 );
 

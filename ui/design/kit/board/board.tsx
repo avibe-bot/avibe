@@ -71,7 +71,17 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
 
 const tone = (n: number, phase: Phase) => (n === 0 ? 'text-muted/40' : QUIET.includes(phase) ? 'text-muted' : 'text-foreground');
 
-function ColumnHead({ phase, n, lang }: { phase: Phase; n: number; lang: Lang }) {
+/** A column's head: its count, its mark and its name. Without `counts` it is the mark and the name alone, and
+ *  the name carries the weight: ink where the column holds cards, grey where it is empty. */
+function ColumnHead({ phase, n, lang, counts }: { phase: Phase; n: number; lang: Lang; counts: boolean }) {
+  if (!counts) {
+    return (
+      <span className={clsx('flex items-center gap-1.75 text-scope-row font-semibold', n === 0 ? 'text-muted' : 'text-foreground')}>
+        <PhaseMark phase={phase} lang={lang} />
+        {t(lang, `live.phase.${phase}`)}
+      </span>
+    );
+  }
   return (
     <div className="flex items-baseline gap-3">
       <span className={clsx('text-scope-title font-bold tabular-nums leading-none tracking-tight', tone(n, phase))}>{n}</span>
@@ -97,13 +107,15 @@ export function LaneHead({ lane, lang, compact = false, asks = true }: { lane: L
 }
 
 /** The board on a desktop. `fold` caps the two quiet columns of each lane; the rest is one line (还有 N).
- *  `asks` is off where the page around the board already lists what waits on the reader. */
-export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number; asks?: boolean }) {
+ *  `asks` is off where the page around the board already lists what waits on the reader. `counts` is off
+ *  where the board is short enough that every card is in view (the page of one matter): a count there would
+ *  only repeat the cards under it. 现场 itself keeps them: its quiet columns fold. */
+export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true, counts = true }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number; asks?: boolean; counts?: boolean }) {
   return (
     <div className="flex flex-col gap-3">
-      <div className={clsx(FLOAT, GRID, 'relative z-10 -mx-2 rounded-3xl px-6.5 pb-3.5 pt-3.25')}>
+      <div className={clsx(FLOAT, GRID, 'relative z-10 -mx-2 rounded-3xl px-6.5', counts ? 'pb-3.5 pt-3.25' : 'py-3.5')}>
         {PHASES.map((phase) => (
-          <ColumnHead key={phase} phase={phase} n={count(lanes, phase)} lang={lang} />
+          <ColumnHead key={phase} phase={phase} n={count(lanes, phase)} lang={lang} counts={counts} />
         ))}
       </div>
       {lanes.map((lane) => (
@@ -162,8 +174,9 @@ export function LivePage({ lanes, lang = 'zh', selected, panel }: { lanes: Lane[
 }
 
 /** The phone's strip: the whole board as five counts with their dots (one row of dots per Bot). The picked
- *  column is the raised cell. It stays put while the cards scroll under it. */
-export function Strip({ lanes, lang, picked, className }: { lanes: Lane[]; lang: Lang; picked: Phase; className?: string }) {
+ *  column is the raised cell. It stays put while the cards scroll under it. Without `counts` a cell is the
+ *  column's name over its dots. */
+export function Strip({ lanes, lang, picked, counts = true, className }: { lanes: Lane[]; lang: Lang; picked: Phase; counts?: boolean; className?: string }) {
   return (
     <div className={clsx(FLOAT, 'relative z-10 grid grid-cols-5 gap-0.75 rounded-3xl px-1.5 pb-2 pt-1.5', className)}>
       {PHASES.map((phase) => {
@@ -171,7 +184,7 @@ export function Strip({ lanes, lang, picked, className }: { lanes: Lane[]; lang:
         const on = picked === phase;
         return (
           <div key={phase} className={clsx('flex min-w-0 flex-col gap-1.25 rounded-2xl pb-2.25 pt-2', lang === 'en' ? 'px-1.25' : 'px-2', on && 'bg-linear-to-b from-surface to-surface/75 shadow-live-cell')}>
-            <span className={clsx('text-2xl font-bold tabular-nums leading-none tracking-tight', tone(n, phase))}>{n}</span>
+            {counts && <span className={clsx('text-2xl font-bold tabular-nums leading-none tracking-tight', tone(n, phase))}>{n}</span>}
             <span className={clsx('overflow-hidden whitespace-nowrap text-scope-meta', on ? 'font-semibold text-foreground' : 'text-muted')}>{t(lang, `live.phase.${phase}`)}</span>
             <span className="flex flex-col gap-1">
               {lanes.map((lane) => (
@@ -193,7 +206,8 @@ export function Strip({ lanes, lang, picked, className }: { lanes: Lane[]; lang:
 
 /** The opened board on a phone: the strip, the picked column under it, the next column showing its edge.
  *  `embedded` is the same board as one part of a longer page: no title, no handle, as tall as its cards.
- *  `asks` is off where the page around the board already lists what waits on the reader. */
+ *  `asks` is off where the page around the board already lists what waits on the reader; `counts` is off
+ *  where the board is short (see `Board`). */
 export function BoardPhone({
   lanes,
   lang = 'zh',
@@ -201,6 +215,7 @@ export function BoardPhone({
   selected,
   embedded = false,
   asks = true,
+  counts = true,
 }: {
   lanes: Lane[];
   lang?: Lang;
@@ -208,6 +223,7 @@ export function BoardPhone({
   selected?: string;
   embedded?: boolean;
   asks?: boolean;
+  counts?: boolean;
 }) {
   const next = PHASES[PHASES.indexOf(picked) + 1];
   // An empty column says so when it is the one in front; as the edge of the next column it stays blank.
@@ -232,7 +248,7 @@ export function BoardPhone({
   return (
     <div className={clsx('relative flex flex-col', !embedded && 'h-full')}>
       {!embedded && <PageTitle lanes={lanes} lang={lang} phone />}
-      <Strip lanes={lanes} lang={lang} picked={picked} className="mx-2.5" />
+      <Strip lanes={lanes} lang={lang} picked={picked} counts={counts} className="mx-2.5" />
       <div className={clsx('flex gap-2.5 overflow-hidden px-4 pt-3.5', !embedded && 'min-h-0 flex-1')}>
         {column(picked, true)}
         {next && column(next, false)}

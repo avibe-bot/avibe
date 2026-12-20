@@ -29,10 +29,10 @@ const designFrames: FrameSpec[] = frames([
   {
     ...DRAFT,
     name: 'desktop-approved',
-    title: '题型 · 桌面 · 批完：在这位伙伴的清单里收成一行；摘要里「等你」少一个，那个会话回到「推进中」',
+    title: '题型 · 桌面 · 批完：在这位伙伴的清单里收成一行；摘要里那一行字没有了，那个会话的点回到「推进中」的颜色',
     render: desktopInbox(
       <Glance lanes={after} />,
-      <AsksPopover className="absolute right-46 top-70 z-40">
+      <AsksPopover className="absolute right-46 top-58 z-40">
         <AsksList items={[signingKey, weekly, notes, reindex, reviewRounds]} total={8} byHand={4} settled={approved} />
       </AsksPopover>,
     ),

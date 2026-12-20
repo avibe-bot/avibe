@@ -1,7 +1,9 @@
 # 现场 (the live board) · Design plan
 
 > **Status**: design approved by the owner on 2026-12-19, on a prototype he used on
-> his phone (「不错，就这版了」). Nothing is built yet.
+> his phone (「不错，就这版了」). On 2026-12-20 he asked for fewer numbers on the
+> summary and picked the form without column counts (section 4.1). Nothing is
+> built yet.
 > **Design**: `ui/design/frames/board/` (`ui/design: board/*`), kit in
 > `ui/design/kit/board/`. Frame ids are listed in section 11.
 
@@ -15,8 +17,8 @@ when the Session it stands for says something new about its own state.
 It has two forms, and they are one thing at two sizes:
 
 - **The summary** sits at the top of the Inbox, where the list of to-do rows used
-  to be. It is the board shrunk: the same five counts, the same Bots, the same
-  dots.
+  to be. It is the board shrunk: the same Bots and the same dots, in the same
+  order, without the column counts.
 - **The board** is what the summary opens into. The summary grows into it; it is
   not a second page (section 7).
 
@@ -71,8 +73,8 @@ slowly, and a card gives one short cue when it moves to a new column (section
 | Mint outline on a card | This card's panel is open (selection, not state) | `shadow-live-card-open` |
 
 The dot is 8 px on a card or a line and 6 px in a dot field; it is the same mark
-at both sizes. A count of 0 in 等你 or 卡住 turns grey; the two quiet counts are
-always the softer ink.
+at both sizes. On the board, a count of 0 in 等你 or 卡住 turns grey and the two
+quiet counts are always the softer ink.
 
 Question types, as the shape of the control (`TypeGlyph`): a circle is pick one,
 a square is pick several, a line is write something, a fingerprint is approve
@@ -113,16 +115,45 @@ pieces would grey each other).
 
 | Part | Content |
 | --- | --- |
-| Head strip | 「现场」 and the five counts with their column names |
-| One strip per Bot | Avatar, name, the Bot's one sentence, its Sessions as wordless dots under the five counts, 「N 件找你」 at the end |
+| Head strip | 「现场」. On a day with nothing for the reader it also says 「没有事找你」, at its right end |
+| One strip per Bot | Avatar, name, the Bot's one sentence, its Sessions as one row of wordless dots, 「N 件找你」 at the end |
 | Lines inside a Bot's strip | One line per Session stopped for the reader (warm dot) and per stuck Session (red dot): title, then what it waits for. Each opens that Session's panel |
 | Foot | The handle (section 6) |
 
-States: default; quiet (nothing stopped, nothing stuck: the two counts are grey
-zeros, no lines, no 「N 件找你」, nothing added in their place); phone (counts in
-one row, dots aligned under them, each line wraps to two rows, the Bot's
-sentence wraps to at most two lines). With no Sessions today the summary is
-absent and the Inbox is as it ships (proposed; not drawn).
+**No column counts.** The first form (approved 2026-12-19) had the five counts
+with their column names in the head and the dots in five columns under them. The
+owner found that too many numbers (2026-12-20) and picked this form. Each of
+those numerals repeated something already on the sheet: three counted the dots
+drawn under them, and 等你 and 卡住 counted the lines listed right below. The
+counts stay on the open board, where the quiet columns fold and a count says
+something that is not drawn.
+
+- **The one number left** is 「N 件找你」, beside the Bot who asks. It is absent
+  at 0.
+- **The dot row** is in the board's column order: 等你, 卡住, 推进中, 等待中,
+  今天完成. Dots of one state sit 3 px apart; the next state starts after 10 px
+  (8 px on a phone). A state with no Sessions leaves no gap. A long row wraps.
+- **The words on this surface**: 等你 and 卡住 are not labels here. A stopped
+  Session is its warm dot and its own line; a stuck one is its red dot and
+  「卡在 …」. 找你 is the only counted word.
+- **Desktop**: one row per Bot. The name keeps its width and the sentence, to
+  its right, ends in an ellipsis when it does not fit. The dot row (284 px) and
+  the count (116 px) are fixed columns, so they line up from one Bot to the
+  next.
+- **Phone**: the name and 「N 件找你」 on one row, the sentence under them (at
+  most two lines), then the dot row; each line of a stopped or stuck Session
+  wraps to two rows.
+
+States, each drawn on a desktop and a phone:
+
+| State | What shows |
+| --- | --- |
+| A heavy day | Both Bots have a count; lines for two stopped Sessions and one stuck one |
+| A normal day | One stopped Session; the second Bot has no line, only its own row |
+| Nothing for the reader | No Bot has anything for them, no Session has stopped for them and none is stuck: the head says 「没有事找你」, there is no line and no count, and no numeral is on the sheet. Each Bot keeps its sentence and its dots |
+
+With no Sessions today the summary is absent and the Inbox is as it ships
+(proposed; not drawn).
 
 Placement: the first thing under the Inbox page head; on a phone, which shows no
 page head, the first thing on the page, above the search field. It replaces the
@@ -134,6 +165,7 @@ to-do rows.
   the sidebar stays.
 - Column heads are one floating capsule of glass (count, mark, name). It stays
   put while the lanes scroll under it, which is why it may blur (section 9).
+  With `counts={false}` a head is the mark and the name alone (section 4.8).
 - A lane is one sheet of glass per Bot: its head (avatar, name, the sentence to
   the right of the name, 「N 件找你」), then five columns of cards.
 - `SessionCard` full (等你, 卡住, 推进中): mark and title (at most two lines; the
@@ -149,7 +181,7 @@ to-do rows.
 - The board is the whole screen. It covers the brand header and the tab bar.
 - `Strip`, at the top, is the whole board: five counts, each with its column
   name and one row of dots per Bot. The picked column is the raised cell. It is
-  sticky.
+  sticky. With `counts={false}` a cell is the name over its dots (section 4.8).
 - Below it, one column at a time at 85% width, so the next column shows its
   edge; inside a column, cards are grouped by Bot under a compact lane head.
 - An empty column says 「这一列现在没有会话」 when it is the one in front; as the
@@ -244,6 +276,11 @@ It has three bands:
   worked towards, a ring is still ahead. A hairline runs from each date to the
   next.
 - Lane heads carry no 「N 件找你」 here (`asks={false}`): the list is on the page.
+- Column heads carry no counts here (`counts={false}`). A matter has few
+  Sessions, so every card is in view and a count would only repeat the cards
+  under it. A desktop head is the mark and the column's name, in ink where the
+  column holds cards and grey where it is empty; a phone cell is the name over
+  its dots. On 现场 itself the board keeps its counts.
 - Desktop: the bands sit on the board's five columns. The words take the first
   two and the dates start where the third begins; each row of the list is one
   line (`AsksList wide`).
@@ -277,6 +314,7 @@ Keys already used by the kit (`kit/board/copy.ts`):
 | `live.phase.wait` | 等待中 | Waiting |
 | `live.phase.done` | 今天完成 | Done today |
 | `live.asks` | {n} 件找你 | {n} for you |
+| `live.clear` | 没有事找你 | Nothing for you |
 | `live.expand` | 展开 | Open |
 | `live.collapse` | 收起 | Close |
 | `live.more` | 还有 {n} | {n} more |
@@ -332,8 +370,11 @@ lines, option labels and their consequences, the suggestion, the preset
 questions, and the reason in the hold line (「安装包签名 停着等」, 「今天 · 队友在等」,
 「不急」).
 
-Open with Product: 「找你」 as the list's title, and whether 「N 件找你」 beside
-「N 等你」 reads as two different things to the owner.
+等你 and 找你 are two words for two things: 等你 is a Session that has stopped
+until the reader acts, 找你 is what a Bot itself has for them. They were hard to
+tell apart as two counts side by side. The summary now counts only 找你
+(「N 件找你」, 「没有事找你」; the owner, 2026-12-20), and 等你 is a column name on
+the open board. Open with Product: 「找你」 as the list's title.
 
 ## 6. The handle
 
@@ -352,8 +393,8 @@ drag surface.
 
 ## 7. Opening and closing: the summary grows into the board
 
-The reader must be able to follow each thing from one form to the other. The
-counts, each Bot's row and the dots are recognisably the same objects before and
+The reader must be able to follow each thing from one form to the other. Each
+Bot's row, its dots and its lines are recognisably the same objects before and
 after.
 
 **Mechanism.** Both layouts are mounted. One progress value `p` from 0 (summary)
@@ -369,10 +410,10 @@ lifted only for the length of the move.
 
 | In the summary | On the board |
 | --- | --- |
-| The five counts | The column heads (desktop) or the strip's cells (phone) |
+| (nothing: the summary has no counts) | The counts, marks and names of the column heads (desktop) or the strip's cells (phone) fade in where they stand |
 | A Bot's avatar and name | Its lane head |
-| The Bot's sentence under the name | The same sentence to the right of the name: it fades out under the name before `p` 0.45 and returns in place from 0.5 to 0.9 |
-| A dot | Its card (desktop). On a phone the dots travel first to the strip, so they do not cross text |
+| The Bot's sentence | The same sentence in the lane head: it follows its name, is gone by `p` 0.28 and returns in place from 0.5 to 0.9, so it never slides across the name |
+| A dot in the Bot's row | Its card (desktop). On a phone the dots travel first to the strip, so they do not cross text |
 | A line (stopped or stuck Session) | Its card, title onto title |
 | A Bot's strip of glass | Its lane; the head strip becomes the heads capsule |
 | The foot | The floating pill |
@@ -397,7 +438,7 @@ Rules that keep the flight readable:
 | Spring | stiffness 190, damping 27.5, mass 1; rest at 0.0015 distance and 0.02 speed |
 | Drag starts | After 6 px of movement; less is a tap |
 | Release | Faster than 0.3 px/ms: go the way of the flick. Slower: open if `p` > 0.5, else close |
-| Full travel | The distance between the two handles: about 440 px on a desktop, about 258 px on a phone |
+| Full travel | The distance between the two handles, so it grows as the summary gets shorter. In the prototype on the heavy day: about 520 px on a desktop (1440 × 900), about 330 px on a phone (390 × 844) |
 | Paired line | Fades `1 - ss(0, 0.2)`; its card appears on `ss(0.03, 0.26)` |
 | Unpaired line | Fades `1 - ss(0, 0.12)` |
 | Dots | Lead on `ss(0, 0.62)` |
@@ -426,7 +467,9 @@ frame rate / longest frame):
 | Desktop, tap open and closed, twice | 57.4 / 50 ms | 59.1 / 50 ms |
 | Desktop, drag to 80% and release | 57.8 / 33.4 ms | 59.6 / 33.3 ms |
 
-The 50 ms frame is the one that measures positions at the start.
+The 50 ms frame is the one that measures positions at the start. These runs
+were taken with the first form of the summary, which also flew its five counts;
+the form without counts moves fewer pieces and was not measured again.
 
 ## 8. The phone's horizontal swipe (the baseline)
 
@@ -506,20 +549,28 @@ Everything else uses the existing scales.
 
 ## 11. Frames
 
-| File | `approved` (the owner, 2026-12-19) | `proposed` (not seen by him yet) |
+| File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
-| `board/glance` | `desktop`, `phone` | `desktop-quiet`, `phone-quiet`, `desktop-en`, `phone-en` |
+| `board/glance` | `desktop`, `phone`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `phone-quiet` (2026-12-20) | `desktop-en`, `phone-en` |
 | `board/board` | `desktop`, `desktop-open`, `phone`, `phone-wait`, `phone-open` | `desktop-en`, `phone-en` |
 | `board/decision` | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` | `list-desktop`, `list-phone`, `desktop-4-settled`, `phone-4-settled` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `desktop-approved`, `phone-approve-brief`, `phone-approve` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `window`, `phone` |
 
-He approved the summary, the handle, the expansion, the warm dot and the glass on
-a prototype on his phone, and the board and the full decision card on earlier
-stills. The list as a popover or sheet under 「N 件找你」, the other question
-types, the entry above the composer, the quiet state and the English frames are
-drawn to the same rules and wait for his look. So does the page of one matter.
+On 2026-12-19 he approved the summary, the handle, the expansion, the warm dot
+and the glass on a prototype on his phone, and the board and the full decision
+card on earlier stills. On 2026-12-20 he asked for fewer numbers on the summary
+and picked the form without column counts, on the same prototype with three
+days to switch between (heavy, normal, nothing for him); the six Chinese
+`board/glance` frames draw that form. The list as a popover or sheet under
+「N 件找你」, the other question types, the entry above the composer and the
+English frames are drawn to the same rules and wait for his look. So does the
+page of one matter, whose column heads lost their counts the same day (section
+4.8).
+
+Frames that show the summary behind something else (the decision card, the
+list) draw it in its current form.
 
 In `board/matter`, `window` and `phone` are the shipped Show Page window and
 route; the iframe each holds opens `page` or `page-phone` from the same canvas,
