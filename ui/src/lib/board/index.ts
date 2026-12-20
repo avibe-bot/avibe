@@ -68,3 +68,15 @@ export {
   type GlanceLane,
   type GlanceViewModel,
 } from './deriveGlance';
+export {
+  DEFAULT_QUIET_FOLD,
+  deriveBoard,
+  firstNonEmptyPhase,
+  foldBoardColumn,
+  isQuietPhase,
+  type BoardCard,
+  type BoardLane,
+  type BoardLaneColumn,
+  type BoardViewModel,
+  type DeriveBoardInput,
+} from './deriveBoard';
