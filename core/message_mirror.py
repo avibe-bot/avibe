@@ -673,6 +673,8 @@ def _persist_agent_message_attempt(
                 )
                 if not hidden:
                     return
+                if "closes_matched" in hidden["content"]["envelope"]:
+                    return  # Replayed committed display; keep the original observation.
                 created_at = hidden["created_at"]
             envelope_store.record(
                 conn, message_id=existing_row_id, session_id=session_id,
@@ -860,7 +862,10 @@ def _persist_agent_message_attempt(
                 if quick_replies:
                     content = {**(content or {}), "quick_replies": list(quick_replies)}
                 if envelope:
-                    content = {**(content or {}), "envelope": dict(envelope)}
+                    declaration = dict(envelope)
+                    if not row_session_id and envelope.get("closes"):
+                        declaration["closes_matched"] = False
+                    content = {**(content or {}), "envelope": declaration}
                 # Keep the generated duration/token summary as structured content.
                 # IM delivery may still fold it into ``text``, while the Web
                 # transcript can render it beside the timestamp without guessing.
@@ -931,6 +936,12 @@ def _persist_agent_message_attempt(
                     # The unique row may be local-only history from an earlier
                     # suppress_delivery attempt. This call occurs after the visible
                     # output send, so only now may that row become a receipt.
+                    if envelope and envelope.get("closes"):
+                        previous = messages_service.get_native_message(
+                            conn, platform=context.platform, scope_id=scope_id, native_message_id=native_message_id,
+                        )
+                        if previous and previous["session_id"] == row_session_id:
+                            _keep_close_result(previous["content"], content)
                     appended_row = messages_service.promote_suppressed_native_message(
                         conn,
                         platform=context.platform,
@@ -943,14 +954,16 @@ def _persist_agent_message_attempt(
                         metadata=metadata,
                         include_local_error_detail=True,
                     )
-                if envelope and appended_row is not None:
-                    envelope_store.record(
+                if envelope and appended_row is not None and "closes_matched" not in appended_row["content"]["envelope"]:
+                    matched = envelope_store.record(
                         conn,
                         message_id=str(appended_row["id"]),
                         session_id=row_session_id,
                         envelope=envelope,
                         created_at=str(appended_row["created_at"]),
                     )
+                    if matched is not None:
+                        appended_row["content"]["envelope"]["closes_matched"] = matched
                 # Recompute the session's inbox row so the realtime event can patch
                 # the browser without a refetch. avibe-only: the workbench inbox is
                 # scoped to avibe sessions (IM rows persist but aren't shown there).
@@ -1032,6 +1045,14 @@ _DISPLAY_CONTENT_KEYS = ("text", "kind", "quick_replies", "envelope", "result_fo
 _FINAL_ROW_TYPES = ("result", "error")
 
 
+def _keep_close_result(previous: dict, content: Optional[dict]) -> None:
+    """A receipt promotion must not remeasure an already-applied close."""
+    old = previous.get("envelope")
+    new = (content or {}).get("envelope")
+    if isinstance(old, dict) and new and new.get("closes") == old.get("closes") and "closes_matched" in old:
+        content["envelope"] = {**new, "closes_matched": old["closes_matched"]}
+
+
 def _write_committed_row(
     conn,
     row_id: str,
@@ -1083,6 +1104,7 @@ def _write_committed_row(
         old_metadata = json.loads(row["metadata_json"] or "{}")
     except (TypeError, ValueError):
         body, old_metadata = {}, {}
+    _keep_close_result(body, content)
     body = {key: value for key, value in body.items() if key not in _DISPLAY_CONTENT_KEYS}
     body.update({key: value for key, value in (content or {}).items() if key != "model"})
     body["text"] = text

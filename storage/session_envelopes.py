@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import bindparam, delete, exists, select, tuple_, update
+from sqlalchemy import bindparam, delete, exists, func, select, tuple_, update
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now as _utc_now
@@ -30,14 +30,14 @@ def record(
     session_id: str | None,
     envelope: dict[str, str],
     created_at: str,
-) -> None:
-    """Apply one author's envelope, closing matching open rows and opening one if named.
+) -> bool | None:
+    """Apply one envelope and return the explicit close result, if requested.
 
     ``message_id`` may be absent for an envelope-only output. Such a turn has no
     visible message row, but its author-side close still takes effect.
     """
     if not session_id:
-        return
+        return False if envelope.get("closes") else None
     if message_id and conn.execute(
         select(session_envelopes.c.message_id).where(session_envelopes.c.message_id == message_id)
     ).first() is not None:
@@ -49,8 +49,9 @@ def record(
     subject_key_value = subject_key(subject)
     closes_key = subject_key(envelope.get("closes", ""))
     close_keys = {key for key in (subject_key_value, closes_key) if key}
+    matched = None
     if close_keys:
-        conn.execute(
+        closed = conn.execute(
             update(session_envelopes)
             .where(session_envelopes.c.session_id == session_id)
             .where(session_envelopes.c.closed_at.is_(None))
@@ -61,9 +62,20 @@ def record(
                 closed_by="author",
                 closed_by_message_id=message_id,
             )
-        )
+            .returning(session_envelopes.c.subject_key)
+        ).scalars().all()
+        # Rowcount conflates a same-subject update with the requested close.
+        # Measure only keys actually closed in this transaction.
+        if closes_key:
+            matched = closes_key in closed
+            if message_id:
+                conn.execute(update(messages).where(messages.c.id == message_id).values(
+                    content_json=func.json_set(
+                        messages.c.content_json, "$.envelope.closes_matched", func.json("true" if matched else "false"),
+                    ),
+                ))
     if not subject or not message_id:
-        return
+        return matched
     conn.execute(
         session_envelopes.insert().values(
             message_id=message_id,
@@ -78,6 +90,7 @@ def record(
             closed_by_message_id=None,
         )
     )
+    return matched
 
 
 def delete_for_session(conn: Connection, session_id: str) -> int:

@@ -90,13 +90,18 @@ def test_only_matching_open_subjects_close_and_author_links_survive_later_closes
     second = _mirror(ctx, '<envelope subject="New" closes="FIRST   question" expects="read"/>')
     third = _mirror(ctx, '<envelope subject="new" closes="NEW"/>')
     other = _mirror(ctx, '<envelope subject="Other" closes="Missing"/>')
-    fourth = _mirror(ctx, '<envelope subject="other"/>')
-    _mirror(ctx, '<envelope closes="First question"/>')
+    fourth = _mirror(ctx, '<envelope subject="other" closes="Not open"/>')
+    already_closed = _mirror(ctx, '<envelope closes="First question"/>')
     last = _mirror(ctx, '<envelope closes="New"/>')
     with engine.connect() as conn:
         rows = {row.message_id: row for row in conn.execute(select(session_envelopes))}
-        close = conn.execute(select(messages.c.content_json).where(messages.c.id == last)).scalar_one()
-    assert json.loads(close)["envelope"] == {"closes": "New", "expects": "reply", "when": "whenever"}
+        declarations = {row.id: json.loads(row.content_json)["envelope"] for row in conn.execute(select(messages))}
+    assert "closes_matched" not in declarations[first]
+    for key in (second, third, last):
+        assert declarations[key]["closes_matched"] is True
+    # fourth superseded Other, but not the subject its explicit close named.
+    for key in (other, fourth, already_closed):
+        assert declarations[key]["closes_matched"] is False
     assert set(rows) == {first, second, third, other, fourth}
     assert rows[second].expects == "read" and rows[first].when_ == "today"
     for key, closer in ((first, second), (second, third), (third, last), (other, fourth)):
@@ -106,8 +111,36 @@ def test_only_matching_open_subjects_close_and_author_links_survive_later_closes
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("platform", ["avibe", "telegram"])
-async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ctx, engine, platform, monkeypatch):
+@pytest.mark.parametrize("body, level, background, owner", [
+    ("Done.", "normal", False, "assistant"),
+    ("Done.", "normal", True, "assistant"),
+    ("Done.", "process", False, "assistant"),
+    ("Details. " * 80, "normal", False, "interim"),
+], ids=["short", "suppressed", "process", "interim"])
+async def test_web_narration_has_one_envelope_owner_even_without_a_bubble(ctx, engine, body, level, background, owner):
+    # The interim threshold is presentation only. Neither row may lose the
+    # declaration, and a second write would supersede the genuine owner.
+    old = _mirror(ctx, '<envelope subject="Old"/>')
+    ctx.platform_specific["suppress_delivery"] = background
+    dispatcher = ConsolidatedMessageDispatcher(_StubController("avibe"))
+    await dispatcher.emit_agent_message(ctx, "assistant", body + '\n<envelope subject="Next" closes="Old"/>', level=level)
+    with engine.connect() as conn:
+        copies = conn.execute(select(messages).where(messages.c.id != old)).all()
+        rows = {row.subject: row for row in conn.execute(select(session_envelopes))}
+    assert all("<envelope" not in row.content_text for row in copies)
+    [receipt] = [row for row in copies if "envelope" in json.loads(row.content_json)]
+    assert receipt.type == owner
+    assert json.loads(receipt.content_json)["envelope"]["closes_matched"] is True
+    assert rows["Old"].closed_by_message_id == rows["Next"].message_id == receipt.id
+    assert rows["Next"].closed_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform, kind, level", [
+    ("avibe", "result", "normal"), ("telegram", "result", "normal"),
+    ("avibe", "assistant", "normal"), ("avibe", "assistant", "silent"),
+])
+async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ctx, engine, platform, kind, level, monkeypatch):
     # Calling record() directly cannot detect a content-free early return or a
     # lock wait on the controller loop. Observe the real mirror transaction.
     ctx.platform = platform
@@ -123,7 +156,7 @@ async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ct
 
     monkeypatch.setattr(store, "record", observe)
     with patch("core.web_push_notifications.maybe_notify_inbox_message") as notify:
-        await dispatcher.emit_agent_message(ctx, "result", '<envelope closes="Old"/>')
+        await dispatcher.emit_agent_message(ctx, kind, '<envelope closes="Old"/>', level=level)
         notify.assert_not_called()
     assert writers and threading.get_ident() not in writers
     assert not controller.im_client.sent_messages and not controller.im_client.sent_button_messages
@@ -131,6 +164,24 @@ async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ct
         assert conn.execute(select(messages.c.content_text)).scalars().all() == ["body"]
         row = conn.execute(select(session_envelopes)).one()
     assert row.closed_by == "author" and row.closed_by_message_id is None
+
+
+@pytest.mark.parametrize("precommitted", [False, True])
+def test_replaying_a_close_preserves_the_original_match_without_closing_a_new_ask(ctx, engine, precommitted):
+    _mirror(ctx, '<envelope subject="Old"/>')
+    ctx.platform_specific["suppress_delivery"] = True
+    envelope = process_reply('<envelope closes="Old"/>').envelope
+    kwargs = {"native_message_id": "close-replay", "envelope": envelope}
+    if precommitted:
+        kwargs["existing_row_id"] = persist_agent_message(ctx, "assistant", "draft")["id"]
+    first = persist_agent_message(ctx, "result", "done", **kwargs, metadata={"delivery_suppressed": True})
+    assert first["content"]["envelope"]["closes_matched"] is True
+    ctx.platform_specific["suppress_delivery"] = False
+    newer = _mirror(ctx, '<envelope subject="Old"/>')
+    replay = persist_agent_message(ctx, "result", "done", **kwargs)
+    assert replay["id"] == first["id"] and replay["content"]["envelope"]["closes_matched"] is True
+    with engine.connect() as conn:
+        assert conn.scalar(select(session_envelopes.c.message_id).where(session_envelopes.c.closed_at.is_(None))) == newer
 
 
 @pytest.mark.asyncio
@@ -247,7 +298,7 @@ def test_author_close_seeks_each_subject_instead_of_scanning_the_sessions_open_h
         [(sql, params)] = statements
         plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
     details = " ".join(row[3] for row in plan)
-    assert "SEARCH session_envelopes USING INDEX ix_session_envelopes_open_subject" in details
+    assert "SEARCH session_envelopes USING INDEX ix_session_envelopes_open_subject" in details.replace("COVERING ", "")
     assert "session_id=? AND closed_at=? AND subject_key=? AND created_at<?" in details
 
 
