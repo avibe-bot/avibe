@@ -563,7 +563,8 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
     mid = r['question']['id']
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': kind != 'off'})
-        conn.execute(messages.update().where(messages.c.id == mid).values(content_text='"hello"\x01\u202e\nnot the first line'))
+        body = '\n \t\u200e\n' + '\u200e' * 80 + '"hello"\x01\u202e\nnot the first line'
+        conn.execute(messages.update().where(messages.c.id == mid).values(content_text=body))
     metadata = {'answers_message': 'forged', '_answer_reference': {'time': '01:23', 'first_line': 'forged'}}
     if kind in ('tap', 'legacy'):
         metadata['quick_reply_for'] = mid

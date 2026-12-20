@@ -11,7 +11,7 @@ from sqlalchemy import event
 from storage import context_return, envelopes, migrations, session_digest, session_envelopes
 from storage.db import get_cached_sqlite_engine
 from storage.migration_policy import classify_migration_source
-from storage.models import messages
+from storage.models import agent_sessions, message_answer_operations, message_deliveries, messages
 from tests.test_context_return import _save, _turn, engine, session, transcript  # noqa: F401
 from tests.test_inbox_questions import MEMBER, NOW, OWNER, VIEWER, _at, _chat, _message, _run
 from tests.test_member_management_parity import management_http  # noqa: F401
@@ -71,6 +71,26 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
     assert not [line for line in plans if ('SCAN ' in line and line != 'SCAN agents') or 'TEMP B-TREE' in line]
 
 
+def test_latest_tap_wins_over_a_seconds_only_delivery_in_the_same_second(isolated_state):
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        _chat(conn, 'chat')
+        _ask(conn, 'chat', 'q')
+        second = '2026-12-20T09:12:00Z'
+        later = '2026-12-20T09:12:00.501000Z'
+        conn.execute(message_deliveries.insert().values(
+            id='d', session_id='chat', priority='p1', state='queued', snapshot_json='{}',
+            dispatch_sha256='d', snapshot_sha256='s', submitted_at=second, updated_at=second,
+        ))
+        conn.execute(message_answer_operations.insert().values(
+            session_id='chat', request_id='q', principal='p', operation_id='op',
+            fingerprint='f', choice='yes', delivery_id='d',
+        ))
+        _message(conn, 'chat', 'tap', 'user', delivered_at=later)
+        conn.execute(messages.update().where(messages.c.id == 'tap').values(metadata_json='{"quick_reply_for":"q"}'))
+        assert envelopes.open_rows(conn, OWNER)['rows'][0]['answered_at'] == later
+
+
 def test_member_cannot_read_or_change_a_private_session_or_see_its_lane(management_http, tmp_path):
     from storage.models import scopes
 
@@ -99,6 +119,18 @@ def test_bootstrap_switch_never_advertises_a_forbidden_list(management_http):
         for role in ('owner', 'member', 'viewer'):
             bootstrap = management_http(role)('GET', '/api/session').get_json()
             assert bootstrap['session_whiteboard'] is (enabled and role != 'viewer')
+
+
+def test_removed_assistant_does_not_strand_dismiss_or_undo(isolated_state, tmp_path):
+    _, sid = _make_session(tmp_path)
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(
+            agent_id=None, agent_name=None, agent_backend='assistant-1234567890abcdef'))
+        _ask(conn, sid, 'ask')
+    client = ui_server.app.test_client()
+    for action in ('dismiss', 'reopen'):
+        assert client.post(f'{ROOT}/ask/{action}', headers=csrf_headers(client)).status_code == 200
 
 
 def test_explicit_dismiss_is_idempotent_and_undo_cannot_revive_a_replaced_subject(isolated_state, tmp_path):
@@ -171,3 +203,10 @@ def test_tap_migration_proves_only_guarded_shape_and_preserves_legacy_writes(iso
         assert conn.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE name='ix_messages_envelope_tap'").first()
         conn.execute(messages.update().where(messages.c.id == 'legacy').values(metadata_json='oops'))
         assert conn.exec_driver_sql("SELECT metadata_json FROM messages WHERE id='legacy'").scalar() == 'oops'
+        query = "SELECT sql FROM sqlite_master WHERE type='index' AND name='ix_messages_envelope_tap'"
+        migrated = conn.exec_driver_sql(query).scalar_one()
+    from sqlalchemy import create_engine
+
+    with create_engine('sqlite://').begin() as fresh:
+        messages.metadata.create_all(fresh, tables=[messages])
+        assert fresh.exec_driver_sql(query).scalar() == migrated

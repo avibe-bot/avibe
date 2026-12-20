@@ -16107,8 +16107,9 @@ async def inbox_envelopes_get(starlette_request: FastAPIRequest):
 
 async def _change_envelope(starlette_request, message_id, *, reopen):
     async def handler():
-        from storage import workbench_sessions_service
-        from storage.configured_assistants import ConfiguredAssistantRefusal
+        from core.services import sessions as workbench_sessions_service
+        from core.vibe_agents import ensure_agent_selection_access, ensure_session_agent_access
+        from storage.configured_assistants import configured_id
         from storage.envelopes import change
 
         context = getattr(g, 'authorization_context', None)
@@ -16122,14 +16123,19 @@ async def _change_envelope(starlette_request, message_id, *, reopen):
                 session = workbench_sessions_service.get_session(
                     conn, sid, authorization_context=context, bot_conversation=True,
                 )
-                _require_workbench_send_target(conn, session, user_context)
+                # Dismiss and undo use the pinned resource, not a runnable backend
+                # or a default Agent that would only be selected for a new Turn.
+                if session.get('agent_id') or session.get('agent_name'):
+                    ensure_session_agent_access(conn, session, user_context=user_context, bot_conversation=True)
+                elif configured_id(session.get('agent_backend')):
+                    ensure_agent_selection_access(conn, agent_id=session['agent_backend'], user_context=user_context)
 
             with _projects_engine().begin() as conn:
                 return change(conn, context, message_id, reopen=reopen, check_target=check_target)
 
         try:
             result = await asyncio.to_thread(apply)
-        except (LookupError, PermissionError, ConfiguredAssistantRefusal, ValueError):
+        except (LookupError, PermissionError):
             result = 'not_found'
         if result == 'ok':
             return jsonify({'ok': True})

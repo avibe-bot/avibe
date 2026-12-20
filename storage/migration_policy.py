@@ -17,6 +17,7 @@ from typing import Literal
 from alembic.operations import ops
 import sqlalchemy as sa
 
+from storage.envelope_tap_index import TAP_INDEX, TAP_KEY, TAP_PREDICATE, TAP_STAMP
 from storage.job_watch_index import (
     JOB_WATCH_OWNER_INDEX,
     JOB_WATCH_OWNER_KEY,
@@ -25,9 +26,6 @@ from storage.job_watch_index import (
     UNRELEASED_JOB_WATCH_PREDICATE,
 )
 from storage.redundant_background_indexes import REDUNDANT_BACKGROUND_INDEXES
-
-_TAP_INDEX = "ix_messages_envelope_tap"
-_TAP_KEY = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.quick_reply_for') END"
 
 CompatibilityClass = Literal["additive", "breaking"]
 _CLASS_FIELD = "MIGRATION_COMPATIBILITY"
@@ -325,7 +323,7 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
         # Decode its three keys; _operation_safe checks the entire operation.
         if (
             fn.attr == "create_index" and len(call.args) == 3
-            and isinstance(call.args[0], ast.Constant) and call.args[0].value in (JOB_WATCH_OWNER_INDEX, _TAP_INDEX)
+            and isinstance(call.args[0], ast.Constant) and call.args[0].value in (JOB_WATCH_OWNER_INDEX, TAP_INDEX)
             and isinstance(call.args[2], ast.List) and len(call.args[2].elts) == 3
         ):
             keys = [_value(key) for key in call.args[2].elts]
@@ -485,16 +483,16 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         columns = operation.columns
         if not isinstance(columns, (list, tuple)) or not columns:
             return False
-        if operation.index_name == _TAP_INDEX:
+        if operation.index_name == TAP_INDEX:
             predicate = operation.kw.get("sqlite_where")
             return (
                 operation.table_name == "messages" and len(columns) == 3
-                and isinstance(columns[0], sa.sql.elements.TextClause) and columns[0].text == _TAP_KEY
+                and isinstance(columns[0], sa.sql.elements.TextClause) and columns[0].text == TAP_KEY
                 and type(columns[1]) is str and columns[1] == "session_id"
                 and isinstance(columns[2], sa.sql.elements.TextClause)
-                and columns[2].text == "coalesce(delivered_at,created_at)"
+                and columns[2].text == TAP_STAMP
                 and isinstance(predicate, sa.sql.elements.TextClause)
-                and predicate.text == f"author='user' AND {_TAP_KEY} IS NOT NULL"
+                and predicate.text == TAP_PREDICATE
             )
         if operation.index_name == JOB_WATCH_OWNER_INDEX:
             predicate = operation.kw.get("sqlite_where")

@@ -12,13 +12,13 @@ from core.bots import bot_handle_for_session_id
 from storage import context_visibility, inbox_questions, project_access_service, session_digest
 from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
 from storage.db import try_read_index
-from storage.messages_service import TRANSCRIPT_TYPES
+from storage.envelope_tap_index import TAP_INDEX, TAP_KEY, TAP_PREDICATE, TAP_STAMP
+from storage.messages_service import TRANSCRIPT_TYPES, canonical_message_timestamp
 from vibe.authorization import AuthorizationContext, require_instance_role
 
 _LIMIT = 100
 _PROBE = 64
 _OPEN = 'closed_at IS NULL'
-_TAP = "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json,'$.quick_reply_for') END"
 
 
 def _resolvers(conn, context, mask):
@@ -72,17 +72,18 @@ def _answered_at(conn, mask, sid, mid):
         if state != 'retired' and (state != 'accepted' or inbox_questions._visible_delivery(conn, mask, sid, delivery)):
             stamps.append(stamp)
     # Pre-upgrade CLI reads may lack the partial index. Never substitute a history scan.
-    with try_read_index('ix_messages_envelope_tap'):
+    with try_read_index(TAP_INDEX):
         for tap, seq, stamp, source, kind in conn.exec_driver_sql(f'''
-            SELECT id, context_seq, coalesce(delivered_at,created_at), source, type
-            FROM messages INDEXED BY ix_messages_envelope_tap
-            WHERE author='user' AND {_TAP} IS NOT NULL AND {_TAP}=? AND session_id=?
-            ORDER BY coalesce(delivered_at,created_at) DESC LIMIT ?
+            SELECT id, context_seq, {TAP_STAMP}, source, type
+            FROM messages INDEXED BY {TAP_INDEX}
+            WHERE {TAP_PREDICATE} AND {TAP_KEY}=? AND session_id=?
+            ORDER BY {TAP_STAMP} DESC LIMIT ?
         ''', (mid, sid, _PROBE)).all():
             if kind in TRANSCRIPT_TYPES and source != 'harness' and (not mask or mask.message(sid, tap, seq)):
                 stamps.append(stamp)
                 break
-    return max(stamps, default=None)
+    # Deliveries may have second precision while Messages carry microseconds.
+    return max(filter(None, map(canonical_message_timestamp, stamps)), default=None)
 
 
 def visible_target(mask, sid, mid, author, kind, seq):

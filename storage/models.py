@@ -21,6 +21,7 @@ from sqlalchemy import (
 )
 
 from storage.delivery_states import DELIVERY_STATES
+from storage.envelope_tap_index import TAP_INDEX, TAP_KEY, TAP_PREDICATE, TAP_STAMP
 from storage.job_watch_index import (
     JOB_WATCH_OWNER_INDEX,
     JOB_WATCH_OWNER_KEY,
@@ -1005,6 +1006,7 @@ messages = Table(
         sqlite_where=text(VIBEY_RECOVERY_INPUT_PREDICATE),
     ),
     Index("ix_who_messages_legacy", "author", "session_id", "type", "delivered_at", "created_at", "id"),
+    Index(TAP_INDEX, text(TAP_KEY), 'session_id', text(TAP_STAMP), sqlite_where=text(TAP_PREDICATE)),
     Index("ix_messages_session_created", "session_id", "created_at"),
     Index("ix_messages_session_created_id", "session_id", "created_at", "id"),
     Index("ix_messages_session_type_created_id", "session_id", "type", "created_at", "id"),

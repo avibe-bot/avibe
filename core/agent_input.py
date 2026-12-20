@@ -79,8 +79,12 @@ ANSWER_INPUT_LINE = '[Answers: your message of {time}: "{first_line}"]'
 def answer_reference(created_at: str, text: str) -> dict[str, str]:
     """Freeze only the visible first line and local wall time at admission."""
     stamp = datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone().strftime('%H:%M')
-    lines = text[:80].splitlines()
-    first = ''.join(c for c in (lines[0] if lines else '') if unicodedata.category(c) not in ('Cc', 'Cf'))
+    first = ''
+    for line in text.splitlines():
+        cleaned = ''.join(c for c in line if unicodedata.category(c) not in ('Cc', 'Cf')).strip()
+        if cleaned:
+            first = cleaned[:80]
+            break
     return {'time': stamp, 'first_line': first.translate(str.maketrans({'"': "'", '[': '(', ']': ')', '\\': '/'}))}
 
 
