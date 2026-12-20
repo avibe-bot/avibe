@@ -230,6 +230,20 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
     for i in range(201):
         session(db, str(i))
         _turn(db, str(i))
+    # Answered-but-open replies are candidates, but they cannot take a
+    # queued Session's place just because they come first in the seed list.
+    for i in range(200):
+        sid = str(i)
+        message(db, sid, sid, 'result', 'Already answered', _stamp(OLD))
+        db.execute(session_envelopes.insert().values(
+            message_id=sid, session_id=sid, subject=sid, subject_key=sid, created_at=_stamp(OLD),
+            expects='reply', when_='blocked', answered_at=_stamp(NOW),
+        ))
+    session(db, 'queue', at=_stamp(OLD))
+    db.execute(message_deliveries.insert().values(
+        id='pending', session_id='queue', priority='p1', state='queued', snapshot_json='{}',
+        dispatch_sha256='d', snapshot_sha256='s', submitted_at=_stamp(NOW), updated_at=_stamp(NOW),
+    ))
     plans = set()
 
     def explain(conn, cursor, sql, params, *args):
@@ -239,6 +253,7 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
     event.listen(db, 'before_cursor_execute', explain)
     cards = _cards(db)
     assert len(cards) == 200 and cards['overnight']['state'] == 'go'
+    assert cards['queue']['state'] == 'wait'
     for key in ('ix_session_turns_terminal_session', 'uq_session_turns_live_session', 'ix_session_turns_session_created',
                 'ix_message_deliveries_recovery_owner', 'ix_session_delegations_pending', 'ix_session_envelopes_open',
                 'ix_definitions_armed_kind', 'ix_who_runs_outgoing'):

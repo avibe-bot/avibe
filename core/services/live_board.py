@@ -28,7 +28,8 @@ def _candidates(roster, midnight):
         'SELECT DISTINCT session_id FROM session_turns WHERE terminal_at>=? ORDER BY terminal_at DESC LIMIT ?',
         (midnight.strftime('%Y-%m-%dT%H:%M:%S'), COUNT_WINDOW),
     ).scalars()
-    return list(dict.fromkeys(sid for sid in chain(live, roster.pending_candidates(), ended) if sid))
+    seeds = dict.fromkeys(sid for sid in chain(live, roster.pending_candidates()) if sid)
+    return list(seeds), [sid for sid in ended if sid not in seeds]
 
 
 def _facts(roster, ids):
@@ -65,7 +66,22 @@ def _state(row, pending, digest, today):
 
 
 def _cards(roster, context, today, midnight):
-    for chunk in _chunks(_candidates(roster, midnight), LIMIT):
+    # Seeds are hints: a read notice, an answered ask or a private queue may
+    # turn out not to be a wait. Confirm priority before applying the card cap.
+    seeds, recent = _candidates(roster, midnight)
+    deferred = []
+    for card, active in _classify(roster, context, today, seeds):
+        if active:
+            yield card
+        elif len(deferred) < LIMIT:
+            deferred.append(card)
+    yield from deferred
+    for card, _ in _classify(roster, context, today, recent):
+        yield card
+
+
+def _classify(roster, context, today, ids):
+    for chunk in _chunks(ids, LIMIT):
         lanes = envelopes.lanes_for_sessions(roster.conn, chunk, context=context)
         if not lanes:
             continue
@@ -82,7 +98,7 @@ def _cards(roster, context, today, midnight):
             state = _state(row, waits, digest, today)
             if state is None:
                 continue
-            yield dict(
+            card = dict(
                 session_id=sid, title=row['title'] or sid, lane_bot_handle=lane['lane_bot_handle'],
                 dispatched_by_title=lane['dispatched_by_title'], state=state[0], state_source=state[1],
                 state_at=since, blocked=state[2], asks_open=waits.asks_open,
@@ -90,6 +106,7 @@ def _cards(roster, context, today, midnight):
                 waits_on=next((ref['text'] for ref in digest['refs']
                                if ref['relation'] in ('waits-on', 'blocked-on') and ref['text']), None),
             )
+            yield card, bool(row['running_since'] or waits.waiting)
 
 
 def _bots(roster, context, language):
