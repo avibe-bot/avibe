@@ -13,6 +13,8 @@ import ipaddress
 import json
 import logging
 import os
+import sqlite3
+import stat
 import threading
 import time
 
@@ -21,8 +23,8 @@ from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from config import paths
-from config.v2_config import V2Config, config_file_lock, config_recovery_refusal
-from storage.db import get_cached_sqlite_engine
+from config.v2_config import V2Config, config_file_lock, config_recovery_refusal, try_config_file_lock
+from storage.db import _is_sqlite_busy, get_cached_sqlite_engine, try_admitted_sqlite_writer
 from storage.models import state_meta, web_push_subscriptions as push
 from storage.web_push_service import RETIRED_LOCAL, _utc_now_iso, get_deliverable_by_endpoint
 from vibe import declared_proxy
@@ -200,16 +202,39 @@ def attestation_pending() -> bool:
     return True
 
 
-def reconcile_startup(config) -> bool:
+def _mark_pending():
+    path = _pending_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Exclusive creation also rejects links on platforms without O_NOFOLLOW.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    except FileExistsError:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise
+    else:
+        os.close(fd)
+
+
+def reconcile_startup(config, *, current_only=False) -> bool:
     """True only after verifying the current receipt, committing, or proving unbound."""
     if _listener_pid != os.getpid():
         return False
     state = binding_state(config)
     if state is not BindingState.BOUND:
         return state is BindingState.UNBOUND
-    from storage.importer import ensure_sqlite_state
+    if current_only:
+        from storage.importer import probe_current_sqlite_state
 
-    ensure_sqlite_state()
+        # Never follow this proof with ensure: a second probe can miss and
+        # enter unbounded repair, or take the service's upgrade for itself.
+        if not probe_current_sqlite_state(
+            paths.get_sqlite_state_path(), pending_instance=config.remote_access.vibe_cloud.instance_id,
+        ):
+            return False
+    else:
+        from storage.importer import ensure_sqlite_state
+
+        ensure_sqlite_state()
     engine = get_cached_sqlite_engine()
     policy = declared_proxy.listener_policy(config)
     if policy is not None:
@@ -219,15 +244,20 @@ def reconcile_startup(config) -> bool:
             raw = _raw(conn)
             if raw == json.dumps(_target(config, policy), sort_keys=True):
                 return True
-    with config_file_lock():
+    elif current_only:
+        return False
+    with try_config_file_lock() if current_only else config_file_lock():
         current = V2Config.load()
         if binding_state(current) is not BindingState.BOUND:
             return False
         policy = declared_proxy.listener_policy(current)
         if policy is None:
             return False
-        with engine.begin() as conn:
-            conn.exec_driver_sql('BEGIN IMMEDIATE')
+        # A writer can still arrive after the probe. The isolated zero-timeout
+        # writer does not modify busy_timeout on pooled connections.
+        with try_admitted_sqlite_writer() if current_only else engine.begin() as conn:
+            if not current_only:
+                conn.exec_driver_sql('BEGIN IMMEDIATE')
             _attest(conn, current, policy)
     return True
 
@@ -235,17 +265,39 @@ def reconcile_startup(config) -> bool:
 @contextmanager
 def serving_listener():
     """Scope one checker to the UI's listening sockets, including a first run with no config."""
+    from storage.migrations import ServiceUpdatePending
     from vibe import runtime
 
     stop = threading.Event()
     pending = attestation_pending()
 
-    def check():
+    def check(*, initial=False):
         nonlocal pending
-        config, _ = position_snapshot()
-        if reconcile_startup(config) and pending:
+        try:
+            if runtime.database_migration_in_progress():
+                return False
+            config, state = position_snapshot()
+            if state is BindingState.BOUND and (initial or pending):
+                owner = runtime.resolve_service_owner_pid(include_starting=True)
+                if owner is not None and (
+                    runtime.service_instance_still_starting(owner)
+                    or owner != runtime.resolve_service_owner_pid(include_starting=False)
+                ):
+                    return False
+                if not reconcile_startup(config, current_only=True):
+                    return False
+            elif not reconcile_startup(config):
+                return not pending
+        except (ServiceUpdatePending, TimeoutError):
+            return False
+        except (SQLAlchemyError, sqlite3.Error) as exc:
+            if not _is_sqlite_busy(exc):
+                raise
+            return False
+        if pending:
             _pending_path().unlink(missing_ok=True)
             pending = False
+        return True
 
     def poll():
         deadline = time.monotonic() + _POLICY_CHECK_INTERVAL
@@ -253,8 +305,6 @@ def serving_listener():
         while not stop.wait(max(0., deadline - time.monotonic())):
             deadline = time.monotonic() + _POLICY_CHECK_INTERVAL
             try:
-                if runtime.database_migration_in_progress():
-                    continue
                 check()
                 failing = False
             except Exception:
@@ -265,16 +315,12 @@ def serving_listener():
                 failing = True
 
     with listener_publications():
-        if runtime.database_migration_in_progress():
-            path = _pending_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch(exist_ok=True)
+        if not check(initial=True):
+            _mark_pending()
             pending = True
             logging.getLogger(__name__).info(
                 'Deferring anonymous push policy reconciliation until database migration completes'
             )
-        else:
-            check()  # Before accepting requests with this listener's environment.
         worker = threading.Thread(target=poll, name='ui-push-policy', daemon=True)
         worker.start()
         try:

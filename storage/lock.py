@@ -4,6 +4,8 @@ import logging
 import os
 import threading
 import time
+from ctypes import POINTER, Structure, c_size_t, c_void_p
+from ctypes.wintypes import DWORD
 from pathlib import Path
 from types import TracebackType
 from typing import Callable, IO, Literal, Optional, Type
@@ -316,31 +318,39 @@ def try_shared_file_lease(lock_path: Path) -> IO[str] | None:
     return _try_shared_lease(open(lock_path, 'a+', encoding='utf-8'))
 
 
+# Older ctypes caches pointer types indefinitely. Reuse a single class even
+# though the Windows kernel entry point is resolved lazily.
+class _WinOverlapped(Structure):
+    _fields_ = [('internal', c_size_t), ('internal_high', c_size_t),
+                ('offset', DWORD), ('offset_high', DWORD), ('event', c_void_p)]
+
+
+_WIN_OVERLAPPED_PTR = POINTER(_WinOverlapped)
+
+
 def _try_shared_lease(handle: IO[str]) -> IO[str] | None:
     try:
         handle.seek(0)
         if os.name == 'nt':
-            from ctypes import byref, c_size_t, c_void_p, get_last_error, POINTER, Structure, WinDLL, WinError
-            from ctypes.wintypes import BOOL, DWORD, HANDLE
+            from ctypes import byref, get_last_error, WinDLL, WinError
+            from ctypes.wintypes import BOOL, HANDLE
             from msvcrt import get_osfhandle
 
             # CRT LK_NBRLCK aliases the exclusive nonblocking lock. LockFileEx
             # without LOCKFILE_EXCLUSIVE_LOCK is a real shared byte-range lock.
-            class Overlapped(Structure):
-                _fields_ = [('internal', c_size_t), ('internal_high', c_size_t),
-                            ('offset', DWORD), ('offset_high', DWORD), ('event', c_void_p)]
-
             lock = WinDLL('kernel32', use_last_error=True).LockFileEx
-            lock.argtypes = (HANDLE, DWORD, DWORD, DWORD, DWORD, POINTER(Overlapped))
+            lock.argtypes = (HANDLE, DWORD, DWORD, DWORD, DWORD, _WIN_OVERLAPPED_PTR)
             lock.restype = BOOL
-            if not lock(get_osfhandle(handle.fileno()), 1, 0, 1, 0, byref(Overlapped())):
+            if not lock(get_osfhandle(handle.fileno()), 1, 0, 1, 0, byref(_WinOverlapped())):
                 raise WinError(get_last_error())
         else:
             import fcntl
             fcntl.flock(handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except OSError:
+    except BaseException as exc:
         handle.close()
-        return None
+        if isinstance(exc, OSError):
+            return None
+        raise
     return handle
 
 

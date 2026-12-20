@@ -1506,7 +1506,13 @@ def _worker_loop() -> None:
             delay = 1.0
             continue
         try:
-            if _read_when_asked():
+            read_complete = _read_when_asked()
+            # The network read can span the start of a migration. Do not
+            # consume journal work or charge the normal failure backoff.
+            if runtime.database_migration_in_progress():
+                delay = 1.0
+                continue
+            if read_complete:
                 owed_delay = _OWED_READ_RETRY_SECONDS
                 delay = _advance_operation()
             else:

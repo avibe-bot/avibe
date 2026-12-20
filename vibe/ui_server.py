@@ -2806,6 +2806,7 @@ def reject_disabled_model_hub_api():
 def _migration_refusal():
     response = jsonify({'ok': False, 'code': 'database_migrating', 'error': 'database_migrating'})
     response.headers['Cache-Control'] = 'no-store'
+    response.headers['Retry-After'] = '1'
     return response, 503
 
 
@@ -2819,8 +2820,8 @@ def enforce_remote_access_cookie():
             return jsonify({"ok": False, "error": "direct_loopback_required"}), 403
     # Even reading a session may bootstrap SQLite, refresh a grant or write
     # device state. Refuse before the auth exemptions and before parsing cookies.
-    api_request = request.path.startswith('/api/')
-    if api_request and runtime.database_migration_in_progress():
+    storage_route = request.path.startswith(('/api/', '/show/', '/p/', '/auth/', '/remote/claim/'))
+    if storage_route and runtime.database_migration_in_progress():
         return _migration_refusal()
     if (
         request.method == "GET"
@@ -2921,7 +2922,7 @@ def enforce_remote_access_cookie():
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
     cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
-    if not api_request and cookie and runtime.database_migration_in_progress():
+    if not storage_route and cookie and runtime.database_migration_in_progress():
         # The public SPA requires no principal. Do not grant access to private
         # readiness/progress on the strength of an unverified cookie.
         if _is_ui_static_request():
@@ -3999,6 +4000,10 @@ class _InstanceAddressRoleMiddleware:
         )
         status, content_type, body = 410, "text/html; charset=utf-8", b""
         clear = instance_address_responses.CLEAR_SITE_DATA
+        from vibe import runtime
+
+        # Clearing the retired origin is independent of its optional SQLite
+        # receipt. Never wait for storage or record an unverified report.
         reported_receipt = ""
         if method == "POST" and path == instance_address.CLEARED_REPORT_PATH:
             reported_receipt = (await _bounded_request_text(receive, 256)).strip()
@@ -4019,7 +4024,7 @@ class _InstanceAddressRoleMiddleware:
                     break
             receipt = await asyncio.to_thread(
                 instance_address.receipt_for_cleanup_request, instance_address.normalize_host(host), session_cookie
-            ) if session_cookie else None
+            ) if session_cookie and not await asyncio.to_thread(runtime.database_migration_in_progress) else None
             binding = await asyncio.to_thread(instance_address.current_binding)
             body = instance_address_responses.cleaning_document(
                 language=instance_address_responses.response_language(request_headers.get(b"accept-language", "")),
@@ -4035,7 +4040,7 @@ class _InstanceAddressRoleMiddleware:
         try:
             await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": b"" if method == "HEAD" or status == 204 else body})
-            if reported_receipt:
+            if reported_receipt and not await asyncio.to_thread(runtime.database_migration_in_progress):
                 # Only now: the page's HTTP cache is cleared by this very answer,
                 # so "cleared" is recorded once it was admitted and sent, never
                 # for a report that ended in the plain 503.
@@ -4219,6 +4224,28 @@ class _SetupNetworkMiddleware:
         await response(scope, receive, send)
 
 
+class _MigrationWebSocketGuard:
+    """Upgrades bypass HTTP request hooks, including for Show event streams."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'websocket' and scope['path'].startswith(('/show/', '/p/', '/api/')):
+            from vibe import runtime
+
+            if await asyncio.to_thread(runtime.database_migration_in_progress):
+                # A pre-handshake ASGI close becomes HTTP 403 in Uvicorn.
+                # Complete only the handshake so the peer receives 1013; no
+                # data is read and no authenticated handler is entered.
+                socket = WebSocket(scope, receive, send)
+                await socket.accept()
+                await socket.close(code=1013)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_MigrationWebSocketGuard)
 app.add_middleware(_SetupNetworkMiddleware)
 app.add_middleware(_InstanceAddressRoleMiddleware)
 

@@ -68,12 +68,20 @@ def test_windows_probe_only_tries_shared_byte_zero(monkeypatch, tmp_path):
     monkeypatch.setattr(ctypes, 'WinDLL', lambda *a, **kw: kernel, raising=False)
     monkeypatch.setattr(ctypes, 'get_last_error', lambda: 33, raising=False)
     monkeypatch.setattr(ctypes, 'WinError', OSError, raising=False)
+    overlap_types = set()
     for result in (0, 1):
         kernel.LockFileEx.return_value = result
         assert lock.migration_lock_busy(db) is (not result)
         _, flags, reserved, low, high, overlap = kernel.LockFileEx.call_args.args
         assert (flags, reserved, low, high) == (1, 0, 1, 0)  # FAIL_IMMEDIATELY, not EXCLUSIVE
         assert overlap._obj.offset == overlap._obj.offset_high == 0
+        overlap_types.add(type(overlap._obj))
+    assert len(overlap_types) == 1
+    kernel.LockFileEx.side_effect = ValueError('invalid descriptor')
+    handle = path.open()
+    with pytest.raises(ValueError, match='invalid descriptor'):
+        lock._try_shared_lease(handle)
+    assert handle.closed
     assert path.read_text() == '123'
 
 
@@ -127,6 +135,141 @@ def test_revision_keeps_watermark_but_defers_sqlite_until_next_observation(monke
     assert write.call_args.kwargs['authorization_revision'] == 17
 
 
+def test_bound_listener_waits_for_starting_owner_and_schema_without_repair(monkeypatch, tmp_path):
+    from storage import importer
+
+    config = _bound(monkeypatch, tmp_path)
+    db = paths.get_sqlite_state_path()
+    monkeypatch.setattr(cutover, '_POLICY_CHECK_INTERVAL', .025)
+    bootstrap = Mock(side_effect=AssertionError('listener must not bootstrap'))
+    monkeypatch.setattr(importer, 'ensure_sqlite_state', bootstrap)
+    runtime.acquire_service_instance_lock()
+    try:
+        assert runtime.service_instance_still_starting(os.getpid())
+        start = time.monotonic()
+        with cutover.serving_listener():
+            assert time.monotonic() - start < 1
+            assert cutover.attestation_pending() and not db.exists()
+            # The service, not the listener, now prepares this bound home.
+            with runtime.service_database_preparation():
+                ensure_sqlite_state()
+            time.sleep(.08)
+            assert cutover.attestation_pending()
+            runtime.mark_service_instance_started()
+            deadline = time.monotonic() + 3
+            while cutover.attestation_pending():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            bootstrap.assert_not_called()
+            with get_cached_sqlite_engine().connect() as conn:
+                assert cutover.receipt_current(conn, config)
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_listener_before_service_never_repairs_and_retries_contention(monkeypatch, tmp_path):
+    from storage import importer
+    from storage.migrations import ServiceUpdatePending
+
+    _bound(monkeypatch, tmp_path)
+    db = paths.get_sqlite_state_path()
+    with cutover.serving_listener():
+        assert cutover.attestation_pending() and not db.exists()
+    ensure_sqlite_state()
+    # This home is current but its independent resource-kind backfill is pending.
+    assert not importer.probe_current_sqlite_state(db)
+    assert not importer.probe_current_sqlite_state(db, pending_instance='another-instance')
+    assert importer.probe_current_sqlite_state(db, pending_instance='fixture')
+    with monkeypatch.context() as busy:
+        busy.setattr(cutover, 'get_cached_sqlite_engine', Mock(side_effect=ServiceUpdatePending()))
+        with cutover.serving_listener():
+            assert cutover.attestation_pending()
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        start = time.monotonic()
+        with cutover.serving_listener():
+            assert time.monotonic() - start < 1 and cutover.attestation_pending()
+    with cutover.serving_listener():
+        assert not cutover.attestation_pending()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX modes and symlinks')
+def test_pending_marker_is_private_and_never_follows_links(monkeypatch, tmp_path):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    cutover._mark_pending()
+    path = cutover._pending_path()
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.unlink()
+    target = tmp_path / 'not-a-marker'
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        cutover._mark_pending()
+    assert not target.exists() and cutover.attestation_pending()
+
+
+def test_address_read_spanning_migration_never_advances_operation(monkeypatch):
+    waits = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 2:
+            raise StopIteration
+
+    monkeypatch.setattr(instance_address, '_worker_wake', SimpleNamespace(wait=wait, clear=lambda: None))
+    monkeypatch.setattr(runtime, 'database_migration_in_progress', Mock(side_effect=[False, True]))
+    monkeypatch.setattr(instance_address, '_read_when_asked', lambda: False)
+    advance = Mock(return_value=30)
+    monkeypatch.setattr(instance_address, '_advance_operation', advance)
+    with pytest.raises(StopIteration):
+        instance_address._worker_loop()
+    assert waits == [None, 1]
+    advance.assert_not_called()
+
+
+def test_mid_pull_migration_retries_resource_acl_in_one_second(monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(remote_access, '_RESOURCE_ACL_SYNC_POLL_STARTED', False)
+    monkeypatch.setattr(remote_access, 'threading', SimpleNamespace(
+        Thread=lambda **kw: SimpleNamespace(start=lambda: dispatched.append(kw['target']))))
+    monkeypatch.setattr(remote_access, 'sync_resource_acl_once', lambda: {
+        'ok': False, 'organizations': [{'ok': False, 'error': 'database_migrating'}],
+    })
+    sleep = Mock(side_effect=StopIteration)
+    monkeypatch.setattr(remote_access, 'time', SimpleNamespace(sleep=sleep))
+    remote_access.start_resource_acl_sync_polling(interval_seconds=30)
+    with pytest.raises(StopIteration):
+        dispatched[0]()
+    sleep.assert_called_once_with(1)
+
+
+def test_migration_refuses_show_auth_and_socket_reconnect_before_storage(monkeypatch, tmp_path):
+    from core import show_pages
+    from starlette.websockets import WebSocketDisconnect
+    from storage import importer
+
+    _bound(monkeypatch, tmp_path)
+    client = ui_server.app.test_client()
+    forbidden = Mock(side_effect=AssertionError('unexpected storage access'))
+    monkeypatch.setattr(show_pages, 'ShowPageStore', forbidden)
+    monkeypatch.setattr(importer, 'ensure_sqlite_state', forbidden)
+    origin = 'http://127.0.0.1:5123'
+    headers = {'host': '127.0.0.1:5123', 'origin': origin}
+    with lock.MigrationFileLock(lock.migration_lock_path_for(paths.get_sqlite_state_path())):
+        for path in ('/show/ses123/', '/p/share/', '/auth/login', '/auth/callback', '/auth/logout',
+                     '/auth/show-identity/callback', '/remote/claim/callback'):
+            send = client.post if path in ('/auth/logout', '/auth/show-identity/callback') else client.get
+            response = send(path, base_url=origin, headers=headers)
+            assert response.status_code == 503 and response.get_json()['code'] == 'database_migrating'
+            assert response.headers['Retry-After'] == '1' and response.headers['Cache-Control'] == 'no-store'
+            assert remote_access.SESSION_COOKIE_NAME not in response.headers.get('set-cookie', '')
+        for path in ('/show/ses123/__vite_hmr', '/p/share/__vite_hmr', '/api/terminal/ses123', '/api/events'):
+            with pytest.raises(WebSocketDisconnect) as refused:
+                with client.websocket_connect(path, headers=headers) as ws:
+                    ws.receive_text()
+            assert refused.value.code == 1013
+        forbidden.assert_not_called()
+
+
 def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monkeypatch, tmp_path, caplog):
     config = _bound(monkeypatch, tmp_path)
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
@@ -170,11 +313,11 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
     entered, resume = threading.Event(), threading.Event()
     reconcile = cutover.reconcile_startup
 
-    def pause_before_write(snapshot):
+    def pause_before_write(snapshot, **kwargs):
         entered.set()
         if not runtime.database_migration_in_progress():
             assert resume.wait(5)
-        return reconcile(snapshot)
+        return reconcile(snapshot, **kwargs)
 
     monkeypatch.setattr(cutover, 'reconcile_startup', pause_before_write)
     sockets = []
@@ -219,6 +362,12 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                 for path in ('/api/session', '/api/config', '/api/version', '/api/auth/status', '/api/status'):
                     reply = client.get(path)
                     assert reply.status_code == 503 and reply.json()['code'] == 'database_migrating'
+                with ThreadPoolExecutor(2) as probes:
+                    show = probes.submit(client.get, '/show/ses123/')
+                    public = probes.submit(client.get, '/p/share/')
+                    assert client.get('/health').status_code == 200
+                    assert client.get('/ready').json()['code'] == 'database_migrating'
+                    assert show.result().status_code == public.result().status_code == 503
                 assert client.get('/').text == 'shell'
                 assert client.get('/assets/app.js').text == 'asset'
                 remote = {'Host': 'fixture.example.test', 'Cookie': f'{remote_access.SESSION_COOKIE_NAME}=unverified'}
@@ -228,6 +377,7 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                 assert not entered.wait(.12) and not cutover.may_dispatch(engine, old)
                 for message in ('SQLite writer busy', 'Waiting for the migration lock', 'Authorization revision context update failed'):
                     assert message not in caplog.text
+            runtime.mark_service_instance_started()
             assert entered.wait(2)
             assert not cutover.may_dispatch(engine, old)
             csrf = {'Origin': str(client.base_url).rstrip('/'), ui_server.CSRF_HEADER_NAME: client.cookies[ui_server.CSRF_COOKIE_NAME]}

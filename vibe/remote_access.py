@@ -3248,7 +3248,9 @@ def start_resource_acl_sync_polling(
     def loop() -> None:
         while True:
             result = sync_resource_acl_once()
-            if result.get('error') == 'database_migrating':
+            if result.get('error') == 'database_migrating' or any(
+                org.get('error') == 'database_migrating' for org in result.get('organizations') or ()
+            ):
                 time.sleep(1)
                 continue
             if not result.get("ok") and result.get("error") not in {
