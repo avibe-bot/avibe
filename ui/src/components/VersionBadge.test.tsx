@@ -531,18 +531,190 @@ describe('desktop version ownership', () => {
     expect(api.requestDesktopUpdate).not.toHaveBeenCalled();
   });
 
-  it('uses shell updater ownership even when the adopted Runtime omits managed_by', async () => {
-    renderInShell('3.2.2-rc.13', '3.2.2rc13', null, true, {
-      current: '3.2.2rc13',
-      latest: null,
+  it('treats a script-adopted Runtime without managed_by as standalone in the desktop shell', async () => {
+    api.getConfig.mockResolvedValueOnce({ update: { auto_update: true, prereleases: false } });
+    api.getVersion.mockResolvedValue({
+      current: '3.2.12rc5',
+      latest: '3.2.12rc6',
+      has_update: true,
+    });
+    renderInShell('3.2.12-rc.5', '3.2.12rc5', null, true, {
+      current: '3.2.12rc5',
+      latest: '3.2.12rc6',
+      has_update: true,
+    });
+
+    const entry = await screen.findByTitle('v3.2.12-rc.5');
+    await vi.waitFor(() => expect(entry.className).toContain('text-gold-ink'));
+    expect(entry.querySelector('.animate-pulse')).toBeTruthy();
+
+    fireEvent.click(entry);
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect(await screen.findByText('3.2.12rc6')).toBeTruthy();
+    expect(screen.queryByText('10.0.0')).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('dashboard.skipUpdate') })).toBeNull();
+
+    // Runtime switches mutate service config, never the desktop app updater.
+    const autoSwitch = await screen.findByRole('switch', { name: i18n.t('update.setting.autoUpdate') });
+    expect(autoSwitch.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(autoSwitch);
+    await vi.waitFor(() => expect(api.mutateConfig).toHaveBeenCalledWith([
+      { kind: 'set', path: ['update', 'auto_update'], value: false },
+    ]));
+    await vi.waitFor(() => expect(autoSwitch.getAttribute('aria-checked')).toBe('false'));
+
+    const preSwitch = screen.getByRole('switch', { name: i18n.t('update.setting.prereleases') }) as HTMLButtonElement;
+    expect(preSwitch.getAttribute('aria-checked')).toBe('false');
+    await vi.waitFor(() => expect(preSwitch.disabled).toBe(false));
+    fireEvent.click(preSwitch);
+    await vi.waitFor(() => expect(api.mutateConfig).toHaveBeenCalledWith([
+      { kind: 'set', path: ['update', 'prereleases'], value: true },
+    ]));
+    await vi.waitFor(() => expect(api.requestUpdateControl).toHaveBeenCalledWith('check'));
+
+    // Update calls the service upgrade endpoint, never desktop_update_install.
+    const updateButton = await screen.findByRole('button', { name: i18n.t('update.action.update') }) as HTMLButtonElement;
+    await vi.waitFor(() => expect(updateButton.disabled).toBe(false));
+    fireEvent.click(updateButton);
+    await vi.waitFor(() => expect(api.doUpgrade).toHaveBeenCalledExactlyOnceWith({
+      confirmInterrupt: true,
+      targetVersion: '3.2.12rc6',
+    }));
+
+    // Avibe.app's own menu open request stays unhandled by the badge so the shell keeps its native updater path.
+    const menuEvent = new Event(DESKTOP_OPEN_UPDATES_EVENT, { cancelable: true });
+    expect(window.dispatchEvent(menuEvent)).toBe(true);
+    expect(window.__AVIBE_DESKTOP_UPDATES_HANDLED__).toBeUndefined();
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+    expect(desktopInvoke).not.toHaveBeenCalledWith('plugin:event|listen', expect.anything());
+  });
+
+  it('keeps the skew tooltip and up-to-date service status when a script-adopted Runtime has no update', async () => {
+    renderInShell('3.2.12-rc.6', '3.2.12rc5', null, true, {
+      current: '3.2.12rc5',
+      latest: '3.2.12rc5',
       has_update: false,
     });
-    const entry = await screen.findByTitle('v3.2.2-rc.13');
-    await vi.waitFor(() => expect(entry.className).toContain('text-gold-ink'));
+
+    const entry = await screen.findByTitle(
+      i18n.t('dashboard.runtimeVersionSkew', { app: '3.2.12-rc.6', runtime: '3.2.12rc5' }),
+    );
+    expect(entry.textContent).toBe('v3.2.12rc5');
+    expect(entry.className).toContain('text-gold-ink');
+    expect(entry.querySelector('.animate-pulse')).toBeNull();
+
     fireEvent.click(entry);
-    fireEvent.click(await screen.findByRole('button', { name: i18n.t('update.action.update') }));
-    await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_install', { targetVersion: '10.0.0' }));
+    expect(await screen.findByText(i18n.t('update.status.current'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByText('10.0.0')).toBeNull();
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+  });
+
+  it.each(['standalone', 'desktop'] as const)('fails closed while versionInfo is loading in the desktop shell before settling as %s', async (mode) => {
+    let resolveVersion!: (info: Partial<VersionInfo> & Pick<VersionInfo, 'current' | 'latest' | 'has_update'>) => void;
+    api.getVersion.mockImplementationOnce(() => new Promise((resolve) => { resolveVersion = resolve; }));
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', { value: '3.2.12-rc.5', configurable: true });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { invoke: desktopInvoke, transformCallback: () => 1 },
+      configurable: true,
+    });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+
+    // Before /api/version answers: stamped version is shown without an update dot, and clicking opens Checking with no actions.
+    const entry = screen.getByTitle('v3.2.12-rc.5');
+    expect(entry.className).not.toContain('text-gold-ink');
+    expect(entry.querySelector('.animate-pulse')).toBeNull();
+    expect(api.getConfig).not.toHaveBeenCalled();
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+
+    fireEvent.click(entry);
+    expect(await screen.findByText(i18n.t('update.status.checking'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('button', { name: i18n.t('dashboard.skipUpdate') })).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+
+    if (mode === 'standalone') {
+      api.getConfig.mockResolvedValueOnce({ update: { auto_update: true, prereleases: false } });
+      await act(async () => resolveVersion({ current: '3.2.12rc5', latest: '3.2.12rc6', has_update: true }));
+      expect(await screen.findByText('3.2.12rc6')).toBeTruthy();
+      expect(await screen.findByRole('switch', { name: i18n.t('update.setting.autoUpdate') })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await vi.waitFor(() => expect(api.doUpgrade).toHaveBeenCalledExactlyOnceWith({
+        confirmInterrupt: true,
+        targetVersion: '3.2.12rc6',
+      }));
+      expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+    } else {
+      await act(async () => resolveVersion({ current: '3.2.12rc5', latest: '10.0.0', has_update: true, managed_by: 'desktop' }));
+      expect(await screen.findByText('10.0.0')).toBeTruthy();
+      expect(screen.getByRole('button', { name: i18n.t('dashboard.skipUpdate') })).toBeTruthy();
+      expect(api.getConfig).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_install', { targetVersion: '10.0.0' }));
+      expect(api.doUpgrade).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(['standalone', 'desktop'] as const)('recovers %s updates on retry when the initial version read fails in the desktop shell', async (mode) => {
+    api.getVersion.mockRejectedValueOnce(new Error('offline'));
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', { value: '3.2.12-rc.5', configurable: true });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { invoke: desktopInvoke, transformCallback: () => 1 },
+      configurable: true,
+    });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledOnce());
+
+    fireEvent.click(screen.getByTitle('v3.2.12-rc.5'));
+    expect(await screen.findByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+
+    if (mode === 'standalone') {
+      api.getVersion.mockResolvedValue({ current: '3.2.12rc5', latest: '3.2.12rc6', has_update: true });
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.retry') }));
+      expect(await screen.findByText('3.2.12rc6')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await vi.waitFor(() => expect(api.doUpgrade).toHaveBeenCalledExactlyOnceWith({
+        confirmInterrupt: true,
+        targetVersion: '3.2.12rc6',
+      }));
+      expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+    } else {
+      api.getVersion.mockResolvedValue({ current: '3.2.12rc5', latest: '10.0.0', has_update: true, managed_by: 'desktop' });
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.retry') }));
+      expect(await screen.findByText('10.0.0')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: i18n.t('update.action.update') }));
+      await vi.waitFor(() => expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_install', { targetVersion: '10.0.0' }));
+      expect(api.doUpgrade).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not probe desktop updater IPC on client projections or grant controls to non-managers for a script-adopted Runtime', async () => {
+    enableClient();
+    authorization.capabilities.can_manage_instance = false;
+    renderInShell('3.2.12-rc.5', '3.2.12rc5', null, true, {
+      current: '3.2.12rc5',
+      latest: '3.2.12rc6',
+      has_update: true,
+    });
+
+    await vi.waitFor(() => expect(api.getVersion).toHaveBeenCalledOnce());
+    publishClient({ ...localCompletion, revision: 8 });
+    await act(async () => {});
+
+    fireEvent.click(screen.getByTitle('v3.2.12-rc.5'));
+    expect(await screen.findByText('3.2.12rc6')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+    expect(api.getConfig).not.toHaveBeenCalled();
     expect(api.doUpgrade).not.toHaveBeenCalled();
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+    const menuEvent = new Event(DESKTOP_OPEN_UPDATES_EVENT, { cancelable: true });
+    expect(window.dispatchEvent(menuEvent)).toBe(true);
   });
 
   it('renders the desktop updater error state in the popover', async () => {
