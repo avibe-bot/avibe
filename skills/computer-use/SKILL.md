@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.7.1
+version: 1.7.2
 requires: computer-use-runtime
 ---
 
@@ -68,7 +68,8 @@ once it stops changing or the timeout ends.
 - When no on-screen window matches, call `const launched = await app.launch()`
   once (on Windows, launch from its `.exe` path as described under Windows),
   then `await launched.app.waitFor({ onScreen: true })`. If no window
-  appears, or activation stays unverified, stop and ask the owner. Never loop.
+  appears, or activation stays unverified, stop and ask the person you are
+  talking to. Never loop.
 - Treat driver `status: unverifiable` as unknown, not proof of effect. After
   input, compare a second observation against a stable signature (title,
   selected row, or visible text). Allow only one retry after verified activation;
@@ -189,7 +190,8 @@ export default async ({ to, body }) => {
 ```
 
 The runner injects `@avibe/computer`; never install another package by that
-name. Save a flow as a reusable Skill only after the owner approves.
+name. Save a flow as a reusable Skill only after the person you are talking to
+approves.
 
 ## Safety
 
@@ -266,14 +268,15 @@ monitors, and input methods may not work as expected on Windows.
   an ordinary app handle for it, which you use as usual. The path handle never
   finds or reuses an app that is already open; use a `name` handle for that.
   If the launch returns an error instead of an app (the new process exited at
-  once, as a stub that hands off does), do not retry: ask the owner to open
+  once, as a stub that hands off does), do not retry: ask them to open
   the app, as below. Do not combine `path` with `name` or `bundleId`. On macOS
   `path` is refused: keep using `bundleId` or `name` there.
 - Store apps, stubs that hand off to another process (such as the app
   aliases in `%LOCALAPPDATA%\Microsoft\WindowsApps`), apps with several
   plausible or no reliable `.exe`, links, and files that open in their default
-  app cannot be launched. Tell the owner: "Please open it first, then I can
-  operate it." Then resolve it with a `name` handle, wait for its window with
+  app cannot be launched. Tell the person you are talking to: "Please open it
+  first, then I can operate it." Then resolve it with a `name` handle, wait
+  for its window with
   `app.waitFor`, observe, and continue there. Never start it through a shell
   command (such as `Start-Process`) and then attach, try another launch route,
   or elevate, and do not retry the launch. If Avibe refuses a launch
