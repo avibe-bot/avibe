@@ -76,7 +76,22 @@ PR5885_BADGE_FIX_RE = re.compile(r"\.desktopManaged\b|\bdesktopManaged\s*:")
 HTML_ASSET_JS_RE = re.compile(r"""(?:src|href)=["'](/assets/[A-Za-z0-9._-]+\.js)["']""")
 JS_CHUNK_REF_RE = re.compile(r"""["'](?:\./|/?assets/)([A-Za-z0-9._-]+\.js)["']""")
 SAFE_JS_ASSET_PATH_RE = re.compile(r"^/assets/[A-Za-z0-9._-]+\.js$")
-PRIORITY_CHUNK_HINTS = ("index", "version", "update", "sidebar", "desktop", "app", "workbench", "main", "vendor")
+PRIORITY_CHUNK_HINTS = (
+    "index",
+    "version",
+    "update",
+    "system",
+    "api",
+    "client",
+    "context",
+    "sidebar",
+    "desktop",
+    "app",
+    "workbench",
+    "main",
+    "chunk",
+    "vendor",
+)
 
 
 @dataclass(frozen=True)
@@ -356,7 +371,7 @@ def inspect_served_ui_badge_bundle(
     version_payload: dict[str, Any],
     expected_version: str,
     fetcher=None,
-    max_chunks: int = 160,
+    max_chunks: int = 500,
     max_total_bytes: int = 32 * 1024 * 1024,
 ) -> dict[str, Any]:
     """Assert standalone `/api/version` ownership and sample served JS chunks for badge markers."""

@@ -379,6 +379,34 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
     assert big_summary["markers_missing"] == []
     assert big_summary["truncated_chunk_count"] == 1
 
+    # Priority ordering must reach systemApi/apiClient chunks even behind 200 alphabetically earlier chunks.
+    decoy_refs = [f'"assets/a_decoy_{i:03d}.js"' for i in range(200)]
+    decoy_pages = {
+        "/": (200, "text/html", b'<html><script type="module" src="/assets/index-entry.js"></script></html>'),
+        "/assets/index-entry.js": (
+            200,
+            "application/javascript",
+            f'const deps=[{",".join(decoy_refs)},"assets/systemApi-zzz.js","assets/VersionBadge-zzz.js"];'.encode("utf-8"),
+        ),
+        "/assets/VersionBadge-zzz.js": (
+            200,
+            "application/javascript",
+            b'const s="data-version-trigger data-version-chip data-update-panel";',
+        ),
+        "/assets/systemApi-zzz.js": (
+            200,
+            "application/javascript",
+            b'const u="/api/upgrade";const c="confirm_interrupt";const o={desktopManaged:null};',
+        ),
+    }
+    prioritized = matrix.inspect_served_ui_badge_bundle(
+        version_payload={"current": "3.2.15rc5", "managed_by": None},
+        expected_version="3.2.15rc5",
+        fetcher=lambda p: decoy_pages.get(p, (200, "application/javascript", b"")),
+    )
+    assert prioritized["markers_missing"] == []
+    assert prioritized["chunks_inspected"] <= 5
+
     # Desktop-managed service must fail standalone badge assertion.
     with pytest.raises(attach.AttachAssertionError) as mgd_exc:
         matrix.inspect_served_ui_badge_bundle(
