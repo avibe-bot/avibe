@@ -166,6 +166,23 @@ async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ct
     assert row.closed_by == "author" and row.closed_by_message_id is None
 
 
+@pytest.mark.asyncio
+async def test_stale_silent_close_does_not_apply_to_newer_open_row(ctx, engine, monkeypatch):
+    _mirror(ctx, '<envelope subject="Old"/>')
+    newer = _mirror(ctx, '<envelope subject="Old"/>')
+    dispatcher = ConsolidatedMessageDispatcher(_StubController("avibe"))
+    monkeypatch.setattr(dispatcher, "_is_current_runtime_turn", lambda _context: False)
+
+    await dispatcher.emit_agent_message(ctx, "assistant", '<envelope closes="Old"/>', level="silent")
+
+    with engine.connect() as conn:
+        current = conn.execute(
+            select(session_envelopes).where(session_envelopes.c.message_id == newer)
+        ).one()
+        assert conn.execute(select(messages.c.content_text)).scalars().all() == ["body", "body"]
+    assert current.closed_at is None
+
+
 @pytest.mark.parametrize("precommitted", [False, True])
 def test_replaying_a_close_preserves_the_original_match_without_closing_a_new_ask(ctx, engine, precommitted):
     _mirror(ctx, '<envelope subject="Old"/>')
