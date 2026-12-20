@@ -74,6 +74,7 @@ AVIBE_CONTENT_MUTATION_ALLOWLIST: dict[str, str] = {
     "runtime/model-hub/engine/lifecycle-status.json": "Model Hub engine monitor refreshes lifecycle status on its timer",
     "runtime/remote-access-tunnel-quality.json": "UI/controller remote-access monitor updates tunnel quality state (vibe/remote_access.py:379)",
     "runtime/remote-access-tunnel-quality-history.json": "UI/controller remote-access monitor updates tunnel quality history (vibe/remote_access.py:383)",
+    "state/latest_versions.json": "UpdateChecker writes non-authoritative published-version cache (core/latest_version_cache.py:85)",
     "state/update_state.json": "UpdateChecker updates last_activity_at/last_check_at; all other fields verified logically",
     "state/update_state.json.lock": "flock file opened by read-only UpdateState.load()",
     "state/vibe.sqlite-wal": "SQLite WAL frames; core tables verified logically via PROTECTED_SQLITE_TABLES",
@@ -124,11 +125,17 @@ AVIBE_AMBIENT_CREATION_PATTERNS: tuple[tuple[re.Pattern[str], frozenset[str], st
         frozenset({"file"}),
         "flock file created on demand by read-only config/local-instance helpers",
     ),
+    (
+        re.compile(r"^state/latest_versions\.json$"),
+        frozenset({"file"}),
+        "non-authoritative published-version cache written by 30s UpdateChecker timer (core/latest_version_cache.py:85)",
+    ),
 )
 
 # Core user/instance SQLite tables verified logically across main DB + WAL.
 PROTECTED_SQLITE_TABLES: tuple[str, ...] = (
     "alembic_version",
+    "state_meta",
     "agents",
     "configured_assistants",
     "scopes",
@@ -143,6 +150,15 @@ PROTECTED_SQLITE_TABLES: tuple[str, ...] = (
     "remote_access_authorizations",
     "remote_account_pairings",
     "browser_account_links",
+)
+
+# Only periodic background retention markers are excluded from `state_meta`;
+# all persistent routing/config keys (e.g. `default_agent_name`) stay protected.
+STATE_META_AMBIENT_KEYS: frozenset[str] = frozenset(
+    {
+        "agent_events_trace_retention.last_run",
+        "agent_events_trace_retention.lease",
+    }
 )
 
 UPDATE_STATE_VOLATILE_KEYS: frozenset[str] = frozenset({"last_activity_at", "last_check_at"})
@@ -476,13 +492,17 @@ def sqlite_core_state(db_path: Path) -> dict[str, str] | None:
                 continue
             cursor = conn.execute(f'SELECT * FROM "{table}"')
             columns = [desc[0] for desc in (cursor.description or ())]
+            rows = cursor.fetchall()
+            if table == "state_meta" and "key" in columns:
+                key_idx = columns.index("key")
+                rows = [row for row in rows if row[key_idx] not in STATE_META_AMBIENT_KEYS]
             encoded_rows = sorted(
                 json.dumps(
                     [cell.hex() if isinstance(cell, (bytes, bytearray, memoryview)) else cell for cell in row],
                     separators=(",", ":"),
                     ensure_ascii=True,
                 )
-                for row in cursor.fetchall()
+                for row in rows
             )
             payload = json.dumps({"columns": columns, "rows": encoded_rows}, separators=(",", ":"), ensure_ascii=True)
             digests[table] = hashlib.sha256(payload.encode("utf-8")).hexdigest()

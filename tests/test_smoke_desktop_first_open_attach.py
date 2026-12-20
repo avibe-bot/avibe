@@ -707,27 +707,34 @@ def test_sqlite_wal_logical_state_and_protected_update_state_invariants(tmp_path
         encoding="utf-8",
     )
 
-    # Create a real WAL-mode SQLite DB with both a core table (`agents`) and a non-core telemetry table.
+    # Create a real WAL-mode SQLite DB with core tables (`agents`, `state_meta`) and a non-core telemetry table.
     db_path = avibe_home / "state" / "vibe.sqlite"
     writer = sqlite3.connect(db_path)
     try:
         writer.execute("PRAGMA journal_mode = WAL")
         writer.execute("PRAGMA wal_autocheckpoint = 0")
         writer.execute("CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT)")
+        writer.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)")
         writer.execute("CREATE TABLE internal_telemetry (k TEXT PRIMARY KEY, v TEXT)")
         writer.execute("INSERT INTO agents VALUES ('a1', 'vibey')")
+        writer.execute("INSERT INTO state_meta VALUES ('default_agent_name', '\"vibey\"', '2026-12-20T05:00:00Z')")
         writer.execute("INSERT INTO internal_telemetry VALUES ('tick', '1')")
         writer.commit()
 
         before = attach.take_snapshot(avibe_home, launch_agents)
 
-        # Positive: non-core WAL write + volatile update_state timestamp advance pass.
+        # Positive: non-core WAL write, ambient state_meta retention marker, volatile
+        # update_state timestamps, and non-authoritative state/latest_versions.json pass.
         writer.execute("UPDATE internal_telemetry SET v = '2' WHERE k = 'tick'")
+        writer.execute(
+            "INSERT INTO state_meta VALUES ('agent_events_trace_retention.last_run', '\"2026-12-20\"', '2026-12-20T05:01:00Z')"
+        )
         writer.commit()
         update_path.write_text(
             '{"last_activity_at": 200.0, "last_check_at": "2026-12-20T05:00:00Z", "blocked_auto_update_version": null, "package_failure": null}\n',
             encoding="utf-8",
         )
+        (avibe_home / "state" / "latest_versions.json").write_text('{"schema_version": 1, "entries": {}}\n', encoding="utf-8")
         after_ok = attach.take_snapshot(avibe_home, launch_agents)
         attach.assert_attach_invariants(before, after_ok, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
 
@@ -743,8 +750,20 @@ def test_sqlite_wal_logical_state_and_protected_update_state_invariants(tmp_path
         assert wal_exc.value.reason == "sqlite_core_state_changed"
         assert wal_exc.value.details["sqlite_core_tables_changed"] == ["agents"]
 
-        # Revert the core table row; now mutate a protected field in update_state.json -> MUST fail closed.
+        # Negative (Codex): a WAL-only update to `state_meta.default_agent_name` (main DB bytes unchanged)
+        # MUST fail closed with sqlite_core_state_changed on `state_meta`.
         writer.execute("DELETE FROM agents WHERE id = 'a2'")
+        writer.execute("UPDATE state_meta SET value_json = '\"claude\"' WHERE key = 'default_agent_name'")
+        writer.commit()
+        assert attach.sha256_file(db_path) == main_db_hash_before
+        after_wal_meta = attach.take_snapshot(avibe_home, launch_agents)
+        with pytest.raises(attach.AttachAssertionError) as meta_exc:
+            attach.assert_attach_invariants(before, after_wal_meta, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+        assert meta_exc.value.reason == "sqlite_core_state_changed"
+        assert meta_exc.value.details["sqlite_core_tables_changed"] == ["state_meta"]
+
+        # Revert state_meta; now mutate a protected field in update_state.json -> MUST fail closed.
+        writer.execute("UPDATE state_meta SET value_json = '\"vibey\"' WHERE key = 'default_agent_name'")
         writer.commit()
         update_path.write_text(
             '{"last_activity_at": 300.0, "last_check_at": null, "blocked_auto_update_version": "3.2.16", "package_failure": null}\n',
