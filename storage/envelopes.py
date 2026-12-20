@@ -13,7 +13,7 @@ from core.bots import bot_handle_for_session_id
 from storage import context_visibility, inbox_questions, project_access_service, session_digest
 from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
 from storage.messages_service import TRANSCRIPT_TYPES
-from vibe.authorization import AuthorizationContext, require_instance_role
+from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, require_instance_role, require_room_owner
 
 _LIMIT = 100
 _OPEN_WINDOW = 2048
@@ -73,18 +73,35 @@ def record_answer(conn: Connection, sid: str, mid: str) -> None:
     ''', (stamp, mid, sid, stamp))
 
 
-def visible_target(mask, sid, mid, author, kind, seq):
-    return author == 'agent' and kind in TRANSCRIPT_TYPES and (not mask or mask.message(sid, mid, seq))
+def visible_target(conn, mask, sid, mid, author, kind, seq, *, context: AuthorizationContext):
+    if author != 'agent' or (mask and not mask.message(sid, mid, seq)):
+        return False
+    if kind in TRANSCRIPT_TYPES:
+        return True
+    # Bot chat access does not grant access to the Owner's room receipts.
+    if kind != 'assistant' or seq is not None:
+        return False
+    try:
+        require_room_owner(context)
+    except InstanceAuthorizationError:
+        return False
+    return bool(conn.exec_driver_sql('''
+        SELECT 1 FROM messages m JOIN session_envelopes e ON e.message_id=m.id AND e.session_id=m.session_id
+        WHERE m.id=? AND m.session_id=? AND m.native_message_id IS NOT NULL
+          AND json_valid(m.metadata_json) AND json_type(m.metadata_json, '$.reply_tool_envelope')='true'
+    ''', (mid, sid)).first())
 
 
-def is_open(conn: Connection, sid: str, mid: str) -> bool:
-    """For answer admission after verifying the target's chat and branch visibility."""
-    return bool(conn.exec_driver_sql(
-        f'SELECT 1 FROM session_envelopes WHERE message_id=? AND session_id=? AND {_OPEN}', (mid, sid),
-    ).first())
+def answer_target(conn: Connection, sid: str, mid: str) -> tuple[str | None, bool]:
+    """Read a visible target's subject independently of its stale-reply exception."""
+    row = conn.exec_driver_sql(
+        f'SELECT subject, {_OPEN} AS is_open FROM session_envelopes WHERE message_id=? AND session_id=?',
+        (mid, sid),
+    ).first()
+    return (row.subject, bool(row.is_open)) if row else (None, False)
 
 
-def _rows(conn, mask, chat, limit, sid=None):
+def _rows(conn, mask, chat, limit, sid=None, *, context):
     from core.message_answers import revision
     where, args = ('', ()) if sid is None else ('AND session_id=?', (sid,))
     # Limit physical open candidates too, even if a caller cannot read any of them.
@@ -108,7 +125,9 @@ def _rows(conn, mask, chat, limit, sid=None):
                 CASE WHEN json_valid(content_json) THEN json_extract(content_json,'$.quick_reply_chosen') END AS chosen
             FROM messages WHERE id=? AND session_id=?
         ''', (mid, sid)).first()
-        if not message or not visible_target(mask, sid, mid, message.author, message.type, message.context_seq):
+        if not message or not visible_target(
+            conn, mask, sid, mid, message.author, message.type, message.context_seq, context=context,
+        ):
             continue
         if len(rows) == limit:
             return rows, True
@@ -130,7 +149,7 @@ def open_rows(conn: Connection, context: AuthorizationContext, limit: int = _LIM
     return open_for_sessions(conn, None, context=context, limit=limit)
 
 
-def _reply_totals(conn, mask, sid):
+def _reply_totals(conn, mask, sid, *, context):
     """Only for overflow: stream open keys, not history, bodies or button labels."""
     count = 0
     blocked = False
@@ -142,7 +161,7 @@ def _reply_totals(conn, mask, sid):
         WHERE e.expects='reply' AND e.answered_at IS NULL
           AND m.id=e.message_id AND m.session_id=e.session_id
     ''', (sid, _OPEN_WINDOW)):
-        if visible_target(mask, sid, mid, author, kind, seq):
+        if visible_target(conn, mask, sid, mid, author, kind, seq, context=context):
             count += 1
             blocked |= when == 'blocked'
     return count, blocked
@@ -162,7 +181,7 @@ def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, co
             return {'enabled': False, 'rows': []} if session_ids is None else {}
         chat, _ = _resolvers(conn, context, mask)
         ids = [None] if session_ids is None else dict.fromkeys(sid for sid in session_ids if sid)
-        pages = {sid: _rows(conn, mask, chat, limit, sid) for sid in ids}
+        pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
         represented = {row['session_id'] for rows, _ in pages.values() for row in rows}
         lanes = lanes_for_sessions(conn, represented, context=context, _snapshot=nullcontext(mask))
         for rows, _ in pages.values():
@@ -174,7 +193,7 @@ def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, co
         if overflow_totals is not None:
             for sid, (_, truncated) in pages.items():
                 if truncated and chat(sid):
-                    overflow_totals[sid] = _reply_totals(conn, mask, sid)
+                    overflow_totals[sid] = _reply_totals(conn, mask, sid, context=context)
         return {sid: rows for sid, (rows, _) in pages.items()}
 
 
@@ -195,7 +214,7 @@ def change(conn: Connection, context: AuthorizationContext, mid: str, *, reopen:
         sid = row.session_id
         chat = inbox_questions._chat(conn, context, sid)
         if (not chat or session_is_runtime_owned(session_id=sid, visibility=chat.visibility)
-                or not visible_target(mask, sid, mid, row.author, row.type, row.context_seq)
+                or not visible_target(conn, mask, sid, mid, row.author, row.type, row.context_seq, context=context)
                 or not project_access_service.can_chat_session(conn, context, sid, bot_conversation=True)):
             return 'not_found', None
         check_target(conn, sid)

@@ -240,6 +240,7 @@ HEAD_TABLES = (
         "browser_handover_successors",
         "mail_letters",
         "session_status",
+        "session_digest_runs",
         "session_envelopes",
     }
 )

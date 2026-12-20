@@ -54,8 +54,11 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     bot_id = "ses_main"
     if not has_example:
         monkeypatch.setattr("core.agent_core.agent.loop.example_query", lambda *_: None)
+    from storage import session_digest
+    # Hold the prompt-affecting switch constant on both sides of the reset.
     with engine.begin() as conn:
         _insert_session(conn, bot_id, _SCOPES["avibe"])
+        session_digest.update_settings(conn, {'enabled': True})
     scripts = [[Done(assistant(content))] for content in ("old Bot reply", "fresh reply", "next reply")]
     bot = _Harness(engine, tmp_path, "avibe", scripts, session_id=bot_id)
     memory = tmp_path / "MEMORY.md"
@@ -66,11 +69,9 @@ async def test_reset_is_a_silent_drop_and_prefixes_only_the_first_model_request(
     # A conversation reset must clear both the upload and the previous answer, not just
     # the projected transcript. Preserve the cooldown and fence an in-flight completion.
     from datetime import timezone
-    from storage import session_digest
     from modules.agents.vibey.side_question import Prefix
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
-        session_digest.update_settings(conn, {'enabled': True})
         assert session_digest.reserve(conn, bot_id, now)
     bot.agent.digests.configure(True)
     bot.agent.digests.sent.latest[bot_id] = Prefix(bot.provider.requests[-1], b'', b'', 1, '', 'm')

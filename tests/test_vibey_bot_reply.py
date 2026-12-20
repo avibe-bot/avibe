@@ -24,7 +24,7 @@ from modules.agents.vibey.reply import ReplyTool
 from modules.im import MessageContext
 from modules.im.base import RoomNotBound, SendRejected
 from storage import message_deliveries
-from storage.models import agent_events, agents, scope_settings
+from storage.models import agent_events, agents, scope_settings, session_envelopes
 from storage.settings_service import upsert_scope
 from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _tool_turn, _turn, continuation_policy, engine, published, session  # noqa: F401
@@ -149,6 +149,64 @@ async def send(bot, engine, tmp_path, published):
     invoke.harness = h
     return invoke, client, h.controller
 
+
+async def test_reply_tool_mirrors_valid_envelope_and_strips_it_before_native_send(send, engine, bot):
+    invoke, client, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+    receipt = await invoke(room, "Please answer.\n<envelope subject=\"Need a decision\" expects=\"reply\" when=\"today\"/>")
+    assert receipt["ok"]
+    assert client.send_message.await_args.args[1] == "Please answer."
+    from storage import envelopes, session_digest, messages_service
+    from vibe.authorization import instance_owner_context
+
+    with engine.begin() as conn:
+        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
+        sid = bot[0].session_id
+        session_digest.update_settings(conn, {'enabled': True})
+        # A storage-only assertion misses the board's filter; publishing as output would leak into chat.
+        page = envelopes.open_for_sessions(conn, [sid], context=instance_owner_context())
+        assert [item['message_id'] for item in page[sid]] == [row['message_id']]
+        assert messages_service.get_message(conn, row['message_id'])['type'] not in messages_service.TRANSCRIPT_TYPES
+    assert row["subject"] == "Need a decision" and row["expects"] == "reply" and row["when_"] == "today"
+
+
+async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
+    invoke, client, _ = send
+    harness = invoke.harness
+    room = "discord::channel::C"
+    bind(engine, room)
+    await invoke(room, "Initial question.\n<envelope subject=\"Need a decision\"/>")
+    sent_before = client.send_message.await_count
+
+    async def invoke_new(body, call_id):
+        block = ToolCallBlock(call_id, "reply", {"room": room, "text": body})
+        entry = await harness.agent.store.append_response(bot[0].session_id, assistant("", calls=(block,)), final=False)
+        instance = CallInstance(bot[0].session_id, entry.row_id, entry.context_seq, call_id)
+        ctx = ToolContext(bot[0].session_id, call_id, instance, str(harness.tmp_path), {}, CancelToken())
+        return await ReplyTool(harness.controller, engine, bot[0].session_id, lambda: True).execute(
+            {"room": room, "text": body}, ctx
+        )
+
+    closed = await invoke_new('<envelope closes="Need a decision"/>', "close")
+    assert json.loads(closed.content[0].text)["ok"]
+    unmatched = await invoke_new('<envelope closes="Never opened"/>', 'miss')
+    assert json.loads(unmatched.content[0].text)['ok']
+    assert client.send_message.await_count == sent_before
+    malformed = await invoke_new('Visible <envelope subject="broken"', "malformed")
+    malformed_receipt = json.loads(malformed.content[0].text)
+    assert malformed_receipt["ok"]
+    assert client.send_message.await_args.args[1] == 'Visible <envelope subject="broken"'
+    with engine.connect() as conn:
+        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
+    assert row["closed_at"] and row["closed_by"] == "author"
+    from datetime import date
+    from scripts.whiteboard_report import envelope_part
+
+    with engine.connect() as conn:
+        metrics = envelope_part(conn.connection.driver_connection, date.min, date.max)
+    assert metrics['closed_by'] == {'author_via_closes': 1}
+    assert metrics['closes_matched_false'] == 1
 
 async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
     invoke, client, _ = send
@@ -313,6 +371,9 @@ async def test_one_call_even_on_timeout_or_concurrent_retry(send, engine, error,
     ("lark::channel::C", {"reply_to": "other"}, "unknown_reply_to"),
     ("lark::channel::C", {"body": "[private](file:///missing)"}, "unsupported"),
     ("lark::channel::C", {"body": "hi\n---\n[OK] | [Cancel]"}, "unsupported"),
+    ('lark::channel::C', {'body': '<envelope subject="Unsent"/>'}, 'unsupported'),
+    ('lark::channel::C', {'body': '<envelope subject="Unsent" closes="Old"/>'}, 'unsupported'),
+    ('lark::channel::C', {'body': 'Hi<silent>private</silent>\n<envelope subject="Unsent"/>'}, 'unsupported'),
     ("lark::channel::C", {}, "platform_unavailable"),
 ])
 async def test_no_fallback(send, engine, room, kwargs, code):

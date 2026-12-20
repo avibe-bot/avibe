@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import uuid
 from typing import Iterable
 
 from sqlalchemy.engine import Connection
@@ -55,7 +56,10 @@ def update_settings(conn: Connection, patch: dict) -> dict:
     """Only change supplied, known fields. Preserve future mechanisms and section keys."""
     patch = _validated(patch, patch=True)
     data = settings(conn)
+    was_enabled = data['enabled']
     data['enabled'] = patch.get('enabled', data['enabled'])
+    if data['enabled'] and not was_enabled and not data.get('enabled_at'):
+        data['enabled_at'] = datetime.now(timezone.utc).isoformat()
     for section in _SECTIONS:
         data[section].update(patch.get(section, {}))
     conn.exec_driver_sql(
@@ -132,6 +136,53 @@ def finish(conn: Connection, sid: str, started: datetime, *, digest: dict | None
         ('failed' if error else 'ready', error, json.dumps(digest) if digest and not error else None,
          sid, started.isoformat()),
     ).rowcount)
+
+
+_PRUNE_RUNS = '''DELETE FROM session_digest_runs WHERE rowid IN (
+    SELECT rowid FROM session_digest_runs WHERE started_at < ? ORDER BY started_at LIMIT 500
+)'''
+
+
+def maintain_runs(engine, *, now: datetime | None = None) -> int:
+    """Prune one indexed page per maintenance tick, not an unbounded writer transaction."""
+    cutoff = ((now or datetime.now(timezone.utc)).astimezone(timezone.utc) - timedelta(days=90)).isoformat()
+    with engine.begin() as conn:
+        return int(conn.exec_driver_sql(_PRUNE_RUNS, (cutoff,)).rowcount or 0)
+
+
+def record_run(
+    conn: Connection,
+    *,
+    session_id: str,
+    started_at: datetime,
+    finished_at: datetime,
+    outcome: str,
+    model: str,
+    usage: dict | None = None,
+    seconds: float | None = None,
+    open_rows_handed_in: int = 0,
+) -> None:
+    """Append one digest attempt for the read-only whiteboard cost report."""
+    usage = usage or {}
+    conn.exec_driver_sql(
+        'INSERT INTO session_digest_runs('
+        'id,session_id,started_at,finished_at,outcome,model,fresh_tokens,cache_read_tokens,'
+        'cache_write_tokens,output_tokens,seconds,open_rows_handed_in) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        (
+            uuid.uuid4().hex,
+            session_id,
+            started_at.isoformat(),
+            finished_at.isoformat(),
+            outcome,
+            model or '',
+            int(usage.get('input_tokens') or 0),
+            int(usage.get('cache_read_tokens') or 0),
+            int(usage.get('cache_write_tokens') or 0),
+            int(usage.get('output_tokens') or 0),
+            float(seconds if seconds is not None else max(0.0, (finished_at - started_at).total_seconds())),
+            int(open_rows_handed_in),
+        ),
+    )
 
 
 def withdraw(conn: Connection, sid: str, started: datetime, previous: dict | None) -> None:

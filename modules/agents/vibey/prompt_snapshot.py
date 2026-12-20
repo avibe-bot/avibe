@@ -56,6 +56,7 @@ COMPONENT_TIERS = {
     "gpt-reporting-prompt": 1,
     "base-capabilities-body": 1,
     "show-pages-prompt": 1,
+    "message-envelope-prompt": 1,
     "quick-replies-prompt": 1,
     "vault-routing-prompt": 1,
     "harness-routing-prompt": 1,
@@ -82,7 +83,7 @@ COMPONENT_TIERS = {
     "hosted-tools": 2,
 }
 OPTIONAL_MODULES = frozenset({
-    "quick-replies-prompt", "session-title-prompt", "vault-routing-prompt",
+    "message-envelope-prompt", "quick-replies-prompt", "session-title-prompt", "vault-routing-prompt",
     "skills-prompt", "skills-manual-prompt", "skills-catalog-heading", "skills-pagination-prompt",
     "mcp-capabilities-prompt", "mcp-pagination-prompt",
 })
@@ -105,6 +106,7 @@ CATALOG_NAMES = {
     "mcp-pagination-prompt": "mcp",
     "hosted-tools": "tools",
     "tool-environment": "tools",
+    "message-envelope-prompt": "settings",
     "quick-replies-prompt": "settings",
     "session-title-prompt": "settings",
 }

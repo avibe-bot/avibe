@@ -158,18 +158,21 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
     # send rights under this writer lock. A guessed id on a discarded branch
     # must never grant the exception, even if the envelope record survived.
     visible = open_text = False
+    subject = None
     if context is not None and context.has_role('member') and session_digest.enabled(conn):
         from storage import envelopes
 
         with context_visibility.scope(conn, session_id) as mask:
             visible = envelopes.visible_target(
-                mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
+                conn, mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
+                context=context,
             ) and inbox_questions._chat(conn, context, session_id) is not None
         if not visible:
             if answer.legacy:
                 return {'legacy_passthrough': True}
             return refuse('not_found', 404)
-        open_text = visible and not answer.quick and envelopes.is_open(conn, session_id, answer.request_id)
+        subject, is_open = envelopes.answer_target(conn, session_id, answer.request_id)
+        open_text = not answer.quick and is_open
     # An accepted operation can replay after media expires. Never reserve a new partial answer.
     if answer.file_count and (not visible or answer.file_count != resolved_files):
         return {'status': 400, 'body': {'error': {'code': 'invalid_answer'}}}
@@ -217,7 +220,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
 
             metadata['answers_message'] = answer.request_id
             text = target['content_text'] or content.get('text') or ''
-            metadata['_answer_reference'] = answer_reference(target['created_at'], str(text))
+            metadata['_answer_reference'] = answer_reference(target['created_at'], str(text), subject=subject)
         return None
 
     if answer.legacy:

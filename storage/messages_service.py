@@ -1566,10 +1566,17 @@ def _tail_page(conn, query, order_value, limit, include_private_metadata, includ
     }
 
 
+def activity_message_filter(types):
+    """Exclude private room mirrors before the shared summary/detail scan limit."""
+    stamp = case((func.json_valid(messages.c.metadata_json),
+                  func.json_type(messages.c.metadata_json, '$.reply_tool_envelope')))
+    return and_(messages.c.type.in_(types), or_(messages.c.type != 'assistant', stamp.is_distinct_from('true')))
+
+
 def activity_tail(conn, session_id, types, limit, authorization_context, mask):
     """Inside Activity's pinned snapshot. No change to Chat, search or SQL recall."""
     local = authorization_context is not None and require_instance_role(authorization_context, "viewer").can_manage_instance
-    query = select(messages).where(messages.c.session_id == session_id, messages.c.type.in_(types),
+    query = select(messages).where(messages.c.session_id == session_id, activity_message_filter(types),
                                    *context_visibility.visible_activity(mask, messages))
     return _tail_page(conn, query, transcript_order_value(), min(max(int(limit), 1), 500), False, local,
                       authorization_context)["messages"]

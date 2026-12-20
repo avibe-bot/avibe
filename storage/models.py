@@ -330,6 +330,25 @@ session_status = Table(
     Column("digest_json", Text),
 )
 
+session_digest_runs = Table(
+    "session_digest_runs", metadata,
+    Column("id", String, primary_key=True),
+    # Reclaimed with session_status by the session deletion transaction.
+    Column("session_id", String, nullable=False),
+    Column("started_at", String, nullable=False),
+    Column("finished_at", String, nullable=False),
+    Column("outcome", String, nullable=False),
+    Column("model", String, nullable=False),
+    Column("fresh_tokens", Integer, nullable=False, server_default=text("0")),
+    Column("cache_read_tokens", Integer, nullable=False, server_default=text("0")),
+    Column("cache_write_tokens", Integer, nullable=False, server_default=text("0")),
+    Column("output_tokens", Integer, nullable=False, server_default=text("0")),
+    Column("seconds", Float, nullable=False, server_default=text("0")),
+    Column("open_rows_handed_in", Integer, nullable=False, server_default=text("0")),
+    Index("ix_session_digest_runs_day_session", "started_at", "session_id"),
+    Index("ix_session_digest_runs_session", "session_id"),
+)
+
 runtime_records = Table(
     "runtime_records",
     metadata,

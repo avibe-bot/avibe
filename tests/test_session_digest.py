@@ -304,6 +304,34 @@ def test_additive_upgrade_replay_and_downgrade_leave_the_parent_intact(tmp_path)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name='session_status'").fetchone()
 
 
+def test_digest_run_upgrade_retention_and_downgrade(tmp_path):
+    """Old measurements expire via a day index; a boundary-day run and its Session survive."""
+    path = tmp_path / 'runs.sqlite'
+    parent, head = '20261221_0133', '20261221_0134'
+    migrations.run_migrations(path, revision=parent)
+    migrations.run_migrations(path, revision=head)
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    database = create_engine('sqlite:///' + str(path))
+    with database.begin() as conn:
+        conn.execute(agent_sessions.insert().values(id='p', session_anchor='p', native_session_id='p',
+            status='active', agent_backend='vibey', agent_variant='default', metadata_json='{}',
+            created_at='now', updated_at='now'))
+        for age in (91, 90):
+            at = now - timedelta(days=age)
+            store.record_run(conn, session_id='p', started_at=at, finished_at=at, outcome='ready', model='m')
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + store._PRUNE_RUNS, (now.isoformat(),))]
+        assert any('ix_session_digest_runs_day_session (started_at<?)' in line for line in plan), plan
+        assert not any('SCAN session_digest_runs' in line or 'TEMP B-TREE' in line for line in plan), plan
+    assert store.maintain_runs(database, now=now) == 1
+    with database.connect() as conn:
+        assert conn.exec_driver_sql('SELECT started_at FROM session_digest_runs').scalar_one() == (now - timedelta(days=90)).isoformat()
+    database.dispose()
+    command.downgrade(migrations.alembic_config(path), parent)
+    with sqlite3.connect(path) as db:
+        assert db.execute('SELECT id FROM agent_sessions').fetchone() == ('p',)
+        assert not db.execute("SELECT name FROM sqlite_master WHERE name='session_digest_runs'").fetchone()
+
+
 def test_session_reclamation_deletes_the_ledger_and_late_completion_cannot_recreate_it(engine):
     from sqlalchemy import select
     from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
@@ -312,8 +340,10 @@ def test_session_reclamation_deletes_the_ledger_and_late_completion_cannot_recre
     with engine.begin() as conn:
         store.update_settings(conn, {'enabled': True})
         assert store.reserve(conn, 'parent', now)
+        store.record_run(conn, session_id='parent', started_at=now, finished_at=now, outcome='ready', model='m')
         target = select(agent_sessions.c.id).where(agent_sessions.c.id == 'parent')
         assert _delete_agent_session_rows(conn, target, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None) == 1
+        assert not conn.exec_driver_sql('SELECT 1 FROM session_digest_runs').first()
         assert not store.finish(conn, 'parent', now, digest={'text': 'late'}, error=None)
         assert store.read(conn, 'parent') is None
 
@@ -481,6 +511,59 @@ async def test_local_refusal_withdraws_but_cancellation_after_admission_leaves_a
             assert row is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop, count, fence', [
+    ('length', 1, None), ('tool_use', 2, None), ('stop', 1, 'invalidate'), ('stop', 1, 'delete'),
+])
+async def test_failed_digest_run_keeps_all_reported_usage(engine, monkeypatch, stop, count, fence):
+    """Rejection and reset fence the result, not paid usage. Reclamation must still remove both."""
+    from core.agent_core.messages import Usage
+    from modules.agents.vibey.side_question import SideTransport
+
+    async def send(self, tail, guards):
+        self.admitted = True
+        if fence:
+            from sqlalchemy import select
+            from storage.sessions_service import RECLAIM_PAUSE, _delete_agent_session_rows
+
+            with engine.begin() as conn:
+                if fence == 'invalidate':
+                    store.invalidate(conn, 'parent')
+                else:
+                    target = select(agent_sessions.c.id).where(agent_sessions.c.id == 'parent')
+                    assert _delete_agent_session_rows(conn, target, reclaim_mode=RECLAIM_PAUSE, reclaim_reason=None) == 1
+        blocks = (ToolCallBlock('t', 'bash'),) if stop == 'tool_use' else (TextBlock(VALID),)
+        return AssistantMessage(blocks, Origin('anthropic', 'anthropic', 'm'), stop,
+                                usage=Usage(input_tokens=3, cache_read_tokens=5, cache_write_tokens=7, output_tokens=11))
+
+    monkeypatch.setattr(SideTransport, 'send', send)
+    controller = SimpleNamespace(model_hub_runtime=SimpleNamespace(service=None), config=SimpleNamespace(language='en'))
+    service = Digests(engine, controller)
+    with engine.begin() as conn:
+        store.update_settings(conn, {'enabled': True})
+    await service.initialize()
+    ep = ModelEndpoint('anthropic', 'http://local.invalid', 'm', 'unbound', provider='anthropic',
+                       source_id='src_abcdefgh', source_identity='identity', via_hub=True)
+    uploaded, _ = service.sent.capture('parent', 'm', ModelRequest(ep, '', (), (), 100), 7, '')
+    await uploaded(b'{"messages":[{"role":"user","content":"Old"}]}', ep.source_id)
+    result = await service.refresh('parent', None, True, authority=instance_owner_context())
+    assert result['code'] == 'failed'
+    with engine.connect() as conn:
+        if fence == 'delete':
+            assert store.read(conn, 'parent') is None
+            assert not conn.exec_driver_sql('SELECT 1 FROM session_digest_runs').first()
+            return
+        run = conn.exec_driver_sql('SELECT * FROM session_digest_runs').mappings().one()
+        if fence:
+            assert store.read(conn, 'parent')['digest'] is None
+            assert run['outcome'] == 'stale_request'
+        else:
+            assert run['outcome'] == ('tools' if count == 2 else 'model')
+        assert (run['fresh_tokens'], run['cache_read_tokens'], run['cache_write_tokens'], run['output_tokens']) == (
+            3 * count, 5 * count, 7 * count, 11 * count,
+        )
+
+
 def _events(hosted=False, cache_read=0):
     frames = [dict(type='message_start', message=dict(type='message', role='assistant', model='m', id='1',
         content=[], usage=dict(input_tokens=123, cache_read_input_tokens=cache_read, output_tokens=1)))]
@@ -560,7 +643,13 @@ async def test_only_confirmed_parent_wire_used_and_only_status_written_even_on_h
     assert side[0]['tools'] == parent[0]['tools'] and side[0]['system'] == parent[0]['system']
     assert side[0]['messages'][:-1] == parent[0]['messages']
     assert side[0]['messages'][-1]['role'] == 'user'
-    assert all('session_status' in sql for sql in writes)
+    assert all(('session_status' in sql or 'session_digest_runs' in sql) for sql in writes)
+    with engine.connect() as conn:
+        run = conn.exec_driver_sql('SELECT * FROM session_digest_runs').mappings().one()
+        assert run['outcome'] == ('vendor_cut' if hosted else 'ready')
+        assert run['session_id'] == 'parent' and run['open_rows_handed_in'] == 0
+        if not hosted:
+            assert run['output_tokens'] == 7 and run['cache_read_tokens'] == cache_read
     assert 'closed' in reads
     if hosted:
         assert 'exhausted' not in reads

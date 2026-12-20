@@ -14661,7 +14661,8 @@ async def sessions_messages_create(session_id: str):
             answered = messages_service.get_message(
                 conn, reserved_answer.request_id, session_id=session_id, include_local_error_detail=True,
             )
-        if answered is not None:
+        # A board answer can target a private reply-tool mirror, never a chat update.
+        if answered is not None and answered.get('type') in messages_service.TRANSCRIPT_TYPES:
             from vibe.sse_broker import broker
 
             broker.publish("message.updated", answered)
@@ -14778,13 +14779,18 @@ async def sessions_messages_create(session_id: str):
             from vibe.input_source import resolve_input
 
             # Overwrite caller-supplied resolved facts, including retries from old clients.
+            surface_hint = message_metadata.pop("input_surface", None)
             resolved_input = resolve_input(
                 conn, identity=getattr(g, "remote_session_identity", None),
                 authorization=getattr(g, "authorization_context", None),
                 client_hint=request.headers.get("X-Avibe-Input-Source"),
-                surface_hint=message_metadata.pop("input_surface", None),
+                surface_hint=surface_hint,
             )
             message_metadata["terminal_source"] = resolved_input.terminal
+            # Keep only the bounded measurement hint, never a routing or terminal fact.
+            # prepare() sets answers_message only for an admitted whiteboard answer.
+            if message_metadata.get("answers_message") and surface_hint == "board":
+                message_metadata["input_surface"] = "board"
             message_metadata.pop(WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA, None)
             if web_push_authorization_context is not None:
                 message_metadata[WEB_PUSH_AUTHORIZATION_CONTEXTS_METADATA] = [

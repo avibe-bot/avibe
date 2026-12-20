@@ -61,9 +61,11 @@ def _token(value: Any) -> str:
 
 
 #: How an input no person typed begins (``AgentInputMetadata.render``).
-def format_harness_time(current: datetime) -> str:
+def format_harness_time(current: datetime, *, compact: bool = False) -> str:
     if current.tzinfo is None:
         current = current.astimezone()
+    if compact:
+        return current.strftime('%m-%d %H:%M')
     offset = current.strftime("%z")
     if len(offset) == 5:
         offset = f"{offset[:3]}:{offset[3:]}"
@@ -73,7 +75,7 @@ def format_harness_time(current: datetime) -> str:
 HARNESS_MARKER = "[Harness:"
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
-ANSWER_INPUT_LINE = '[Answers: your message of {time}: "{first_line}"]'
+ANSWER_INPUT_LINE = '[Answers: your message of {time}{separator} "{quote}"]'
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
 
@@ -84,25 +86,33 @@ def mail_notice_text(count: int) -> str:
     return MAIL_NOTICE_TEXT.format(count=count, noun=noun)
 
 
-def answer_reference(created_at: str, text: str) -> dict[str, str]:
-    """Freeze only the visible first line and local wall time at admission."""
-    stamp = datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone().strftime('%H:%M')
-    first = ''
-    for line in text.splitlines():
-        cleaned = ''.join(c for c in line if unicodedata.category(c) not in ('Cc', 'Cf')).strip()
+def answer_reference(created_at: str, text: str, *, subject: str | None = None) -> dict[str, str]:
+    """Freeze exactly one reference at admission, before later edits or closure."""
+    sent = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
+    stamp = format_harness_time(sent.astimezone(), compact=True)
+    key = 'subject' if subject is not None else 'first_line'
+    candidates = (subject,) if subject is not None else text.splitlines()
+    quote = ''
+    for line in candidates:
+        cleaned = ''.join(c for c in line if unicodedata.category(c) not in ('Cc', 'Cf', 'Zl', 'Zp')).strip()
         if cleaned:
-            first = cleaned[:80]
+            quote = cleaned if len(cleaned) <= 80 else cleaned[:79].rstrip() + '…'
             break
-    return {'time': stamp, 'first_line': first.translate(str.maketrans({'"': "'", '[': '(', ']': ')', '\\': '/'}))}
+    return {'time': stamp, key: quote.translate(str.maketrans({'"': "'", '[': '(', ']': ')', '\\': '/'}))}
 
 
 def input_answer(metadata: Any) -> Mapping[str, str] | None:
     if not isinstance(metadata, Mapping) or not metadata.get('answers_message'):
         return None
     ref = metadata.get('_answer_reference')
-    if (isinstance(ref, Mapping) and isinstance(ref.get('time'), str) and re.fullmatch(r'\d\d:\d\d', ref['time'])
-            and isinstance(ref.get('first_line'), str) and len(ref['first_line']) <= 80
-            and not any(unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or c in '[]"' for c in ref['first_line'])):
+    if not isinstance(ref, Mapping) or ('subject' in ref) == ('first_line' in ref):
+        return None
+    quote = ref.get('subject', ref.get('first_line'))
+    # Queued deliveries admitted before the date was added carry only HH:MM.
+    if (isinstance(ref.get('time'), str)
+            and re.fullmatch(r'(?:\d{2}-\d{2} )?\d{2}:\d{2}', ref['time'])
+            and isinstance(quote, str) and len(quote) <= 80
+            and not any(unicodedata.category(c) in ('Cc', 'Cf', 'Zl', 'Zp') or c in '[]"' for c in quote)):
         return ref
     return None
 
@@ -377,7 +387,8 @@ class AgentInputMetadata:
             lines.append(f"[{name if name != user_id else ''}<{user_id}>]")
         # How to read the words, so no display switch hides it.
         if self.answer:
-            lines.append(ANSWER_INPUT_LINE.format(time=self.answer['time'], first_line=self.answer['first_line']))
+            key, separator = ('subject', ',') if 'subject' in self.answer else ('first_line', ':')
+            lines.append(ANSWER_INPUT_LINE.format(time=self.answer['time'], separator=separator, quote=self.answer[key]))
         if self.voice:
             lines.append(VOICE_INPUT_LINE)
         if self.source is not None and not self.im_origin:

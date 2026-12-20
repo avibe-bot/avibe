@@ -242,6 +242,70 @@ async def reply(db, room, body="yes", *, turn=None, crash=False, blob=False, **k
     return json.loads(result.content[0].text)
 
 
+async def test_room_envelope_claim_is_atomic_and_replays_only_the_sent_text(app, store, published):
+    """The native mirror tests cannot detect a refused room send mutating rows or raw tool arguments leaking."""
+    db = store._service.engine
+    flag(db)
+    rid = card(db)
+    question = ask(db, rid)
+    room = question['room']
+    await wake(app, question)
+    accept_start(app.session_turns)
+    with db.begin() as conn:
+        conn.execute(messages.update().where(messages.c.id == question['dispatch']['user_message_id']).values(context_seq=1))
+
+    async def send(body, **kwargs):
+        return await reply(db, room, body, **kwargs)  # The helper executes the same call twice.
+
+    def envelopes():
+        with db.connect() as conn:
+            return conn.exec_driver_sql('SELECT subject, closed_by FROM session_envelopes WHERE session_id=?', (SID,)).all()
+
+    sent = await send('Please decide.\n<envelope subject="Decision"/>', blob=True)
+    assert sent['ok'] and 'display_text' not in sent
+    assert envelopes() == [('Decision', None)]
+    from storage import envelopes as board, messages_service, session_digest
+
+    with db.begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        row, = board.open_rows(conn, OWNER)['rows']
+        assert row['subject'] == 'Decision'
+        mid = row['message_id']
+        assert messages_service.get_message(conn, mid)['type'] not in messages_service.TRANSCRIPT_TYPES
+        for reopen in (False, True):
+            assert board.change(conn, OWNER, mid, reopen=reopen, check_target=lambda *_: None) == ('ok', SID)
+        # An unstamped assistant row is not a board target, even if its envelope still exists.
+        conn.exec_driver_sql('SAVEPOINT unstamp')
+        conn.execute(messages.update().where(messages.c.id == mid).values(metadata_json='{}'))
+        assert board.open_rows(conn, OWNER)['rows'] == []
+        conn.exec_driver_sql('ROLLBACK TO unstamp')
+        conn.exec_driver_sql('RELEASE unstamp')
+    replacement = 'Never delivered.\n<envelope subject="Replacement" closes="Decision"/>'
+    assert (await send(replacement, reply_to='missing'))['code'] == 'unknown_reply_to'
+    assert (await reply(db, room + 'z', replacement))['code'] == 'not_bound'
+    flag(db, '{}')
+    assert (await send(replacement))['code'] == 'rooms_disabled'
+    flag(db)
+    assert envelopes() == [('Decision', None)]
+    with db.connect() as conn:
+        assert not conn.scalar(select(messages.c.id).where(messages.c.content_text == 'Never delivered.'))
+    closed = await send('<envelope closes="Decision"/>', reply_to=sent['message_id'])
+    assert closed['reply_to_applied'] is False
+    assert closed['ok'] and 'message_id' not in closed and 'silent_envelope' not in closed
+    assert envelopes() == [('Decision', 'author')]
+    assert (await send('<envelope closes="Never opened"/>'))['ok']
+    from datetime import date
+    from scripts.whiteboard_report import envelope_part
+
+    with db.connect() as conn:
+        metrics = envelope_part(conn.connection.driver_connection, date.min, date.max)
+    assert metrics['closed_by'] == {'author_via_closes': 1}
+    assert metrics['closes_matched_false'] == 1  # Replay of the same call must not count twice.
+    items = room_request(db, OWNER, 'messages', room_id=rid, params={})['messages']
+    assert [item['text'] for item in items if item['direction'] == 'out'] == ['Please decide.']
+    assert [data['message_id'] for kind, data in published if kind == 'room.message' and data['direction'] == 'out'] == [sent['message_id']]
+
+
 async def test_addressed_send_and_thread_projection(app, store, published, monkeypatch):
     db = store._service.engine
     flag(db)

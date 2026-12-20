@@ -120,6 +120,24 @@ def _is_web_platform(platform: str) -> bool:
     return platform.strip().lower() in {"avibe", "web"}
 
 
+def _session_whiteboard_enabled(context: Optional[MessageContext]) -> bool:
+    """Read the owner-controlled switch at prompt-build time for this Session."""
+    session_id = str((getattr(context, "platform_specific", None) or {}).get("agent_session_id") or "").strip()
+    if not session_id:
+        return False
+    try:
+        from config import paths
+        from storage import session_digest
+        from storage.db import sqlite_engine_scope
+
+        with sqlite_engine_scope(paths.get_sqlite_state_path(), read_only=True) as engine:
+            with engine.connect() as conn:
+                return bool(session_digest.enabled(conn))
+    except Exception:
+        logger.debug("Session whiteboard switch unavailable while building prompt", exc_info=True)
+        return False
+
+
 def _agent_bot_fields(agent: Any) -> dict[str, Any]:
     """The Bot an Agent is, from an Agent record, its list payload (``bot``), or an already coerced row."""
     if isinstance(agent, AgentPromptInfo):
@@ -423,6 +441,8 @@ def build_system_prompt_blocks(
     if include_codex_generated_images:
         blocks.append(_codex_generated_images_block())
     blocks.append(render_prompt_block("show-pages-prompt"))
+    if _session_whiteboard_enabled(context):
+        blocks.append(render_prompt_block("message-envelope-prompt"))
     if include_quick_replies:
         blocks.append(render_prompt_block("quick-replies-prompt"))
     if vault_skill_available:

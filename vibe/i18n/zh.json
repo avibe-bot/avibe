@@ -72,6 +72,10 @@
       "title": "快捷回复规则",
       "hint": "让 Agent 在消息末尾附上 2 到 4 个可点击的回复按钮，按你可能的下一步来猜。"
     },
+    "message-envelope-prompt": {
+      "title": "消息标注",
+      "hint": "Agent 在消息末尾加一行标注：这条的主题，要你回复还是看一眼，多急。现场的「找你」读的就是这一行。"
+    },
     "vault-routing-prompt": {
       "title": "Vault 使用说明",
       "hint": "遇到需要密码、密钥或签名的任务时，让 Agent 去用 Vault。"
