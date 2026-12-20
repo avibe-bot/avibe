@@ -53,6 +53,12 @@ pub const DESKTOP_NPM_CLI_ENV: &str = "AVIBE_DESKTOP_NPM_CLI";
 /// Identifies the mutable root for app-private agent backends.
 pub const DESKTOP_BACKENDS_ROOT_ENV: &str = "AVIBE_DESKTOP_BACKENDS_ROOT";
 
+/// Identifies the installed Desktop app's bundled runtime resource directory
+/// (inside `Avibe.app/Contents/Resources/runtime` on macOS or the Desktop
+/// install directory on Windows) so plain `vibe stop` can verify whether the
+/// managing Desktop app is still installed.
+pub const DESKTOP_APP_BUNDLE_DIR_ENV: &str = "AVIBE_DESKTOP_APP_BUNDLE_DIR";
+
 /// How the shell starts a Runtime.
 ///
 /// `start` is idempotent: it brings up what is missing without stopping what is
@@ -590,6 +596,7 @@ impl RuntimeLauncher for BundledVibeLauncher {
             });
         }
         let runtime_id = runtime.runtime_id.clone();
+        let app_bundle_dir = self.bundle.bundle_dir().to_path_buf();
         let pointer = self.bundle.manifest_runtime_version().ok().map(|version| {
             crate::trampoline::CurrentRuntimePointer::new(
                 version,
@@ -600,6 +607,7 @@ impl RuntimeLauncher for BundledVibeLauncher {
                 runtime.npm_cli.clone(),
                 self.backend_root.clone(),
             )
+            .with_app_bundle_dir(app_bundle_dir.clone())
         });
         Ok(Arc::new(ResolvedVibeExecutable {
             command: RuntimeCommand::private(
@@ -609,6 +617,7 @@ impl RuntimeLauncher for BundledVibeLauncher {
                 runtime.npm_cli,
                 self.backend_root.clone(),
                 &runtime_id,
+                Some(app_bundle_dir),
             ),
             expected_runtime_id: Some(runtime_id),
             cleanup: Some((self.bundle.clone(), runtime.root)),
@@ -995,6 +1004,7 @@ impl RuntimeCommand {
         npm_cli: PathBuf,
         backends_root: PathBuf,
         runtime_id: &str,
+        app_bundle_dir: Option<PathBuf>,
     ) -> Self {
         // Only the relocatable vibe entry point belongs on the shared PATH.
         // In particular, exposing bundled Node pairs an external npm shebang
@@ -1021,21 +1031,27 @@ impl RuntimeCommand {
                 OsString::from("-m"),
                 OsString::from("vibe"),
             ],
-            environment: vec![
-                (OsString::from("VIBE_SHOW_RUNTIME_NODE_BIN"), node.into_os_string()),
-                (OsString::from(DESKTOP_NPM_CLI_ENV), npm_cli.into_os_string()),
-                (
-                    OsString::from(DESKTOP_BACKENDS_ROOT_ENV),
-                    backends_root.into_os_string(),
-                ),
-                (OsString::from(DESKTOP_MANAGED_RUNTIME_ENV), OsString::from("1")),
-                (OsString::from(DESKTOP_RUNTIME_ROOT_ENV), runtime_root.into_os_string()),
-                (OsString::from("AVIBE_DESKTOP_RUNTIME_ID"), OsString::from(runtime_id)),
-                // For descendants: child interpreters the Runtime starts do not
-                // all run under `-I`, and those do honour this. The `-B` above is
-                // what covers this process itself.
-                (OsString::from("PYTHONDONTWRITEBYTECODE"), OsString::from("1")),
-            ],
+            environment: {
+                let mut env = vec![
+                    (OsString::from("VIBE_SHOW_RUNTIME_NODE_BIN"), node.into_os_string()),
+                    (OsString::from(DESKTOP_NPM_CLI_ENV), npm_cli.into_os_string()),
+                    (
+                        OsString::from(DESKTOP_BACKENDS_ROOT_ENV),
+                        backends_root.into_os_string(),
+                    ),
+                    (OsString::from(DESKTOP_MANAGED_RUNTIME_ENV), OsString::from("1")),
+                    (OsString::from(DESKTOP_RUNTIME_ROOT_ENV), runtime_root.into_os_string()),
+                    (OsString::from("AVIBE_DESKTOP_RUNTIME_ID"), OsString::from(runtime_id)),
+                    // For descendants: child interpreters the Runtime starts do not
+                    // all run under `-I`, and those do honour this. The `-B` above is
+                    // what covers this process itself.
+                    (OsString::from("PYTHONDONTWRITEBYTECODE"), OsString::from("1")),
+                ];
+                if let Some(bundle_dir) = app_bundle_dir {
+                    env.push((OsString::from(DESKTOP_APP_BUNDLE_DIR_ENV), bundle_dir.into_os_string()));
+                }
+                env
+            },
             path_prefix: vec![cli_dir],
             withholds_inherited_python: true,
         }
@@ -3260,6 +3276,7 @@ mod tests {
             tree.join("tools/npm/bin/npm-cli.js"),
             dir.join("backends"),
             &"a".repeat(64),
+            None,
         );
         let mut process = Command::new(&command.executable);
         for (name, value) in &command.environment {
@@ -3316,6 +3333,7 @@ mod tests {
             tree.join("tools/npm/bin/npm-cli.js"),
             dir.join("backends"),
             &"a".repeat(64),
+            None,
         );
         let inherited = [
             (
@@ -3696,6 +3714,7 @@ mod tests {
             npm_cli,
             backends_root,
             &"a".repeat(64),
+            None,
         );
         let path_entries: Vec<_> = env::split_paths(&command.path(Some(&inherited)).expect("private PATH")).collect();
         assert_eq!(path_entries, [runtime_root.join("bin"), PathBuf::from("/usr/bin")]);
@@ -3797,6 +3816,7 @@ mod tests {
             tree.join("tools/npm/bin/npm-cli.js"),
             dir.join("backends"),
             &"a".repeat(64),
+            None,
         );
         let login_path = env::join_paths([&external]).expect("test-owned PATH");
 
@@ -3818,6 +3838,7 @@ mod tests {
             PathBuf::from("/private/runtime/tools/npm/bin/npm-cli.js"),
             PathBuf::from("/private/backends"),
             &"a".repeat(64),
+            None,
         );
         let login_path = env::join_paths(["/login/nvm/bin", "/usr/bin"]).expect("PATH");
 

@@ -4131,12 +4131,62 @@ def is_desktop_ui(pid: int, runtime_id: str | None) -> bool | None:
 
 
 class DesktopManagedStopRefused(RuntimeError):
-    """A plain terminal ``vibe stop`` targeted a Desktop-managed or unreadable Avibe process."""
+    """A plain terminal ``vibe stop`` targeted a service managed by an installed Avibe Desktop app."""
 
     def __init__(self, part: str, reason: str = "desktop_managed") -> None:
         super().__init__(f"cannot stop running {part} ({reason})")
         self.part = part
         self.reason = reason
+
+
+def _desktop_app_still_installed(env: Mapping[str, str]) -> bool:
+    """Return True iff the Desktop app named by ``env`` is still present on disk.
+
+    Derives presence from what the managed runtime's own provenance names:
+    - ``AVIBE_DESKTOP_APP_BUNDLE_DIR`` (inside ``Avibe.app/Contents/Resources/runtime``
+      on macOS or the Desktop install dir on Windows): missing when the user drags
+      ``Avibe.app`` to Trash or uninstalls the app.
+    - ``AVIBE_DESKTOP_RUNTIME_ROOT`` (with ``.avibe-runtime.json``): missing when
+      Desktop's private Runtime was removed.
+
+    Requires at least one provenance path to be named and positively exist (if both
+    are named, both must exist). Missing/uninstalled paths return False so plain
+    ``vibe stop`` never sends the user to a menu-bar icon that no longer exists.
+    """
+    from vibe.desktop_runtime import (
+        DESKTOP_APP_BUNDLE_DIR_ENV,
+        DESKTOP_RUNTIME_MARKER_NAME,
+        DESKTOP_RUNTIME_ROOT_ENV,
+    )
+
+    app_bundle_raw = env.get(DESKTOP_APP_BUNDLE_DIR_ENV, "")
+    runtime_root_raw = env.get(DESKTOP_RUNTIME_ROOT_ENV, "")
+    checked_any = False
+
+    if app_bundle_raw:
+        app_bundle = Path(app_bundle_raw).expanduser()
+        if not app_bundle.is_absolute():
+            return False
+        try:
+            if not app_bundle.is_dir():
+                return False
+        except OSError:
+            return False
+        checked_any = True
+
+    if runtime_root_raw:
+        runtime_root = Path(runtime_root_raw).expanduser()
+        if not runtime_root.is_absolute():
+            return False
+        marker = runtime_root / DESKTOP_RUNTIME_MARKER_NAME
+        try:
+            if not runtime_root.is_dir() or marker.is_symlink() or not marker.is_file():
+                return False
+        except OSError:
+            return False
+        checked_any = True
+
+    return checked_any
 
 
 def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
@@ -4146,24 +4196,25 @@ def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False)
     try:
         proc_env = psutil.Process(pid).environ()
     except psutil.NoSuchProcess:
-        # Process is already gone — distinct from an unreadable live process.
         return False
     except (psutil.Error, OSError):
         return None
-    if is_desktop_managed_runtime(proc_env):
-        return True
-    if not require_managed_flag and desktop_runtime_id(proc_env) is not None:
-        return True
-    return False
+    has_provenance = is_desktop_managed_runtime(proc_env) or (
+        not require_managed_flag and desktop_runtime_id(proc_env) is not None
+    )
+    if not has_provenance:
+        return False
+    return _desktop_app_still_installed(proc_env)
 
 
 def refuse_desktop_managed_process(pid: int, part: str, *, require_managed_flag: bool = False) -> None:
-    """Require affirmative unmanaged evidence (or already-exited process) before signalling."""
-    managed = _process_is_desktop_managed(pid, require_managed_flag=require_managed_flag)
-    if managed is True:
+    """Refuse plain ``vibe stop`` only when positively known to belong to an installed Desktop app.
+
+    Unreadable environments (``None``) and processes whose Desktop app is no
+    longer installed proceed as plain ``vibe stop`` does on master.
+    """
+    if _process_is_desktop_managed(pid, require_managed_flag=require_managed_flag) is True:
         raise DesktopManagedStopRefused(part, "desktop_managed")
-    if managed is None:
-        raise DesktopManagedStopRefused(part, "identity_unavailable")
 
 
 def desktop_managed_target_state(

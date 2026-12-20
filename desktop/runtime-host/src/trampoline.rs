@@ -64,6 +64,8 @@ pub struct CurrentRuntimePointer {
     pub node: PathBuf,
     pub npm_cli: PathBuf,
     pub backends_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_bundle_dir: Option<PathBuf>,
     pub updated_at: String,
 }
 
@@ -86,8 +88,14 @@ impl CurrentRuntimePointer {
             node,
             npm_cli,
             backends_root,
+            app_bundle_dir: None,
             updated_at: utc_now_rfc3339(),
         }
+    }
+
+    pub fn with_app_bundle_dir(mut self, app_bundle_dir: PathBuf) -> Self {
+        self.app_bundle_dir = Some(app_bundle_dir);
+        self
     }
 }
 
@@ -227,6 +235,9 @@ fn validate_pointer(pointer: &CurrentRuntimePointer) -> Result<(), TrampolineErr
     ] {
         validate_pointer_path(path)?;
     }
+    if let Some(ref app_bundle_dir) = pointer.app_bundle_dir {
+        validate_pointer_path(app_bundle_dir)?;
+    }
     if !pointer.python.starts_with(&pointer.runtime_root) {
         return Err(TrampolineError::InvalidPointer);
     }
@@ -316,6 +327,7 @@ PYTHON_BIN=""
 NODE_BIN=""
 NPM_CLI=""
 BACKENDS_ROOT=""
+APP_BUNDLE_DIR=""
 
 # Single-pass read on one open file descriptor so concurrent atomic updates to
 # current-runtime.json never mix fields from two different Runtime slots.
@@ -329,6 +341,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     \"node\":*) key=NODE_BIN ; val="${{trimmed#\"node\":}}" ;;
     \"npm_cli\":*) key=NPM_CLI ; val="${{trimmed#\"npm_cli\":}}" ;;
     \"backends_root\":*) key=BACKENDS_ROOT ; val="${{trimmed#\"backends_root\":}}" ;;
+    \"app_bundle_dir\":*) key=APP_BUNDLE_DIR ; val="${{trimmed#\"app_bundle_dir\":}}" ;;
     *) continue ;;
   esac
   val="${{val#"${{val%%[! ]*}}"}}"
@@ -344,6 +357,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     NODE_BIN) NODE_BIN="$val" ;;
     NPM_CLI) NPM_CLI="$val" ;;
     BACKENDS_ROOT) BACKENDS_ROOT="$val" ;;
+    APP_BUNDLE_DIR) APP_BUNDLE_DIR="$val" ;;
   esac
 done < "$POINTER_FILE"
 
@@ -388,13 +402,16 @@ _avibe_python_vars() {{
 for _avibe_pyvar in $(_avibe_python_vars); do
   unset "$_avibe_pyvar"
 done
-unset _avibe_pyvar AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE
+unset _avibe_pyvar AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE AVIBE_DESKTOP_APP_BUNDLE_DIR
 export AVIBE_DESKTOP_MANAGED_RUNTIME=1
 export AVIBE_DESKTOP_RUNTIME_ROOT="$RUNTIME_ROOT"
 export AVIBE_DESKTOP_RUNTIME_ID="$RUNTIME_ID"
 export VIBE_SHOW_RUNTIME_NODE_BIN="$NODE_BIN"
 export AVIBE_DESKTOP_NPM_CLI="$NPM_CLI"
 export AVIBE_DESKTOP_BACKENDS_ROOT="$BACKENDS_ROOT"
+if [ -n "$APP_BUNDLE_DIR" ]; then
+  export AVIBE_DESKTOP_APP_BUNDLE_DIR="$APP_BUNDLE_DIR"
+fi
 export PYTHONDONTWRITEBYTECODE=1
 if [ -n "${{PATH:-}}" ]; then
   export PATH="$RUNTIME_ROOT/bin:$PATH"
@@ -828,6 +845,7 @@ printf 'ROOT=%s\n' "${AVIBE_DESKTOP_RUNTIME_ROOT:-}"
 printf 'NODE=%s\n' "${VIBE_SHOW_RUNTIME_NODE_BIN:-}"
 printf 'NPM=%s\n' "${AVIBE_DESKTOP_NPM_CLI:-}"
 printf 'BACKENDS=%s\n' "${AVIBE_DESKTOP_BACKENDS_ROOT:-}"
+printf 'BUNDLE=%s\n' "${AVIBE_DESKTOP_APP_BUNDLE_DIR:-}"
 printf 'PYPATH=%s\n' "${PYTHONPATH:-}"
 printf 'PYHOME=%s\n' "${PYTHONHOME:-}"
 printf 'PYPLAT=%s\n' "${PYTHONPLATLIBDIR:-}"
@@ -842,6 +860,13 @@ printf '\n'
         fs::set_permissions(&py_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
         let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let bundle_dir = root
+            .path()
+            .join("Avibe.app")
+            .join("Contents")
+            .join("Resources")
+            .join("runtime");
+        fs::create_dir_all(&bundle_dir).unwrap();
         let pointer = CurrentRuntimePointer::new(
             "3.2.15".into(),
             sample_runtime_id(),
@@ -850,7 +875,8 @@ printf '\n'
             rt_root.join("tools").join("bin").join("node"),
             rt_root.join("tools").join("npm").join("bin").join("npm-cli.js"),
             app_dir.join("backends"),
-        );
+        )
+        .with_app_bundle_dir(bundle_dir.clone());
         write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
 
         let orig_target = root.path().join("gen-bin").join("vibe");
@@ -898,6 +924,10 @@ printf '\n'
         );
         assert!(stdout.contains(&format!("ID={}\n", sample_runtime_id())), "{stdout}");
         assert!(stdout.contains(&format!("ROOT={}\n", rt_root.display())), "{stdout}");
+        assert!(
+            stdout.contains(&format!("BUNDLE={}\n", bundle_dir.display())),
+            "{stdout}"
+        );
         assert!(stdout.contains("PYPATH=\n"), "must unset PYTHONPATH: {stdout}");
         assert!(stdout.contains("PYHOME=\n"), "must unset PYTHONHOME: {stdout}");
         assert!(stdout.contains("PYPLAT=\n"), "must unset PYTHONPLATLIBDIR: {stdout}");

@@ -13777,13 +13777,6 @@ def _desktop_managed_stop_refusal_message() -> str:
     return i18n_t(key, "en")
 
 
-def _desktop_identity_unavailable_stop_message() -> str:
-    return (
-        "Nothing was stopped: could not verify whether the running Avibe is managed by the "
-        "Avibe desktop app (identity_unavailable)."
-    )
-
-
 def _execute_home_stop(
     *,
     provenance: frozenset[str],
@@ -13807,11 +13800,8 @@ def _execute_home_stop(
             runtime_ids=provenance,
             refuse_desktop_managed=refuse_desktop_managed,
         )
-    except runtime.DesktopManagedStopRefused as refusal:
-        if refusal.reason == "identity_unavailable":
-            print(_desktop_identity_unavailable_stop_message(), file=sys.stderr)
-        else:
-            print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
+    except runtime.DesktopManagedStopRefused:
+        print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
         return 3
     except runtime.DesktopRuntimeClaimRefused as refusal:
         _print_provenance_refusal("stop", refusal)
@@ -13886,11 +13876,12 @@ def cmd_stop(*, expect_runtime_id: str | None = None):
     target_state = runtime.desktop_managed_target_state(
         require_managed_flag=bool(provenance) and not caller_managed,
     )
-    if target_state == "managed" or (target_state == "absent" and caller_managed):
+    if target_state == "managed" or (
+        target_state == "absent"
+        and caller_managed
+        and runtime._desktop_app_still_installed(os.environ)
+    ):
         print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
-        return 3
-    if target_state == "unknown":
-        print(_desktop_identity_unavailable_stop_message(), file=sys.stderr)
         return 3
 
     return _execute_home_stop(

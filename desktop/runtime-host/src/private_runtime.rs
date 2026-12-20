@@ -379,6 +379,10 @@ impl PrivateRuntimeBundle {
         fs::remove_dir_all(&self.install_root).map_err(PrivateRuntimeError::Install)
     }
 
+    pub fn bundle_dir(&self) -> &Path {
+        &self.bundle_dir
+    }
+
     pub fn install_root(&self) -> &Path {
         &self.install_root
     }

@@ -150,6 +150,12 @@ def test_script_cli_plain_stop_refuses_desktop_managed_target_service(
     monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
     monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
 
+    app_bundle_dir = tmp_path / "Avibe.app" / "Contents" / "Resources" / "runtime"
+    app_bundle_dir.mkdir(parents=True)
+    runtime_root = tmp_path / "Application Support" / "bot.avibe.desktop" / "runtime" / "3.2.15"
+    runtime_root.mkdir(parents=True)
+    (runtime_root / ".avibe-runtime.json").write_text("{}\n", encoding="utf-8")
+
     managed_pid = 42420
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: managed_pid)
     monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
@@ -159,7 +165,12 @@ def test_script_cli_plain_stop_refuses_desktop_managed_target_service(
         "Process",
         lambda pid: _FakeProcess(
             pid,
-            {"AVIBE_DESKTOP_MANAGED_RUNTIME": "1", "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID},
+            {
+                "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
+                "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID,
+                "AVIBE_DESKTOP_APP_BUNDLE_DIR": str(app_bundle_dir),
+                "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime_root),
+            },
         ),
     )
 
@@ -538,13 +549,11 @@ def test_trampoline_smoke_argv_parses_with_real_cli_and_rejects_flag_version(cap
     assert exited.value.code == 2
 
 
-def test_plain_stop_fails_closed_when_target_process_env_is_unreadable_or_lock_owner_unknown(
-    monkeypatch, tmp_path, capsys
-):
-    """B-unknown: a plain script CLI (no desktop provenance) must REFUSE when
-    target service/UI env cannot be read (AccessDenied) OR when the service lock
-    is held by an unknown owner, AND pre-signal rechecks must refuse unreadable
-    processes while allowing already-exited NoSuchProcess targets."""
+def test_plain_stop_proceeds_when_target_process_env_is_unreadable(monkeypatch, tmp_path):
+    """Product ruling (1): plain `vibe stop` refuses ONLY when it positively knows
+    the target is managed by a still-installed Avibe Desktop app. When the target
+    process environment is unreadable (AccessDenied/OSError), plain `vibe stop`
+    proceeds as on master (exit 0, signalled) so plain CLI users are never blocked."""
     import psutil
 
     monkeypatch.setattr(cli.sys, "platform", "darwin")
@@ -552,12 +561,13 @@ def test_plain_stop_fails_closed_when_target_process_env_is_unreadable_or_lock_o
     monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
     monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
     monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
+    monkeypatch.setattr(paths, "get_runtime_pid_path", lambda: tmp_path / "vibe.pid")
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
+    monkeypatch.setattr(cli, "_write_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli, "_stop_opencode_server", lambda *_a, **_kw: False)
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda **_kw: runtime.DesktopRuntimePresence.ABSENT)
+    monkeypatch.setattr("vibe.desktop_backends.reap_abandoned_desktop_backend_installs", lambda *_a: True)
 
-    stop_calls: list[str] = []
-    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
-    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
-
-    # 1. Live owner PID whose environ() raises AccessDenied -> REFUSE (exit 3)
     class _UnreadableProc:
         def __init__(self, pid: int):
             self.pid = pid
@@ -567,35 +577,83 @@ def test_plain_stop_fails_closed_when_target_process_env_is_unreadable_or_lock_o
 
     monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: 44440)
     monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
-    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
     monkeypatch.setattr(runtime.psutil, "Process", _UnreadableProc)
 
-    assert cli.cmd_stop() == 3
-    assert stop_calls == []
-    assert "identity_unavailable" in capsys.readouterr().err
-
-    # 2. Unreadable live UI PID (no service PID, live UI pidfile whose environ() raises AccessDenied) -> REFUSE (exit 3)
-    ui_pid_file = tmp_path / "ui.pid"
-    ui_pid_file.write_text("44441", encoding="utf-8")
-    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: None)
-    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: ui_pid_file)
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 44441)
-    assert cli.cmd_stop() == 3
-    assert stop_calls == []
-    assert "identity_unavailable" in capsys.readouterr().err
-
-    # 3. Pre-signal guard `refuse_desktop_managed_process`: AccessDenied raises,
-    #    NoSuchProcess (already gone) is distinct and allowed!
-    with pytest.raises(runtime.DesktopManagedStopRefused) as refused:
-        runtime.refuse_desktop_managed_process(44440, "service")
-    assert refused.value.reason == "identity_unavailable"
-
-    class _GoneProc:
-        def __init__(self, pid: int):
-            raise psutil.NoSuchProcess(pid)
-
-    monkeypatch.setattr(runtime.psutil, "Process", _GoneProc)
+    # Pre-signal plain guard must NOT refuse on AccessDenied (proceeds as on master).
     runtime.refuse_desktop_managed_process(44440, "service")
+
+    stop_calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
+    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
+
+    assert cli.cmd_stop() == 0
+    assert stop_calls == ["service", "ui"]
+
+
+@pytest.mark.parametrize("caller_kind", ["script_cli", "trampoline"])
+@pytest.mark.parametrize("removal_kind", ["app_bundle_deleted", "runtime_root_deleted"])
+def test_plain_stop_stops_managed_service_when_desktop_app_is_gone(
+    monkeypatch, tmp_path, caller_kind, removal_kind
+):
+    """Product ruling (2): if the managing Desktop app is no longer installed
+    (e.g. `Avibe.app` dragged to Trash so `AVIBE_DESKTOP_APP_BUNDLE_DIR` is gone,
+    or private runtime removed so `AVIBE_DESKTOP_RUNTIME_ROOT/.avibe-runtime.json`
+    is gone), plain `vibe stop` STOPS the orphaned service instead of sending the
+    user to a menu-bar icon that no longer exists."""
+    import shutil
+
+    app_bundle_dir = tmp_path / "Avibe.app" / "Contents" / "Resources" / "runtime"
+    app_bundle_dir.mkdir(parents=True)
+    runtime_root = tmp_path / "Application Support" / "bot.avibe.desktop" / "runtime" / "3.2.15"
+    runtime_root.mkdir(parents=True)
+    (runtime_root / ".avibe-runtime.json").write_text("{}\n", encoding="utf-8")
+
+    if removal_kind == "app_bundle_deleted":
+        shutil.rmtree(tmp_path / "Avibe.app")
+    else:
+        (runtime_root / ".avibe-runtime.json").unlink()
+
+    managed_env = {
+        "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
+        "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID,
+        "AVIBE_DESKTOP_APP_BUNDLE_DIR": str(app_bundle_dir),
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime_root),
+    }
+
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+    if caller_kind == "trampoline":
+        monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+        monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", RUNTIME_ID)
+        monkeypatch.setenv("AVIBE_DESKTOP_APP_BUNDLE_DIR", str(app_bundle_dir))
+        monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ROOT", str(runtime_root))
+    else:
+        monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+        monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+        monkeypatch.delenv("AVIBE_DESKTOP_APP_BUNDLE_DIR", raising=False)
+        monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ROOT", raising=False)
+        monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
+
+    managed_pid = 45450
+    monkeypatch.setattr(paths, "get_runtime_pid_path", lambda: tmp_path / "vibe.pid")
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
+    monkeypatch.setattr(cli, "_write_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cli, "_stop_opencode_server", lambda *_a, **_kw: False)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: managed_pid)
+    monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
+    monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda **_kw: runtime.DesktopRuntimePresence.ABSENT)
+    monkeypatch.setattr("vibe.desktop_backends.reap_abandoned_desktop_backend_installs", lambda *_a: True)
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: _FakeProcess(pid, managed_env))
+
+    # Pre-signal plain guard must NOT refuse once the Desktop app is gone.
+    runtime.refuse_desktop_managed_process(managed_pid, "service")
+
+    stop_calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
+    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
+
+    assert cli.cmd_stop() == 0
+    assert stop_calls == ["service", "ui"]
 
 
 def test_desktop_shell_env_is_scrubbed_from_service_and_agent_envs_and_stop_home_requires_provenance(
