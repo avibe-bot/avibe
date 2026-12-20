@@ -409,6 +409,11 @@ Before pushing a stable tag, check on its RC's exact commit without publishing:
   authentication on its model lookup; a public lookup cannot detect a revoked
   key. Leave `max_commits` blank for the whole range; a cap that would cut the range is
   refused for stable, and marks generated RC notes partial.
+- **Installer rehearsal:** Require the full RC build dry run (no `notes_range`)
+  at this SHA. `release_ai.yml` → `release-backstop` compares both local Git
+  blobs with the raw GitHub URLs at the verified candidate SHA as stand-ins
+  for the two public URLs. Neither the rehearsal nor RC publication reads or
+  moves `install-stable`.
 - **PyPI:** In GitHub Settings → Environments and the two PyPI projects'
   publishing settings, verify the `pypi` (`avibe-os`) and `pypi-vibe-remote`
   (`vibe-remote`) trusted publishers match this repo, `publish.yml`, and their
@@ -438,18 +443,29 @@ Session reports it complete only after all of these hold:
 - Before the stable tag was pushed on its RC's exact commit, every Desktop gate
   passed on that RC's builds, the guest gate (the Desktop app run in a macOS
   guest) included.
-- Core and PyPI (Stage 1) and the complete signed desktop set (Stage 2, about
-  40 minutes later) publish from that tag; a failed Stage 2 is rerun or fixed
-  at once, never left for later. Failure or cancellation before the announcement
-  leaves the stable silent. After reading back the signed Desktop bytes and
-  checking the complete asset list (36 with signed checksums), Stage 2 removes only the
-  two leading silent marker lines unless the tag says `none`. With stable
-  Desktop builds disabled the release stays silent. Recover by rerunning
-  Stage 2, not by hand-editing the notes. After the flip do **not** rerun
-  `Release (AI Notes)`: published stable notes are preserved, and rerunning
-  it cannot fix Desktop. Replaying Stage 2 does not re-announce a release.
-- The mirror index lists the release with all its assets, and the `latest/`
-  installer links point at it.
+- **First action after Stage 1 publishes the silent stable:** the release lead,
+  using the repo-admin ruleset bypass, moves the **lightweight** `install-stable`
+  tag to the verified `vX.Y.Z` commit (not an annotated tag object or the tip
+  of `master`). Never move it for an RC. Read back that ref and **both** pairs
+  of SHA-256 hashes, after redirects, with
+  `python3 -I scripts/ci_install_pointer.py --stable <40-hex-stable-commit>`
+  from current master. Record the matching results for `https://avibe.bot/install.sh`
+  and `https://avibe.bot/install.ps1`. A matching hash alone does not prove a
+  tag move when scripts haven't changed.
+- **Stage 2:** `verify-install-pointer` polls for up to 30 minutes alongside
+  Desktop signing. On timeout, verify the current stable, move the pointer if
+  still stale, confirm both hashes and rerun failed Stage 2 jobs once. Escalate
+  a second failure. Do not roll the pointer back for a superseded run.
+  `announce-stable` requires the proof and signed Desktop readback (36 assets
+  with signed checksums), checks both URLs again, then revalidates the release
+  backstop before removing the two leading silent markers. Failure or
+  cancellation before announcement leaves public core silent. A tag marked
+  `none` or disabled stable Desktop builds keep it silent too. Fix a failed
+  Stage 2 immediately; never hand-edit notes or rerun `Release (AI Notes)`
+  to repair Desktop. Replaying Stage 2 does not re-announce a release.
+- Core and both PyPI packages (Stage 1) and the complete signed Desktop set
+  (Stage 2) have published from the same stable tag. The mirror index lists
+  the release with all its assets, and the `latest/` installer links point at it.
 - **The iPhone App ships in the same step.** The iOS coordinator moves the
   latest TestFlight build from the internal group to the public group when
   the stable is published. The public group follows the internal group's

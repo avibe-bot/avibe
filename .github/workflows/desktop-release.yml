@@ -76,6 +76,27 @@ jobs:
           SOURCE_SHA: ${{ steps.verify.outputs.source_sha }}
         run: test "$EXPECTED_SOURCE_SHA" = "$SOURCE_SHA"
 
+  verify-install-pointer:
+    needs: release-backstop
+    # Core is already public but silent. Give the admin and CDN time while
+    # Desktop builds, even if this tag will stay silent or Desktop is off.
+    if: startsWith(inputs.tag, 'v') && !contains(inputs.tag, 'rc')
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /scripts/ci_install_pointer.py
+      - name: Wait for the release lead to move install-stable
+        env:
+          SOURCE_SHA: ${{ needs.release-backstop.outputs.source_sha }}
+        run: python3 -I scripts/ci_install_pointer.py --stable "$SOURCE_SHA" --wait
+
   resolve-desktop-release:
     needs: release-backstop
     runs-on: ubuntu-latest
@@ -896,10 +917,13 @@ jobs:
             ${args[@]+"${args[@]}"}
 
   announce-stable:
-    needs: [resolve-desktop-release, stage-desktop]
+    needs: [resolve-desktop-release, stage-desktop, verify-install-pointer]
     # One signing branch is intentionally skipped. Only a successful desktop
     # attachment/readback may lift the silent marker; old tags never opt in.
-    if: ${{ !cancelled() && needs.stage-desktop.result == 'success' && needs.resolve-desktop-release.outputs.deferred_announcement == 'true' }}
+    if: >-
+      ${{ !cancelled() && needs.stage-desktop.result == 'success' &&
+          needs.verify-install-pointer.result == 'success' &&
+          needs.resolve-desktop-release.outputs.deferred_announcement == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -912,6 +936,13 @@ jobs:
           persist-credentials: false
 
       - *checkout-release-gate
+      # Signing can outlast the poll; an announcement-only rerun must also
+      # read current bytes, not rely on a previous successful job.
+      - name: Recheck both public installers before announcement
+        working-directory: release-gate
+        env:
+          SOURCE_SHA: ${{ needs.resolve-desktop-release.outputs.source_sha }}
+        run: python3 -I scripts/ci_install_pointer.py --stable "$SOURCE_SHA"
       - *reverify-release
       - name: Announce stable after desktop readback
         env:
