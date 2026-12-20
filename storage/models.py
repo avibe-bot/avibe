@@ -1044,7 +1044,6 @@ messages = Table(
         sqlite_where=text(build_partial_index_predicate("ix_messages_inbox_user_send")),
     ),
     Index("ix_messages_scope_created", "scope_id", "created_at"),
-    Index("ix_messages_scope_unread", "scope_id", "read_at"),
     Index("ix_messages_author_created", "author", "created_at"),
     Index("ix_messages_author_type_created_context", "author", "type", "created_at", "context_seq"),
     CheckConstraint(

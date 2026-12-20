@@ -432,11 +432,20 @@ The only partial indexes allowed are the frozen job Watch shapes on
 0123 seeks by job ID, then `(created_at, id)`, including released and removed
 owners. Only 0123 allows an expression key. Every JSON extract is guarded by
 `CASE` and `json_valid` so old writers can still store malformed metadata.
-The only permitted drops are `drop_index(..., if_exists=True)` on the eleven
-[frozen 0126 table/index pairs](../plans/redundant-background-indexes.md),
-without a schema or dialect options. These non-unique indexes duplicate all
-or the leading keys of surviving indexes. No predecessor query pins them;
-`ix_messages_session_created` stays because the predecessor still pins it.
+
+Only literal `drop_index(..., if_exists=True)` calls on these frozen table/index
+pairs are permitted, without a schema or dialect options:
+
+- The [eleven 0126 pairs](../plans/redundant-background-indexes.md) duplicate
+  all or the leading keys of surviving indexes.
+- 0127 drops `messages.ix_messages_scope_unread` (`scope_id`, `read_at`),
+  avoiding index maintenance on inserts and mark-read updates. Unread counts
+  use `ix_messages_unread_scope` and `ix_messages_unread_session`.
+  `ix_messages_scope_created` keeps both `_scope_has_history` and the
+  `scopes.id` delete cascade indexed by `scope_id`.
+
+No predecessor query pins the retired indexes. `ix_messages_session_created`
+stays because the predecessor still pins it.
 Existing-table uniqueness, foreign keys, checks, generated columns, other expression
 indexes, rowid-alias-shadowing columns, general triggers, raw SQL, helpers,
 conditionals, rebuilds, other drops, renames, unknown constructors/options and module-level
