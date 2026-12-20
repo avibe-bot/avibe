@@ -523,24 +523,37 @@ def test_read_only_endpoint_helper_separated_from_private_runtime_spawns(tmp_pat
 
 
 def test_desktop_attachment_requires_reconnection_after_recovery_or_long_gap():
-    # Restart entered recovery (runtime.prepare) but never logged runtime.start.navigation -> FAIL.
+    raw_recovery_stuck = (
+        '2026-12-20T06:00:01.000Z runtime.prepare app="3.2.15-rc.4" outcome="reused" ms="15"\n'
+        '2026-12-20T06:00:01.300Z endpoint.query app="3.2.15-rc.4" outcome="ok" ms="300"\n'
+    )
+    raw_recovery_error = (
+        raw_recovery_stuck
+        + '2026-12-20T06:00:02.000Z runtime.start.navigation app="3.2.15-rc.4" outcome="error"\n'
+    )
+    raw_recovery_ok = (
+        raw_recovery_stuck
+        + '2026-12-20T06:00:02.000Z runtime.start.navigation app="3.2.15-rc.4" outcome="success"\n'
+    )
+
+    # Restart entered recovery (runtime.prepare) but never logged successful navigation -> FAIL.
     stuck_restart = _clean_variant_kwargs()
-    stuck_restart["bootstrap_lines_during_variant"] = [
-        'runtime.prepare outcome="reused" ms="15"',
-        'endpoint.query outcome="ok" ms="300"',
-    ]
+    stuck_restart["bootstrap_lines_during_variant"] = case_d.format_bootstrap_lines(raw_recovery_stuck)
     res_stuck = case_d.evaluate_variant(**stuck_restart)
     assert res_stuck["status"] == "fail"
     assert "desktop_did_not_reconnect" in res_stuck["failures"]
     assert res_stuck["desktop_attachment"]["state"] == "recovery_failed"
 
-    # Restart entered recovery and navigated back -> PASS.
+    # Navigation with outcome="error" must NOT count as reconnected -> FAIL.
+    err_restart = _clean_variant_kwargs()
+    err_restart["bootstrap_lines_during_variant"] = case_d.format_bootstrap_lines(raw_recovery_error)
+    res_err = case_d.evaluate_variant(**err_restart)
+    assert res_err["status"] == "fail"
+    assert "desktop_did_not_reconnect" in res_err["failures"]
+
+    # Restart entered recovery and navigated back via real formatted bootstrap.log lines -> PASS.
     recovered_restart = _clean_variant_kwargs()
-    recovered_restart["bootstrap_lines_during_variant"] = [
-        'runtime.prepare outcome="reused" ms="15"',
-        'endpoint.query outcome="ok" ms="300"',
-        'runtime.start.navigation outcome="success"',
-    ]
+    recovered_restart["bootstrap_lines_during_variant"] = case_d.format_bootstrap_lines(raw_recovery_ok)
     res_rec = case_d.evaluate_variant(**recovered_restart)
     assert res_rec["status"] == "pass"
     assert res_rec["desktop_attachment"]["state"] == "reconnected"
@@ -557,11 +570,8 @@ def test_desktop_attachment_requires_reconnection_after_recovery_or_long_gap():
     # Long gap with recovery + successful navigation -> PASS.
     ok_gap = _clean_variant_kwargs()
     ok_gap["variant_id"] = "long_gap"
-    ok_gap["bootstrap_lines_during_variant"] = [
-        'runtime.prepare outcome="reused" ms="12"',
-        'endpoint.query outcome="ok" ms="250"',
-        'runtime.start.navigation outcome="success"',
-    ]
+    ok_gap["bootstrap_lines_during_variant"] = case_d.format_bootstrap_lines(raw_recovery_ok)
     res_gap_ok = case_d.evaluate_variant(**ok_gap)
     assert res_gap_ok["status"] == "pass"
     assert res_gap_ok["desktop_attachment"]["state"] == "reconnected"
+    assert case_d.is_successful_navigation_line(ok_gap["bootstrap_lines_during_variant"][-1]) is True

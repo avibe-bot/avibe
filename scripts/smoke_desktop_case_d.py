@@ -516,6 +516,12 @@ def extract_private_runtime_spawn_events(bootstrap_lines: list[str]) -> list[str
     return matched
 
 
+def is_successful_navigation_line(line: str) -> bool:
+    """Match a formatted bootstrap line for `runtime.start.navigation` with `outcome=success`."""
+    tokens = line.split()
+    return bool(tokens) and tokens[0] == "runtime.start.navigation" and "outcome=success" in tokens[1:]
+
+
 def analyze_desktop_attachment(variant_id: str, bootstrap_lines: list[str]) -> dict[str, Any]:
     """Verify Desktop stayed attached or completed recovery navigation after leaving Workbench."""
     last_recovery_idx: int | None = None
@@ -524,7 +530,7 @@ def analyze_desktop_attachment(variant_id: str, bootstrap_lines: list[str]) -> d
         event = line.split(None, 1)[0] if line.strip() else ""
         if event in RECOVERY_ENTRY_EVENTS:
             last_recovery_idx = idx
-        elif event == "runtime.start.navigation" and 'outcome="success"' in line:
+        elif is_successful_navigation_line(line):
             last_nav_success_idx = idx
 
     recovery_entered = last_recovery_idx is not None
@@ -1240,10 +1246,7 @@ def _run_one_variant(
                 if bootstrap_log.is_file()
                 else []
             )
-            auto_reconnected = any(
-                line.startswith("runtime.start.navigation ") and 'outcome="success"' in line
-                for line in post_start_lines
-            )
+            auto_reconnected = any(is_successful_navigation_line(line) for line in post_start_lines)
             retry_checks = {
                 "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
                 "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
