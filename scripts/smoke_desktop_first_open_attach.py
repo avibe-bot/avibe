@@ -549,6 +549,13 @@ def classify_avibe_diff(
         else:
             unexplained_removed.add(rel)
 
+    if control_tree is not None:
+        # Anything present immediately before Desktop started (including paths
+        # materialized during the control phase) that disappears during Desktop
+        # is an unexplained removal.
+        for rel in sorted(set(control_tree) - set(after_tree)):
+            unexplained_removed.add(rel)
+
     for rel in sorted(raw_modified):
         prev = before_tree[rel]
         curr = after_tree[rel]
@@ -558,20 +565,51 @@ def classify_avibe_diff(
         if prev.kind != curr.kind or prev.mode != curr.mode or prev.link_target != curr.link_target:
             unexplained_modified.add(rel)
             continue
-        if (
-            control_tree is not None
-            and rel in ctrl_modified
-            and rel in control_tree
-            and control_tree[rel].kind == "file"
-            and control_tree[rel].mode == prev.mode
-        ):
-            control_explained_modified.add(rel)
+        if control_tree is not None and rel in ctrl_modified and rel in control_tree:
+            ctrl_entry = control_tree[rel]
+            if curr == ctrl_entry:
+                control_explained_modified.add(rel)
+                continue
+            if (
+                curr.kind != ctrl_entry.kind
+                or curr.mode != ctrl_entry.mode
+                or curr.link_target != ctrl_entry.link_target
+            ):
+                unexplained_modified.add(rel)
+                continue
+            reason = match_ambient_content_rule(rel, ctrl_entry, curr)
+            if reason is not None:
+                ambient_modified[rel] = reason
+            else:
+                unexplained_modified.add(rel)
             continue
         reason = match_ambient_content_rule(rel, prev, curr)
         if reason is not None:
             ambient_modified[rel] = reason
         else:
             unexplained_modified.add(rel)
+
+    if control_tree is not None:
+        # Also catch any revert (A -> B in control, then B -> A during Desktop)
+        # that would otherwise disappear from the before-to-after diff.
+        for rel in sorted((set(control_tree) & set(after_tree)) - raw_added - raw_modified):
+            ctrl_entry = control_tree[rel]
+            curr = after_tree[rel]
+            if curr == ctrl_entry:
+                continue
+            if (
+                rel == "config/config.json"
+                or curr.kind != ctrl_entry.kind
+                or curr.mode != ctrl_entry.mode
+                or curr.link_target != ctrl_entry.link_target
+            ):
+                unexplained_modified.add(rel)
+                continue
+            reason = match_ambient_content_rule(rel, ctrl_entry, curr)
+            if reason is not None:
+                ambient_modified[rel] = reason
+            else:
+                unexplained_modified.add(rel)
 
     return {
         "control_explained_counts": {

@@ -490,6 +490,44 @@ def test_control_phase_and_ambient_classification_accepts_run_50582995104_ambien
     ]
 
 
+    # Negative: Desktop deleting a path materialized during the control phase
+    # (absent from both before and after) must fail closed as an unexplained removal.
+    deleted_after_tree = dict(after_tree)
+    del deleted_after_tree["runtime/ui-assets/files/ChatPage-DI0DTloq.js"]
+    with pytest.raises(attach.AttachAssertionError) as del_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=deleted_after_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert del_exc.value.reason == "avibe_files_changed"
+    assert del_exc.value.details["diff_classification"]["unexplained_removed"] == [
+        "runtime/ui-assets/files/ChatPage-DI0DTloq.js"
+    ]
+
+    # Negative: a non-allowlisted file (e.g. state/vibe.sqlite) changing A -> B
+    # during control and then B -> C during Desktop must NOT be attributed to control.
+    control_db_b = dict(control_tree)
+    control_db_b["state/vibe.sqlite"] = replace(before_tree["state/vibe.sqlite"], sha256="1" * 64)
+    after_db_c = dict(after_tree)
+    after_db_c["state/vibe.sqlite"] = replace(before_tree["state/vibe.sqlite"], sha256="2" * 64)
+    with pytest.raises(attach.AttachAssertionError) as db_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=after_db_c), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=replace(before, avibe_tree=control_db_b),
+        )
+    assert db_exc.value.reason == "avibe_entries_modified"
+    assert db_exc.value.details["diff_classification"]["unexplained_modified"] == ["state/vibe.sqlite"]
+
+    # Positive: if state/vibe.sqlite changed A -> B in control and stayed B during Desktop, it is control-explained.
+    after_db_b = dict(after_tree)
+    after_db_b["state/vibe.sqlite"] = replace(before_tree["state/vibe.sqlite"], sha256="1" * 64)
+    ok_db_b = attach.assert_attach_invariants(
+        before, replace(after, avibe_tree=after_db_b), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+        control_after=replace(before, avibe_tree=control_db_b),
+    )
+    assert ok_db_b["diff_classification"]["unexplained_modified"] == []
+
+
 def test_run_control_probes_fetches_root_first_page_and_fails_if_not_html(monkeypatch):
     fetched: list[str] = []
 
