@@ -60,7 +60,7 @@ const C = { width: 880, height: 600, status: 'proposed' as const };
 const S = { width: 1440, height: 1140, status: 'proposed' as const, route: '/settings/general', fixtures: settingsFixtures() };
 
 const designFrames: FrameSpec[] = frames([
-  { ...W, name: 'ask', title: '接管 · 第一次打开：工作台已经连上（窗口模式），问一次。两段正文，一行小字说明「暂不切换」，两个按钮', render: dialog('ask') },
+  { ...W, name: 'ask', title: '接管 · 第一次打开：工作台已经连上（窗口模式），问一次。两段正文，一行小字说明「暂不切换」，两个按钮；没有 ×，只有这两个出口', render: dialog('ask') },
   { ...W, name: 'ask-checking', title: '接管 · 按下「切换到桌面端管理」：还没动任何东西，正在检查。按钮自己转圈，两个都不可按，弹窗不可关，什么都不挪动', render: dialog('checking') },
   { ...W, name: 'ask-refused', title: '接管 · 检查后不能切换（数据版本更高）：没有改动任何内容，一句话，一个「关闭」', render: dialog('refused') },
   { ...C, name: 'running-stopping', title: '接管 · 进行中 · 壳自己的卡片：正在停止命令行版 Avibe（工作台此时没有服务，画不了）', render: card('stopping') },
@@ -70,7 +70,7 @@ const designFrames: FrameSpec[] = frames([
   { ...W, name: 'finished', title: '接管 · 完成：壳自己打开工作台（现在由内置的 Avibe 提供），一条提示，不用再点什么', render: over(<TakeoverFinishedToast />) },
   { ...W, name: 'failed-restored', title: '接管 · 没能完成、已恢复：工作台回来了（还是命令行版），一句话，一个「关闭」；以后从设置再试', render: dialog('failed') },
   { ...C, name: 'unrecovered', title: '接管 · 没能完成、也没能恢复（少见）：壳的卡片，先说要做什么，再说发生了什么；「重试」', render: card('unrecovered') },
-  { ...C, name: 'recovering', title: '启动 · 上次切换没做完：壳先检查并恢复，可能两三分钟，说实话，不用泛泛的「正在准备」', render: card('recovering') },
+  { ...C, name: 'recovering', title: '启动 · 上次切换没做完：壳先恢复，说的是这件事，不用泛泛的「正在准备」；不写时长（通常几秒，最坏几分钟，都保证不了）', render: card('recovering') },
   { ...W, name: 'declined', title: '接管 · 暂不切换之后：就是工作台，窗口模式，不再问，哪里都不留提示', render: over() },
   { ...S, name: 'settings-offer', title: '设置 › 常规 · 连着命令行版 Avibe：这一行是以后再切换的入口，按下打开同一个弹窗', render: settings('offer') },
   { ...S, name: 'settings-refused', title: '设置 › 常规 · 现在不能切换（桌面应用比命令行版旧）：按钮不可按，旁边一句为什么', render: settings('refused') },

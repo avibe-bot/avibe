@@ -46,7 +46,9 @@ export function TakeoverDialog({ state }: { state: TakeoverDialogState }) {
 
   return (
     <Dialog open onOpenChange={noop}>
-      <DialogContent className={checking ? 'max-w-lg [&>button:last-child]:hidden' : 'max-w-lg'} closeLabel={copy.close} keepOnOutsideClick>
+      {/* Two ways out, each with its name: no close mark, and Escape or a click outside does nothing.
+          A mark would be a third answer whose meaning the person has to guess (not now, or ask again?). */}
+      <DialogContent className="max-w-lg [&>button:last-child]:hidden" closeLabel={copy.close} keepOnOutsideClick onEscapeKeyDown={(event) => event.preventDefault()}>
         <DialogHeader>
           <DialogTitle>{copy.title}</DialogTitle>
         </DialogHeader>

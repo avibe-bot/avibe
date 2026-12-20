@@ -33,7 +33,8 @@ function viewOf(state: TakeoverCardState, copy: TakeoverCopy): BootstrapCardView
     showActions: false,
     documentTitle: 'Avibe',
   });
-  if (state === 'recovering') return running(copy.offered.recovering, copy.offered.recoveringHint);
+  // No duration: the usual case is seconds and the worst is minutes, so neither can be promised.
+  if (state === 'recovering') return running(copy.offered.recovering, copy.offered.keepOpen);
   if (state === 'unrecovered') {
     const [before, command, after] = copy.offered.unrecoveredDo;
     return {

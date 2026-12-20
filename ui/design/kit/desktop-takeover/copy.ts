@@ -17,7 +17,6 @@ export interface TakeoverCopy {
     keepOpen: string;
     finished: string;
     recovering: string;
-    recoveringHint: string;
     unrecoveredDo: [string, string, string];
     /** Chinese gives each sentence its own row; English is one string and wraps at its spaces. */
     unrecoveredWhy: string[];
@@ -50,7 +49,6 @@ export const takeoverZh: TakeoverCopy = {
     keepOpen: '请先不要关闭 Avibe。',
     finished: '已切换到桌面端管理',
     recovering: '上次切换没有完成，正在恢复…',
-    recoveringHint: '可能需要两三分钟，请先不要关闭 Avibe。',
     unrecoveredDo: ['在终端里运行 ', 'vibe start', '，然后点「重试」。'],
     unrecoveredWhy: ['上次切换没有完成，也没能自动恢复。', '数据和会话都还在。'],
     managed: '已启用',
@@ -87,7 +85,6 @@ export const takeoverEn: TakeoverCopy = {
     keepOpen: 'Please keep Avibe open.',
     finished: 'Avibe Desktop now manages Avibe',
     recovering: 'The last switch did not finish. Restoring…',
-    recoveringHint: 'This can take two or three minutes. Please keep Avibe open.',
     unrecoveredDo: ['Run ', 'vibe start', ' in a terminal, then press Try again.'],
     unrecoveredWhy: ['The last switch did not finish and could not be undone by itself. Your data and Sessions are still here.'],
     managed: 'On',
