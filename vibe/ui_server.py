@@ -14328,7 +14328,6 @@ def _publish_visible_input_message(
     activity_event: str = "user_message",
 ) -> dict[str, Any]:
     """Publish one already-visible input row through the shared fan-out."""
-    from storage import messages_service
     from vibe.sse_broker import broker
 
     broker.publish("message.new", row)
@@ -14336,14 +14335,24 @@ def _publish_visible_input_message(
         "session.activity",
         {"session_id": session_id, "scope_id": scope_id, "event": activity_event},
     )
+    _publish_inbox_session_update(session_id)
+    return row
+
+
+def _publish_inbox_session_update(session_id: str, *, activity_fallback: bool = False) -> None:
+    from storage import messages_service
+    from vibe.sse_broker import broker
+
     try:
         with _projects_engine().connect() as conn:
             inbox_row = messages_service.get_inbox_session(conn, session_id, platform="avibe")
         if inbox_row is not None:
             broker.publish("inbox.session.updated", inbox_row)
+        elif activity_fallback:
+            # Background Sessions can have open asks but no Inbox card.
+            broker.publish("session.activity", {"session_id": session_id, "scope_id": None, "event": "updated"})
     except Exception:
-        logger.debug("inbox.session.updated publish (user message) failed", exc_info=True)
-    return row
+        logger.debug("inbox.session.updated publish failed", exc_info=True)
 
 
 def _require_workbench_send_target(conn, session, user_context):
@@ -16146,7 +16155,10 @@ async def _change_envelope(starlette_request, message_id, *, reopen):
                     ensure_agent_selection_access(conn, agent_id=session['agent_backend'], user_context=user_context)
 
             with _projects_engine().begin() as conn:
-                return change(conn, context, message_id, reopen=reopen, check_target=check_target)
+                result, changed_sid = change(conn, context, message_id, reopen=reopen, check_target=check_target)
+            if changed_sid:
+                _publish_inbox_session_update(changed_sid, activity_fallback=True)
+            return result
 
         try:
             result = await asyncio.to_thread(apply)

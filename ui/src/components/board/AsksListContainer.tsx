@@ -9,7 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useBots } from '@/context/BotsContext';
 import {
-  createBoardReplyLocationState,
+  buildAskOpenNavigation,
   scopeAsksResult,
   useAsks,
   useWhiteboardEnabled,
@@ -22,7 +22,7 @@ import { useIsMobile } from '@/lib/useIsMobile';
 import { AsksList, type AsksListBot } from './AsksList';
 
 export interface AsksListContainerProps {
-  /** Scope to one Bot's open asks; omit for all Bots. */
+  /** Scope to one Bot's open asks, `null` for 其他会话 (no Bot's lane), or omit (`undefined`) for all asks. */
   botHandle?: string | null;
   /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
@@ -32,6 +32,8 @@ export interface AsksListContainerProps {
   asksState?: UseAsksResult;
   /** Called right before navigating to a row's chat message (e.g. to close the popover/sheet). */
   onAfterOpen?: () => void;
+  /** Called right before route navigation so an open board can mark history-restore closes. */
+  onBeforeNavigate?: () => void;
   /** Replace the current history entry when opening an ask (used while an open board owns an extra Inbox entry). */
   replaceNavigation?: boolean;
   className?: string;
@@ -41,6 +43,7 @@ function useResolvedBot(botHandle: string | null | undefined): {
   bot: AsksListBot | null;
   botNameFor: (handle: string | null) => string | null;
 } {
+  const { t } = useTranslation();
   const { botForHandle, displayName } = useBots();
 
   const botNameFor = React.useCallback(
@@ -53,7 +56,10 @@ function useResolvedBot(botHandle: string | null | undefined): {
   );
 
   const bot = React.useMemo<AsksListBot | null>(() => {
-    if (!botHandle) return null;
+    if (botHandle === undefined) return null;
+    if (botHandle === null) {
+      return { handle: null, name: t('live.asks.others'), avatar: null };
+    }
     const found = botForHandle(botHandle);
     if (!found) return { handle: botHandle, name: botHandle, avatar: null };
     return {
@@ -61,17 +67,18 @@ function useResolvedBot(botHandle: string | null | undefined): {
       name: displayName(found),
       avatar: found.avatar,
     };
-  }, [botForHandle, botHandle, displayName]);
+  }, [botForHandle, botHandle, displayName, t]);
 
   return { bot, botNameFor };
 }
 
 export function AsksListContainer({
-  botHandle = null,
+  botHandle,
   enabled,
   phone: phoneOverride,
   asksState,
   onAfterOpen,
+  onBeforeNavigate,
   replaceNavigation = false,
   className,
 }: AsksListContainerProps) {
@@ -89,16 +96,12 @@ export function AsksListContainer({
 
   const handleOpen = React.useCallback(
     (row: EnvelopeRow) => {
-      const target = asks.openRow(row);
-      const state = createBoardReplyLocationState(row);
+      const nav = buildAskOpenNavigation(row, asks.openRow, { replace: replaceNavigation });
       onAfterOpen?.();
-      const navOptions =
-        replaceNavigation || state
-          ? { ...(replaceNavigation ? { replace: true } : {}), ...(state ? { state } : {}) }
-          : undefined;
-      navigate(target, navOptions);
+      onBeforeNavigate?.();
+      navigate(nav.to, nav.options);
     },
-    [asks, navigate, onAfterOpen, replaceNavigation],
+    [asks, navigate, onAfterOpen, onBeforeNavigate, replaceNavigation],
   );
 
   if (!active || !asks.enabled) return null;
@@ -142,6 +145,8 @@ export interface AsksListPopoverProps {
   sideOffset?: number;
   /** Optional focus-restoration hook when the popover/sheet closes. */
   onCloseAutoFocus?: (event: Event) => void;
+  /** Called right before route navigation so an open board can mark history-restore closes. */
+  onBeforeNavigate?: () => void;
   /** Replace the current history entry when opening an ask row. */
   replaceNavigation?: boolean;
   className?: string;
@@ -157,13 +162,14 @@ export function AsksListPopover({
   open,
   onOpenChange,
   trigger,
-  botHandle = null,
+  botHandle,
   enabled,
   phone: phoneOverride,
   asksState,
   align = 'end',
   sideOffset = 6,
   onCloseAutoFocus,
+  onBeforeNavigate,
   replaceNavigation = false,
   className,
 }: AsksListPopoverProps) {
@@ -207,6 +213,7 @@ export function AsksListPopover({
       phone={isMobile}
       asksState={asks}
       onAfterOpen={closeSheet}
+      onBeforeNavigate={onBeforeNavigate}
       replaceNavigation={replaceNavigation}
     />
   );
@@ -263,7 +270,7 @@ export function AsksListPopover({
 }
 
 export interface AsksListMountProps {
-  /** Scope to one Bot's asks; omit for all Bots. */
+  /** Scope to one Bot's asks, `null` for 其他会话, or omit (`undefined`) for all asks. */
   botHandle?: string | null;
   /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
@@ -273,11 +280,11 @@ export interface AsksListMountProps {
 }
 
 /**
- * Page-level mount for the 找你 list (one Bot via `botHandle`, or all Bots).
+ * Page-level mount for the 找你 list (one Bot via `botHandle`, `null` for 其他会话, or all asks).
  * Renders nothing when `enabled` is false.
  */
 export function AsksListMount({
-  botHandle = null,
+  botHandle,
   enabled,
   surface = 'popover',
   className,

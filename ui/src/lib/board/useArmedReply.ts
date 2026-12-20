@@ -3,7 +3,7 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { useApi } from '@/context/ApiContext';
 
-import { envelopesApi } from './envelopesApi';
+import { envelopesApi, subscribeLocalEnvelopeMutation } from './envelopesApi';
 import {
   BoundReplyOperationTracker,
   readBoardReplyLocationState,
@@ -315,13 +315,22 @@ export function useArmedReply({
         scheduleVerify();
       }
     };
-    return connectWorkbenchEvents({
+    const unsubscribeEvents = connectWorkbenchEvents({
       onConnected: recheck,
       onInboxSessionUpdated: recheck,
       onTurnEnd: recheckIfSession,
       onSessionActivity: recheckIfSession,
       onAuthorizationChanged: recheck,
     });
+    const unsubscribeLocalEnvelope = subscribeLocalEnvelopeMutation((event) => {
+      if (armedReplyRef.current?.messageId === event.messageId) {
+        scheduleVerify();
+      }
+    });
+    return () => {
+      unsubscribeEvents();
+      unsubscribeLocalEnvelope();
+    };
   }, [armedKey, connectWorkbenchEvents, scheduleVerify, sessionId, verifyArmedAsk]);
 
   const beginBoundSend = useCallback((

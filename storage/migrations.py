@@ -238,6 +238,7 @@ HEAD_TABLES = (
         "browser_account_links",
         "browser_handover_grants",
         "browser_handover_successors",
+        "mail_letters",
         "session_status",
         "session_envelopes",
     }

@@ -17,6 +17,11 @@ export interface BoardReplyLocationState {
   [BOARD_REPLY_STATE_KEY]: ArmedReplyAsk;
 }
 
+export interface AskOpenNavigation {
+  to: string;
+  options?: { replace?: boolean; state?: BoardReplyLocationState };
+}
+
 export const SESSION_DRAFT_REPLY_STORAGE_PREFIX = 'avibe.session-draft-reply.v1.';
 
 type ReplyStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>
@@ -105,6 +110,31 @@ export function createBoardReplyLocationState(
   const armed = toArmedReplyAsk(row);
   if (!armed) return undefined;
   return { [BOARD_REPLY_STATE_KEY]: armed };
+}
+
+/**
+ * Single helper for opening any 找你 ask row (closed Glance summary line, desktop popover,
+ * or phone bottom sheet): runs `openRow` (silently dismissing `expects === 'read'` rows and
+ * returning `/chat/<sid>?msg=<mid>`) and attaches `boardReply` router state when eligible.
+ */
+export function buildAskOpenNavigation(
+  row: EnvelopeRow,
+  openRow: (row: EnvelopeRow) => string,
+  opts?: { replace?: boolean },
+): AskOpenNavigation {
+  const to = openRow(row);
+  const state = createBoardReplyLocationState(row);
+  const replace = opts?.replace === true;
+  if (!replace && !state) {
+    return { to };
+  }
+  return {
+    to,
+    options: {
+      ...(replace ? { replace: true } : {}),
+      ...(state ? { state } : {}),
+    },
+  };
 }
 
 /**
