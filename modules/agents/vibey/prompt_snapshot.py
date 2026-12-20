@@ -527,6 +527,7 @@ class SnapshotStore:
         SnapshotStore._write_bytes(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
 
     @staticmethod
+    @track_read_op("prompt_save")
     def _write_bytes(path: Path, data: bytes) -> None:
         write_atomic(path, data)
 

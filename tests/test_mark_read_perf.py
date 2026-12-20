@@ -500,34 +500,15 @@ def test_has_unread_for_mark_read_parity_and_query_plan(tmp_path: Path) -> None:
             )
             assert messages_service.has_unread_for_mark_read(conn, "ses_cutoff") is False
 
-        # Verify UPDATE EXPLAIN QUERY PLAN uses ix_messages_mark_read cleanly.
-        with engine.connect() as conn:
-            ov = messages_service.transcript_order_value()
-            from sqlalchemy import and_, or_, update
-            from storage.models import messages
-
-            stmt = (
-                update(messages)
-                .where(
-                    messages.c.session_id == "ses_cutoff",
-                    messages.c.author == "agent",
-                    messages.c.read_at.is_(None),
-                    ov <= now_t2,
-                    or_(ov < now_t2, and_(ov == now_t2, messages.c.id <= "m_c_2")),
-                )
-                .values(read_at=now_t3, updated_at=now_t3)
-            )
-            compiled = stmt.compile(dialect=engine.dialect)
-            params = tuple(compiled.params[k] for k in compiled.positiontup)
-            update_plan = [
-                str(r[3])
-                for r in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {compiled}", params).all()
-            ]
-            assert any(
-                "SEARCH messages USING INDEX ix_messages_mark_read" in step
-                and "<expr><" in step
-                for step in update_plan
-            ), update_plan
+        # Exercise the real UPDATE rather than a reconstruction with different binds.
+        _, plans = _capture_sql_and_plans(
+            engine, lambda c: messages_service.mark_session_read(c, "ses_cutoff", until_message_id="m_c_2")
+        )
+        update_plan, = [steps for sql, _, steps in plans if sql.startswith("UPDATE messages")]
+        assert any(
+            "SEARCH messages USING INDEX ix_messages_mark_read" in step and "<expr><" in step
+            for step in update_plan
+        ), update_plan
     finally:
         engine.dispose()
 

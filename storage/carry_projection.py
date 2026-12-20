@@ -132,7 +132,7 @@ class CarryProjection:
 # Seek only failed Turns, then their deliveries and exact child PKs. Successful
 # history adds no rows to this read. A predecessor's
 # id is immediate; original_id in the event refers instead to the root of a chain.
-_CARRY_EDGES = text("""
+_CARRY_SQL = """
     SELECT d.id, d.message_id, m.context_seq, json_extract(e.value,'$.at') AS created
     FROM session_turns AS t INDEXED BY ix_session_turns_session_outcome
     CROSS JOIN message_deliveries AS d INDEXED BY ix_message_deliveries_turn ON d.turn_id=t.id AND d.session_id=t.session_id
@@ -144,7 +144,11 @@ _CARRY_EDGES = text("""
     AND json_extract(e.value,'$.kind')='turn_carry'
     AND json_extract(e.value,'$.reason') IN ('failed','failed_user')
     AND json_extract(e.value,'$.source_turn_id')=d.turn_id
-""")
+"""
+_CARRY_EDGES = text(_CARRY_SQL)
+# The message join precedes json_each. A fork mask, unlike a projection,
+# freezes all edges at its upper bound, even before the current boundary.
+_PROJECTED_EDGES = text(_CARRY_SQL + " AND m.context_seq > :floor")
 
 
 def fork_mask(conn: Connection, member: str, bound: int) -> list[str]:
@@ -173,8 +177,9 @@ def read_projection(conn: Connection, chain) -> CarryProjection:
         child = member
         removed: dict[str, list[str]] = {}
         seqs = {}
-        for delivery, mid, seq, created in conn.execute(_CARRY_EDGES, {"member": member, "bound": bound}):
-            if seq <= projection.floor or (frozen is not None and delivery not in frozen):
+        params = {"member": member, "bound": bound, "floor": projection.floor}
+        for delivery, mid, seq, created in conn.execute(_PROJECTED_EDGES, params):
+            if frozen is not None and delivery not in frozen:
                 continue
             if cutoff and created and _epoch(created) > _epoch(cutoff):
                 continue

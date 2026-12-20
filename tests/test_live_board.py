@@ -207,7 +207,7 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
 @pytest.mark.no_sqlite_template
 def test_turn_end_index_round_trip_preserves_old_turns(tmp_path):
     path = tmp_path / 'turns.sqlite'
-    parent, revision = '20261220_0128', '20261220_0129'
+    parent, revision = '20261220_0129', '20261220_0130'
     migrations.run_migrations(path, revision=parent)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,created_at,updated_at,"

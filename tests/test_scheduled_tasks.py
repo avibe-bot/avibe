@@ -2036,8 +2036,8 @@ def test_task_reload_and_scheduler_snapshot_share_one_mirror_lock(
             return self.probes == 1
 
         @staticmethod
-        def list_scheduled_tasks(*, include_retired=True, resident_rows=None):
-            assert not include_retired and resident_rows == []
+        def list_scheduled_tasks(*, include_retired=True, enrich=True, resident_rows=None):
+            assert not include_retired and not enrich and resident_rows == []
             load_started.set()
             assert release_load.wait(timeout=1)
             return [disabled.to_dict()]

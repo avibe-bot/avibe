@@ -111,6 +111,59 @@ def test_reload_only_creates_an_independent_span_outside_its_owner(monkeypatch, 
     assert not any(part["overlap_multi"].values())
 
 
+@pytest.mark.asyncio
+async def test_suspended_reconcile_overlaps_unrelated_same_thread_worker(monkeypatch):
+    # A different thread wouldn't see the suspended coroutine's thread-local owner.
+    monkeypatch.setattr(reads, "_reader", iter((i, 5 * i) for i in range(100)).__next__)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reconcile():
+        with reads.track_read_op("watch_reconcile"):
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(reconcile())
+    await entered.wait()
+    try:
+        with reads.track_read_op("job_output"):
+            part = _conserved()
+            assert part["active"] == {"watch_reconcile": 1, "job_output": 1}
+            assert part["overlap_multi"] == {"read_bytes": 1, "write_bytes": 5}
+            assert "job_output" not in part["single"]
+    finally:
+        release.set()
+        await task
+    assert not _conserved()["active"]
+
+
+@pytest.mark.asyncio
+async def test_interleaved_reconciles_leave_no_thread_owner(monkeypatch):
+    # FIFO exits expose stale owner restoration that normal nested spans cannot.
+    monkeypatch.setattr(reads, "_reader", iter((i, 7 * i) for i in range(100)).__next__)
+    ready = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+
+    async def reconcile(i):
+        with reads.track_read_op("watch_reconcile"):
+            ready[i].set()
+            await release[i].wait()
+
+    tasks = []
+    for i in range(2):
+        tasks.append(asyncio.create_task(reconcile(i)))
+        await ready[i].wait()
+    both = _conserved()
+    for i, task in enumerate(tasks):
+        release[i].set()
+        await task
+    assert both["active"] == {"watch_reconcile": 2}
+    assert getattr(reads._worker, "op", None) is None
+    with reads.track_read_op("db_commit"):
+        assert _conserved()["active"] == {"db_commit": 1}
+    assert not _conserved()["active"]
+    assert reads.read_stats_snapshot()["active_count"] == 0
+
+
 def test_partitions_at_inflight_and_thread_boundaries(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -142,6 +195,73 @@ def test_partitions_at_inflight_and_thread_boundaries(monkeypatch):
     assert not end["active"] and end["outside"] == {"read_bytes": 2, "write_bytes": 6}
     assert end["overlap_multi"] == {"read_bytes": 2, "write_bytes": 6}
     assert same["active"] == {"watch_cycle": 2}  # snapshots are detached
+
+
+def test_v4_sync_children_replace_only_their_parent(monkeypatch):
+    monkeypatch.setattr(reads, "_reader", iter((i, 17 * i) for i in range(1000)).__next__)
+    with reads.track_read_op("watch_cycle"):
+        for child in sorted(reads._WORKERS):
+            with reads.track_read_op(child):
+                assert _conserved()["active"] == {child: 1}
+                with reads.track_read_op("db_commit"):
+                    assert _conserved()["active"] == {"db_commit": 1}
+            assert _conserved()["active"] == {"watch_cycle": 1}
+    with reads.track_read_op("transcript_mutate"), reads.track_read_op("transcript_tool_settle"):
+        assert _conserved()["active"] == {"transcript_tool_settle": 1}
+    assert not _conserved()["active"]
+    reads.count_logical("private", secret=1)
+    reads.count_logical("hub_state_io", secret=1, flushes=-1, read_bytes=True)
+    snapshot = reads.read_stats_snapshot()
+    assert "private" not in snapshot["logical"] and "secret" not in snapshot["logical"]["hub_state_io"]
+    assert not any(snapshot["logical"]["hub_state_io"].values())
+
+
+def test_artifact_and_hub_counters_measure_real_io(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from core.agent_core.ai.request_artifacts import RequestArtifactStore, _release
+    from core.handlers.model_hub.events import BoundedEventLog
+
+    store = RequestArtifactStore(tmp_path / "evidence")
+    key = store.begin({}, b"evidence")
+    _release(key)
+    store.succeed(key)
+    key = store.begin({"created_at": datetime.now(timezone.utc).isoformat()}, b"error")
+    _release(key)
+    store.fail(key, {"state": "failed"}, None)
+    store.prune()
+    assert store.path(key).exists()
+    log = BoundedEventLog(tmp_path / "events.json")
+    log.append(SimpleNamespace(to_payload=lambda: {"message": "hello"}))
+    log.list()
+    logical = reads.read_stats_snapshot()["logical"]
+    artifact = logical["request_artifact_io"]
+    assert (artifact["begins"], artifact["removed"], artifact["retained"]) == (2, 1, 1)
+    assert artifact["written_bytes"] > 13
+    size = log.path.stat().st_size
+    assert logical["hub_state_io"] == dict(written_bytes=size, read_bytes=size, flushes=1, event_appends=1)
+    _conserved()
+
+
+def test_commit_stats_only_on_large_deltas(monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+    from storage.definition_invalidation import DefinitionWriter
+
+    mib = 1024 * 1024
+    samples = iter((0, n) for n in [0, 1, 1, mib+1, mib+1, 2*mib+1, 2*mib+1])
+    monkeypatch.setattr(reads, "_reader", samples.__next__)
+    times = []
+    conn = sqlite3.connect(":memory:", factory=DefinitionWriter)
+    conn.definition_path = SimpleNamespace(stat=lambda: times.append(1) or SimpleNamespace(st_mtime_ns=len(times)))
+    try:
+        for expected in range(3):
+            conn.execute("BEGIN")
+            conn.commit()
+            assert len(times) == expected
+        assert reads.read_stats_snapshot()["logical"]["db_commit"] == dict(commits=3, main_db_mtime_changes=1)
+    finally:
+        conn.close()
 
 
 def test_logical_file_bytes_and_checkpoint_counts(tmp_path):

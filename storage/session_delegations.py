@@ -9,7 +9,10 @@ import json
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import and_, case, exists, func, literal_column, or_, select, text, update
+from sqlalchemy import bindparam, case, exists, func, literal_column, or_, select, text, update
+
+from core.read_attribution import track_read_op
+from storage.db import try_read_index
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
@@ -18,7 +21,6 @@ from storage.models import (
     agent_runs,
     agent_sessions,
     message_deliveries,
-    messages,
     session_delegations,
     session_turns,
 )
@@ -299,29 +301,30 @@ def dispatched_turn_query(run_id: str):
     )
 
 
-def _person_input_query(turn_id: str):
+_TURN_INDEX = "ix_message_deliveries_turn"
+
+
+def _person_input_query(turn_id: str, *, pinned: bool = True):
     # Show deliberately displays the human action as a Harness message, but keeps
     # its specific sender name at admission, separate from the text it delivers.
     from core.show_session_events import SHOW_TRIGGER_KIND
 
-    return (
-        select(messages.c.id)
-        .select_from(message_deliveries.join(messages, messages.c.id == message_deliveries.c.message_id))
-        .where(
-            message_deliveries.c.turn_id == turn_id,
-            message_deliveries.c.state == "accepted",
-            or_(
-                messages.c.author == "user",
-                and_(messages.c.author == "harness", messages.c.author_name.in_(tuple(SHOW_TRIGGER_KIND.values()))),
-            ),
-        )
-        .limit(1)
-    )
+    # A state-only SEARCH walks every accepted Delivery on negative checks.
+    hint = f" INDEXED BY {_TURN_INDEX}" if pinned else ""
+    return text(
+        f"SELECT messages.id FROM message_deliveries{hint} "
+        "CROSS JOIN messages ON messages.id = message_deliveries.message_id "
+        "WHERE message_deliveries.turn_id = :turn_id AND message_deliveries.state = 'accepted' "
+        "AND (messages.author = 'user' OR (messages.author = 'harness' AND messages.author_name IN :names)) LIMIT 1"
+    ).bindparams(turn_id=turn_id).bindparams(bindparam("names", tuple(SHOW_TRIGGER_KIND.values()), expanding=True))
 
 
+@track_read_op("person_input")
 def turn_took_person_input(conn: Connection, turn_id: str) -> bool:
     """Whether this Turn accepted input from a person, at start or in a later steer."""
-    return conn.execute(_person_input_query(turn_id)).first() is not None
+    with try_read_index(_TURN_INDEX):
+        return conn.execute(_person_input_query(turn_id)).first() is not None
+    return conn.execute(_person_input_query(turn_id, pinned=False)).first() is not None
 
 
 def dispatched_turn_reply(conn: Connection, run_id: str) -> str:

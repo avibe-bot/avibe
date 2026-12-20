@@ -191,8 +191,8 @@ States, each drawn on a desktop and a phone:
 | A normal day | One Bot has three (one of them stopped): two lines and 「还有 1 件」. The other has one with no hurry, a line without a mark, and 「1 条看一眼」 |
 | Nothing wants a reply | The head says 「没有事找你」. No line and no numeral is on the sheet; each Bot keeps its sentence and its dots |
 
-With no Sessions today the summary is absent and the Inbox is as it ships
-(proposed; not drawn).
+The summary is there when any Session is active today or any ask is listed. With
+neither, it is absent and the Inbox is as it ships (proposed; not drawn).
 
 Placement: the first thing under the Inbox page head; on a phone, which shows no
 page head, the first thing on the page, above the search field. It replaces the
@@ -231,6 +231,17 @@ The board shows work, not asks.
   ask marked as stopping it and is in another column, its card stays in that
   column and carries the warm dot and 「找你」 (not drawn).
 - Selected card: mint outline. Nothing else changes.
+- **「还有 N」 is a control.** It unfolds that column of that lane in place; at
+  the end of the unfolded column the same line reads 「收起」 and folds it back.
+  Same type and place as the plain line (muted; ink on hover), so the still
+  does not change. Nothing on the board is out of reach.
+- **A Bot with no Sessions today** is its lane head alone (face, name,
+  sentence, 「N 件找你」): no empty grid. A board with no Sessions at all is
+  four grey zeros over such heads, with no sentence added.
+- **A narrow board.** Below 880 px of the board's own width (four columns of at
+  least 200 px, their gaps and the lane's padding) the board takes the phone's
+  form (section 4.3), whatever the window's width: the sidebar and a side panel
+  count. It is never laid out two by two: that would cut every lane in half.
 
 ### 4.3 Board on a phone: `BoardPhone`, `Strip` (`kit/board/board.tsx`)
 
@@ -245,6 +256,17 @@ The board shows work, not asks.
   otherwise 推进中, and so on), so the first screen is never an empty column.
 - An empty column says 「这一列现在没有会话」 when it is the one in front; as the
   edge of the next column it stays blank.
+- A column is never wider than 448 px. On a phone that changes nothing; on a
+  narrow desktop board it shows one column and most of the next, not one very
+  wide card.
+- A Bot that has asks but no card in the column in front still gets its compact
+  head at the end of that column, so its 「N 件找你」 can be reached. A Bot with
+  neither is left out of the column.
+- **Many Bots.** Up to four Bots the strip has one row of dots per Bot in each
+  cell, as drawn. With five or more a cell is one field of dots in Bot order,
+  wrapping to at most three rows; the count above it stays the truth. The rows
+  were never labelled, so nothing readable is lost, and the strip stays near
+  110 px.
 - Swiping between columns is the baseline in section 8 and must not change.
 
 ### 4.4 Session panel: `SessionPanel` (`kit/board/panel.tsx`)
@@ -497,6 +519,9 @@ see that it is.
   cleared, one of its buttons was tapped).
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
+- A reply may carry files. The sign is then the first piece of the row of staged
+  files, as tall as they are, and sending sends words and files together, bound
+  to the ask.
 
 ## 5. Copy
 
@@ -618,7 +643,10 @@ drag surface.
   phone a drag up pushes the board closed.
 - The arrow shows where a release would go: it points down, flattens to a bar
   half-way, and bends up past half.
-- There is no other open or close control.
+- There is no other open or close control on the screen. Back (the browser's,
+  Android's, the iOS edge swipe) closes the open board, as a tap on the pill
+  does: opening is the summary growing in place, not a page the reader went to,
+  so Back must not leave the Inbox while the board is open.
 
 ## 7. Opening and closing: the summary grows into the board
 
@@ -764,22 +792,42 @@ feel on his own phone; a build should be checked the same way.
 
 ## 10. Tokens
 
-One group in `ui/src/index.css`, light values only:
+One group in `ui/src/index.css`, with a value for each theme:
 
 | Token | Use |
 | --- | --- |
-| `--color-warm` | The dot of an ask whose author has stopped for it, and of the Session that wrote it |
+| `--color-warm` | The dot of an ask whose author has stopped for it, and of the Session that wrote it. The same in both themes |
+| `--color-live-raised` | The face of what is raised on the board: a full card (at 90%) and the picked cell of the phone's strip. White in light; in dark `#1a1b28`, one step lighter than the lane under it |
 | `--spacing-live-column`, `--spacing-live-peek` | A phone column's width and the edge of the next |
 | `--shadow-live-sheet`, `-strip`, `-foot` | The summary: the whole sheet, a strip's hairline, the handle's edge |
 | `--shadow-live-lane`, `-float`, `-cell` | A lane, a floating blurred piece, the strip's raised cell |
 | `--shadow-live-card`, `-card-quiet`, `-card-open` | A full card, a two-line card, the selected card |
 | `--shadow-live-panel` | The side panel |
 
-Everything else uses the existing scales.
+Everything else uses the existing scales. Each shadow has a light and a dark
+value (`--live-*`, set beside the product's elevations).
+
+**Dark** is the same pieces drawn by the product's dark rule, not light
+inverted:
+
+- A piece of glass has a faint white hairline around it and along its top,
+  where light has a white highlight and a blue-grey shadow.
+- Black shadows sit only under what floats: the column heads, the strip, the
+  handle, the panel, a full card.
+- A full card is lighter than its lane (`live-raised`); a quiet card is
+  see-through with a fainter ring. So a Session that has stopped for the reader
+  is still the solid card among the quiet ones.
+- The mint refraction along a bottom edge is at about half its light strength:
+  dark mint is the brighter colour.
+- Marks, text and the shipped shells (popover, sheet, dialog) are the product's
+  own in each theme.
+
+Nothing in the components branches on the theme: the difference is in the
+tokens.
 
 ## 11. Frames
 
-74 frames in nine files. `approved` is what the owner himself was shown in its
+75 frames in nine files. `approved` is what the owner himself was shown in its
 present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
@@ -790,7 +838,7 @@ present form.
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
 | `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `board-desktop`, `board-phone`, `list-desktop-en`, `list-phone-en` |
-| `board/reply` | | `desktop`, `desktop-typed`, `desktop-long`, `phone`, `phone-long`, `desktop-en`, `list-after` |
+| `board/reply` | | `desktop`, `desktop-typed`, `desktop-files`, `desktop-long`, `phone`, `phone-long`, `desktop-en`, `list-after` |
 | `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
@@ -832,12 +880,14 @@ The data in them is an invented team on the shell's demo Bots, in the
 proportions of a real busy day: 36 Sessions (1 · 5 · 17 · 13) and 19 asks (15
 want a reply, nine and six; three are only worth a look; one is replied to).
 
+Every frame is drawn in both themes. The marks are the owner's word on the
+light drawing; he has not seen any of them in dark.
+
 The frames are stills. The moving parts (the expansion, the swipe) were approved
 on a prototype outside the repository; sections 7 and 8 are their specification.
 
 ## 12. Not designed yet
 
-- Dark theme: the `live` tokens and the frames are light only.
 - English: names and wording are a working translation; 现场 has no English name.
 - A day with no Sessions at all, and loading and error states of the summary
   and of the list.
@@ -848,4 +898,7 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.
+- States ruled in words and not drawn: the unfolded quiet column and its
+  「收起」; a lane that is its head alone; the board in the phone's form on a
+  narrow desktop; the strip with five or more Bots (sections 4.2, 4.3).
 - What the board shows a Member of someone else's workspace.

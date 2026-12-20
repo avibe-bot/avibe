@@ -427,11 +427,23 @@ def upgrade() -> None:
 
 The finite allowlist is non-unique indexes on plain columns, independent new
 column-only tables, and nullable or non-null literal-server-default columns.
-The only partial indexes allowed are the frozen job Watch shapes on
-`run_definitions`: 0121 streams unreleased jobs in `(created_at, id)` order;
-0123 seeks by job ID, then `(created_at, id)`, including released and removed
-owners. Only 0123 allows an expression key. Every JSON extract is guarded by
-`CASE` and `json_valid` so old writers can still store malformed metadata.
+Partial indexes are limited to frozen shapes. On `run_definitions`, 0121
+streams unreleased job Watches in `(created_at, id)` order; 0123 seeks by job
+ID, then `(created_at, id)`, including released and removed owners. Every JSON
+extract is guarded by `CASE` and `json_valid` so old writers can still store
+malformed metadata.
+
+On `messages`, `20261220_0129` is additive (epoch 4). Phase 1 adds
+`ix_messages_unread_scope_open` and `ix_messages_unread_session_open` for
+unread non-assistant agent messages, and `ix_messages_mark_read_open` for
+all unread agent messages, including assistants. The latter uses the existing
+`coalesce(delivered_at, created_at)` expression. All three retain `author` and
+`read_at` as keys for covering probes. Queries spell out the partial predicates
+without pinning an index: these queries also work on 0127 and 0128, and
+SQLite can still choose the unfiltered paths based on statistics. Keep those
+three unfiltered indexes and `ix_messages_session_created` for 3.2.15 rollback.
+Phase 2 may retire them only once a release containing both 0126 and 0129 is
+the published predecessor and surviving query plans have been verified.
 
 Only literal `drop_index(..., if_exists=True)` calls on these frozen table/index
 pairs are permitted, without a schema or dialect options:

@@ -73,6 +73,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import psutil
 
+from core.read_attribution import count_logical, track_read_op
 from core.private_fs import ensure_private_directory
 
 logger = logging.getLogger(__name__)
@@ -345,6 +346,7 @@ class RequestArtifactStore:
 
     # -- writes ------------------------------------------------------------------------------------------------
 
+    @track_read_op("request_artifact_io")
     def begin(self, meta: dict[str, Any], body: bytes) -> str:
         """Write a pending attempt and return its id; it is active in this process until ``end`` or ``abandon``."""
 
@@ -358,14 +360,17 @@ class RequestArtifactStore:
         os.rename(partial, root / artifact_id)
         with _ACTIVE_LOCK:
             _ACTIVE.add(artifact_id)
+        count_logical("request_artifact_io", begins=1)
         return artifact_id
 
+    @track_read_op("request_artifact_io")
     def succeed(self, artifact_id: str) -> None:
         """A semantically successful attempt is not kept."""
 
         self._remove(self.path(artifact_id))
         self._retain(force=False)
 
+    @track_read_op("request_artifact_io")
     def fail(self, artifact_id: str, outcome: Mapping[str, Any], capture: ResponseCapture | None) -> None:
         """Keep the attempt with its outcome and the response read, then apply retention."""
 
@@ -378,8 +383,10 @@ class RequestArtifactStore:
         if capture is not None:
             meta["response"] = capture.summary()
         _replace_private(directory / META_FILE, _encode(meta))
+        count_logical("request_artifact_io", retained=1)
         self._retain(force=True)
 
+    @track_read_op("request_artifact_io")
     def close(self, artifact_id: str, *, state: str, kind: str) -> None:
         """An attempt that ended with no response to keep: stopped before it was sent (``cancelled``,
         ``not_sent``), or closed with no known outcome (``unknown``). Every reader, in any process, sees it."""
@@ -390,6 +397,7 @@ class RequestArtifactStore:
         meta["outcome"] = {"kind": kind, "error_kind": None, "http_status": None, "exception_type": None}
         meta["finished_at"] = _now()
         _replace_private(directory / META_FILE, _encode(meta))
+        count_logical("request_artifact_io", retained=1)
         self._retain(force=True)
 
     # -- reads -------------------------------------------------------------------------------------------------
@@ -442,6 +450,7 @@ class RequestArtifactStore:
 
     # -- retention ---------------------------------------------------------------------------------------------
 
+    @track_read_op("request_artifact_io")
     def prune(self) -> None:
         if not self.root.is_dir() or self.root.is_symlink():
             return
@@ -483,6 +492,7 @@ class RequestArtifactStore:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise ArtifactStoreError(f"{directory} is not a private directory")
         shutil.rmtree(directory)
+        count_logical("request_artifact_io", removed=1)
 
     # -- export ------------------------------------------------------------------------------------------------
 
@@ -510,7 +520,7 @@ class RequestArtifactStore:
                 data = _read_private(path)
             except FileNotFoundError:
                 continue
-            _write_private(target / name, data)
+            _write_private(target / name, data, export=True)
         return target
 
 
@@ -540,10 +550,12 @@ _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _BINARY = getattr(os, "O_BINARY", 0)
 
 
-def _write_private(path: Path, data: bytes) -> None:
+def _write_private(path: Path, data: bytes, *, export: bool = False) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC | _BINARY, 0o600)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
+    if not export:
+        count_logical("request_artifact_io", written_bytes=len(data))
 
 
 def _replace_private(path: Path, data: bytes) -> None:

@@ -68,7 +68,7 @@ from storage.models import (
     scopes,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
-from core.read_attribution import track_read_op
+from core.read_attribution import count_logical, track_read_op
 from core.watch_protocol import NO_EVENT_EXIT_CODE
 from storage.session_reclaim import (
     DEFINITION_AGENT_BINDING_REVISION_KEY,
@@ -2038,8 +2038,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
     def resident_changed(self, kind: str, baseline: list[tuple] | None) -> bool:
         if not self.maybe_reload():
             return False
-        # A local publication invalidates the old baseline, even if another
-        # writer then restores exactly the values from the last full load.
+        # Unknown or incomplete publications cannot prove equality.
         if baseline is None:
             return True
         # An unknown writer may have changed just an unindexed field. Compare
@@ -2047,10 +2046,11 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         stmt = self._definitions_query(kind, include_retired=False, columns=(run_definitions,)).order_by(
             run_definitions.c.created_at, run_definitions.c.id
         )
-        op = "watch_store_reload" if kind == "watch" else "task_store_reload"
         try:
-            with track_read_op(op), self.engine.connect() as conn, conn.execute(stmt) as result:
-                return any(result.fetchone() != row for row in baseline) or result.fetchone() is not None
+            with track_read_op("definition_compare"), self.engine.connect() as conn, conn.execute(stmt) as result:
+                changed = any(result.fetchone() != row for row in baseline) or result.fetchone() is not None
+            count_logical("definition_compare", compares=1, matches=int(not changed), mismatches=int(changed))
+            return changed
         except Exception:
             # The probe has advanced. Let load() retry and own HFR-277 repair.
             return True
@@ -2114,6 +2114,15 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 found.update(conn.execute(stmt).scalars().all())
         return found
 
+    def resident_definition(self, row: Any, converter: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
+        item = converter(row)
+        if not self._include_private_metadata:
+            from storage.message_deliveries import public_message_metadata
+
+            meta = item.get("metadata")
+            item["metadata"] = public_message_metadata(meta) if meta else {}
+        return item
+
     def _list_definitions(
         self,
         definition_type: str,
@@ -2143,15 +2152,9 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             if not raw_rows:
                 return []
             if not enrich:
-                rows = [converter(row) for row in raw_rows]
+                rows = [self.resident_definition(row, converter) for row in raw_rows]
                 if include_retired:
                     rows.sort(key=lambda item: (item.get("created_at") or "", item.get("id") or ""))
-                if not self._include_private_metadata:
-                    from storage.message_deliveries import public_message_metadata
-
-                    for row in rows:
-                        meta = row.get("metadata")
-                        row["metadata"] = public_message_metadata(meta) if meta else {}
                 return rows
             in_flight_set = _in_flight_definition_id_set(
                 conn, (row["id"] for row in raw_rows)
@@ -4198,6 +4201,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         _publish_run_rows_updated([row_to_publish])
         return payload
 
+    @track_read_op("run_output_tx")
     def record_run_activity(
         self,
         run_ids: Sequence[str],
@@ -5265,6 +5269,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         )
         return sorted(deferred)
 
+    @track_read_op("run_output_tx")
     def record_turn_run_outputs(
         self,
         run_ids: Sequence[str],

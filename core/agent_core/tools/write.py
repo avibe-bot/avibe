@@ -15,6 +15,7 @@ import stat
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional
 
+from core.read_attribution import track_read_op
 from core.live_database_files import LiveDatabaseRead, require_non_database_file
 from core.agent_core.tools.args import ToolInputError, error_result, str_arg, text_result
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
@@ -196,6 +197,7 @@ def _check_publishable(path: str, target: str, expected: Optional[FileIdentity])
     return st
 
 
+@track_read_op("tool_write_io")
 def write_bytes(path: str, data: bytes, expected: Optional[FileIdentity] = None) -> None:
     """Create or replace ``path`` only once ``data`` is completely on disk (C-7 tools.md section 3).
 

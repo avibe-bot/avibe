@@ -1011,6 +1011,67 @@ def test_batched_dispatch_and_live_state_bound_duplicate_queued_runs_in_sql(db):
     assert all(count <= 1 for count in rows_fetched), list(zip(rows_fetched, captured))
 
 
+def test_snapshot_reuses_owners_and_messages_only_until_return(db, monkeypatch):
+    session(db, "worker")
+    message(db, "worker", "goal", "user", "First", AT)
+    db.exec_driver_sql("UPDATE messages SET delivered_at=created_at WHERE id='goal'")
+    db.exec_driver_sql(
+        "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+        "VALUES ('t','Check','scheduled','worker',1,?,?,'{}')", (AT, AT),
+    )
+    roster = Roster(db, "worker", NOW)
+    queries = []
+    event.listen(db, "before_cursor_execute", lambda c, cu, s, p, *_: queries.append((s, p)))
+    snapshot = roster._snapshot
+
+    def repeat(**kwargs):
+        result = snapshot(**kwargs)
+        # Independent detail batches in one snapshot must not reload a winner.
+        assert roster.detail("worker")["doing"] == result["you"]["doing"]
+        return result
+
+    monkeypatch.setattr(roster, "_snapshot", repeat)
+    first = roster.snapshot(all_rows=True)["you"]
+    assert first["doing"] == "First" and first["waits"] == ['Task "Check"']
+    assert sum("LEFT OUTER JOIN agent_sessions AS owner_s" in s for s, _ in queries) == 1
+    assert sum("FROM messages" in s and "content_json" in s and "goal" in p for s, p in queries) == 1
+    db.exec_driver_sql("UPDATE messages SET content_text='Second' WHERE id='goal'")
+    db.exec_driver_sql("UPDATE run_definitions SET enabled=0 WHERE id='t'")
+    second = roster.snapshot(all_rows=True)["you"]
+    assert second["doing"] == "Second" and not second["waits"]
+
+
+def test_targeted_task_lookup_stops_at_one_owner_window(db):
+    """Per-page caps don't prevent a detail request from walking the whole roster."""
+    from core.services.who import COUNT_WINDOW
+
+    for sid in ("other", "target"):
+        session(db, sid)
+        db.exec_driver_sql(
+            "INSERT INTO run_definitions(id,name,definition_type,session_id,enabled,created_at,updated_at,metadata_json) "
+            "VALUES (?,?,'scheduled',?,1,?,?,'{}')",
+            [(f"{sid}-{i}", f"{sid} {i}", sid, AT, AT) for i in range(COUNT_WINDOW + 250)],
+        )
+    captured = []
+
+    def record(c, cu, sql, params, *_):
+        if "LEFT OUTER JOIN agent_sessions AS owner_s" in sql:
+            captured.append((sql, params))
+
+    roster = Roster(db, None, NOW)
+    event.listen(db, "before_cursor_execute", record)
+    try:
+        detail = roster.snapshot(session_id="target")["session"]
+    finally:
+        event.remove(db, "before_cursor_execute", record)
+    assert detail["waits"][:2] == ['Task "target 0"', 'Task "target 1"']
+    assert detail["waits_detail"]["more_definitions_is_lower_bound"]
+    [(sql, params)] = captured
+    rows = db.exec_driver_sql(sql, params).all()
+    assert len(rows) == COUNT_WINDOW + 1
+    assert {row.owner_sid for row in rows} == {"target"}
+
+
 def test_batched_task_prefetch_preserves_per_owner_sql_limits(db):
     """A heavy task backlog on one owner must stay bounded in SQL without starving sibling owners."""
     from core.services.who import COUNT_WINDOW
@@ -1046,7 +1107,7 @@ def test_batched_task_prefetch_preserves_per_owner_sql_limits(db):
     assert rows["heavy"]["waits_detail"]["more_definitions"] == COUNT_WINDOW - 2
     assert rows["light"]["waits"] == ['Task "Light 0"', 'Task "Light 1"']
     assert rows["light2"]["waits"] == ['Task "Light2 0"']
-    assert captured, "Expected batched scheduled task queries to run"
+    assert len(captured) == 2, "one shared keyset pass for all three owners"
     for sql, params in captured:
         fetched = len(db.exec_driver_sql(sql, params).all())
         assert fetched <= COUNT_WINDOW + 1, (fetched, sql)

@@ -40,6 +40,7 @@ from typing import Any, Callable, Optional
 
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
+from core.read_attribution import track_read_op
 from core.citations import CitationBundle, finalize_citations, materialize_citations
 from core.presentation import PRESENTATION_METADATA_KEY, PresentationDecision, presentation_metadata
 from core.run_settlement import NON_COMPLETING_TURN_SETTLEMENTS
@@ -382,7 +383,7 @@ async def publish_tool_projection(
     def work() -> _MirrorCommit:
         engine = get_cached_sqlite_engine()
         if facts is not None:
-            with engine.begin() as conn:
+            with track_read_op("mirror_tx"), engine.begin() as conn:
                 # Acquire SQLite's write lock before record_display_facts's read-modify-write
                 # so concurrent producer-side append_tool_result_with_display_facts commits
                 # queue on busy_timeout instead of hitting SQLITE_BUSY_SNAPSHOT.
@@ -398,7 +399,7 @@ async def publish_tool_projection(
                 needs_touch = bool(steps) and needs_session_agent_activity_touch(conn, session_id)
             ranked = False
             if needs_touch:
-                with engine.begin() as wconn:
+                with track_read_op("mirror_tx"), engine.begin() as wconn:
                     ranked = workbench_sessions_service.touch_session_agent_activity(wconn, session_id)
         enabled = frozen.platform == "avibe" and not spec.get("suppress_delivery") and _activity_streaming_enabled()
 
@@ -729,7 +730,7 @@ def _persist_agent_message_attempt(
                     needs_touch = omit_trace and needs_session_agent_activity_touch(conn, session_id)
                 if omit_trace:
                     if needs_touch:
-                        with engine.begin() as conn:
+                        with track_read_op("mirror_tx"), engine.begin() as conn:
                             activity_ranked = workbench_sessions_service.touch_session_agent_activity(
                                 conn, session_id
                             )
@@ -745,7 +746,7 @@ def _persist_agent_message_attempt(
                             _publish_activity_event(tool_event_row)
 
                     return _MirrorCommit(None, publish_omitted)
-        with engine.begin() as conn:
+        with track_read_op("mirror_tx"), engine.begin() as conn:
             if context.platform == "avibe":
                 # Inbox groups by the avibe session's project scope; never invent
                 # a 'channel' scope for avibe (projects are pre-created via
@@ -1188,7 +1189,7 @@ def _persist_silent_terminal_attempt(
         return
     try:
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
+        with track_read_op("mirror_tx"), engine.begin() as conn:
             if context.platform == "avibe":
                 session_row = _session_row(conn, session_id)
                 scope_id = session_row["scope_id"] if session_row else None
@@ -1239,7 +1240,7 @@ def agent_message_exists(
         return None
     try:
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
+        with track_read_op("mirror_tx"), engine.begin() as conn:
             return messages_service.get_native_message(
                 conn,
                 platform=platform,
@@ -1350,7 +1351,7 @@ def _mirror_harness_inbound_attempt(
         engine = get_cached_sqlite_engine()
         appended_row = None
         inbox_row = None
-        with engine.begin() as conn:
+        with track_read_op("mirror_tx"), engine.begin() as conn:
             if context.platform == "avibe":
                 session_row = _session_row(conn, session_id) if session_id else None
                 scope_id = session_row["scope_id"] if session_row else None
@@ -1483,7 +1484,7 @@ def _mirror_inbound_attempt(context: MessageContext, text: str) -> _MirrorCommit
         return
     try:
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
+        with track_read_op("mirror_tx"), engine.begin() as conn:
             scope_id = _resolve_scope_id(conn, context)
             if scope_id is None:
                 return
@@ -1542,7 +1543,7 @@ def _link_inbound_message_session_attempt(
         from storage.models import messages as _messages
 
         engine = get_cached_sqlite_engine()
-        with engine.begin() as conn:
+        with track_read_op("mirror_tx"), engine.begin() as conn:
             conn.execute(
                 _sa_update(_messages)
                 .where(
