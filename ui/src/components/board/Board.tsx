@@ -1,6 +1,7 @@
 // 现场, opened: a four-column situation board (卡住 · 推进中 · 等待中 · 今天完成).
 // Lanes are Bots, a card is a Session; nothing is dragged, created, or prioritized here.
-// Matches ui/design: board/board/* and docs/plans/2026-12-20-live-board.md (§4.2, §4.3, §6, §8, §9).
+// Matches ui/design: board/board-shipped/* and docs/plans/2026-12-20-live-board.md (§4.2, §4.3, §6, §8, §9).
+// Both themes come from tokens (`live-raised`, `shadow-live-*`); nothing here branches on the theme.
 // Props-only views; data fetching and Inbox wiring live in `LivePage.tsx`.
 import * as React from 'react';
 import clsx from 'clsx';
@@ -119,9 +120,9 @@ export function SessionCard({
     cardClassName = clsx(
       'group/card flex flex-col gap-px rounded-xl border px-3 pb-2 pt-1.75 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
       selected
-        ? 'border-mint/60 bg-surface/90 shadow-live-card-open'
+        ? 'border-mint/60 bg-live-raised/90 shadow-live-card-open'
         : session.hold
-          ? 'border-surface/95 bg-surface/90 shadow-live-card'
+          ? 'border-live-raised/95 bg-live-raised/90 shadow-live-card'
           : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet',
       className,
     );
@@ -146,8 +147,8 @@ export function SessionCard({
   } else {
     const age = session.stateAt ? formatRelativeTime(session.stateAt, t, now) : null;
     cardClassName = clsx(
-      'group/card flex flex-col gap-1 rounded-xl border bg-surface/90 px-3.25 pb-2.75 pt-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-      selected ? 'border-mint/60 shadow-live-card-open' : 'border-surface/95 shadow-live-card',
+      'group/card flex flex-col gap-1 rounded-xl border bg-live-raised/90 px-3.25 pb-2.75 pt-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+      selected ? 'border-mint/60 shadow-live-card-open' : 'border-live-raised/95 shadow-live-card',
       className,
     );
     content = (
@@ -545,7 +546,7 @@ export function Strip({
             className={clsx(
               'flex min-w-0 flex-col gap-1.25 rounded-2xl pb-2.25 pt-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
               isZh ? 'px-2' : 'px-1.25',
-              on && 'bg-linear-to-b from-surface to-surface/75 shadow-live-cell',
+              on && 'bg-linear-to-b from-live-raised to-live-raised/75 shadow-live-cell',
             )}
           >
             {showCounts && (
