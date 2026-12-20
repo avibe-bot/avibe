@@ -40,7 +40,7 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
       <div
         className={clsx(
           'flex flex-col gap-px rounded-xl border px-3 pb-2 pt-1.75',
-          selected ? 'border-mint/60 bg-surface/90 shadow-live-card-open' : session.hold ? 'border-surface/95 bg-surface/90 shadow-live-card' : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet',
+          selected ? 'border-mint/60 bg-live-raised/90 shadow-live-card-open' : session.hold ? 'border-live-raised/95 bg-live-raised/90 shadow-live-card' : 'border-surface/80 bg-linear-to-b from-surface/45 to-surface/25 shadow-live-card-quiet',
         )}
       >
         <div className="flex min-w-0 items-center gap-2">
@@ -53,7 +53,7 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
     );
   }
   return (
-    <div className={clsx('flex flex-col gap-1 rounded-xl border bg-surface/90 px-3.25 pb-2.75 pt-2.5', selected ? 'border-mint/60 shadow-live-card-open' : 'border-surface/95 shadow-live-card')}>
+    <div className={clsx('flex flex-col gap-1 rounded-xl border bg-live-raised/90 px-3.25 pb-2.75 pt-2.5', selected ? 'border-mint/60 shadow-live-card-open' : 'border-live-raised/95 shadow-live-card')}>
       <div className="flex min-w-0 items-start gap-2">
         <PhaseMark phase={session.phase} hold={session.hold} lang={lang} className="mt-1.5" />
         <span className="line-clamp-2 min-w-0 text-scope-lead font-semibold leading-5 text-foreground">{session.title}</span>
@@ -190,7 +190,7 @@ export function Strip({ lanes, lang, picked, counts = true, className }: { lanes
         const n = count(lanes, phase);
         const on = picked === phase;
         return (
-          <div key={phase} className={clsx('flex min-w-0 flex-col gap-1.25 rounded-2xl pb-2.25 pt-2', lang === 'en' ? 'px-1.25' : 'px-2', on && 'bg-linear-to-b from-surface to-surface/75 shadow-live-cell')}>
+          <div key={phase} className={clsx('flex min-w-0 flex-col gap-1.25 rounded-2xl pb-2.25 pt-2', lang === 'en' ? 'px-1.25' : 'px-2', on && 'bg-linear-to-b from-live-raised to-live-raised/75 shadow-live-cell')}>
             {counts && <span className={clsx('text-2xl font-bold tabular-nums leading-none tracking-tight', tone(n, phase))}>{n}</span>}
             <span className={clsx('overflow-hidden whitespace-nowrap text-scope-meta', on ? 'font-semibold text-foreground' : 'text-muted')}>{t(lang, `live.phase.${phase}`)}</span>
             <span className="flex flex-col gap-1">

@@ -56,7 +56,7 @@ export const phoneInbox = (node: ReactNode, over?: ReactNode) => {
 };
 
 // Light only: the `live` tokens have no dark values yet (docs/plans/2026-12-20-live-board.md §12).
-const base = { themes: ['light'] as ('light' | 'dark')[], route: '/inbox', fixtures };
+const base = { themes: ['light', 'dark'] as ('light' | 'dark')[], route: '/inbox', fixtures };
 /** A phone frame the owner has approved, on the prototype or on stills (which, and when: the plan's section 11). */
 export const P = { ...base, width: 390, height: 844, status: 'approved' as const };
 /** A desktop frame he has approved, on stills. */
