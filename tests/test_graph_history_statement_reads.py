@@ -190,7 +190,7 @@ def test_read_budget_uses_actual_index_ranges(isolated_state, hit):  # noqa: F81
             totals = agent_graph._run_totals(reader, sessions)
             agent_graph._load_runs(reader, sessions, sessions, NOW-timedelta(days=1), totals)
             expected = {
-                'run_totals': 'COVERING INDEX ix_agent_runs_session_status (session_id=?)',
+                'run_totals': 'COVERING INDEX ix_who_runs_incoming (session_id=?)',
                 'timeline_bounds': 'COVERING INDEX ix_agent_runs_session_created (session_id=?)',
                 'time_candidates': 'COVERING INDEX ix_agent_runs_session_created (session_id=?)',
                 'trigger_runs': 'INDEX ix_agent_runs_session_created (session_id=? AND created_at>?)',

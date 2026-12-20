@@ -60,7 +60,7 @@ def cache_window_sql(since: datetime, until: datetime, *, lookback_hours: int = 
         raise ValueError("Expected a nonnegative lookback and an end later than the start")
     lower = since - timedelta(hours=lookback_hours)
     message_session = f" AND session_id = {_literal(session_id)}" if session_id is not None else ""
-    message_index = 'ix_messages_author_created' if session_id is None else 'ix_messages_session_created'
+    message_index = 'ix_messages_author_created' if session_id is None else 'ix_messages_session_created_id'
     model_filter = f" AND model = {_literal(model)}" if model is not None else ""
     # Reuse the three-arm source projection, substituting only its input relations.
     # Keep raw message/event bodies out of the bounded window sort. Normalize once,

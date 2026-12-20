@@ -432,9 +432,14 @@ The only partial indexes allowed are the frozen job Watch shapes on
 0123 seeks by job ID, then `(created_at, id)`, including released and removed
 owners. Only 0123 allows an expression key. Every JSON extract is guarded by
 `CASE` and `json_valid` so old writers can still store malformed metadata.
+The only permitted drops are `drop_index(..., if_exists=True)` on the eleven
+[frozen 0126 table/index pairs](../plans/redundant-background-indexes.md),
+without a schema or dialect options. These non-unique indexes duplicate all
+or the leading keys of surviving indexes. No predecessor query pins them;
+`ix_messages_session_created` stays because the predecessor still pins it.
 Existing-table uniqueness, foreign keys, checks, generated columns, other expression
 indexes, rowid-alias-shadowing columns, general triggers, raw SQL, helpers,
-conditionals, rebuild/drop/rename, unknown constructors/options and module-level
+conditionals, rebuilds, other drops, renames, unknown constructors/options and module-level
 work are not proven. The sole trigger exception is the mechanically matched
 Message-search journal bundle, accompanied by its new independent journal and
 integer-keyed activation tables. Its bounded id-only writes do not invoke FTS or

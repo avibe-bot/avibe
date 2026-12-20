@@ -21,8 +21,8 @@ This module owns three zero-feature-loss storage reclamation passes:
      into ``skill_catalogs`` as ``entries_ref``.
   3. Intern inline ``_resource_access_snapshot`` dicts on ``vault_audit``
      ``proxied`` rows into ``vault_audit_access_snapshots`` as ``{"ref": id}``.
-* Pass C (offline ``compact=True`` only) — Drop the three verified-orphan
-  legacy ``ix_background_runs_*`` indexes on ``agent_runs``, switch
+* Pass C (offline ``compact=True`` only) — Drop any of the six rename orphans
+  still present on ``agent_runs`` and ``run_definitions``, switch
   ``auto_vacuum`` from ``NONE`` (0) to ``INCREMENTAL`` (2) when needed, and run
   ``VACUUM`` + WAL checkpoint after writer-absence and free-space preflight.
 
@@ -43,6 +43,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,6 +67,7 @@ from storage.models import (
     state_meta,
     vault_audit,
 )
+from storage.redundant_background_indexes import LEGACY_BACKGROUND_INDEXES
 from storage.skill_catalogs import CatalogReferenceError
 
 logger = logging.getLogger(__name__)
@@ -135,15 +137,10 @@ def _is_sqlite_interrupted(exc: BaseException) -> bool:
     orig = getattr(exc, "orig", exc)
     return isinstance(orig, sqlite3.OperationalError) and "interrupted" in str(orig).lower()
 
-# Verified-orphan indexes left behind when ``background_runs`` was renamed to
-# ``agent_runs``. Never add ``ix_messages_session_created`` here: it is pinned
-# by ``INDEXED BY`` in ``storage/cache_window.py``.
-ORPHAN_LEGACY_INDEXES: tuple[str, ...] = (
-    "ix_background_runs_session_created",
-    "ix_background_runs_task_created",
-    "ix_background_runs_status",
-)
-_ORPHAN_LEGACY_INDEX_TABLE = "agent_runs"
+# Keep the public name list, but check each index's owner before reporting or
+# dropping it. ix_messages_session_created stays until a release whose
+# predecessor also uses ix_messages_session_created_id in cache_window.py.
+ORPHAN_LEGACY_INDEXES: tuple[str, ...] = tuple(name for _, name in LEGACY_BACKGROUND_INDEXES)
 
 _REQUIRED_COMPACT_TABLES = frozenset(
     {"session_cache_state", "skill_catalogs", "vault_audit_access_snapshots"}
@@ -360,19 +357,14 @@ def _existing_indexes(conn: Connection) -> set[str]:
 
 
 def _orphan_legacy_indexes_present(conn: Connection) -> list[str]:
-    placeholders = ", ".join(f":idx_{i}" for i in range(len(ORPHAN_LEGACY_INDEXES)))
-    params = {f"idx_{i}": name for i, name in enumerate(ORPHAN_LEGACY_INDEXES)}
-    params["tbl"] = _ORPHAN_LEGACY_INDEX_TABLE
     rows = conn.execute(
         text(
-            "SELECT name FROM sqlite_master "
-            f"WHERE type = 'index' AND tbl_name = :tbl AND name IN ({placeholders}) "
-            "ORDER BY name"
-        ),
-        params,
-    ).scalars().all()
-    allow = set(ORPHAN_LEGACY_INDEXES)
-    return [str(name) for name in rows if str(name) in allow]
+            "SELECT tbl_name, name FROM main.sqlite_master "
+            "WHERE type = 'index' AND name IN :names ORDER BY name"
+        ).bindparams(bindparam("names", expanding=True)),
+        {"names": ORPHAN_LEGACY_INDEXES},
+    )
+    return [name for table, name in rows if (table, name) in LEGACY_BACKGROUND_INDEXES]
 
 
 def _pragma_storage_stats(conn: Connection) -> dict[str, Any]:
@@ -727,17 +719,16 @@ def _estimate_legacy_indexes_bytes(
     orphans: list[str],
     page_size: int,
 ) -> int:
-    """O(1) estimate of disk space held by orphan legacy ``ix_background_runs_*`` indexes."""
-    if not orphans:
-        return 0
-    est_rows = 0
-    if _ORPHAN_LEGACY_INDEX_TABLE in tables:
-        min_rid, max_rid = _rowid_bounds(conn, _ORPHAN_LEGACY_INDEX_TABLE)
-        if max_rid > 0 and max_rid >= min_rid:
-            est_rows = max_rid - min_rid + 1
+    """Estimate each owner's index bytes with one pair of boundary seeks per table."""
+    counts = Counter(table for table, name in LEGACY_BACKGROUND_INDEXES if name in orphans)
     min_index_bytes = max(int(page_size or 0), 4096)
-    per_index_bytes = max(min_index_bytes, est_rows * _LEGACY_INDEX_BYTES_PER_ROW_ESTIMATE)
-    return len(orphans) * per_index_bytes
+    total = 0
+    for table, count in counts.items():
+        if table in tables:
+            min_rid, max_rid = _rowid_bounds(conn, table)
+            est_rows = max_rid - min_rid + 1 if max_rid > 0 and max_rid >= min_rid else 0
+            total += count * max(min_index_bytes, est_rows * _LEGACY_INDEX_BYTES_PER_ROW_ESTIMATE)
+    return total
 
 
 def _strided_order(items: list[Any], *, groups: int = 8) -> list[Any]:
@@ -1705,7 +1696,7 @@ def build_storage_status_snapshot(
 
 def _rowid_bounds(conn: Connection, table_name: str) -> tuple[int, int]:
     """O(1) B-tree boundary seeks for ``rowid`` window pagination."""
-    assert table_name in {"agent_sessions", "agent_runs", "messages", "vault_audit"}
+    assert table_name in {"agent_sessions", "agent_runs", "run_definitions", "messages", "vault_audit"}
     min_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MIN(rowid), 0) FROM {table_name}").scalar() or 0)
     max_rid = int(conn.exec_driver_sql(f"SELECT COALESCE(MAX(rowid), 0) FROM {table_name}").scalar() or 0)
     return min_rid, max_rid
@@ -2900,13 +2891,10 @@ def _offline_compact(
 
     dropped_indexes: list[str] = []
     if orphans:
-        allow = set(ORPHAN_LEGACY_INDEXES)
         with engine.begin() as conn:
-            verified = _orphan_legacy_indexes_present(conn)
-            for name in verified:
-                if name in allow:
-                    conn.exec_driver_sql(f'DROP INDEX IF EXISTS "{name}"')
-                    dropped_indexes.append(name)
+            for name in _orphan_legacy_indexes_present(conn):
+                conn.exec_driver_sql(f'DROP INDEX IF EXISTS main."{name}"')
+                dropped_indexes.append(name)
 
     lease_state = {"owned": True, "lost": False}
     heartbeat_stop: Optional[threading.Event] = None

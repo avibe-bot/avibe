@@ -67,6 +67,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     '20261216_0120',  # Covering index on agent_runs for recall sessions parent_session_id lookup; no required schema.
     '20261217_0121',  # Job-watch reads retry unpinned via try_read_index on pre-upgrade homes.
     '20261218_0123',  # Historical job owner lookup does not require its expression index.
+    '20261220_0126',  # Unpinned non-unique duplicates/prefixes: no new schema or change to old reads/writes.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',

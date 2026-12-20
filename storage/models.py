@@ -458,7 +458,6 @@ run_definitions = Table(
         sqlite_where=text("deleted_at is null and retired_at is null"),
     ),
     Index("ix_definitions_armed_kind", "retired_at", "definition_type", "enabled", "deleted_at"),
-    Index("ix_run_definitions_session", "session_id"),
     Index("ix_run_definitions_session_pending", "session_id", "enabled", "deleted_at", "retired_at"),
     Index("ix_run_definitions_agent", "agent_name"),
     Index("ix_run_definitions_updated", "updated_at"),
@@ -522,7 +521,7 @@ agent_runs = Table(
     Column("updated_at", String, nullable=False),
     Column("metadata_json", Text, nullable=False),
     Index("ix_agent_runs_created_id", "created_at", "id"),
-    Index("ix_agent_runs_definition_created", "definition_id", "created_at"),
+    Index("ix_agent_runs_definition_streak", "definition_id", "created_at", "id"),
     Index("ix_agent_runs_definition_status", "definition_id", "status"),
     Index(
         "ix_agent_runs_definition_type_updated_id",
@@ -537,12 +536,9 @@ agent_runs = Table(
     Index("ix_agent_runs_session_created", "session_id", "created_at"),
     Index("ix_who_runs_incoming", "session_id", "status", "run_type", "created_at", "id"),
     Index("ix_who_runs_outgoing", "source_kind", "source_actor", "status", "run_type", "session_id"),
-    Index("ix_agent_runs_session_status", "session_id", "status"),
-    Index("ix_agent_runs_sender_status", "source_kind", "source_actor", "status"),
     Index("ix_agent_runs_pair_callback", "session_id", "callback_session_id", "callback_status"),
     # Every ownership arm must be indexed or a Session's OR filter scans history.
     Index("ix_agent_runs_callback_session", "callback_session_id"),
-    Index("ix_agent_runs_source_actor", "source_kind", "source_actor"),
     Index("ix_agent_runs_source_session", "source_kind", "session_id", "source_actor"),
     # Covering index for RECALL_VIEWS["sessions"] parent_session_id lookup (migration 0120):
     # leading source_kind clusters 'agent' rows together, (created_at, id) satisfies
