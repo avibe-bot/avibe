@@ -576,4 +576,65 @@ describe('ChatPage reply chip integration', () => {
     expect(sentBodies[0]!.revision).toBe(REV);
     expect((sentBodies[0]!.metadata as Record<string, unknown>).input_surface).toBe('board');
   });
+
+  it('preserves chip and mints a fresh operation_id on a retired duplicate replay (original_outcome=null + dispatch_error)', async () => {
+    const sentBodies: Record<string, unknown>[] = [];
+    installDefaultApi((body) => {
+      sentBodies.push(body);
+      if (sentBodies.length === 1) {
+        return jsonRes({ error: 'controller down' }, 503);
+      }
+      if (sentBodies.length === 2) {
+        return jsonRes({
+          answer: {
+            operation_id: body.operation_id,
+            request_id: 'm2',
+            outcome: 'duplicate',
+            original_outcome: null,
+            dispatch_error: 'internal_dispatch_rejected_503',
+          },
+        }, 200);
+      }
+      return jsonRes({
+        id: 'u_fresh',
+        text: body.text,
+        author: 'user',
+        type: 'user',
+        content: {},
+        metadata: body.metadata ?? {},
+        created_at: '2026-12-20T10:10:00Z',
+        updated_at: '2026-12-20T10:10:00Z',
+      }, 201);
+    });
+
+    renderChat({
+      pathname: `/chat/${SESSION}`,
+      search: '?msg=m2',
+      state: createBoardReplyLocationState(askRow),
+    });
+
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+
+    // 1st attempt fails with 503 -> preserves chip and operation_id.
+    await act(async () => {
+      expect(await mocks.composer!.onSend('写前四项')).toBe(false);
+    });
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+
+    // 2nd attempt reuses operation_id and gets HTTP 200 retired duplicate -> must NOT confirm/clear;
+    // must restore chip + return false + reset operation_id so a fresh retry can execute.
+    await act(async () => {
+      expect(await mocks.composer!.onSend('写前四项')).toBe(false);
+    });
+    expect(sentBodies[1]!.operation_id).toBe(sentBodies[0]!.operation_id);
+    expect(screen.getByRole('alert').textContent).toBe('live.reply.conflict');
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+
+    // 3rd attempt uses a fresh operation_id and succeeds.
+    await act(async () => {
+      expect(await mocks.composer!.onSend('写前四项')).not.toBe(false);
+    });
+    expect(sentBodies[2]!.operation_id).not.toBe(sentBodies[0]!.operation_id);
+    await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+  });
 });

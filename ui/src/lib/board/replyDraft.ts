@@ -450,6 +450,8 @@ export function buildBoundReplyPayload(params: {
 export type BoundReplyResponseOutcome =
   | 'ok'
   | 'duplicate_accepted'
+  | 'duplicate_pending'
+  | 'duplicate_failed'
   | 'stale'
   | 'operation_conflict'
   | 'other_error';
@@ -482,10 +484,19 @@ export function classifyBoundReplyResponse(
   const originalOutcome = typeof answer?.original_outcome === 'string'
     ? answer.original_outcome
     : null;
+  const answerDispatchError = typeof answer?.dispatch_error === 'string' && answer.dispatch_error
+    ? answer.dispatch_error
+    : null;
+  const topDispatchError = typeof obj?.dispatch_error === 'string' && obj.dispatch_error
+    ? obj.dispatch_error
+    : null;
   const code = readErrorCode(body);
 
   if (status >= 200 && status < 300) {
     if (outcome === 'duplicate') {
+      if (originalOutcome === 'accepted') {
+        return 'duplicate_accepted';
+      }
       if (
         originalOutcome === 'stale'
         || originalOutcome === 'already_handled'
@@ -493,7 +504,13 @@ export function classifyBoundReplyResponse(
       ) {
         return 'stale';
       }
-      return 'duplicate_accepted';
+      if (answerDispatchError) {
+        return 'duplicate_failed';
+      }
+      if (topDispatchError === 'dispatch_pending' || originalOutcome === null) {
+        return 'duplicate_pending';
+      }
+      return 'duplicate_failed';
     }
     if (obj?.already_answered === true || outcome === 'already_handled') {
       return 'stale';

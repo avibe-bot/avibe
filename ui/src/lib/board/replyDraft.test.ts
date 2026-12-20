@@ -235,10 +235,12 @@ describe('buildBoundReplyPayload & classifyBoundReplyResponse', () => {
     });
   });
 
-  it('classifies 409 stale, 409 already_handled, 409 operation_conflict, and duplicate replays', () => {
+  it('classifies 409 stale, 409 already_handled, 409 operation_conflict, and duplicate accepted/pending/failed replays', () => {
     expect(classifyBoundReplyResponse(201, { id: 'msg_1' })).toBe('ok');
     expect(classifyBoundReplyResponse(200, { answer: { outcome: 'duplicate', original_outcome: 'accepted' } })).toBe('duplicate_accepted');
     expect(classifyBoundReplyResponse(200, { answer: { outcome: 'duplicate', original_outcome: 'stale' } })).toBe('stale');
+    expect(classifyBoundReplyResponse(200, { answer: { outcome: 'duplicate', original_outcome: null, dispatch_error: 'internal_dispatch_rejected_503' } })).toBe('duplicate_failed');
+    expect(classifyBoundReplyResponse(202, { answer: { outcome: 'duplicate', original_outcome: null }, dispatch_error: 'dispatch_pending' })).toBe('duplicate_pending');
     expect(classifyBoundReplyResponse(409, { answer: { outcome: 'stale' } })).toBe('stale');
     expect(classifyBoundReplyResponse(409, { code: 'stale' })).toBe('stale');
     expect(classifyBoundReplyResponse(409, { error: { code: 'stale' } })).toBe('stale');

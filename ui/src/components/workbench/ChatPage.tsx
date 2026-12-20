@@ -3108,6 +3108,23 @@ export const ChatPage: React.FC = () => {
           }
           return false;
         }
+        if (boundTicket && (boundOutcome === 'duplicate_failed' || boundOutcome === 'duplicate_pending')) {
+          // A retired duplicate delivery will never run: reset operation_id so the next retry
+          // dispatches fresh. A still-pending duplicate keeps the same operation_id for idempotency.
+          restoreBoundSend(boundTicket, {
+            resetOperationId: boundOutcome === 'duplicate_failed',
+          });
+          if (boundOutcome === 'duplicate_pending') onAccepted?.();
+          if (body?.draft_advanced !== false) {
+            void api.recoverSessionDraftAfterRejectedSend(sessionId);
+          }
+          if (sessionId === sessionIdRef.current) {
+            void syncTurnStateRef.current?.();
+            setWorking(false);
+            setError(t('live.reply.conflict'));
+          }
+          return false;
+        }
         if (!response.ok) {
           if (boundTicket) restoreBoundSend(boundTicket);
           // The server committed this message but could not confirm its dispatch: it holds it, and
