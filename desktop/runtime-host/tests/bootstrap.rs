@@ -2936,6 +2936,9 @@ async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
         ) -> Result<PathBuf, LauncherVerificationError> {
             Ok(self.launcher.clone())
         }
+        async fn verify_recorded_launcher(&self, _checked_home: &Path, _recorded: &Path) -> bool {
+            true
+        }
         async fn autostart_state(&self, _launcher: &Path, _checked_home: &Path) -> AutostartState {
             AutostartState::Disabled
         }
@@ -3112,6 +3115,7 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         home: PathBuf,
         restarted_script: Arc<AtomicUsize>,
         lock_state: Arc<Mutex<LockState>>,
+        held_lock_file: Arc<Mutex<Option<std::fs::File>>>,
     }
 
     #[async_trait]
@@ -3139,6 +3143,9 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
             _checked_home: &Path,
         ) -> Result<PathBuf, LauncherVerificationError> {
             Ok(self.launcher.clone())
+        }
+        async fn verify_recorded_launcher(&self, _checked_home: &Path, _recorded: &Path) -> bool {
+            true
         }
         async fn autostart_state(&self, _launcher: &Path, _checked_home: &Path) -> AutostartState {
             AutostartState::Disabled
@@ -3178,7 +3185,18 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         async fn start_bundled(&self, checked_home: &Path) -> BundledStartResult {
             let res = self.host.start_bundled_for_takeover(&origin(), checked_home).await;
             if matches!(res, BundledStartResult::Failed { .. }) {
-                // Simulate a partial bundled start holding the lock despite failing readiness!
+                // Simulate a partial bundled start holding the real lock file AND state despite failing readiness!
+                let lock_dir = checked_home.join("runtime");
+                let _ = std::fs::create_dir_all(&lock_dir);
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(lock_dir.join("service.lock"))
+                {
+                    let _ = file.try_lock();
+                    *self.held_lock_file.lock().expect("lock file") = Some(file);
+                }
                 *self.lock_state.lock().expect("lock") = LockState::Held;
             }
             res
@@ -3189,6 +3207,7 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
                 .stop_bundled_for_takeover_rollback(&origin(), checked_home, settle_timeout)
                 .await;
             if stopped {
+                *self.held_lock_file.lock().expect("lock file") = None;
                 *self.probe_state.lock().expect("state") = Served::Nothing;
                 *self.lock_state.lock().expect("lock") = LockState::Free;
             }
@@ -3246,6 +3265,7 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         home: home.clone(),
         restarted_script: restarted.clone(),
         lock_state: Arc::new(Mutex::new(LockState::Held)),
+        held_lock_file: Arc::new(Mutex::new(None)),
     };
     let timeouts = TakeoverTimeouts {
         release_timeout: Duration::from_secs(2),
@@ -3302,5 +3322,29 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         partial_launcher.calls(),
         calls_before_recovery,
         "restored external fence must never spawn bundled runtime on recovery"
+    );
+}
+
+/// When startup crash-journal recovery leaves a home unrecovered
+/// (`RollbackIncomplete`) and arms the `#5882` external fence, subsequent
+/// `Recovery` bootstrap MUST stay fenced and never spawn Desktop's built-in
+/// Runtime.
+#[tokio::test(start_paused = true)]
+async fn startup_recovery_fence_prevents_subsequent_bootstrap_from_spawning() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(FakeProbe::serving([Served::Nothing]), launcher.clone(), fast_settings());
+    host.arm_external_fence_for_startup_recovery(origin(), home);
+
+    let status = boot(&host, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(
+        launcher.calls(),
+        0,
+        "armed startup recovery fence must never spawn bundled runtime"
     );
 }

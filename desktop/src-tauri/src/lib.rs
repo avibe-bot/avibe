@@ -2476,10 +2476,21 @@ fn start_bootstrap_when_shell_url_ready(
                     return;
                 }
                 updater::check(app.clone(), false);
-                tauri::async_runtime::spawn(async move {
-                    migration::recover_pending_journals_on_startup(&app).await;
-                    let _ = spawn_bootstrap(app, BootstrapTrigger::Launch);
-                });
+                if app
+                    .state::<Shell>()
+                    .activity
+                    .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    tauri::async_runtime::spawn(async move {
+                        let trigger = if migration::recover_pending_journals_on_startup(&app).await {
+                            BootstrapTrigger::Recovery
+                        } else {
+                            BootstrapTrigger::Launch
+                        };
+                        spawn_owned_bootstrap(app, trigger);
+                    });
+                }
             }
             Err(error) => {
                 #[cfg(feature = "bundled-runtime")]

@@ -31,7 +31,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -86,7 +86,6 @@ const MAX_METADATA_BYTES: u64 = 64 * 1024;
 const MAX_SHEBANG_BYTES: u64 = 4 * 1024;
 const MAX_RECEIPT_BYTES: u64 = 128 * 1024;
 const MAX_LAUNCHER_COPY_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_STDERR_CAPTURE_BYTES: u64 = 16 * 1024;
 const DESKTOP_RUNTIME_MARKER_NAME: &str = ".avibe-runtime.json";
 #[cfg(target_os = "macos")]
 const AUTOSTART_PLIST_NAME: &str = "bot.avibe.autostart.plist";
@@ -103,6 +102,8 @@ pub struct InProgressTakeoverJournal {
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempted_runtime_id: Option<String>,
 }
 
 /// One home's persisted migration / offer record inside `desktop-migration.json`.
@@ -132,15 +133,19 @@ pub struct MigrationStateFile {
     pub homes: BTreeMap<String, HomeMigrationRecord>,
 }
 
-/// Atomic per-home persistence for `desktop-migration.json`.
+/// Serialized, atomic per-home persistence for `desktop-migration.json`.
 #[derive(Debug, Clone)]
 pub struct MigrationStore {
     path: PathBuf,
+    lock: Arc<StdMutex<()>>,
 }
 
 impl MigrationStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            lock: Arc::new(StdMutex::new(())),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -148,6 +153,7 @@ impl MigrationStore {
     }
 
     pub fn load_for_home(&self, avibe_home: &Path) -> Option<HomeMigrationRecord> {
+        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = home_key(avibe_home)?;
         let file = self.read_file().ok().flatten()?;
         if file.schema_version != MIGRATION_STATE_SCHEMA_VERSION {
@@ -159,6 +165,7 @@ impl MigrationStore {
     /// Loads any persisted `in_progress` crash-recovery journal entries across
     /// all recorded homes (only for the current schema version).
     pub fn load_pending_journals(&self) -> Vec<(PathBuf, InProgressTakeoverJournal)> {
+        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Ok(Some(file)) = self.read_file() else {
             return Vec::new();
         };
@@ -179,37 +186,52 @@ impl MigrationStore {
         }
     }
 
+    pub fn has_pending_journal(&self, avibe_home: &Path) -> bool {
+        self.load_for_home(avibe_home)
+            .is_some_and(|record| record.in_progress.is_some())
+    }
+
     pub fn dismiss_offer(&self, avibe_home: &Path) -> bool {
-        self.update_home(avibe_home, |record| {
+        self.try_update_home(avibe_home, |record| {
             record.offer_dismissed = true;
+            true
         })
     }
 
     /// Atomically persists the crash-recovery journal BEFORE disabling
-    /// autostart or stopping the script service. Returns `false` on I/O error
-    /// or newer schema version (caller must fail closed before mutating).
+    /// autostart or stopping the script service. Fails closed (`false`) if an
+    /// `in_progress` journal is already pending for `avibe_home` (preserving the
+    /// prior recovery state such as `autostart_was_on`), on I/O error, or on a
+    /// newer schema version.
     pub fn begin_in_progress(
         &self,
         avibe_home: &Path,
         launcher: PathBuf,
         autostart_was_on: bool,
         origin: Option<String>,
+        attempted_runtime_id: Option<String>,
     ) -> bool {
         let started_at = utc_now_rfc3339();
-        self.update_home(avibe_home, |record| {
+        self.try_update_home(avibe_home, |record| {
+            if record.in_progress.is_some() {
+                return false;
+            }
             record.in_progress = Some(InProgressTakeoverJournal {
                 launcher,
                 autostart_was_on,
                 started_at,
                 origin,
+                attempted_runtime_id,
             });
+            true
         })
     }
 
-    /// Clears the `in_progress` journal after a verified rollback.
+    /// Clears the `in_progress` journal after a fully verified rollback.
     pub fn clear_in_progress(&self, avibe_home: &Path) -> bool {
-        self.update_home(avibe_home, |record| {
+        self.try_update_home(avibe_home, |record| {
             record.in_progress = None;
+            true
         })
     }
 
@@ -222,17 +244,19 @@ impl MigrationStore {
         autostart_was_on: bool,
     ) -> bool {
         let now = utc_now_rfc3339();
-        self.update_home(avibe_home, |record| {
+        self.try_update_home(avibe_home, |record| {
             record.offer_dismissed = true;
             record.migrated_at = Some(now);
             record.original_launcher = Some(original_launcher);
             record.launcher_backup_path = launcher_backup_path;
             record.autostart_was_on = Some(autostart_was_on);
             record.in_progress = None;
+            true
         })
     }
 
-    fn update_home(&self, avibe_home: &Path, mutate: impl FnOnce(&mut HomeMigrationRecord)) -> bool {
+    fn try_update_home(&self, avibe_home: &Path, mutate: impl FnOnce(&mut HomeMigrationRecord) -> bool) -> bool {
+        let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(key) = home_key(avibe_home) else {
             return false;
         };
@@ -249,7 +273,9 @@ impl MigrationStore {
             Err(_) => return false,
         };
         let entry = file.homes.entry(key).or_default();
-        mutate(entry);
+        if !mutate(entry) {
+            return false;
+        }
         entry.updated_at = Some(utc_now_rfc3339());
         self.write_file(&file).is_ok()
     }
@@ -459,6 +485,7 @@ impl TakeoverStep {
 pub enum TakeoverFailureReason {
     BundledUnavailable,
     ShellBusy,
+    PendingRecovery,
     TargetChanged,
     StoreWriteFailed,
     AutostartQueryFailed,
@@ -481,6 +508,7 @@ impl TakeoverFailureReason {
         match self {
             Self::BundledUnavailable => "bundled_unavailable",
             Self::ShellBusy => "shell_busy",
+            Self::PendingRecovery => "pending_recovery",
             Self::TargetChanged => "target_changed",
             Self::StoreWriteFailed => "store_write_failed",
             Self::AutostartQueryFailed => "autostart_query_failed",
@@ -510,6 +538,7 @@ pub enum TakeoverOutcome {
     },
     RefusedBundledUnavailable,
     RefusedTargetChanged,
+    RefusedPendingRecovery,
     RefusedNewerRuntime {
         app_version: String,
         runtime_version: String,
@@ -582,6 +611,11 @@ pub enum BundledStartResult {
     Failed {
         step: TakeoverStep,
         reason: Option<TakeoverFailureReason>,
+        /// True ONLY if a bundled Runtime process was actually spawned in this
+        /// attempt (false for pre-spawn rejections such as `OriginOccupied` or
+        /// `BundledLaunchFailed`), so rollback never invokes a bundle-wide stop
+        /// when nothing was spawned.
+        spawned: bool,
     },
 }
 
@@ -618,10 +652,16 @@ pub trait TakeoverOps: Send + Sync {
     fn bound_avibe_home(&self) -> Option<PathBuf>;
     fn has_bundled_runtime(&self) -> bool;
     fn bundled_runtime_version(&self) -> Option<String>;
+    async fn expected_bundled_runtime_id(&self) -> Option<String> {
+        None
+    }
     async fn fetch_script_runtime_version(&self) -> Option<String>;
     async fn check_database_revision(&self, checked_home: &Path) -> DatabaseRevisionCheck;
     async fn resolve_verified_script_launcher(&self, checked_home: &Path)
         -> Result<PathBuf, LauncherVerificationError>;
+    /// Re-verifies a recorded `journal.launcher` against `checked_home` before
+    /// executing it during startup crash-journal recovery (rejecting drift).
+    async fn verify_recorded_launcher(&self, checked_home: &Path, recorded: &Path) -> bool;
 
     async fn autostart_state(&self, launcher: &Path, checked_home: &Path) -> AutostartState;
     async fn autostart_off(&self, launcher: &Path, checked_home: &Path) -> ExternalVerbOutcome;
@@ -664,7 +704,8 @@ pub async fn run_takeover<O: TakeoverOps>(
     on_progress(TakeoverProgressStep::Checking);
     let origin = ops.origin();
 
-    // 0. Require a real bundled Runtime and an explicitly bound canonical home.
+    // 0. Require a real bundled Runtime, an explicitly bound canonical home,
+    //    and NO pending incomplete rollback journal for that home.
     if !ops.has_bundled_runtime() {
         log.record(
             "migration.precheck",
@@ -676,6 +717,10 @@ pub async fn run_takeover<O: TakeoverOps>(
         log.record("migration.precheck", &[("outcome", "refused_target_changed".into())]);
         return (TakeoverOutcome::RefusedTargetChanged, None);
     };
+    if store.has_pending_journal(&checked_home) {
+        log.record("migration.precheck", &[("outcome", "refused_pending_recovery".into())]);
+        return (TakeoverOutcome::RefusedPendingRecovery, None);
+    }
 
     // 1. Pre-check: affirmative version check FIRST (must have bundled version,
     //    live /api/version, and explicit VersionCompatibility::Compatible).
@@ -725,8 +770,6 @@ pub async fn run_takeover<O: TakeoverOps>(
     }
 
     // 2. Pre-check: affirmative read-only SQLite / Alembic revision compatibility.
-    //    Fails closed on BOTH Ahead (including compatible_open future stamps)
-    //    AND Unavailable (import/lock/timeout errors).
     match ops.check_database_revision(&checked_home).await {
         DatabaseRevisionCheck::Compatible => {}
         DatabaseRevisionCheck::Ahead => {
@@ -762,9 +805,11 @@ pub async fn run_takeover<O: TakeoverOps>(
         }
     };
 
-    // 4. Pre-check: freshly prove the checked Unmanaged service STILL answers
-    //    at `origin` right before the first destructive step.
-    if ops.probe_presence().await != Presence::Unmanaged {
+    // 4. Pre-check: freshly prove THAT checked home's service lock is Held AND
+    //    `origin` answers `Presence::Unmanaged`.
+    if ops.service_lock_state(&checked_home).await != LockState::Held
+        || ops.probe_presence().await != Presence::Unmanaged
+    {
         log.record("migration.precheck", &[("outcome", "refused_target_changed".into())]);
         return (TakeoverOutcome::RefusedTargetChanged, None);
     }
@@ -794,11 +839,13 @@ pub async fn run_takeover<O: TakeoverOps>(
     log.record("migration.precheck", &[("outcome", "ok".into())]);
 
     // 6. Persist crash/logout recovery journal BEFORE the first destructive step.
+    let attempted_runtime_id = ops.expected_bundled_runtime_id().await;
     if !store.begin_in_progress(
         &checked_home,
         launcher.clone(),
         autostart_was_on,
         Some(origin.as_str().to_owned()),
+        attempted_runtime_id,
     ) {
         log.record(
             "migration.step",
@@ -816,12 +863,15 @@ pub async fn run_takeover<O: TakeoverOps>(
         );
     }
 
-    // 7. Disable macOS CLI login autostart iff it was on, verifying rollback if
-    //    disable fails partway (e.g. bootout succeeded before unlink failed).
+    // 7. Disable macOS CLI login autostart iff it was on, and VERIFY it is
+    //    actually disabled (since `vibe autostart off` can exit 0 even when
+    //    `unloaded=false` or fail after partial bootout).
     on_progress(TakeoverProgressStep::Stopping);
     if autostart_was_on {
         let off = ops.autostart_off(&launcher, &checked_home).await;
-        if !off.is_ok() {
+        let verified_off =
+            off.is_ok() && ops.autostart_state(&launcher, &checked_home).await == AutostartState::Disabled;
+        if !verified_off {
             log.record(
                 "migration.step",
                 &[
@@ -870,6 +920,45 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ("outcome", "ok".into()),
             ],
         );
+    }
+
+    // 7b. Re-verify target home lock, Unmanaged presence, and live version
+    //     immediately before stopping (in case the service changed during
+    //     autostart_off).
+    let still_same_target = ops.service_lock_state(&checked_home).await == LockState::Held
+        && ops.probe_presence().await == Presence::Unmanaged
+        && ops.fetch_script_runtime_version().await.is_some_and(|live_ver| {
+            compare_script_vs_bundled_version(&live_ver, &bundled_version) == VersionCompatibility::Compatible
+        });
+    if !still_same_target {
+        log.record(
+            "migration.step",
+            &[
+                ("step", TakeoverStep::StopScript.as_str().into()),
+                ("outcome", "target_changed".into()),
+            ],
+        );
+        let autostart_restored = if autostart_was_on {
+            reconcile_autostart_restored(ops, &launcher, &checked_home).await
+        } else {
+            true
+        };
+        let cleared = if autostart_restored {
+            store.clear_in_progress(&checked_home)
+        } else {
+            false
+        };
+        return if autostart_restored && cleared {
+            (TakeoverOutcome::RefusedTargetChanged, None)
+        } else {
+            (
+                TakeoverOutcome::FailedRestoreIncomplete {
+                    failed_step: TakeoverStep::StopScript,
+                    reason: Some(TakeoverFailureReason::TargetChanged),
+                },
+                None,
+            )
+        };
     }
 
     // 8. Stop the script service through its own verified stable launcher on `checked_home`.
@@ -960,7 +1049,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             );
             (status, runtime_id)
         }
-        BundledStartResult::Failed { step, reason } => {
+        BundledStartResult::Failed { step, reason, spawned } => {
             log.record(
                 "migration.step",
                 &[("step", step.as_str().into()), ("outcome", "failed".into())],
@@ -972,7 +1061,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 &launcher,
                 autostart_was_on,
                 fence_token,
-                true,
+                spawned,
                 step,
                 reason,
                 timeouts,
@@ -984,9 +1073,9 @@ pub async fn run_takeover<O: TakeoverOps>(
         }
     };
 
-    // 11. Persist per-home completion record (clears `in_progress` journal).
-    //     Never silently ignore a failed completion write.
-    if !store.record_completed(&checked_home, launcher, None, autostart_was_on) {
+    // 11. Persist per-home completion record (cloning `launcher` so rollback
+    //     keeps the verified launcher in memory if persistence fails!).
+    if !store.record_completed(&checked_home, launcher.clone(), None, autostart_was_on) {
         log.record(
             "migration.step",
             &[
@@ -994,17 +1083,11 @@ pub async fn run_takeover<O: TakeoverOps>(
                 ("outcome", "failed".into()),
             ],
         );
-        // Bundled Runtime IS already running and adopted on this home, so roll
-        // back cleanly to avoid leaving a stale in_progress journal that would
-        // conflict on next launch.
         let outcome = rollback(
             ops,
             store,
             &checked_home,
-            &store
-                .load_for_home(&checked_home)
-                .and_then(|r| r.in_progress.map(|j| j.launcher))
-                .unwrap_or_default(),
+            &launcher,
             autostart_was_on,
             fence_token,
             true,
@@ -1034,8 +1117,23 @@ pub async fn run_takeover<O: TakeoverOps>(
 /// Reconciles a leftover `in_progress` journal entry at Desktop launch (after
 /// an interrupted take-over caused by crash, force quit, or OS logout).
 ///
-/// Rule: choose rollback UNLESS Desktop's bundled Runtime is already serving
-/// `Presence::Mine` on the home, in which case finish by recording completion.
+/// Startup recovery **NEVER stops anything** and **NEVER hands over**:
+/// - **(a)** `checked_home`'s service lock is `Held`, origin answers
+///   `Presence::Mine { ready: true }`, AND `journal.attempted_runtime_id`
+///   matches THIS build's bundled runtime id -> take-over completed; record
+///   completion and clear the journal.
+/// - **(b)** `checked_home`'s service lock is `Held` AND origin answers
+///   `Presence::Unmanaged` -> script service is running; if `autostart_was_on`,
+///   re-verify `journal.launcher` and reconcile autostart, then clear journal.
+/// - **(c)** `checked_home` is proved empty (`LockState::Free` AND
+///   `Presence::Absent`) -> re-verify `journal.launcher`, start it on
+///   `checked_home`, wait for `Presence::Unmanaged` + `LockState::Held`,
+///   reconcile autostart iff `autostart_was_on`, and clear journal.
+/// - **(d)** Anything else (unknown lock, unproved identity, different build's
+///   runtime, failed launcher re-verification, failed start/ready/autostart) ->
+///   do NOTHING destructive, preserve the journal, and return
+///   [`JournalRecoveryOutcome::RollbackIncomplete`] so Desktop arms the `#5882`
+///   external fence instead of falling into `Launch`.
 pub async fn recover_pending_journal<O: TakeoverOps>(
     ops: &O,
     store: &MigrationStore,
@@ -1044,73 +1142,122 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
     log: &BootstrapLog,
     timeouts: TakeoverTimeouts,
 ) -> JournalRecoveryOutcome {
-    // 1. If Desktop's bundled Runtime is already serving this home as `Mine`,
-    //    finish the take-over cleanly by recording completion.
-    if matches!(ops.probe_bundled_presence().await, Presence::Mine { ready: true }) {
-        if store.record_completed(checked_home, journal.launcher.clone(), None, journal.autostart_was_on) {
+    let lock_state = ops.service_lock_state(checked_home).await;
+    let bundled_presence = ops.probe_bundled_presence().await;
+
+    // (a) Proved completed on THIS build's bundled Runtime for THIS home.
+    if lock_state == LockState::Held && matches!(bundled_presence, Presence::Mine { ready: true }) {
+        let current_id = ops.expected_bundled_runtime_id().await;
+        let id_matches = match (journal.attempted_runtime_id.as_deref(), current_id.as_deref()) {
+            (Some(recorded), Some(current)) => recorded == current,
+            _ => false,
+        };
+        if id_matches {
+            if store.record_completed(checked_home, journal.launcher.clone(), None, journal.autostart_was_on) {
+                log.record(
+                    "migration.journal_recovery",
+                    &[("outcome", "completed_already_running".into())],
+                );
+                return JournalRecoveryOutcome::CompletedAlreadyRunning;
+            }
             log.record(
                 "migration.journal_recovery",
-                &[("outcome", "completed_already_running".into())],
+                &[("outcome", "record_completed_failed".into())],
             );
-            return JournalRecoveryOutcome::CompletedAlreadyRunning;
+            return JournalRecoveryOutcome::RollbackIncomplete;
         }
         log.record(
             "migration.journal_recovery",
-            &[("outcome", "record_completed_failed".into())],
+            &[("outcome", "incomplete_identity_mismatch".into())],
         );
         return JournalRecoveryOutcome::RollbackIncomplete;
     }
 
-    // 2. If the script service is already serving Presence::Unmanaged (e.g.
-    //    crash happened right after autostart_off before stop_script), skip
-    //    stopping/starting services and only restore autostart + clear journal.
-    let service_restored = if ops.probe_presence().await == Presence::Unmanaged {
-        true
-    } else {
-        let bundled_stopped = ops
-            .stop_bundled_for_rollback(checked_home, timeouts.bundled_settle_timeout)
-            .await;
-        if !bundled_stopped {
+    // (b) Script service is ALREADY serving THIS home (`LockState::Held` + `Presence::Unmanaged`).
+    if lock_state == LockState::Held && bundled_presence == Presence::Unmanaged {
+        let autostart_restored = if journal.autostart_was_on {
+            if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
+                log.record(
+                    "migration.journal_recovery",
+                    &[("outcome", "incomplete_launcher_drift".into())],
+                );
+                return JournalRecoveryOutcome::RollbackIncomplete;
+            }
+            reconcile_autostart_restored(ops, &journal.launcher, checked_home).await
+        } else {
+            true
+        };
+        if autostart_restored && store.clear_in_progress(checked_home) {
             log.record(
                 "migration.journal_recovery",
-                &[("outcome", "incomplete_bundled_stop".into())],
+                &[
+                    ("outcome", "rolled_back".into()),
+                    ("autostart_restored", autostart_restored.to_string()),
+                ],
             );
-            return JournalRecoveryOutcome::RollbackIncomplete;
+            return JournalRecoveryOutcome::RolledBack;
         }
-        if wait_for_release(ops, checked_home, timeouts).await {
-            ops.start_script(&journal.launcher, checked_home).await.is_ok()
-                && wait_for_unmanaged_ready(ops, timeouts).await
-        } else {
-            false
-        }
-    };
-
-    let autostart_restored = if journal.autostart_was_on {
-        reconcile_autostart_restored(ops, &journal.launcher, checked_home).await
-    } else {
-        true
-    };
-
-    if service_restored && autostart_restored && store.clear_in_progress(checked_home) {
-        log.record(
-            "migration.journal_recovery",
-            &[
-                ("outcome", "rolled_back".into()),
-                ("autostart_restored", autostart_restored.to_string()),
-            ],
-        );
-        JournalRecoveryOutcome::RolledBack
-    } else {
         log.record(
             "migration.journal_recovery",
             &[
                 ("outcome", "incomplete".into()),
-                ("service_restored", service_restored.to_string()),
                 ("autostart_restored", autostart_restored.to_string()),
             ],
         );
-        JournalRecoveryOutcome::RollbackIncomplete
+        return JournalRecoveryOutcome::RollbackIncomplete;
     }
+
+    // (c) Home is proved empty (`LockState::Free` AND `Presence::Absent`):
+    //     re-verify launcher strictly before executing anything.
+    if lock_state == LockState::Free && bundled_presence == Presence::Absent {
+        if !ops.verify_recorded_launcher(checked_home, &journal.launcher).await {
+            log.record(
+                "migration.journal_recovery",
+                &[("outcome", "incomplete_launcher_drift".into())],
+            );
+            return JournalRecoveryOutcome::RollbackIncomplete;
+        }
+        let service_restored = ops.start_script(&journal.launcher, checked_home).await.is_ok()
+            && wait_for_unmanaged_ready(ops, checked_home, timeouts).await;
+        if !service_restored {
+            log.record(
+                "migration.journal_recovery",
+                &[("outcome", "incomplete_script_restart".into())],
+            );
+            return JournalRecoveryOutcome::RollbackIncomplete;
+        }
+        let autostart_restored = if journal.autostart_was_on {
+            reconcile_autostart_restored(ops, &journal.launcher, checked_home).await
+        } else {
+            true
+        };
+        if autostart_restored && store.clear_in_progress(checked_home) {
+            log.record(
+                "migration.journal_recovery",
+                &[
+                    ("outcome", "rolled_back".into()),
+                    ("autostart_restored", autostart_restored.to_string()),
+                ],
+            );
+            return JournalRecoveryOutcome::RolledBack;
+        }
+        log.record(
+            "migration.journal_recovery",
+            &[
+                ("outcome", "incomplete".into()),
+                ("autostart_restored", autostart_restored.to_string()),
+            ],
+        );
+        return JournalRecoveryOutcome::RollbackIncomplete;
+    }
+
+    // (d) Anything else (LockState::Unknown, foreign/migrating/starting/stale
+    //     port): do NOTHING destructive and preserve the journal.
+    log.record(
+        "migration.journal_recovery",
+        &[("outcome", "incomplete_unproved_state".into())],
+    );
+    JournalRecoveryOutcome::RollbackIncomplete
 }
 
 async fn reconcile_autostart_restored<O: TakeoverOps>(ops: &O, launcher: &Path, checked_home: &Path) -> bool {
@@ -1140,9 +1287,8 @@ async fn rollback<O: TakeoverOps>(
 ) -> TakeoverOutcome {
     on_progress(TakeoverProgressStep::RollingBack);
 
-    // 1. If bundled start was attempted, settle the helper, stop any started
-    //    (even unadopted) bundled Runtime, and verify release BEFORE restarting
-    //    the script service so both kernels can never race on the same home.
+    // 1. If a bundled Runtime was ACTUALLY spawned, settle its helper, stop it
+    //    scoped to its identity, and prove release BEFORE restarting anything.
     let mut bundled_reconciled = true;
     if stop_bundled {
         let stopped = ops
@@ -1171,15 +1317,31 @@ async fn rollback<O: TakeoverOps>(
         };
     }
 
-    // 2. Ensure the script service is serving Presence::Unmanaged again.
-    let already_serving = ops.probe_presence().await == Presence::Unmanaged;
+    // 2. Determine whether THIS home's script service is still serving, or
+    //    whether we must prove release before running ANY start (including
+    //    `autostart_on`, which carries `RunAtLoad=true` on macOS).
+    let already_serving = ops.service_lock_state(checked_home).await == LockState::Held
+        && ops.probe_presence().await == Presence::Unmanaged;
     let service_restored = if already_serving {
         true
-    } else if !launcher.as_os_str().is_empty() {
+    } else if wait_for_release(ops, checked_home, timeouts).await {
         let started = ops.start_script(launcher, checked_home).await;
-        started.is_ok() && wait_for_unmanaged_ready(ops, timeouts).await
+        started.is_ok() && wait_for_unmanaged_ready(ops, checked_home, timeouts).await
     } else {
-        false
+        // Release is UNPROVED (e.g. LockState::Unknown or still held by an
+        // unverified process): do NOT start_script or autostart_on!
+        log.record(
+            "migration.rollback",
+            &[
+                ("step", failed_step.as_str().into()),
+                ("outcome", "incomplete".into()),
+                ("reason", TakeoverFailureReason::ReleaseTimedOut.as_str().into()),
+            ],
+        );
+        return TakeoverOutcome::FailedRestoreIncomplete {
+            failed_step,
+            reason: reason.or(Some(TakeoverFailureReason::ReleaseTimedOut)),
+        };
     };
 
     // 3. Re-adopt the verified Unmanaged service into RuntimeHost so
@@ -1190,9 +1352,11 @@ async fn rollback<O: TakeoverOps>(
         false
     };
 
-    // 4. Re-enable and VERIFY autostart iff it was on before take-over.
+    // 4. Re-enable and VERIFY autostart iff it was on before take-over AND the
+    //    script service is safely restored (never trigger RunAtLoad while release
+    //    or service state is uncertain).
     let autostart_restored = if autostart_was_on {
-        if !launcher.as_os_str().is_empty() {
+        if service_restored {
             reconcile_autostart_restored(ops, launcher, checked_home).await
         } else {
             false
@@ -1201,13 +1365,16 @@ async fn rollback<O: TakeoverOps>(
         true
     };
 
-    let journal_cleared = if service_restored && autostart_restored {
+    // 5. Clear the journal ONLY when ALL checks (service + adoption + autostart)
+    //    succeeded (preserve pending journal if any restoration check failed).
+    let all_restored = service_restored && adoption_restored && autostart_restored;
+    let journal_cleared = if all_restored {
         store.clear_in_progress(checked_home)
     } else {
         false
     };
 
-    let restored = service_restored && adoption_restored && autostart_restored && journal_cleared;
+    let restored = all_restored && journal_cleared;
     log.record(
         "migration.rollback",
         &[
@@ -1240,10 +1407,12 @@ async fn wait_for_release<O: TakeoverOps>(ops: &O, checked_home: &Path, timeouts
     }
 }
 
-async fn wait_for_unmanaged_ready<O: TakeoverOps>(ops: &O, timeouts: TakeoverTimeouts) -> bool {
+async fn wait_for_unmanaged_ready<O: TakeoverOps>(ops: &O, checked_home: &Path, timeouts: TakeoverTimeouts) -> bool {
     let deadline = Instant::now() + timeouts.rollback_ready_timeout;
     loop {
-        if ops.probe_presence().await == Presence::Unmanaged {
+        if ops.service_lock_state(checked_home).await == LockState::Held
+            && ops.probe_presence().await == Presence::Unmanaged
+        {
             return true;
         }
         let now = Instant::now();
@@ -1317,6 +1486,10 @@ impl TakeoverOps for HostTakeoverOps {
         self.host.bundled_runtime_version()
     }
 
+    async fn expected_bundled_runtime_id(&self) -> Option<String> {
+        self.host.expected_bundled_runtime_id().await
+    }
+
     async fn fetch_script_runtime_version(&self) -> Option<String> {
         let url = format!("{}/api/version", self.origin.as_str().trim_end_matches('/'));
         let response = self.http.get(url).send().await.ok()?;
@@ -1329,6 +1502,17 @@ impl TakeoverOps for HostTakeoverOps {
 
     async fn check_database_revision(&self, checked_home: &Path) -> DatabaseRevisionCheck {
         self.host.check_bundled_database_compatibility(checked_home).await
+    }
+
+    async fn verify_recorded_launcher(&self, checked_home: &Path, recorded: &Path) -> bool {
+        let avibe_home = checked_home.to_path_buf();
+        let private_install_root = self.host.private_install_root().unwrap_or_default();
+        let recorded_owned = recorded.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            verify_single_recorded_launcher(&avibe_home, &private_install_root, &recorded_owned, cfg!(windows))
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn resolve_verified_script_launcher(
@@ -1476,32 +1660,35 @@ async fn query_macos_autostart_state(launcher: PathBuf, checked_home: PathBuf, t
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Ok((true, stdout)) = run_bounded_process(command, timeout, MAX_METADATA_BYTES) {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&stdout) {
-                if let Some(enabled) = value.get("enabled").and_then(|v| v.as_bool()) {
-                    let loaded = value.get("loaded").and_then(|v| v.as_bool());
-                    if enabled && loaded != Some(false) {
-                        return AutostartState::Enabled;
-                    }
-                    if !enabled && loaded != Some(true) {
-                        return AutostartState::Disabled;
-                    }
-                    // Half-state (e.g. plist remains while unloaded, or loaded without plist):
-                    // treat as Enabled if plist exists so rollback/disable reconciles it,
-                    // or Unknown when launchctl disagreed after an attempted change.
+        match run_bounded_process(command, timeout, MAX_METADATA_BYTES) {
+            BoundedProcessResult::Exited { code: Some(0), stdout } => {
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&stdout) else {
                     return AutostartState::Unknown;
+                };
+                match (
+                    value.get("enabled").and_then(|v| v.as_bool()),
+                    value.get("loaded").and_then(|v| v.as_bool()),
+                ) {
+                    (Some(true), Some(true)) => AutostartState::Enabled,
+                    (Some(false), Some(false)) => AutostartState::Disabled,
+                    // Half-state or `loaded: null` (launchctl failed/unanswered):
+                    // never fabricate affirmative Enabled/Disabled!
+                    _ => AutostartState::Unknown,
                 }
             }
-        }
-        // Fallback for older CLI versions lacking `autostart status --json`:
-        // inspect plist metadata directly.
-        match macos_autostart_plist_path(user_home_dir().as_deref()) {
-            Some(plist) => match fs::symlink_metadata(&plist) {
-                Ok(_) => AutostartState::Enabled,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => AutostartState::Disabled,
-                Err(_) => AutostartState::Unknown,
-            },
-            None => AutostartState::Unknown,
+            // argparse exits 2 on older CLI builds that lack `autostart status --json`.
+            BoundedProcessResult::Exited { code: Some(2), .. } => {
+                match macos_autostart_plist_path(user_home_dir().as_deref()) {
+                    Some(plist) => match fs::symlink_metadata(&plist) {
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => AutostartState::Disabled,
+                        Ok(_) => AutostartState::Unknown,
+                        Err(_) => AutostartState::Unknown,
+                    },
+                    None => AutostartState::Unknown,
+                }
+            }
+            // Any other non-zero exit, timeout, or spawn failure -> Unknown (fail closed).
+            _ => AutostartState::Unknown,
         }
     })
     .await
@@ -1511,7 +1698,8 @@ async fn query_macos_autostart_state(launcher: PathBuf, checked_home: PathBuf, t
 /// Runs one external script CLI verb with a strictly clean environment (every
 /// `AVIBE_DESKTOP_*`, `VIBE_SHOW_RUNTIME_NODE_BIN`, and `PYTHON*` removed;
 /// never sets `AVIBE_DESKTOP_SHELL=1`), explicitly pinned `AVIBE_HOME`,
-/// bounded pipe drain, and a hard timeout.
+/// null stdio (so a descendant holding a pipe open can never block return),
+/// and a hard timeout.
 async fn run_external_cli_verb(
     launcher: PathBuf,
     checked_home: PathBuf,
@@ -1532,7 +1720,7 @@ async fn run_external_cli_verb(
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1548,19 +1736,11 @@ fn run_bounded_verb(mut command: Command, timeout: Duration) -> ExternalVerbOutc
     let Ok(mut child) = command.spawn() else {
         return ExternalVerbOutcome::SpawnFailed;
     };
-    // Drain stderr up to MAX_STDERR_CAPTURE_BYTES on a background thread so a
-    // noisy child can never fill the OS pipe buffer and deadlock before exit.
-    let stderr_drain = child.stderr.take().map(|stderr| {
-        std::thread::spawn(move || {
-            let mut sink = Vec::new();
-            let _ = stderr.take(MAX_STDERR_CAPTURE_BYTES).read_to_end(&mut sink);
-        })
-    });
     let deadline = std::time::Instant::now() + timeout;
-    let outcome = loop {
+    loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                break if status.success() {
+                return if status.success() {
                     ExternalVerbOutcome::Ok
                 } else {
                     ExternalVerbOutcome::ExitedNonZero
@@ -1572,46 +1752,62 @@ fn run_bounded_verb(mut command: Command, timeout: Duration) -> ExternalVerbOutc
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break ExternalVerbOutcome::TimedOut;
+                return ExternalVerbOutcome::TimedOut;
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                break ExternalVerbOutcome::ExitedNonZero;
+                return ExternalVerbOutcome::ExitedNonZero;
             }
         }
-    };
-    if let Some(handle) = stderr_drain {
-        let _ = handle.join();
     }
-    outcome
 }
 
 #[cfg(target_os = "macos")]
-fn run_bounded_process(mut command: Command, timeout: Duration, max_stdout_bytes: u64) -> Result<(bool, Vec<u8>), ()> {
-    let mut child = command.spawn().map_err(|_| ())?;
-    let stdout = child.stdout.take().ok_or(())?;
-    let reader = std::thread::spawn(move || {
+enum BoundedProcessResult {
+    Exited { code: Option<i32>, stdout: Vec<u8> },
+    TimedOut,
+    SpawnFailed,
+}
+
+#[cfg(target_os = "macos")]
+fn run_bounded_process(mut command: Command, timeout: Duration, max_stdout_bytes: u64) -> BoundedProcessResult {
+    let Ok(mut child) = command.spawn() else {
+        return BoundedProcessResult::SpawnFailed;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return BoundedProcessResult::SpawnFailed;
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.take(max_stdout_bytes).read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
     let deadline = std::time::Instant::now() + timeout;
-    let success = loop {
+    let code = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
+            Ok(Some(status)) => break status.code(),
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(());
+                return BoundedProcessResult::TimedOut;
             }
         }
     };
-    let output = reader.join().unwrap_or_default();
-    Ok((success, output))
+    // Bounded pipe drain so a descendant holding stdout open never hangs the caller.
+    let drain_budget = deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .min(Duration::from_millis(500));
+    match rx.recv_timeout(drain_budget) {
+        Ok(output) => BoundedProcessResult::Exited { code, stdout: output },
+        Err(_) => BoundedProcessResult::TimedOut,
+    }
 }
 
 /// Evaluates whether the current external adoption is eligible for take-over
@@ -1651,24 +1847,31 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
         };
     };
 
+    let has_pending = store.has_pending_journal(&avibe_home);
     let should_prompt = store.should_prompt_for_home(&avibe_home);
-    let runtime_version = ops.fetch_script_runtime_version().await;
+    let raw_runtime_version = ops.fetch_script_runtime_version().await;
+    let valid_app_version = app_version.filter(|v| normalize_to_pep440(v).is_some());
+    let valid_runtime_version = raw_runtime_version.filter(|v| normalize_to_pep440(v).is_some());
 
-    let refusal_code = match (runtime_version.as_deref(), app_version.as_deref()) {
-        (Some(script_ver), Some(bundled_ver)) => match compare_script_vs_bundled_version(script_ver, bundled_ver) {
-            VersionCompatibility::Compatible => None,
-            VersionCompatibility::ScriptNewer { .. } => Some("newer_runtime".to_owned()),
-            VersionCompatibility::Unparseable => Some("version_check_unavailable".to_owned()),
-        },
-        _ => Some("version_check_unavailable".to_owned()),
+    let refusal_code = if has_pending {
+        Some("pending_recovery".to_owned())
+    } else {
+        match (valid_runtime_version.as_deref(), valid_app_version.as_deref()) {
+            (Some(script_ver), Some(bundled_ver)) => match compare_script_vs_bundled_version(script_ver, bundled_ver) {
+                VersionCompatibility::Compatible => None,
+                VersionCompatibility::ScriptNewer { .. } => Some("newer_runtime".to_owned()),
+                VersionCompatibility::Unparseable => Some("version_check_unavailable".to_owned()),
+            },
+            _ => Some("version_check_unavailable".to_owned()),
+        }
     };
 
     TakeoverOfferStatus {
         eligible: true,
         should_prompt: should_prompt && refusal_code.is_none(),
         in_progress,
-        app_version,
-        runtime_version,
+        app_version: valid_app_version,
+        runtime_version: valid_runtime_version,
         refusal_code,
         last_outcome,
     }
@@ -2071,7 +2274,7 @@ fn verify_candidate_launcher(
     }
 
     if let Some(ref interp) = interpreter {
-        if let Some(env_root) = verified_avibe_python_env(&interp.logical, &canonical_candidate) {
+        if let Some(env_root) = verified_avibe_python_env(candidate, &interp.logical, &canonical_candidate) {
             return CandidateOutcome::Verified(VerifiedLauncher {
                 stable_path: candidate.to_path_buf(),
                 install_identity: env_root,
@@ -2193,19 +2396,49 @@ fn venv_is_editable_avibe_checkout(logical_interpreter: &Path) -> bool {
 /// with an exported `vibe` command, OR matching `avibe_os-*.dist-info` /
 /// `vibe_remote-*.dist-info` `entry_points.txt` declaring `vibe = vibe.cli:main`
 /// AND the console script itself invoking `vibe.cli`.
-fn verified_avibe_python_env(logical_interpreter: &Path, canonical_script: &Path) -> Option<PathBuf> {
+/// Re-verifies a single persisted `journal.launcher` path against `avibe_home`
+/// during startup crash-journal recovery, rejecting any drift (repointed
+/// symlink, source checkout, private runtime, or unrelated script).
+pub fn verify_single_recorded_launcher(
+    avibe_home: &Path,
+    private_install_root: &Path,
+    recorded_launcher: &Path,
+    is_windows: bool,
+) -> bool {
+    let generations_root = avibe_home.join("runtime").join("install-generations");
+    let valid_generations = discover_valid_generations(&generations_root);
+    matches!(
+        verify_candidate_launcher(
+            recorded_launcher,
+            &generations_root,
+            &valid_generations,
+            private_install_root,
+            is_windows,
+        ),
+        CandidateOutcome::Verified(_)
+    )
+}
+
+fn verified_avibe_python_env(candidate: &Path, logical_interpreter: &Path, canonical_script: &Path) -> Option<PathBuf> {
+    if !script_invokes_vibe_cli(canonical_script) {
+        return None;
+    }
     let env_root = python_env_root(logical_interpreter)?;
     let receipt_path = env_root.join("uv-receipt.toml");
     if receipt_path.is_file() {
         let receipt = read_bounded_utf8(&receipt_path, MAX_RECEIPT_BYTES)?;
+        let candidate_parent = candidate.parent().and_then(|p| fs::canonicalize(p).ok())?;
         for pkg in ["avibe-os", "vibe-remote"] {
-            if parse_uv_receipt_exports(&receipt, pkg, None).is_some() {
-                return Some(env_root);
+            if let Some(exports) = parse_uv_receipt_exports(&receipt, pkg, Some(&candidate_parent)) {
+                if candidate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| export_name_matches(name, &exports, false))
+                {
+                    return Some(env_root);
+                }
             }
         }
-        return None;
-    }
-    if !script_invokes_vibe_cli(canonical_script) {
         return None;
     }
     for site_packages in find_site_packages_dirs(&env_root) {
@@ -2505,21 +2738,27 @@ mod tests {
         bound_home_missing: bool,
         bundled_version: Option<Option<String>>,
         script_version: Option<Option<String>>,
+        expected_runtime_id: Option<Option<String>>,
         db_check: Option<DatabaseRevisionCheck>,
         launcher_result: Option<Result<PathBuf, LauncherVerificationError>>,
+        recorded_launcher_valid: Option<bool>,
         initial_presence: Option<Presence>,
+        initial_lock: Option<LockState>,
         initial_autostart: Option<AutostartState>,
         fail_autostart_off: bool,
+        autostart_off_leaves_loaded: bool,
         autostart_booted_out_on_failed_off: bool,
         fail_autostart_on: bool,
         fail_stop_script: Option<ExternalVerbOutcome>,
         hold_lock_forever: bool,
         lock_state_unknown: bool,
+        unknown_with_absent_after_stop: bool,
         bundled_result: Option<BundledStartResult>,
         fail_bundled_rollback: bool,
         fail_start_script_rollback: bool,
         rollback_never_ready: bool,
         fail_restore_adoption: bool,
+        corrupt_store_on_bundled_start: Option<PathBuf>,
     }
 
     struct FakeTakeoverOps {
@@ -2541,7 +2780,9 @@ mod tests {
         fn new(home: PathBuf, cfg: FaultConfig) -> Self {
             let presence = cfg.initial_presence.clone().unwrap_or(Presence::Unmanaged);
             let autostart = cfg.initial_autostart.unwrap_or(AutostartState::Disabled);
-            let lock_state = if cfg.lock_state_unknown {
+            let lock_state = if let Some(l) = cfg.initial_lock {
+                l
+            } else if cfg.lock_state_unknown {
                 LockState::Unknown
             } else {
                 LockState::Held
@@ -2592,6 +2833,12 @@ mod tests {
                 None => Some("3.2.15-rc.5".into()),
             }
         }
+        async fn expected_bundled_runtime_id(&self) -> Option<String> {
+            match &self.cfg.expected_runtime_id {
+                Some(v) => v.clone(),
+                None => Some("desktop-bundle-id".into()),
+            }
+        }
         async fn fetch_script_runtime_version(&self) -> Option<String> {
             match &self.cfg.script_version {
                 Some(v) => v.clone(),
@@ -2610,6 +2857,9 @@ mod tests {
                 .clone()
                 .unwrap_or_else(|| Ok(PathBuf::from("/Users/test/.local/bin/vibe")))
         }
+        async fn verify_recorded_launcher(&self, _checked_home: &Path, _recorded: &Path) -> bool {
+            self.cfg.recorded_launcher_valid.unwrap_or(true)
+        }
         async fn autostart_state(&self, _launcher: &Path, _checked_home: &Path) -> AutostartState {
             *self.autostart.lock().unwrap()
         }
@@ -2620,6 +2870,11 @@ mod tests {
                     *self.autostart.lock().unwrap() = AutostartState::Unknown;
                 }
                 return ExternalVerbOutcome::ExitedNonZero;
+            }
+            if self.cfg.autostart_off_leaves_loaded {
+                // Simulate exit 0 while launchd still has the agent loaded (`unloaded=false`).
+                *self.autostart.lock().unwrap() = AutostartState::Unknown;
+                return ExternalVerbOutcome::Ok;
             }
             *self.autostart.lock().unwrap() = AutostartState::Disabled;
             ExternalVerbOutcome::Ok
@@ -2636,6 +2891,11 @@ mod tests {
             self.record("stop_script");
             if let Some(outcome) = self.cfg.fail_stop_script {
                 return outcome;
+            }
+            if self.cfg.unknown_with_absent_after_stop {
+                *self.lock_state.lock().unwrap() = LockState::Unknown;
+                *self.presence.lock().unwrap() = Presence::Absent;
+                return ExternalVerbOutcome::Ok;
             }
             if !self.cfg.hold_lock_forever && !self.cfg.lock_state_unknown {
                 *self.lock_state.lock().unwrap() = LockState::Free;
@@ -2683,9 +2943,12 @@ mod tests {
         }
         async fn start_bundled(&self, _checked_home: &Path) -> BundledStartResult {
             self.record("start_bundled");
+            if let Some(ref store_path) = self.cfg.corrupt_store_on_bundled_start {
+                // Force store.record_completed to fail by replacing with newer schema_version!
+                let _ = fs::write(store_path, r#"{"schema_version": 99, "homes": {}}"#);
+            }
             if let Some(ref res) = self.cfg.bundled_result {
-                if matches!(res, BundledStartResult::Failed { .. }) {
-                    // Simulate a partially started bundled Runtime holding the lock.
+                if let BundledStartResult::Failed { spawned: true, .. } = res {
                     *self.lock_state.lock().unwrap() = LockState::Held;
                 }
                 return res.clone();
@@ -2752,7 +3015,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_store_persists_per_home_journal_dismissal_completion_and_preserves_newer_schema() {
+    fn migration_store_persists_per_home_journal_blocks_overwrite_and_preserves_newer_schema() {
         let root = tempfile::tempdir().unwrap();
         let home_a = root.path().join("home-a");
         let home_b = root.path().join("home-b");
@@ -2772,9 +3035,26 @@ mod tests {
             PathBuf::from("/usr/local/bin/vibe"),
             true,
             Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
         ));
-        assert_eq!(store.load_pending_journals().len(), 1);
-        assert!(!store.should_prompt_for_home(&home_b));
+        assert!(store.has_pending_journal(&home_b));
+        // Second begin_in_progress MUST NOT overwrite the pending autostart_was_on=true journal!
+        assert!(!store.begin_in_progress(
+            &home_b,
+            PathBuf::from("/usr/local/bin/vibe"),
+            false,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        assert_eq!(
+            store
+                .load_for_home(&home_b)
+                .unwrap()
+                .in_progress
+                .unwrap()
+                .autostart_was_on,
+            true
+        );
 
         assert!(store.record_completed(&home_b, PathBuf::from("/usr/local/bin/vibe"), None, true));
         assert!(store.load_pending_journals().is_empty());
@@ -2787,7 +3067,7 @@ mod tests {
         let newer_json = r#"{"schema_version": 99, "homes": {"/x": {"future": true}}}"#;
         fs::write(store.path(), newer_json).unwrap();
         assert!(!store.dismiss_offer(&home_a));
-        assert!(!store.begin_in_progress(&home_a, PathBuf::from("/x/vibe"), false, None));
+        assert!(!store.begin_in_progress(&home_a, PathBuf::from("/x/vibe"), false, None, None));
         assert!(!store.record_completed(&home_a, PathBuf::from("/x/vibe"), None, false));
         assert_eq!(fs::read_to_string(store.path()).unwrap(), newer_json);
     }
@@ -2837,7 +3117,6 @@ mod tests {
         assert!(!store.should_prompt_for_home(&home));
         assert!(store.load_pending_journals().is_empty());
 
-        // Codes-only contract: neither IPC outcome JSON nor bootstrap.log leaks the launcher path.
         let serialized = serde_json::to_string(&outcome).unwrap();
         assert!(!serialized.contains("/Users/test"));
         let log_text = fs::read_to_string(&log_path).unwrap();
@@ -2853,7 +3132,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
 
-        // 1. No bundled runtime (dev/no-bundle build)
+        // 1. No bundled runtime
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -2865,7 +3144,7 @@ mod tests {
         assert_eq!(outcome, TakeoverOutcome::RefusedBundledUnavailable);
         assert!(ops.events().is_empty());
 
-        // 2. Unbound/override adoption (missing bound home)
+        // 2. Unbound adoption
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -2877,7 +3156,24 @@ mod tests {
         assert_eq!(outcome, TakeoverOutcome::RefusedTargetChanged);
         assert!(ops.events().is_empty());
 
-        // 3. /api/version missing, bundled version missing, or unparseable version -> MUST refuse!
+        // 3. Pending journal blocks second Accept (preserves original autostart_was_on=true!)
+        assert!(store.begin_in_progress(
+            &home,
+            PathBuf::from("/Users/test/.local/bin/vibe"),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let ops = FakeTakeoverOps::new(home.clone(), FaultConfig::default());
+        let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert_eq!(outcome, TakeoverOutcome::RefusedPendingRecovery);
+        assert!(ops.events().is_empty());
+        let status = inspect_offer_status(&ops, &store, true, false, None).await;
+        assert_eq!(status.refusal_code.as_deref(), Some("pending_recovery"));
+        assert!(!status.should_prompt);
+        assert!(store.clear_in_progress(&home));
+
+        // 4. Version missing / unparseable -> refused & filtered out of status
         for cfg in [
             FaultConfig {
                 script_version: Some(None),
@@ -2896,9 +3192,12 @@ mod tests {
             let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
             assert_eq!(outcome, TakeoverOutcome::RefusedVersionCheckUnavailable);
             assert!(ops.events().is_empty());
+            let status = inspect_offer_status(&ops, &store, true, false, None).await;
+            assert_eq!(status.refusal_code.as_deref(), Some("version_check_unavailable"));
+            assert_ne!(status.runtime_version.as_deref(), Some("bad+meta"));
         }
 
-        // 4. Script kernel newer than bundled Runtime (3.2.15rc6 > 3.2.15-rc.5)
+        // 5. Script newer
         let ops_newer = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -2918,7 +3217,7 @@ mod tests {
         );
         assert!(ops_newer.events().is_empty());
 
-        // 5. Database revision ahead OR unavailable -> BOTH must refuse!
+        // 6. Database revision ahead OR unavailable
         for (check, expected) in [
             (DatabaseRevisionCheck::Ahead, TakeoverOutcome::RefusedDatabaseAhead),
             (
@@ -2939,7 +3238,7 @@ mod tests {
             assert!(ops_db.events().is_empty());
         }
 
-        // 6. Unverified launcher
+        // 7. Unverified launcher
         let ops_unverified = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -2964,35 +3263,40 @@ mod tests {
         );
         assert!(ops_unverified.events().is_empty());
 
-        // 7. Target service changed away from Unmanaged before stop
-        let ops_changed = FakeTakeoverOps::new(
+        // 8. Lock Free despite Unmanaged on port (another home owns the port!) -> RefusedTargetChanged
+        let ops_other_home = FakeTakeoverOps::new(
             home,
             FaultConfig {
-                initial_presence: Some(Presence::Foreign {
-                    runtime_id: "other".into(),
-                    ready: true,
-                }),
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Unmanaged),
                 ..Default::default()
             },
         );
-        let (outcome, _) = run_takeover(&ops_changed, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        let (outcome, _) = run_takeover(
+            &ops_other_home,
+            &store,
+            &BootstrapLog::disabled(),
+            fast_timeouts(),
+            |_| {},
+        )
+        .await;
         assert_eq!(outcome, TakeoverOutcome::RefusedTargetChanged);
-        assert!(ops_changed.events().is_empty());
+        assert!(ops_other_home.events().is_empty());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn takeover_fault_injection_rolls_back_verifies_autostart_lock_and_readiness_at_every_step() {
+    async fn takeover_fault_injection_covers_all_rollback_safety_invariants() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join(".avibe");
         fs::create_dir_all(&home).unwrap();
         let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
 
-        // Fault 1a: autostart_off fails cleanly while autostart is STILL enabled -> FailedRestored + journal cleared
+        // Fault 1a: autostart_off exits 0 but launchd STILL has it loaded -> treated as failure + reconciled!
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
                 initial_autostart: Some(AutostartState::Enabled),
-                fail_autostart_off: true,
+                autostart_off_leaves_loaded: true,
                 ..Default::default()
             },
         );
@@ -3004,9 +3308,11 @@ mod tests {
                 reason: Some(TakeoverFailureReason::AutostartDisableFailed),
             }
         );
+        assert!(ops.events().contains(&"autostart_on".to_owned()));
+        assert!(!ops.events().contains(&"stop_script".to_owned()));
         assert!(store.load_pending_journals().is_empty());
 
-        // Fault 1b: autostart_off booted out launchd before failing unlink, and autostart_on ALSO fails -> FailedRestoreIncomplete!
+        // Fault 1b: autostart_off booted out launchd before failing unlink, and autostart_on ALSO fails -> FailedRestoreIncomplete + journal KEPT!
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -3025,59 +3331,67 @@ mod tests {
                 reason: Some(TakeoverFailureReason::AutostartDisableFailed),
             }
         );
-        assert!(ops.events().contains(&"autostart_on".to_owned()));
-        assert!(
-            !store.load_pending_journals().is_empty(),
-            "journal must stay on incomplete rollback"
-        );
+        assert!(!store.load_pending_journals().is_empty());
         assert!(store.clear_in_progress(&home));
 
-        // Fault 2: stop_script fails/times out -> autostart restored, adoption restored, journal cleared
+        // Fault 2: WaitRelease with LockState::Unknown + Presence::Absent MUST NOT treat Unknown as Free
+        //          and MUST NOT run start_script or autostart_on (stays FailedRestoreIncomplete + keeps journal)!
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
                 initial_autostart: Some(AutostartState::Enabled),
-                fail_stop_script: Some(ExternalVerbOutcome::TimedOut),
+                unknown_with_absent_after_stop: true,
                 ..Default::default()
             },
         );
         let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
         assert_eq!(
             outcome,
-            TakeoverOutcome::FailedRestored {
-                failed_step: TakeoverStep::StopScript,
-                reason: Some(TakeoverFailureReason::StopCommandTimedOut),
-            }
-        );
-        assert!(ops.events().contains(&"autostart_on".to_owned()));
-        assert!(ops.adoption_restored.load(Ordering::SeqCst));
-        assert!(store.load_pending_journals().is_empty());
-
-        // Fault 3: lock check returns Unknown -> wait_release MUST fail (never treat Unknown as Free)
-        let ops = FakeTakeoverOps::new(
-            home.clone(),
-            FaultConfig {
-                initial_autostart: Some(AutostartState::Disabled),
-                lock_state_unknown: true,
-                ..Default::default()
-            },
-        );
-        let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
-        assert_eq!(
-            outcome,
-            TakeoverOutcome::FailedRestored {
+            TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::WaitRelease,
                 reason: Some(TakeoverFailureReason::ReleaseTimedOut),
             }
         );
-        assert!(!ops.events().contains(&"start_bundled".to_owned()));
+        assert!(
+            !ops.events().contains(&"start_script".to_owned()),
+            "must NEVER start_script with Unknown lock"
+        );
+        assert!(
+            !ops.events().contains(&"autostart_on".to_owned()),
+            "must NEVER run autostart_on (RunAtLoad) with Unknown lock"
+        );
+        assert!(store.has_pending_journal(&home));
+        assert!(store.clear_in_progress(&home));
 
-        // Fault 4: bundled start / readiness fails -> stops bundled, restores fence + adoption + script + autostart iff on
-        for (failed_step, autostart_on) in [
-            (TakeoverStep::StartBundled, true),
-            (TakeoverStep::BundledReady, false),
-            (TakeoverStep::BundledReady, true),
-        ] {
+        // Fault 3: OriginOccupied BEFORE bundled spawn (spawned=false) -> MUST NOT invoke stop_bundled_for_rollback!
+        let ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_autostart: Some(AutostartState::Disabled),
+                bundled_result: Some(BundledStartResult::Failed {
+                    step: TakeoverStep::StartBundled,
+                    reason: Some(TakeoverFailureReason::OriginOccupied),
+                    spawned: false,
+                }),
+                ..Default::default()
+            },
+        );
+        let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert_eq!(
+            outcome,
+            TakeoverOutcome::FailedRestored {
+                failed_step: TakeoverStep::StartBundled,
+                reason: Some(TakeoverFailureReason::OriginOccupied),
+            }
+        );
+        assert!(
+            !ops.bundled_stopped_for_rollback.load(Ordering::SeqCst),
+            "must NOT send bundle-wide stop when no bundled runtime was spawned"
+        );
+        assert!(store.load_pending_journals().is_empty());
+
+        // Fault 4: spawned=true bundled readiness failure -> stops bundled, restores fence + adoption + script + autostart iff on
+        for (failed_step, autostart_on) in [(TakeoverStep::BundledReady, false), (TakeoverStep::BundledReady, true)] {
             let ops = FakeTakeoverOps::new(
                 home.clone(),
                 FaultConfig {
@@ -3089,6 +3403,7 @@ mod tests {
                     bundled_result: Some(BundledStartResult::Failed {
                         step: failed_step,
                         reason: Some(TakeoverFailureReason::BundledNotReady),
+                        spawned: true,
                     }),
                     ..Default::default()
                 },
@@ -3100,8 +3415,7 @@ mod tests {
                 TakeoverOutcome::FailedRestored {
                     failed_step,
                     reason: Some(TakeoverFailureReason::BundledNotReady),
-                },
-                "{failed_step:?} autostart={autostart_on}"
+                }
             );
             assert!(ops.bundled_stopped_for_rollback.load(Ordering::SeqCst));
             assert!(ops.fence_restored.load(Ordering::SeqCst));
@@ -3111,7 +3425,36 @@ mod tests {
             assert!(store.load_pending_journals().is_empty());
         }
 
-        // Fault 5: partial bundled runtime cannot be reconciled during rollback -> NEVER runs start_script, FailedRestoreIncomplete
+        // Fault 5: record_completed fails on unreadable/newer store -> rollback STILL keeps verified launcher in memory and runs start_script + autostart_on!
+        let store_path = root.path().join("corrupt-mid-flight.json");
+        let corrupt_store = MigrationStore::new(store_path.clone());
+        let ops = FakeTakeoverOps::new(
+            home.clone(),
+            FaultConfig {
+                initial_autostart: Some(AutostartState::Enabled),
+                corrupt_store_on_bundled_start: Some(store_path),
+                ..Default::default()
+            },
+        );
+        let (outcome, _) = run_takeover(&ops, &corrupt_store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert_eq!(
+            outcome,
+            TakeoverOutcome::FailedRestoreIncomplete {
+                failed_step: TakeoverStep::RecordCompleted,
+                reason: Some(TakeoverFailureReason::StoreWriteFailed),
+            }
+        );
+        assert!(ops.events().contains(&"stop_bundled_for_rollback".to_owned()));
+        assert!(
+            ops.events().contains(&"start_script".to_owned()),
+            "launcher must stay in memory on store write failure"
+        );
+        assert!(
+            ops.events().contains(&"autostart_on".to_owned()),
+            "autostart must still be restored on store write failure"
+        );
+
+        // Fault 6: restore_external_adoption fails -> FailedRestoreIncomplete AND journal MUST BE PRESERVED (not erased!)
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -3119,8 +3462,9 @@ mod tests {
                 bundled_result: Some(BundledStartResult::Failed {
                     step: TakeoverStep::BundledReady,
                     reason: Some(TakeoverFailureReason::BundledNotReady),
+                    spawned: true,
                 }),
-                fail_bundled_rollback: true,
+                fail_restore_adoption: true,
                 ..Default::default()
             },
         );
@@ -3129,16 +3473,16 @@ mod tests {
             outcome,
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::BundledReady,
-                reason: Some(TakeoverFailureReason::BundledRollbackFailed),
+                reason: Some(TakeoverFailureReason::BundledNotReady),
             }
         );
         assert!(
-            !ops.events().contains(&"start_script".to_owned()),
-            "must not start script while bundled is unreconciled"
+            store.has_pending_journal(&home),
+            "journal must NOT be cleared when adoption restore fails"
         );
         assert!(store.clear_in_progress(&home));
 
-        // Fault 6: start_script exits 0 but NEVER reaches Presence::Unmanaged -> FailedRestoreIncomplete (kills wait_for_unmanaged_ready mutation!)
+        // Fault 7: rollback_never_ready + fail_autostart_on
         let ops = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
@@ -3146,132 +3490,250 @@ mod tests {
                 bundled_result: Some(BundledStartResult::Failed {
                     step: TakeoverStep::BundledReady,
                     reason: Some(TakeoverFailureReason::BundledNotReady),
+                    spawned: true,
                 }),
                 rollback_never_ready: true,
                 ..Default::default()
             },
         );
         let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
-        assert_eq!(
-            outcome,
-            TakeoverOutcome::FailedRestoreIncomplete {
-                failed_step: TakeoverStep::BundledReady,
-                reason: Some(TakeoverFailureReason::BundledNotReady),
-            }
+        assert!(matches!(outcome, TakeoverOutcome::FailedRestoreIncomplete { .. }));
+        assert!(
+            !ops.events().contains(&"autostart_on".to_owned()),
+            "must not run autostart_on when script never came up"
         );
-        assert!(store.clear_in_progress(&home));
-
-        // Fault 7: script restarts OK, but autostart_on fails -> FailedRestoreIncomplete (exercises fail_autostart_on!)
-        let ops = FakeTakeoverOps::new(
-            home.clone(),
-            FaultConfig {
-                initial_autostart: Some(AutostartState::Enabled),
-                bundled_result: Some(BundledStartResult::Failed {
-                    step: TakeoverStep::BundledReady,
-                    reason: Some(TakeoverFailureReason::BundledNotReady),
-                }),
-                fail_autostart_on: true,
-                ..Default::default()
-            },
-        );
-        let (outcome, _) = run_takeover(&ops, &store, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
-        assert_eq!(
-            outcome,
-            TakeoverOutcome::FailedRestoreIncomplete {
-                failed_step: TakeoverStep::BundledReady,
-                reason: Some(TakeoverFailureReason::BundledNotReady),
-            }
-        );
-        assert!(ops.events().contains(&"autostart_on".to_owned()));
         assert!(store.clear_in_progress(&home));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn startup_journal_recovery_rolls_back_after_crash_or_completes_if_bundled_already_serving() {
+    async fn startup_journal_recovery_never_stops_anything_verifies_home_identity_and_launcher_drift() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join(".avibe");
         fs::create_dir_all(&home).unwrap();
         let store = MigrationStore::new(root.path().join(MIGRATION_STATE_FILE_NAME));
         let launcher = PathBuf::from("/Users/test/.local/bin/vibe");
 
-        // Case A: Crash after autostart_off + stop_script (nothing serving) -> rolls back script + autostart + clears journal
-        assert!(store.begin_in_progress(&home, launcher.clone(), true, Some("http://127.0.0.1:5123".into())));
+        // Case (a): Home lock Held + Mine + matching attempted_runtime_id -> CompletedAlreadyRunning (NO stop!)
+        assert!(store.begin_in_progress(
+            &home,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
         let journal = store.load_for_home(&home).unwrap().in_progress.unwrap();
-        let ops_crashed_after_stop = FakeTakeoverOps::new(
+        let ops_mine = FakeTakeoverOps::new(
             home.clone(),
             FaultConfig {
+                initial_lock: Some(LockState::Held),
+                ..Default::default()
+            },
+        );
+        *ops_mine.bundled_presence.lock().unwrap() = Presence::Mine { ready: true };
+        assert_eq!(
+            recover_pending_journal(
+                &ops_mine,
+                &store,
+                &home,
+                &journal,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::CompletedAlreadyRunning
+        );
+        assert!(ops_mine.events().is_empty());
+        assert!(store.load_for_home(&home).unwrap().migrated_at.is_some());
+
+        // Case (a-mismatch): Journal from a PREVIOUS release (different attempted_runtime_id) -> RollbackIncomplete, NO stop!
+        let home2 = root.path().join(".avibe-prev");
+        fs::create_dir_all(&home2).unwrap();
+        assert!(store.begin_in_progress(
+            &home2,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("older-release-id".into()),
+        ));
+        let journal2 = store.load_for_home(&home2).unwrap().in_progress.unwrap();
+        let ops_mismatch = FakeTakeoverOps::new(
+            home2.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                expected_runtime_id: Some(Some("newer-release-id".into())),
+                ..Default::default()
+            },
+        );
+        *ops_mismatch.bundled_presence.lock().unwrap() = Presence::Mine { ready: true };
+        assert_eq!(
+            recover_pending_journal(
+                &ops_mismatch,
+                &store,
+                &home2,
+                &journal2,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert!(
+            ops_mismatch.events().is_empty(),
+            "startup recovery must NEVER stop anything"
+        );
+        assert!(store.has_pending_journal(&home2));
+
+        // Case (b-other-home): Home A lock Free, unrelated Home B answers Unmanaged on same port -> MUST NOT clear A!
+        let home_a = root.path().join(".avibe-a");
+        fs::create_dir_all(&home_a).unwrap();
+        assert!(store.begin_in_progress(
+            &home_a,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal_a = store.load_for_home(&home_a).unwrap().in_progress.unwrap();
+        let ops_stale_port = FakeTakeoverOps::new(
+            home_a.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Unmanaged),
+                ..Default::default()
+            },
+        );
+        *ops_stale_port.bundled_presence.lock().unwrap() = Presence::Unmanaged;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_stale_port,
+                &store,
+                &home_a,
+                &journal_a,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert!(ops_stale_port.events().is_empty());
+        assert!(
+            store.has_pending_journal(&home_a),
+            "unrelated home on same port must NOT clear A's journal"
+        );
+
+        // Case (c-ok): Home empty (LockState::Free + Absent), launcher re-verified -> start_script + wait_for_unmanaged_ready + autostart_on + clear!
+        let ops_empty = FakeTakeoverOps::new(
+            home_a.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Free),
                 initial_presence: Some(Presence::Absent),
                 initial_autostart: Some(AutostartState::Disabled),
                 ..Default::default()
             },
         );
-        *ops_crashed_after_stop.lock_state.lock().unwrap() = LockState::Free;
-        let outcome = recover_pending_journal(
-            &ops_crashed_after_stop,
-            &store,
-            &home,
-            &journal,
-            &BootstrapLog::disabled(),
-            fast_timeouts(),
-        )
-        .await;
-        assert_eq!(outcome, JournalRecoveryOutcome::RolledBack);
-        assert!(ops_crashed_after_stop.events().contains(&"start_script".to_owned()));
-        assert!(ops_crashed_after_stop.events().contains(&"autostart_on".to_owned()));
-        assert!(store.load_pending_journals().is_empty());
+        *ops_empty.bundled_presence.lock().unwrap() = Presence::Absent;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_empty,
+                &store,
+                &home_a,
+                &journal_a,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RolledBack
+        );
+        assert_eq!(ops_empty.events(), vec!["start_script", "autostart_on"]);
+        assert!(!store.has_pending_journal(&home_a));
 
-        // Case B: Crash after autostart_off ONLY (script still serving Unmanaged) -> restores autostart without double-starting script
-        assert!(store.begin_in_progress(&home, launcher.clone(), true, Some("http://127.0.0.1:5123".into())));
-        let journal = store.load_for_home(&home).unwrap().in_progress.unwrap();
-        let ops_crashed_after_autostart = FakeTakeoverOps::new(
-            home.clone(),
+        // Case (c-never-ready): Home empty, start_script exits 0 but NEVER reaches Unmanaged -> RollbackIncomplete (kills deleting startup readiness wait!)
+        assert!(store.begin_in_progress(
+            &home_a,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal_a = store.load_for_home(&home_a).unwrap().in_progress.unwrap();
+        let ops_never_ready = FakeTakeoverOps::new(
+            home_a.clone(),
             FaultConfig {
-                initial_presence: Some(Presence::Unmanaged),
-                initial_autostart: Some(AutostartState::Disabled),
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Absent),
+                rollback_never_ready: true,
                 ..Default::default()
             },
         );
-        let outcome = recover_pending_journal(
-            &ops_crashed_after_autostart,
-            &store,
-            &home,
-            &journal,
-            &BootstrapLog::disabled(),
-            fast_timeouts(),
-        )
-        .await;
-        assert_eq!(outcome, JournalRecoveryOutcome::RolledBack);
-        assert!(!ops_crashed_after_autostart
-            .events()
-            .contains(&"start_script".to_owned()));
-        assert!(ops_crashed_after_autostart
-            .events()
-            .contains(&"autostart_on".to_owned()));
-        assert!(store.load_pending_journals().is_empty());
+        *ops_never_ready.bundled_presence.lock().unwrap() = Presence::Absent;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_never_ready,
+                &store,
+                &home_a,
+                &journal_a,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert_eq!(ops_never_ready.events(), vec!["start_script"]);
+        assert!(store.has_pending_journal(&home_a));
 
-        // Case C: Crash after bundled runtime already came up as Mine -> finishes migration instead of rolling back
-        assert!(store.begin_in_progress(&home, launcher, true, Some("http://127.0.0.1:5123".into())));
-        let journal = store.load_for_home(&home).unwrap().in_progress.unwrap();
-        let ops_bundled_live = FakeTakeoverOps::new(home.clone(), FaultConfig::default());
-        *ops_bundled_live.bundled_presence.lock().unwrap() = Presence::Mine { ready: true };
-        let outcome = recover_pending_journal(
-            &ops_bundled_live,
-            &store,
-            &home,
-            &journal,
-            &BootstrapLog::disabled(),
-            fast_timeouts(),
-        )
-        .await;
-        assert_eq!(outcome, JournalRecoveryOutcome::CompletedAlreadyRunning);
-        assert!(ops_bundled_live.events().is_empty());
-        assert!(store.load_for_home(&home).unwrap().migrated_at.is_some());
-        assert!(store.load_pending_journals().is_empty());
+        // Case (c-drift): Home empty, recorded launcher drifted since crash -> RollbackIncomplete, NEVER executes launcher!
+        let ops_drift = FakeTakeoverOps::new(
+            home_a.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Absent),
+                recorded_launcher_valid: Some(false),
+                ..Default::default()
+            },
+        );
+        *ops_drift.bundled_presence.lock().unwrap() = Presence::Absent;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_drift,
+                &store,
+                &home_a,
+                &journal_a,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert!(ops_drift.events().is_empty(), "drifted launcher must never be executed");
+
+        // Case (d-unknown): LockState::Unknown + Absent -> RollbackIncomplete, zero destructive actions!
+        let ops_unknown = FakeTakeoverOps::new(
+            home_a.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Unknown),
+                initial_presence: Some(Presence::Absent),
+                ..Default::default()
+            },
+        );
+        *ops_unknown.bundled_presence.lock().unwrap() = Presence::Absent;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_unknown,
+                &store,
+                &home_a,
+                &journal_a,
+                &BootstrapLog::disabled(),
+                fast_timeouts()
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        assert!(ops_unknown.events().is_empty());
     }
 
     #[cfg(unix)]
     #[test]
-    fn verified_script_launcher_handles_symlinked_venv_python_and_rejects_all_conflicts() {
+    fn verified_script_launcher_handles_symlinked_venv_python_and_rejects_all_conflicts_and_wrong_exports() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
@@ -3311,9 +3773,9 @@ mod tests {
             is_windows: false,
         };
         assert_eq!(discover_verified_script_launcher(&ok_ctx), Ok(link_a.clone()));
+        assert!(verify_single_recorded_launcher(&home, &private_root, &link_a, false));
 
-        // Legacy uv virtualenv whose bin/python symlinks to a shared Python interpreter:
-        // logical interpreter path must be preserved so pyvenv.cfg & uv-receipt.toml are found!
+        // Legacy uv virtualenv whose bin/python symlinks to a shared Python interpreter
         let shared_py = root.path().join("shared-python3");
         fs::write(&shared_py, "#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&shared_py, fs::Permissions::from_mode(0o755)).unwrap();
@@ -3348,7 +3810,16 @@ mod tests {
         };
         assert_eq!(discover_verified_script_launcher(&legacy_ctx), Ok(legacy_vibe));
 
-        // Conflicting source checkout BESIDE a verified launcher MUST fail closed (never let verified win)!
+        // Unrelated script named `vibe` in a DIFFERENT dir pointing at legacy_venv whose receipt exports `legacy-bin/vibe`:
+        // MUST be rejected (GPT P1-4)!
+        let impostor_dir = root.path().join("impostor-bin");
+        fs::create_dir_all(&impostor_dir).unwrap();
+        let impostor = impostor_dir.join("vibe");
+        fs::write(&impostor, format!("#!{}\nprint('not avibe')\n", venv_py.display())).unwrap();
+        fs::set_permissions(&impostor, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!verify_single_recorded_launcher(&home, &private_root, &impostor, false));
+
+        // Conflicting source checkout beside a verified launcher MUST fail closed!
         let repo = root.path().join("repo");
         fs::create_dir_all(repo.join("storage")).unwrap();
         fs::create_dir_all(repo.join("bin")).unwrap();

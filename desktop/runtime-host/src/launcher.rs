@@ -832,6 +832,7 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
             &self.command,
             &stop_arguments(runtime_id),
             None,
+            true,
             &self.log,
             "runtime.stop",
         )
@@ -842,6 +843,7 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
             &self.command,
             &stop_arguments(runtime_id),
             Some(avibe_home),
+            false,
             &self.log,
             "runtime.stop",
         )
@@ -852,6 +854,7 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
             &self.command,
             &REMOVE_BACKENDS_ARGS,
             None,
+            true,
             &self.log,
             "runtime.remove_backends",
         )
@@ -1729,6 +1732,7 @@ fn run_lifecycle_verb(
     runtime: &RuntimeCommand,
     args: &[&str],
     avibe_home_override: Option<&Path>,
+    log_stderr: bool,
     log: &BootstrapLog,
     event: &str,
 ) -> CliOutcome {
@@ -1764,7 +1768,7 @@ fn run_lifecycle_verb(
         Ok(status) => fields.push(("exit", status.to_string())),
         Err(error) => fields.push(("error", error.to_string())),
     }
-    if !stderr.is_empty() {
+    if log_stderr && !stderr.is_empty() {
         fields.push(("stderr", String::from_utf8_lossy(&stderr).into_owned()));
     }
     log.record(event, &fields);

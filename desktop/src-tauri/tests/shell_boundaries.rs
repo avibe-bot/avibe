@@ -910,7 +910,21 @@ fn post_navigation_recovery_stays_in_the_unprivileged_rust_shell() {
     // the user's Try again may ask for it; every recovery path must not.
     assert_eq!(source.matches("BootstrapTrigger::Launch").count(), 1);
     assert!(source.contains("start_bootstrap_when_shell_url_ready"));
-    assert!(source.contains("spawn_bootstrap(app, BootstrapTrigger::Launch)"));
+    assert!(source.contains("spawn_owned_bootstrap(app, trigger)"));
+    let startup_block = source
+        .split("fn start_bootstrap_when_shell_url_ready(")
+        .nth(1)
+        .expect("startup block")
+        .split("/// Tells the Workbench")
+        .next()
+        .expect("startup body");
+    assert!(
+        startup_block
+            .find("compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP")
+            .unwrap()
+            < startup_block.find("recover_pending_journals_on_startup").unwrap(),
+        "startup journal recovery must hold ACTIVITY_BOOTSTRAP before running"
+    );
     assert_eq!(source.matches("BootstrapTrigger::Retry").count(), 1);
     assert!(source.contains("Ok(spawn_bootstrap(app, BootstrapTrigger::Retry))"));
     assert!(

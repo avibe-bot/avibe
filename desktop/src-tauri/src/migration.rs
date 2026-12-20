@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use avibe_runtime_host::migration::{
-    current_avibe_home, inspect_offer_status, recover_pending_journal, run_takeover, HostTakeoverOps, MigrationStore,
-    TakeoverOfferStatus, TakeoverOutcome, TakeoverProgressStep, TakeoverStep, TakeoverTimeouts,
+    current_avibe_home, inspect_offer_status, recover_pending_journal, run_takeover, HostTakeoverOps,
+    JournalRecoveryOutcome, MigrationStore, TakeoverOfferStatus, TakeoverOutcome, TakeoverProgressStep, TakeoverStep,
+    TakeoverTimeouts,
 };
 use avibe_runtime_host::{BootstrapTrigger, LoopbackOrigin};
 use tauri::{AppHandle, Manager, Webview};
@@ -81,28 +82,62 @@ impl MigrationController {
 }
 
 /// Runs startup crash-recovery for any persisted `in_progress` take-over
-/// journal entries BEFORE initial `Launch` bootstrap starts.
-pub(crate) async fn recover_pending_journals_on_startup(app: &AppHandle) {
+/// journal entries BEFORE initial bootstrap starts.
+///
+/// Startup recovery NEVER stops anything and NEVER hands over. If the current
+/// home has a pending journal whose recovery is `RollbackIncomplete` (or could
+/// not be probed), arms a `#5882` external fence on `Shell.host` and returns
+/// [`BootstrapTrigger::Recovery`] so Desktop stays on the external-recovery-only
+/// route and never falls into `Launch` (which would spawn Desktop's built-in
+/// Runtime or hand over an intervening service).
+/// Returns `true` iff the current home has an unrecovered journal and the
+/// `#5882` external fence was armed so initial startup must use
+/// [`BootstrapTrigger::Recovery`] instead of `Launch`.
+pub(crate) async fn recover_pending_journals_on_startup(app: &AppHandle) -> bool {
     let (store, host, diagnostics) = {
         let Some(controller) = app.try_state::<MigrationController>() else {
-            return;
+            return false;
         };
         let Some(shell) = app.try_state::<Shell>() else {
-            return;
+            return false;
         };
         (controller.store.clone(), shell.host.clone(), shell.diagnostics.clone())
     };
     let pending = store.load_pending_journals();
     if pending.is_empty() {
-        return;
+        return false;
     }
+    let current_home = current_avibe_home();
     let timeouts = TakeoverTimeouts::default();
+    let mut fence_current_home = false;
     for (home, journal) in pending {
+        let is_current_home = current_home.as_deref() == Some(home.as_path());
         let Some(ops) = HostTakeoverOps::for_journal_recovery(host.clone(), &home, &journal) else {
+            if is_current_home {
+                let fallback_origin = journal
+                    .origin
+                    .as_deref()
+                    .and_then(|raw| LoopbackOrigin::parse(raw).ok())
+                    .or_else(|| LoopbackOrigin::parse("http://127.0.0.1:5123").ok());
+                if let Some(origin) = fallback_origin {
+                    host.arm_external_fence_for_startup_recovery(origin, home.clone());
+                }
+                fence_current_home = true;
+            }
             continue;
         };
-        let _ = recover_pending_journal(&ops, &store, &home, &journal, &diagnostics, timeouts).await;
+        let outcome = recover_pending_journal(&ops, &store, &home, &journal, &diagnostics, timeouts).await;
+        if is_current_home && outcome == JournalRecoveryOutcome::RollbackIncomplete {
+            let origin = journal
+                .origin
+                .as_deref()
+                .and_then(|raw| LoopbackOrigin::parse(raw).ok())
+                .unwrap_or_else(|| avibe_runtime_host::migration::TakeoverOps::origin(&ops));
+            host.arm_external_fence_for_startup_recovery(origin, home.clone());
+            fence_current_home = true;
+        }
     }
+    fence_current_home
 }
 
 fn ensure_workbench(window: &Webview) -> Result<(), String> {
@@ -274,8 +309,6 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
     .await;
 
     app.state::<MigrationController>().set_last_outcome(outcome.clone());
-    in_progress.store(false, Ordering::SeqCst);
-    finished.notify_waiters();
 
     match (&outcome, ready_status) {
         (TakeoverOutcome::Succeeded { .. }, Some(ready)) => {
@@ -287,6 +320,7 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
         (
             TakeoverOutcome::RefusedBundledUnavailable
             | TakeoverOutcome::RefusedTargetChanged
+            | TakeoverOutcome::RefusedPendingRecovery
             | TakeoverOutcome::RefusedNewerRuntime { .. }
             | TakeoverOutcome::RefusedVersionCheckUnavailable
             | TakeoverOutcome::RefusedDatabaseAhead
@@ -314,6 +348,12 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
             spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery);
         }
     }
+
+    // Signal session-end waiters ONLY AFTER activity has moved off
+    // ACTIVITY_BOOTSTRAP (so stop_for_session_end's claim_runtime_stop succeeds
+    // when take-over just adopted Desktop's new Runtime).
+    in_progress.store(false, Ordering::SeqCst);
+    finished.notify_waiters();
 
     Ok(outcome)
 }
