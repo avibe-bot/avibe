@@ -624,12 +624,17 @@ describe('BoardPhone', () => {
     // Column is capped at 448 px (`max-w-md`) for narrow desktop while keeping 85% basis on phone.
     const stuckCol = container.querySelector('[data-live-column="stuck"]') as HTMLElement;
     expect(stuckCol.className).toContain('max-w-md');
-    // b1 has the card; b2 has asks and no card -> compact head at end of front column; b3-b5 omitted.
+    // b1 has the card; b2 has asks and no card -> compact head in lane order; b3-b5 omitted.
     expect(stuckCol.querySelector('[data-live-bot="b1"]')).toBeTruthy();
     const askOnly = stuckCol.querySelector('[data-live-bot="b2"][data-live-asks-only="true"]');
     expect(askOnly).toBeTruthy();
     expect(within(askOnly as HTMLElement).getByRole('button', { name: /1 件找你/ })).toBeTruthy();
     expect(stuckCol.querySelector('[data-live-bot="b3"]')).toBeNull();
+    expect(
+      Array.from(stuckCol.querySelectorAll<HTMLElement>('section[data-live-bot]')).map(
+        (el) => el.dataset.liveBot,
+      ),
+    ).toEqual(['b1', 'b2']);
 
     // 5+ Bots flatten Strip cell into one 3-row-capped dot field (`max-h-6 overflow-hidden`).
     const stuckField = container.querySelector('[data-live-strip-field="stuck"]') as HTMLElement;
@@ -637,6 +642,40 @@ describe('BoardPhone', () => {
     expect(stuckField.className).toContain('max-h-6');
     expect(stuckField.className).toContain('overflow-hidden');
     expect(stuckField.querySelectorAll('[data-live-session]')).toHaveLength(1);
+  });
+
+  it('keeps an ask-only Bot compact head ahead of a later Bot with cards so phone column order equals summary lane order', () => {
+    // Lane 0 (`pm`) has 0 `stuck` sessions and 1 ask; Lane 1 (`cso`) has 1 `stuck` session and 1 ask.
+    const vm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5'), makeBot('cso', '首席安全官', '安全收尾')],
+      sessions: [
+        makeSession('s_go', 'pm', 'go', { title: '搜索改造' }),
+        makeSession('s_stuck', 'cso', 'stuck', { title: '隔离演练' }),
+      ],
+      asks: [makeAsk('a_pm', 'pm', { when: 'blocked' }), makeAsk('a_cso', 'cso', { when: 'today' })],
+    });
+
+    const { container } = render(
+      <BoardPhone
+        lanes={vm.lanes}
+        counts={vm.counts}
+        botCount={vm.botCount}
+        totalSessions={vm.totalSessions}
+        firstNonEmptyPhase={vm.firstNonEmptyPhase}
+        open
+        now={NOW}
+      />,
+    );
+
+    const stuckCol = container.querySelector('[data-live-column="stuck"]') as HTMLElement;
+    const botOrder = Array.from(stuckCol.querySelectorAll<HTMLElement>('section[data-live-bot]')).map(
+      (el) => ({ bot: el.dataset.liveBot, askOnly: el.dataset.liveAsksOnly ?? null }),
+    );
+    // `pm` (ask-only) stays BEFORE `cso` (with card), matching Glance's Bot order so names/faces never cross.
+    expect(botOrder).toEqual([
+      { bot: 'pm', askOnly: 'true' },
+      { bot: 'cso', askOnly: null },
+    ]);
   });
 });
 

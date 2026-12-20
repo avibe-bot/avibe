@@ -56,6 +56,7 @@ export function PhaseMark({
       role="img"
       aria-label={label ?? (hold ? t('live.when.blocked') : t(PHASE_LABEL_KEY[phase]))}
       data-phase={hold ? 'blocked' : phase}
+      data-live-mark=""
       style={pulsing ? pulseDelayStyle(sessionId) : undefined}
       className={clsx(
         'inline-block size-2 shrink-0 rounded-full',

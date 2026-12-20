@@ -26,6 +26,7 @@ export function AskLine({ ask, phone = false, onOpen, className }: AskLineProps)
       data-ask-id={ask.id}
       data-ask-kind={ask.kind}
       data-when={ask.when}
+      data-live-m={`ask:${ask.id}`}
       onClick={() => onOpen?.(ask)}
       className={clsx(
         GLANCE_LINE_ROW,

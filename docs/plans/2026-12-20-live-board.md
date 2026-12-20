@@ -56,7 +56,8 @@ English, and it looks right standing still. Motion is extra.
   the reader to file anything.
 - **One concept, 找你** (the owner, 2026-12-20). There is no column for "waiting
   on the reader" and no second word for it. A Session that has stopped for the
-  reader is a waiting Session that wrote an ask whose `when` is `blocked`. The
+  reader is one that wrote an ask whose `when` is `blocked`, has no answer to it
+  yet and is not running; it is drawn among the waiting ones (section 4.2). The
   warm dot marks that ask and that Session (section 3).
 - **An ask belongs to a Bot**: the Bot's own asks and those of the Sessions it
   dispatched are listed under it.
@@ -131,6 +132,28 @@ prototype's.
   never marked by a light that stays around a card.
 - The warm dot, the red dot, the waiting ring and the grey dot do not move.
 - Frames are stills: they draw the working dot at full opacity and no cue.
+
+While a card travels, nothing is drawn through it or over it (added with the
+first build, 2026-12-20; the prototype flew a quiet card translucent):
+
+- The card that changed column flies on an opaque face, a backing in
+  `live-raised` under its content from the first frame, and above everything
+  else that moves. Once it lands the backing fades out on the base duration, so
+  a quiet card settles into its translucent look. No shadow is added. Neighbours
+  that only shift inside their column keep their look.
+- A card with no place to come from (the one a fold lets in when another
+  leaves) fades in where it stands over the second half of the travel, so it
+  never appears in a slot its neighbour is still leaving. Under reduced motion
+  it is there at once.
+- A change that arrives while the summary is opening or closing waits for the
+  flight to end (section 7).
+- At most eight pieces move at once (`docs/plans/web-ui-motion.md`), and they
+  are spent on what the viewer is looking at: first the card that changed
+  column and its own dot; then the cards and lane heads that shift because of
+  it, a whole column at a time, the column with the most of itself on screen
+  first (on a phone the one in front; on a desktop the one the card lands in,
+  then the one it left); other dots last. A column whose shifting pieces do not
+  all fit snaps whole: inside one column the pieces all glide or all snap.
 
 ## 4. Components and their states
 
@@ -225,11 +248,19 @@ The board shows work, not asks.
 - **A Session that has stopped for the reader** is first in 等待中. Its card is
   solid (the face of a full card, not the quiet one), its title semibold, its
   mark the warm dot, and it says 「找你」. Nothing else sets it apart.
+- **What places a card** (Product, 2026-12-21). An unanswered ask that stops
+  its Session (`when` is `blocked`) decides: the card is first in 等待中 as
+  above, whatever the Session's state says, also when its last Turn failed. So
+  卡住 means one thing: stuck, and the reader has not been asked. Once he has
+  answered (the row reads 「你回过」) the ask no longer places the card and the
+  state decides again: answered, and the Turn that followed failed, is 卡住. A
+  Session whose Turn is running is in 推进中 whatever asks are open, with the
+  working dot and 「找你」; the warm dot is only on a card its ask has placed.
+  The place is computed once, in the board feed (`state`, and `blocked` for
+  stopped), so the summary's dots, the strip's counts and the board cannot
+  disagree; the interface draws a card in the column its `state` names.
 - In a column, stopped Sessions come first, then those with an ask, then the
   rest.
-- The column is always the Session's own state of work. If a Session wrote an
-  ask marked as stopping it and is in another column, its card stays in that
-  column and carries the warm dot and 「找你」 (not drawn).
 - Selected card: mint outline. Nothing else changes.
 - **「还有 N」 is a control.** It unfolds that column of that lane in place; at
   the end of the unfolded column the same line reads 「收起」 and folds it back.
@@ -260,8 +291,10 @@ The board shows work, not asks.
   narrow desktop board it shows one column and most of the next, not one very
   wide card.
 - A Bot that has asks but no card in the column in front still gets its compact
-  head at the end of that column, so its 「N 件找你」 can be reached. A Bot with
-  neither is left out of the column.
+  head there, so its 「N 件找你」 can be reached. It sits in the Bots' own order,
+  where its group would be, never after the others: the order in a column is
+  always the order in the summary, so no two Bots cross when the board opens
+  (section 7). A Bot with neither is left out of the column.
 - **Many Bots.** Up to four Bots the strip has one row of dots per Bot in each
   cell, as drawn. With five or more a cell is one field of dots in Bot order,
   wrapping to at most three rows; the count above it stays the truth. The rows
@@ -519,9 +552,10 @@ see that it is.
   cleared, one of its buttons was tapped).
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
-- A reply may carry files. The sign is then the first piece of the row of staged
-  files, as tall as they are, and sending sends words and files together, bound
-  to the ask.
+- A reply may be words, files, or both: a screenshot alone is an answer. With
+  files the sign is the first piece of the row of staged files, as tall as they
+  are, and whatever is sent is bound to the ask. Send is available whenever an
+  ordinary message could be sent.
 
 ## 5. Copy
 
@@ -643,6 +677,13 @@ drag surface.
   phone a drag up pushes the board closed.
 - The arrow shows where a release would go: it points down, flattens to a bar
   half-way, and bends up past half.
+- In flight the handle is above both layouts, plate and words together. It has
+  no blur while it moves, so it flies on an opaque face: a backing in
+  `live-raised` comes in as the foot leaves the sheet (`ss(0.05, 0.35)`; on the
+  fast duration when a flight starts from the open pill) and fades into the
+  pill's glass on the base duration once the board is open. A short summary
+  sends the handle across the column in front, and no card may show through it
+  or lie over its plate.
 - There is no other open or close control on the screen. Back (the browser's,
   Android's, the iOS edge swipe) closes the open board, as a tap on the pill
   does: opening is the summary growing in place, not a page the reader went to,
@@ -678,6 +719,11 @@ Rules that keep the flight readable:
 
 - Pair only what is in front of the viewer. On a phone only the column in front
   pairs with the summary; the next column's edge fades in where it stands.
+- Nothing crosses. The Bots keep their order from the summary in every column
+  of the board, so a face and a name only ever travel towards their own place.
+- A travelling piece is never clipped by its own parent: a name that truncates
+  at rest has that clip lifted for the length of the move, like any ancestor
+  that clips.
 - An ask is not a card, so no line travels. The lines and the tail fade where
   they stand, with everything else that only the summary has, and every card
   grows from its dot.
@@ -687,6 +733,15 @@ Rules that keep the flight readable:
 - Each piece of glass is a plate with two layers, the summary's look fading out
   and the board's fading in. No shadow or tint is animated.
 - A flight can be caught mid-way and reversed.
+- On a phone a card waits for a head that travels across its place. In the
+  front column, a card that a travelling head crosses starts to fade in only
+  when that head's name no longer lies on the card's text (the card's box less
+  its padding), never before `p` 0.5, and is whole at 1; closing runs the same
+  curve backwards. A card no head crosses keeps `ss(0.5, 1)`. A face may touch
+  a card's edge; a name on text may not.
+- The feed stands still for the flight. The summary and the board keep the
+  Sessions they had when it began, also while the handle is held; a change is
+  applied at rest, where the card travels with its cue (section 3.1).
 
 **Numbers.** `ss(a, b)` is a smoothstep of `p` between `a` and `b`.
 
@@ -893,8 +948,6 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
   and of the list.
 - The list's motion: a tapped row holding its place before it moves to 你回过,
   a cleared row leaving. And a list long enough to scroll inside its popover.
-- A Session that wrote an ask marked as stopping it and is not in 等待中
-  (section 4.2).
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.

@@ -12,7 +12,7 @@ from core.audio_asr import (
     append_audio_transcripts_to_message,
     format_audio_transcript_echo,
 )
-from core.agent_input import AgentInputMetadata, harness_hints, harness_label, is_voice_input, is_workbench_owner
+from core.agent_input import AgentInputMetadata, harness_hints, harness_label, input_answer, is_voice_input, is_workbench_owner
 from core.input_source import IM_PLATFORMS, source_label
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
@@ -1703,6 +1703,7 @@ class MessageHandler(BaseHandler):
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),
+            answer=input_answer(metadata),
             source=source_label(metadata, context.platform),
         )
 
