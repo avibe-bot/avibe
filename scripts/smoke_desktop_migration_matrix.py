@@ -880,7 +880,7 @@ def _run_attach_and_cu_case(
             pre_install_real_launch_agents,
             pre_install_launchctl_labels,
         )
-        base.run_control_probes()
+        control_probes = base.run_control_probes()
         control_after = base.take_snapshot(
             avibe_home,
             launch_agents,
@@ -1063,6 +1063,7 @@ def _run_attach_and_cu_case(
             "cli_tag": cli_bundle.tag,
             "what_a_user_gets": verdict,
             "details": {
+                "control_probes": control_probes,
                 "attach": attach_summary,
                 "bootstrap_lines": bootstrap_lines[:30],
                 "computer_use_cold": cold_cu,
@@ -1287,7 +1288,7 @@ def _run_case_e(
             pre_install_real_launch_agents,
             pre_install_launchctl_labels,
         )
-        base.run_control_probes()
+        control_probes = base.run_control_probes()
         control_after = base.take_snapshot(
             avibe_home,
             launch_agents,
@@ -1368,7 +1369,7 @@ def _run_case_e(
             "desktop_tag": main_bundle.tag,
             "cli_tag": main_bundle.tag,
             "what_a_user_gets": verdict,
-            "details": details,
+            "details": {**details, "control_probes": control_probes},
         }
     finally:
         cleanup_error: BaseException | None = None

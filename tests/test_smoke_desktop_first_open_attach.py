@@ -660,14 +660,14 @@ def test_control_phase_and_ambient_classification_accepts_run_50582995104_ambien
     assert "| Unexplained (strict fail) | 60 | 0 | 0 |" in many_md
 
 
-def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(monkeypatch):
-    fetched: list[str] = []
+def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(monkeypatch, capsys):
+    fetched: list[tuple[str, float]] = []
     valid_root = (200, "text/html; charset=utf-8", b'<!doctype html><html><head><title>Avibe</title></head><body><div id="root"></div></body></html>')
     valid_ready = (200, "application/json", b'{"schema_version":1,"product":"avibe","ready":true}')
     valid_health = (200, "application/json", b'{"status":"ok"}')
 
-    def fake_get(path: str):
-        fetched.append(path)
+    def fake_get(path: str, *, timeout: float = 5.0):
+        fetched.append((path, timeout))
         if path == "/":
             return valid_root
         if path == "/ready":
@@ -678,39 +678,101 @@ def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(mon
 
     monkeypatch.setattr(attach, "local_http_get", fake_get)
     monkeypatch.setattr(intel_smoke, "local_json", lambda p: VALID_READY if p == "/ready" else VALID_HEALTH)
-    statuses = attach.run_control_probes(duration_seconds=0.0)
-    assert statuses["/"] == 200
-    assert statuses["/ready"] == 200
-    assert statuses["/health"] == 200
-    assert fetched[0] == "/"
+    statuses = attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
+    assert statuses["/"]["status"] == 200
+    assert statuses["/"]["retried"] is False
+    assert isinstance(statuses["/"]["ms"], int)
+    assert statuses["/ready"]["status"] == 200
+    assert statuses["/health"]["status"] == 200
+    assert fetched[0] == ("/", 30.0)
+    assert all(timeout == 30.0 for _, timeout in fetched)
     assert set(attach.CONTROL_HTTP_PATHS) == set(statuses)
+    out = capsys.readouterr().out
+    assert "CONTROL_PROBE path=/api/bots status=200" in out
+
+    # Single transport failure (0) on /api/bots retried ONCE after delay and succeeding passes with retried=True.
+    bots_attempts = [0]
+
+    def flaky_bots(path: str, *, timeout: float = 5.0):
+        if path == "/api/bots":
+            bots_attempts[0] += 1
+            if bots_attempts[0] == 1:
+                return 0, "", b""
+        return fake_get(path, timeout=timeout)
+
+    monkeypatch.setattr(attach, "local_http_get", flaky_bots)
+    retried_statuses = attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
+    assert bots_attempts[0] == 2
+    assert retried_statuses["/api/bots"]["status"] == 200
+    assert retried_statuses["/api/bots"]["retried"] is True
 
     # Arbitrary non-Avibe HTML on `/` must fail closed.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (200, "text/html", b"<html>hello</html>") if p == "/" else fake_get(p))
+    monkeypatch.setattr(
+        attach,
+        "local_http_get",
+        lambda p, *, timeout=5.0: (200, "text/html", b"<html>hello</html>") if p == "/" else fake_get(p, timeout=timeout),
+    )
     with pytest.raises(attach.AttachAssertionError) as root_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert root_exc.value.reason == "control_root_invalid"
 
-    # Good `/` with failed `/ready` must fail closed and record probe statuses.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (503, "application/json", b'{"ready":false}') if p == "/ready" else fake_get(p))
+    # Good `/` with failed `/ready` (503) must fail closed immediately without retry.
+    monkeypatch.setattr(
+        attach,
+        "local_http_get",
+        lambda p, *, timeout=5.0: (503, "application/json", b'{"ready":false}') if p == "/ready" else fake_get(p, timeout=timeout),
+    )
     with pytest.raises(attach.AttachAssertionError) as ready_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert ready_exc.value.reason == "control_ready_invalid"
-    assert ready_exc.value.details["probe_statuses"]["/"] == 200
-    assert ready_exc.value.details["probe_statuses"]["/ready"] == 503
+    assert ready_exc.value.details["probe_statuses"]["/"]["status"] == 200
+    assert ready_exc.value.details["probe_statuses"]["/ready"]["status"] == 503
+    assert ready_exc.value.details["probe_statuses"]["/ready"]["retried"] is False
 
-    # Good `/` with failed `/health` must fail closed.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (500, "application/json", b"{}") if p == "/health" else fake_get(p))
+    # Good `/` with failed `/health` (500) must fail closed without retry.
+    monkeypatch.setattr(
+        attach,
+        "local_http_get",
+        lambda p, *, timeout=5.0: (500, "application/json", b"{}") if p == "/health" else fake_get(p, timeout=timeout),
+    )
     with pytest.raises(attach.AttachAssertionError) as health_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert health_exc.value.reason == "control_health_invalid"
+    assert health_exc.value.details["probe_statuses"]["/health"]["retried"] is False
 
-    # Good `/`, `/ready`, `/health` with transport failure (0) on `/api/bots` must fail closed and record 0.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (0, "", b"") if p == "/api/bots" else fake_get(p))
+    # 5xx on `/api/bots` fails closed immediately without retry.
+    api_5xx_calls = [0]
+
+    def api_5xx(path: str, *, timeout: float = 5.0):
+        if path == "/api/bots":
+            api_5xx_calls[0] += 1
+            return 502, "application/json", b"{}"
+        return fake_get(path, timeout=timeout)
+
+    monkeypatch.setattr(attach, "local_http_get", api_5xx)
+    with pytest.raises(attach.AttachAssertionError) as api_5xx_exc:
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
+    assert api_5xx_exc.value.reason == "control_api_probe_failed"
+    assert api_5xx_calls[0] == 1
+    assert api_5xx_exc.value.details["probe_statuses"]["/api/bots"]["status"] == 502
+    assert api_5xx_exc.value.details["probe_statuses"]["/api/bots"]["retried"] is False
+
+    # Two consecutive transport failures (0) on `/api/bots` must fail closed and record status=0, retried=True.
+    api_0_calls = [0]
+
+    def api_0(path: str, *, timeout: float = 5.0):
+        if path == "/api/bots":
+            api_0_calls[0] += 1
+            return 0, "", b""
+        return fake_get(path, timeout=timeout)
+
+    monkeypatch.setattr(attach, "local_http_get", api_0)
     with pytest.raises(attach.AttachAssertionError) as api_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert api_exc.value.reason == "control_api_probe_failed"
-    assert api_exc.value.details["probe_statuses"]["/api/bots"] == 0
+    assert api_0_calls[0] == 2
+    assert api_exc.value.details["probe_statuses"]["/api/bots"]["status"] == 0
+    assert api_exc.value.details["probe_statuses"]["/api/bots"]["retried"] is True
 
 
 def test_sqlite_wal_logical_state_and_protected_update_state_invariants(tmp_path: Path):

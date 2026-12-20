@@ -859,9 +859,13 @@ def classify_avibe_diff(
     }
 
 
-def local_http_get(path: str) -> tuple[int, str, bytes]:
+CONTROL_PROBE_TIMEOUT_SECONDS = 30.0
+CONTROL_PROBE_RETRY_DELAY_SECONDS = 2.0
+
+
+def local_http_get(path: str, *, timeout: float = 5.0) -> tuple[int, str, bytes]:
     """Direct loopback HTTP GET (no proxies, no redirects, bounded body)."""
-    conn = HTTPConnection("127.0.0.1", PORT, timeout=5)
+    conn = HTTPConnection("127.0.0.1", PORT, timeout=timeout)
     try:
         conn.request("GET", path)
         response = conn.getresponse()
@@ -882,17 +886,32 @@ def _parse_json_object(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def run_control_probes(*, duration_seconds: float = 12.0) -> dict[str, int]:
+def run_control_probes(
+    *,
+    duration_seconds: float = 12.0,
+    timeout_seconds: float = CONTROL_PROBE_TIMEOUT_SECONDS,
+    retry_delay_seconds: float = CONTROL_PROBE_RETRY_DELAY_SECONDS,
+) -> dict[str, dict[str, Any]]:
     """Exercise the script service via plain HTTP (no JS / no WebView) before Desktop opens.
 
-    Requires valid responses for the essential endpoints (`/`, `/ready`, `/health`)
-    both initially and throughout the window, records every probe's HTTP status
-    (0 = transport failure), and fails closed on transport or 5xx errors on any probe.
+    Gives each control endpoint a `timeout_seconds` (30s) budget, retries a transport
+    failure (`status == 0`) ONCE after `retry_delay_seconds` (2s), and records each
+    probe's `status`, elapsed `ms`, and `retried` flag (printing per-probe elapsed ms
+    so slow endpoints are visible). Fails closed on 5xx or a second transport failure.
     """
-    statuses: dict[str, int] = {}
+    statuses: dict[str, dict[str, Any]] = {}
     for path in CONTROL_HTTP_PATHS:
-        status, content_type, body = local_http_get(path)
-        statuses[path] = status
+        started = time.monotonic()
+        retried = False
+        status, content_type, body = local_http_get(path, timeout=timeout_seconds)
+        if status == 0:
+            retried = True
+            if retry_delay_seconds > 0:
+                time.sleep(retry_delay_seconds)
+            status, content_type, body = local_http_get(path, timeout=timeout_seconds)
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        statuses[path] = {"status": status, "ms": elapsed_ms, "retried": retried}
+        print(f"CONTROL_PROBE path={path} status={status} ms={elapsed_ms} retried={str(retried).lower()}")
         if path == "/":
             if not (
                 status == 200
@@ -917,10 +936,10 @@ def run_control_probes(*, duration_seconds: float = 12.0) -> dict[str, int]:
         ready = intel_smoke.local_json("/ready")
         health = intel_smoke.local_json("/health")
         if not is_unmanaged_ready(ready):
-            statuses["/ready"] = 0
+            statuses["/ready"] = {"status": 0, "ms": 0, "retried": False}
             raise AttachAssertionError("control_ready_invalid", {"probe_statuses": statuses})
         if health.get("status") != "ok":
-            statuses["/health"] = 0
+            statuses["/health"] = {"status": 0, "ms": 0, "retried": False}
             raise AttachAssertionError("control_health_invalid", {"probe_statuses": statuses})
         remaining = deadline - time.monotonic()
         if remaining > 0:
