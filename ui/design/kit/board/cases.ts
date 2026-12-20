@@ -168,52 +168,6 @@ export const notes: Decision = {
   ],
 };
 
-export const reindex: Decision = {
-  id: 'reindex',
-  title: '设置里加「单个项目手动重建索引」吗',
-  by: 'pm',
-  urgency: 'later',
-  holds: '不急',
-  now: '2.4 起，索引按项目单独建，一个项目重建不再拖慢别的项目。想手动重建，只能对全部项目点「重建」。',
-  why: '这是设置里多一个按钮，属于你定的界面取舍。',
-  ifNot: '维持现状。',
-  questions: [
-    {
-      id: 'do',
-      type: 'one',
-      title: '做不做',
-      suggest: '做',
-      options: [
-        { id: 'yes', label: '做', then: '每个项目旁多一个「重建索引」，一个小改动。' },
-        { id: 'no', label: '不做', then: '等它自己重建，或对全部项目点「重建」。' },
-      ],
-    },
-  ],
-};
-
-export const reviewRounds: Decision = {
-  id: 'reviewRounds',
-  title: '文案和界面审读也加到两轮吗',
-  by: 'pm',
-  asked: '今天 16:35',
-  urgency: 'later',
-  holds: '不急',
-  now: '你下午定了安全相关的改动一律两轮审读。文案和界面审读还是一轮，我没把这两项算进去。',
-  why: '审读轮数一直是你点的。',
-  ifNot: '文案和界面继续一轮。',
-  questions: [
-    {
-      id: 'rounds',
-      type: 'one',
-      title: '审读几轮',
-      options: [
-        { id: 'keep', label: '留在一轮', then: '花费不变。' },
-        { id: 'up', label: '一起提到两轮', then: '每次审读更慢，标准和安全改动一致。' },
-      ],
-    },
-  ],
-};
-
 export const signingKey: Decision = {
   id: 'signingKey',
   title: '安装包签名的密码改为保护档',
@@ -233,29 +187,6 @@ export const signingKey: Decision = {
       options: [
         { id: 'yes', label: '批准', then: '以后每次用这个密码都要你的 Passkey；这一步改了回不去。' },
         { id: 'no', label: '不改', then: '密码留在标准档。' },
-      ],
-    },
-  ],
-};
-
-export const storeShots: Decision = {
-  id: 'storeShots',
-  title: '商店页的截图用哪一组',
-  by: 'pm',
-  chain: ['商店上架'],
-  urgency: 'later',
-  holds: '不急 · 审核通过前定',
-  now: '2.5 已提交商店审核，今天是第 3 天。商店页的截图两组都已做好，现在挂的是浅色那组。',
-  why: '商店页是用户第一眼看到的样子，属于你定的。',
-  ifNot: '继续用浅色那组。',
-  questions: [
-    {
-      id: 'shots',
-      type: 'one',
-      title: '用哪一组',
-      options: [
-        { id: 'light', label: '浅色', then: '保持现在这组。' },
-        { id: 'dark', label: '深色', then: '审核通过后换成深色那组，不用重新提交。' },
       ],
     },
   ],

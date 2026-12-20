@@ -57,11 +57,10 @@ export const phoneInbox = (node: ReactNode, over?: ReactNode) => {
 
 // Light only: the `live` tokens have no dark values yet (docs/plans/2026-12-20-live-board.md §12).
 const base = { themes: ['light'] as ('light' | 'dark')[], route: '/inbox', fixtures };
-/** A desktop and a phone frame the owner has approved, on the prototype or on stills (which, and when: the plan's section 11). */
-export const D = { ...base, width: 1440, height: 900, status: 'approved' as const };
-export const P = { ...D, width: 390, height: 844 };
-/** The same two sizes for what he has not seen yet. */
-export const DRAFT = { ...D, status: 'proposed' as const };
+/** A phone frame the owner has approved, on the prototype or on stills (which, and when: the plan's section 11). */
+export const P = { ...base, width: 390, height: 844, status: 'approved' as const };
+/** A desktop and a phone frame he has not approved in this form. */
+export const DRAFT = { ...base, width: 1440, height: 900, status: 'proposed' as const };
 export const DRAFT_P = { ...P, status: 'proposed' as const };
 
 /** The full decision card over a desktop window: the shipped dialog scrim, the card centred. */

@@ -1,9 +1,10 @@
-// The decision card: a small form that carries its own background. Two densities.
-//   DecisionRow   compact: one line in a list; a single small question is answered right there.
-//   DecisionSheet full: the background for someone who has not read the thread, a place to ask a follow-up
-//                 without leaving, the questions (one, several, written, approve), and the submit.
-// A desktop lays the sheet out in two panes (understand | decide); a phone folds it into one column and
-// opens one part at a time. Props only: every state a frame shows is a prop.
+// The decision card: a small form that carries its own background: the background for someone who has not
+// read the thread, a place to ask a follow-up without leaving, the questions (one, several, written,
+// approve), and the submit. A desktop lays it out in two panes (understand | decide); a phone folds it into
+// one column and opens one part at a time. Props only: every state a frame shows is a prop.
+// It has no way in at present. Since 2026-12-20 an ask is a message with an envelope, and a row of the 找你
+// list opens the message itself (`stack.tsx`); the compact row that used to open this card is gone. The card
+// is kept as drawn, for when a message carries several questions; nothing is built from it now.
 import { ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, CornerDownRight, FileText, Fingerprint, GitPullRequest, Images, KeyRound, Mic, PencilLine, Quote, X } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -540,71 +541,5 @@ export function DecisionSheetPhone({ decision, view = {}, shots, moreShots, pres
       </div>
       <SubmitBar decision={decision} view={view} className="px-5 pb-7 pt-3.5" start={briefOpen && done === 0 && !decision.questions.some((q) => q.type === 'approve')} />
     </section>
-  );
-}
-
-// ---- compact ------------------------------------------------------------------------------------------
-
-/** One decision in a list. A single small question is answered right here; anything larger opens the sheet.
- *  `settled` draws it after the answer: one line of what was decided. `stacked` keeps the two-line layout a
- *  phone uses, for a narrow place on a desktop (a side panel). */
-export function DecisionRow({ decision, settled, grouped = false, stacked = false }: { decision: Decision; settled?: { text: string; at: string }; grouped?: boolean; stacked?: boolean }) {
-  const wide = (classes: string) => (stacked ? '' : classes);
-  const types = decision.questions.map((q) => q.type);
-  const only = decision.questions.length === 1 ? decision.questions[0] : null;
-  const quick = only && only.type === 'one' && (only.options?.length ?? 0) <= 2 && only.options!.every((o) => o.label.length <= 6) ? only.options! : null;
-  if (settled) {
-    return (
-      <div className={clsx('flex items-center gap-3 px-4 py-3', wide('md:px-5'))}>
-        <span className="flex w-11 shrink-0 justify-start">
-          <span className="grid size-4 place-items-center rounded-full bg-mint text-primary-foreground">
-            <Check className="size-2.5" strokeWidth={3.5} />
-          </span>
-        </span>
-        <div className={clsx('flex min-w-0 flex-1 flex-col gap-0.5', wide('md:flex-row md:items-baseline md:gap-3'))}>
-          <span className="shrink-0 text-scope-row text-muted">{decision.title}</span>
-          <span className={clsx('min-w-0 text-scope-lead font-medium text-foreground', wide('md:truncate'))}>已定：{settled.text}</span>
-        </div>
-        <span className="shrink-0 text-scope-meta text-muted">{settled.at}</span>
-      </div>
-    );
-  }
-  return (
-    <div className={clsx('relative flex flex-col gap-2 px-4 py-3', wide('md:flex-row md:items-center md:gap-4 md:px-5'))}>
-      <div className={clsx('relative flex min-w-0 flex-1 items-start gap-3', wide('md:items-center'))}>
-        <span className={clsx('flex w-11 shrink-0 justify-start pt-1', wide('md:pt-0'))}>
-          <Signature types={types} small />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className={clsx('text-scope-lead font-semibold leading-snug text-foreground', wide('md:truncate'))}>{decision.title}</span>
-          {decision.chain && !grouped && (
-            <span className="flex items-center gap-1 text-scope-meta text-muted">
-              {decision.chain.map((name, index) => (
-                <span key={name} className="flex items-center gap-1">
-                  {index > 0 && <ChevronRight className="size-3" />}
-                  {name}
-                </span>
-              ))}
-              提的
-            </span>
-          )}
-        </div>
-      </div>
-      <div className={clsx('relative flex items-center gap-3 pl-14', wide('md:pl-0'))}>
-        <Hold urgency={decision.urgency} className={clsx('min-w-0 flex-1', wide('md:w-64 md:flex-none'))}>
-          {decision.holds}
-        </Hold>
-        <span className={clsx('flex shrink-0 items-center justify-end gap-1.5', wide('md:w-44'))}>
-          {quick
-            ? quick.map((option) => (
-                <Button key={option.id} type="button" size="sm" variant="secondary">
-                  {option.label}
-                </Button>
-              ))
-            : null}
-          <ChevronRight className="size-4 text-muted" />
-        </span>
-      </div>
-    </div>
   );
 }

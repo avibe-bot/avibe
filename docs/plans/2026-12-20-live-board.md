@@ -1,24 +1,35 @@
 # 现场 (the live board) · Design plan
 
-> **Status**: design approved by the owner on 2026-12-19, on a prototype he used on
-> his phone (「不错，就这版了」). On 2026-12-20 he asked for fewer numbers on the
-> summary and picked the form without column counts (section 4.1). Nothing is
-> built yet.
+> **Status**: design. The form was approved by the owner on 2026-12-19, on a
+> prototype he used on his phone (「不错，就这版了」). On 2026-12-20 he changed
+> three things, each time with stills or the prototype in front of him: the
+> summary lost its column counts; everything that waits on him became one
+> concept, 找你; and the summary took the form in which each Bot is followed by
+> its two most pressing asks (section 4.1). The 找你 list is being built from
+> this plan in `ui/src/components/board/`; nothing else is built yet.
 > **Design**: `ui/design/frames/board/` (`ui/design: board/*`), kit in
 > `ui/design/kit/board/`. Frame ids are listed in section 11.
 
 ## 1. What it is
 
-现场 answers one question for the person who runs several Bots: what is going on
-right now, and what is waiting for me. It is a situation board, not a task
-system. Nothing is dragged and nothing is created on it; a card moves by itself
-when the Session it stands for says something new about its own state.
+现场 answers two questions for the person who runs several Bots, and keeps them
+apart:
+
+- **What wants me.** An ask (找你): a message whose author marked it for the
+  reader. Every line of words on the summary is an ask, and the list holds all
+  of them.
+- **What is going on.** Work: the Sessions of each Bot and the state each says
+  it is in. Dots, cards and columns say this and nothing else.
+
+It is a situation board, not a task system. Nothing is dragged and nothing is
+created on it; a card moves by itself when the Session it stands for says
+something new about its own state.
 
 It has two forms, and they are one thing at two sizes:
 
 - **The summary** sits at the top of the Inbox, where the list of to-do rows used
   to be. It is the board shrunk: the same Bots and the same dots, in the same
-  order, without the column counts.
+  order, and under each Bot the asks it has for the reader.
 - **The board** is what the summary opens into. The summary grows into it; it is
   not a second page (section 7).
 
@@ -33,22 +44,33 @@ English, and it looks right standing still. Motion is extra.
 
 ## 2. The model
 
-| Thing | What it is on the board |
+| Thing | What it is |
 | --- | --- |
-| Column | A state: 等你 · 卡住 · 推进中 · 等待中 · 今天完成 (`you`, `stuck`, `go`, `wait`, `done`) |
+| Column | A state of work: 卡住 · 推进中 · 等待中 · 今天完成 (`stuck`, `go`, `wait`, `done`) |
 | Lane | A Bot |
 | Card | A Session of that Bot (one it runs or one it dispatched) |
 | Dot | The same Session, where there is no room for a card |
+| Ask | A message with an envelope written by its author: a subject that stands alone, whether a reply is wanted or it is only worth a look (`expects`: `reply`, `read`), and how pressing it is (`when`: `blocked`, the author's work has stopped for it; `today`; `whenever`) |
 
 - A Session's column comes from its own self-description. The board never asks
   the reader to file anything.
-- **等你 holds only Sessions that have stopped for the reader.** A question that
-  does not stop its Session stays on the card as a small 「问你」 with the shape
-  of the question (section 5).
-- **What a Bot wants from the reader is a count on the Bot, not a column**:
-  「N 件找你」. N is the Bot's own asks plus those of the Sessions it dispatched,
-  including what only the reader can do by hand. It opens that Bot's list
-  (section 4.5).
+- **One concept, 找你** (the owner, 2026-12-20). There is no column for "waiting
+  on the reader" and no second word for it. A Session that has stopped for the
+  reader is a waiting Session that wrote an ask whose `when` is `blocked`. The
+  warm dot marks that ask and that Session (section 3).
+- **An ask belongs to a Bot**: the Bot's own asks and those of the Sessions it
+  dispatched are listed under it.
+- **Only two people close an ask**: its author, with a later message, and the
+  reader, by clearing its row (or, for one that is only worth a look, by opening
+  it). The interface infers no closure. A reply or a tapped button is a fact on
+  the row; the row stays listed, last, until its author closes it.
+- **One count, N.** N is the number of a Bot's asks that still want a reply
+  (`expects` is `reply`, not replied to). It is the N of 「N 件找你」 and of
+  「还有 N 件」. Asks that are only worth a look and asks already replied to are
+  never in it.
+- **Order.** Asks are grouped by how pressing they are, then the ones only worth
+  a look, then the replied ones (section 4.5). Inside a group the newest is
+  first.
 - **Only Bots have faces.** A Session has no avatar anywhere: its identity is
   its title.
 - The two quiet columns (等待中, 今天完成) use two-line cards and show at most
@@ -65,22 +87,26 @@ slowly, and a card gives one short cue when it moves to a new column (section
 
 | Mark | Meaning | Token |
 | --- | --- | --- |
-| Flat warm dot | A Session stopped for the reader | `--color-warm` (`#ffb224`, the owner's pick) |
-| Red dot | Stuck | `destructive` |
+| Flat warm dot | An ask whose author has stopped for it, and the Session that wrote it | `--color-warm` (`#ffb224`, the owner's pick) |
+| Small ink dot | An ask for today | `foreground` |
+| No mark | An ask with no hurry | |
+| Red dot | A Session that is stuck | `destructive` |
 | Mint dot, pulsing slowly | Working | `mint` |
 | Mint ring | Waiting on someone or something else | `mint` at 80% |
 | Grey dot | Done today | `muted` at 35% |
 | Mint outline on a card | This card's panel is open (selection, not state) | `shadow-live-card-open` |
 
-The dot is 8 px on a card or a line and 6 px in a dot field; it is the same mark
-at both sizes. On the board, a count of 0 in 等你 or 卡住 turns grey and the two
-quiet counts are always the softer ink.
+- The warm dot means one thing everywhere. On a Session it takes the place of
+  the Session's own mark (the waiting ring), on its card and in a dot field.
+- A Session's dot is 8 px on a card and 6 px in a dot field; it is the same mark
+  at both sizes. An ask's mark is 8 px when warm and 6 px when ink.
+- On the board, a count of 0 in 卡住 turns grey and the two quiet counts are
+  always the softer ink.
 
-Question types, as the shape of the control (`TypeGlyph`): a circle is pick one,
-a square is pick several, a line is write something, a fingerprint is approve
-with Passkey, a hand is something only the reader can do. A shape is ringed in
-ink while it is the open question and filled mint once answered. A row of
-shapes (`Signature`) says how much is asked and how far along the reader is.
+`TypeGlyph` and `Signature` (the shape of a question's control: a circle is pick
+one, a square is pick several, a line is write something, a fingerprint is
+approve with Passkey) belong to the full decision card, which has no way in at
+present (section 4.7).
 
 ### 3.1 What moves
 
@@ -92,7 +118,7 @@ prototype's.
 | What | The mint dot of a Session in 推进中, on its card and in a dot field | A band of colour that spreads outward from the edge of a card and fades |
 | When | All the time the Session is working. It is the only thing on 现场 that moves while nothing changes | Once, when a card moves to a new column because its Session's state changed while 现场 is open (the prototype shows it by replaying a day) |
 | Motion | Opacity 0.45 → 1 → 0.45 in 3.2 s, ease-in-out, endless | The band widens from 0 to 14 px outside the card while it fades to nothing, in 1.8 s, ease-out. It follows the card's corner radius and takes no pointer events |
-| Colour | `mint`, unchanged | Starts at `mint` 55% for a card landing in 推进中, 等待中 or 今天完成, and at ink (`foreground`) 30% for one landing in 等你 or 卡住 |
+| Colour | `mint`, unchanged | Starts at `mint` 55% for a card landing in 推进中, 等待中 or 今天完成, and at ink (`foreground`) 30% for one landing in 卡住, or for one whose Session has just stopped for the reader |
 | Detail | Each Session's dot starts at its own fixed point in the cycle (from its id), so a column of dots does not blink in step | Full and two-line cards alike. The card itself travels to its new place on a spring (190 / 26, mass 0.95), and so does its dot in a dot field. The cue starts with the move and outlasts it, so most of it plays at the new place |
 | Reduced motion | Still, at full opacity | None |
 
@@ -107,7 +133,7 @@ prototype's.
 
 All kit components take props only; every state a frame shows is a prop.
 
-### 4.1 Summary: `Glance` (`kit/board/glance.tsx`)
+### 4.1 Summary: `Glance`, `AskLine` (`kit/board/glance.tsx`)
 
 One sheet of glass: strips joined by hairlines. The shadow belongs to the whole
 sheet and the mint refraction only to its bottom edge (stacked translucent
@@ -115,42 +141,52 @@ pieces would grey each other).
 
 | Part | Content |
 | --- | --- |
-| Head strip | 「现场」. On a day with nothing for the reader it also says 「没有事找你」, at its right end |
-| One strip per Bot | Avatar, name, the Bot's one sentence, its Sessions as one row of wordless dots, 「N 件找你」 at the end |
-| Lines inside a Bot's strip | One line per Session stopped for the reader (warm dot) and per stuck Session (red dot): title, then what it waits for. Each opens that Session's panel |
+| Head strip | 「现场」. When no ask wants a reply it also says 「没有事找你」, at its right end |
+| One strip per Bot | Avatar, name, the Bot's one sentence, its Sessions as one row of wordless dots |
+| Lines under the Bot's row | Its asks that still want a reply: the two most pressing, one line each (`AskLine`: the mark of how pressing it is, the subject, a chevron). A line opens the message |
+| The tail | One more line under them, in muted semibold: 「还有 N 件」. It opens that Bot's list (section 4.5) |
 | Foot | The handle (section 6) |
 
-**No column counts.** The first form (approved 2026-12-19) had the five counts
-with their column names in the head and the dots in five columns under them. The
-owner found that too many numbers (2026-12-20) and picked this form. Each of
-those numerals repeated something already on the sheet: three counted the dots
-drawn under them, and 等你 and 卡住 counted the lines listed right below. The
-counts stay on the open board, where the quiet columns fold and a count says
-something that is not drawn.
+**How it came to this.** The first form (approved 2026-12-19) had five counts
+with their column names in the head and the dots in five columns. The owner
+found that too many numbers, and the counts went: each repeated something
+already on the sheet. The next form listed one line per Session that had
+stopped for him or was stuck, and beside each Bot a count, 「N 件找你」. He could
+not read it: the count stood beside lines it did not explain. So a line of
+words here is now an ask and nothing else, and the count is the end of the very
+list it counts.
 
-- **The one number left** is 「N 件找你」, beside the Bot who asks. It is absent
-  at 0.
-- **The dot row** is in the board's column order: 等你, 卡住, 推进中, 等待中,
-  今天完成. Dots of one state sit 3 px apart; the next state starts after 10 px
-  (8 px on a phone). A state with no Sessions leaves no gap. A long row wraps.
-- **The words on this surface**: 等你 and 卡住 are not labels here. A stopped
-  Session is its warm dot and its own line; a stuck one is its red dot and
-  「卡在 …」. 找你 is the only counted word.
+- **Which two.** In the order of the list: 停着等, then 今天, then 不急; inside a
+  group the newest first.
+- **The tail** counts what the lines above it leave out. When more asks want a
+  reply it reads 「还有 N 件」. When none does, it names what is still listed:
+  「N 条看一眼」, or failing that 「你回过 N 件」. With nothing listed there is no
+  tail. In every case it opens the Bot's list.
+- **No other numeral** is on the sheet.
+- **A stuck Session that asks nothing has no line.** It is the red dot in the
+  Bot's row and a card on the board.
+- **The dot row** is in the board's column order: 卡住, 推进中, 等待中, 今天完成.
+  A Session that has stopped for the reader is first among the waiting ones, and
+  its dot is warm. Dots of one state sit 3 px apart; the next state starts after
+  10 px (8 px on a phone). A state with no Sessions leaves no gap. A long row
+  wraps.
+- **A line's weight**: the subject is semibold when its author has stopped for
+  it and medium otherwise.
 - **Desktop**: one row per Bot. The name keeps its width and the sentence, to
-  its right, ends in an ellipsis when it does not fit. The dot row (284 px) and
-  the count (116 px) are fixed columns, so they line up from one Bot to the
-  next.
-- **Phone**: the name and 「N 件找你」 on one row, the sentence under them (at
-  most two lines), then the dot row; each line of a stopped or stuck Session
-  wraps to two rows.
+  its right, ends in an ellipsis when it does not fit. The dot row is a fixed
+  column (284 px) at the end, so it lines up from one Bot to the next. Under the
+  row, each line's mark sits in a 30 px column below the face, so subjects start
+  where the name does; a subject takes one line.
+- **Phone**: the face and the name on one row, the sentence under them (at most
+  two lines), the dot row, then the lines; a subject takes at most two lines.
 
 States, each drawn on a desktop and a phone:
 
 | State | What shows |
 | --- | --- |
-| A heavy day | Both Bots have a count; lines for two stopped Sessions and one stuck one |
-| A normal day | One stopped Session; the second Bot has no line, only its own row |
-| Nothing for the reader | No Bot has anything for them, no Session has stopped for them and none is stuck: the head says 「没有事找你」, there is no line and no count, and no numeral is on the sheet. Each Bot keeps its sentence and its dots |
+| A heavy day | Nine and six asks want a reply: each Bot shows two lines, then 「还有 7 件」 and 「还有 4 件」 |
+| A normal day | One Bot has three (one of them stopped): two lines and 「还有 1 件」. The other has one with no hurry, a line without a mark, and 「1 条看一眼」 |
+| Nothing wants a reply | The head says 「没有事找你」. No line and no numeral is on the sheet; each Bot keeps its sentence and its dots |
 
 With no Sessions today the summary is absent and the Inbox is as it ships
 (proposed; not drawn).
@@ -161,81 +197,149 @@ to-do rows.
 
 ### 4.2 Board on a desktop: `LivePage`, `Board`, `SessionCard`, `LaneHead` (`kit/board/board.tsx`)
 
+The board shows work, not asks.
+
 - Opened, the board takes over the page: the Inbox's head and rows are gone and
   the sidebar stays.
-- Column heads are one floating capsule of glass (count, mark, name). It stays
-  put while the lanes scroll under it, which is why it may blur (section 9).
-  With `counts={false}` a head is the mark and the name alone (section 4.8).
+- Column heads are one floating capsule of glass (count, mark, name), four of
+  them. It stays put while the lanes scroll under it, which is why it may blur
+  (section 9). With `counts={false}` a head is the mark and the name alone
+  (section 4.8).
 - A lane is one sheet of glass per Bot: its head (avatar, name, the sentence to
-  the right of the name, 「N 件找你」), then five columns of cards.
-- `SessionCard` full (等你, 卡住, 推进中): mark and title (at most two lines; the
-  age yields), what it is doing (at most two lines), then in ink what it stopped
-  for or what it is stuck on, then 「X 派出」 when another Session dispatched it.
+  the right of the name, and 「N 件找你」 at the right end, which opens that
+  Bot's list), then four columns of cards.
+- `SessionCard` full (卡住, 推进中): mark and title (at most two lines; the age
+  yields), what it is doing (at most two lines), then in ink what it is stuck
+  on, then 「X 派出」 when another Session dispatched it.
 - `SessionCard` dense (等待中, 今天完成): title, then 「等 X」 or what came of it,
-  one line each. An open question that does not stop it shows as 「问你」 and the
-  question's shape after the title.
+  one line each.
+- **A Session with an open ask** carries a small 「找你」 at the right of its
+  title, on either card. The ask's subject is not repeated on the card; the card
+  opens its panel, which holds the ask (section 4.4).
+- **A Session that has stopped for the reader** is first in 等待中. Its card is
+  solid (the face of a full card, not the quiet one), its title semibold, its
+  mark the warm dot, and it says 「找你」. Nothing else sets it apart.
+- In a column, stopped Sessions come first, then those with an ask, then the
+  rest.
+- The column is always the Session's own state of work. If a Session wrote an
+  ask marked as stopping it and is in another column, its card stays in that
+  column and carries the warm dot and 「找你」 (not drawn).
 - Selected card: mint outline. Nothing else changes.
 
 ### 4.3 Board on a phone: `BoardPhone`, `Strip` (`kit/board/board.tsx`)
 
 - The board is the whole screen. It covers the brand header and the tab bar.
-- `Strip`, at the top, is the whole board: five counts, each with its column
+- `Strip`, at the top, is the whole board: four counts, each with its column
   name and one row of dots per Bot. The picked column is the raised cell. It is
   sticky. With `counts={false}` a cell is the name over its dots (section 4.8).
 - Below it, one column at a time at 85% width, so the next column shows its
-  edge; inside a column, cards are grouped by Bot under a compact lane head.
+  edge; inside a column, cards are grouped by Bot under a compact lane head,
+  which carries 「N 件找你」.
+- **It opens on the first column that has cards** (卡住 when a Session is stuck,
+  otherwise 推进中, and so on), so the first screen is never an empty column.
 - An empty column says 「这一列现在没有会话」 when it is the one in front; as the
   edge of the next column it stays blank.
 - Swiping between columns is the baseline in section 8 and must not change.
 
 ### 4.4 Session panel: `SessionPanel` (`kit/board/panel.tsx`)
 
-Opens from a card, or from a line in the summary. A desktop shows it as a panel
-of glass at the board's right edge (`form="side"`); a phone as a bottom sheet
-(`form="sheet"`).
+Opens from a card. A desktop shows it as a panel of glass at the board's right
+edge (`form="side"`); a phone as a bottom sheet (`form="sheet"`).
 
 Top to bottom: Bot › dispatching Session and the close control; the Session's
-title; its state and 「它 {age}写的」; its self-description as labelled short
-paragraphs in its own words (在做, 停在哪); 「它问你」 with the compact decision
-row when it has one; then 「问它一句…」 and 「去它的对话」.
+title; its state (its mark, warm when it has stopped for the reader, and the
+column's name) and 「它 {age}写的」; its self-description as labelled short
+paragraphs in its own words (在做, 停在哪); 「找你」 with its ask as one line
+(`AskLine`), which opens the message, when it has one; then 「问它一句…」 and
+「去它的对话」.
 
 「问它一句」 goes into that Session's own conversation and the answer comes back
 to the panel. The interface never promises a duration and never says read-only
 or do-not-interrupt.
 
-### 4.5 A Bot's list: `AsksList`, `AsksPopover`, `AsksSheet`, `AsksEntry` (`kit/board/stack.tsx`)
+### 4.5 The list, 找你: `AsksList`, `AsksPopover`, `AsksSheet`, `AsksEntry` (`kit/board/stack.tsx`)
 
-「N 件找你」 opens it from three places: a Bot's strip in the summary, its lane
-head on the board, and `AsksEntry`, a small pill above the composer in that
-Bot's conversation (absent when nothing waits; there the list also links to
-现场).
+Everything that waits on the reader, one Bot's or one matter's. It opens from
+the tail under a Bot in the summary, from 「N 件找你」 on its lane head on the
+board, and from `AsksEntry` above the composer in that Bot's conversation. On
+the page of one matter it sits in the page (section 4.8).
 
-- Head: 「找你」 and the count.
-- Rows: `DecisionRow`, most pressing first.
-- Foot: 「还有 N 件要你亲手做」, folded.
-- Desktop: the shipped popover surface under whatever opened it. Phone: the
-  shipped bottom sheet over the shipped dialog scrim.
+**Head.** For one Bot: its face and 「{name} 找你」. Otherwise 「找你」. Away from
+现场 (a conversation, the page of one matter) the head ends in a link, 「现场 ↗」.
 
-### 4.6 Decision card, compact: `DecisionRow` (`kit/board/decision.tsx`)
+**Groups**, in this order, each named once:
 
-One row: the shapes of its questions, its title, who asked when a dispatched
-Session did (「A › B 提的」), and one small line that says what the answer is
-holding up (`Hold`: warm dot when a Session has stopped for it, an ink dot when
-it is for today, plain grey when there is no hurry).
+| Group | Holds | Name |
+| --- | --- | --- |
+| 停着等 | Asks that want a reply and whose author has stopped for them | Warm dot, semibold ink |
+| 今天 | Asks that want a reply today | Ink dot, semibold ink |
+| 不急 | Asks that want a reply, no hurry | Muted, no mark |
+| 看一眼 | Asks that are only worth a look | Muted, no mark |
+| 你回过 | Asks the reader replied to and their author has not closed | Muted, no mark |
 
-States: default; quick (a single pick-one question with two short options is
-answered on the row, the two options as buttons); settled (a mint check, the
-title in grey, 「已定：…」 with the answer in a few words, and when).
+- A desktop names a group in a gutter to the left of its rows: 92 px wide in
+  Chinese, 120 px in English ("Worth a look" is the longest name). A phone names
+  it on a line above its rows.
+- A group with no rows is absent. A hairline separates groups and a lighter one
+  separates rows.
+- Inside a group the newest row is first.
+
+**A row** is the ask:
+
+- Its subject, at most two lines. Semibold; medium for one only worth a look;
+  medium and muted once replied to.
+- Under it, who raised it and when: the title of the dispatched Session (left
+  out when the Bot itself asked; led by the Bot's name where the list is not one
+  Bot's), then the age.
+- The buttons the message itself carries, as the shipped small secondary button
+  (36 px high, 13 px, medium), so the subject stays the only semibold thing in a
+  row. A desktop puts them to the right of the words; a phone under them, and
+  they wrap.
+- × at the right end: 清掉.
+- The row opens the message in its conversation.
+
+**A replied row.** After a tapped button or a reply bound to the message, the
+row moves to 你回过 and its line under the subject starts with the fact, in
+ink: 「你 {at} 回过」, or 「你 {at} 回过：{text}」 with the button's label. Its
+buttons are gone; × stays. The build holds the row where it was for about a
+second before it moves.
+
+**Clearing.** × takes the row out. A line at the list's foot, below the rows and
+not scrolling with them, says 「清掉了「{subject}」」 with 撤销 at its right end. It
+names the last cleared row only.
+
+**Times** come from the product's relative-time helper (「3 小时前」, 「1 天前」).
+
+**Empty**: 「没有事找你」 under the head.
+
+**Shells.** Desktop: the shipped popover surface, 576 px wide, under whatever
+opened it (above the entry in a conversation). Phone: the shipped bottom sheet
+over the shipped dialog scrim, at most five sixths of the screen; the rows
+scroll and the foot stays.
+
+`AsksEntry` is a small pill above the composer: 「N 件找你」, led by the warm dot
+only when one of those asks has its author stopped. It is absent when N is 0.
+
+### 4.6 The compact decision row: removed
+
+`DecisionRow` is gone. A row of the list is the ask itself (section 4.5), and a
+question with two short answers is the message's own buttons.
 
 ### 4.7 Decision card, full: `DecisionSheet`, `DecisionSheetPhone` (`kit/board/decision.tsx`)
 
-A small form that carries its own background, for a reader who has not seen the
-thread. The asking Agent writes each background line in at most two phone
-lines; depth lives behind 「问它一句」 and 「看原文」.
+**It has no way in at present.** An ask opens its message, and what can be
+answered in one tap is answered on its row. The card (approved 2026-12-19) is
+kept in the kit, and its frames are `proposed` again with a note, as material
+for an ask that needs more than buttons: several questions, or an approval with
+Passkey. Do not build from it.
+
+What it is: a small form that carries its own background, for a reader who has
+not seen the thread. The asking Agent writes each background line in at most
+two phone lines; depth lives behind 「问它一句」 and 「看原文」.
 
 | Part | Content |
 | --- | --- |
-| Head | Who asks (Bot, then the dispatch chain or where the material came from), the title, the hold line |
+| Head | Who asks (Bot, then the dispatch chain or where the material came from), the title, the hold line (`Hold`: warm dot when a Session has stopped for it, an ink dot when it is for today, plain grey when there is no hurry) |
 | Read | 现在 · 为什么要你定 · 不定会怎样; attachments as small pieces that open (a change, a document, screenshots, a Vault item); 「看原文」 |
 | 问它一句 | Three preset questions and a field. Sent: 「已送达」; when the Session is mid-step, 「它忙完这一步就答」; then the answer stays on the card and the field reads 「接着问…」 |
 | Answer | One question open at a time. Under each option, what happens once it is chosen. The asker's suggestion is one line with its face and never pre-selects. An answered question folds to one line and the next opens |
@@ -255,9 +359,6 @@ Question types and their states:
 | Own words | 「用自己的话说」 under any question | Spoken: the words, the length, 「用你的原话交给它」 |
 | Approve | Fingerprint | The one thing the Passkey signs as from → to, what each of the two outcomes means; buttons 不改 and 「用 Passkey 批准」; pending 「等你的 Passkey…」 |
 
-After submit the card closes, its row in the list becomes 「已定」, the Bot's
-count drops by one, and a Session that had stopped for it goes back to 推进中.
-
 ### 4.8 The page of one matter: `MatterHead`, `Steps` (`kit/board/matter-head.tsx`)
 
 A Bot can write a Show Page about one thing it runs (a release, an incident).
@@ -267,54 +368,74 @@ It has three bands:
 | Band | Content |
 | --- | --- |
 | The Bot's words | Who wrote them and how long ago, the matter's name, one sentence of where it stands, and the dates ahead (`Steps`) |
-| 找你 | `AsksList` for this matter only, as a sheet of the page's glass. It is answered there: a quick question on its row, any other opens the full card |
+| 找你 | `AsksList` for this matter only, in a sheet of the page's glass: the same groups and rows as everywhere, each row naming its Bot and Session, the head ending in 「现场 ↗」. What waits on the reader appears here and nowhere else on the page |
 | The board | `Board` on a desktop, `BoardPhone embedded` on a phone, holding only the Sessions that work on this matter, whichever Bot runs them |
 
 - The first band is all the Bot writes. The list and the board are live, as
   they are on 现场.
+- When nothing about the matter is listed, the 找你 band is absent and the board
+  follows the Bot's words.
 - `Steps` uses the board's marks: grey is behind us, mint is what is being
   worked towards, a ring is still ahead. A hairline runs from each date to the
   next.
 - Lane heads carry no 「N 件找你」 here (`asks={false}`): the list is on the page.
+  A card keeps its warm dot and its 「找你」.
 - Column heads carry no counts here (`counts={false}`). A matter has few
   Sessions, so every card is in view and a count would only repeat the cards
-  under it. A desktop head is the mark and the column's name, in ink where the
-  column holds cards and grey where it is empty; a phone cell is the name over
-  its dots. On 现场 itself the board keeps its counts.
-- Desktop: the bands sit on the board's five columns. The words take the first
-  two and the dates start where the third begins; each row of the list is one
-  line (`AsksList wide`).
+  under it. A desktop head is the mark and the column's name, in semibold ink
+  where the column holds cards. An empty column's head steps back as a whole:
+  medium weight, `muted` at 60%, its mark at 35% opacity, so a red mark over
+  nothing does not call. A phone cell is the name over its dots. On 现场 itself
+  the board keeps its counts.
+- Desktop: the bands sit on the board's four columns. The words take the first
+  two and the dates start where the third begins.
 - Phone: one column. The board is one part of the page: the strip, then one
-  column with the next showing its edge. A column with no Sessions says so when
-  it is in front and stays blank when it only shows its edge.
+  column with the next showing its edge. It opens on the first column that has
+  cards.
 - The page uses the console glow as its background, so the glass reads as it
   does on the board.
 - The Show Page window and route that hold the page are the shipped ones,
   unchanged.
 
-Open: how a Session comes to belong to a matter (the Bot names them, or they
-are tagged when dispatched) is not decided. The page only needs the list.
+Open: how a Session and an ask come to belong to a matter (the Bot names them,
+or they are tagged when dispatched) is not decided. The page only needs the two
+lists.
 
 ## 5. Copy
 
 Chinese is the copy. English is a working translation whose only job so far is
 to prove the layout holds; the English name of 现场 is open ("Board" stands in).
-A phone column name has about 54 px: eight letters sit well, nine or ten need
-the cell's side padding cut, as the English frames do.
+A phone column name has about 70 px now that there are four: "Done today" fits
+with the cell's side padding cut, as the English frames do.
 
-Keys already used by the kit (`kit/board/copy.ts`):
+Keys used by the kit (`kit/board/copy.ts`):
 
 | Key | zh | Working en |
 | --- | --- | --- |
 | `live.title` | 现场 | Board |
 | `live.count` | {bots} 位伙伴 · {sessions} 个会话 | {bots} Bots · {sessions} Sessions |
-| `live.phase.you` | 等你 | Needs you |
 | `live.phase.stuck` | 卡住 | Stuck |
 | `live.phase.go` | 推进中 | Working |
 | `live.phase.wait` | 等待中 | Waiting |
 | `live.phase.done` | 今天完成 | Done today |
 | `live.asks` | {n} 件找你 | {n} for you |
 | `live.clear` | 没有事找你 | Nothing for you |
+| `live.asks.title` | 找你 | For you |
+| `live.asks.of` | {name} 找你 | From {name} |
+| `live.asks.more` | 还有 {n} 件 | {n} more |
+| `live.asks.looks` | {n} 条看一眼 | {n} worth a look |
+| `live.asks.replied` | 你回过 {n} 件 | {n} you replied to |
+| `live.when.blocked` | 停着等 | Stopped |
+| `live.when.today` | 今天 | Today |
+| `live.when.whenever` | 不急 | No rush |
+| `live.tier.read` | 看一眼 | Worth a look |
+| `live.tier.answered` | 你回过 | You replied |
+| `live.asks.youReplied` | 你 {at} 回过 | You replied {at} |
+| `live.asks.youRepliedWith` | 你 {at} 回过：{text} | You replied {at}: {text} |
+| `live.asks.clear` | 清掉 | Clear |
+| `live.asks.cleared` | 清掉了「{subject}」 | Cleared “{subject}” |
+| `live.asks.undo` | 撤销 | Undo |
+| `live.asks.toBoard` | 现场 | Board |
 | `live.expand` | 展开 | Open |
 | `live.collapse` | 收起 | Close |
 | `live.more` | 还有 {n} | {n} more |
@@ -322,22 +443,32 @@ Keys already used by the kit (`kit/board/copy.ts`):
 | `live.card.from` | {who} 派出 | from {who} |
 | `live.card.stuckOn` | 卡在 {what} | Stuck on {what} |
 | `live.card.waitFor` | 等 {what} | Waiting for {what} |
-| `live.card.asksYou` | 问你 | asks you |
+| `live.card.finds` | 找你 | for you |
 | `live.panel.wrote` | 它 {age}写的 | it wrote this {age} |
-| `live.panel.asksYou` | 它问你 | It asks you |
+| `live.panel.finds` | 找你 | For you |
 | `live.panel.ask` | 问它一句… | Ask it… |
 | `live.panel.toChat` | 去它的对话 | Open its chat |
 | `live.panel.close` | 关闭 | Close |
 | `live.matter.wrote` | {age}写的 | wrote this {age} |
 
-Strings the list and the decision card draw in Chinese only, with the key each
-would take:
+Gone with the one concept: `live.phase.you` (等你), `live.card.asksYou` (问你),
+`live.panel.asksYou` (它问你).
+
+**One word.** Everything that waits on the reader is 找你: the list's title, the
+count on a lane head, the word on a card and in the panel, 「没有事找你」. 等你 is
+not used anywhere. 停着等 is not a second concept: it names the group of asks
+whose author has stopped, as 今天 and 不急 name the other two.
+
+Written by the Agent, not by the interface: an ask's subject and the labels of
+its buttons; a Session's title, its sentence and its self-description; a Bot's
+one sentence. A subject may be up to 120 characters; the interface gives it two
+lines and cuts the rest with an ellipsis, so the guidance Agents get should aim
+for about 30 Chinese characters or 60 letters, the decision first.
+
+The decision card (section 4.7; not built) draws these in Chinese only:
 
 | Proposed key | zh |
 | --- | --- |
-| `live.asks.title` | 找你 |
-| `live.asks.byHand` | 还有 {n} 件要你亲手做 |
-| `live.asks.toBoard` | 现场 |
 | `live.decision.now` | 现在 |
 | `live.decision.why` | 为什么要你定 |
 | `live.decision.ifNot` | 不定会怎样 |
@@ -363,18 +494,6 @@ would take:
 | `live.decision.submit` | 提交 |
 | `live.decision.approve` | 用 Passkey 批准 |
 | `live.decision.approving` | 等你的 Passkey… |
-| `live.decision.settled` | 已定：{text} |
-
-Written by the asking Agent, not by the interface: titles, the three background
-lines, option labels and their consequences, the suggestion, the preset
-questions, and the reason in the hold line (「安装包签名 停着等」, 「今天 · 队友在等」,
-「不急」).
-
-等你 and 找你 are two words for two things: 等你 is a Session that has stopped
-until the reader acts, 找你 is what a Bot itself has for them. They were hard to
-tell apart as two counts side by side. The summary now counts only 找你
-(「N 件找你」, 「没有事找你」; the owner, 2026-12-20), and 等你 is a column name on
-the open board. Open with Product: 「找你」 as the list's title.
 
 ## 6. The handle
 
@@ -394,8 +513,7 @@ drag surface.
 ## 7. Opening and closing: the summary grows into the board
 
 The reader must be able to follow each thing from one form to the other. Each
-Bot's row, its dots and its lines are recognisably the same objects before and
-after.
+Bot's row and its dots are recognisably the same objects before and after.
 
 **Mechanism.** Both layouts are mounted. One progress value `p` from 0 (summary)
 to 1 (board) drives everything: the finger sets it directly while dragging, and
@@ -414,7 +532,7 @@ lifted only for the length of the move.
 | A Bot's avatar and name | Its lane head |
 | The Bot's sentence | The same sentence in the lane head: it follows its name, is gone by `p` 0.28 and returns in place from 0.5 to 0.9, so it never slides across the name |
 | A dot in the Bot's row | Its card (desktop). On a phone the dots travel first to the strip, so they do not cross text |
-| A line (stopped or stuck Session) | Its card, title onto title |
+| An ask line, and the tail | Nothing: the board shows work. They fade where they stand, and 「N 件找你」 fades in on the lane head |
 | A Bot's strip of glass | Its lane; the head strip becomes the heads capsule |
 | The foot | The floating pill |
 
@@ -422,8 +540,9 @@ Rules that keep the flight readable:
 
 - Pair only what is in front of the viewer. On a phone only the column in front
   pairs with the summary; the next column's edge fades in where it stands.
-- One line per Bot pairs with its card. A Bot's other lines fade within the
-  first 12% and their cards grow from their dots.
+- An ask is not a card, so no line travels. The lines and the tail fade where
+  they stand, with everything else that only the summary has, and every card
+  grows from its dot.
 - A piece with nowhere to go leaves early and in place. Pieces of one sheet stay
   edge to edge all the way: a Bot with nothing in the phone's front column
   closes up between its neighbours.
@@ -438,13 +557,11 @@ Rules that keep the flight readable:
 | Spring | stiffness 190, damping 27.5, mass 1; rest at 0.0015 distance and 0.02 speed |
 | Drag starts | After 6 px of movement; less is a tap |
 | Release | Faster than 0.3 px/ms: go the way of the flick. Slower: open if `p` > 0.5, else close |
-| Full travel | The distance between the two handles, so it grows as the summary gets shorter. In the prototype on the heavy day: about 520 px on a desktop (1440 × 900), about 330 px on a phone (390 × 844) |
-| Paired line | Fades `1 - ss(0, 0.2)`; its card appears on `ss(0.03, 0.26)` |
-| Unpaired line | Fades `1 - ss(0, 0.12)` |
+| Full travel | The distance between the two handles, so it grows as the summary gets shorter. In the prototype on the heavy day: about 520 px on a desktop (1440 × 900), about 330 px on a phone (390 × 844), both measured before the summary listed asks. On a phone that day the present summary is 54 px taller, so its travel is that much shorter |
 | Dots | Lead on `ss(0, 0.62)` |
 | A card growing from its dot | Scale 0.3 → 1 on `ss(0, 0.9)`, opacity on `ss(0.06, 0.5)` |
 | What only the board has | Fades in on `ss(0.5, 1)`; the last pieces on `ss(0.82, 1)` |
-| What only the summary has | Fades out on `1 - ss(0, 0.35)` |
+| What only the summary has (ask lines and the tail among it) | Fades out on `1 - ss(0, 0.35)` |
 | Plate layers | Cross on `ss(0.05, 0.7)` |
 | The phone strip's raised cell | `ss(0.55, 1)` |
 | Handle arrow | `ss(0.2, 0.8)` |
@@ -469,7 +586,8 @@ frame rate / longest frame):
 
 The 50 ms frame is the one that measures positions at the start. These runs
 were taken with the first form of the summary, which also flew its five counts;
-the form without counts moves fewer pieces and was not measured again.
+the form without counts moves fewer pieces and was not measured again, and
+neither was the present one, in which no line travels.
 
 ## 8. The phone's horizontal swipe (the baseline)
 
@@ -486,6 +604,8 @@ edge, momentum). Build it exactly so:
 - The strip is `position: sticky; top: 0`. A tap on a cell calls
   `scrollTo({ left: column.offsetLeft - 16, behavior: 'smooth' })`; while
   scrolling, the nearest column is the raised cell.
+- Opened, the scroller already stands at the first column that has cards
+  (section 4.3): it is placed there before the first frame, not scrolled.
 - A card changing column: spring 190 / 26, mass 0.95.
 
 `--spacing-live-column` (85%) and `--spacing-live-peek` (15%) carry the two
@@ -538,7 +658,7 @@ One group in `ui/src/index.css`, light values only:
 
 | Token | Use |
 | --- | --- |
-| `--color-warm` | The dot of a Session stopped for the reader |
+| `--color-warm` | The dot of an ask whose author has stopped for it, and of the Session that wrote it |
 | `--spacing-live-column`, `--spacing-live-peek` | A phone column's width and the edge of the next |
 | `--shadow-live-sheet`, `-strip`, `-foot` | The summary: the whole sheet, a strip's hairline, the handle's edge |
 | `--shadow-live-lane`, `-float`, `-cell` | A lane, a floating blurred piece, the strip's raised cell |
@@ -549,36 +669,50 @@ Everything else uses the existing scales.
 
 ## 11. Frames
 
+51 frames in seven files. `approved` is what the owner himself was shown in its
+present form.
+
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
-| `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `desktop-quiet`, `phone-normal`, `desktop-en`, `phone-en` |
-| `board/board` | `desktop`, `desktop-open`, `phone`, `phone-wait`, `phone-open` | `desktop-en`, `phone-en` |
-| `board/decision` | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` | `list-desktop`, `list-phone`, `desktop-4-settled`, `phone-4-settled` |
-| `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `desktop-approved`, `phone-approve-brief`, `phone-approve` |
+| `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `desktop-en`, `phone-en` |
+| `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en` |
+| `board/board` | | `desktop`, `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
-| `board/matter` | | `page`, `page-phone`, `window`, `phone` |
+| `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
+| `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
+| `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
-On 2026-12-19 he approved the summary, the handle, the expansion, the warm dot
-and the glass on a prototype on his phone, and the board and the full decision
-card on earlier stills. On 2026-12-20 he asked for fewer numbers on the summary
-and picked the form without column counts, on phone stills of a heavy day and
-of a day with nothing for him: `board/glance/phone` and `phone-quiet` draw
-that. The same form on a desktop and on a normal day waits for his look, so
-its desktop frame is `proposed` again. The list as a popover or sheet under
-「N 件找你」, the other question types, the entry above the composer and the
-English frames are drawn to the same rules and wait for his look too. So does
-the page of one matter, whose column heads lost their counts the same day
-(section 4.8).
+- On 2026-12-19 the owner approved the summary, the handle, the expansion, the
+  warm dot and the glass on a prototype on his phone, and the board and the full
+  decision card on earlier stills. None of that is withdrawn; what changed since
+  is the model (section 2), and with it what several frames draw.
+- On 2026-12-20 he chose the summary's present form and the list on phone
+  stills of a heavy day: `board/glance/phone` and `board/list/phone`. The phone
+  on a day with nothing for him, `board/glance/phone-quiet`, he approved the
+  same day in the form before; it draws the same in this one and stays
+  `approved`.
+- Everything else is drawn to the same rules and waits for his look: the
+  summary on a desktop and on a normal day, the list on a desktop and
+  after a tap and a clear, the board in four columns, the entry above the
+  composer, the page of one matter, and all English frames. The board's frames
+  were `approved` with five columns; in four they are `proposed` until he has
+  seen them.
+- `board/decision` and `board/forms` are `proposed` because the card has no way
+  in (section 4.7). They are not part of the flow and are not to be built.
 
-Frames that show the summary behind something else (the decision card, the
-list) draw it in its current form.
+Some frames are drawn taller than a screen, because a frame cannot scroll:
+`board/list/desktop*` (so the whole list shows under the summary),
+`board/list/phone-cleared` (all five groups and the foot in one view), and the
+`page*` frames of `board/matter` (the page at its full length; `window` and
+`phone` show its top as the product would).
 
 In `board/matter`, `window` and `phone` are the shipped Show Page window and
 route; the iframe each holds opens `page` or `page-phone` from the same canvas,
 so the page inside is the drawing itself.
 
 The data in them is an invented team on the shell's demo Bots, in the
-proportions of a real busy day (36 Sessions: 2 · 1 · 5 · 15 · 13).
+proportions of a real busy day: 36 Sessions (1 · 5 · 17 · 13) and 19 asks (15
+want a reply, nine and six; three are only worth a look; one is replied to).
 
 The frames are stills. The moving parts (the expansion, the swipe) were approved
 on a prototype outside the repository; sections 7 and 8 are their specification.
@@ -587,7 +721,13 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
 
 - Dark theme: the `live` tokens and the frames are light only.
 - English: names and wording are a working translation; 现场 has no English name.
-- A day with no Sessions at all, and loading and error states of the summary.
-- On the page of one matter: English, and a matter with nothing waiting on the
-  reader.
+- A day with no Sessions at all, and loading and error states of the summary
+  and of the list.
+- The list's motion: a tapped row holding its place before it moves to 你回过,
+  a cleared row leaving. And a list long enough to scroll inside its popover.
+- A Session that wrote an ask marked as stopping it and is not in 等待中
+  (section 4.2).
+- An ask that needs more than buttons (several questions, an approval with
+  Passkey): the full decision card is the material, and no way into it is
+  designed.
 - What the board shows a Member of someone else's workspace.

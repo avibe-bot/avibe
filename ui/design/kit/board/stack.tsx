@@ -1,73 +1,155 @@
-// What one Bot has waiting on the reader: its own asks and those of the Sessions it dispatched, most pressing
-// first. It opens from 「N 件找你」 (a Bot's strip in the summary, its lane head on the board, the small entry
-// above a conversation's composer): a popover on a desktop, a bottom sheet on a phone. Each row is led by the
-// shapes of its questions; an answered one folds to one line (已定). Both shells are the shipped ones (the
-// popover's surface, the menu sheet over the dialog scrim), so neither blurs anything of its own. Props only.
-import { ArrowUpRight, ChevronDown, ChevronUp, Hand } from 'lucide-react';
+// 找你, the list: what waits on the reader, one Bot's or everyone's. Each row is a message with an envelope.
+// The rows are grouped by how pressing their author said they are, and each group is named once: 停着等 (the
+// author's work has stopped), 今天, 不急; then the ones only worth a look (看一眼); last, the ones the reader has
+// replied to and the author has not closed (你回过).
+// A row: the subject, who raised it and when, the buttons the message itself carries, and a way to clear it.
+// It opens the message. Only the author and the reader close a row, so a replied one stays, with the fact
+// 「你 … 回过」. After a row is cleared the list's foot says so and offers 撤销.
+// It opens from 「还有 N 件」 on a Bot's strip in the summary, from 「N 件找你」 on its lane head on the board,
+// and from the small entry above a conversation's composer: a popover on a desktop, a bottom sheet on a
+// phone. Both shells are the shipped ones (the popover's surface, the menu sheet over the dialog scrim), so
+// neither blurs anything of its own. On the page of one matter the same list sits in the page. Props only.
+import { ArrowUpRight, ChevronDown, ChevronUp, X } from 'lucide-react';
 import clsx from 'clsx';
 
-import type { Decision } from './cases';
-import { DecisionRow } from './decision';
-import { WarmDot } from './marks';
+import { Button } from '@/components/ui/button';
+import { BotFace } from '@/components/workbench/bots/BotFace';
+
+import { type Ask, type Tier, tierOf, TIERS } from './asks';
+import { type BotKey, bots } from './cases';
+import { type CopyKey, type Lang, t } from './copy';
+import { WarmDot, WhenMark } from './marks';
+
+const NAME: Record<Tier, CopyKey> = { blocked: 'live.when.blocked', today: 'live.when.today', whenever: 'live.when.whenever', read: 'live.tier.read', answered: 'live.tier.answered' };
+/** The two groups that press carry their mark and ink; the rest step back. */
+const PRESSING: Tier[] = ['blocked', 'today'];
+
+function Row({ ask, tier, who, lang, phone }: { ask: Ask; tier: Tier; who: string; lang: Lang; phone: boolean }) {
+  const subject = <span className={clsx('line-clamp-2 leading-snug', phone ? 'text-scope-heading' : 'text-scope-lead', tier === 'answered' ? 'font-medium text-muted' : tier === 'read' ? 'font-medium text-foreground' : 'font-semibold text-foreground')}>{ask.subject}</span>;
+  const fact = ask.answered && (ask.answered.text ? t(lang, 'live.asks.youRepliedWith', { at: ask.answered.at, text: ask.answered.text }) : t(lang, 'live.asks.youReplied', { at: ask.answered.at }));
+  const meta = (
+    <span className={clsx('flex flex-wrap items-center gap-x-1.5 text-muted', phone ? 'text-scope-sentence' : 'text-scope-body')}>
+      {fact && <b className="font-semibold text-foreground">{fact}</b>}
+      {fact && who && <span aria-hidden>·</span>}
+      {who && <span>{who}</span>}
+      {!fact && who && <span aria-hidden>·</span>}
+      {!fact && <span>{ask.age}</span>}
+    </span>
+  );
+  const buttons = ask.buttons && !ask.answered && (
+    <span className={clsx('flex shrink-0 gap-1.5', phone && 'flex-wrap')}>
+      {ask.buttons.map((label) => (
+        <Button key={label} type="button" size="sm" variant="secondary">
+          {label}
+        </Button>
+      ))}
+    </span>
+  );
+  const clear = (
+    <span role="img" aria-label={t(lang, 'live.asks.clear')} className="grid size-7.5 shrink-0 place-items-center rounded-full text-muted/70">
+      <X className="size-4" />
+    </span>
+  );
+  if (phone) {
+    return (
+      <div className="flex flex-col gap-2 pb-3 pl-5 pr-2.5 pt-2.5">
+        <div className="flex items-start gap-1">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            {subject}
+            {meta}
+          </div>
+          {clear}
+        </div>
+        {buttons}
+      </div>
+    );
+  }
+  return (
+    <div className="flex min-h-13.5 items-center gap-2 py-2 pr-2.5">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        {subject}
+        {meta}
+      </div>
+      {buttons}
+      {clear}
+    </div>
+  );
+}
 
 export function AsksList({
-  items,
-  total,
-  byHand = 0,
-  settled = {},
+  asks,
+  of,
+  names = {},
+  cleared,
   toBoard = false,
-  wide = false,
+  lang = 'zh',
+  phone = false,
   className,
 }: {
-  items: Decision[];
-  /** How many this Bot has in all (the list shows the most pressing). */
-  total: number;
-  /** Things only the reader can do by hand, folded under the list. */
-  byHand?: number;
-  /** Decisions already answered, by id: drawn as one 已定 line. */
-  settled?: Record<string, { text: string; at: string }>;
-  /** In a conversation, the list links to the board. */
+  /** What is listed, most pressing first. */
+  asks: Ask[];
+  /** One Bot's list: its face and name lead the head, and a row names only the Session that raised it. */
+  of?: { bot: BotKey; name: string };
+  /** Everyone's list (no `of`): each Bot's name, so a row can say whose it is. */
+  names?: Partial<Record<BotKey, string>>;
+  /** The subject of a row the reader has just cleared: the foot offers to put it back. */
+  cleared?: string;
+  /** In a conversation and on the page of one matter, the list links to the board. */
   toBoard?: boolean;
-  /** Where the list has a desktop page's width: each row is one line (the title, what it holds up, the answer). */
-  wide?: boolean;
+  lang?: Lang;
+  /** A phone names a group on a line above its rows; a desktop in a gutter beside them (wider in English:
+   *  "Worth a look" is the longest name). */
+  phone?: boolean;
   className?: string;
 }) {
+  const groups = TIERS.map((tier) => ({ tier, rows: asks.filter((ask) => tierOf(ask) === tier) })).filter((group) => group.rows.length > 0);
+  const who = (ask: Ask) => [of ? null : (names[ask.bot] ?? null), ask.by ?? null].filter(Boolean).join(' › ');
   return (
-    <div className={clsx('flex flex-col', className)}>
-      <header className={clsx('flex items-center gap-3 py-3', wide ? 'px-5' : 'px-4')}>
-        <h2 className="text-scope-heading font-semibold text-foreground">找你</h2>
-        <span className="text-scope-heading font-semibold tabular-nums text-muted">{total}</span>
+    <div className={clsx('flex min-h-0 flex-col', className)}>
+      <header className={clsx('flex shrink-0 items-center gap-2.5 pb-3 pt-4', phone ? 'px-5' : 'px-5.5')}>
+        {of && <BotFace avatar={bots[of.bot].avatar} name={of.name} size={24} />}
+        <h2 className="text-base font-bold tracking-tight text-foreground">{of ? t(lang, 'live.asks.of', { name: of.name }) : t(lang, 'live.asks.title')}</h2>
         {toBoard && (
           <span className="ml-auto inline-flex items-center gap-1 text-scope-body font-medium text-cyan-ink">
-            现场
+            {t(lang, 'live.asks.toBoard')}
             <ArrowUpRight className="size-3.5" />
           </span>
         )}
       </header>
-      <div className="flex flex-col divide-y divide-border border-t border-border">
-        {items.map((decision) => (
-          <DecisionRow key={decision.id} decision={decision} settled={settled[decision.id]} stacked={!wide} />
+      {/* The rows scroll under the head; the head and the foot stay. */}
+      <div className="flex min-h-0 flex-col overflow-y-auto overscroll-contain">
+        {groups.length === 0 && <p className={clsx('pb-6 text-scope-lead text-muted', phone ? 'px-5' : 'px-5.5')}>{t(lang, 'live.clear')}</p>}
+        {groups.map(({ tier, rows }) => (
+          <section key={tier} className={clsx('flex border-t border-border', phone && 'flex-col')}>
+            <h3 className={clsx('flex shrink-0 items-center gap-1.75 whitespace-nowrap text-scope-sentence leading-5', PRESSING.includes(tier) ? 'font-semibold text-foreground' : 'font-medium text-muted', phone ? 'px-5 pt-3.5' : clsx('self-start pl-5.5 pt-4', lang === 'en' ? 'w-30' : 'w-23'))}>
+              {(tier === 'blocked' || tier === 'today') && <WhenMark when={tier} lang={lang} />}
+              {t(lang, NAME[tier])}
+            </h3>
+            <div className="flex min-w-0 flex-1 flex-col divide-y divide-border/70">
+              {rows.map((ask) => (
+                <Row key={ask.id} ask={ask} tier={tier} who={who(ask)} lang={lang} phone={phone} />
+              ))}
+            </div>
+          </section>
         ))}
       </div>
-      {byHand > 0 && (
-        <div className="flex items-center gap-3 border-t border-border px-4 py-3 text-scope-body font-medium text-muted">
-          <span className="flex w-11 shrink-0">
-            <Hand className="size-4" />
-          </span>
-          还有 {byHand} 件要你亲手做
-          <ChevronDown className="ml-auto size-4" />
+      {cleared && (
+        <div className={clsx('flex shrink-0 items-center gap-3 border-t border-border py-3 text-scope-row text-muted', phone ? 'px-5' : 'px-5.5')}>
+          <span className="min-w-0 truncate">{t(lang, 'live.asks.cleared', { subject: cleared })}</span>
+          <span className="ml-auto shrink-0 font-semibold text-foreground">{t(lang, 'live.asks.undo')}</span>
         </div>
       )}
     </div>
   );
 }
 
-/** The small way in above a conversation's composer: how much waits on the reader here. Absent when nothing does. */
-export function AsksEntry({ n, open = false }: { n: number; open?: boolean }) {
+/** The small way in above a conversation's composer: how much waits on the reader here. Absent when nothing
+ *  does. The warm dot leads it only when one of those asks has its author stopped (`hold`). */
+export function AsksEntry({ n, hold = false, open = false, lang = 'zh' }: { n: number; hold?: boolean; open?: boolean; lang?: Lang }) {
   return (
     <span className={clsx('inline-flex items-center gap-2 self-start rounded-full border border-edge px-3 py-1.5 text-scope-body font-semibold text-foreground backdrop-blur-xl', open ? 'bg-surface shadow-elevation-2' : 'bg-surface/80 shadow-elevation-1')}>
-      <WarmDot />
-      {n} 件找你
+      {hold && <WarmDot />}
+      {t(lang, 'live.asks', { n })}
       {open ? <ChevronDown className="size-3.5 text-muted" /> : <ChevronUp className="size-3.5 text-muted" />}
     </span>
   );
@@ -75,7 +157,7 @@ export function AsksEntry({ n, open = false }: { n: number; open?: boolean }) {
 
 /** The list on a desktop: the shipped popover surface, under whatever opened it. */
 export function AsksPopover({ children, className }: { children: React.ReactNode; className?: string }) {
-  return <div className={clsx('w-xl overflow-hidden rounded-2xl border border-edge bg-popover shadow-elevation-2', className)}>{children}</div>;
+  return <div className={clsx('flex w-xl flex-col overflow-hidden rounded-2xl border border-edge bg-popover shadow-elevation-2', className)}>{children}</div>;
 }
 
 /** The list on a phone: the shipped bottom sheet over the shipped dialog scrim. */
