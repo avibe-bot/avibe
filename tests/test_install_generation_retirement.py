@@ -417,8 +417,10 @@ def test_registered_shebang_connector_keeps_only_its_live_generation(installatio
     process.is_running.return_value = True
     process.cwd.return_value = str(live.parent)
     process.exe.return_value = "/usr/bin/python3"
-    process.cmdline.return_value = ["/usr/bin/python3", "/path/cloudflared", "tunnel", "--metrics", "localhost:1234"]
+    process.cmdline.return_value = ["/usr/bin/python3", "/path/cloudflared"]
     monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [] and idle.exists()  # A script name alone cannot verify a reused PID.
+    process.cmdline.return_value = ["/usr/bin/python3", "/path/cloudflared", "tunnel", "--metrics", "localhost:1234"]
     assert collect(launcher) == [idle.parent.parent]
     assert live.exists()
 
