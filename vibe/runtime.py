@@ -1436,51 +1436,7 @@ def _process_cwd(proc) -> str | None:
         return None
 
 
-def _process_env_value(env: Mapping[str, str], key: str, *, case_insensitive: bool) -> str | None:
-    if not case_insensitive:
-        value = env.get(key)
-        return value if value else None
-    exact = env.get(key)
-    if exact:
-        return exact
-    target = key.casefold()
-    for name, value in env.items():
-        if name.casefold() == target and value:
-            return value
-    return None
-
-
-def _is_windows_env() -> bool:
-    return os.name == "nt"
-
-
-def _process_user_home_dir(env: Mapping[str, str], *, is_windows: bool | None = None) -> str | None:
-    """Resolve the user's home directory from another process's environment.
-
-    Mirrors ``Path.home()`` / ``config.paths`` semantics: ``HOME`` on POSIX,
-    and on Windows ``USERPROFILE`` (falling back to ``HOME`` or
-    ``HOMEDRIVE`` + ``HOMEPATH``) with case-insensitive variable matching.
-    """
-    windows = _is_windows_env() if is_windows is None else is_windows
-    if not windows:
-        return _process_env_value(env, "HOME", case_insensitive=False)
-    for key in ("USERPROFILE", "HOME"):
-        value = _process_env_value(env, key, case_insensitive=True)
-        if value:
-            return value
-    homepath = _process_env_value(env, "HOMEPATH", case_insensitive=True)
-    if homepath:
-        homedrive = _process_env_value(env, "HOMEDRIVE", case_insensitive=True) or ""
-        return f"{homedrive}{homepath}"
-    return None
-
-
-def _process_home_matches_current(
-    proc,
-    *,
-    require_marker: bool = True,
-    is_windows: bool | None = None,
-) -> bool | None:
+def _process_home_matches_current(proc, *, require_marker: bool = True) -> bool | None:
     current_home = _safe_resolve_path(paths.get_vibe_remote_dir())
     if current_home is None:
         return None
@@ -1488,28 +1444,40 @@ def _process_home_matches_current(
         env = proc.environ()
     except (psutil.Error, OSError, AttributeError):
         return None
-    windows = _is_windows_env() if is_windows is None else is_windows
-    explicit_home = _process_env_value(env, paths.AVIBE_HOME_ENV, case_insensitive=windows)
+    explicit_home = env.get(paths.AVIBE_HOME_ENV)
     if explicit_home:
+        if explicit_home == "~" or explicit_home.startswith("~/"):
+            home = env.get("HOME")
+            if not home or not os.path.isabs(home):
+                return None
+            expanded = Path(home) / explicit_home[2:] if explicit_home.startswith("~/") else Path(home)
+            return _safe_resolve_path(expanded) == current_home
+        if not os.path.isabs(explicit_home):
+            return None
         return _safe_resolve_path(explicit_home) == current_home
-    has_avibe_marker = (
-        str(_process_env_value(env, SHUTDOWN_INTENT_ENV, case_insensitive=windows) or "").lower()
-        in {"1", "true", "yes"}
-    )
-    has_avibe_marker = has_avibe_marker or (
-        str(_process_env_value(env, "VIBE_DISABLE_STDOUT_LOGGING", case_insensitive=windows) or "").lower()
-        in {"1", "true", "yes"}
-    )
+    has_avibe_marker = str(env.get(SHUTDOWN_INTENT_ENV, "")).lower() in {"1", "true", "yes"}
+    has_avibe_marker = has_avibe_marker or str(env.get("VIBE_DISABLE_STDOUT_LOGGING", "")).lower() in {
+        "1",
+        "true",
+        "yes",
+    }
     if require_marker and not has_avibe_marker:
         return None
-    home = _process_user_home_dir(env, is_windows=windows)
-    if not home:
+    home = env.get("HOME")
+    if not home or not os.path.isabs(home):
         return None
-    candidates = [
-        Path(home) / paths.AVIBE_HOME_DIRNAME,
-        Path(home) / paths.LEGACY_HOME_DIRNAME,
-    ]
-    return any(_safe_resolve_path(candidate) == current_home for candidate in candidates)
+    # Match config.paths.get_vibe_remote_dir() precedence exactly: when both
+    # `.avibe` and `.vibe_remote` exist as distinct entries, `.avibe` wins.
+    home_path = Path(home)
+    avibe_dir = home_path / paths.AVIBE_HOME_DIRNAME
+    legacy_dir = home_path / paths.LEGACY_HOME_DIRNAME
+    if avibe_dir.exists() or avibe_dir.is_symlink():
+        effective_home = avibe_dir
+    elif legacy_dir.exists() or legacy_dir.is_symlink():
+        effective_home = legacy_dir
+    else:
+        effective_home = avibe_dir
+    return _safe_resolve_path(effective_home) == current_home
 
 
 def service_processes(*, include_unverified: bool = False) -> list[dict]:
@@ -2354,13 +2322,17 @@ def _stop_linux_legacy_service(
 def _stop_runtime_pid(
     pid: int, role: str, record: _RuntimePidRecord | None, *, timeout: float = 5,
     shutdown_reason: str = "stop_pid", runtime_ids: frozenset[str] = frozenset(),
+    refuse_desktop_managed: bool = False,
 ) -> bool:
     try:
         target = _runtime_stop_target(pid, role, record)
         if target is None:
             stopped = _stop_linux_legacy_service(pid, record, timeout, shutdown_reason, runtime_ids)
         else:
-            refuse_foreign_desktop_process(pid, "service" if role in {"service-owner", "service-extra"} else role, runtime_ids)
+            part = "service" if role in {"service-owner", "service-extra"} else role
+            refuse_foreign_desktop_process(pid, part, runtime_ids)
+            if refuse_desktop_managed:
+                refuse_desktop_managed_process(pid, part, require_managed_flag=bool(runtime_ids))
             stopped = stop_pid(pid, timeout=timeout, process=target, shutdown_reason=shutdown_reason)
     except psutil.NoSuchProcess:
         stopped = True  # The intended execution is already gone.
@@ -2469,14 +2441,28 @@ def wait_for_service_pid(pid: int, timeout: float = SERVICE_LOCK_READY_TIMEOUT_S
     return ready
 
 
-def stop_process(pid_path, timeout=5, *, runtime_ids: frozenset[str] = frozenset(), part: str = "process"):
+def stop_process(
+    pid_path,
+    timeout=5,
+    *,
+    runtime_ids: frozenset[str] = frozenset(),
+    part: str = "process",
+    refuse_desktop_managed: bool = False,
+):
     record = _RuntimePidRecord.read(pid_path)
     if record is None:
         return False
     role = part if part != "process" else ("ui" if pid_path == paths.get_runtime_ui_pid_path() else "service")
     if role == "service" and not _service_stop_namespace_agrees():
         return False
-    return _stop_runtime_pid(record.pid, role, record, timeout=timeout, runtime_ids=runtime_ids)
+    return _stop_runtime_pid(
+        record.pid,
+        role,
+        record,
+        timeout=timeout,
+        runtime_ids=runtime_ids,
+        refuse_desktop_managed=refuse_desktop_managed,
+    )
 
 
 def write_status(state, detail=None, service_pid=None, ui_pid=None):
@@ -3805,6 +3791,7 @@ def stop_service(
     *,
     runtime_ids: frozenset[str] = frozenset(),
     shutdown_reason: str = "stop_service",
+    refuse_desktop_managed: bool = False,
 ):
     """Stop every service process; with ``runtime_ids``, only when all are that Runtime's.
 
@@ -3839,6 +3826,8 @@ def stop_service(
             return False
         for pid in target_pids:
             refuse_foreign_desktop_process(pid, "service", runtime_ids)
+            if refuse_desktop_managed:
+                refuse_desktop_managed_process(pid, "service", require_managed_flag=bool(runtime_ids))
 
         stopped_all = True
         for pid in target_pids:
@@ -3846,6 +3835,7 @@ def stop_service(
                 pid, "service-owner" if pid == owner_pid else "service-extra", record if record and record.pid == pid else None,
                 shutdown_reason="stop_pid" if shutdown_reason == "stop_service" else shutdown_reason,
                 runtime_ids=runtime_ids,
+                refuse_desktop_managed=refuse_desktop_managed,
             )
             if stopped:
                 _reap_service_start_process(pid)
@@ -3882,6 +3872,7 @@ def stop_ui(
     *,
     stop_remote_access: bool = True,
     runtime_ids: frozenset[str] = frozenset(),
+    refuse_desktop_managed: bool = False,
 ):
     """Stop the recorded UI and, by default, the tunnel connector it serves.
 
@@ -3892,14 +3883,22 @@ def stop_ui(
     remote_access_stopped = True
     started_at = time.monotonic()
     ui_pid_path = paths.get_runtime_ui_pid_path()
-    if stop_remote_access and runtime_ids:
+    if stop_remote_access and (runtime_ids or refuse_desktop_managed):
         recorded_pid = _read_pid_file(ui_pid_path)
         if recorded_pid and pid_alive(recorded_pid):
-            refuse_foreign_desktop_process(recorded_pid, "ui", runtime_ids)
+            if runtime_ids:
+                refuse_foreign_desktop_process(recorded_pid, "ui", runtime_ids)
+            if refuse_desktop_managed:
+                refuse_desktop_managed_process(recorded_pid, "ui", require_managed_flag=bool(runtime_ids))
     # End the monitor and startup worker before stopping the connector; with
     # intent preserved, either worker could otherwise respawn it during exit.
     ui_started_at = time.monotonic()
-    ui_stopped = stop_process(ui_pid_path, runtime_ids=runtime_ids, part="ui")
+    ui_stopped = stop_process(
+        ui_pid_path,
+        runtime_ids=runtime_ids,
+        part="ui",
+        refuse_desktop_managed=refuse_desktop_managed,
+    )
     ui_seconds = time.monotonic() - ui_started_at
     if stop_remote_access:
         remote_access_started_at = time.monotonic()
@@ -4129,6 +4128,67 @@ def is_desktop_ui(pid: int, runtime_id: str | None) -> bool | None:
         return False
     except (psutil.Error, OSError):
         return None
+
+
+class DesktopManagedStopRefused(RuntimeError):
+    """A plain terminal ``vibe stop`` targeted a Desktop-managed Avibe service."""
+
+    def __init__(self, part: str) -> None:
+        super().__init__(f"the running {part} is managed by Avibe Desktop")
+        self.part = part
+
+
+def _process_is_desktop_managed(pid: int, *, require_managed_flag: bool = False) -> bool | None:
+    from vibe.desktop_runtime import desktop_runtime_id
+    from vibe.upgrade import is_desktop_managed_runtime
+
+    try:
+        proc_env = psutil.Process(pid).environ()
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.Error, OSError):
+        return None
+    if is_desktop_managed_runtime(proc_env):
+        return True
+    if not require_managed_flag and desktop_runtime_id(proc_env) is not None:
+        return True
+    return False
+
+
+def refuse_desktop_managed_process(pid: int, part: str, *, require_managed_flag: bool = False) -> None:
+    if _process_is_desktop_managed(pid, require_managed_flag=require_managed_flag) is True:
+        raise DesktopManagedStopRefused(part)
+
+
+def desktop_managed_target_state(
+    *,
+    include_ui: bool = True,
+    require_managed_flag: bool = False,
+) -> str:
+    """Inspect the target service (and UI) on this AVIBE_HOME for Desktop ownership.
+
+    Returns ``"managed"``, ``"unmanaged"``, ``"absent"``, or ``"unknown"``.
+    """
+    owner_pid = resolve_service_owner_pid()
+    target_pids = set(extra_service_process_pids(owner_pid=owner_pid))
+    if owner_pid is not None:
+        target_pids.add(owner_pid)
+    if include_ui:
+        ui_pid = _read_pid_file(paths.get_runtime_ui_pid_path())
+        if ui_pid and pid_alive(ui_pid):
+            target_pids.add(ui_pid)
+    if not target_pids:
+        if desktop_service_lock_presence() is not DesktopRuntimePresence.ABSENT:
+            return "unknown"
+        return "absent"
+    saw_unknown = False
+    for pid in sorted(target_pids):
+        managed = _process_is_desktop_managed(pid, require_managed_flag=require_managed_flag)
+        if managed is True:
+            return "managed"
+        if managed is None:
+            saw_unknown = True
+    return "unknown" if saw_unknown else "unmanaged"
 
 
 class DesktopRuntimeClaimRefused(RuntimeError):

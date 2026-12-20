@@ -2912,6 +2912,9 @@ async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
 
     #[async_trait]
     impl TakeoverOps for HostBackedOps {
+        fn is_supported_platform(&self) -> bool {
+            true
+        }
         fn origin(&self) -> LoopbackOrigin {
             origin()
         }
@@ -2990,11 +2993,21 @@ async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
         fn planned_trampoline_backup_dir(&self, _launcher: &Path) -> Option<PathBuf> {
             Some(self.home.join("fake-backup"))
         }
+        async fn is_trampoline_installed(&self, _launcher: &Path) -> bool {
+            true
+        }
+        async fn trampoline_backup_exists(&self, _backup_dir: &Path) -> bool {
+            true
+        }
         async fn install_trampoline(
             &self,
+            _checked_home: &Path,
             _launcher: &Path,
         ) -> Result<PathBuf, avibe_runtime_host::TakeoverFailureReason> {
             Ok(self.home.join("fake-backup"))
+        }
+        async fn verify_installed_trampoline(&self, _launcher: &Path, _checked_home: &Path) -> bool {
+            true
         }
         async fn restore_trampoline_backup(&self, _launcher: &Path, _backup_dir: &Path) -> bool {
             true
@@ -3139,6 +3152,9 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
 
     #[async_trait]
     impl TakeoverOps for RollbackOps {
+        fn is_supported_platform(&self) -> bool {
+            true
+        }
         fn origin(&self) -> LoopbackOrigin {
             origin()
         }
@@ -3241,11 +3257,21 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
         fn planned_trampoline_backup_dir(&self, _launcher: &Path) -> Option<PathBuf> {
             Some(self.home.join("fake-backup"))
         }
+        async fn is_trampoline_installed(&self, _launcher: &Path) -> bool {
+            true
+        }
+        async fn trampoline_backup_exists(&self, _backup_dir: &Path) -> bool {
+            true
+        }
         async fn install_trampoline(
             &self,
+            _checked_home: &Path,
             _launcher: &Path,
         ) -> Result<PathBuf, avibe_runtime_host::TakeoverFailureReason> {
             Ok(self.home.join("fake-backup"))
+        }
+        async fn verify_installed_trampoline(&self, _launcher: &Path, _checked_home: &Path) -> bool {
+            true
         }
         async fn restore_trampoline_backup(&self, _launcher: &Path, _backup_dir: &Path) -> bool {
             true

@@ -1,13 +1,16 @@
-"""Tests for CLI-to-Desktop migration PR 2:
+"""Tests for CLI-to-Desktop migration PR 2 (macOS-only take-over in 3.2.15):
 
-1. Limit #10 Windows default-home ownership verification in
-   ``vibe.runtime._process_home_matches_current`` and the Rust verifier script.
-2. Managed-mode ``vibe stop`` refusal (option b) in plain terminals and Agent
-   shells, with en/zh strings locked in ``tests/fixtures/desktop_i18n_locked_copy.json``,
-   while Desktop's own ``--expect-runtime-id`` (tray) and
-   ``--expect-runtime-id --current-home`` (rollback) stops keep working.
-3. ``install.sh`` and ``install.ps1`` recognition of Desktop's
-   ``AVIBE_DESKTOP_TRAMPOLINE_V1`` trampoline on reinstall and uninstall.
+1. POSIX default-home ownership verification in
+   ``vibe.runtime._process_home_matches_current`` matching
+   ``config.paths.get_vibe_remote_dir()`` precedence unambiguously.
+2. Cross-platform managed-mode ``vibe stop`` refusal (Option b, English CLI
+   stderr regardless of ``config.language``, macOS + Windows strings locked in
+   ``tests/fixtures/desktop_i18n_locked_copy.json``), target-provenance
+   enforcement (script CLI vs managed target and trampoline vs script target),
+   and distinct Desktop-only ``vibe desktop stop-home --expect-runtime-id``.
+3. ``install.sh`` recognition of Desktop's ``AVIBE_DESKTOP_TRAMPOLINE_V1``
+   trampoline on reinstall/uninstall, including end-to-end reinstall over a
+   trampoline and TOCTOU refusal when replaced during staging.
 4. ``vibe start`` and ``vibe restart`` behavior in managed mode through the
    trampoline.
 """
@@ -16,12 +19,10 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -40,18 +41,6 @@ def load_locked_copy() -> dict[str, str]:
     return {entry["id"]: entry["expected"] for entry in manifest["entries"]}
 
 
-def _extract_verify_origin_owner_script() -> str:
-    launcher_rs = (REPO_ROOT / "desktop/runtime-host/src/launcher.rs").read_text(encoding="utf-8")
-    match = re.search(
-        r"pub\(crate\) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!\((.*?)\n\);",
-        launcher_rs,
-        re.DOTALL,
-    )
-    assert match is not None, "VERIFY_ORIGIN_OWNER_SCRIPT not found in launcher.rs"
-    parts = re.findall(r'"((?:\\.|[^"\\])*)"', match.group(1))
-    return "".join(json.loads(f'"{part}"') for part in parts)
-
-
 class _FakeProcess:
     def __init__(self, pid: int, env: dict[str, str]):
         self.pid = pid
@@ -62,135 +51,65 @@ class _FakeProcess:
 
 
 # ---------------------------------------------------------------------------
-# 1. Windows default-home ownership verification (Limit #10)
+# 1. POSIX default-home ownership precedence (`_process_home_matches_current`)
 # ---------------------------------------------------------------------------
 
 
-def test_process_home_matches_current_recognizes_windows_userprofile_without_home_or_avibe_home(
+@pytest.mark.skipif(os.name == "nt", reason="POSIX HOME path test")
+def test_process_home_matches_current_enforces_avibe_precedence_and_absolute_paths(
     monkeypatch, tmp_path
 ):
-    """PowerShell/cmd services carry USERPROFILE without HOME or AVIBE_HOME."""
-    user_profile = tmp_path / "Users" / "Alice"
-    avibe_home = user_profile / ".avibe"
+    user_home = tmp_path / "Users" / "Alice"
+    avibe_home = user_home / ".avibe"
+    legacy_home = user_home / ".vibe_remote"
     avibe_home.mkdir(parents=True)
-    other_profile = tmp_path / "Users" / "Bob"
-    (other_profile / ".avibe").mkdir(parents=True)
+    legacy_home.mkdir(parents=True)
 
+    proc = _FakeProcess(1001, {"HOME": str(user_home)})
+
+    # When both `.avibe` and `.vibe_remote` exist as distinct real directories,
+    # `.avibe` wins unconditionally (matching config.paths.get_vibe_remote_dir).
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: avibe_home)
+    assert runtime._process_home_matches_current(proc, require_marker=False) is True
 
-    # Matching Windows process with USERPROFILE only (no HOME, no AVIBE_HOME)
-    win_proc = _FakeProcess(1001, {"USERPROFILE": str(user_profile)})
-    assert runtime._process_home_matches_current(win_proc, require_marker=False, is_windows=True) is True
-
-    # Case-insensitive Windows env key (`userprofile`)
-    lower_proc = _FakeProcess(1002, {"userprofile": str(user_profile)})
-    assert runtime._process_home_matches_current(lower_proc, require_marker=False, is_windows=True) is True
-
-    # Legacy `.vibe_remote` under USERPROFILE also matches when current_home points there
-    legacy_home = user_profile / ".vibe_remote"
-    legacy_home.mkdir()
     monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: legacy_home)
-    assert runtime._process_home_matches_current(win_proc, require_marker=False, is_windows=True) is True
+    assert runtime._process_home_matches_current(proc, require_marker=False) is False
 
-    # Reset current_home to `.avibe` and verify HOMEDRIVE + HOMEPATH fallback
-    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: avibe_home)
-    drive_proc = _FakeProcess(1003, {"HOMEDRIVE": "", "HOMEPATH": str(user_profile)})
-    assert runtime._process_home_matches_current(drive_proc, require_marker=False, is_windows=True) is True
+    # Only when `.avibe` does not exist does default resolution fall back to `.vibe_remote`.
+    avibe_home.rmdir()
+    assert runtime._process_home_matches_current(proc, require_marker=False) is True
 
-    # Different Windows user profile -> False
-    other_proc = _FakeProcess(1004, {"USERPROFILE": str(other_profile)})
-    assert runtime._process_home_matches_current(other_proc, require_marker=False, is_windows=True) is False
+    # Relative HOME or relative AVIBE_HOME is ambiguous and must return None (fail closed).
+    rel_home_proc = _FakeProcess(1002, {"HOME": "relative/home"})
+    assert runtime._process_home_matches_current(rel_home_proc, require_marker=False) is None
 
-    # POSIX must NOT fall back to USERPROFILE
-    assert runtime._process_home_matches_current(win_proc, require_marker=False, is_windows=False) is None
-
-
-def test_verify_origin_owner_script_end_to_end_with_real_runtime_windows_userprofile(tmp_path):
-    """Runs the real VERIFY_ORIGIN_OWNER_SCRIPT against vibe.runtime under Windows USERPROFILE."""
-    script = _extract_verify_origin_owner_script()
-    user_a = tmp_path / "Users" / "Alice"
-    home_a = user_a / ".avibe"
-    home_a.mkdir(parents=True)
-    user_b = tmp_path / "Users" / "Bob"
-    (user_b / ".avibe").mkdir(parents=True)
-
-    harness = (
-        "import os, sys, types\n"
-        f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
-        "from config import paths\n"
-        "from vibe import runtime\n"
-        "import psutil\n"
-        "target_home = os.environ['TEST_TARGET_HOME']\n"
-        "proc_profile = os.environ['TEST_PROC_USERPROFILE']\n"
-        "runtime._is_windows_env = lambda: True\n"
-        "paths.get_vibe_remote_dir = lambda: __import__('pathlib').Path(target_home)\n"
-        "runtime.service_instance_lock_available = lambda: (False, 4242)\n"
-        "runtime.pid_alive = lambda pid: pid == 4242\n"
-        "runtime._read_pid_file = lambda _p: None\n"
-        "class _Addr:\n"
-        "    def __init__(self, ip, port): self.ip, self.port = ip, port\n"
-        "class _Conn:\n"
-        "    def __init__(self, ip, port, pid):\n"
-        "        self.status = psutil.CONN_LISTEN\n"
-        "        self.laddr = _Addr(ip, port)\n"
-        "        self.pid = pid\n"
-        "class _Proc:\n"
-        "    def __init__(self, pid):\n"
-        "        if pid != 4242: raise psutil.NoSuchProcess(pid)\n"
-        "        self.pid = pid\n"
-        "    def ppid(self): return 1\n"
-        "    def environ(self): return {'USERPROFILE': proc_profile}\n"
-        "    def net_connections(self, kind='tcp'): return [_Conn('127.0.0.1', 5123, 4242)]\n"
-        "psutil.Process = _Proc\n"
-        "psutil.net_connections = lambda kind='tcp': [_Conn('127.0.0.1', 5123, 4242)]\n"
-        + script
-    )
-
-    # Matching USERPROFILE (no HOME, no AVIBE_HOME in process env) -> exits 0!
-    ok = subprocess.run(
-        [sys.executable, "-c", harness],
-        env={
-            **os.environ,
-            "AVIBE_VERIFY_HOST": "127.0.0.1",
-            "AVIBE_VERIFY_PORT": "5123",
-            "TEST_TARGET_HOME": str(home_a),
-            "TEST_PROC_USERPROFILE": str(user_a),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert ok.returncode == 0, f"stderr={ok.stderr}"
-
-    # Different USERPROFILE -> exits non-zero (fail closed)!
-    mismatch = subprocess.run(
-        [sys.executable, "-c", harness],
-        env={
-            **os.environ,
-            "AVIBE_VERIFY_HOST": "127.0.0.1",
-            "AVIBE_VERIFY_PORT": "5123",
-            "TEST_TARGET_HOME": str(home_a),
-            "TEST_PROC_USERPROFILE": str(user_b),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert mismatch.returncode != 0
+    rel_avibe_proc = _FakeProcess(1003, {"AVIBE_HOME": "relative/.avibe", "HOME": str(user_home)})
+    assert runtime._process_home_matches_current(rel_avibe_proc, require_marker=False) is None
 
 
 # ---------------------------------------------------------------------------
-# 2. Managed-mode `vibe stop` refusal (Option b) + Desktop stops unchanged
+# 2. Managed-mode `vibe stop` refusal (Option b, English CLI) + target
+#    provenance + distinct `vibe desktop stop-home`
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "platform_name,locked_key",
+    [
+        ("darwin", "desktopRuntime.stopRefused"),
+        ("win32", "desktopRuntime.stopRefusedWindows"),
+    ],
+)
 @pytest.mark.parametrize("surface", ["plain_terminal", "agent_shell"])
 @pytest.mark.parametrize("language", ["en", "zh"])
-def test_managed_mode_vibe_stop_refuses_plain_terminal_and_agent_shell(
-    monkeypatch, tmp_path, capsys, surface, language
+def test_managed_mode_vibe_stop_prints_english_refusal_regardless_of_config_language(
+    monkeypatch, tmp_path, capsys, platform_name, locked_key, surface, language
 ):
     locked = load_locked_copy()
-    expected = locked[f"desktopRuntime.stopRefused.{language}"]
+    expected_en = locked[f"{locked_key}.en"]
+    # Both en and zh stay locked in the catalog/fixture even though CLI prints English.
+    assert locked[f"{locked_key}.zh"]
+    monkeypatch.setattr(cli.sys, "platform", platform_name)
 
     config_path = tmp_path / "config" / "config.json"
     config_path.parent.mkdir(parents=True)
@@ -204,21 +123,95 @@ def test_managed_mode_vibe_stop_refuses_plain_terminal_and_agent_shell(
     else:
         monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
 
+    monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **_kw: None)
+    monkeypatch.setattr(runtime, "desktop_managed_target_state", lambda **_kw: "managed")
+
     stop_calls: list[str] = []
     monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
     monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
 
     rc = cli.cmd_stop()
 
-    assert rc != 0
     assert rc == 3
     assert stop_calls == [], "managed-mode refusal must never stop service or UI"
     err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
-    assert err_lines[-1] == expected
+    assert err_lines[-1] == expected_en
 
 
-def test_desktop_tray_stop_and_home_scoped_rollback_stop_still_work_in_managed_mode(
-    monkeypatch, tmp_path
+def test_script_cli_plain_stop_refuses_desktop_managed_target_service(
+    monkeypatch, tmp_path, capsys
+):
+    """After reinstall restores the script launcher while a managed kernel is
+    still running, a plain script CLI (no Desktop env) must refuse to stop it."""
+    locked = load_locked_copy()
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+    monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
+
+    managed_pid = 42420
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: managed_pid)
+    monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
+    monkeypatch.setattr(
+        runtime.psutil,
+        "Process",
+        lambda pid: _FakeProcess(
+            pid,
+            {"AVIBE_DESKTOP_MANAGED_RUNTIME": "1", "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID},
+        ),
+    )
+
+    stop_calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
+    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
+
+    rc = cli.cmd_stop()
+
+    assert rc == 3
+    assert stop_calls == [], "script CLI must never stop a Desktop-managed service"
+    err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert err_lines[-1] == locked["desktopRuntime.stopRefused.en"]
+
+
+def test_trampoline_plain_stop_against_unmanaged_script_target_refuses_by_provenance_not_false_managed_copy(
+    monkeypatch, tmp_path, capsys
+):
+    """When the Desktop trampoline is pointed at a script-only AVIBE_HOME,
+    plain `vibe stop` must refuse via provenance mismatch (and NOT falsely
+    claim that the script-only service is managed by the Avibe desktop app)."""
+    locked = load_locked_copy()
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", RUNTIME_ID)
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+
+    script_pid = 43430
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda: script_pid)
+    monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
+    monkeypatch.setattr(
+        runtime.psutil,
+        "Process",
+        lambda pid: _FakeProcess(pid, {"AVIBE_HOME": str(tmp_path)}),
+    )
+
+    stop_calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
+    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
+
+    rc = cli.cmd_stop()
+
+    assert rc == 3
+    assert stop_calls == []
+    err = capsys.readouterr().err
+    assert "runtime_id_mismatch" in err
+    assert locked["desktopRuntime.stopRefused.en"] not in err
+
+
+def test_desktop_tray_stop_and_distinct_desktop_stop_home_command(
+    monkeypatch, tmp_path, capsys
 ):
     monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
     monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ID", RUNTIME_ID)
@@ -227,56 +220,71 @@ def test_desktop_tray_stop_and_home_scoped_rollback_stop_still_work_in_managed_m
     monkeypatch.setattr(cli, "_write_status", lambda *_a, **_kw: None)
     monkeypatch.setattr(cli, "_stop_opencode_server", lambda *_a, **_kw: False)
 
-    # 1. Desktop tray stop (`--expect-runtime-id <id>`) routes to `_stop_expected_desktop_runtime`
+    # 1. Desktop tray stop (`vibe stop --expect-runtime-id <id>`) routes to `_stop_expected_desktop_runtime`.
     tray_called: list[str] = []
     monkeypatch.setattr(cli, "_stop_expected_desktop_runtime", lambda rid: tray_called.append(rid) or 0)
     assert cli.cmd_stop(expect_runtime_id=RUNTIME_ID) == 0
     assert tray_called == [RUNTIME_ID]
 
-    # 2. Desktop home-scoped rollback stop (`--expect-runtime-id <id> --current-home`)
-    #    bypasses managed-mode refusal and calls home-scoped `stop_service` + `stop_ui`
-    #    with provenance pinned to `{RUNTIME_ID}` (never calling bundle-wide `_stop_expected_desktop_runtime`).
+    # 2. `vibe desktop stop-home` REFUSES without `AVIBE_DESKTOP_SHELL=1`.
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+    assert cli.cmd_desktop_stop_home(RUNTIME_ID) == 3
+    assert json.loads(capsys.readouterr().err.strip()) == {"reason": "desktop_shell_required"}
+
+    # 3. With `AVIBE_DESKTOP_SHELL=1` + matching runtime id, `cmd_desktop_stop_home`
+    #    stops ONLY this home's managed service/UI (never calling bundle-wide tray stop).
     tray_called.clear()
-    seen_provenance: list[frozenset[str]] = []
+    monkeypatch.setenv("AVIBE_DESKTOP_SHELL", "1")
+    seen_calls: list[tuple[frozenset[str], bool]] = []
     monkeypatch.setattr(runtime, "desktop_provenance_refusal", lambda **_kw: None)
     monkeypatch.setattr(
         runtime,
         "stop_service",
-        lambda *, runtime_ids=frozenset(), **_kw: seen_provenance.append(runtime_ids) or True,
+        lambda *, runtime_ids=frozenset(), refuse_desktop_managed=True, **_kw: (
+            seen_calls.append((runtime_ids, refuse_desktop_managed)) or True
+        ),
     )
     monkeypatch.setattr(
         runtime,
         "stop_ui",
-        lambda *, runtime_ids=frozenset(), **_kw: seen_provenance.append(runtime_ids) or True,
+        lambda *, runtime_ids=frozenset(), refuse_desktop_managed=True, **_kw: (
+            seen_calls.append((runtime_ids, refuse_desktop_managed)) or True
+        ),
     )
     monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda **_kw: runtime.DesktopRuntimePresence.ABSENT)
     monkeypatch.setattr("vibe.desktop_backends.reap_abandoned_desktop_backend_installs", lambda *_a: True)
 
-    assert cli.cmd_stop(expect_runtime_id=RUNTIME_ID, current_home=True) == 0
-    assert tray_called == [], "home-scoped stop must never call bundle-wide _stop_expected_desktop_runtime"
-    assert seen_provenance == [frozenset({RUNTIME_ID}), frozenset({RUNTIME_ID})]
+    assert cli.cmd_desktop_stop_home(RUNTIME_ID) == 0
+    assert tray_called == []
+    assert seen_calls == [(frozenset({RUNTIME_ID}), False), (frozenset({RUNTIME_ID}), False)]
 
-    # 3. Mismatched `expect_runtime_id` under `--current-home` refuses with exit 3 and stops nothing.
-    seen_provenance.clear()
-    assert cli.cmd_stop(expect_runtime_id=OTHER_ID, current_home=True) == 3
-    assert seen_provenance == []
+    # 4. Mismatched `expect_runtime_id` refuses with exit 3 and stops nothing.
+    seen_calls.clear()
+    assert cli.cmd_desktop_stop_home(OTHER_ID) == 3
+    assert seen_calls == []
 
 
-def test_cli_stop_parser_routes_current_home_flag(monkeypatch):
-    calls: list[dict[str, object]] = []
-    monkeypatch.setattr(cli.sys, "argv", ["vibe", "stop", "--expect-runtime-id", RUNTIME_ID, "--current-home"])
+def test_cli_routes_desktop_stop_home_and_rejects_removed_current_home_flag(monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(cli.sys, "argv", ["vibe", "desktop", "stop-home", "--expect-runtime-id", RUNTIME_ID])
     monkeypatch.setattr(cli, "cache_running_vibe_path", lambda: None)
-    monkeypatch.setattr(cli, "cmd_stop", lambda **kwargs: calls.append(kwargs) or 0)
+    monkeypatch.setattr(cli, "cmd_desktop_stop_home", lambda rid: calls.append(rid) or 0)
 
     with pytest.raises(SystemExit) as exited:
         cli.main()
-
     assert exited.value.code == 0
-    assert calls == [{"expect_runtime_id": RUNTIME_ID, "current_home": True}]
+    assert calls == [RUNTIME_ID]
+
+    # User-facing `vibe stop` no longer accepts `--current-home`.
+    monkeypatch.setattr(cli.sys, "argv", ["vibe", "stop", "--expect-runtime-id", RUNTIME_ID, "--current-home"])
+    with pytest.raises(SystemExit) as bad_exit:
+        cli.main()
+    assert bad_exit.value.code == 2
 
 
 # ---------------------------------------------------------------------------
-# 3. install.sh & install.ps1 Desktop trampoline recognition
+# 3. install.sh Desktop trampoline recognition, end-to-end reinstall, and
+#    concurrent-swap TOCTOU guard
 # ---------------------------------------------------------------------------
 
 
@@ -292,20 +300,19 @@ def test_install_sh_recognizes_desktop_trampoline_on_reinstall_and_uninstall(tmp
     )
     trampoline.chmod(trampoline.stat().st_mode | stat.S_IXUSR)
 
-    # A symlink to the trampoline must NOT be treated as a desktop trampoline
+    # A symlink to the trampoline must NOT be treated as a desktop trampoline.
     link_dir = tmp_path / "link-bin"
     link_dir.mkdir()
     link_vibe = link_dir / "vibe"
     link_vibe.symlink_to(trampoline)
 
-    # An unrecognized foreign script must NOT be treated as reusable
+    # An unrecognized foreign script must NOT be treated as reusable.
     other_dir = tmp_path / "other-bin"
     other_dir.mkdir()
     other_vibe = other_dir / "vibe"
     other_vibe.write_text("#!/bin/sh\necho other-tool\n", encoding="utf-8")
     other_vibe.chmod(other_vibe.stat().st_mode | stat.S_IXUSR)
 
-    # Load only the function definitions from install.sh (stopping before `main "$@"`)
     script_lines = install_sh.read_text(encoding="utf-8").splitlines()
     trimmed = "\n".join(line for line in script_lines if line.strip() != 'main "$@"')
     probe = tmp_path / "probe.sh"
@@ -320,7 +327,7 @@ def test_install_sh_recognizes_desktop_trampoline_on_reinstall_and_uninstall(tmp
         + f'if is_desktop_trampoline "{other_vibe}"; then exit 15; fi\n'
         + f'if launcher_destination_is_available "{other_dir}"; then exit 16; fi\n'
         + f'ORIGINAL_PATH="{trampoline_dir}"\n'
-        + 'report_remaining_vibe\n',
+        + "report_remaining_vibe\n",
         encoding="utf-8",
     )
 
@@ -329,13 +336,133 @@ def test_install_sh_recognizes_desktop_trampoline_on_reinstall_and_uninstall(tmp
     assert "Avibe Desktop's vibe launcher remains" in res.stdout
 
 
-def test_install_ps1_recognizes_desktop_trampoline_on_reinstall_and_uninstall():
-    ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
-    assert "function Test-DesktopTrampoline" in ps1
-    assert "rem AVIBE_DESKTOP_TRAMPOLINE_V1" in ps1
-    assert "if ($item.LinkType)" in ps1
-    assert 'if (Test-DesktopTrampoline $desktopTrampoline)' in ps1
-    assert "Avibe Desktop's vibe launcher remains" in ps1
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shell test")
+def test_install_sh_reinstalls_over_trampoline_and_refuses_mid_staging_swap(tmp_path):
+    """Exercises real `uv_tool_install` from `install.sh`:
+    1. Reinstalling over an unchanged Desktop trampoline replaces it cleanly.
+    2. If a foreign regular `vibe` replaces the trampoline while `uv` stages,
+       `uv_tool_install` refuses to clobber the newer file and cleans up the
+       staged generation (GPT #7)."""
+    install_sh = REPO_ROOT / "install.sh"
+    script_lines = install_sh.read_text(encoding="utf-8").splitlines()
+    trimmed = "\n".join(line for line in script_lines if line.strip() != 'main "$@"')
+
+    # --- Case 1: unchanged Desktop trampoline -> replaced by candidate ---
+    home1 = tmp_path / "home1"
+    bin1 = tmp_path / "bin1"
+    home1.mkdir()
+    bin1.mkdir()
+    vibe1 = bin1 / "vibe"
+    vibe1.write_text(
+        "#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\nexit 0\n",
+        encoding="utf-8",
+    )
+    vibe1.chmod(0o755)
+
+    fake_uv_bin1 = tmp_path / "fake-uv-1"
+    fake_uv_bin1.mkdir()
+    fake_uv1 = fake_uv_bin1 / "uv"
+    fake_uv1.write_text(
+        """#!/bin/sh
+mkdir -p "$UV_TOOL_BIN_DIR"
+cat > "$UV_TOOL_BIN_DIR/vibe" <<'STUB'
+#!/bin/sh
+if [ "$1" = "__activate-install" ] && [ "$2" = "--protocol-version" ]; then
+  echo 2
+  exit 0
+fi
+if [ "$1" = "__activate-install" ]; then
+  launcher=""
+  candidate=""
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --launcher) launcher="$2"; shift 2 ;;
+      --candidate) candidate="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  ln -sf "$candidate" "$launcher"
+  exit 0
+fi
+exit 0
+STUB
+chmod +x "$UV_TOOL_BIN_DIR/vibe"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_uv1.chmod(0o755)
+
+    run1 = tmp_path / "reinstall_ok.sh"
+    run1.write_text(
+        trimmed
+        + "\n"
+        + f'export PATH="{fake_uv_bin1}:$PATH"\n'
+        + f'AVIBE_RUNTIME_HOME="{home1}"\n'
+        + f'VIBE_TOOL_BIN_DIR="{bin1}"\n'
+        + "uv_tool_install avibe-os\n",
+        encoding="utf-8",
+    )
+    res1 = subprocess.run(["bash", str(run1)], capture_output=True, text=True, check=False)
+    assert res1.returncode == 0, f"stdout={res1.stdout!r} stderr={res1.stderr!r}"
+    assert vibe1.is_symlink(), "unchanged trampoline must be replaced with activated generation symlink"
+
+    # --- Case 2: foreign tool replaces trampoline DURING uv staging -> REFUSED! ---
+    home2 = tmp_path / "home2"
+    bin2 = tmp_path / "bin2"
+    home2.mkdir()
+    bin2.mkdir()
+    vibe2 = bin2 / "vibe"
+    vibe2.write_text(
+        "#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\nexit 0\n",
+        encoding="utf-8",
+    )
+    vibe2.chmod(0o755)
+
+    fake_uv_bin2 = tmp_path / "fake-uv-2"
+    fake_uv_bin2.mkdir()
+    fake_uv2 = fake_uv_bin2 / "uv"
+    fake_uv2.write_text(
+        f"""#!/bin/sh
+mkdir -p "$UV_TOOL_BIN_DIR"
+cat > "$UV_TOOL_BIN_DIR/vibe" <<'STUB'
+#!/bin/sh
+if [ "$1" = "__activate-install" ] && [ "$2" = "--protocol-version" ]; then
+  echo 2
+  exit 0
+fi
+echo "ACTIVATION_MUST_NOT_RUN" >&2
+exit 99
+STUB
+chmod +x "$UV_TOOL_BIN_DIR/vibe"
+# Simulate another tool installing a regular `vibe` during staging!
+printf '#!/bin/sh\necho foreign-newer-tool\n' > "{vibe2}"
+chmod +x "{vibe2}"
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fake_uv2.chmod(0o755)
+
+    run2 = tmp_path / "reinstall_swap.sh"
+    run2.write_text(
+        trimmed
+        + "\n"
+        + f'export PATH="{fake_uv_bin2}:$PATH"\n'
+        + f'AVIBE_RUNTIME_HOME="{home2}"\n'
+        + f'VIBE_TOOL_BIN_DIR="{bin2}"\n'
+        + "uv_tool_install avibe-os\n",
+        encoding="utf-8",
+    )
+    res2 = subprocess.run(["bash", str(run2)], capture_output=True, text=True, check=False)
+    assert res2.returncode != 0
+    assert "Refusing to replace a changed vibe entrypoint" in (res2.stdout + res2.stderr)
+    assert "ACTIVATION_MUST_NOT_RUN" not in res2.stderr
+    assert not vibe2.is_symlink()
+    assert "foreign-newer-tool" in vibe2.read_text(encoding="utf-8")
+    gen_root2 = home2 / "runtime" / "install-generations"
+    assert not gen_root2.exists() or list(gen_root2.iterdir()) == [], "staged generation must be cleaned up"
 
 
 # ---------------------------------------------------------------------------

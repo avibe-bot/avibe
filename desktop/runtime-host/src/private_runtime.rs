@@ -349,6 +349,9 @@ impl PrivateRuntimeBundle {
     pub fn remove_all(&self) -> Result<(), PrivateRuntimeError> {
         let lock = install_root_lock(&self.install_root);
         let _guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reconcile terminal trampolines and retire `current-runtime.json`
+        // BEFORE deleting the private Runtime trees (B2).
+        crate::trampoline::reconcile_trampolines_on_uninstall(&self.install_root);
         if !real_directory(&self.install_root)? {
             return Ok(());
         }

@@ -13771,51 +13771,37 @@ def _stop_what_the_service_left() -> None:
     _stop_model_hub_engine()
 
 
-def _configured_cli_language() -> str:
-    from vibe.i18n import normalize_language
-
-    try:
-        raw = json.loads(paths.get_config_path().read_text(encoding="utf-8"))
-        if isinstance(raw, dict) and isinstance(raw.get("language"), str):
-            return normalize_language(raw["language"])
-    except (OSError, ValueError, TypeError):
-        pass
-    return "en"
+def _desktop_managed_stop_refusal_message() -> str:
+    # CLI stderr stays English regardless of config.language (AGENTS.md).
+    key = "desktopRuntime.stopRefusedWindows" if sys.platform == "win32" else "desktopRuntime.stopRefused"
+    return i18n_t(key, "en")
 
 
-def cmd_stop(*, expect_runtime_id: str | None = None, current_home: bool = False):
+def _execute_home_stop(
+    *,
+    provenance: frozenset[str],
+    refuse_desktop_managed: bool,
+) -> int:
     from vibe import runtime
-    from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV, desktop_caller_provenance, desktop_runtime_id
-    from vibe.upgrade import is_desktop_managed_runtime
 
-    if expect_runtime_id is not None and not current_home:
-        return _stop_expected_desktop_runtime(expect_runtime_id)
-    if expect_runtime_id is not None and current_home:
-        if desktop_runtime_id({DESKTOP_RUNTIME_ID_ENV: expect_runtime_id}) != expect_runtime_id:
-            _print_stop_json({"reason": "invalid_runtime_id"})
-            return 3
-        caller_provenance = desktop_caller_provenance()
-        if caller_provenance and caller_provenance != {expect_runtime_id}:
-            _print_stop_json({"reason": "runtime_id_mismatch"})
-            return 3
-        provenance = frozenset({expect_runtime_id})
-    else:
-        if is_desktop_managed_runtime():
-            print(i18n_t("desktopRuntime.stopRefused", _configured_cli_language()), file=sys.stderr)
-            return 3
-        # The service and UI are asked first, so a refusal stops nothing, and
-        # again by each stop of the processes it is about to signal, so a Runtime
-        # that took over in between is refused too. An OpenCode server of another
-        # Runtime is left running.
-        provenance = desktop_caller_provenance()
     if _desktop_provenance_refused("stop", runtime_ids=provenance):
         return 3
     service_was_running = _pid_file_points_to_live_process(paths.get_runtime_pid_path())
     ui_was_running = _pid_file_points_to_live_process(paths.get_runtime_ui_pid_path())
 
     try:
-        service_stopped = runtime.stop_service(runtime_ids=provenance, shutdown_reason="full_stop")
-        ui_stopped = runtime.stop_ui(runtime_ids=provenance)
+        service_stopped = runtime.stop_service(
+            runtime_ids=provenance,
+            shutdown_reason="full_stop",
+            refuse_desktop_managed=refuse_desktop_managed,
+        )
+        ui_stopped = runtime.stop_ui(
+            runtime_ids=provenance,
+            refuse_desktop_managed=refuse_desktop_managed,
+        )
+    except runtime.DesktopManagedStopRefused:
+        print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
+        return 3
     except runtime.DesktopRuntimeClaimRefused as refusal:
         _print_provenance_refusal("stop", refusal)
         return 3
@@ -13842,6 +13828,61 @@ def cmd_stop(*, expect_runtime_id: str | None = None, current_home: bool = False
 
     _write_status("stopped")
     return 0
+
+
+def cmd_desktop_stop_home(expect_runtime_id: str) -> int:
+    """Desktop-only home-scoped rollback stop (never shared with plain ``vibe stop``)."""
+    from vibe.desktop_runtime import (
+        DESKTOP_RUNTIME_ID_ENV,
+        DESKTOP_SHELL_ENV,
+        desktop_caller_provenance,
+        desktop_runtime_id,
+    )
+
+    if os.environ.get(DESKTOP_SHELL_ENV) != "1":
+        _print_stop_json({"reason": "desktop_shell_required"})
+        return 3
+    if desktop_runtime_id({DESKTOP_RUNTIME_ID_ENV: expect_runtime_id}) != expect_runtime_id:
+        _print_stop_json({"reason": "invalid_runtime_id"})
+        return 3
+    caller_provenance = desktop_caller_provenance()
+    if caller_provenance and caller_provenance != {expect_runtime_id}:
+        _print_stop_json({"reason": "runtime_id_mismatch"})
+        return 3
+    return _execute_home_stop(
+        provenance=frozenset({expect_runtime_id}),
+        refuse_desktop_managed=False,
+    )
+
+
+def cmd_stop(*, expect_runtime_id: str | None = None):
+    from vibe import runtime
+    from vibe.desktop_runtime import desktop_caller_provenance
+    from vibe.upgrade import is_desktop_managed_runtime
+
+    if expect_runtime_id is not None:
+        return _stop_expected_desktop_runtime(expect_runtime_id)
+
+    # The service and UI are asked first, so a refusal stops nothing, and
+    # again by each stop of the processes it is about to signal, so a Runtime
+    # that took over in between is refused too. An OpenCode server of another
+    # Runtime is left running.
+    provenance = desktop_caller_provenance()
+    if _desktop_provenance_refused("stop", runtime_ids=provenance):
+        return 3
+
+    caller_managed = is_desktop_managed_runtime()
+    target_state = runtime.desktop_managed_target_state(
+        require_managed_flag=bool(provenance) and not caller_managed,
+    )
+    if target_state == "managed" or (target_state == "absent" and caller_managed):
+        print(_desktop_managed_stop_refusal_message(), file=sys.stderr)
+        return 3
+
+    return _execute_home_stop(
+        provenance=provenance,
+        refuse_desktop_managed=True,
+    )
 
 
 def _present_status_device_storage(payload: dict) -> dict:
@@ -15979,11 +16020,6 @@ def build_parser():
         metavar="RUNTIME_ID",
         help="Stop only the processes the desktop Runtime with this id started.",
     )
-    stop_parser.add_argument(
-        "--current-home",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
     # Kept to one line: `vibe --help` has a byte budget (tests/test_vibe_cli.py).
     start_parser = subparsers.add_parser("start", help="Start services if needed; running processes are kept")
     start_parser.add_argument(
@@ -16015,6 +16051,8 @@ def build_parser():
     desktop_subparsers.add_parser("remove-backends")
     desktop_notifications_parser = desktop_subparsers.add_parser("notifications")
     desktop_notifications_parser.add_argument("--limit", type=_notification_limit, default=50)
+    desktop_stop_home_parser = desktop_subparsers.add_parser("stop-home")
+    desktop_stop_home_parser.add_argument("--expect-runtime-id", required=True, metavar="RUNTIME_ID")
     restart_parser = subparsers.add_parser("restart", help="Restart all services")
     restart_parser.add_argument(
         "--delay-seconds",
@@ -19197,8 +19235,6 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         stop_kwargs: dict[str, object] = {}
         if args.expect_runtime_id is not None:
             stop_kwargs["expect_runtime_id"] = args.expect_runtime_id
-        if getattr(args, "current_home", False):
-            stop_kwargs["current_home"] = True
         sys.exit(cmd_stop(**stop_kwargs))
     if args.command == "start":
         if _generation_downgrade_blocks("start", allow_downgrade=args.allow_downgrade):
@@ -19217,6 +19253,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         sys.exit(cmd_desktop_remove_backends())
     if args.command == "desktop" and args.desktop_command == "notifications":
         sys.exit(cmd_desktop_notifications(args.limit))
+    if args.command == "desktop" and args.desktop_command == "stop-home":
+        sys.exit(cmd_desktop_stop_home(args.expect_runtime_id))
     if args.command == "restart":
         if _generation_downgrade_blocks("restart", allow_downgrade=args.allow_downgrade):
             sys.exit(1)

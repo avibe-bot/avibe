@@ -867,11 +867,10 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
     }
 
     fn stop_for_home(&self, runtime_id: &str, avibe_home: &Path) -> CliOutcome {
-        // Home-scoped AND runtime_id-scoped stop: passes both
-        // `--expect-runtime-id <id>` (authorizing Desktop's own rollback stop
-        // past the user-facing managed-mode `vibe stop` refusal) AND
-        // `--current-home` (restricting process selection strictly to
-        // `avibe_home`, never scanning other homes running this same build).
+        // Dedicated Desktop-only home-scoped rollback stop (`vibe desktop
+        // stop-home --expect-runtime-id <id>`, stamped with `AVIBE_DESKTOP_SHELL=1`
+        // by `lifecycle_command`), keeping Desktop rollback dispatch strictly
+        // separate from user-facing `vibe stop`.
         run_lifecycle_verb(
             &self.command,
             &home_scoped_stop_arguments(runtime_id),
@@ -918,9 +917,12 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
 
     fn prune_superseded(&self) {
         // Always advance `current-runtime.json` to the proved active slot
-        // BEFORE deleting superseded Runtime trees so terminal `vibe`
-        // trampolines never observe a dangling pointer across self-updates.
-        let _ = self.publish_current_runtime_pointer();
+        // BEFORE deleting superseded Runtime trees. If publishing the pointer
+        // fails (e.g. disk full), preserve the superseded trees so existing
+        // terminal `vibe` trampolines never break.
+        if !self.publish_current_runtime_pointer() {
+            return;
+        }
         if let Some((bundle, active_root)) = &self.cleanup {
             let _ = bundle.prune_superseded(active_root);
         }
@@ -1982,7 +1984,7 @@ fn stop_arguments(runtime_id: &str) -> [&str; 3] {
 }
 
 fn home_scoped_stop_arguments(runtime_id: &str) -> [&str; 4] {
-    ["stop", "--expect-runtime-id", runtime_id, "--current-home"]
+    ["desktop", "stop-home", "--expect-runtime-id", runtime_id]
 }
 
 /// Runs one lifecycle verb to completion and reads its verdict.
@@ -4087,7 +4089,8 @@ mod tests {
         apply_clean_external_env(&mut command, inherited);
         let removed: Vec<String> = command
             .get_envs()
-            .filter_map(|(k, v)| v.is_none().then(|| k.to_string_lossy().into_owned()))
+            .filter(|(_, v)| v.is_none())
+            .map(|(k, _)| k.to_string_lossy().into_owned())
             .collect();
         for forbidden in [
             "AVIBE_DESKTOP_RUNTIME_ID",
@@ -4170,10 +4173,10 @@ mod tests {
     }
 
     #[test]
-    fn home_scoped_stop_binds_both_runtime_id_and_current_home() {
+    fn home_scoped_stop_uses_distinct_desktop_subcommand() {
         let id = "a".repeat(64);
         let args = home_scoped_stop_arguments(&id);
-        assert_eq!(args, ["stop", "--expect-runtime-id", id.as_str(), "--current-home"]);
+        assert_eq!(args, ["desktop", "stop-home", "--expect-runtime-id", id.as_str()]);
     }
 
     #[test]
@@ -4588,5 +4591,50 @@ mod tests {
             .success());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn prune_superseded_preserves_old_runtime_tree_when_pointer_publish_fails() {
+        let root = scratch_dir("prune-skips-on-pointer-fail");
+        let app_dir = root.join("bot.avibe.desktop");
+        let install_root = app_dir.join("runtime");
+        let trees_root = install_root.join("trees.noindex");
+        let old_tree = trees_root.join("3.2.14").join("1111111111111111");
+        let new_tree = trees_root.join("3.2.15").join("2222222222222222");
+        std::fs::create_dir_all(&old_tree).unwrap();
+        std::fs::create_dir_all(&new_tree).unwrap();
+        std::fs::write(old_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+        std::fs::write(new_tree.join(".avibe-runtime.json"), "{}\n").unwrap();
+
+        // Force pointer publication failure with a newer schema_version file (B1).
+        let pointer_path = crate::trampoline::pointer_path_for_install_root(&install_root).unwrap();
+        std::fs::write(&pointer_path, r#"{"schema_version": 2, "runtime_root": "/old"}"#).unwrap();
+
+        let bundle = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone());
+        let resolved = ResolvedVibeExecutable {
+            command: RuntimeCommand::installed(new_tree.join("python/bin/python3")),
+            expected_runtime_id: Some("b".repeat(64)),
+            cleanup: Some((bundle, new_tree.clone())),
+            pointer: Some(crate::trampoline::CurrentRuntimePointer::new(
+                "3.2.15".into(),
+                "b".repeat(64),
+                new_tree.clone(),
+                new_tree.join("python/bin/python3"),
+                new_tree.join("tools/bin/node"),
+                new_tree.join("tools/npm/bin/npm-cli.js"),
+                app_dir.join("backends"),
+            )),
+            log: BootstrapLog::disabled(),
+            login_path: OnceLock::new(),
+            wants_runtime_replaced: AtomicBool::new(false),
+        };
+
+        assert!(!resolved.publish_current_runtime_pointer());
+        resolved.prune_superseded();
+        assert!(
+            old_tree.exists(),
+            "superseded Runtime tree must be preserved when pointer publication fails"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

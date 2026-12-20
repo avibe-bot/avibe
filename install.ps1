@@ -96,24 +96,6 @@ function Get-StableBinDirectory {
     return Resolve-InstallPath $directory
 }
 
-function Test-DesktopTrampoline {
-    param([string]$Path)
-
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
-        return $false
-    }
-    try {
-        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-        if ($item.LinkType) {
-            return $false
-        }
-        $lines = Get-Content -LiteralPath $Path -TotalCount 5 -ErrorAction Stop
-        return ($lines -contains "rem AVIBE_DESKTOP_TRAMPOLINE_V1")
-    } catch {
-        return $false
-    }
-}
-
 function Get-LauncherState {
     param(
         [string]$Launcher,
@@ -611,10 +593,6 @@ function Invoke-UvToolInstallAttempt {
                 ExitCode = $activation.ExitCode
                 Output = if ($activation.Output) { $activation.Output } else { "candidate Avibe environment could not be activated" }
             }
-        }
-        $desktopTrampoline = Join-Path $stableBin "vibe.cmd"
-        if (Test-DesktopTrampoline $desktopTrampoline) {
-            Remove-Item -LiteralPath $desktopTrampoline -Force -ErrorAction SilentlyContinue
         }
         if ($activation.Output) {
             # Retention may defer safely while activation succeeds. Do not hide
@@ -1494,12 +1472,8 @@ function Write-RemainingVibe {
 
     $remaining = Get-Command vibe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($remaining -and $Launchers -notcontains $remaining.Source) {
-        if (Test-DesktopTrampoline $remaining.Source) {
-            Write-Info "Avibe Desktop's vibe launcher remains at $($remaining.Source). It belongs to the Avibe desktop app, so this installer left it in place."
-        } else {
-            Write-Info "Another vibe command remains at $($remaining.Source). This installer did not install it, so it was left in place."
-            Write-Host "  If it is a pip install of Avibe, remove it with that pip: pip uninstall avibe-os vibe-remote"
-        }
+        Write-Info "Another vibe command remains at $($remaining.Source). This installer did not install it, so it was left in place."
+        Write-Host "  If it is a pip install of Avibe, remove it with that pip: pip uninstall avibe-os vibe-remote"
     }
 }
 
