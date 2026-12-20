@@ -7,7 +7,7 @@ import json
 import logging
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select, union_all
+from sqlalchemy import or_, select, union_all
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import mail_notice_text
@@ -22,6 +22,45 @@ from storage.models import message_deliveries, runtime_records as records, sessi
 
 if TYPE_CHECKING:
     from core.session_turns import SessionTurnManager
+
+NOTICE_MAX_RENOTICES = 3
+_NOTICE_RENOTICE_COUNT = "renotice_count"
+_NOTICE_CYCLE_UNREAD_COUNT = "cycle_unread_count"
+
+
+def _marker_payload(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _count_value(payload: dict, key: str) -> int | None:
+    value = payload.get(key)
+    return value if type(value) is int and value >= 0 else None
+
+
+def _retired_unseen_delivery(conn: Connection, bot: str, delivery_id: str | None) -> bool:
+    if not delivery_id:
+        return False
+    d = message_deliveries.c
+    history = conn.scalar(select(d.delivery_history_json).where(
+        d.id == delivery_id, d.session_id == bot_session_id(bot), d.state == "retired", d.message_id.is_(None),
+    ))
+    if not history:
+        return False
+    turns = {
+        event["turn_id"] for event in _marker_payload(history).get("events", [])
+        if isinstance(event, dict) and event.get("kind") == "start" and event.get("outcome") == "claimed"
+    }
+    if not turns:
+        return False
+    t = session_turns.c
+    unseen = or_(t.start_receipt_outcome.is_(None), t.start_receipt_outcome == "not_written")
+    return turns == set(conn.scalars(select(t.id).where(
+        t.id.in_(turns), t.state == "terminal", unseen,
+    )))
 
 logger = logging.getLogger(__name__)
 
@@ -59,22 +98,15 @@ def _owed(conn: Connection, bot: str) -> bool:
     if not marker or marker.record_type != NOTICE_DELIVERED:
         return bool(marker and marker.record_type == NOTICE_WAITING)
 
-    # A claim may end before native acceptance. Leave live/requeued Deliveries
-    # to their existing owner, and never replay an ambiguous or accepted start.
-    delivery_id = json.loads(marker.payload_json).get("delivery_id")
-    d = message_deliveries.c
-    history = conn.scalar(select(d.delivery_history_json).where(
-        d.id == delivery_id, d.session_id == bot_session_id(bot), d.state == "retired", d.message_id.is_(None),
-    ))
-    if not history:
+    payload = _marker_payload(marker.payload_json)
+    delivery_id = payload.get("delivery_id") if isinstance(payload.get("delivery_id"), str) else None
+    if not _retired_unseen_delivery(conn, bot, delivery_id):
         return False
-    # Retirement clears turn_id on the Delivery; its claims retain the exact keys.
-    turns = {event["turn_id"] for event in json.loads(history)["events"]
-             if event.get("kind") == "start" and event.get("outcome") == "claimed"}
-    t = session_turns.c
-    return bool(turns) and turns == set(conn.scalars(select(t.id).where(
-        t.id.in_(turns), t.state == "terminal", t.start_receipt_outcome == "not_written",
-    )))
+    renotices = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
+    if renotices < NOTICE_MAX_RENOTICES:
+        return True
+    baseline = _count_value(payload, _NOTICE_CYCLE_UNREAD_COUNT)
+    return baseline is not None and _unread_count(conn, bot) > baseline
 
 
 def _reserve(conn: Connection, bot: str) -> dict | None:
@@ -84,10 +116,25 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
     count = _unread_count(conn, bot)
     if not count:
         return None
+    marker = conn.execute(select(records.c.record_type, records.c.payload_json).where(
+        records.c.id == _notice_id(bot),
+    )).first()
+    payload = _marker_payload(marker.payload_json if marker else None)
+    previous = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
+    if marker is not None and marker.record_type == NOTICE_DELIVERED and previous < NOTICE_MAX_RENOTICES:
+        renotices = previous + 1
+        cycle_unread = _count_value(payload, _NOTICE_CYCLE_UNREAD_COUNT) or count
+    else:
+        renotices = 0
+        cycle_unread = count
     delivery_id = deliveries.new_delivery_id()
     conn.execute(records.update().where(records.c.id == _notice_id(bot)).values(
         record_type=NOTICE_DELIVERED, updated_at=deliveries.turn_now_iso(),
-        payload_json=json.dumps({"delivery_id": delivery_id}),
+        payload_json=json.dumps({
+            "delivery_id": delivery_id,
+            _NOTICE_RENOTICE_COUNT: renotices,
+            _NOTICE_CYCLE_UNREAD_COUNT: cycle_unread,
+        }),
     ))
     text = mail_notice_text(count)
     envelope = InputEnvelope(
