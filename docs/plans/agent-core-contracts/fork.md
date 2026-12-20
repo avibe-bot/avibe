@@ -698,7 +698,7 @@ The `ForkTurn` audit (`agent_events.event_type = 'fork_turn'`, `visibility = 'au
 | `messages` | as in `CheckpointTurn` |
 
 Its optional fields are `error`, `folded_event_id`, `rounds`, `usage`, `repair` (the problem the corrective
-follow-up named, §7 step 4) and `checkpoint_lengths` (`{key, action: lower|cool, at}`; `at` in epoch seconds).
+follow-up named, §7 step 4) and `checkpoint_lengths` (`{key, action: lower|grow|cool, at}`; `at` in epoch seconds).
 The last field is also in the audit metadata for a single indexed latest-row read, without loading messages.
 
 ## 16. Contract delta at freeze

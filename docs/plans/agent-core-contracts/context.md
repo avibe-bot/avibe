@@ -301,9 +301,11 @@ applies them:
 - Admission, threshold and rolling view selection use `R = min(64,000, O)`; never shrink it to fit. At any effort
   the first request can grow only into room left **after** the composed estimate, the 3% margin and a follow-up:
   `max(R, min(C, L_in - est - ceil(0.03 * min(L_in, W)) - F))`. Here `C` is the checkpoint limit and
-  `F = min(64,000, C)` is the follow-up cap. Normally `C = O`. Only when the hop declares no output limit,
-  `C` uses 16,384 instead of 8,192 (also after tools, as room permits): a 26 KiB multibyte block alone can
-  exceed 8,192 estimated tokens. The Agent cap, quarter-window bound and every known smaller limit still apply.
+  `F = min(64,000, C)` is the follow-up cap. Normally `C = O`. An undeclared limit can hide a hard 8,192
+  ceiling: keep the old 8,192 default through tools and during overflow recovery. Only after an output length
+  stop may the next optional checkpoint try up to 16,384 instead, including after tools: a 26 KiB multibyte
+  block alone can exceed 8,192 estimated tokens. The Agent cap, quarter-window bound and every known smaller
+  limit still apply. A rejected probe does not rule out rolling at 8,192 if the parent then overflows.
 - Before each call, `room = L_in - est - follow_up_cap - reserved` using this route's follow-up allowance:
   the first response is counted once, not reserved again. `est` is the latest request's estimate plus the
   tokens of the response and results since, and `reserved` is one fixed-text result (the longer of the two below)
@@ -662,11 +664,12 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   would only make the user start over. The bound is read live first on every request, so nothing is built for a
   compaction that cannot follow (a request sent as it is asks the host nothing), and before every step of the
   overflow ladder. The general count starts at zero each Run.
-- **Length recovery across Runs.** The latest local `fork_turn` audit can carry one pending lower-effort retry (§6)
-  or a cooldown, its time and a key for the provider, protocol, model, Source, effort, limits and projected window.
-  A failed retry starts cooldown even if the failure changes. Cool immediately if there is no lower step, the
-  provider reports length below the cap (possibly a full window), or a follow-up hits length. Both actions expire
-  after 60 minutes; skipped Turns never extend them. While cooling, skip optional checkpoints. A request that
+- **Length recovery across Runs.** The latest local `fork_turn` audit can carry one pending retry or a cooldown,
+  its time and a key for the provider, protocol, model, Source, effort, limits and projected window. At the cap,
+  prefer the undeclared-limit output probe (§6), even after tools; otherwise only a first reply can earn the
+  lower-effort retry. Cool immediately if neither change is available, the provider reports length below the cap
+  (possibly a full window), or the retry fails for any reason. Pending retries and cooldowns expire after 60
+  minutes; skipped Turns never extend them. While cooling, skip optional checkpoints. A request that
   cannot fit or was refused for overflow still gets relief (§8). Success, drop, reset or a changed key starts fresh.
   Missing, old, malformed or pruned audits contribute nothing. Fork Sessions inherit no retry state.
 - **The mind and the memo hold, whatever the model wrote.** The turn's files are checked when it gives a final reply

@@ -2056,7 +2056,7 @@ class Agent:
         saved = self._checkpoint_lengths
         if saved is not None and plan is not None:
             now = self.context.clock()
-            if (not isinstance(saved, Mapping) or saved.get("action") not in ("lower", "cool")
+            if (not isinstance(saved, Mapping) or saved.get("action") not in ("lower", "grow", "cool")
                     or type(saved.get("at")) not in (float, int)
                     or not now - CHECKPOINT_LENGTH_COOLDOWN_S < saved["at"] <= now
                     or saved.get("key") != self._length_key(request, selected, view, plan)):
@@ -2197,11 +2197,16 @@ class Agent:
                     if not self.side_turn_fits(turn, selected, system=system):
                         shrink = True  # no fork can take the whole context: the ladder from (b)
                     else:
+                        probing = self._length_action == "grow"
                         outcome = await self._checkpoint(
                             system, selected, turn, emit, plan=plan, image_sizes=image_sizes,
                         )
                         if outcome.ok:
                             return True
+                        # Refusing the optional probe says nothing about a smaller rolling request.
+                        # Keep that path open if the provider then refuses the parent for overflow.
+                        if probing and not outcome.overflow and plan.can_fit:
+                            return False
                         # A checkpoint request that overflowed means the whole context cannot fit a fork (b).
                         shrink, ladder.summary_failed = outcome.overflow, not outcome.overflow
                     if shrink:
@@ -2222,9 +2227,13 @@ class Agent:
         return self._unproductive >= UNPRODUCTIVE_CHECKPOINTS
 
     @property
+    def _length_action(self) -> str | None:
+        return self._checkpoint_lengths["action"] if self._checkpoint_lengths else None
+
+    @property
     def _cooling(self) -> bool:
         """Skip optional probes and take a different view if overflow requires relief."""
-        return self._checkpoint_lengths is not None and self._checkpoint_lengths["action"] == "cool"
+        return self._length_action == "cool"
 
     async def _minimal(
         self,
@@ -2860,14 +2869,17 @@ class Agent:
 
         follow_up_output = 0
         can_lower = False
+        can_grow = False
         length_stop = False
 
         async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool]]:
-            nonlocal follow_up_output, can_lower
+            nonlocal follow_up_output, can_lower, can_grow
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
             follow_up_output = self._follow_up_output(turn, selected)
-            if not so_far and turn.length_key:
-                can_lower = _lower_effort(request, selected) is not None
+            if turn.length_key:
+                can_lower = not so_far and _lower_effort(request, selected) is not None
+                can_grow = (selected.capabilities.max_output_tokens is None
+                            and checkpoint_output_limit(selected.capabilities, self.max_tokens) > plan.output)
             if not (plan.can_fit if so_far else plan.can_start_checkpoint):
                 raise _SideTurnTooLarge()
             measured[:] = [plan]
@@ -2939,10 +2951,10 @@ class Agent:
                         # word on why it stopped (a refusal's category, say) is the audit's to keep.
                         if message.stop_reason == "length" and turn.length_key:
                             length_stop = True
-                            # Some providers also report a full window as length. Don't spend an
-                            # effort retry on a known short response or a tool/repair follow-up.
-                            if len(so_far) > 1 or (message.usage and message.usage.output_tokens < measured[0].output):
-                                can_lower = False
+                            # Some providers also report a full window as length. A known short
+                            # response does not justify either an output probe or an effort retry.
+                            if message.usage and message.usage.output_tokens < measured[0].output:
+                                can_lower = can_grow = False
                         why = f" ({message.error_message})" if message.error_message else ""
                         error = (
                             f"The {turn.purpose} turn stopped with {message.stop_reason}{why}"
@@ -3002,8 +3014,13 @@ class Agent:
                     if finished["outcome"] == "completed":
                         self._checkpoint_lengths = None
                     elif length_stop or (self._checkpoint_lengths and not self._cooling):
-                        # Consume a pending effort retry once, even when it fails for another reason.
-                        action = "lower" if can_lower and not self._checkpoint_lengths else "cool"
+                        # Consume either retry once, even if it fails for a different reason.
+                        action = "cool"
+                        if not self._checkpoint_lengths:
+                            if can_grow:
+                                action = "grow"
+                            elif can_lower:
+                                action = "lower"
                         self._checkpoint_lengths = {"key": turn.length_key, "action": action, "at": self.context.clock()}
                     if self._checkpoint_lengths:
                         finished["checkpoint_lengths"] = self._checkpoint_lengths
@@ -3011,10 +3028,17 @@ class Agent:
                 for attempt in self._attempts[start:]:
                     self._unsettled_wire_facts.pop(id(attempt.cache), None)
 
+    def _checkpoint_limit(self, turn: SideTurn, route: ModelSelection) -> int:
+        # An undeclared limit can hide a hard 8K ceiling. Probe above it only on an optional
+        # length retry, never during mandatory relief where a 400 could force a drop.
+        if turn.detail.reason == "threshold" and self._length_action == "grow":
+            return checkpoint_output_limit(route.capabilities, self.max_tokens)
+        return output_tokens(route.capabilities, self.max_tokens)
+
     def _follow_up_output(self, turn: SideTurn, route: ModelSelection) -> int:
         if not turn.length_key:
             return turn.max_tokens(route.capabilities)
-        return min(CHECKPOINT_MAX_TOKENS, checkpoint_output_limit(route.capabilities, self.max_tokens))
+        return min(CHECKPOINT_MAX_TOKENS, self._checkpoint_limit(turn, route))
 
     def _side_request(
         self,
@@ -3036,7 +3060,7 @@ class Agent:
         request, tools = self._built(
             system, route, messages=(*self._rehydrated(), *transcript), max_tokens=turn.max_tokens(route.capabilities)
         )
-        if turn.length_key and self._checkpoint_lengths and not self._cooling:
+        if turn.length_key and self._length_action == "lower":
             lower = _lower_effort(request, route)
             if lower:
                 request = replace(request, reasoning_effort=lower)
@@ -3048,7 +3072,7 @@ class Agent:
             if so_far:
                 output = min(follow_up, plan.input_limit - plan.est)
             else:
-                limit = checkpoint_output_limit(route.capabilities, self.max_tokens)
+                limit = self._checkpoint_limit(turn, route)
                 output = min(limit, plan.checkpoint_output_room - follow_up)
             if output > plan.output:
                 request = replace(request, max_tokens=output)
