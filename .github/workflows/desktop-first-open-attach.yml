@@ -29,7 +29,7 @@ on:
         required: true
         type: string
       mode:
-        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, all, case_a, case_b, case_c, case_e, cases_a_e, or cases_a_e_with_d)
+        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, all, case_a, case_b, case_c, case_e, cases_a_e, cases_a_e_with_d, or migration_smoke)
         required: false
         default: auto
         type: string

@@ -778,3 +778,37 @@ def test_sanitize_cli_output_tail_and_strict_process_scan_fail_closed(monkeypatc
     with pytest.raises(attach.AttachAssertionError) as ps_exc:
         case_d.scan_home_processes(home, home / ".avibe", strict=True)
     assert ps_exc.value.reason == "process_scan_unavailable"
+
+
+def test_evaluate_version_badge_popover_click_verifies_open_and_skip_absent():
+    from scripts import macos_ax_helper as ax
+
+    popover_nodes = [
+        ax.AXNode("AXStaticText", "", 6, True, "", "", ("Up to date",), (153, 419, 100, 17), ()),
+        ax.AXNode("AXButton", "", 6, True, "", "", ("Check for updates",), (379, 361, 28, 28), ("AXPress",)),
+    ]
+    ok = matrix.evaluate_version_badge_popover_click(
+        click_result={"clicked": True, "method": "ax_press"},
+        post_click_nodes=popover_nodes,
+    )
+    assert ok["popover_opened"] is True
+    assert ok["skip_this_version_absent"] is True
+
+    # Popover did not open -> FAIL.
+    with pytest.raises(attach.AttachAssertionError) as no_open:
+        matrix.evaluate_version_badge_popover_click(
+            click_result={"clicked": True, "method": "ax_press"},
+            post_click_nodes=[],
+        )
+    assert no_open.value.reason == "version_badge_click_did_not_open_popover"
+
+    # 'Skip this version' button present on standalone service -> FAIL.
+    with pytest.raises(attach.AttachAssertionError) as skip_exc:
+        matrix.evaluate_version_badge_popover_click(
+            click_result={"clicked": True, "method": "ax_press"},
+            post_click_nodes=[
+                *popover_nodes,
+                ax.AXNode("AXButton", "", 6, True, "", "", ("Skip this version",), (200, 450, 110, 28), ("AXPress",)),
+            ],
+        )
+    assert skip_exc.value.reason == "version_badge_skip_button_present_on_standalone"

@@ -385,32 +385,67 @@ def test_find_updater_staging_dirs_scans_both_app_parent_and_contents_macos(tmp_
     )
 
 
-def test_evaluate_variant_retry_with_service_down_checks_hold_and_reports_honest_tap_limit():
+def test_evaluate_variant_retry_with_service_down_checks_ax_tap_hold_and_auto_reconnect():
     ok_kwargs = _clean_variant_kwargs()
     ok_kwargs["variant_id"] = "retry_with_service_down"
+    ok_kwargs["bootstrap_lines_during_variant"] = [
+        'runtime.prepare app=3.2.15-rc.6 outcome=reused ms=12',
+        'runtime.start.navigation app=3.2.15-rc.6 outcome=success',
+    ]
     ok_kwargs["retry_checks"] = {
-        "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
+        "retry_tap_status": "clicked",
+        "retry_tap_clicked": True,
+        "retry_tap_method": "ax_press",
         "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
         "service_stayed_down_during_hold": True,
-        "auto_reconnected_after_start": False,
+        "auto_reconnected_after_start": True,
     }
     res_ok = case_d.evaluate_variant(**ok_kwargs)
     assert res_ok["status"] == "pass"
-    assert res_ok["desktop_attachment"]["state"] == "awaiting_retry_tap_after_timeout"
-    assert "attached" not in res_ok["what_desktop_did"]
-    assert "not automatable on hosted runner" in res_ok["what_desktop_did"]
+    assert res_ok["desktop_attachment"]["state"] == "reconnected"
+    assert "Try-again clicked via ax_press" in res_ok["what_desktop_did"]
 
+    # Negative: retry tap failed to click -> FAIL.
+    not_clicked = _clean_variant_kwargs()
+    not_clicked["variant_id"] = "retry_with_service_down"
+    not_clicked["retry_checks"] = {
+        "retry_tap_status": "ax_target_not_found",
+        "retry_tap_clicked": False,
+        "retry_tap_method": "none",
+        "service_stayed_down_during_hold": True,
+        "auto_reconnected_after_start": False,
+    }
+    res_nc = case_d.evaluate_variant(**not_clicked)
+    assert res_nc["status"] == "fail"
+    assert "retry_tap_not_clicked" in res_nc["failures"]
+
+    # Negative: service came up during 60s hold -> FAIL.
     bad_kwargs = _clean_variant_kwargs()
     bad_kwargs["variant_id"] = "retry_with_service_down"
     bad_kwargs["retry_checks"] = {
-        "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
-        "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
+        "retry_tap_status": "clicked",
+        "retry_tap_clicked": True,
+        "retry_tap_method": "ax_press",
         "service_stayed_down_during_hold": False,
-        "auto_reconnected_after_start": False,
+        "auto_reconnected_after_start": True,
     }
     res_bad = case_d.evaluate_variant(**bad_kwargs)
     assert res_bad["status"] == "fail"
     assert "service_did_not_stay_down_during_hold" in res_bad["failures"]
+
+    # Negative: clicked retry, stayed down, but failed to auto-reconnect after vibe start -> FAIL.
+    no_reconn = _clean_variant_kwargs()
+    no_reconn["variant_id"] = "retry_with_service_down"
+    no_reconn["retry_checks"] = {
+        "retry_tap_status": "clicked",
+        "retry_tap_clicked": True,
+        "retry_tap_method": "ax_press",
+        "service_stayed_down_during_hold": True,
+        "auto_reconnected_after_start": False,
+    }
+    res_nr = case_d.evaluate_variant(**no_reconn)
+    assert res_nr["status"] == "fail"
+    assert "retry_did_not_auto_reconnect_after_start" in res_nr["failures"]
 
 
 def test_read_only_endpoint_helper_separated_from_private_runtime_spawns(tmp_path: Path):
@@ -645,3 +680,11 @@ def test_cli_generations_untouched_by_desktop_allows_post_upgrade_predecessor_pr
     assert case_d.cli_generations_untouched_by_desktop(**{**base_kw, "launcher_after_settle": "/other/vibe"}) is False
     # Desktop opening changed generations -> FAIL.
     assert case_d.cli_generations_untouched_by_desktop(**{**base_kw, "generations_after_desktop_open": ("gen-rc4", "gen-new")}) is False
+
+
+def test_select_forward_upgrade_pair_always_upgrades_older_to_newer(tmp_path: Path):
+    w5 = tmp_path / "rc5.whl"
+    w6 = tmp_path / "rc6.whl"
+    assert case_d.select_forward_upgrade_pair("3.2.15rc5", w5, "3.2.15rc6", w6) == ("3.2.15rc5", w5, "3.2.15rc6", w6)
+    assert case_d.select_forward_upgrade_pair("3.2.15rc6", w6, "3.2.15rc5", w5) == ("3.2.15rc5", w5, "3.2.15rc6", w6)
+    assert case_d.select_forward_upgrade_pair("3.2.15", w6, "3.2.15rc6", w5) == ("3.2.15rc6", w5, "3.2.15", w6)

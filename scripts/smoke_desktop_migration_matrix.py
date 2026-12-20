@@ -20,10 +20,12 @@ import time
 from typing import Any
 
 try:
+    from scripts import macos_ax_helper as ax_helper
     from scripts import smoke_desktop_case_d as case_d
     from scripts import smoke_desktop_first_open_attach as base
     from scripts import smoke_published_intel_desktop as intel_smoke
 except ImportError:  # pragma: no cover - direct invocation from scripts/
+    import macos_ax_helper as ax_helper  # type: ignore[no-redef]
     import smoke_desktop_case_d as case_d  # type: ignore[no-redef]
     import smoke_desktop_first_open_attach as base  # type: ignore[no-redef]
     import smoke_published_intel_desktop as intel_smoke  # type: ignore[no-redef]
@@ -500,16 +502,68 @@ def inspect_served_ui_badge_bundle(
         "pr5885_markers_required": pr5885_required,
         "pr5885_check_status": pr5885_status,
         "desktop_managed_property_marker_seen_in_sampled_chunks": pr5885_present,
-        "ui_click_coverage": (
-            "not_automatable_on_hosted_runner_no_accessibility_service_version_and_sampled_bundle_markers_only_"
-            "click_covered_by_rc_walk_and_pr5885_tests"
-        ),
+        "ui_click_coverage": "verified_via_macos_ax_helper_in_phase3",
     }
     if missing_base:
         raise base.AttachAssertionError("version_badge_bundle_markers_missing", summary)
     if pr5885_required and missing_pr5885:
         raise base.AttachAssertionError("version_badge_pr5885_markers_missing", summary)
     return summary
+
+
+UPDATE_POPOVER_AX_LABELS = (
+    "up to date",
+    "check for updates",
+    "automatic updates",
+    "pre-release",
+    "prerelease",
+    "update available",
+    "latest version",
+    "current version",
+    "checking",
+    "检查更新",
+    "已是最新",
+    "自动更新",
+)
+SKIP_VERSION_AX_LABELS = ("skip this version", "跳过此版本")
+
+
+def evaluate_version_badge_popover_click(
+    *,
+    click_result: dict[str, Any],
+    post_click_nodes: list[ax_helper.AXNode],
+) -> dict[str, Any]:
+    """Verify clicking `[data-version-chip]` opened the update popover with NO Skip-this-version action."""
+    popover_matches = ax_helper.match_nodes(
+        post_click_nodes,
+        in_web_area=True,
+        label_substrings=UPDATE_POPOVER_AX_LABELS,
+    )
+    skip_matches = ax_helper.match_nodes(
+        post_click_nodes,
+        roles=frozenset({"AXButton", "AXPopUpButton"}),
+        in_web_area=True,
+        label_substrings=SKIP_VERSION_AX_LABELS,
+    )
+    summary = {
+        "clicked": bool(click_result.get("clicked")),
+        "method": str(click_result.get("method") or "none"),
+        "popover_opened": len(popover_matches) > 0,
+        "popover_element_count": len(popover_matches),
+        "skip_this_version_absent": len(skip_matches) == 0,
+    }
+    if not summary["clicked"] or not summary["popover_opened"]:
+        raise base.AttachAssertionError("version_badge_click_did_not_open_popover", summary)
+    if not summary["skip_this_version_absent"]:
+        raise base.AttachAssertionError("version_badge_skip_button_present_on_standalone", summary)
+    return summary
+
+
+def _set_setup_completed_for_badge_click(avibe_home: Path) -> None:
+    cfg_path = avibe_home / "config/config.json"
+    data = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.is_file() else {}
+    data["setup_completed"] = True
+    cfg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def sanitize_cli_output_tail(
@@ -1020,6 +1074,55 @@ def _run_attach_and_cu_case(
             ready_payload=intel_smoke.local_json("/ready"),
             health_payload=intel_smoke.local_json("/health"),
         )
+
+        # Phase 3 (Case A only, strictly after Phase 1+2 zero-mutation invariants passed):
+        # set setup_completed=true in isolated config so the Workbench sidebar renders
+        # [data-version-chip], click it via AXPress -> CGEvent fallback, and assert the
+        # update popover opens with 'Skip this version' absent.
+        badge_click_summary: dict[str, Any] | None = None
+        if check_version_badge and badge_summary is not None:
+            _set_setup_completed_for_badge_click(avibe_home)
+            lines_before_phase3 = (
+                len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines())
+                if bootstrap_log.is_file()
+                else 0
+            )
+            app_proc, app_pgid, app_known_members = _launch_desktop(desktop_bundle.binary, desktop_env, case_root)
+            _wait_desktop_attach(app_proc, bootstrap_log, skip_lines=lines_before_phase3)
+            app_known_members.update(base.pgid_member_entries(app_pgid))
+            time.sleep(5)
+            click_res = ax_helper.click_matching_element(
+                app_proc.pid,
+                roles=frozenset({"AXButton", "AXPopUpButton"}),
+                in_web_area=True,
+                label_substrings=(cli_bundle.package_version, desktop_bundle.desktop_version, "v3."),
+                verify_after=lambda nodes: bool(
+                    ax_helper.match_nodes(nodes, in_web_area=True, label_substrings=UPDATE_POPOVER_AX_LABELS)
+                ),
+                settle_seconds=1.5,
+            )
+            post_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
+            badge_click_summary = evaluate_version_badge_popover_click(
+                click_result=click_res,
+                post_click_nodes=post_nodes,
+            )
+            badge_summary["popover_click"] = badge_click_summary
+            ax_helper.send_escape()
+            base.quit_app_gracefully(app_proc, app_pgid, app_known_members)
+            app_proc = None
+            app_pgid = None
+            app_known_members = {}
+            time.sleep(2)
+            base.assert_post_quit_alive(
+                before,
+                base.read_pid_file(avibe_home / "runtime/vibe.pid"),
+                base.read_pid_file(avibe_home / "runtime/vibe-ui.pid"),
+                service_alive=base.pid_alive(before.service_pid),
+                ui_alive=base.pid_alive(before.ui_pid),
+                ready_payload=intel_smoke.local_json("/ready"),
+                health_payload=intel_smoke.local_json("/health"),
+            )
+
         _stop_cli_service(vibe_bin, case_root, service_env, (before.service_pid, before.ui_pid))
         service_stopped = True
 
@@ -1041,9 +1144,13 @@ def _run_attach_and_cu_case(
             fd_note += f" [{skew_profile_note}]"
         badge_note = ""
         if badge_summary is not None:
+            click_part = (
+                f", popover_clicked={badge_click_summary['method']} (skip_absent=True)"
+                if badge_click_summary is not None
+                else ""
+            )
             badge_note = (
-                f"; version badge standalone (managed_by=null, pr5885={badge_summary['pr5885_check_status']}, "
-                "UI click not automatable on hosted runner)"
+                f"; version badge standalone (managed_by=null, pr5885={badge_summary['pr5885_check_status']}{click_part})"
             )
         cu_phase2_state = (
             "ready (hosted runner pre-granted)"
