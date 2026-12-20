@@ -2866,7 +2866,7 @@ def _verify_recorded_install_calls(
     if label == "publish.yml:build":
         # Only the local checkout may be installed outside global hash mode.
         installs = [args for tool, args in normalized if tool == "uv" and args[:2] == ["pip", "install"]]
-        assert installs == [install_argv, ["pip", "install", "--system", "--no-deps", "-e", "."]]
+        assert installs == [install_argv, ["pip", "install", "--system", "--no-deps", "--no-build-isolation", "-e", "."]]
         assert {"--require-hashes", "--only-binary=:all:"} <= set(install_argv)
         constraints = {(sandbox / value).resolve() for value in _flag_values(install_argv, "-r", "--requirement")}
     else:
@@ -2895,8 +2895,12 @@ def _verify_recorded_install_calls(
             assert "--no-hashes" not in export
             contents = pins.read_text(encoding="utf-8")
             assert "pytest==9.0.3" in contents
-            for tool in ("build", "pyproject-hooks"):
-                assert re.search(rf"(?m)^{tool}==\d+\.\d+\.\d+ --hash=sha256:[0-9a-f]{{64}}$", contents)
+            # uv is bootstrapped separately; packaging and pluggy come from the lock.
+            for tool in (
+                "build", "pyproject-hooks", "editables", "hatch-vcs", "hatchling", "pathspec",
+                "setuptools", "setuptools-scm", "tomlkit", "trove-classifiers", "vcs-versioning",
+            ):
+                assert re.search(rf"(?m)^{tool}==\d+(?:\.\d+)+ --hash=sha256:[0-9a-f]{{64}}$", contents)
         if install_tool == "pip":
             assert any("--no-hashes" in argv for argv, _ in matching_exports), (
                 f"{label}: pip -c install must export --no-hashes to avoid triggering global --require-hashes"
