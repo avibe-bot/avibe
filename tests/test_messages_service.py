@@ -2736,10 +2736,11 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
         ]
 
     plan = [step for steps in plans for step in steps]
-    expected_index = "ix_messages_unread_scope" if reader == "scope_counts" else "ix_messages_unread_session"
+    expected_index = "ix_messages_unread_scope_open" if reader == "scope_counts" else "ix_messages_unread_session_open"
     unread_steps = [step for step in plan if expected_index in step]
     assert len(unread_steps) == (1 if reader == "scope_counts" else 2), plan
     catalog = unread_steps[0]
+    assert f"COVERING INDEX {expected_index} (" in catalog, catalog
     prefix = "platform=? AND type=? AND author=? AND read_at=?"
     assert all(prefix in step for step in unread_steps), unread_steps
     # The extra JSON test can inspect only pending notices in the one reserved
@@ -2758,11 +2759,11 @@ def test_unread_queries_keep_catalog_plan_and_bound_workspace_notices(isolated_s
     elif reader == "feed":
         assert "session_id=?" in catalog, catalog
     elif reader == "scope_counts":
-        assert "COVERING INDEX ix_messages_unread_scope" in catalog and "scope_id>?" in catalog, catalog
+        assert "scope_id>?" in catalog, catalog
     else:
         assert "session_id>?" in catalog, catalog
     # Scope-NULL workspace notices add no query or GROUP BY materialization, and
-    # scope_counts groups directly in ix_messages_unread_scope index order.
+    # scope_counts groups directly in ix_messages_unread_scope_open index order.
     assert sum("B-TREE FOR GROUP BY" in step for step in plan) == 0, plan
     assert not [step for step in plan if step.startswith("SCAN message")], plan
 

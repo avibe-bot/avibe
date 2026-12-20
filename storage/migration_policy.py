@@ -12,6 +12,7 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from types import MappingProxyType
 from typing import Literal
 
 from alembic.operations import ops
@@ -66,6 +67,15 @@ _METADATA_FIELDS = {
 # Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
 REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
 _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
+# Frozen 0128 keys and predicates, independent of mutable model metadata.
+_MARK_OPEN = "ix_messages_mark_read_open"
+_OPEN_AGENT = "author = 'agent' AND read_at IS NULL"
+_OPEN_BADGE = _OPEN_AGENT + " AND type <> 'assistant'"
+_MESSAGE_OPEN_INDEXES = MappingProxyType({
+    "ix_messages_unread_scope_open": (("platform", "type", "author", "read_at", "scope_id", "session_id"), _OPEN_BADGE),
+    "ix_messages_unread_session_open": (("platform", "type", "author", "read_at", "session_id"), _OPEN_BADGE),
+    _MARK_OPEN: (("session_id", "author", "read_at", "coalesce(delivered_at, created_at)", "id"), _OPEN_AGENT),
+})
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
     "drop_index": {"table_name", "schema", "if_exists"},
@@ -318,15 +328,15 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             or any(not isinstance(keyword.value, ast.Constant) for keyword in call.keywords)
         ):
             raise UnprovenMigration("drop_index requires literal arguments")
-        # Only 0123 may embed a constructor in the index key list.
-        # Decode its three keys; _operation_safe checks the entire operation.
+        # Decode constructors only for the two fixed expression key lists.
+        # _operation_safe checks the constructor position and exact SQL.
         if (
             fn.attr == "create_index" and len(call.args) == 3
-            and isinstance(call.args[0], ast.Constant) and call.args[0].value == JOB_WATCH_OWNER_INDEX
-            and isinstance(call.args[2], ast.List) and len(call.args[2].elts) == 3
+            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[2], ast.List)
+            and (call.args[0].value, len(call.args[2].elts)) in ((JOB_WATCH_OWNER_INDEX, 3), (_MARK_OPEN, 5))
         ):
             keys = [_value(key) for key in call.args[2].elts]
-            args = [JOB_WATCH_OWNER_INDEX, _value(call.args[1]), keys]
+            args = [call.args[0].value, _value(call.args[1]), keys]
         else:
             args = [_value(arg) for arg in call.args]
         kwargs = {keyword.arg: _value(keyword.value) for keyword in call.keywords}
@@ -342,6 +352,10 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             operation = ops.ExecuteSQLOp(args[0])
         elif fn.attr == "create_index":
             operation = ops.CreateIndexOp(*args, **kwargs)
+            if type(operation.index_name) is str and operation.index_name in _MESSAGE_OPEN_INDEXES:
+                # Check before defaults can hide an omitted flag or explicit schema.
+                if kwargs.keys() != {"unique", "if_not_exists", "sqlite_where"}:
+                    raise UnprovenMigration("expected the exact 0128 index options")
         elif fn.attr == "drop_index":
             if type(kwargs.get("if_exists")) is not bool:
                 raise UnprovenMigration("if_exists must be a literal boolean")
@@ -476,12 +490,27 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
-        # Only the two frozen, CASE-guarded job Watch shapes are proven safe.
+        # Only the frozen job Watch and open Message shapes are proven safe.
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
         if not isinstance(columns, (list, tuple)) or not columns:
             return False
+        if operation.index_name in _MESSAGE_OPEN_INDEXES:
+            keys, where = _MESSAGE_OPEN_INDEXES[operation.index_name]
+            predicate = operation.kw.get("sqlite_where")
+            return (
+                operation.table_name == "messages"
+                and operation.if_not_exists is True
+                and operation.kw.keys() == {"sqlite_where"}
+                and isinstance(predicate, sa.sql.elements.TextClause) and predicate.text == where
+                and isinstance(columns, list) and len(columns) == len(keys)
+                and all(
+                    (isinstance(column, sa.sql.elements.TextClause) and column.text == key)
+                    if operation.index_name == _MARK_OPEN and i == 3 else (type(column) is str and column == key)
+                    for i, (column, key) in enumerate(zip(columns, keys))
+                )
+            )
         if operation.index_name == JOB_WATCH_OWNER_INDEX:
             predicate = operation.kw.get("sqlite_where")
             return (
