@@ -408,10 +408,15 @@ def test_complete_registered_api_management_inventory():
     # + 2 Owner-only Session whiteboard setting methods.
     # + 2 Owner-only desktop control setting methods.
     # + 5 Owner-only card room methods.
+    # + the open envelope list and its two row mutations.
     # + 1 Member live board read, with per-Session visibility.
-    assert len(endpoints) == 490
+    assert len(endpoints) == 493
     assert ("GET", "/api/board") in endpoints
     assert http_authorization_policy("GET", "/api/board").minimum_role == "member"
+    for method, suffix in [('GET', ''), ('POST', '/{message_id}/dismiss'), ('POST', '/{message_id}/reopen')]:
+        path = '/api/inbox/envelopes' + suffix
+        assert (method, path) in endpoints
+        assert http_authorization_policy(method, path).minimum_role == 'member'
     assert ("GET", "/api/inbox/questions") in endpoints
     assert http_authorization_policy("GET", "/api/inbox/questions").minimum_role == "member"
     assert ("GET", "/api/sessions/{session_id}/browser-handovers") in endpoints

@@ -1084,6 +1084,7 @@ session_envelopes = Table(
     Column("closed_at", String, nullable=True),
     Column("closed_by", String, nullable=True),
     Column("closed_by_message_id", String, nullable=True),
+    Column("answered_at", String, nullable=True),
     Index(
         "ix_session_envelopes_open_session",
         "session_id",

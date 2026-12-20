@@ -85,7 +85,7 @@ def _cards(roster, context, today, midnight):
             yield dict(
                 session_id=sid, title=row['title'] or sid, lane_bot_handle=lane['lane_bot_handle'],
                 dispatched_by_title=lane['dispatched_by_title'], state=state[0], state_source=state[1],
-                state_at=since, blocked=state[2], asks_open=len(waits.unanswered),
+                state_at=since, blocked=state[2], asks_open=waits.asks_open,
                 line=digest['tags'].get('doing') or None,
                 waits_on=next((ref['text'] for ref in digest['refs']
                                if ref['relation'] in ('waits-on', 'blocked-on') and ref['text']), None),

@@ -734,6 +734,8 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("POST", r"^/api/devices/storage/clear$"),
         ("GET", r"^/api/board$"),
         ("GET", r"^/api/inbox/questions$"),
+        ("GET", r"^/api/inbox/envelopes$"),
+        ("POST", r"^/api/inbox/envelopes/[^/]+/(?:dismiss|reopen)$"),
         ("GET", r"^/api/agents$"),
         ("GET", r"^/api/agents/[^/]+$"),
         # MCP Hub reads match Skills; its management routes stay Owner-only.

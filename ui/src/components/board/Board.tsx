@@ -15,10 +15,12 @@ import {
   BOARD_PHASES,
   foldBoardColumn,
   isQuietPhase,
+  useArrivalCue,
   type BoardCard,
   type BoardLane,
   type BoardPhase,
 } from '@/lib/board';
+import { useMotionPreference } from '@/lib/motion';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
 import { HandleWords } from './Glance';
@@ -44,8 +46,9 @@ export function Asks({ n, className }: { n: number; className?: string }) {
 const GRID = 'grid grid-cols-4 gap-x-3.5';
 /** A lane, the phone's strip, and the column heads are the same glass; only still floating layers blur (§9). */
 const GLASS = 'relative bg-linear-to-b from-surface/60 to-surface/35';
-const FLOAT =
-  'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float backdrop-blur-xl backdrop-saturate-150';
+const LANE_LOOK = 'bg-linear-to-b from-surface/60 to-surface/35 shadow-live-lane';
+const FLOAT_LOOK = 'bg-linear-to-b from-surface/60 to-surface/40 shadow-live-float';
+const FLOAT = `${FLOAT_LOOK} backdrop-blur-xl backdrop-saturate-150`;
 
 const PHASE_LABEL_KEY: Record<BoardPhase, TranslationKey> = {
   stuck: 'live.phase.stuck',
@@ -131,6 +134,7 @@ export function SessionCard({
         <div className="flex min-w-0 items-center gap-2">
           <PhaseMark phase={session.phase} hold={session.hold} sessionId={session.id} still={still} />
           <span
+            data-live-card-title=""
             className={clsx(
               'min-w-0 flex-1 truncate text-scope-row',
               session.hold ? 'font-semibold' : 'font-medium',
@@ -161,7 +165,10 @@ export function SessionCard({
             still={still}
             className="mt-1.5"
           />
-          <span className="line-clamp-2 min-w-0 flex-1 text-scope-lead font-semibold leading-5 text-foreground">
+          <span
+            data-live-card-title=""
+            className="line-clamp-2 min-w-0 flex-1 text-scope-lead font-semibold leading-5 text-foreground"
+          >
             {session.title}
           </span>
           {(finds || age) && (
@@ -194,6 +201,7 @@ export function SessionCard({
   const commonProps = {
     'data-live-session': session.id,
     'data-live-card': session.id,
+    'data-live-m': `card:${session.id}`,
     'data-phase': session.hold ? 'blocked' : session.phase,
     onClick: handleClick,
     className: cardClassName,
@@ -235,24 +243,34 @@ function ColumnHead({ phase, n, counts }: ColumnHeadProps) {
           n === 0 ? 'font-medium text-muted/60' : 'font-semibold text-foreground',
         )}
       >
-        <PhaseMark phase={phase} still className={clsx(n === 0 && 'opacity-35')} />
-        {t(PHASE_LABEL_KEY[phase])}
+        <span data-live-m={`mk:${phase}`} className="inline-flex shrink-0">
+          <PhaseMark phase={phase} still className={clsx(n === 0 && 'opacity-35')} />
+        </span>
+        <span data-live-m={`w:${phase}`} className="inline-block">
+          {t(PHASE_LABEL_KEY[phase])}
+        </span>
       </span>
     );
   }
   return (
     <div data-live-count={phase} className="flex items-baseline gap-3">
       <span
+        data-live-m={`n:${phase}`}
+        data-live-ms=""
         className={clsx(
-          'text-scope-title font-bold tabular-nums leading-none tracking-tight',
+          'inline-block text-scope-title font-bold tabular-nums leading-none tracking-tight',
           countTone(n, phase),
         )}
       >
         {n}
       </span>
       <span className="flex items-center gap-1.75 text-scope-row font-medium text-muted">
-        <PhaseMark phase={phase} still />
-        {t(PHASE_LABEL_KEY[phase])}
+        <span data-live-m={`mk:${phase}`} className="inline-flex shrink-0">
+          <PhaseMark phase={phase} still />
+        </span>
+        <span data-live-m={`w:${phase}`} className="inline-block">
+          {t(PHASE_LABEL_KEY[phase])}
+        </span>
       </span>
     </div>
   );
@@ -271,6 +289,7 @@ const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
         type="button"
         data-board-asks={botHandle}
         data-live-bot-asks={botHandle}
+        data-live-m={`asks:${botHandle}`}
         {...props}
         className={clsx(
           'press press-surface ml-auto -mr-1.5 inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
@@ -323,24 +342,40 @@ export function LaneHead({
   return (
     <div className={clsx('flex min-w-0 items-center', compact ? 'gap-2' : 'gap-2.75')}>
       {(lane.bot !== null || lane.avatar !== null) && (
-        <span data-live-bot-face={lane.key} className="inline-flex shrink-0">
+        <span
+          data-live-bot-face={lane.key}
+          data-live-m={`face:${lane.key}`}
+          data-live-ms=""
+          className="inline-flex shrink-0"
+        >
           <BotFace avatar={lane.avatar} name={lane.name} size={compact ? 24 : 28} />
         </span>
       )}
-      <b
-        data-live-bot-name={lane.key}
-        className={clsx(
-          'truncate tracking-tight text-foreground',
-          compact
-            ? 'min-w-0 flex-1 text-scope-row font-semibold'
-            : 'max-w-48 shrink text-base font-bold',
-        )}
-      >
-        {lane.name}
-      </b>
+      {compact ? (
+        <span className="flex min-w-0 flex-1">
+          <b
+            data-live-bot-name={lane.key}
+            data-live-m={`name:${lane.key}`}
+            data-live-ms=""
+            className="truncate text-scope-row font-semibold tracking-tight text-foreground"
+          >
+            {lane.name}
+          </b>
+        </span>
+      ) : (
+        <b
+          data-live-bot-name={lane.key}
+          data-live-m={`name:${lane.key}`}
+          data-live-ms=""
+          className="max-w-48 shrink truncate text-base font-bold tracking-tight text-foreground"
+        >
+          {lane.name}
+        </b>
+      )}
       {!compact && lane.sentence !== null && (
         <span
           data-live-bot-sentence={lane.key}
+          data-live-m={`say:${lane.key}`}
           className="min-w-0 flex-1 truncate text-scope-row text-muted"
         >
           {lane.sentence}
@@ -359,6 +394,8 @@ export interface BoardProps {
   fold?: number;
   asks?: boolean;
   showCounts?: boolean;
+  /** True while the board is open at rest (gates the arrival cue when a card changes column). */
+  active?: boolean;
   still?: boolean;
   now?: number;
   onOpenSession?: (sessionId: string) => void;
@@ -379,6 +416,7 @@ export function Board({
   fold,
   asks = true,
   showCounts = true,
+  active = true,
   still = false,
   now,
   onOpenSession,
@@ -388,6 +426,9 @@ export function Board({
   className,
 }: BoardProps) {
   const { t } = useTranslation();
+  const boardRef = React.useRef<HTMLDivElement>(null);
+  const { reduced } = useMotionPreference();
+  useArrivalCue(boardRef, lanes, { active, still, reduced });
   const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
 
   const toggleUnfold = React.useCallback((key: string) => {
@@ -400,9 +441,11 @@ export function Board({
   }, []);
 
   return (
-    <div data-live-board="desktop" className={clsx('flex flex-col gap-3', className)}>
+    <div ref={boardRef} data-live-board="desktop" className={clsx('flex flex-col gap-3', className)}>
       <div
         data-live-head=""
+        data-live-plate="head"
+        data-live-look={FLOAT_LOOK}
         className={clsx(
           FLOAT,
           GRID,
@@ -421,6 +464,8 @@ export function Board({
             key={lane.key}
             aria-label={lane.name}
             data-live-bot={lane.key}
+            data-live-plate={`bot:${lane.key}`}
+            data-live-look={LANE_LOOK}
             className={clsx(
               GLASS,
               'flex flex-col gap-3 rounded-3xl px-4.5 shadow-live-lane',
@@ -467,6 +512,8 @@ export function Board({
                           type="button"
                           aria-expanded={isUnfolded}
                           data-board-more={foldKey}
+                          data-live-more={foldKey}
+                          data-live-m={`more:${lane.key}:${phase}`}
                           onClick={() => toggleUnfold(foldKey)}
                           className="press press-surface self-start rounded-md px-3.25 pt-px text-left text-scope-meta text-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
@@ -499,11 +546,14 @@ export function HandlePill({ onClick, className }: HandlePillProps) {
     <button
       type="button"
       data-live-handle="open"
+      data-live-plate="foot"
+      data-live-look={FLOAT_LOOK}
+      aria-expanded={true}
       aria-label={t('live.collapse')}
       onClick={onClick}
       className={clsx(
         FLOAT,
-        'press press-surface grid h-11 w-34 place-items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+        'group/handle press press-surface grid h-11 w-34 cursor-grab touch-none select-none place-items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
         className,
       )}
     >
@@ -529,9 +579,13 @@ export function PageTitle({
         data-live-title=""
         className="text-3xl font-bold tracking-tight text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {t('live.title')}
+        <span data-live-m="title" data-live-ms="" className="inline-block">
+          {t('live.title')}
+        </span>
       </h1>
-      <span className="text-scope-lead text-muted">{t('live.count', { bots, sessions })}</span>
+      <span data-live-m="in" data-live-late="" className="text-scope-lead text-muted">
+        {t('live.count', { bots, sessions })}
+      </span>
     </header>
   );
 }
@@ -565,6 +619,8 @@ export function Strip({
   return (
     <div
       data-live-head=""
+      data-live-plate="head"
+      data-live-look={FLOAT_LOOK}
       className={clsx(
         FLOAT,
         'z-10 grid grid-cols-4 gap-0.75 rounded-3xl px-1.5 pb-2 pt-1.5',
@@ -580,6 +636,7 @@ export function Strip({
             type="button"
             data-live-count={phase}
             data-picked={on ? 'true' : undefined}
+            data-live-mbg={on ? '' : undefined}
             aria-current={on ? 'true' : undefined}
             onClick={() => onPick?.(phase)}
             className={clsx(
@@ -592,8 +649,10 @@ export function Strip({
           >
             {showCounts && (
               <span
+                data-live-m={`n:${phase}`}
+                data-live-ms=""
                 className={clsx(
-                  'text-2xl font-bold tabular-nums leading-none tracking-tight',
+                  'inline-block w-fit text-2xl font-bold tabular-nums leading-none tracking-tight',
                   countTone(n, phase),
                 )}
               >
@@ -601,25 +660,33 @@ export function Strip({
               </span>
             )}
             <span
+              data-live-strip-label=""
               className={clsx(
                 'overflow-hidden whitespace-nowrap text-scope-meta',
                 on ? 'font-semibold text-foreground' : 'text-muted',
               )}
             >
-              {t(PHASE_LABEL_KEY[phase])}
+              <span data-live-m={`w:${phase}`} className="inline-block">
+                {t(PHASE_LABEL_KEY[phase])}
+              </span>
             </span>
             {lanes.length <= 4 ? (
               <span className="flex flex-col gap-1">
                 {lanes.map((lane) => (
                   <span key={lane.key} className="flex min-h-1.5 flex-wrap gap-0.75">
                     {lane.columns[phase].sessions.map((session) => (
-                      <PhaseDot
+                      <i
                         key={session.id}
-                        phase={phase}
-                        hold={session.hold}
-                        sessionId={session.id}
-                        still={still}
-                      />
+                        data-live-m={`dot:${session.id}`}
+                        className="inline-flex shrink-0 not-italic"
+                      >
+                        <PhaseDot
+                          phase={phase}
+                          hold={session.hold}
+                          sessionId={session.id}
+                          still={still}
+                        />
+                      </i>
                     ))}
                   </span>
                 ))}
@@ -631,13 +698,18 @@ export function Strip({
               >
                 {lanes.flatMap((lane) =>
                   lane.columns[phase].sessions.map((session) => (
-                    <PhaseDot
+                    <i
                       key={session.id}
-                      phase={phase}
-                      hold={session.hold}
-                      sessionId={session.id}
-                      still={still}
-                    />
+                      data-live-m={`dot:${session.id}`}
+                      className="inline-flex shrink-0 not-italic"
+                    >
+                      <PhaseDot
+                        phase={phase}
+                        hold={session.hold}
+                        sessionId={session.id}
+                        still={still}
+                      />
+                    </i>
                   )),
                 )}
               </span>
@@ -703,8 +775,11 @@ export function BoardPhone({
   className,
 }: BoardPhoneProps) {
   const { t } = useTranslation();
+  const phoneBoardRef = React.useRef<HTMLDivElement>(null);
   const verticalRef = React.useRef<HTMLDivElement>(null);
   const scrollerRef = React.useRef<HTMLDivElement>(null);
+  const { reduced } = useMotionPreference();
+  useArrivalCue(phoneBoardRef, lanes, { active: open, still, reduced });
   const [prevOpen, setPrevOpen] = React.useState(open);
   const [activePhase, setActivePhase] = React.useState<BoardPhase | null>(() =>
     open ? (pickedOverride ?? firstNonEmptyPhase) : null,
@@ -787,66 +862,60 @@ export function BoardPhone({
       )}
     >
       {BOARD_PHASES.map((phase) => {
-        const groups = lanes
-          .map((lane) => ({ lane, sessions: lane.columns[phase].sessions }))
-          .filter((group) => group.sessions.length > 0);
         const front = picked === phase;
-        const askOnlyLanes =
-          front && asks
-            ? lanes.filter(
-                (lane) => lane.columns[phase].sessions.length === 0 && lane.askCount > 0,
-              )
-            : [];
+        const hasSessions = lanes.some((lane) => lane.columns[phase].sessions.length > 0);
+        // Keep ask-only compact heads in the Bots' own lane order (matching Glance) so
+        // Bots never cross each other during the phone pull-open flight.
+        const entries = lanes
+          .map((lane) => ({ lane, sessions: lane.columns[phase].sessions }))
+          .filter(
+            ({ lane, sessions }) => sessions.length > 0 || (front && asks && lane.askCount > 0),
+          );
         return (
           <div
             key={phase}
             data-live-column={phase}
+            data-live-mcol=""
             className="flex min-w-0 max-w-md shrink-0 grow-0 basis-live-column snap-start flex-col gap-4 last:mr-live-peek"
           >
-            {groups.length === 0 && front && (
-              <p className="px-1 py-4.5 text-scope-row text-muted">{t('live.empty')}</p>
+            {!hasSessions && front && (
+              <p data-live-m="in" className="px-1 py-4.5 text-scope-row text-muted">
+                {t('live.empty')}
+              </p>
             )}
-            {groups.map(({ lane, sessions }) => (
-              <section
-                key={lane.key}
-                aria-label={lane.name}
-                data-live-bot={lane.key}
-                className="flex flex-col gap-2"
-              >
-                <div className="px-0.5 pb-0.5">
-                  <LaneHead
-                    lane={lane}
-                    compact
-                    asks={asks}
-                    onOpenList={onOpenList}
-                  />
-                </div>
-                {sessions.map((session) => (
-                  <SessionCard
-                    key={session.id}
-                    session={session}
-                    dense={isQuietPhase(phase)}
-                    selected={session.id === selected}
-                    still={still}
-                    now={now}
-                    onOpen={onOpenSession}
-                  />
-                ))}
-              </section>
-            ))}
-            {askOnlyLanes.map((lane) => (
-              <section
-                key={lane.key}
-                aria-label={lane.name}
-                data-live-bot={lane.key}
-                data-live-asks-only="true"
-                className="flex flex-col gap-2"
-              >
-                <div className="px-0.5 pb-0.5">
-                  <LaneHead lane={lane} compact asks={asks} onOpenList={onOpenList} />
-                </div>
-              </section>
-            ))}
+            {entries.map(({ lane, sessions }) => {
+              const askOnly = sessions.length === 0;
+              return (
+                <section
+                  key={lane.key}
+                  aria-label={lane.name}
+                  data-live-bot={lane.key}
+                  data-live-platehint={`bot:${lane.key}`}
+                  data-live-asks-only={askOnly ? 'true' : undefined}
+                  className="flex flex-col gap-2"
+                >
+                  <div className="px-0.5 pb-0.5">
+                    <LaneHead
+                      lane={lane}
+                      compact
+                      asks={asks}
+                      onOpenList={onOpenList}
+                    />
+                  </div>
+                  {sessions.map((session) => (
+                    <SessionCard
+                      key={session.id}
+                      session={session}
+                      dense={isQuietPhase(phase)}
+                      selected={session.id === selected}
+                      still={still}
+                      now={now}
+                      onOpen={onOpenSession}
+                    />
+                  ))}
+                </section>
+              );
+            })}
           </div>
         );
       })}
@@ -866,7 +935,7 @@ export function BoardPhone({
 
   if (embedded) {
     return (
-      <div data-live-board="phone" className={clsx('relative flex flex-col', className)}>
+      <div ref={phoneBoardRef} data-live-board="phone" className={clsx('relative flex flex-col', className)}>
         <Strip
           lanes={lanes}
           counts={counts}
@@ -883,8 +952,11 @@ export function BoardPhone({
   }
 
   return (
-    <div data-live-board="phone" className={clsx('relative flex h-full flex-col', className)}>
-      <div ref={verticalRef} className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+    <div ref={phoneBoardRef} data-live-board="phone" className={clsx('relative flex h-full flex-col', className)}>
+      <div
+        ref={verticalRef}
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pt-[env(safe-area-inset-top)]"
+      >
         <PageTitle bots={botCount} sessions={totalSessions} phone />
         <Strip
           lanes={lanes}

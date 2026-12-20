@@ -137,6 +137,20 @@ def test_only_an_unanswered_blocking_reply_stops_an_idle_session_even_after_fail
     assert db.exec_driver_sql('SELECT count(*) FROM session_envelopes WHERE closed_at IS NULL').scalar() == 4
 
 
+def test_an_old_blocker_survives_the_envelope_display_limit(db):
+    session_digest.update_settings(db, {'enabled': True})
+    session(db, 'many')
+    for i in range(101):
+        mid = f'm{i:03}'
+        message(db, 'many', mid, 'result', mid, _stamp(OLD))
+        db.execute(session_envelopes.insert().values(
+            message_id=mid, session_id='many', subject=mid, subject_key=mid, created_at=_stamp(OLD),
+            expects='reply', when_='blocked' if i == 0 else 'today',
+        ))
+    row = _cards(db)['many']
+    assert row['asks_open'] == 101 and row['blocked']
+
+
 def test_old_sessions_share_roster_waits_and_only_queued_inputs_or_open_reply_envelopes_add_waits(db):
     session_digest.update_settings(db, {'enabled': True})
     for sid in ('watch', 'owner', 'target', 'sender', 'child', 'accepted', 'queued', 'reply', 'read', 'closed'):
@@ -236,7 +250,7 @@ def test_history_reads_are_keyed_and_live_work_survives_full_daily_window(db):
 @pytest.mark.no_sqlite_template
 def test_turn_end_index_round_trip_preserves_old_turns(tmp_path):
     path = tmp_path / 'turns.sqlite'
-    parent, revision = '20261220_0129', '20261220_0130'
+    parent, revision = '20261220_0130', '20261221_0131'
     migrations.run_migrations(path, revision=parent)
     with closing(sqlite3.connect(path)) as conn, conn:
         conn.execute("INSERT INTO session_turns(id,session_id,initial_delivery_id,state,backend,created_at,updated_at,"

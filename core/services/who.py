@@ -206,6 +206,11 @@ class Pending:
     more_children: bool
     queued: bool
     envelopes: tuple[dict, ...]
+    overflow: tuple[int, bool] | None = None
+
+    @property
+    def asks_open(self) -> int:
+        return self.overflow[0] if self.overflow else len(self.unanswered)
 
     @property
     def unanswered(self) -> tuple[dict, ...]:
@@ -213,11 +218,11 @@ class Pending:
 
     @property
     def blocked(self) -> bool:
-        return any(row['when'] == 'blocked' for row in self.unanswered)
+        return self.overflow[1] if self.overflow else any(row['when'] == 'blocked' for row in self.unanswered)
 
     @property
     def waiting(self) -> bool:
-        return bool(self.watches or self.tasks or self.children or self.queued or self.unanswered)
+        return bool(self.watches or self.tasks or self.children or self.queued or self.asks_open)
 
 
 class _DetailBatch:
@@ -767,7 +772,8 @@ class Roster:
         self._prefetch_watches(ids, batch)
         self._prefetch_tasks(ids, batch)
         self._prefetch_children(ids, batch)
-        opened = envelopes.open_for_sessions(self.conn, ids, context=context)
+        overflow = {}
+        opened = envelopes.open_for_sessions(self.conn, ids, context=context, overflow_totals=overflow)
         queued = set()
         for chunk in _chunks(ids, _IN_BATCH_SIZE):
             queued.update(self.conn.exec_driver_sql(
@@ -787,7 +793,7 @@ class Roster:
         return {
             sid: Pending(tuple(name for _, name in batch.watches[sid]), tuple(batch.tasks[sid]),
                          tuple(batch.children[sid][0]), batch.children[sid][1], sid in queued,
-                         tuple(opened.get(sid, ())))
+                         tuple(opened.get(sid, ())), overflow.get(sid))
             for sid in ids
         }
 
