@@ -682,7 +682,7 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
 
     fn runtime_home(&self) -> Option<PathBuf> {
         let avibe_home = avibe_home_dir(env::var_os(AVIBE_HOME_ENV).as_deref(), home_dir().as_deref())?;
-        Some(normalize_home_path(avibe_home))
+        normalize_home_path(&avibe_home)
     }
 
     fn prepare_launch(&self) {
@@ -1358,16 +1358,16 @@ fn expand_tilde_path(raw: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(raw))
 }
 
-fn normalize_home_path(path: PathBuf) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(&path) {
-        return canonical;
+pub(crate) fn normalize_home_path(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Some(canonical);
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
-            return canonical_parent.join(name);
+            return Some(canonical_parent.join(name));
         }
     }
-    path
+    None
 }
 
 fn read_fast_origin_hint(config_path: &Path) -> Option<LoopbackOrigin> {
@@ -3558,23 +3558,26 @@ mod tests {
     }
 
     #[test]
-    fn normalize_home_path_unifies_symlinked_legacy_home_and_nonexistent_leaf() {
+    fn normalize_home_path_unifies_symlinked_legacy_home_and_rejects_uncanonicalizable() {
         let root = scratch_dir("normalize-home");
         let modern = root.join(".avibe");
         std::fs::create_dir_all(&modern).expect("create modern home");
-        let canonical_modern = normalize_home_path(modern.clone());
+        let canonical_modern = normalize_home_path(&modern).expect("canonical modern home");
 
         let missing = root.join("future-home");
-        let before_create = normalize_home_path(missing.clone());
+        let before_create = normalize_home_path(&missing).expect("canonical parent + leaf");
         std::fs::create_dir_all(&missing).expect("create future home");
-        let after_create = normalize_home_path(missing);
+        let after_create = normalize_home_path(&missing).expect("canonical created home");
         assert_eq!(before_create, after_create);
+
+        let uncanonicalizable = root.join("nonexistent-parent").join("leaf");
+        assert!(normalize_home_path(&uncanonicalizable).is_none());
 
         #[cfg(unix)]
         {
             let legacy = root.join(".vibe_remote");
             std::os::unix::fs::symlink(&modern, &legacy).expect("symlink legacy home");
-            assert_eq!(normalize_home_path(legacy), canonical_modern);
+            assert_eq!(normalize_home_path(&legacy), Some(canonical_modern));
         }
 
         std::fs::remove_dir_all(root).ok();

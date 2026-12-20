@@ -543,6 +543,8 @@ def check_source_contract_drift(repo_root: Path) -> list[str]:
         for src_file in sorted(base.rglob("*")):
             if src_file.suffix not in {".ts", ".tsx", ".js", ".mjs", ".jsx", ".json"}:
                 continue
+            if ".test." in src_file.name:
+                continue
             if src_file.is_file() and fixture_bytes in src_file.read_bytes():
                 errors.append(
                     f"shipping boundary violation: {src_file.relative_to(repo_root)} must not reference {fixture_name}"

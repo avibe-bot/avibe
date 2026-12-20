@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import en from '../i18n/en.json';
@@ -15,6 +17,12 @@ import {
 
 const enCatalog = en.desktopBootstrap as BootstrapCatalog;
 const zhCatalog = zh.desktopBootstrap as BootstrapCatalog;
+
+function loadLockedCopy(): Map<string, string> {
+  const source = readFileSync(resolve(__dirname, '../../../tests/fixtures/desktop_i18n_locked_copy.json'), 'utf8');
+  const manifest = JSON.parse(source) as { entries: Array<{ id: string; expected: string }> };
+  return new Map(manifest.entries.map((entry) => [entry.id, entry.expected]));
+}
 const LOOPBACK_ORIGIN = 'http://127.0.0.1:5123';
 
 function status(overrides: Partial<BootstrapStatus>): BootstrapStatus {
@@ -678,7 +686,39 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     });
   });
 
+  it('suppresses the slow-start hint during external_reconnect probing while keeping it for migrations and ordinary starts', () => {
+    for (const catalog of [enCatalog, zhCatalog]) {
+      const reconnecting = projectBootstrapCard(
+        status({ phase: 'probing', notice: { code: 'probing', external_reconnect: true } }),
+        catalog,
+        { slow: true },
+      );
+      expect(reconnecting.message).toBe(catalog.notices.probing);
+      expect(reconnecting.showHint).toBe(false);
+      expect(reconnecting.hint).toBeNull();
+      expect(reconnecting.showTrack).toBe(true);
+
+      const preparingExternal = projectBootstrapCard(
+        status({ phase: 'probing', origin: '', notice: { code: 'preparing', external_reconnect: true } }),
+        catalog,
+        { slow: true },
+      );
+      expect(preparingExternal.showHint).toBe(false);
+      expect(preparingExternal.hint).toBeNull();
+
+      // Database migration hint still appears when migrating.
+      const migrating = projectBootstrapCard(
+        status({ phase: 'starting', notice: { code: 'database_migrating' } }),
+        catalog,
+        { slow: true },
+      );
+      expect(migrating.showHint).toBe(true);
+      expect(migrating.hint).toBe(catalog.notices.database_migrating);
+    }
+  });
+
   it('renders external_service_unavailable in zh and en with the Try again button and unbroken vibe start', () => {
+    const locked = loadLockedCopy();
     const unavailable = status({
       phase: 'failed',
       origin: LOOPBACK_ORIGIN,
@@ -686,15 +726,16 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       retryable: true,
     });
 
-    const zhExpected = '这台电脑上的 Avibe 是用命令行安装的，现在没有运行。在终端里运行 vibe start，这里会自动连上。';
-    const enExpected = 'Avibe on this computer was installed from the command line and is not running. Run vibe start in a terminal; this window reconnects by itself.';
-
+    const zhExpected = locked.get('bootstrap.external_service_unavailable.zh');
+    const enExpected = locked.get('bootstrap.external_service_unavailable.en');
+    expect(zhExpected).toBeTruthy();
+    expect(enExpected).toBeTruthy();
     expect(zhCatalog.notices.external_service_unavailable).toBe(zhExpected);
     expect(enCatalog.notices.external_service_unavailable).toBe(enExpected);
 
     for (const [catalog, expected] of [
-      [zhCatalog, zhExpected],
-      [enCatalog, enExpected],
+      [zhCatalog, zhExpected as string],
+      [enCatalog, enExpected as string],
     ] as const) {
       const view = projectBootstrapCard(unavailable, catalog, { slow: true });
       expect(view.phase).toBe('failed');

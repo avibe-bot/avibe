@@ -2463,9 +2463,13 @@ async fn absent_port_rebind_on_same_home_never_spawns_on_recovery_or_retry() {
 
     let origin_5124 = LoopbackOrigin::parse(REBOUND_ORIGIN).expect("5124");
 
+    let temp_homes = temp_root("external-home-fence");
+    let shared_home = temp_homes.join("shared-home");
+    std::fs::create_dir_all(&shared_home).expect("shared home");
+
     // 1. Both explicit same-home and unknown-home (`None`) fail closed across
     //    a port rebind from :5123 to :5124 when both ports are Absent.
-    for home_value in [Some(PathBuf::from("/Users/test/.avibe")), None] {
+    for home_value in [Some(shared_home.clone()), None] {
         let endpoint = Arc::new(Mutex::new(origin()));
         let home = Arc::new(Mutex::new(home_value.clone()));
         let prepares = Arc::new(AtomicUsize::new(0));
@@ -2531,10 +2535,14 @@ async fn absent_port_rebind_on_same_home_never_spawns_on_recovery_or_retry() {
         assert_eq!(launches.load(Ordering::SeqCst), 0);
     }
 
-    // 2. When a genuinely different home is proved (`Some(home_a) != Some(home_b)`),
-    //    Recovery on that new home is permitted to launch.
+    // 2. When a genuinely different canonicalizable home is proved
+    //    (`Some(home_a) != Some(home_b)`), Recovery on that new home may launch.
+    let home_a = temp_homes.join("home-a");
+    let home_b = temp_homes.join("home-b");
+    std::fs::create_dir_all(&home_a).expect("home_a");
+    std::fs::create_dir_all(&home_b).expect("home_b");
     let endpoint = Arc::new(Mutex::new(origin()));
-    let home = Arc::new(Mutex::new(Some(PathBuf::from("/Users/test/.avibe-a"))));
+    let home = Arc::new(Mutex::new(Some(home_a)));
     let prepares = Arc::new(AtomicUsize::new(0));
     let launches = Arc::new(AtomicUsize::new(0));
     let launcher = Arc::new(HomeAwareLauncher {
@@ -2551,9 +2559,329 @@ async fn absent_port_rebind_on_same_home_never_spawns_on_recovery_or_retry() {
     let host = RuntimeHost::new(probe, launcher, fast_settings());
     assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
 
-    *endpoint.lock().expect("endpoint") = origin_5124;
-    *home.lock().expect("home") = Some(PathBuf::from("/Users/test/.avibe-b"));
+    *endpoint.lock().expect("endpoint") = origin_5124.clone();
+    *home.lock().expect("home") = Some(home_b);
     host.release_after_readiness_loss();
     let _ = boot(&host, Recovery).await;
     assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+    // 3. Uncanonicalizable homes (missing multi-level ancestors) fail closed
+    //    instead of lifting the launch fence.
+    let uncanon_a = temp_homes.join("missing-parent-a").join("avibe");
+    let uncanon_b = temp_homes.join("missing-parent-b").join("avibe");
+    let endpoint = Arc::new(Mutex::new(origin()));
+    let home = Arc::new(Mutex::new(Some(uncanon_a)));
+    let prepares = Arc::new(AtomicUsize::new(0));
+    let launches = Arc::new(AtomicUsize::new(0));
+    let launcher = Arc::new(HomeAwareLauncher {
+        endpoint: endpoint.clone(),
+        home: home.clone(),
+        runtime_id: bundle_id(),
+        prepares: prepares.clone(),
+        launches: launches.clone(),
+    });
+    let probe = Arc::new(PerOriginProbe {
+        on_5123: Mutex::new(Presence::Unmanaged),
+        on_5124: Mutex::new(Presence::Absent),
+    });
+    let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    *endpoint.lock().expect("endpoint") = origin_5124.clone();
+    *home.lock().expect("home") = Some(uncanon_b);
+    *probe.on_5123.lock().expect("5123") = Presence::Absent;
+    host.release_after_readiness_loss();
+    let failed = boot(&host, Recovery).await;
+    assert_eq!(failed.phase, BootstrapPhase::Failed);
+    assert_eq!(failed.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+    // 4. Mid-session legacy home migration (`~/.vibe_remote -> ~/.avibe` with
+    //    back-symlink) plus an offline port change (`5123 -> 5124`): re-
+    //    canonicalizing the adopted home recognizes they are the same directory
+    //    and keeps both Recovery and Retry reconnect-only.
+    #[cfg(unix)]
+    {
+        let migrated_root = temp_homes.join("mid-session-migration");
+        let legacy = migrated_root.join(".vibe_remote");
+        let modern = migrated_root.join(".avibe");
+        std::fs::create_dir_all(&legacy).expect("legacy home");
+        let endpoint = Arc::new(Mutex::new(origin()));
+        let home = Arc::new(Mutex::new(Some(legacy.clone())));
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(HomeAwareLauncher {
+            endpoint: endpoint.clone(),
+            home: home.clone(),
+            runtime_id: bundle_id(),
+            prepares: prepares.clone(),
+            launches: launches.clone(),
+        });
+        let probe = Arc::new(PerOriginProbe {
+            on_5123: Mutex::new(Presence::Unmanaged),
+            on_5124: Mutex::new(Presence::Absent),
+        });
+        let host = RuntimeHost::new(probe.clone(), launcher, fast_settings());
+        assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+
+        // Migrate `.vibe_remote` -> `.avibe` with back-symlink and move port.
+        std::fs::rename(&legacy, &modern).expect("rename legacy to modern");
+        std::os::unix::fs::symlink(&modern, &legacy).expect("back-symlink");
+        *endpoint.lock().expect("endpoint") = origin_5124;
+        *home.lock().expect("home") = Some(modern);
+        *probe.on_5123.lock().expect("5123") = Presence::Absent;
+        host.release_after_readiness_loss();
+
+        for trigger in [Recovery, Retry] {
+            let status = boot(&host, trigger).await;
+            assert_eq!(status.phase, BootstrapPhase::Failed, "{trigger:?}");
+            assert_eq!(
+                status.notice.code,
+                BootstrapNoticeCode::ExternalServiceUnavailable,
+                "{trigger:?}"
+            );
+            assert_eq!(prepares.load(Ordering::SeqCst), 0, "{trigger:?}");
+            assert_eq!(launches.load(Ordering::SeqCst), 0, "{trigger:?}");
+        }
+    }
+
+    std::fs::remove_dir_all(temp_homes).ok();
+}
+
+/// During a fenced external wait:
+/// - `Recovery` ends after 30 s of consecutive `Absent` (`ExternalServiceUnavailable`),
+/// - `Retry` ends within its short 3 s consecutive-`Absent` grace,
+/// - `Unknown` keeps the full 120 s budget and resets consecutive `Absent` time,
+/// - intermediate probing statuses mark `external_reconnect = Some(true)` so
+///   the UI suppresses the 15 s "Still starting" hint.
+#[tokio::test(start_paused = true)]
+async fn external_recovery_and_retry_enforce_absent_grace_and_reset_on_non_absent() {
+    let prod = RuntimeHostSettings::default(); // 150ms poll, 120s ready_timeout
+
+    // 1. Recovery with 30 s consecutive Absent ends at 30 s (not 120 s) and
+    //    marks external_reconnect on probing statuses.
+    let launcher = FakeLauncher::bundled();
+    let host = runtime_host(
+        FakeProbe::serving([Served::Ready(None), Served::Nothing]),
+        launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(boot(&host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+    host.release_after_readiness_loss();
+
+    let recorder = Recorder::default();
+    let started = tokio::time::Instant::now();
+    let status = host.bootstrap(&recorder, Recovery).await;
+    assert_eq!(status.phase, BootstrapPhase::Failed);
+    assert!(status.retryable);
+    assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), Duration::from_secs(30));
+    assert_eq!(launcher.calls(), 0);
+    assert!(
+        recorder
+            .statuses()
+            .iter()
+            .filter(|s| s.phase == BootstrapPhase::Probing)
+            .all(|s| s.notice.external_reconnect == Some(true)),
+        "external reconnect probing statuses must carry external_reconnect=true"
+    );
+
+    // 2. Retry with consecutive Absent returns within its short 3 s grace.
+    let retry_started = tokio::time::Instant::now();
+    let retry_status = boot(&host, Retry).await;
+    assert_eq!(retry_status.phase, BootstrapPhase::Failed);
+    assert!(retry_status.retryable);
+    assert_eq!(
+        retry_status.notice.code,
+        BootstrapNoticeCode::ExternalServiceUnavailable
+    );
+    assert_eq!(retry_started.elapsed(), Duration::from_secs(3));
+    assert_eq!(launcher.calls(), 0);
+
+    // 3. Recovery with Unknown keeps the full 120 s budget.
+    let unknown_launcher = FakeLauncher::bundled();
+    let unknown_host = runtime_host(
+        FakeProbe::serving([Served::Ready(None), Served::Starting]),
+        unknown_launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(
+        boot(&unknown_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    unknown_host.release_after_readiness_loss();
+
+    let unknown_started = tokio::time::Instant::now();
+    let unknown_status = boot(&unknown_host, Recovery).await;
+    assert_eq!(unknown_status.phase, BootstrapPhase::Failed);
+    assert_eq!(
+        unknown_status.notice.code,
+        BootstrapNoticeCode::ExternalServiceUnavailable
+    );
+    assert_eq!(unknown_started.elapsed(), prod.ready_timeout);
+    assert_eq!(unknown_launcher.calls(), 0);
+
+    // 4. Absent for 20 s then Unknown resets the consecutive-Absent grace:
+    //    (a) stays Unknown until 45 s then Unmanaged => adopts at 45 s;
+    //    (b) Unknown from 20..24 s then Absent again => ends at 24 + 30 = 54 s.
+    struct TimedScriptProbe {
+        recovery_started: Mutex<Option<tokio::time::Instant>>,
+        mode: &'static str,
+    }
+    #[async_trait]
+    impl HealthProbe for TimedScriptProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+            let elapsed = {
+                let mut started = self.recovery_started.lock().expect("clock");
+                let Some(since) = *started else {
+                    *started = Some(tokio::time::Instant::now());
+                    return Presence::Unmanaged;
+                };
+                since.elapsed()
+            };
+            match self.mode {
+                "adopt_at_45s" => {
+                    if elapsed < Duration::from_secs(20) {
+                        Presence::Absent
+                    } else if elapsed < Duration::from_secs(45) {
+                        Presence::Unknown
+                    } else {
+                        Presence::Unmanaged
+                    }
+                }
+                "reset_then_absent_at_24s" => {
+                    if elapsed < Duration::from_secs(20) {
+                        Presence::Absent
+                    } else if elapsed < Duration::from_secs(24) {
+                        Presence::Unknown
+                    } else {
+                        Presence::Absent
+                    }
+                }
+                "retry_unknown_then_ready_at_10s" => {
+                    if elapsed < Duration::from_secs(10) {
+                        Presence::Unknown
+                    } else {
+                        Presence::Unmanaged
+                    }
+                }
+                _ => Presence::Absent,
+            }
+        }
+    }
+
+    let reset_launcher = FakeLauncher::bundled();
+    let reset_host = RuntimeHost::new(
+        Arc::new(TimedScriptProbe {
+            recovery_started: Mutex::new(None),
+            mode: "adopt_at_45s",
+        }),
+        reset_launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(
+        boot(&reset_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    reset_host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let adopted = boot(&reset_host, Recovery).await;
+    assert_eq!(adopted.phase, BootstrapPhase::Ready);
+    assert_eq!(adopted.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(started.elapsed() >= Duration::from_secs(45));
+    assert_eq!(reset_launcher.calls(), 0);
+
+    let reset_timeout_launcher = FakeLauncher::bundled();
+    let reset_timeout_host = RuntimeHost::new(
+        Arc::new(TimedScriptProbe {
+            recovery_started: Mutex::new(None),
+            mode: "reset_then_absent_at_24s",
+        }),
+        reset_timeout_launcher.clone(),
+        prod.clone(),
+    );
+    assert_eq!(
+        boot(&reset_timeout_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    reset_timeout_host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let timed_out = boot(&reset_timeout_host, Recovery).await;
+    assert_eq!(timed_out.phase, BootstrapPhase::Failed);
+    assert_eq!(timed_out.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+    assert_eq!(started.elapsed(), Duration::from_secs(54));
+    assert_eq!(reset_timeout_launcher.calls(), 0);
+
+    // 5. Retry when the external service IS starting (Unknown, not Absent) keeps
+    //    waiting past the 3 s Absent grace and adopts once ready.
+    let retry_unknown_launcher = FakeLauncher::bundled();
+    let retry_unknown_host = RuntimeHost::new(
+        Arc::new(TimedScriptProbe {
+            recovery_started: Mutex::new(None),
+            mode: "retry_unknown_then_ready_at_10s",
+        }),
+        retry_unknown_launcher.clone(),
+        prod,
+    );
+    assert_eq!(
+        boot(&retry_unknown_host, Launch).await.notice.code,
+        BootstrapNoticeCode::Adopted
+    );
+    retry_unknown_host.release_after_readiness_loss();
+    let started = tokio::time::Instant::now();
+    let retried = boot(&retry_unknown_host, Retry).await;
+    assert_eq!(retried.phase, BootstrapPhase::Ready);
+    assert_eq!(retried.notice.code, BootstrapNoticeCode::Adopted);
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(retry_unknown_launcher.calls(), 0);
+
+    // 6. Late Unmanaged probe completing past the 30 s Recovery or 3 s Retry
+    //    Absent grace is aborted at the exact grace deadline without adopting.
+    for (trigger, grace) in [
+        (Recovery, avibe_runtime_host::bootstrap::EXTERNAL_RECOVERY_ABSENT_GRACE),
+        (Retry, avibe_runtime_host::bootstrap::EXTERNAL_RETRY_ABSENT_GRACE),
+    ] {
+        struct LateAtGraceProbe {
+            started: Mutex<Option<tokio::time::Instant>>,
+            grace: Duration,
+        }
+        #[async_trait]
+        impl HealthProbe for LateAtGraceProbe {
+            async fn presence(&self, _origin: &LoopbackOrigin, _expected: Option<&str>) -> Presence {
+                let elapsed = {
+                    let mut started = self.started.lock().expect("clock");
+                    let Some(since) = *started else {
+                        *started = Some(tokio::time::Instant::now());
+                        return Presence::Unmanaged;
+                    };
+                    since.elapsed()
+                };
+                if elapsed + Duration::from_millis(300) >= self.grace {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    return Presence::Unmanaged;
+                }
+                Presence::Absent
+            }
+        }
+        let late_launcher = FakeLauncher::bundled();
+        let late_host = RuntimeHost::new(
+            Arc::new(LateAtGraceProbe {
+                started: Mutex::new(None),
+                grace,
+            }),
+            late_launcher.clone(),
+            RuntimeHostSettings::default(),
+        );
+        assert_eq!(boot(&late_host, Launch).await.notice.code, BootstrapNoticeCode::Adopted);
+        late_host.release_after_readiness_loss();
+        let t0 = tokio::time::Instant::now();
+        let late_status = boot(&late_host, trigger).await;
+        assert_eq!(late_status.phase, BootstrapPhase::Failed, "{trigger:?}");
+        assert_eq!(
+            late_status.notice.code,
+            BootstrapNoticeCode::ExternalServiceUnavailable,
+            "{trigger:?}"
+        );
+        assert_eq!(t0.elapsed(), grace, "{trigger:?}");
+        assert_eq!(late_launcher.calls(), 0, "{trigger:?}");
+    }
 }

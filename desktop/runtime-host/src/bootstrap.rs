@@ -49,6 +49,17 @@ const READY_TIMEOUT_CEILING_SECONDS: u64 = 600;
 /// pauses its own startup budget for the same phase under the same cap.
 pub const MIGRATION_CEILING: Duration = Duration::from_secs(30 * 60);
 
+/// How long automatic recovery for an adopted external Runtime waits across
+/// consecutive `Presence::Absent` (connection-refused) probes before showing
+/// `ExternalServiceUnavailable`. Covers a ~12 s `vibe restart`/`vibe upgrade`
+/// gap without keeping a stopped CLI service waiting for the full 120 s budget.
+pub const EXTERNAL_RECOVERY_ABSENT_GRACE: Duration = Duration::from_secs(30);
+
+/// How long an explicit Retry for an adopted external Runtime waits across
+/// consecutive `Presence::Absent` probes before returning to the
+/// `ExternalServiceUnavailable` card.
+pub const EXTERNAL_RETRY_ABSENT_GRACE: Duration = Duration::from_secs(3);
+
 /// How often a start waiting on a startup receipt asks whether the service is
 /// updating its database. That wait does not poll `/ready` otherwise. Each
 /// question is bounded by the probe timeout.
@@ -116,7 +127,7 @@ impl ReadyBudget {
         if self.migrating {
             BootstrapStatus::migrating(origin, attempt)
         } else {
-            BootstrapStatus::probing(origin, attempt)
+            BootstrapStatus::reconnecting_external(origin, attempt)
         }
     }
 
@@ -286,8 +297,15 @@ struct ExternalAdoption {
 }
 
 impl ExternalAdoption {
+    /// Re-canonicalizes both the previously adopted home and `current_home` so
+    /// a mid-session `~/.vibe_remote -> ~/.avibe` migration (leaving a
+    /// back-symlink) still compares equal, and any unknown or uncanonicalizable
+    /// path fails closed (`true`).
     fn forbids_launch_for(&self, current_home: Option<&Path>) -> bool {
-        match (self.home.as_deref(), current_home) {
+        match (
+            self.home.as_deref().and_then(crate::launcher::normalize_home_path),
+            current_home.and_then(crate::launcher::normalize_home_path),
+        ) {
             (Some(adopted), Some(current)) => adopted == current,
             _ => true,
         }
@@ -676,8 +694,15 @@ impl RuntimeHost {
         let external_fence = matches!(trigger, BootstrapTrigger::Recovery | BootstrapTrigger::Retry)
             .then_some(adopted_external)
             .flatten();
-        publish(sink, BootstrapStatus::preparing());
-        let (origin, resolved_launcher, resolved_home, observed_presence) = match self
+        publish(
+            sink,
+            if external_fence.is_some() {
+                BootstrapStatus::preparing_external_reconnect()
+            } else {
+                BootstrapStatus::preparing()
+            },
+        );
+        let (origin, resolved_launcher, resolved_home, forbid_launch_external_home, observed_presence) = match self
             .resolve_for_bootstrap(run, sink, trigger, external_fence.as_ref())
             .await
         {
@@ -686,8 +711,9 @@ impl RuntimeHost {
                 origin,
                 launcher,
                 home,
+                forbid_launch_external_home,
                 observed,
-            }) => (origin, launcher, home, observed),
+            }) => (origin, launcher, home, forbid_launch_external_home, observed),
             Err(error) => {
                 return publish(
                     sink,
@@ -698,9 +724,6 @@ impl RuntimeHost {
         let same_external_origin = external_fence
             .as_ref()
             .is_some_and(|external| external.origin == origin);
-        let forbid_launch_external_home = external_fence
-            .as_ref()
-            .is_some_and(|external| external.forbids_launch_for(resolved_home.as_deref()));
         let identified = resolved_launcher
             .as_ref()
             .is_some_and(|launcher| launcher.expected_runtime_id().is_some());
@@ -716,7 +739,14 @@ impl RuntimeHost {
                 .is_some_and(|launcher| launcher.wants_runtime_replaced());
 
         let mut attempt = 1;
-        publish(sink, BootstrapStatus::probing(&origin, attempt));
+        publish(
+            sink,
+            if same_external_origin || forbid_launch_external_home {
+                BootstrapStatus::reconnecting_external(&origin, attempt)
+            } else {
+                BootstrapStatus::probing(&origin, attempt)
+            },
+        );
 
         // This app's Runtime and any Runtime that is not a desktop predecessor
         // are adopted. A predecessor with another desktop identity, and this
@@ -754,6 +784,7 @@ impl RuntimeHost {
                         resolved_home.as_deref(),
                         attempt,
                         presence,
+                        trigger,
                         false,
                     )
                     .await;
@@ -798,6 +829,7 @@ impl RuntimeHost {
                         resolved_home.as_deref(),
                         attempt,
                         presence,
+                        trigger,
                         true,
                     )
                     .await;
@@ -971,6 +1003,7 @@ impl RuntimeHost {
         home: Option<&Path>,
         mut attempt: u32,
         initial_presence: Presence,
+        trigger: BootstrapTrigger,
         allow_adopt_mine: bool,
     ) -> BootstrapStatus {
         if !self.receipt_run_current(run) {
@@ -984,21 +1017,38 @@ impl RuntimeHost {
         }
 
         let expected = launcher.and_then(|launcher| launcher.expected_runtime_id());
+        let absent_grace = match trigger {
+            BootstrapTrigger::Retry => EXTERNAL_RETRY_ABSENT_GRACE,
+            _ => EXTERNAL_RECOVERY_ABSENT_GRACE,
+        };
+        let mut absent_since = (initial_presence == Presence::Absent).then(Instant::now);
         let mut budget = ReadyBudget::new(self.settings.ready_timeout);
         if budget.observe(initial_presence == Presence::Migrating) {
             publish(sink, budget.reconnecting(origin, attempt));
         }
 
-        while !budget.expired() {
-            let remaining = budget.next_check().saturating_duration_since(Instant::now());
+        let next_deadline = |budget: &ReadyBudget, absent_since: Option<Instant>| {
+            let budget_deadline = budget.next_check();
+            match absent_since {
+                Some(since) => budget_deadline.min(since + absent_grace),
+                None => budget_deadline,
+            }
+        };
+
+        loop {
+            let deadline = next_deadline(&budget, absent_since);
+            if budget.expired() || Instant::now() >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             sleep(self.settings.poll_interval.min(remaining)).await;
             if !self.receipt_run_current(run) {
                 return publish(sink, receipt_invalid(origin, attempt));
             }
-            if budget.expired() {
+            let deadline = next_deadline(&budget, absent_since);
+            if budget.expired() || Instant::now() >= deadline {
                 break;
             }
-            let deadline = budget.next_check();
             attempt += 1;
             let presence = match tokio::time::timeout_at(deadline, self.probe.presence(origin, expected)).await {
                 Ok(presence) if Instant::now() < deadline => presence,
@@ -1009,6 +1059,11 @@ impl RuntimeHost {
             }
             self.launched_runtime().observe(run, &presence, launcher);
             budget.observe(presence == Presence::Migrating);
+            if presence == Presence::Absent {
+                absent_since.get_or_insert_with(Instant::now);
+            } else {
+                absent_since = None;
+            }
             match presence {
                 Presence::Unmanaged => {
                     return self
@@ -1058,7 +1113,8 @@ impl RuntimeHost {
                 }
                 Presence::Absent | Presence::Unknown | Presence::Migrating => {}
             }
-            if !budget.expired() {
+            let next = next_deadline(&budget, absent_since);
+            if !budget.expired() && Instant::now() < next {
                 publish(sink, budget.reconnecting(origin, attempt));
             }
         }
@@ -1256,19 +1312,25 @@ impl RuntimeHost {
                     origin,
                     launcher: None,
                     home: None,
+                    forbid_launch_external_home: external_fence.is_some(),
                     observed: None,
                 })
                 .map_err(|_| LaunchError::InvalidOrigin);
         }
         let launcher = self.launcher.clone();
-        let (resolved, hint_origin, resolved_home) = tokio::task::spawn_blocking(move || {
-            let resolved = launcher.resolve()?;
-            let hint_origin = resolved.fast_origin_hint();
-            let home = resolved.runtime_home();
-            Ok::<_, LaunchError>((resolved, hint_origin, home))
-        })
-        .await
-        .map_err(|_| LaunchError::EndpointOutput)??;
+        let external_for_check = external_fence.cloned();
+        let (resolved, hint_origin, resolved_home, forbid_launch_external_home) =
+            tokio::task::spawn_blocking(move || {
+                let resolved = launcher.resolve()?;
+                let hint_origin = resolved.fast_origin_hint();
+                let home = resolved.runtime_home();
+                let forbid_launch_external_home = external_for_check
+                    .as_ref()
+                    .is_some_and(|external| external.forbids_launch_for(home.as_deref()));
+                Ok::<_, LaunchError>((resolved, hint_origin, home, forbid_launch_external_home))
+            })
+            .await
+            .map_err(|_| LaunchError::EndpointOutput)??;
 
         let mut hint_probe: Option<(LoopbackOrigin, Presence)> = None;
         if let Some(hint_origin) = hint_origin {
@@ -1276,8 +1338,6 @@ impl RuntimeHost {
             let identified = expected.is_some();
             let presence = self.probe.presence(&hint_origin, expected).await;
             let same_external_origin = external_fence.is_some_and(|external| external.origin == hint_origin);
-            let forbid_launch_external_home =
-                external_fence.is_some_and(|external| external.forbids_launch_for(resolved_home.as_deref()));
             let fast_adoptable = if same_external_origin {
                 presence == Presence::Unmanaged
             } else {
@@ -1298,7 +1358,14 @@ impl RuntimeHost {
                 }
                 self.launched_runtime().observe(run, &presence, Some(&resolved));
                 resolved.record_bootstrap_event("endpoint.fast_path.adopted");
-                publish(sink, BootstrapStatus::probing(&hint_origin, 1));
+                publish(
+                    sink,
+                    if external_fence.is_some() {
+                        BootstrapStatus::reconnecting_external(&hint_origin, 1)
+                    } else {
+                        BootstrapStatus::probing(&hint_origin, 1)
+                    },
+                );
                 let status = self
                     .adopt(
                         sink,
@@ -1326,6 +1393,7 @@ impl RuntimeHost {
             origin,
             launcher: Some(resolved),
             home: resolved_home,
+            forbid_launch_external_home,
             observed,
         })
     }
@@ -1588,6 +1656,7 @@ enum BootstrapResolution {
         origin: LoopbackOrigin,
         launcher: Option<Arc<dyn ResolvedRuntimeLauncher>>,
         home: Option<PathBuf>,
+        forbid_launch_external_home: bool,
         observed: Option<Presence>,
     },
 }

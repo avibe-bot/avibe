@@ -90,7 +90,7 @@ test('insufficient_disk_space projects rounded GB, nothing_changed clause, and m
 })
 
 test('external_service_unavailable renders the CLI-installed message in zh and en with Retry kept', async () => {
-  const [en, zh] = await Promise.all([loadCatalog('en'), loadCatalog('zh')])
+  const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
   const origin = 'http://127.0.0.1:5123'
   const status = {
     phase: 'failed' as const,
@@ -101,20 +101,22 @@ test('external_service_unavailable renders the CLI-installed message in zh and e
   }
 
   const zhView = projectBootstrapCard(status, zh)
-  assert.equal(
-    zhView.message,
-    '这台电脑上的 Avibe 是用命令行安装的，现在没有运行。在终端里运行 vibe start，这里会自动连上。',
-  )
+  assert.equal(zhView.message, locked.get('bootstrap.external_service_unavailable.zh'))
   assert.equal(zhView.showRetry, true)
   assert.equal(zhView.origin, origin)
   assert.equal(zhView.documentTitle, zh.notRunningTitle)
 
   const enView = projectBootstrapCard(status, en)
-  assert.equal(
-    enView.message,
-    'Avibe on this computer was installed from the command line and is not running. Run vibe start in a terminal; this window reconnects by itself.',
-  )
+  assert.equal(enView.message, locked.get('bootstrap.external_service_unavailable.en'))
   assert.equal(enView.showRetry, true)
   assert.equal(enView.origin, origin)
   assert.equal(enView.documentTitle, en.notRunningTitle)
+
+  const waiting = projectBootstrapCard(
+    { phase: 'probing', origin, attempt: 2, notice: { code: 'probing', external_reconnect: true }, retryable: false },
+    zh,
+    { slow: true },
+  )
+  assert.equal(waiting.showHint, false)
+  assert.equal(waiting.hint, null)
 })

@@ -87,6 +87,20 @@
       "key": "desktopBootstrap.notices.insufficient_disk_space.whyUnconfirmed",
       "expected": "这次更新需要先给数据库留出空间，现在不够。Avibe 没有启动。",
       "source": "desktop/scripts/bootstrap.test.ts::insufficient_disk_space"
+    },
+    {
+      "id": "bootstrap.external_service_unavailable.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.external_service_unavailable",
+      "expected": "这台电脑上的 Avibe 是用命令行安装的，现在没有运行。在终端里运行 vibe start，这里会自动连上。",
+      "source": "desktop/scripts/bootstrap.test.ts::external_service_unavailable"
+    },
+    {
+      "id": "bootstrap.external_service_unavailable.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.external_service_unavailable",
+      "expected": "Avibe on this computer was installed from the command line and is not running. Run vibe start in a terminal; this window reconnects by itself.",
+      "source": "desktop/scripts/bootstrap.test.ts::external_service_unavailable"
     }
   ]
 }
