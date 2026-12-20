@@ -187,6 +187,30 @@ describe('BoundReplyOperationTracker', () => {
       revision: REV,
       text: '写前五项',
     })).toBe('op-3');
+
+    // Files-only identity is keyed by empty text + ordered file tokens.
+    const fileOp1 = tracker.operationIdFor({
+      sessionId: 'ses_pm',
+      messageId: 'm2',
+      revision: REV,
+      text: '',
+      attachmentTokens: ['tok_1', 'tok_2'],
+    });
+    expect(fileOp1).toBe('op-4');
+    expect(tracker.operationIdFor({
+      sessionId: 'ses_pm',
+      messageId: 'm2',
+      revision: REV,
+      text: '',
+      attachmentTokens: ['tok_1', 'tok_2'],
+    })).toBe('op-4');
+    expect(tracker.operationIdFor({
+      sessionId: 'ses_pm',
+      messageId: 'm2',
+      revision: REV,
+      text: '',
+      attachmentTokens: ['tok_2', 'tok_1'],
+    })).toBe('op-5');
   });
 });
 
@@ -220,12 +244,31 @@ describe('buildBoundReplyPayload & classifyBoundReplyResponse', () => {
     expect(body.content).toBeUndefined();
   });
 
-  it('allows attachments alongside non-empty text and rejects empty text on bound sends', () => {
+  it('allows files-only or text-with-files bound sends and rejects empty text with no attachments', () => {
     expect(() => buildBoundReplyPayload({
       text: '   ',
       reply: armed,
       operationId: 'uuid-1',
     })).toThrow();
+
+    const filesOnly = buildBoundReplyPayload({
+      text: '',
+      reply: armed,
+      operationId: 'uuid-files-only',
+      content: { text: '', attachments: [{ token: 't1', name: '2.4-公告候选.md' }] },
+      metadata: { client_message_id: 'c1' },
+    });
+    expect(filesOnly).toEqual({
+      text: '',
+      in_reply_to: 'm2',
+      operation_id: 'uuid-files-only',
+      revision: REV,
+      content: { text: '', attachments: [{ token: 't1', name: '2.4-公告候选.md' }] },
+      metadata: {
+        client_message_id: 'c1',
+        input_surface: 'board',
+      },
+    });
 
     const withFiles = buildBoundReplyPayload({
       text: '写前四项',

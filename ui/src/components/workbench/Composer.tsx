@@ -1735,13 +1735,11 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ``value`` directly.
   const hasComposerText = useMentions ? hasText : trimmed.length > 0;
   const activeReplyTarget = disabled ? null : replyTarget;
-  // With the chip armed, files staged, and no words yet, Send stays disabled
-  // and one muted line sits after the chips until a character is typed or × clears it.
-  const replyNeedsWords = Boolean(activeReplyTarget) && mediaEnabled && attachments.length > 0 && !hasComposerText;
-  // Send on text OR (for ordinary messages) a ready attachment; a bound reply
-  // may carry files alongside words, but still requires non-empty text.
+  // Send on text OR a ready attachment (attachment-only runs a turn so the agent
+  // reads the files); blocked while an upload is still in flight, and while
+  // recording so neither the Send button nor the Enter key can fire mid-record.
   const canSubmit =
-    (hasComposerText || (!activeReplyTarget && readyAttachments.length > 0))
+    (hasComposerText || readyAttachments.length > 0)
     && !uploading
     && !sendDisabled
     && !disabled
@@ -2897,11 +2895,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
               </Button>
             </div>
           ))}
-          {replyNeedsWords && (
-            <span data-reply-needs-words="" className="self-center text-xs text-muted">
-              {t('live.reply.needsWords')}
-            </span>
-          )}
         </div>
       )}
       <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">

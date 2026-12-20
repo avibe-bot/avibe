@@ -47,7 +47,7 @@ export interface UseArmedReplyResult {
    * Optimistically claim the armed reply for an outgoing composer send.
    * Returns a ticket (with fresh or retried `operationId`) if armed, or null if ordinary send.
    */
-  beginBoundSend: (text: string) => BoundSendTicket | null;
+  beginBoundSend: (text: string, attachmentTokens?: readonly string[]) => BoundSendTicket | null;
   /** Commit an accepted bound send (clears retry `operation_id`). */
   confirmBoundSend: () => void;
   /** Drop the armed reply permanently after `409 stale` or archive (clears retry `operation_id`). */
@@ -61,7 +61,11 @@ export interface UseArmedReplyResult {
    * Restore a bound reply recovered from an unacknowledged send after reload/teardown,
    * re-seeding its `operation_id` so retrying the recovered text reuses it.
    */
-  recoverBoundReply: (reply: ArmedReplyAsk & { operationId: string }, text: string) => void;
+  recoverBoundReply: (
+    reply: ArmedReplyAsk & { operationId: string },
+    text: string,
+    attachmentTokens?: readonly string[],
+  ) => void;
   /** Disarm immediately if this message was answered locally (e.g. a quick-reply button tap in chat). */
   markMessageAnswered: (messageId: string) => void;
 }
@@ -320,7 +324,10 @@ export function useArmedReply({
     });
   }, [armedKey, connectWorkbenchEvents, scheduleVerify, sessionId, verifyArmedAsk]);
 
-  const beginBoundSend = useCallback((text: string): BoundSendTicket | null => {
+  const beginBoundSend = useCallback((
+    text: string,
+    attachmentTokens?: readonly string[],
+  ): BoundSendTicket | null => {
     const current = armedReplyRef.current;
     const sid = sessionIdRef.current;
     if (!active || !sid || !current || current.sessionId !== sid) return null;
@@ -329,6 +336,7 @@ export function useArmedReply({
       messageId: current.messageId,
       revision: current.revision,
       text,
+      attachmentTokens,
     });
     const clearGeneration = sessionDraftReplyCache.clear(sid);
     setArmedReplyValue(null, null);
@@ -368,6 +376,7 @@ export function useArmedReply({
   const recoverBoundReply = useCallback((
     recovered: ArmedReplyAsk & { operationId: string },
     text: string,
+    attachmentTokens?: readonly string[],
   ) => {
     if (!active || sessionIdRef.current !== recovered.sessionId) return;
     // Do not clobber a newer reply target the user already armed in this chat.
@@ -384,6 +393,7 @@ export function useArmedReply({
       messageId: reply.messageId,
       revision: reply.revision,
       text,
+      attachmentTokens,
       operationId: recovered.operationId,
     });
     setArmedReplyValue(reply, { kind: 'armed', subject: reply.subject });

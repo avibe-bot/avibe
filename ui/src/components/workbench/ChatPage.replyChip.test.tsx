@@ -669,4 +669,63 @@ describe('ChatPage reply chip integration', () => {
     await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
     expect(screen.queryByRole('alert')).toBeNull();
   });
+
+  it('sends a files-only bound reply with empty text and keys retry operation_id by ordered file tokens', async () => {
+    const sentBodies: Record<string, unknown>[] = [];
+    installDefaultApi((body) => {
+      sentBodies.push(body);
+      if (sentBodies.length === 1) return jsonRes({ error: 'busy' }, 503);
+      return jsonRes({
+        id: 'u_files_only',
+        text: body.text,
+        author: 'user',
+        type: 'user',
+        content: body.content ?? {},
+        metadata: body.metadata ?? {},
+        created_at: '2026-12-20T10:11:00Z',
+        updated_at: '2026-12-20T10:11:00Z',
+      }, 201);
+    });
+
+    renderChat({
+      pathname: `/chat/${SESSION}`,
+      search: '?msg=m2',
+      state: createBoardReplyLocationState(askRow),
+    });
+
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+
+    const fileA: ComposerAttachment = {
+      localId: 'loc_a',
+      token: 'tok_a',
+      name: 'a.pdf',
+      mime: 'application/pdf',
+      size: 1200,
+      kind: 'file',
+      url: '/api/media/tok_a',
+      status: 'ready',
+    };
+
+    // 1st attempt fails with 503 -> restores chip, preserves operation_id.
+    await act(async () => {
+      expect(await mocks.composer!.onSend('', [fileA])).toBe(false);
+    });
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+
+    // 2nd attempt retries exact same empty text + [tok_a] -> reuses exact same operation_id.
+    await act(async () => {
+      expect(await mocks.composer!.onSend('', [fileA])).not.toBe(false);
+    });
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[1]!.text).toBe('');
+    expect(sentBodies[1]!.in_reply_to).toBe('m2');
+    expect(sentBodies[1]!.operation_id).toBe(sentBodies[0]!.operation_id);
+    expect(sentBodies[1]!.revision).toBe(REV);
+    expect((sentBodies[1]!.metadata as Record<string, unknown>).input_surface).toBe('board');
+    expect((sentBodies[1]!.content as { text?: string; attachments?: unknown[] })).toEqual({
+      text: '',
+      attachments: [expect.objectContaining({ token: 'tok_a', name: 'a.pdf' })],
+    });
+    await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+  });
 });

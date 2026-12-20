@@ -393,11 +393,25 @@ export interface BoundReplyOperationKey {
   messageId: string;
   revision: string;
   text: string;
+  attachmentTokens?: readonly string[];
+}
+
+function sameTokenOrder(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  const a = left ?? [];
+  const b = right ?? [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /**
  * Generates a fresh `operation_id` per distinct send, reusing the same id ONLY when
- * retrying the exact same `(sessionId, messageId, revision, text)` after a retryable failure.
+ * retrying the exact same `(sessionId, messageId, revision, text, attachmentTokens)` after a retryable failure.
  */
 export class BoundReplyOperationTracker {
   private readonly createId: () => string;
@@ -414,17 +428,25 @@ export class BoundReplyOperationTracker {
       && this.current.messageId === key.messageId
       && this.current.revision === key.revision
       && this.current.text === key.text
+      && sameTokenOrder(this.current.attachmentTokens, key.attachmentTokens)
     ) {
       return this.current.operationId;
     }
     const operationId = this.createId();
-    this.current = { ...key, operationId };
+    this.current = {
+      ...key,
+      attachmentTokens: key.attachmentTokens ? [...key.attachmentTokens] : undefined,
+      operationId,
+    };
     return operationId;
   }
 
   /** Restore a persisted in-flight operation id so retrying an unacknowledged send reuses it. */
   seed(entry: BoundReplyOperationKey & { operationId: string }): void {
-    this.current = { ...entry };
+    this.current = {
+      ...entry,
+      attachmentTokens: entry.attachmentTokens ? [...entry.attachmentTokens] : undefined,
+    };
   }
 
   clear(): void {
@@ -443,8 +465,8 @@ export interface BoundReplyRequestBody {
 
 /**
  * Build the exact POST `/api/sessions/<id>/messages` body for a bound reply.
- * Enforces: non-empty text, never `metadata.quick_reply_for`, and
- * `metadata.input_surface = 'board'`. Bound text replies may carry attachments in `content`.
+ * Enforces: non-empty text OR at least one attachment in `content.attachments`,
+ * never `metadata.quick_reply_for`, and `metadata.input_surface = 'board'`.
  */
 export function buildBoundReplyPayload(params: {
   text: string;
@@ -454,8 +476,9 @@ export function buildBoundReplyPayload(params: {
   metadata?: Record<string, unknown>;
 }): BoundReplyRequestBody {
   const { text, reply, operationId, content, metadata } = params;
-  if (!text.trim()) {
-    throw new Error('Bound reply requires non-empty text');
+  const hasAttachments = Array.isArray(content?.attachments) && content.attachments.length > 0;
+  if (!text.trim() && !hasAttachments) {
+    throw new Error('Bound reply requires non-empty text or at least one attachment');
   }
 
   const sanitizedMetadata: Record<string, unknown> = {};

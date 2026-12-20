@@ -2138,7 +2138,11 @@ export const ChatPage: React.FC = () => {
             return false;
           }
           if (stored.boundReply) {
-            recoverBoundReply(stored.boundReply, stored.text);
+            recoverBoundReply(
+              stored.boundReply,
+              stored.text,
+              stored.attachments.map((a) => a.token),
+            );
           }
           current.sends.set(stored.clientId, stored);
           return true;
@@ -2899,15 +2903,17 @@ export const ChatPage: React.FC = () => {
         && !metadata?.quick_reply_for
         && Boolean(armedReplyRef.current)
         && armedReplyRef.current?.sessionId === sessionId;
-      // Bound text replies require non-empty text (and may carry attachments alongside words).
-      if (wantsBoundReply && !text.trim()) {
+      // Bound replies require either non-empty text or at least one ready file.
+      if (wantsBoundReply && !text.trim() && ready.length === 0) {
         return false;
       }
       // Retire any pending Find or unread navigation at the shared send
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
       cancelPendingUnreadJump();
-      const boundTicket = wantsBoundReply ? beginBoundSend(text) : null;
+      const boundTicket = wantsBoundReply
+        ? beginBoundSend(text, ready.map((a) => a.token))
+        : null;
       const refs = references ?? [];
       const content =
         ready.length > 0 || refs.length > 0
