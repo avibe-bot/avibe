@@ -61,9 +61,11 @@ def _token(value: Any) -> str:
 
 
 #: How an input no person typed begins (``AgentInputMetadata.render``).
-def format_harness_time(current: datetime) -> str:
+def format_harness_time(current: datetime, *, compact: bool = False) -> str:
     if current.tzinfo is None:
         current = current.astimezone()
+    if compact:
+        return current.strftime('%m-%d %H:%M')
     offset = current.strftime("%z")
     if len(offset) == 5:
         offset = f"{offset[:3]}:{offset[3:]}"
@@ -78,7 +80,8 @@ ANSWER_INPUT_LINE = '[Answers: your message of {time}{separator} "{quote}"]'
 
 def answer_reference(created_at: str, text: str, *, subject: str | None = None) -> dict[str, str]:
     """Freeze exactly one reference at admission, before later edits or closure."""
-    stamp = datetime.fromisoformat(created_at.replace('Z', '+00:00')).astimezone().strftime('%m-%d %H:%M')
+    sent = datetime.fromisoformat(created_at.replace('Z', '+00:00'))
+    stamp = format_harness_time(sent.astimezone(), compact=True)
     key = 'subject' if subject is not None else 'first_line'
     candidates = (subject,) if subject is not None else text.splitlines()
     quote = ''

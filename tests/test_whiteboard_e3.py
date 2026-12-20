@@ -40,6 +40,38 @@ def test_digest_question_hands_in_bounded_open_envelopes():
     assert '"Choose the release path" (reply, blocked, 2h)' in text
 
 
+def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):
+    """A UTC year boundary catches a roster or answer using the storage date instead of the local date."""
+    import time
+
+    import pytest
+
+    from core.agent_input import AgentInputMetadata, answer_reference
+    from core.services import who
+
+    if not hasattr(time, 'tzset'):
+        pytest.skip('requires process timezone support')
+    instant = datetime(2026, 12, 31, 19, 23, 45, tzinfo=timezone.utc)
+    created_at = '2026-12-31T19:23:45Z'
+    try:
+        with monkeypatch.context() as tz:
+            tz.setenv('TZ', 'UTC-05:45')
+            time.tzset()
+            answer = answer_reference(created_at, 'body', subject='topic')
+            metadata = AgentInputMetadata(answer=answer)
+            header, reference, _ = metadata.render('ok', None, now=instant.astimezone()).splitlines()
+            row = who._open_envelope({
+                'message_id': 'm1', 'created_at': created_at, 'subject': 'topic',
+                'expects': 'reply', 'when': 'today',
+            }, instant + timedelta(days=2))
+    finally:
+        time.tzset()
+    assert header == '[Now: 2027-01-01 01:08:45 UTC+05:45]'
+    assert row['sent_time'] == answer['time'] == '01-01 01:08'
+    assert row['sent_time'] in reference
+    assert row['age_seconds'] == 2 * 86400
+
+
 def test_enabled_at_is_written_once_and_keeps_unknown_sections(tmp_path):
     engine = create_engine("sqlite:///" + str(tmp_path / "state.sqlite"))
     metadata.create_all(engine)

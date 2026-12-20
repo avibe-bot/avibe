@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sqlalchemy.engine import Connection
 
+from core.agent_input import format_harness_time
 from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
@@ -70,18 +71,16 @@ def _single(text: str) -> str:
     return " ".join(cleaned.split())
 
 
-def _envelope_age(now, created_at):
-    try:
-        seconds = max(0, int((now - _instant(created_at)).total_seconds()))
-    except (TypeError, AttributeError):
-        seconds = 0
-    if seconds < 60:
-        return f"{seconds}s"
-    if seconds < 3600:
-        return f"{seconds // 60}m"
-    if seconds < 48 * 3600:
-        return f"{seconds // 3600}h"
-    return f"{seconds // 86400}d"
+def _open_envelope(item: dict, now: datetime) -> dict:
+    sent = _instant(item.get('created_at'))
+    return {
+        'message_id': item['message_id'],
+        'subject': item['subject'],
+        'expects': item['expects'],
+        'when': item['when'],
+        'sent_time': format_harness_time(sent.astimezone(), compact=True) if sent else None,
+        'age_seconds': max(0, int((now - sent).total_seconds())) if sent else 0,
+    }
 
 
 def _envelope_subject(value, limit=60):
@@ -1164,16 +1163,7 @@ class Roster:
             backend=row["backend"],
             digest=digest,
             **({
-                "open_envelopes": [
-                    {
-                        "message_id": item["message_id"],
-                        "subject": item["subject"],
-                        "expects": item["expects"],
-                        "when": item["when"],
-                        "age_seconds": _seconds(self.now, item.get("created_at")),
-                    }
-                    for item in pending.envelopes
-                ]
+                "open_envelopes": [_open_envelope(item, self.now) for item in pending.envelopes]
             } if whiteboard and pending.envelopes else {}),
         )
 
