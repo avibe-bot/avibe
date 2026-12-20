@@ -74,7 +74,7 @@ Product builds ship the shell and its embedded Runtime together. An adopted
 Runtime can differ from the shell:
 
 - Newer Runtime, older shell: the Runtime accepts the previous 28-tool
-  snapshot. Computer Use stays available; `activate` reports `unknown_tool`.
+  snapshot. Computer Use stays available; `activate` reports `desktop_older_than_service`.
 - Older Runtime, newer shell: the released Runtime pins only its own digest
   and reports `snapshot_invalid` until it is updated or restarted from the
   newer bundle. This matches every earlier snapshot change.

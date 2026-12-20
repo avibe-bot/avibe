@@ -90,7 +90,7 @@ def test_desktop_setting_availability_blocks_missing_macos_permission(
             COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256,
             {"supported": True, "available": True, "reason": None},
         ),
-        (None, {"supported": True, "available": True, "reason": None}),
+        (None, {"supported": True, "available": False, "reason": "desktop_profile_unavailable"}),
     ],
 )
 def test_desktop_setting_availability_rejects_an_older_ready_snapshot(

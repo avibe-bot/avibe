@@ -343,6 +343,7 @@ An error can follow earlier navigation or a command attempt. If cancelled or
 timed out, stop: native work may continue, and cancellation does not prove
 that input or restoration has finished.
 
-Windows and older Mac drivers do not expose this command. On `unknown_tool`,
-ask for manual selection; do not probe another input route. This command adds
+Windows and older Mac drivers do not expose this command. On `unknown_tool` or
+`desktop_older_than_service` for `invoke_menu`, ask for manual selection; do
+not probe another input route. This command adds
 no restriction to existing keyboard or ordinary control operations.

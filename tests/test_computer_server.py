@@ -822,7 +822,7 @@ async def test_old_desktop_reports_when_service_owns_a_missing_tool(tmp_path: Pa
     current_dir.mkdir()
     current_path, current_state = _state(
         current_dir,
-        snapshot_source=Path("desktop/cua-driver/tools-v0.31.0.json"),
+        snapshot_source=Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json"),
     )
     current = ComputerUseServer(
         state_path=current_path,

@@ -298,7 +298,7 @@ async def _desktop_control_setting_availability() -> dict[str, Any]:
             "available": False,
             "reason": reason,
         }
-    if status.state is not None and (
+    if status.state is None or (
         status.state.tool_snapshot.sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256
     ):
         return {
