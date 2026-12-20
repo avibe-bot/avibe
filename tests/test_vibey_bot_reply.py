@@ -24,7 +24,7 @@ from modules.agents.vibey.reply import ReplyTool
 from modules.im import MessageContext
 from modules.im.base import RoomNotBound, SendRejected
 from storage import message_deliveries
-from storage.models import agent_events, agents, scope_settings
+from storage.models import agent_events, agents, scope_settings, session_envelopes
 from storage.settings_service import upsert_scope
 from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _tool_turn, _turn, continuation_policy, engine, published, session  # noqa: F401
@@ -149,6 +149,46 @@ async def send(bot, engine, tmp_path, published):
     invoke.harness = h
     return invoke, client, h.controller
 
+
+async def test_reply_tool_mirrors_valid_envelope_and_strips_it_before_native_send(send, engine, bot):
+    invoke, client, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+    receipt = await invoke(room, "Please answer.\n<envelope subject=\"Need a decision\" expects=\"reply\" when=\"today\"/>")
+    assert receipt["ok"]
+    assert client.send_message.await_args.args[1] == "Please answer."
+    with engine.connect() as conn:
+        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
+    assert row["subject"] == "Need a decision" and row["expects"] == "reply" and row["when_"] == "today"
+
+
+async def test_reply_tool_accepts_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
+    invoke, client, _ = send
+    harness = invoke.harness
+    room = "discord::channel::C"
+    bind(engine, room)
+    await invoke(room, "Initial question.\n<envelope subject=\"Need a decision\"/>")
+    sent_before = client.send_message.await_count
+
+    async def invoke_new(body, call_id):
+        block = ToolCallBlock(call_id, "reply", {"room": room, "text": body})
+        entry = await harness.agent.store.append_response(bot[0].session_id, assistant("", calls=(block,)), final=False)
+        instance = CallInstance(bot[0].session_id, entry.row_id, entry.context_seq, call_id)
+        ctx = ToolContext(bot[0].session_id, call_id, instance, str(harness.tmp_path), {}, CancelToken())
+        return await ReplyTool(harness.controller, engine, bot[0].session_id, lambda: True).execute(
+            {"room": room, "text": body}, ctx
+        )
+
+    closed = await invoke_new('<envelope closes="Need a decision"/>', "close")
+    assert json.loads(closed.content[0].text)["ok"]
+    assert client.send_message.await_count == sent_before
+    malformed = await invoke_new('Visible <envelope subject="broken"', "malformed")
+    malformed_receipt = json.loads(malformed.content[0].text)
+    assert malformed_receipt["ok"]
+    assert client.send_message.await_args.args[1] == 'Visible <envelope subject="broken"'
+    with engine.connect() as conn:
+        row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
+    assert row["closed_at"] and row["closed_by"] == "author"
 
 async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
     invoke, client, _ = send
