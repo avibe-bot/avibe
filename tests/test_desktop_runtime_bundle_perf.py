@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -203,7 +204,39 @@ def test_main_overlaps_node_and_voice_codec_with_python_build_and_stages_before_
     } <= names
 
 
-def test_main_windows_overlaps_node_and_skips_voice_codec(monkeypatch, tmp_path):
+def _published_wheel(monkeypatch, tmp_path, manifest, *, version="3.2.13", include_ui=True):
+    wheel = tmp_path / "avibe_os-3.2.13-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("avibe_os-3.2.13.dist-info/METADATA", f"Name: avibe-os\nVersion: {version}\n")
+        archive.writestr("vibe/show_runtime_manifest.json", manifest.read_bytes())
+        if include_ui:
+            archive.writestr("vibe/ui/dist/index.html", "Workbench")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    monkeypatch.setenv("AVIBE_DESKTOP_WHEEL", str(wheel))
+    monkeypatch.setenv("AVIBE_DESKTOP_WHEEL_SHA256", digest)
+    monkeypatch.setenv("SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS", "3.2.13")
+    return wheel, digest
+
+
+@pytest.mark.parametrize("fault,error", [("missing", "Incomplete"), ("digest", "SHA-256"), ("version", "version"),
+                                          ("show", "Show Runtime"), ("ui", "Workbench")])
+def test_published_wheel_rejected_before_install(monkeypatch, tmp_path, fault, error):
+    manifest = tmp_path / "show.json"
+    manifest.write_bytes(b"verified")
+    wheel, _ = _published_wheel(monkeypatch, tmp_path, manifest, version="3.2.12" if fault == "version" else "3.2.13",
+                                include_ui=fault != "ui")
+    if fault == "missing":
+        monkeypatch.delenv("AVIBE_DESKTOP_WHEEL_SHA256")
+    elif fault == "digest":
+        wheel.write_bytes(b"changed")
+    elif fault == "show":
+        manifest.write_bytes(b"another release")
+    with pytest.raises(SystemExit, match=error):
+        builder.runtime_wheel(tmp_path, tmp_path / "python", manifest)
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_main_windows_overlaps_node_and_skips_voice_codec(monkeypatch, tmp_path, published):
     """Windows targets overlap Node preparation with Python assembly and never start libopus."""
     output_dir, manifest = _setup_main_harness(
         monkeypatch, tmp_path, target="x86_64-pc-windows-msvc"
@@ -255,7 +288,19 @@ def test_main_windows_overlaps_node_and_skips_voice_codec(monkeypatch, tmp_path)
     monkeypatch.setattr(builder, "verify_fetch_dependencies", lambda *a, **k: None)
     monkeypatch.setattr(builder, "verify_payload", lambda *a, **k: None)
 
+    if published:
+        wheel, digest = _published_wheel(monkeypatch, tmp_path, manifest)
+
+        def install(python, selected, *args):
+            assert selected == wheel
+            overlap_barrier.wait()
+            return "3.2.13"
+
+        monkeypatch.setattr(builder, "install_python_environment", install)
     assert builder.main() == 0
+    if published:
+        record = json.loads((output_dir / "runtime-manifest.json").read_bytes())
+        assert record["avibe_wheel"] == {"name": wheel.name, "sha256": digest}
     assert codec_called is False
     with zipfile.ZipFile(output_dir / "runtime.zip") as zf:
         names = set(zf.namelist())

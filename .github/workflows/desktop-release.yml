@@ -25,6 +25,7 @@ jobs:
       ios_gate_proof_sha: ${{ steps.verify.outputs.ios_gate_proof_sha }}
       run_id: ${{ steps.verify.outputs.run_id }}
       inner_signing: ${{ steps.policy.outputs.inner_signing }}
+      wheel_sha256: ${{ steps.wheel.outputs.sha256 }}
     permissions:
       actions: read
       # An RC is proven from its pull request's check runs.
@@ -75,6 +76,14 @@ jobs:
           EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_SHA: ${{ steps.verify.outputs.source_sha }}
         run: test "$EXPECTED_SOURCE_SHA" = "$SOURCE_SHA"
+      - name: Pin the published Stage 1 wheel from this workflow revision
+        id: wheel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          digest=$(python scripts/desktop_release.py wheel-sha256 --tag "$RELEASE_TAG")
+          echo "sha256=$digest" >> "$GITHUB_OUTPUT"
 
   resolve-desktop-release:
     needs: release-backstop
@@ -130,6 +139,16 @@ jobs:
         env:
           SUPPORTED: ${{ steps.resolve.outputs.inner_signing }}
         run: test "$SUPPORTED" = true
+
+      - name: Require tag tooling and dispatch to agree on the wheel source
+        if: steps.resolve.outputs.enabled == 'true'
+        env:
+          WHEEL_SHA256: ${{ needs.release-backstop.outputs.wheel_sha256 }}
+          PUBLISHED: ${{ steps.resolve.outputs.published_wheel }}
+        run: |
+          if [[ -n "$WHEEL_SHA256" || -n "$PUBLISHED" ]]; then
+            [[ "$PUBLISHED" == true && "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          fi
 
       - name: Partition resolved targets by platform
         id: partition
@@ -192,6 +211,7 @@ jobs:
       source_sha: ${{ needs.resolve-desktop-release.outputs.source_sha }}
       version: ${{ needs.resolve-desktop-release.outputs.version }}
       release_tag: ${{ needs.resolve-desktop-release.outputs.tag }}
+      wheel_sha256: ${{ needs.release-backstop.outputs.wheel_sha256 }}
       targets: ${{ needs.resolve-desktop-release.outputs.macos_targets }}
       inner_signing: false
       updater_enabled: ${{ needs.resolve-desktop-release.outputs.updater_enabled == 'true' }}
@@ -209,6 +229,7 @@ jobs:
       source_sha: ${{ needs.resolve-desktop-release.outputs.source_sha }}
       version: ${{ needs.resolve-desktop-release.outputs.version }}
       release_tag: ${{ needs.resolve-desktop-release.outputs.tag }}
+      wheel_sha256: ${{ needs.release-backstop.outputs.wheel_sha256 }}
       targets: ${{ needs.resolve-desktop-release.outputs.windows_targets }}
       inner_signing: ${{ needs.resolve-desktop-release.outputs.inner_signing == 'true' }}
       updater_enabled: ${{ needs.resolve-desktop-release.outputs.updater_enabled == 'true' }}

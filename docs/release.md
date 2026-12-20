@@ -488,7 +488,15 @@ The official workflows stage notes and release assets in one immutable tag/relea
 GitHub-only pre-releases. For official tags `Publish to PyPI` verifies exact-source
 notes before uploading assets and again before finalizing the same release.
 Each publisher dispatches `Desktop Release (Stage 2)` only
-after publishing the core assets. Desktop takes the digest-verified Show Runtime
+after publishing the core assets. Starting at `gh-v3.2.15rc6` and `v3.2.15`,
+Stage 2 pins the tag's published `avibe_os` wheel by its GitHub asset SHA-256.
+Each target verifies those bytes, package version, bundled Workbench and matching
+Show Runtime manifest before installation. Publication checks every Runtime
+manifest against the live wheel again. Missing or mismatched proof stops the
+release; there is no local rebuild fallback. Only bootstrap/account assets are
+built separately for the shell. Earlier tags replay with their original builder
+and a local Workbench build. Untagged builds still build their own wheel.
+Desktop takes the digest-verified Show Runtime
 manifest from that same tag and checks its bytes inside the final `runtime.zip`;
 a missing or different manifest fails packaging rather than falling back to an
 older release. Untagged builds use the ordinary local wheel's latest stable
@@ -539,8 +547,8 @@ producer workflow/run, resolved `package-lock.json` digest, Node/npm toolchain,
 platform, external Runtime ref, exported router digest, and archive digest. A
 missing or mismatched identity falls back to a native rebuild and publishes a
 new canonical set. This applies only to the unsigned Show Runtime archives and
-router; release-versioned wheels, desktop-private wheels, and signed assets are
-never reused.
+router; release-versioned wheels, private Desktop Runtimes, and signed assets are
+never reused across tags.
 
 For GitHub-only RCs, canonical discovery inspects the newest successful runs
 first and stops at the newest complete set. Only same-repository `push` and
