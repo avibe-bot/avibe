@@ -9,13 +9,18 @@ name: Desktop first-open attach
 # that fetches `/` (runtime.start.navigation target) and read-only probes.
 #
 # Isolation boundary: runs on an ephemeral GitHub-hosted macos-26 VM with no
-# secrets and contents: read. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
+# secrets and contents: read. Read-only GITHUB_TOKEN is popped from os.environ
+# at script start and sent only to api.github.com metadata reads via an
+# unredirected header; no subprocesses (curl, codesign, ditto, install.sh,
+# vibe, Avibe.app) inherit it. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
 # under $RUNNER_TEMP; the runner's ephemeral login keychain and gui/<uid>
 # launchd domain are not separately sandboxed. The real runner user's
-# ~/Library/LaunchAgents directory and all gui/<uid> launchctl service labels
-# (excluding only transient application.bot.avibe.desktop.<id> registrations)
-# are captured before install.sh/vibe start and asserted unchanged after attach
-# and stop, alongside the isolated $HOME/Library/LaunchAgents directory.
+# ~/Library/LaunchAgents directory (recording exact GitHub Actions runner-image
+# agent `hca.plist` changes as `runner_ambient`, while keeping every other plist
+# strict) and all gui/<uid> launchctl service labels (excluding only transient
+# application.bot.avibe.desktop.<id> registrations) are captured before
+# install.sh/vibe start and asserted unchanged after attach and stop, alongside
+# the isolated $HOME/Library/LaunchAgents directory.
 on:
   workflow_dispatch:
     inputs:
@@ -24,12 +29,12 @@ on:
         required: true
         type: string
       mode:
-        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, or all)
+        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, all, case_a, case_b, case_c, case_e, cases_a_e, or cases_a_e_with_d)
         required: false
         default: auto
         type: string
       upgrade_release_tag:
-        description: Target release tag for Case D upgrade variant (e.g. gh-v3.2.15rc5)
+        description: Second release tag for Case D upgrade or Case C version skew (e.g. gh-v3.2.15rc5)
         required: false
         default: ''
         type: string
@@ -55,7 +60,7 @@ jobs:
   attach:
     if: github.repository == 'avibe-bot/avibe'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

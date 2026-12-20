@@ -53,15 +53,34 @@ class ProcessSample:
     args_summary: str
 
 
+VALID_MODES = frozenset(
+    {
+        "first_open",
+        "case_d",
+        "case_d_retry",
+        "all",
+        "case_a",
+        "case_b",
+        "case_c",
+        "case_e",
+        "cases_a_e",
+        "cases_a_e_with_d",
+    }
+)
+SECOND_TAG_REQUIRED_MODES = frozenset(
+    {"case_d", "case_d_retry", "all", "case_c", "cases_a_e", "cases_a_e_with_d"}
+)
+
+
 def resolve_mode(raw_mode: str, upgrade_tag: str) -> str:
     """Resolve workflow_dispatch `mode` fail-closed against `upgrade_release_tag`."""
     value = (raw_mode or "").strip().lower()
     has_upgrade = bool((upgrade_tag or "").strip())
     if not value or value == "auto":
         return "case_d" if has_upgrade else "first_open"
-    if value not in {"first_open", "case_d", "case_d_retry", "all"}:
+    if value not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {value!r}")
-    if value in {"case_d", "case_d_retry", "all"} and not has_upgrade:
+    if value in SECOND_TAG_REQUIRED_MODES and not has_upgrade:
         raise ValueError(f"mode={value} requires upgrade_release_tag")
     return value
 
@@ -217,16 +236,24 @@ def scan_home_processes(
     avibe_home: Path,
     *,
     uv_python: Path | None = None,
+    strict: bool = False,
 ) -> list[ProcessSample]:
-    result = subprocess.run(
-        ["/bin/ps", "-axo", "pid=,ppid=,command="],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        timeout=10,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,command="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise base.AttachAssertionError("process_scan_unavailable") from exc
+        return []
     ps_output = result.stdout.decode("utf-8", errors="replace")
+    if strict and (result.returncode != 0 or not ps_output.strip()):
+        raise base.AttachAssertionError("process_scan_unavailable")
     samples = parse_home_processes(ps_output, home, avibe_home, uv_python=uv_python)
     seen_pids = {s.pid for s in samples}
     # Fallback for UI/service processes whose argv[0] resolves outside install-generations

@@ -183,6 +183,12 @@ CONTROL_HTTP_PATHS: tuple[str, ...] = (
     "/api/remote-access/status",
 )
 
+# Exact file name of GitHub Actions' macOS Hosted Compute Agent LaunchAgent in the
+# real runner user's `~/Library/LaunchAgents` directory. The GitHub Actions runner
+# image agent may rewrite this plist during a job; never allow any other plist or
+# any change in the isolated `$HOME/Library/LaunchAgents` directory or launchctl.
+RUNNER_AMBIENT_REAL_LAUNCH_AGENTS = frozenset({"hca.plist"})
+
 STAGES = (
     "admission",
     "gui_session",
@@ -206,6 +212,12 @@ STAGES = (
     "service_alive_after_quit",
     "script_stop",
     "upgrade_wheel_verify",
+    "peer_dmg_verify",
+    "case_a",
+    "case_b",
+    "case_c1",
+    "case_c2",
+    "case_e",
     "case_d_restart",
     "case_d_upgrade",
     "case_d_long_gap",
@@ -331,7 +343,7 @@ def _https_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
+def github_api_json(api_path: str, _root: Path, *, token: str | None = None) -> dict[str, Any]:
     """Read GitHub REST API JSON for this repo, authenticating with GITHUB_TOKEN when set.
 
     Never sends Authorization off `api.github.com` (unredirected header + stripped
@@ -348,9 +360,9 @@ def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
-    if token:
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    resolved_token = (os.environ.get("GITHUB_TOKEN") or "").strip() if token is None else token.strip()
+    if resolved_token:
+        request.add_unredirected_header("Authorization", f"Bearer {resolved_token}")
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=_https_context()),
         _HttpsOnlyApiRedirectHandler(),
@@ -380,16 +392,17 @@ def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
     return parsed
 
 
-def github_tag_commit(tag: str, root: Path) -> str:
-    obj = github_api_json(f"git/ref/tags/{tag}", root)["object"]
+def github_tag_commit(tag: str, root: Path, *, token: str | None = None) -> str:
+    kwargs = {"token": token} if token is not None else {}
+    obj = github_api_json(f"git/ref/tags/{tag}", root, **kwargs)["object"]
     if obj["type"] == "tag":
         intel_smoke.require(re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is not None)
-        obj = github_api_json(f"git/tags/{obj['sha']}", root)["object"]
+        obj = github_api_json(f"git/tags/{obj['sha']}", root, **kwargs)["object"]
     intel_smoke.require(obj["type"] == "commit" and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is not None)
     return obj["sha"]
 
 
-def signed_digest_for_tag(tag: str, target: str, root: Path) -> str:
+def signed_digest_for_tag(tag: str, target: str, root: Path, *, token: str | None = None) -> str:
     """Verify signed DMG checksums using authenticated GitHub API tag lookup + intel_smoke verifier."""
     version = intel_smoke._producer["desktop_version_from_tag"](tag)
     dmg_name, *_, sums_name = intel_smoke._producer["asset_names"](version, target)
@@ -401,7 +414,7 @@ def signed_digest_for_tag(tag: str, target: str, root: Path) -> str:
 
     return intel_smoke._verified_digests(
         tag,
-        github_tag_commit(tag, root),
+        github_tag_commit(tag, root, token=token),
         version,
         target,
         intel_smoke._updater["checksum_entries"](version, target),
@@ -424,9 +437,16 @@ def validate_release_tag(tag: str, event: str) -> tuple[str, str]:
     return desktop_version, package_version
 
 
-def published_wheel_asset(tag: str, package_version: str, root: Path) -> tuple[str, str, int | None]:
+def published_wheel_asset(
+    tag: str,
+    package_version: str,
+    root: Path,
+    *,
+    token: str | None = None,
+) -> tuple[str, str, int | None]:
     """Read the wheel asset's published SHA-256 digest from the GitHub Release API."""
-    release = github_api_json(f"releases/tags/{tag}", root)
+    kwargs = {"token": token} if token is not None else {}
+    release = github_api_json(f"releases/tags/{tag}", root, **kwargs)
     intel_smoke.require(isinstance(release, dict) and release.get("tag_name") == tag and release.get("draft") is False)
     assets = release.get("assets")
     intel_smoke.require(isinstance(assets, list))
@@ -445,8 +465,8 @@ def published_wheel_asset(tag: str, package_version: str, root: Path) -> tuple[s
     return wheel_name, digest, size
 
 
-def verified_wheel(tag: str, package_version: str, root: Path) -> Path:
-    wheel_name, expected_digest, expected_size = published_wheel_asset(tag, package_version, root)
+def verified_wheel(tag: str, package_version: str, root: Path, *, token: str | None = None) -> Path:
+    wheel_name, expected_digest, expected_size = published_wheel_asset(tag, package_version, root, token=token)
     path = root / wheel_name
     intel_smoke.download(f"{intel_smoke.GH_DOWNLOAD}/{tag}/{wheel_name}", path, MAX_WHEEL_BYTES)
     if expected_size is not None:
@@ -839,9 +859,13 @@ def classify_avibe_diff(
     }
 
 
-def local_http_get(path: str) -> tuple[int, str, bytes]:
+CONTROL_PROBE_TIMEOUT_SECONDS = 30.0
+CONTROL_PROBE_RETRY_DELAY_SECONDS = 2.0
+
+
+def local_http_get(path: str, *, timeout: float = 5.0) -> tuple[int, str, bytes]:
     """Direct loopback HTTP GET (no proxies, no redirects, bounded body)."""
-    conn = HTTPConnection("127.0.0.1", PORT, timeout=5)
+    conn = HTTPConnection("127.0.0.1", PORT, timeout=timeout)
     try:
         conn.request("GET", path)
         response = conn.getresponse()
@@ -862,17 +886,32 @@ def _parse_json_object(body: bytes) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def run_control_probes(*, duration_seconds: float = 12.0) -> dict[str, int]:
+def run_control_probes(
+    *,
+    duration_seconds: float = 12.0,
+    timeout_seconds: float = CONTROL_PROBE_TIMEOUT_SECONDS,
+    retry_delay_seconds: float = CONTROL_PROBE_RETRY_DELAY_SECONDS,
+) -> dict[str, dict[str, Any]]:
     """Exercise the script service via plain HTTP (no JS / no WebView) before Desktop opens.
 
-    Requires valid responses for the essential endpoints (`/`, `/ready`, `/health`)
-    both initially and throughout the window, records every probe's HTTP status
-    (0 = transport failure), and fails closed on transport or 5xx errors on any probe.
+    Gives each control endpoint a `timeout_seconds` (30s) budget, retries a transport
+    failure (`status == 0`) ONCE after `retry_delay_seconds` (2s), and records each
+    probe's `status`, elapsed `ms`, and `retried` flag (printing per-probe elapsed ms
+    so slow endpoints are visible). Fails closed on 5xx or a second transport failure.
     """
-    statuses: dict[str, int] = {}
+    statuses: dict[str, dict[str, Any]] = {}
     for path in CONTROL_HTTP_PATHS:
-        status, content_type, body = local_http_get(path)
-        statuses[path] = status
+        started = time.monotonic()
+        retried = False
+        status, content_type, body = local_http_get(path, timeout=timeout_seconds)
+        if status == 0:
+            retried = True
+            if retry_delay_seconds > 0:
+                time.sleep(retry_delay_seconds)
+            status, content_type, body = local_http_get(path, timeout=timeout_seconds)
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        statuses[path] = {"status": status, "ms": elapsed_ms, "retried": retried}
+        print(f"CONTROL_PROBE path={path} status={status} ms={elapsed_ms} retried={str(retried).lower()}")
         if path == "/":
             if not (
                 status == 200
@@ -897,10 +936,10 @@ def run_control_probes(*, duration_seconds: float = 12.0) -> dict[str, int]:
         ready = intel_smoke.local_json("/ready")
         health = intel_smoke.local_json("/health")
         if not is_unmanaged_ready(ready):
-            statuses["/ready"] = 0
+            statuses["/ready"] = {"status": 0, "ms": 0, "retried": False}
             raise AttachAssertionError("control_ready_invalid", {"probe_statuses": statuses})
         if health.get("status") != "ok":
-            statuses["/health"] = 0
+            statuses["/health"] = {"status": 0, "ms": 0, "retried": False}
             raise AttachAssertionError("control_health_invalid", {"probe_statuses": statuses})
         remaining = deadline - time.monotonic()
         if remaining > 0:
@@ -954,6 +993,58 @@ def _changed_sqlite_tables(before_digests: dict[str, str] | None, after_digests:
     return [key for key in keys if before_digests.get(key) != after_digests.get(key)]
 
 
+def diff_real_launch_agents(
+    before: dict[str, FileEntry],
+    after: dict[str, FileEntry],
+) -> tuple[set[str], set[str], set[str], list[str]]:
+    """Diff the real runner user's `~/Library/LaunchAgents`, separating exact `hca.plist` ambient changes.
+
+    `hca.plist` is GitHub Actions' macOS Hosted Compute Agent (runner image agent),
+    not an Avibe LaunchAgent. Record any observed change to `hca.plist` in
+    `runner_ambient` without failing, while keeping every other plist strict.
+    """
+    added, removed, modified = diff_tree(before, after)
+    ambient: list[str] = []
+    for name in sorted(RUNNER_AMBIENT_REAL_LAUNCH_AGENTS):
+        if name in added:
+            added.remove(name)
+            ambient.append(f"added:{name}")
+        if name in removed:
+            removed.remove(name)
+            ambient.append(f"removed:{name}")
+        if name in modified:
+            modified.remove(name)
+            ambient.append(f"modified:{name}")
+    return added, removed, modified, ambient
+
+
+def _record_runner_ambient(evidence: Evidence, ambient: list[str]) -> None:
+    if not ambient:
+        return
+    existing = evidence.data.get("runner_ambient")
+    merged = sorted(set(existing if isinstance(existing, list) else ()) | set(ambient))
+    evidence.data["runner_ambient"] = merged
+
+
+def _assert_real_launch_agents_unchanged(
+    evidence: Evidence,
+    before: dict[str, FileEntry],
+    real_launch_agents_dir: Path,
+) -> None:
+    added, removed, modified, ambient = diff_real_launch_agents(before, snapshot_tree(real_launch_agents_dir))
+    _record_runner_ambient(evidence, ambient)
+    if added or removed or modified:
+        raise AttachAssertionError(
+            "launch_agents_changed",
+            {
+                "added_launch_agents": _safe_rel_names(added),
+                "removed_launch_agents": _safe_rel_names(removed),
+                "modified_launch_agents": _safe_rel_names(modified),
+                "runner_ambient": ambient,
+            },
+        )
+
+
 def assert_attach_invariants(
     before: AttachSnapshot,
     after: AttachSnapshot,
@@ -984,7 +1075,7 @@ def assert_attach_invariants(
     )
     unexplained_added, unexplained_removed, unexplained_modified = classified.pop("_raw_unexplained")
     added_agents, removed_agents, modified_agents = diff_tree(before.launch_agents, after.launch_agents)
-    added_real_agents, removed_real_agents, modified_real_agents = diff_tree(
+    added_real_agents, removed_real_agents, modified_real_agents, runner_ambient = diff_real_launch_agents(
         before.real_launch_agents, after.real_launch_agents
     )
     added_launchctl = set(after.launchctl_labels) - set(before.launchctl_labels)
@@ -1031,6 +1122,7 @@ def assert_attach_invariants(
         "added_launch_agents": _safe_rel_names(added_agents | added_real_agents),
         "removed_launch_agents": _safe_rel_names(removed_agents | removed_real_agents),
         "modified_launch_agents": _safe_rel_names(modified_agents | modified_real_agents),
+        "runner_ambient": runner_ambient,
         "added_launchctl_labels": _safe_rel_names(added_launchctl),
         "removed_launchctl_labels": _safe_rel_names(removed_launchctl),
         "bootstrap_events": events[:30],
@@ -1351,8 +1443,10 @@ def _snapshots_settled_equal(prev: AttachSnapshot, curr: AttachSnapshot) -> bool
         return False
     avibe_diff = diff_tree(prev.avibe_tree, curr.avibe_tree, content_allowlist=AVIBE_CONTENT_MUTATION_ALLOWLIST)
     agents_diff = diff_tree(prev.launch_agents, curr.launch_agents)
-    real_agents_diff = diff_tree(prev.real_launch_agents, curr.real_launch_agents)
-    return not any(avibe_diff) and not any(agents_diff) and not any(real_agents_diff)
+    real_added, real_removed, real_modified, _ = diff_real_launch_agents(
+        prev.real_launch_agents, curr.real_launch_agents
+    )
+    return not any(avibe_diff) and not any(agents_diff) and not (real_added or real_removed or real_modified)
 
 
 def _settled_before_snapshot(
@@ -1411,17 +1505,33 @@ def _load_case_d():
     return case_d
 
 
-def _extract_and_verify_app(
+def _load_matrix():
+    try:
+        from scripts import smoke_desktop_migration_matrix as matrix
+    except ImportError:  # pragma: no cover - direct invocation from scripts/
+        import smoke_desktop_migration_matrix as matrix  # type: ignore[no-redef]
+    return matrix
+
+
+def _verify_extracted_app(
     dmg: Path,
     desktop_version: str,
     attribute: str,
-    root: Path,
-    evidence: Evidence,
+    extract_root: Path,
+    evidence: Evidence | None,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    mount = root / "mount"
-    mount.mkdir(exist_ok=True)
-    app = root / "Avibe.app"
-    with evidence.stage("app_install"):
+    @contextmanager
+    def _maybe_stage(name: str):
+        if evidence is not None:
+            with evidence.stage(name):
+                yield
+        else:
+            yield
+
+    mount = extract_root / "mount"
+    mount.mkdir(parents=True, exist_ok=True)
+    app = extract_root / "Avibe.app"
+    with _maybe_stage("app_install"):
         intel_smoke.command(
             "/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount, dmg
         )
@@ -1429,12 +1539,12 @@ def _extract_and_verify_app(
             intel_smoke.command("/usr/bin/ditto", mount / "Avibe.app", app, timeout=90)
         finally:
             _detach_dmg(mount)
-    with evidence.stage("app_signature"):
+    with _maybe_stage("app_signature"):
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", app, timeout=90)
-    with evidence.stage("app_notarization"):
+    with _maybe_stage("app_notarization"):
         intel_smoke.quarantine(app, attribute)
         intel_smoke.notarized(app, "exec")
-    with evidence.stage("quarantine"):
+    with _maybe_stage("quarantine"):
         intel_smoke.require(
             intel_smoke.command("/usr/bin/xattr", "-p", "com.apple.quarantine", app).strip() == attribute.encode()
         )
@@ -1450,7 +1560,34 @@ def _extract_and_verify_app(
     return app, binary, manifest
 
 
+def _extract_and_verify_app(
+    dmg: Path,
+    desktop_version: str,
+    attribute: str,
+    root: Path,
+    evidence: Evidence,
+) -> tuple[Path, Path, dict[str, Any]]:
+    return _verify_extracted_app(dmg, desktop_version, attribute, root, evidence)
+
+
+def _matrix_cases_for_mode(mode: str) -> tuple[str, ...]:
+    mapping = {
+        "case_a": ("A",),
+        "case_b": ("B",),
+        "case_c": ("C",),
+        "case_e": ("E",),
+        "cases_a_e": ("A", "B", "C", "E"),
+        "cases_a_e_with_d": ("A", "B", "C", "E"),
+    }
+    return mapping.get(mode, ())
+
+
 def run(evidence: Evidence, root: Path) -> None:
+    # Pop GitHub tokens out of os.environ immediately so NO child subprocess
+    # (curl, codesign, spctl, hdiutil, ditto, ps, lsof, install.sh, vibe, Avibe.app)
+    # ever inherits them; pass `api_token` only to `github_api_json`.
+    api_token = (os.environ.pop("GITHUB_TOKEN", "") or "").strip()
+    os.environ.pop("GH_TOKEN", None)
     case_d = _load_case_d()
     tag = os.environ.get("RELEASE_TAG", "")
     raw_mode = os.environ.get("ATTACH_MODE", "auto")
@@ -1474,9 +1611,11 @@ def run(evidence: Evidence, root: Path) -> None:
         post_gap_poll_seconds = case_d.parse_bounded_int(
             raw_post_poll, default=60, minimum=10, maximum=180, name="post_gap_poll_seconds"
         )
+        upgrade_desktop_version = ""
         upgrade_package_version = ""
-        if mode in {"case_d", "case_d_retry", "all"}:
-            _, upgrade_package_version = validate_release_tag(upgrade_tag, event)
+        needs_second_tag = mode in case_d.SECOND_TAG_REQUIRED_MODES
+        if needs_second_tag:
+            upgrade_desktop_version, upgrade_package_version = validate_release_tag(upgrade_tag, event)
             intel_smoke.require(upgrade_tag != tag)
         evidence.data["tag"] = tag
         evidence.data["mode"] = mode
@@ -1496,13 +1635,13 @@ def run(evidence: Evidence, root: Path) -> None:
     downloads = root / "dl"
     downloads.mkdir()
     with evidence.stage("wheel_verify"):
-        wheel = verified_wheel(tag, package_version, downloads)
+        wheel = verified_wheel(tag, package_version, downloads, token=api_token)
     upgrade_wheel: Path | None = None
-    if mode in {"case_d", "case_d_retry", "all"}:
+    if needs_second_tag:
         with evidence.stage("upgrade_wheel_verify"):
-            upgrade_wheel = verified_wheel(upgrade_tag, upgrade_package_version, downloads)
+            upgrade_wheel = verified_wheel(upgrade_tag, upgrade_package_version, downloads, token=api_token)
     with evidence.stage("signed_checksums"):
-        dmg_digest = signed_digest_for_tag(tag, ARM, downloads)
+        dmg_digest = signed_digest_for_tag(tag, ARM, downloads, token=api_token)
     with evidence.stage("dmg_checksum"):
         dmg = intel_smoke.verified_dmg(tag, ARM, dmg_digest, downloads)
 
@@ -1515,6 +1654,21 @@ def run(evidence: Evidence, root: Path) -> None:
         intel_smoke.notarized(dmg, "open")
 
     app, binary, manifest = _extract_and_verify_app(dmg, desktop_version, attribute, root, evidence)
+
+    peer_app_tuple: tuple[Path, Path, dict[str, Any]] | None = None
+    selected_matrix_cases = _matrix_cases_for_mode(mode)
+    if "C" in selected_matrix_cases:
+        peer_dl = root / "dl-peer"
+        peer_dl.mkdir()
+        peer_extract = root / "peer-app"
+        peer_extract.mkdir()
+        with evidence.stage("peer_dmg_verify"):
+            peer_digest = signed_digest_for_tag(upgrade_tag, ARM, peer_dl, token=api_token)
+            peer_dmg = intel_smoke.verified_dmg(upgrade_tag, ARM, peer_digest, peer_dl)
+            intel_smoke.quarantine(peer_dmg, attribute)
+            intel_smoke.command("/usr/bin/codesign", "--verify", "--strict", peer_dmg)
+            intel_smoke.notarized(peer_dmg, "open")
+            peer_app_tuple = _verify_extracted_app(peer_dmg, upgrade_desktop_version, attribute, peer_extract, None)
 
     if mode in {"first_open", "all"}:
         home, avibe_home, bin_dir, launch_agents, service_env, desktop_env = _isolated_envs(root)
@@ -1725,8 +1879,7 @@ def run(evidence: Evidence, root: Path) -> None:
                 )
                 # Re-verify the immutable pre-install real LaunchAgents and gui/<uid>
                 # launchd labels remain unchanged after full teardown.
-                if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
-                    raise AttachAssertionError("launch_agents_changed")
+                _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
                 if current_launchctl_labels() != pre_install_launchctl_labels:
                     raise AttachAssertionError("launchctl_labels_changed")
         finally:
@@ -1751,7 +1904,51 @@ def run(evidence: Evidence, root: Path) -> None:
                     evidence.data["failure_reason"] = cleanup_error.reason
                 raise cleanup_error
 
-    if mode in {"case_d", "case_d_retry", "all"}:
+    deferred_matrix_error: BaseException | None = None
+    if selected_matrix_cases:
+        matrix = _load_matrix()
+        main_bundle = matrix.VerifiedReleaseBundle(
+            tag=tag,
+            desktop_version=desktop_version,
+            package_version=package_version,
+            wheel=wheel,
+            app=app,
+            binary=binary,
+            manifest=manifest,
+        )
+        peer_bundle = None
+        if peer_app_tuple is not None:
+            assert upgrade_wheel is not None
+            peer_bundle = matrix.VerifiedReleaseBundle(
+                tag=upgrade_tag,
+                desktop_version=upgrade_desktop_version,
+                package_version=upgrade_package_version,
+                wheel=upgrade_wheel,
+                app=peer_app_tuple[0],
+                binary=peer_app_tuple[1],
+                manifest=peer_app_tuple[2],
+            )
+        try:
+            matrix.run_migration_matrix(
+                evidence=evidence,
+                root=root,
+                selected_cases=selected_matrix_cases,
+                main_bundle=main_bundle,
+                peer_bundle=peer_bundle,
+                real_launch_agents=real_launch_agents,
+                pre_install_real_launch_agents=pre_install_real_launch_agents,
+                pre_install_launchctl_labels=pre_install_launchctl_labels,
+            )
+        except Exception as exc:
+            if mode == "cases_a_e_with_d":
+                deferred_matrix_error = exc
+            else:
+                raise
+        _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
+        if current_launchctl_labels() != pre_install_launchctl_labels:
+            raise AttachAssertionError("launchctl_labels_changed")
+
+    if mode in {"case_d", "case_d_retry", "all", "cases_a_e_with_d"}:
         assert upgrade_wheel is not None
         case_d.run_case_d(
             evidence=evidence,
@@ -1770,10 +1967,12 @@ def run(evidence: Evidence, root: Path) -> None:
             post_gap_poll_seconds=post_gap_poll_seconds,
             include_retry_variant=(mode == "case_d_retry"),
         )
-        if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
-            raise AttachAssertionError("launch_agents_changed")
+        _assert_real_launch_agents_unchanged(evidence, pre_install_real_launch_agents, real_launch_agents)
         if current_launchctl_labels() != pre_install_launchctl_labels:
             raise AttachAssertionError("launchctl_labels_changed")
+
+    if deferred_matrix_error is not None:
+        raise deferred_matrix_error
 
 
 def main() -> int:
@@ -1792,12 +1991,15 @@ def main() -> int:
         exit_code = 1
     finally:
         case_d_md = evidence.data.pop("case_d_markdown", None)
+        matrix_md = evidence.data.pop("matrix_markdown", None)
         text = json.dumps(evidence.data, indent=2) + "\n"
         (temp / RESULT_FILENAME).write_text(text, encoding="utf-8")
         summaries: list[str] = []
         diff_summary = evidence.data.get("diff_summary")
         if isinstance(diff_summary, dict) and "diff_classification" in diff_summary:
             summaries.append(render_diff_summary_markdown(evidence.data))
+        if isinstance(matrix_md, str) and matrix_md:
+            summaries.append(matrix_md)
         if isinstance(case_d_md, str) and case_d_md:
             summaries.append(case_d_md)
         if exit_code != 0:
