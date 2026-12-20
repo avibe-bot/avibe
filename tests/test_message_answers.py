@@ -131,7 +131,8 @@ def test_concurrent_answers_reserve_before_dispatch(answer_route, second):
         )
 
 
-def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(answer_route):
+@pytest.mark.parametrize('text', ['see attached', ''])
+def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(answer_route, text):
     """MESSAGE-DELIVERY-340: retries must not silently drop new files or dispatch twice."""
     from storage import session_digest
     from vibe.ui_server import app
@@ -149,12 +150,14 @@ def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(an
     assert r['post'](free=True, content=content).status_code == 400
     with r['engine'].begin() as conn:
         session_digest.update_settings(conn, {'enabled': True})
-    assert r['post'](content=content).status_code == 400
+    assert r['post'](text='', free=True).status_code == 400
+    assert r['post'](text='').status_code == 400
+    assert r['post'](text=text, content=content).status_code == 400
     assert r['post'](free=True, content={'attachments': [*files, {'token': 'missing'}]}).status_code == 400
-    assert r['post'](free=True, content=content).get_json()['answer']['outcome'] == 'accepted'
-    assert r['post'](free=True, content=content).get_json()['answer']['outcome'] == 'duplicate'
-    for changed in (files[:1], files[::-1], []):
-        conflict = r['post'](free=True, content={'attachments': changed})
+    assert r['post'](text=text, free=True, content=content).get_json()['answer']['outcome'] == 'accepted'
+    assert r['post'](text=text, free=True, content=content).get_json()['answer']['outcome'] == 'duplicate'
+    for changed in (files[:1], files[::-1], *([[]] if text else [])):
+        conflict = r['post'](text=text, free=True, content={'attachments': changed})
         assert conflict.status_code == 409 and conflict.get_json()['error']['code'] == 'operation_conflict'
     dispatch, = r['dispatches']
     assert [Path(file['path']).read_bytes() for file in dispatch['files']] == [b'one', b'two']

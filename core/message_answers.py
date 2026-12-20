@@ -59,6 +59,8 @@ def parse(payload: dict) -> Answer | None:
     rev = payload.get("revision")
     text = payload.get("text") or (payload.get("content") or {}).get("text")
     files = (payload.get('content') or {}).get('attachments') or []
+    if free and files and text is None and payload.get('text', '') == '':
+        text = ''
     legacy = operation is None and rev is None and bool(quick)
     if (
         bool(quick)
@@ -67,7 +69,7 @@ def parse(payload: dict) -> Answer | None:
         or not target.strip()
         or len(target) > 256
         or not isinstance(text, str)
-        or not text.strip()
+        or (not text.strip() and not (files and text == ''))
         or (not legacy and (not isinstance(operation, str) or not operation.strip() or len(operation) > 128))
         or (not legacy and (not isinstance(rev, str) or len(rev) != 64))
         or not isinstance(files, list) or (files and quick)
