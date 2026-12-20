@@ -295,6 +295,40 @@ const designFrames: FrameSpec[] = frames([
     click: ['[data-live-handle="closed"]'],
     render: phoneInbox,
   },
+  {
+    ...D,
+    name: 'desktop-closed',
+    title: '现场（实装）· 桌面 · 展开后再点底部「收起」收回摘要，无残余内联样式',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-handle="open"]'],
+    render: desktopInbox,
+  },
+  {
+    ...P,
+    name: 'phone-closed',
+    title: '现场（实装）· 手机 · 展开后再点底部「收起」收回摘要，恢复收件箱顶栏与底栏',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]', '[data-live-handle="open"]'],
+    render: phoneInbox,
+  },
+  {
+    ...D,
+    name: 'desktop-open-press',
+    title: '现场（实装）· 桌面 · 展开态下按住底部「收起」玻璃胶囊准备收回',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    press: '[data-live-handle="open"]',
+    render: desktopInbox,
+  },
+  {
+    ...P,
+    name: 'phone-open-press',
+    title: '现场（实装）· 手机 · 展开态下按住底部「收起」玻璃胶囊准备上推收回',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    press: '[data-live-handle="open"]',
+    render: phoneInbox,
+  },
 ]);
 
 export default designFrames;

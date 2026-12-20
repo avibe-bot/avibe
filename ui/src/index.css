@@ -259,6 +259,143 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   }
 }
 
+/* 现场 arrival cue (docs/plans/2026-12-20-live-board.md §3.1):
+   band widens 0 -> 14 px outside a card that moved to a new column while 现场 is open,
+   in 1.8 s ease-out. Zero-blur spread ring (no glow); disabled under reduced motion. */
+@keyframes live-arrive-mint {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--mint) 55%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 14px color-mix(in srgb, var(--mint) 0%, transparent);
+  }
+}
+
+@keyframes live-arrive-ink {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--foreground) 30%, transparent);
+  }
+  100% {
+    box-shadow: 0 0 0 14px color-mix(in srgb, var(--foreground) 0%, transparent);
+  }
+}
+
+[data-live-card][data-live-fresh] {
+  position: relative;
+}
+
+[data-live-card][data-live-fresh]::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  animation: live-arrive-mint 1.8s ease-out both;
+}
+
+[data-live-card][data-live-fresh='ink']::before {
+  animation-name: live-arrive-ink;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-live-card][data-live-fresh]::before {
+    display: none;
+  }
+}
+
+/* 现场 pull-open morph (docs/plans/2026-12-20-live-board.md §6, §7):
+   active only while `data-state="morph"`; at rest (`closed` / `open`) zero rules apply and
+   the phone's horizontal scroll-snap stays completely untouched. */
+[data-live-page][data-drag],
+[data-live-page][data-drag] * {
+  cursor: grabbing !important;
+}
+
+[data-live-page][data-state='morph'] [data-live-layer],
+[data-live-page][data-state='morph'] [data-live-layer] * {
+  pointer-events: none !important;
+}
+
+/* Full-screen input shield during flight so taps/scroll never fall through to the Inbox,
+   BrandHeader, or TabBar beneath while the moving handle plate stays grabbable on top. */
+[data-live-page][data-state='morph'] [data-live-plates] {
+  pointer-events: auto;
+  touch-action: none;
+}
+
+[data-live-page][data-state='morph'] [data-live-backdrop] {
+  visibility: visible;
+}
+
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-m] {
+  will-change: transform, opacity;
+}
+
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-glance],
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-strip-label] {
+  overflow: visible;
+}
+
+/* Lift vertical top clipping on the phone horizontal scroller only while morphing,
+   without touching scrollLeft or child positions (plan §7, §8). */
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-scroller] {
+  margin-top: -420px;
+  padding-top: calc(420px + 0.875rem);
+}
+
+/* During full morph, real glass fills yield to the two-layer animated plates. */
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-plate] {
+  background: none !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-plate-sheen] {
+  opacity: 0 !important;
+}
+
+/* Phone strip's picked cell fades its raised surface and label tone on ss(0.55, 1). */
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-mbg] {
+  background: color-mix(in srgb, var(--color-live-raised) calc(var(--live-bgp, 0) * 100%), transparent) !important;
+  box-shadow: none !important;
+}
+
+[data-live-page][data-state='morph']:not([data-reduced='true']) [data-live-mbg] [data-live-strip-label] {
+  color: color-mix(in srgb, var(--foreground) calc(var(--live-bgp, 0) * 100%), var(--muted));
+}
+
+.live-morph-plate {
+  position: absolute;
+  left: 0;
+  top: 0;
+  will-change: transform, width, height;
+  contain: layout style;
+}
+
+.live-morph-plate[data-live-handle='morph'] {
+  z-index: 1;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.live-morph-plate > i {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border-radius: inherit;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* Motion (docs/plans/web-ui-motion.md §4; ui/design: motion/tokens/sheet). A
    moment picks one duration and one curve from here; nothing animates on a
    literal. Durations: `instant` answers a press, `fast` moves small things

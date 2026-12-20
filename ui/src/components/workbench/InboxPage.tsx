@@ -648,6 +648,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   return (
     <div
       ref={listRef}
+      data-live-inbox={sessionWhiteboard ? '' : undefined}
       className={clsx(
         'mx-auto flex w-full flex-col gap-4 sm:gap-6',
         !sessionWhiteboard && 'max-w-4xl pb-2 md:pt-2',
@@ -657,6 +658,8 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
       {/* Header. A phone's tab page has none: the brand header and the tab bar say
           where you are, and Refresh rides at the end of the toolbar below. */}
       <div
+        data-live-inbox-header={sessionWhiteboard ? '' : undefined}
+        data-live-inbox-chrome={sessionWhiteboard ? '' : undefined}
         className={clsx(
           'hidden flex-wrap items-center gap-4',
           sessionWhiteboard && 'mx-auto w-full max-w-4xl',
@@ -707,9 +710,12 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
       {sessionWhiteboard ? (
         <div
+          data-live-inbox-chrome=""
+          aria-hidden={activeBoardOpen || undefined}
+          inert={activeBoardOpen || undefined}
           className={clsx(
             'mx-auto flex w-full max-w-4xl flex-col gap-4 sm:gap-6',
-            activeBoardOpen && 'hidden',
+            activeBoardOpen && 'md:hidden',
           )}
         >
           {inboxBody}

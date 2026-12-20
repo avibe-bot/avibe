@@ -1,10 +1,10 @@
 // Dual-layout container for 现场 (ui/design: board/board-shipped/*; plan §4.2, §4.3, §6, §7).
 // Mounts BOTH the closed summary (`Glance`) and the opened board (`Board` / `BoardPhone`) at once
-// and switches between them via an explicit `open: boolean` (instant, no animation).
-// Both layouts remain DOM-measurable (`visibility: hidden`, never `display: none`) with stable
-// `data-live-bot`, `data-live-session`, and `data-live-count` attributes so PR C2 can drive the
-// flight transition between them without restructuring the tree.
+// and drives the pull-open / push-closed flight between them through `BoardMorphController`
+// (drag, flick, tap, mid-flight catch & reverse, reduced-motion fast cross-fade).
+// At rest (`closed` / `open`), zero inline styles remain and the phone's horizontal scroll-snap is untouched.
 import * as React from 'react';
+import { flushSync } from 'react-dom';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
 import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
@@ -12,6 +12,7 @@ import { useInRouterContext, useLocation, useNavigate } from 'react-router-dom';
 import { useBots } from '@/context/BotsContext';
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import {
+  BoardMorphController,
   deriveBoard,
   deriveGlance,
   useAsks,
@@ -25,7 +26,9 @@ import {
   type GlanceViewModel,
 } from '@/lib/board';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
+import { useMotionPreference } from '@/lib/motion';
 import { useIsMobile } from '@/lib/useIsMobile';
+import { useLatestRef } from '@/lib/useLatestRef';
 import { useMinute } from '@/lib/useMinute';
 
 import { AsksListPopover } from './AsksListContainer';
@@ -34,6 +37,8 @@ import { Glance } from './Glance';
 
 /** Minimum container width (px) for the four-column desktop board; narrower containers use the phone form. */
 export const BOARD_DESKTOP_MIN_WIDTH = 880;
+
+const NOOP = () => {};
 
 let liveBoardTokenSeq = 0;
 const LIVE_BOARD_BOOT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
@@ -51,29 +56,40 @@ function readBoardToken(state: unknown): string | null {
  */
 function LivePageHistorySync({
   open,
-  onOpenChange,
+  morphing = false,
+  onBackClose,
   token: tokenProp,
 }: {
   open: boolean;
-  onOpenChange: (open: boolean) => void;
+  morphing?: boolean;
+  onBackClose: () => void;
   token?: string;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [generatedToken] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
   const token = tokenProp ?? generatedToken;
-  const prevOpenRef = React.useRef(open);
+  const active = open || morphing;
+  const prevActiveRef = React.useRef(active);
+  const prevMorphingRef = React.useRef(morphing);
   const hasEntryRef = React.useRef(false);
   const poppingOwnRef = React.useRef(false);
 
   const onTokenEntry = readBoardToken(location.state) === token;
 
   React.useEffect(() => {
-    const wasOpen = prevOpenRef.current;
-    prevOpenRef.current = open;
-    if (wasOpen === open) return;
+    const wasActive = prevActiveRef.current;
+    const wasMorphing = prevMorphingRef.current;
+    prevActiveRef.current = active;
+    prevMorphingRef.current = morphing;
 
-    if (open) {
+    const becameActive = !wasActive && active;
+    const becameInactive = wasActive && !active;
+    // If Back popped our synthetic entry and started a closing flight, then the user caught
+    // the handle and reversed back to settled open, restore the single board history entry.
+    const settledOpenAfterMorph = wasMorphing && !morphing && open;
+
+    if (becameActive || settledOpenAfterMorph) {
       if (!onTokenEntry && !hasEntryRef.current) {
         hasEntryRef.current = true;
         poppingOwnRef.current = false;
@@ -89,7 +105,7 @@ function LivePageHistorySync({
         hasEntryRef.current = true;
         poppingOwnRef.current = false;
       }
-    } else if (hasEntryRef.current || onTokenEntry) {
+    } else if (becameInactive && (hasEntryRef.current || onTokenEntry)) {
       hasEntryRef.current = false;
       if (onTokenEntry) {
         poppingOwnRef.current = true;
@@ -97,10 +113,12 @@ function LivePageHistorySync({
       }
     }
   }, [
+    active,
     location.hash,
     location.pathname,
     location.search,
     location.state,
+    morphing,
     navigate,
     onTokenEntry,
     open,
@@ -118,11 +136,11 @@ function LivePageHistorySync({
         return;
       }
       hasEntryRef.current = false;
-      if (open) {
-        onOpenChange(false);
+      if (active) {
+        onBackClose();
       }
     }
-  }, [onOpenChange, onTokenEntry, open]);
+  }, [active, onBackClose, onTokenEntry]);
 
   return null;
 }
@@ -137,7 +155,8 @@ function scrollOwner(root: HTMLElement): HTMLElement | null {
 /**
  * Mark every non-ancestor sibling up to the app root (just below `document.body`) `inert` while
  * the full-screen phone board dialog is open, leaving `document.body` portals (such as Radix
- * sheets) untouched. Restores only the elements this call changed.
+ * sheets) and the `[data-live-plates]` flight holder untouched so mid-flight closing catch and the
+ * morph input shield stay hit-testable. Restores only the elements this call changed.
  */
 function inertSiblingsOutside(target: HTMLElement): () => void {
   const touched: HTMLElement[] = [];
@@ -145,7 +164,12 @@ function inertSiblingsOutside(target: HTMLElement): () => void {
   while (node && node.parentElement && node.parentElement !== target.ownerDocument.body) {
     const parent: HTMLElement = node.parentElement;
     for (const child of Array.from(parent.children)) {
-      if (child !== node && child instanceof HTMLElement && !child.inert) {
+      if (
+        child !== node &&
+        child instanceof HTMLElement &&
+        !child.inert &&
+        !child.hasAttribute('data-live-plates')
+      ) {
         child.inert = true;
         touched.push(child);
       }
@@ -221,12 +245,16 @@ export interface LivePageProps {
   ) => React.ReactNode;
   /** Sync open/close with Router history (defaults to true; `LiveBoardMount` lifts it above visibility gating). */
   manageHistory?: boolean;
+  /** Optional flight-state observer for parents that lift `LivePageHistorySync`. */
+  onMorphingChange?: (morphing: boolean) => void;
+  /** Optional ref populated with a Back-close handler that reverses an active flight mid-way. */
+  backCloseRef?: React.MutableRefObject<(() => void) | null>;
   className?: string;
 }
 
 /**
- * Props-only container mounting BOTH `Glance` and `Board`/`BoardPhone` simultaneously.
- * Toggles instantaneously on `open` with zero animation library dependency.
+ * Props-only container mounting BOTH `Glance` and `Board`/`BoardPhone` simultaneously,
+ * driven by `BoardMorphController` for pull-open drag, flick, tap, and reduced-motion cross-fade.
  */
 export function LivePage({
   glance,
@@ -245,6 +273,8 @@ export function LivePage({
   openListBotHandle = null,
   renderAsksTrigger,
   manageHistory = true,
+  onMorphingChange,
+  backCloseRef,
   className,
 }: LivePageProps) {
   const { t } = useTranslation();
@@ -253,6 +283,73 @@ export function LivePage({
   const phoneDialogRef = React.useRef<HTMLDivElement>(null);
   const containerWidth = useContainerWidth(rootRef, !phone);
   const useCompactDesktop = !phone && containerWidth !== null && containerWidth < BOARD_DESKTOP_MIN_WIDTH;
+  const { reduced } = useMotionPreference();
+  const phoneRef = useLatestRef(phone);
+  const reducedRef = useLatestRef(reduced);
+  const onOpenChangeRef = useLatestRef(onOpenChange);
+  const onMorphingChangeRef = useLatestRef(onMorphingChange);
+  const openRef = useLatestRef(open);
+  const controllerRef = React.useRef<BoardMorphController | null>(null);
+  const [morphing, setMorphing] = React.useState(false);
+
+  React.useLayoutEffect(() => {
+    const root = rootRef.current;
+    if (!root) return undefined;
+    const setMorphFlag = (next: boolean) => {
+      setMorphing(next);
+      onMorphingChangeRef.current?.(next);
+    };
+    const controller = new BoardMorphController({
+      getPhone: () => phoneRef.current,
+      getReduced: () => reducedRef.current,
+      onCommit: (nextOpen, fromLifecycle) => {
+        if (fromLifecycle) {
+          setMorphFlag(false);
+          onOpenChangeRef.current(nextOpen);
+        } else {
+          flushSync(() => {
+            setMorphFlag(false);
+            onOpenChangeRef.current(nextOpen);
+          });
+        }
+      },
+      // Plain setState at drag start (no flushSync on the first drag frame).
+      onStateChange: (nextState) => {
+        setMorphFlag(nextState === 'morph');
+      },
+    });
+    controllerRef.current = controller;
+    controller.mount(root, openRef.current);
+    return () => {
+      controller.unmount();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
+      }
+      onMorphingChangeRef.current?.(false);
+    };
+  }, [onMorphingChangeRef, onOpenChangeRef, openRef, phoneRef, reducedRef]);
+
+  React.useLayoutEffect(() => {
+    controllerRef.current?.syncOpen(open);
+  }, [open]);
+
+  const handleBackClose = React.useCallback(() => {
+    if (controllerRef.current) {
+      controllerRef.current.cancelDragAndClose();
+    } else {
+      onOpenChangeRef.current(false);
+    }
+  }, [onOpenChangeRef]);
+
+  React.useLayoutEffect(() => {
+    if (!backCloseRef) return undefined;
+    backCloseRef.current = handleBackClose;
+    return () => {
+      if (backCloseRef.current === handleBackClose) {
+        backCloseRef.current = null;
+      }
+    };
+  }, [backCloseRef, handleBackClose]);
 
   const prevOpenForScrollRef = React.useRef(open);
   React.useLayoutEffect(() => {
@@ -289,7 +386,6 @@ export function LivePage({
     if (!phone || !open || !phoneDialogRef.current) return;
     return inertSiblingsOutside(phoneDialogRef.current);
   }, [open, phone]);
-
   const renderGlanceTail = React.useCallback(
     (lane: GlanceLane, trigger: React.ReactElement) =>
       renderAsksTrigger && lane.handle !== null ? renderAsksTrigger(lane.handle, trigger) : trigger,
@@ -310,9 +406,6 @@ export function LivePage({
     [renderAsksTrigger],
   );
 
-  const handleExpand = React.useCallback(() => onOpenChange(true), [onOpenChange]);
-  const handleCollapse = React.useCallback(() => onOpenChange(false), [onOpenChange]);
-
   return (
     <div
       ref={rootRef}
@@ -321,30 +414,53 @@ export function LivePage({
       className={clsx('@container relative w-full', open && !phone && 'h-full', className)}
     >
       {inRouter && manageHistory && (
-        <LivePageHistorySync open={open} onOpenChange={onOpenChange} />
+        <LivePageHistorySync open={open} morphing={morphing} onBackClose={handleBackClose} />
       )}
-      {/* Layer A: Closed summary (`Glance`). Always mounted and measurable; capped at Inbox width on desktop. */}
-      <div
-        data-live-layer="glance"
-        aria-hidden={open || undefined}
-        inert={open || undefined}
-        className={clsx(
-          'mx-auto w-full max-w-4xl',
-          open && 'pointer-events-none invisible',
-          open && !phone && 'absolute inset-x-0 top-0 h-0 overflow-hidden',
-        )}
-      >
-        <Glance
-          lanes={glance.lanes}
-          allClear={glance.allClear}
-          phone={phone}
-          still={still}
-          onOpenAsk={onOpenAsk}
-          onOpenList={onOpenList}
-          openListBotHandle={open ? null : openListBotHandle}
-          renderTail={!open && renderAsksTrigger ? renderGlanceTail : undefined}
-          onExpand={handleExpand}
+      {/* Phone full-screen aurora backdrop (fades over BrandHeader, TabBar, and Inbox during morph). */}
+      {phone && (
+        <div
+          data-live-backdrop=""
+          aria-hidden="true"
+          className={clsx(
+            'page-glow-console pointer-events-none fixed inset-0 z-[44]',
+            !open && 'invisible',
+          )}
         />
+      )}
+
+      {/* Animated two-layer glass plates holder (empty at rest). */}
+      <div
+        data-live-plates=""
+        aria-hidden="true"
+        className={clsx('pointer-events-none fixed inset-0', phone ? 'z-[45]' : 'z-20')}
+      />
+
+      {/* Layer A: Closed summary (`Glance`). Always mounted and measurable; capped at Inbox width on desktop. */}
+      <div data-live-layer-slot="glance" className="w-full">
+        <div
+          data-live-layer="glance"
+          aria-hidden={open || undefined}
+          inert={open || undefined}
+          className={clsx(
+            'w-full',
+            open && 'pointer-events-none invisible',
+            open && !phone && 'absolute inset-x-0 top-0 h-0 overflow-hidden',
+          )}
+        >
+          <div className="mx-auto w-full max-w-4xl">
+            <Glance
+              lanes={glance.lanes}
+              allClear={glance.allClear}
+              phone={phone}
+              still={still}
+              onOpenAsk={onOpenAsk}
+              onOpenList={onOpenList}
+              openListBotHandle={open ? null : openListBotHandle}
+              renderTail={!open && renderAsksTrigger ? renderGlanceTail : undefined}
+              onExpand={NOOP}
+            />
+          </div>
+        </div>
       </div>
 
       {/* Layer B: Opened board (`BoardPhone` full-screen dialog on phone; `Board` or compact `BoardPhone` on desktop). */}
@@ -358,7 +474,7 @@ export function LivePage({
           aria-hidden={!open || undefined}
           inert={!open || undefined}
           className={clsx(
-            'page-glow-console fixed inset-0 z-[45] flex flex-col overflow-hidden pt-[env(safe-area-inset-top)] text-foreground',
+            'fixed inset-0 z-[45] flex flex-col overflow-hidden text-foreground',
             !open && 'pointer-events-none invisible',
           )}
         >
@@ -376,7 +492,6 @@ export function LivePage({
             onOpenSession={onOpenSession}
             onOpenList={onOpenList}
             renderAsks={open && renderAsksTrigger ? renderSheetBoardAsks : undefined}
-            onCollapse={handleCollapse}
           />
         </div>
       ) : (
@@ -388,7 +503,7 @@ export function LivePage({
           className={clsx(
             'w-full',
             open
-              ? 'relative flex min-h-full flex-col gap-3.5'
+              ? 'relative flex min-h-[calc(100dvh-4rem)] flex-col gap-3.5'
               : 'pointer-events-none invisible absolute inset-x-0 top-0 h-0 overflow-hidden',
           )}
         >
@@ -417,6 +532,7 @@ export function LivePage({
                 lanes={board.lanes}
                 counts={board.counts}
                 fold={fold}
+                active={open}
                 selected={selectedSessionId}
                 still={still}
                 now={now}
@@ -427,8 +543,11 @@ export function LivePage({
               />
             )}
           </div>
-          <div className="pointer-events-none sticky bottom-3.5 z-20 mt-auto flex justify-center">
-            <HandlePill onClick={handleCollapse} className="pointer-events-auto" />
+          <div
+            data-live-handle-bar=""
+            className="pointer-events-none sticky bottom-[calc(0.875rem+env(safe-area-inset-bottom))] z-20 mt-auto flex justify-center"
+          >
+            <HandlePill className="pointer-events-auto" />
           </div>
         </div>
       )}
@@ -470,7 +589,9 @@ function LiveBoardMountActive({
   const asks = useAsks({ enabled: true });
   const minute = useMinute();
   const [openBotHandle, setOpenBotHandle] = React.useState<string | null>(null);
+  const [morphing, setMorphing] = React.useState(false);
   const lastAsksTriggerRef = React.useRef<HTMLButtonElement | null>(null);
+  const liveBackCloseRef = React.useRef<(() => void) | null>(null);
 
   const avatarFor = React.useCallback(
     (handle: string) => botForHandle(handle)?.avatar ?? null,
@@ -613,11 +734,20 @@ function LiveBoardMountActive({
     [asks, openBotHandle, restoreSheetTriggerFocus],
   );
 
+  const handleMountBackClose = React.useCallback(() => {
+    if (liveBackCloseRef.current) {
+      liveBackCloseRef.current();
+    } else {
+      handleOpenChange(false);
+    }
+  }, [handleOpenChange]);
+
   return (
     <>
       <LivePageHistorySync
         open={open && visible}
-        onOpenChange={handleOpenChange}
+        morphing={morphing && visible}
+        onBackClose={handleMountBackClose}
         token={historyToken}
       />
       {visible && (
@@ -636,6 +766,8 @@ function LiveBoardMountActive({
           openListBotHandle={openBotHandle}
           renderAsksTrigger={asks.enabled ? renderAsksTrigger : undefined}
           manageHistory={false}
+          onMorphingChange={setMorphing}
+          backCloseRef={liveBackCloseRef}
           className={className}
         />
       )}
