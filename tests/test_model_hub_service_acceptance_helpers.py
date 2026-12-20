@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+from contextlib import closing, nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -149,6 +152,52 @@ def test_an_inherited_manifest_url_never_selects_the_engine_the_acceptance_check
 def _write(path: Path, text: str) -> Path:
     path.write_text(text, encoding="utf-8")
     return path
+
+
+# Reduced Python 3.12 traceback from the published 3.2.11 start (Windows Arm, job 156147722812).
+_LOCKED_RESULT = r"PermissionError: [WinError 32] File in use: 'C:\\Temp\\avibe-ui-bind-i2xhtbrl\\result'"
+_BIND_FAILURE = rf'''Traceback (most recent call last):
+  File "C:\Lib\shutil.py", line 633, in _rmtree_unsafe
+    os.unlink(fullname)
+{_LOCKED_RESULT}
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "C:\vibe\runtime.py", line 3300, in start_ui
+  File "C:\Lib\tempfile.py", line 954, in cleanup
+  File "C:\Lib\tempfile.py", line 909, in onexc
+    _os.unlink(path)
+{_LOCKED_RESULT}
+'''
+
+
+@pytest.mark.parametrize(('code', 'stderr', 'attempts', 'success'), [
+    pytest.param(0, '', 1, True, id='normal'),
+    pytest.param(1, _BIND_FAILURE, 2, True, id='retry-once'),
+    pytest.param(1, _BIND_FAILURE, 2, False, id='retry-must-pass'),
+    pytest.param(2, _BIND_FAILURE, 1, False, id='other-exit'),
+    pytest.param(1, _BIND_FAILURE.replace('WinError 32', 'WinError 5'), 1, False, id='access-denied'),
+    pytest.param(1, _BIND_FAILURE.replace('avibe-ui-bind-', 'other-'), 1, False, id='other-directory'),
+    pytest.param(1, _BIND_FAILURE.replace('result', 'other'), 1, False, id='other-file'),
+    pytest.param(1, _BIND_FAILURE.replace('in start_ui', 'in stop_ui'), 1, False, id='not-bind'),
+    pytest.param(1, _BIND_FAILURE.replace('in cleanup', 'in read'), 1, False, id='not-cleanup'),
+    pytest.param(1, _BIND_FAILURE.replace('i2xhtbrl', 'another', 1), 1, False, id='different-results'),
+    pytest.param(1, 'Traceback (most recent call last):\nRuntimeError: failed\n' + _BIND_FAILURE,
+                 1, False, id='masked-startup-error'),
+    pytest.param(1, _BIND_FAILURE + 'RuntimeError: failed\n', 1, False, id='other-final-error'),
+])
+def test_published_3211_start(monkeypatch, tmp_path, code, stderr, attempts, success):
+    first = subprocess.CompletedProcess([], code, '', stderr)
+    retry = subprocess.CompletedProcess([], 0, '', '') if success else first
+    run = Mock(side_effect=[first, retry])
+    monkeypatch.setattr(acceptance.subprocess, 'run', run)
+    with closing(acceptance._Service(tmp_path, 0)) as service:
+        with nullcontext() if success else pytest.raises(AssertionError):
+            acceptance._start_published_3211(service)
+    assert run.call_count == attempts
+    for call in run.call_args_list:
+        assert call.args[0][1:] == ['-m', 'vibe', 'start', '--no-open-browser']
 
 
 def test_await_device_ready_waits_for_consistent_ready_pair_and_reports_first_channel_one(monkeypatch):
