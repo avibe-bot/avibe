@@ -597,8 +597,7 @@ def test_plain_stop_stops_managed_service_when_desktop_app_is_gone(
 ):
     """Product ruling (2): if the managing Desktop app is no longer installed
     (e.g. `Avibe.app` dragged to Trash so `AVIBE_DESKTOP_APP_BUNDLE_DIR` is gone,
-    or private runtime removed so `AVIBE_DESKTOP_RUNTIME_ROOT/.avibe-runtime.json`
-    is gone), plain `vibe stop` STOPS the orphaned service instead of sending the
+    or private runtime removed so `AVIBE_DESKTOP_RUNTIME_ROOT` directory is gone), plain `vibe stop` STOPS the orphaned service instead of sending the
     user to a menu-bar icon that no longer exists."""
     import shutil
 
@@ -611,7 +610,7 @@ def test_plain_stop_stops_managed_service_when_desktop_app_is_gone(
     if removal_kind == "app_bundle_deleted":
         shutil.rmtree(tmp_path / "Avibe.app")
     else:
-        (runtime_root / ".avibe-runtime.json").unlink()
+        shutil.rmtree(runtime_root)
 
     managed_env = {
         "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
@@ -654,6 +653,51 @@ def test_plain_stop_stops_managed_service_when_desktop_app_is_gone(
 
     assert cli.cmd_stop() == 0
     assert stop_calls == ["service", "ui"]
+
+
+def test_plain_stop_still_refuses_when_only_runtime_audit_marker_is_missing(
+    monkeypatch, tmp_path, capsys
+):
+    """Background audits in `private_runtime.rs` can withdraw `.avibe-runtime.json`
+    while a healthy Desktop-managed daemon keeps running: removing ONLY the marker
+    while `AVIBE_DESKTOP_APP_BUNDLE_DIR` and `AVIBE_DESKTOP_RUNTIME_ROOT` directories
+    remain intact must NOT cause plain `vibe stop` to treat Desktop as gone."""
+    locked = load_locked_copy()
+    app_bundle_dir = tmp_path / "Avibe.app" / "Contents" / "Resources" / "runtime"
+    app_bundle_dir.mkdir(parents=True)
+    runtime_root = tmp_path / "Application Support" / "bot.avibe.desktop" / "runtime" / "3.2.15"
+    runtime_root.mkdir(parents=True)
+    marker = runtime_root / ".avibe-runtime.json"
+    marker.write_text("{}\n", encoding="utf-8")
+    marker.unlink()
+
+    managed_env = {
+        "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
+        "AVIBE_DESKTOP_RUNTIME_ID": RUNTIME_ID,
+        "AVIBE_DESKTOP_APP_BUNDLE_DIR": str(app_bundle_dir),
+        "AVIBE_DESKTOP_RUNTIME_ROOT": str(runtime_root),
+    }
+
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_RUNTIME_ID", raising=False)
+    monkeypatch.delenv("AVIBE_DESKTOP_SHELL", raising=False)
+    monkeypatch.setattr("vibe.desktop_runtime.desktop_caller_provenance", lambda: frozenset())
+
+    managed_pid = 46460
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda include_starting=False: managed_pid)
+    monkeypatch.setattr(runtime, "extra_service_process_pids", lambda owner_pid=None: [])
+    monkeypatch.setattr(paths, "get_runtime_ui_pid_path", lambda: tmp_path / "ui.pid")
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: _FakeProcess(pid, managed_env))
+
+    stop_calls: list[str] = []
+    monkeypatch.setattr(runtime, "stop_service", lambda **kw: stop_calls.append("service") or True)
+    monkeypatch.setattr(runtime, "stop_ui", lambda **kw: stop_calls.append("ui") or True)
+
+    assert cli.cmd_stop() == 3
+    assert stop_calls == []
+    err_lines = [line for line in capsys.readouterr().err.splitlines() if line.strip()]
+    assert err_lines[-1] == locked["desktopRuntime.stopRefused.en"]
 
 
 def test_desktop_shell_env_is_scrubbed_from_service_and_agent_envs_and_stop_home_requires_provenance(

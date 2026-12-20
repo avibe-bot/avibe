@@ -4140,22 +4140,24 @@ class DesktopManagedStopRefused(RuntimeError):
 
 
 def _desktop_app_still_installed(env: Mapping[str, str]) -> bool:
-    """Return True iff the Desktop app named by ``env`` is still present on disk.
+    """Return True iff the Desktop app named by ``env`` is positively present on disk.
 
     Derives presence from what the managed runtime's own provenance names:
     - ``AVIBE_DESKTOP_APP_BUNDLE_DIR`` (inside ``Avibe.app/Contents/Resources/runtime``
       on macOS or the Desktop install dir on Windows): missing when the user drags
       ``Avibe.app`` to Trash or uninstalls the app.
-    - ``AVIBE_DESKTOP_RUNTIME_ROOT`` (with ``.avibe-runtime.json``): missing when
-      Desktop's private Runtime was removed.
+    - ``AVIBE_DESKTOP_RUNTIME_ROOT`` (the runtime root directory itself, NOT its
+      ``.avibe-runtime.json`` audit marker, which background audits may withdraw
+      while a healthy daemon continues running): missing when Desktop's private
+      Runtime was removed.
 
-    Requires at least one provenance path to be named and positively exist (if both
-    are named, both must exist). Missing/uninstalled paths return False so plain
-    ``vibe stop`` never sends the user to a menu-bar icon that no longer exists.
+    Requires at least one provenance directory to be named and positively exist
+    (if both are named, both must exist). Missing paths or stat ``OSError`` return
+    False (not positively known installed) so plain ``vibe stop`` proceeds rather
+    than stranding the user.
     """
     from vibe.desktop_runtime import (
         DESKTOP_APP_BUNDLE_DIR_ENV,
-        DESKTOP_RUNTIME_MARKER_NAME,
         DESKTOP_RUNTIME_ROOT_ENV,
     )
 
@@ -4178,9 +4180,8 @@ def _desktop_app_still_installed(env: Mapping[str, str]) -> bool:
         runtime_root = Path(runtime_root_raw).expanduser()
         if not runtime_root.is_absolute():
             return False
-        marker = runtime_root / DESKTOP_RUNTIME_MARKER_NAME
         try:
-            if not runtime_root.is_dir() or marker.is_symlink() or not marker.is_file():
+            if not runtime_root.is_dir():
                 return False
         except OSError:
             return False
