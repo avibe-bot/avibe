@@ -732,6 +732,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
     for method, pattern in (
         # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
         ("POST", r"^/api/devices/storage/clear$"),
+        ("GET", r"^/api/board$"),
         ("GET", r"^/api/inbox/questions$"),
         ("GET", r"^/api/agents$"),
         ("GET", r"^/api/agents/[^/]+$"),

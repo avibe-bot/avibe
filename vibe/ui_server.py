@@ -16049,6 +16049,21 @@ async def _workbench_events_stream(*, ping_supported: bool = False):
     return response
 
 
+@app.get("/api/board", include_in_schema=False)
+async def board_get(starlette_request: FastAPIRequest):
+    async def handler():
+        from core.services.live_board import read_board
+
+        context = getattr(g, "authorization_context", None)
+        if context is None or not context.has_role("member"):
+            return jsonify({"ok": False, "error": "instance_access_forbidden"}), 403
+        response = jsonify(await _session_db(lambda: _projects_engine().connect(), read_board, context, _request_ui_language()))
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    return await _dispatch_native_ui_request(starlette_request, handler)
+
+
 @app.get("/api/inbox/questions", include_in_schema=False)
 async def inbox_questions_get(starlette_request: FastAPIRequest):
     async def handler():

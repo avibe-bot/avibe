@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from heapq import nlargest
 import os
@@ -193,6 +194,27 @@ _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
 _LATEST_INPUT_SPECS = (("user", "user"), ("harness", "annotation"))
+
+
+@dataclass(frozen=True)
+class Pending:
+    """A Session's own wait facts. Only reply envelopes keep it on the board."""
+
+    watches: tuple[str, ...]
+    tasks: tuple[str, ...]
+    children: tuple[str, ...]
+    more_children: bool
+    queued: bool
+    envelopes: tuple[dict, ...]
+
+    @property
+    def blocked(self) -> bool:
+        return any(row['when'] == 'blocked' for row in self.envelopes)
+
+    @property
+    def waiting(self) -> bool:
+        return bool(self.watches or self.tasks or self.children or self.queued
+                    or any(row['expects'] == 'reply' for row in self.envelopes))
 
 
 class _DetailBatch:
@@ -555,11 +577,9 @@ class Roster:
             for row in rows:
                 batch.watches[row["session_id"]].append(("Watch", _single(row["name"] or row["id"])))
 
-    def _prefetch_tasks(self, sids, batch: _DetailBatch) -> None:
-        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.tasks]
-        if not wanted:
-            return
-        from sqlalchemy import and_, case, func, select, union_all
+    @staticmethod
+    def _armed_tasks():
+        from sqlalchemy import and_, case, func, select
         from storage.background import definition_owner_session_id_expression
         from storage.models import agent_sessions as s_tbl, run_definitions as d
 
@@ -585,6 +605,15 @@ class Roster:
                 d.c.retired_at.is_(None),
             )
         )
+        return effective_owner, base_stmt
+
+    def _prefetch_tasks(self, sids, batch: _DetailBatch) -> None:
+        from sqlalchemy import select, union_all
+
+        wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.tasks]
+        if not wanted:
+            return
+        effective_owner, base_stmt = self._armed_tasks()
         raw_tasks: dict[str, list[tuple[str, str | None]]] = {sid: [] for sid in wanted}
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
             rows = self.conn.execute(base_stmt.where(effective_owner.in_(chunk)).limit(COUNT_WINDOW + 1)).all()
@@ -700,6 +729,56 @@ class Roster:
         for sid in wanted:
             ids = ids_by_sid[sid]
             batch.children[sid] = ([c for c in ids if not self.hidden(c)], len(ids) > COUNT_WINDOW)
+
+    def pending_candidates(self):
+        """Bounded index seeds, not evidence of a wait or permission to see it."""
+        for sql in (
+            "SELECT session_id FROM session_envelopes WHERE closed_at IS NULL "
+            "ORDER BY created_at DESC,message_id DESC",
+            "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued'",
+            "SELECT session_id FROM run_definitions WHERE definition_type='watch' AND enabled=1 "
+            "AND deleted_at IS NULL AND retired_at IS NULL",
+            "SELECT sender_session_id FROM session_delegations WHERE state='open'",
+            # Disqualify the source_kind prefix: globally it reaches every historic
+            # dispatch; only the live status range is bounded by work in flight.
+            f"SELECT r.source_actor FROM agent_runs r WHERE r.status IN ({_LIVE_STATUSES_SQL}) AND +{_DISPATCH_WAIT}",
+        ):
+            yield from self.conn.exec_driver_sql(sql + ' LIMIT ?', (COUNT_WINDOW,)).scalars()
+        owner, tasks = self._armed_tasks()
+        yield from self.conn.execute(tasks.with_only_columns(owner).limit(COUNT_WINDOW)).scalars()
+
+    def pending_for_sessions(self, sids, *, context, _batch: _DetailBatch | None = None) -> dict[str, Pending]:
+        """For already readable Sessions. A trusted local roster may pass context=None."""
+        from storage import envelopes, message_deliveries
+
+        ids = [sid for sid in dict.fromkeys(sids) if sid]
+        batch = _batch or _DetailBatch()
+        self._prefetch_watches(ids, batch)
+        self._prefetch_tasks(ids, batch)
+        self._prefetch_children(ids, batch)
+        opened = envelopes.open_for_sessions(self.conn, ids, context=context)
+        queued = set()
+        for chunk in _chunks(ids, _IN_BATCH_SIZE):
+            queued.update(self.conn.exec_driver_sql(
+                "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued' "
+                f'AND session_id IN ({_placeholders(len(chunk))})', tuple(chunk),
+            ).scalars())
+        if context is not None and not context.is_instance_owner:
+            # Like the Web queue, never surface another user's Bot inputs.
+            for sid in queued.intersection(self.bots):
+                rows = self.query("SELECT * FROM message_deliveries WHERE session_id=? AND state='queued' LIMIT ?",
+                                  sid, COUNT_WINDOW)
+                if not context.subject or not any(
+                    (message_deliveries.web_bot_conversation_identity(row) or {}).get('sub') == context.subject
+                    for row in rows
+                ):
+                    queued.remove(sid)
+        return {
+            sid: Pending(tuple(name for _, name in batch.watches[sid]), tuple(batch.tasks[sid]),
+                         tuple(batch.children[sid][0]), batch.children[sid][1], sid in queued,
+                         tuple(opened.get(sid, ())))
+            for sid in ids
+        }
 
     def _prefetch_digests(self, sids, batch: _DetailBatch) -> None:
         wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in batch.digests]
