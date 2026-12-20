@@ -111,6 +111,59 @@ def test_reload_only_creates_an_independent_span_outside_its_owner(monkeypatch, 
     assert not any(part["overlap_multi"].values())
 
 
+@pytest.mark.asyncio
+async def test_suspended_reconcile_overlaps_unrelated_same_thread_worker(monkeypatch):
+    # A different thread wouldn't see the suspended coroutine's thread-local owner.
+    monkeypatch.setattr(reads, "_reader", iter((i, 5 * i) for i in range(100)).__next__)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reconcile():
+        with reads.track_read_op("watch_reconcile"):
+            entered.set()
+            await release.wait()
+
+    task = asyncio.create_task(reconcile())
+    await entered.wait()
+    try:
+        with reads.track_read_op("job_output"):
+            part = _conserved()
+            assert part["active"] == {"watch_reconcile": 1, "job_output": 1}
+            assert part["overlap_multi"] == {"read_bytes": 1, "write_bytes": 5}
+            assert "job_output" not in part["single"]
+    finally:
+        release.set()
+        await task
+    assert not _conserved()["active"]
+
+
+@pytest.mark.asyncio
+async def test_interleaved_reconciles_leave_no_thread_owner(monkeypatch):
+    # FIFO exits expose stale owner restoration that normal nested spans cannot.
+    monkeypatch.setattr(reads, "_reader", iter((i, 7 * i) for i in range(100)).__next__)
+    ready = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+
+    async def reconcile(i):
+        with reads.track_read_op("watch_reconcile"):
+            ready[i].set()
+            await release[i].wait()
+
+    tasks = []
+    for i in range(2):
+        tasks.append(asyncio.create_task(reconcile(i)))
+        await ready[i].wait()
+    both = _conserved()
+    for i, task in enumerate(tasks):
+        release[i].set()
+        await task
+    assert both["active"] == {"watch_reconcile": 2}
+    assert getattr(reads._worker, "op", None) is None
+    with reads.track_read_op("db_commit"):
+        assert _conserved()["active"] == {"db_commit": 1}
+    assert not _conserved()["active"]
+    assert reads.read_stats_snapshot()["active_count"] == 0
+
+
 def test_partitions_at_inflight_and_thread_boundaries(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

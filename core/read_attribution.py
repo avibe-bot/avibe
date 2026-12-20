@@ -240,9 +240,9 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
     if worker and previous == op_name:
         yield span
         return
-    # Only synchronous store owners participate in the local stack.
+    # watch_reconcile can suspend; only its ContextVar follows that coroutine.
     parent = previous if worker else None
-    sync_owner = worker or op_name in ("watch_cycle", "watch_reconcile")
+    sync_owner = worker or op_name == "watch_cycle"
     if sync_owner:
         _worker.op = op_name
     with _lock:

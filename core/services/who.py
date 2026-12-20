@@ -220,7 +220,7 @@ class Roster:
         self.digest_source = digests if digests is not None else who_digest.StoreDigests(conn)
         self.bots = {b.session_id: b for b in list_bots_in(conn)}
         self._sessions = {}
-        self._in_snapshot = False
+        self._shared_snapshot = False
         self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
@@ -557,7 +557,7 @@ class Roster:
             for row in rows:
                 batch.watches[row["session_id"]].append(("Watch", _single(row["name"] or row["id"])))
 
-    def _effective_tasks(self) -> dict[str, list[str]]:
+    def _effective_tasks(self, owner_sid: str | None = None) -> dict[str, list[str]]:
         from sqlalchemy import and_, case, literal_column, select
         from storage.background import definition_owner_session_id_expression
         from storage.models import agent_sessions as s_tbl, run_definitions as d
@@ -585,6 +585,11 @@ class Roster:
                 d.c.retired_at.is_(None),
             )
         )
+        if owner_sid is not None:
+            # A targeted detail needs only the first window and overflow sentinel.
+            # Filter with the same provenance and legacy fallback as the roster.
+            stmt = base_stmt.where(effective_owner == owner_sid).order_by(rowid).limit(COUNT_WINDOW + 1)
+            return {owner_sid: [row.id for row in self.conn.execute(stmt)]}
         # One keyset pass on (type, enabled, rowid), bounded pages even
         # when one owner fills a whole page. Never hydrate backlog payloads.
         owners: dict[str, list[str]] = {}
@@ -604,8 +609,9 @@ class Roster:
             return
         owners = self._task_owners
         if owners is None:
-            owners = self._effective_tasks()
-            if self._in_snapshot:
+            target = wanted[0] if not self._shared_snapshot and len(wanted) == 1 else None
+            owners = self._effective_tasks(target)
+            if self._shared_snapshot:
                 self._task_owners = owners
         preview_ids = [
             did for sid in wanted
@@ -960,7 +966,7 @@ class Roster:
 
     def detail(self, sid, *, _batch: _DetailBatch | None = None):
         if _batch is None:
-            if not self._in_snapshot:
+            if not self._shared_snapshot:
                 self._bodies.clear()
             _batch = _DetailBatch()
             self._prefetch_details([sid], _batch)
@@ -1143,12 +1149,13 @@ class Roster:
 
     @track_read_op("who_snapshot")
     def snapshot(self, *, session_id=None, handle=None, all_rows=False):
-        self._in_snapshot = True
+        # A roster may request several separate batches of one owner each.
+        self._shared_snapshot = session_id is None and handle is None
         self._bodies.clear()
         try:
             return self._snapshot(session_id=session_id, handle=handle, all_rows=all_rows)
         finally:
-            self._in_snapshot = False
+            self._shared_snapshot = False
             self._task_owners = None
             self._bodies.clear()
 
