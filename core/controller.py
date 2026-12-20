@@ -212,6 +212,7 @@ def _refresh_status_bubble_config(controller: Any) -> None:
 
 # Idle eviction and the runtime generation sweep run on this cadence.
 _IDLE_SWEEP_INTERVAL_SECONDS = 60
+_INSTALL_GENERATION_SWEEP_SECONDS = 6 * 60 * 60
 # Periodic off-loop SQLite WAL truncation runs at most once per 5 minutes.
 _SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS = 5 * 60
 # Bounded off-loop disk retention for agent_core/jobs and agent_core/prompts.
@@ -3212,6 +3213,9 @@ class Controller:
         try:
             # Recover committed conversions before the first idle interval.
             await self._maybe_cleanup_vault_wal()
+            # Retry startup collection after one idle interval, then slowly.
+            # A handoff or an unreadable process can defer any individual pass.
+            next_install_sweep = 0.0
             while True:
                 await asyncio.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
                 try:
@@ -3301,6 +3305,16 @@ class Controller:
                     raise
                 except Exception as e:
                     logger.error("Agent-core disk retention sweep failed: %s", e, exc_info=True)
+
+                now = time.monotonic()
+                if now >= next_install_sweep and not getattr(self, "_shutdown_requested", False):
+                    next_install_sweep = now + _INSTALL_GENERATION_SWEEP_SECONDS
+                    try:
+                        from vibe.install_generations import collect_install_generations
+
+                        await asyncio.to_thread(collect_install_generations)
+                    except Exception:
+                        logger.warning("Install generation sweep deferred", exc_info=True)
         except asyncio.CancelledError:
             logger.info("Idle cleanup loop stopped.")
             raise

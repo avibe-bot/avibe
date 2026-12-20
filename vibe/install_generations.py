@@ -1,19 +1,16 @@
-"""Retire managed installations without promising arbitrary old-process longevity.
-
-uv's existing tool receipt identifies an installation, including released
-pre-retention layouts. The selected launcher, this invocation, official runtime
-and install/restart handoffs are protected. Unregistered stale processes and
-commands naming retired directories are outside this recovery-oriented contract.
-"""
+"""Retire recognized, idle uv installations. Live process references only veto deletion."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import time
+import unicodedata
 
 import psutil
 from packaging.requirements import Requirement
@@ -28,6 +25,8 @@ from config import paths
 from config.atomic_io import read_snapshot, write_atomic
 
 logger = logging.getLogger(__name__)
+_PROCESS_SCAN_SECONDS = 5
+_MAX_RETIREMENTS = 16
 INSTALLER_PID = ".avibe-installing"
 
 
@@ -194,7 +193,7 @@ def _invocation_paths() -> set[Path]:
 
 
 def _runtime_paths() -> set[Path]:
-    """Inspect only official service/UI records, never the user's process table."""
+    """Keep the stricter identity checks for the official service/UI records."""
     from vibe import runtime, upgrade
 
     root = upgrade.atomic_uv_install_root().expanduser().resolve()
@@ -261,6 +260,97 @@ def _runtime_paths() -> set[Path]:
     return result
 
 
+def _path_key(value: str) -> str:
+    if sys.platform == "win32":
+        return value.replace("\\", "/").casefold()
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFC", value).casefold()
+    return value
+
+
+def _inspect_process(process: psutil.Process) -> tuple[str, str, list[str], list]:
+    """Keep every visible reference, including those of another account.
+
+    Only a positively foreign owner can excuse an inaccessible field. The
+    collector cannot require privileges to inspect other users' services.
+    """
+    def read(field):
+        try:
+            return field()
+        except (psutil.AccessDenied, PermissionError):
+            return None
+
+    cwd = read(process.cwd)
+    exe = read(process.exe)
+    argv = read(process.cmdline)
+    files = read(process.open_files)
+    if not cwd or not exe or not argv or files is None:
+        if hasattr(os, "getuid"):
+            ids = process.uids()
+            owned = os.getuid() in (ids.real, ids.effective)
+        else:
+            owned = process.username().casefold() == psutil.Process().username().casefold()
+        if owned:
+            raise PermissionError("incomplete process paths")
+    return cwd or "", exe or "", argv or [], files or []
+
+
+def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
+    """Snapshot references, not names or ancestry: detached helpers outlive parents.
+
+    Match logical as well as physical installation paths. Never resolve arbitrary
+    argv against the filesystem (network paths, uv links to a shared Python),
+    log process data, or carry a partial negative result into retirement.
+    """
+    from vibe import upgrade
+
+    deadline = time.monotonic() + _PROCESS_SCAN_SECONDS
+    roots = {root, upgrade.atomic_uv_install_root().expanduser().absolute()}
+    # Config may already have resolved a symlinked custom or migrated home.
+    for home in (os.environ.get(paths.AVIBE_HOME_ENV), Path.home() / paths.LEGACY_HOME_DIRNAME):
+        if home:
+            roots.add(Path(home).expanduser().absolute() / "runtime" / "install-generations")
+    by_path: dict[str, set[Path]] = {}
+    for generation in candidates:
+        for base in roots:
+            by_path.setdefault(_path_key(str(base / generation.name)), set()).add(generation)
+    # Match a whole component (generation names may contain spaces), including
+    # paths embedded in --option=, quoted commands and -c arguments.
+    pattern = re.compile(r"(?:" + "|".join(map(re.escape, by_path)) + r''')(?=$|[/\s"'=:;,)])''')
+    kept: set[Path] = set()
+
+    def inspect(value: str) -> None:
+        for match in pattern.finditer(_path_key(value)):
+            kept.update(by_path[match.group()])
+
+    # process_iter caches Process.exe across exec and PID reuse. Use fresh
+    # objects without invalidating other controller users' psutil caches.
+    pids = psutil.pids()
+    if os.getpid() not in pids:
+        raise RuntimeError("incomplete process list")
+    for pid in pids:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("process scan budget exhausted")
+        try:
+            process = psutil.Process(pid)
+            if process.status() == psutil.STATUS_ZOMBIE:
+                continue
+            cwd, exe, argv, files = _inspect_process(process)
+            inspect(cwd)
+            inspect(exe)
+            for arg in argv:
+                inspect(arg)
+                path = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+                inspect(os.path.normpath(os.path.join(cwd, path.strip("\"'"))))
+            for opened in files:
+                inspect(opened.path)
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            continue
+    if time.monotonic() >= deadline:
+        raise TimeoutError("process scan budget exhausted")
+    return kept
+
+
 def _restart_is_unsettled() -> bool:
     from vibe import upgrade
 
@@ -320,13 +410,28 @@ def _launcher_targets(
     }
 
 
-def collect_install_generations(launcher: str | Path | None = None) -> list[Path]:
-    """Best-effort retirement after activation or successful runtime startup.
+def _settled_generations(root: Path, selected: Path | None) -> list[Path]:
+    if _restart_is_unsettled():
+        logger.info("Install generation collection deferred: restart in progress")
+        return []
+    generations = [
+        path for path in root.iterdir()
+        if not path.is_symlink() and path.is_dir() and path.resolve().parent == root
+    ]
+    # An explicit marker always counts. Only the legacy PID encoded in
+    # the selected directory name stops mattering on publication.
+    if any(
+        (generation != selected or (generation / INSTALLER_PID).exists())
+        and _installer_is_live(generation)
+        for generation in generations
+    ):
+        logger.info("Install generation collection deferred: installer handoff")
+        return []
+    return generations
 
-    Normally only the selected environment remains. Current invocation/official
-    runtime and concurrent handoffs may retain more temporarily. Old activation
-    receipts and arbitrary old processes are not prerequisites for collection.
-    """
+
+def collect_install_generations(launcher: str | Path | None = None) -> list[Path]:
+    """Best-effort retirement at activation, successful startup and idle sweeps."""
     from vibe import upgrade
 
     try:
@@ -342,19 +447,9 @@ def collect_install_generations(launcher: str | Path | None = None) -> list[Path
         # Same lock/path as installation, but optional maintenance must not make
         # startup wait behind a long package download.
         with upgrade.atomic_upgrade_lock(timeout_seconds=0):
-            if _restart_is_unsettled():
-                logger.info("Install generation collection deferred: restart in progress")
-                return []
-            generations = [
-                path for path in root.iterdir()
-                if not path.is_symlink() and path.is_dir() and path.resolve().parent == root
-            ]
             selected_generation = upgrade._launcher_generation(launcher_path, root)
-            if any(
-                generation != selected_generation and _installer_is_live(generation)
-                for generation in generations
-            ):
-                logger.info("Install generation collection deferred: installer handoff")
+            generations = _settled_generations(root, selected_generation)
+            if not generations:
                 return []
             managed = {
                 generation: installation for generation in generations
@@ -386,8 +481,20 @@ def collect_install_generations(launcher: str | Path | None = None) -> list[Path
                 generation for path in references
                 if (generation := upgrade._generation_for_path(path, root)) is not None
             )
+            candidates = managed.keys() - kept
+            if not candidates:
+                return []
+            try:
+                kept.update(_live_generations(root, candidates))
+            except Exception as exc:
+                logger.warning("Install generation collection deferred: process scan (%s)", type(exc).__name__)
+                return []
+            # Shell staging can start outside the install lock while we scan.
+            idle = candidates - kept
+            if not idle or set(_settled_generations(root, selected_generation)) != set(generations):
+                return []
             removed = []
-            for generation in managed.keys() - kept:
+            for generation in sorted(idle)[:_MAX_RETIREMENTS]:
                 try:
                     _retire_installation(generation, managed[generation][0])
                     removed.append(generation)
