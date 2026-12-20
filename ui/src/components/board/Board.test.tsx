@@ -255,6 +255,33 @@ describe('SessionCard', () => {
             hasAsk: false,
           }}
         />
+        <SessionCard
+          session={{
+            id: 'ses_go_ask',
+            title: '推进中带找你',
+            phase: 'go',
+            line: '仍在推进',
+            waitsOn: null,
+            stateAt: '',
+            parent: null,
+            hold: false,
+            hasAsk: true,
+          }}
+        />
+        <SessionCard
+          dense
+          session={{
+            id: 'ses_done_ask',
+            title: '完成但带找你',
+            phase: 'done',
+            line: '已合入',
+            waitsOn: null,
+            stateAt: '',
+            parent: null,
+            hold: false,
+            hasAsk: true,
+          }}
+        />
       </>,
     );
 
@@ -263,6 +290,19 @@ describe('SessionCard', () => {
     expect(signing.className).not.toContain('shadow-live-card-quiet');
     expect(signing.querySelector('[data-phase="blocked"]')?.className).toContain('bg-warm');
     expect(within(signing).getByText('找你')).toBeTruthy();
+
+    // Running Session with open ask keeps the working pulsing dot (NOT warm dot) and shows 「找你」.
+    const goAsk = container.querySelector('[data-live-session="ses_go_ask"]') as HTMLElement;
+    expect(goAsk.querySelector('[data-phase="go"]')).toBeTruthy();
+    expect(goAsk.querySelector('[data-phase="blocked"]')).toBeNull();
+    expect(within(goAsk).getByText('找你')).toBeTruthy();
+
+    // Dense quiet Session with open ask (not blocked) keeps quiet card styling and shows 「找你」.
+    const doneAsk = container.querySelector('[data-live-session="ses_done_ask"]') as HTMLElement;
+    expect(doneAsk.className).toContain('shadow-live-card-quiet');
+    expect(doneAsk.querySelector('[data-phase="done"]')).toBeTruthy();
+    expect(doneAsk.querySelector('[data-phase="blocked"]')).toBeNull();
+    expect(within(doneAsk).getByText('找你')).toBeTruthy();
 
     // Title alone when line & waitsOn are null (no empty subtitle paragraph/span).
     const codexWait = container.querySelector('[data-live-session="ses_codex_wait"]') as HTMLElement;

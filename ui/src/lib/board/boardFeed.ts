@@ -33,8 +33,10 @@ export interface BoardSession {
   state_at: string;
   line: string | null;
   waits_on: string | null;
-  /** Open `when=blocked` envelope on this Session: the ONLY source of the warm dot. */
+  /** Stopped for the reader (unanswered `when=blocked` ask AND no Turn running): the ONLY source of the warm dot and first-in-等待中 solid card. */
   blocked: boolean;
+  /** Count of open unanswered reply envelopes (`expects === 'reply'` and `answered_at === null`) on this Session; defaults to 0 when absent. */
+  asks_open?: number;
 }
 
 export interface BoardFeedResponse {
@@ -71,6 +73,11 @@ function normalizeStateSource(value: unknown): BoardStateSource {
   return value === 'digest' ? 'digest' : 'system';
 }
 
+function nonNegativeInt(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
 export function normalizeBoardBot(raw: unknown): BoardBot | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as RawObject;
@@ -102,6 +109,7 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
     line: optionalString(obj.line),
     waits_on: optionalString(obj.waits_on),
     blocked: obj.blocked === true,
+    asks_open: nonNegativeInt(obj.asks_open),
   };
 }
 

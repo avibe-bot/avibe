@@ -91,14 +91,15 @@ describe('deriveBoard', () => {
       bots: [bot('pm', '产品经理', '在带 2.5')],
       sessions: [
         session('w_plain_1', 'pm', 'wait'),
-        session('w_ask', 'pm', 'wait'),
+        session('w_ask', 'pm', 'wait', { asks_open: 1 }),
         session('w_plain_2', 'pm', 'wait'),
-        session('w_blocked', 'pm', 'wait', { blocked: true }),
-        session('w_read_only', 'pm', 'wait'),
-        session('w_answered', 'pm', 'wait'),
-        // A blocked session in `go` stays in `go`, sits first there, and carries warm dot + 找你.
+        session('w_blocked', 'pm', 'wait', { blocked: true, asks_open: 1 }),
+        session('w_read_only', 'pm', 'wait', { asks_open: 0 }),
+        session('w_answered', 'pm', 'wait', { asks_open: 0 }),
+        // A running Session with an open ask stays in `go`, sits ahead of plain `go` Sessions,
+        // keeps the working dot (`hold: false`), and shows 「找你」 (`hasAsk: true`).
         session('g_plain', 'pm', 'go'),
-        session('g_blocked', 'pm', 'go', { blocked: true }),
+        session('g_with_ask', 'pm', 'go', { blocked: false, asks_open: 1 }),
       ],
       asks: [
         ask('a_open', 'pm', { session_id: 'w_ask', expects: 'reply', when: 'today' }),
@@ -130,12 +131,45 @@ describe('deriveBoard', () => {
 
     const goCards = vm.lanes[0]!.columns.go.sessions;
     expect(goCards.map((c) => [c.id, c.hold, c.hasAsk])).toEqual([
-      ['g_blocked', true, true],
+      ['g_with_ask', false, true],
       ['g_plain', false, false],
     ]);
 
     // Lane head askCount counts only open asks wanting a reply (a_open + a_unblocked_session = 2).
     expect(vm.lanes[0]!.askCount).toBe(2);
+  });
+
+  it('derives 「找你」 from session.asks_open (> 0) on full and dense cards while keeping warm dot on blocked alone', () => {
+    const vm = deriveBoard({
+      bots: [bot('pm', '产品经理')],
+      sessions: [
+        session('s_stuck_ask', 'pm', 'stuck', { blocked: false, asks_open: 1 }),
+        session('s_go_ask', 'pm', 'go', { blocked: false, asks_open: 2 }),
+        session('s_wait_ask', 'pm', 'wait', { blocked: false, asks_open: 1 }),
+        session('s_done_ask', 'pm', 'done', { blocked: false, asks_open: 1 }),
+        session('s_done_zero', 'pm', 'done', { blocked: false, asks_open: 0 }),
+        session('s_done_absent', 'pm', 'done'),
+      ],
+      asks: [
+        // Answered ask does NOT trigger 「找你」 when asks_open is 0.
+        ask('a_done_ans', 'pm', {
+          session_id: 's_done_zero',
+          expects: 'reply',
+          when: 'today',
+          answered_at: '2026-12-20T11:30:00Z',
+        }),
+      ],
+    });
+
+    const lane = vm.lanes[0]!;
+    expect(lane.columns.stuck.sessions[0]).toMatchObject({ id: 's_stuck_ask', hold: false, hasAsk: true });
+    expect(lane.columns.go.sessions[0]).toMatchObject({ id: 's_go_ask', hold: false, hasAsk: true });
+    expect(lane.columns.wait.sessions[0]).toMatchObject({ id: 's_wait_ask', hold: false, hasAsk: true });
+    expect(lane.columns.done.sessions.map((c) => [c.id, c.hold, c.hasAsk])).toEqual([
+      ['s_done_ask', false, true],
+      ['s_done_zero', false, false],
+      ['s_done_absent', false, false],
+    ]);
   });
 
   it('folds quiet columns (wait, done) at 5 per lane on desktop while keeping active columns unfolded and full lists for phone', () => {
