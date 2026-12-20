@@ -15,6 +15,7 @@ from config.v2_config import V2Config, VibeCloudRemoteAccessConfig
 from core import mail
 from core.mail import Address, MailError, MailStore, instance_label, mailbox_enabled
 from storage import migrations
+from storage.agent_session_rows import try_reserve_write_lock
 from storage.db import create_sqlite_engine
 from storage.models import agent_sessions, agents, mail_letters, metadata, scopes, state_meta
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
@@ -24,7 +25,7 @@ NOW = datetime(2026, 12, 21, 12, tzinfo=timezone.utc)
 
 def _seed(conn):
     conn.execute(state_meta.insert().values(key="experimental.mailbox", value_json='{"enabled":true}', updated_at="t"))
-    for bot in ("alice", "bob", "carol", "dave", "main", "disabled", "other"):
+    for bot in ("alice", "bob", "carol", "dave", "main", "disabled", "other", "memory", "ops"):
         main = bot == "main"
         record = {"bot": {"handle": bot}}
         if main:
@@ -81,8 +82,9 @@ def test_paired_label_uses_only_final_suffix_and_letters_keep_their_written_addr
     assert root in store.list_for("bob")
     with pytest.raises(MailError, match="not_this_instance"):
         store.create("ses_alice", root.to_addr, "", "")
-    cloud.public_url = "https://[broken"
-    assert instance_label(store.config) == "local"
+    for url in ("https://[broken", "https://127.0.0.1:8080", "https://[::1]"):
+        cloud.public_url = url
+        assert instance_label(store.config) == "local"
 
 
 @pytest.mark.parametrize("label", ["local", "one-2", "3"])
@@ -126,7 +128,7 @@ def test_only_active_bot_sessions_send_and_only_enabled_vibey_bots_receive(store
     for sender in ("", "sesordinary", "ses_missing", "ses_disabled", "ses_other"):
         with pytest.raises(MailError, match="not_a_bot"):
             store.create(sender, "bob", "", "")
-    for target in ("missing", "other", "disabled"):
+    for target in ("missing", "other", "disabled", "memory", "ops"):
         with pytest.raises(MailError, match="unknown_bot"):
             store.create("ses_alice", target, "", "")
     with pytest.raises(MailError, match="self_address"):
@@ -137,13 +139,16 @@ def test_only_active_bot_sessions_send_and_only_enabled_vibey_bots_receive(store
 def test_size_is_utf8_bytes_but_subject_is_single_line_characters(store):
     body, subject = "🙂" * 8192, "界" * 200
     assert store.create("ses_alice", "bob", subject, body).size_bytes == 32768
-    for title, text in [(subject, body + "x"), (subject + "x", ""), ("a\nb", ""), ("end\r", ""), ("a\u2028b", "")]:
+    for control in (*range(32), 127, 0x85, 0x2028, 0x2029):
+        with pytest.raises(MailError, match="too_large"):
+            store.create("ses_alice", "bob", "a" + chr(control) + "b", "")
+    for title, text in [(subject, body + "x"), (subject + "x", "")]:
         with pytest.raises(MailError, match="too_large"):
             store.create("ses_alice", "bob", title, text)
     assert store.unread_count("bob") == 1
 
 
-def test_reply_chain_and_fresh_letter_inheritance_use_distinct_rules(store, monkeypatch):
+def test_reply_depth_and_recent_reads_are_both_hop_floors(store, monkeypatch):
     root = parent = store.create("ses_alice", "bob", "", "")
     for hop in range(1, 7):
         reply = store.create("ses_" + parent.to_bot, parent.from_bot, "", "", reply_to=parent.id)
@@ -155,15 +160,25 @@ def test_reply_chain_and_fresh_letter_inheritance_use_distinct_rules(store, monk
     assert store.inherited_hops("ses_bob") == 7
     assert store.inherited_hops("ses_alice") == 0
     _at(monkeypatch, minutes=30, microseconds=-1)
-    for reply_to in (parent.id, None):
+    for target, reply_to in (("alice", parent.id), ("alice", None), ("alice", root.id), ("carol", root.id)):
         with pytest.raises(MailError, match="hop_limit"):
-            store.create("ses_bob", "alice", "", "", reply_to=reply_to)
-    assert store.create("ses_bob", "alice", "", "", reply_to=root.id).hops == 1
+            store.create("ses_bob", target, "", "", reply_to=reply_to)
     _at(monkeypatch, minutes=30)
     assert store.create("ses_bob", "alice", "", "").hops == 0
     store.read("bob", [root.id], "ses_bob")
     fresh = store.create("ses_bob", "carol", "", "")
     assert fresh.hops == 1 and fresh.thread_id == fresh.message_id and fresh.in_reply_to is None
+
+
+def test_old_parent_cannot_reset_a_recent_read_even_across_recipients(store, monkeypatch):
+    root = store.create("ses_alice", "bob", "", "")
+    _at(monkeypatch, days=1)
+    reply = store.create("ses_bob", "alice", "", "", reply_to=root.id)
+    recent = store.create("ses_alice", "bob", "", "", reply_to=reply.id)
+    store.read("bob", [recent.id], "ses_bob")
+    for target in ("alice", "carol"):
+        sent = store.create("ses_bob", target, "", "", reply_to=root.id)
+        assert sent.hops == 3 and sent.in_reply_to == root.message_id
 
 
 def test_scoped_reads_order_marking_and_envelope_only_views(store, monkeypatch):
@@ -225,6 +240,38 @@ def test_pair_limit_includes_read_letters_and_rounds_retry_up(store, monkeypatch
     assert store.create("ses_alice", "carol", "", "")
     _at(monkeypatch, hours=1)
     assert store.create("ses_alice", "bob", "", "")
+
+
+def test_retry_waits_for_both_sender_and_pair_windows(store, monkeypatch):
+    for recipient in ("carol", "dave", "bob"):
+        if recipient == "bob":
+            _at(monkeypatch, minutes=20)
+        for _ in range(10):
+            store.create("ses_alice", recipient, "", "")
+    _at(monkeypatch, minutes=50)
+    with pytest.raises(MailError, match="rate_limited") as exc:
+        store.create("ses_alice", "bob", "", "")
+    # Sender slots reopen in 10 minutes, but bob's first slot takes 30.
+    assert exc.value.retry_after == 1800
+
+
+def test_creator_owns_writer_slot_from_first_limit_read_through_insert(store):
+    # Probe synchronously from a second connection. A thread race alone can
+    # accidentally serialize even when neither writer reserved the slot.
+    probes = []
+    with store.engine.connect() as competitor:
+        @event.listens_for(store.engine, "before_cursor_execute")
+        def probe(conn, cursor, sql, *args):
+            if "mail_letters" in sql and sql.startswith(("SELECT", "INSERT")):
+                assert not try_reserve_write_lock(competitor)
+                probes.append(sql.split()[0])
+
+        try:
+            store.create("ses_alice", "bob", "", "")
+        finally:
+            event.remove(store.engine, "before_cursor_execute", probe)
+        assert probes[0] == "SELECT" and probes[-1] == "INSERT"
+        assert try_reserve_write_lock(competitor)
 
 
 @pytest.mark.parametrize("error", ["mailbox_full", "rate_limited"])

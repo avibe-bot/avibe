@@ -9,6 +9,7 @@ import secrets
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
 from typing import Iterator, Sequence
 from urllib.parse import urlsplit
 
@@ -18,7 +19,7 @@ from sqlalchemy.engine import Connection, Engine
 from config.v2_config import V2Config
 from core.bots import BOT_BACKEND, bot_handle_for_session_id, is_valid_handle, list_bots_in
 from core.vibe_agents import MAIN_BOT_HANDLE
-from storage.agent_session_rows import reserve_write_lock, visible_bot_session_agent_id
+from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock, visible_bot_session_agent_id
 from storage.models import mail_letters as letters, state_meta
 
 MAX_BODY_BYTES = 32 * 1024
@@ -64,6 +65,12 @@ def instance_label(config: V2Config) -> str:
         try:
             host = urlsplit(cloud.public_url).hostname or ""
         except ValueError:
+            return "local"
+        try:
+            ip_address(host.rstrip("."))
+        except ValueError:
+            pass
+        else:
             return "local"
         slug, _, domain = host.partition(".")
         label = slug.removesuffix("-app")
@@ -204,13 +211,14 @@ class MailStore:
             target = Address.parse(to, label)
             if target.bot == sender:
                 raise MailError("self_address")
-            if not any(b.handle == target.bot and b.agent.enabled and b.agent.backend == BOT_BACKEND
-                       for b in list_bots_in(conn)):
+            if target.bot in SYSTEM_BOT_HANDLES or not any(
+                b.handle == target.bot and b.agent.enabled and b.agent.backend == BOT_BACKEND for b in list_bots_in(conn)
+            ):
                 raise MailError("unknown_bot")
             if len(body) > MAX_BODY_BYTES or len(subject) > MAX_SUBJECT_CHARS:
                 raise MailError("too_large")
             size = len(body.encode("utf-8"))
-            if size > MAX_BODY_BYTES or (subject and subject.splitlines() != [subject]):
+            if size > MAX_BODY_BYTES or re.search(r"[\x00-\x1f\x7f\x85\u2028\u2029]", subject):
                 raise MailError("too_large")
 
             now = _now()
@@ -221,7 +229,8 @@ class MailStore:
                 )).first()
                 if parent is None:
                     raise LookupError(reply_to)
-            hops = parent.hops + 1 if parent else _inherited_hops(conn, session_id, now)
+            # Replying to an older thread must not reset a recent read's hop floor.
+            hops = max(parent.hops + 1 if parent else 0, _inherited_hops(conn, session_id, now))
             if hops > MAX_HOPS:
                 raise MailError("hop_limit")
             _check_rates(conn, sender, target.bot, now)
