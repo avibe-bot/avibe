@@ -50,6 +50,12 @@ vibe mcp-add local-tools --env MODE=readonly -- python server.py
 vibe mcp-add --json-stdin < servers.json
 ```
 
+For a keyless public Streamable HTTP endpoint (such as [Health Vietnam](https://github.com/healthvietnam/healthvietnam.com) — 12 read-only informational tools for medical reference guides and WHO Asia-Pacific clinical calculators; pass de-identified parameters only, never PII/PHI):
+
+```bash
+vibe mcp-add --transport http health-vietnam https://healthvietnam.com/mcp --header 'User-Agent: avibe/mcp-hub'
+```
+
 - Supported transports are stdio and Streamable HTTP. SSE is not supported. HTTP servers that advertise OAuth can be logged in from the Skills page or with `vibe mcp <name> --login`.
 - Add never writes Claude/Codex/OpenCode files.
 - A Hub-entered `cwd` must be absolute.
