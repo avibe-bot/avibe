@@ -10260,6 +10260,15 @@
     }
   },
   "live": {
+    "title": "Board",
+    "expand": "Open",
+    "collapse": "Close",
+    "phase": {
+      "stuck": "Stuck",
+      "go": "Working",
+      "wait": "Waiting",
+      "done": "Done today"
+    },
     "asks": "{{n}} for you",
     "asks.title": "For you",
     "asks.of": "From {{name}}",

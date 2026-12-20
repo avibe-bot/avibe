@@ -12,6 +12,7 @@ import {
   tierOfAsk,
 } from './groupAsks';
 import type { AskActionError, AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
+import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 
 /** Default in-place hold after a quick-reply tap before the row moves to `你回过`. */
 export const DEFAULT_REPLY_HOLD_MS = 1000;
@@ -19,7 +20,7 @@ export const DEFAULT_REPLY_HOLD_MS = 1000;
 export interface UseAsksOptions {
   /** Scope rows to one Bot's lane; omit for all Bots. */
   botHandle?: string | null;
-  /** Defaults to false (inert: zero network reads, zero SSE subscriptions) until caller passes the experimental switch. */
+  /** Overrides `useWhiteboardEnabled()` (which defaults to false: zero network reads, zero SSE subscriptions). */
   enabled?: boolean;
   /** How long a tapped row stays in place showing 「你 刚刚 回过：…」 before moving to 你回过. */
   replyHoldMs?: number;
@@ -92,7 +93,9 @@ function parseAlreadyAnswered(value: unknown): { choice: string | null } | null 
 }
 
 export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
-  const { botHandle = null, enabled: callerEnabled = false, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const whiteboardEnabled = useWhiteboardEnabled();
+  const { botHandle = null, enabled: enabledOverride, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const callerEnabled = enabledOverride ?? whiteboardEnabled;
   const { connectWorkbenchEvents, sendSessionMessage } = useApi();
 
   // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
@@ -679,5 +682,36 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     answer,
     openRow,
     refresh: runFetch,
+  };
+}
+
+/**
+ * Derive a single-Bot view from a shared all-Bots `UseAsksResult` without issuing a second
+ * `/api/inbox/envelopes` request. Preserves held tiers and keeps mutations synchronized between
+ * the summary strip and an open `AsksListPopover`.
+ */
+export function scopeAsksResult(
+  asks: UseAsksResult,
+  botHandle: string | null | undefined,
+): UseAsksResult {
+  if (!botHandle) return asks;
+  const rows = filterAsksByBot(asks.rows, botHandle);
+  const groups: AskGroup[] = [];
+  for (const group of asks.groups) {
+    const filtered = filterAsksByBot(group.rows, botHandle);
+    if (filtered.length > 0) groups.push({ tier: group.tier, rows: filtered });
+  }
+  const counts = asks.enabled ? askCounts(rows) : EMPTY_COUNTS;
+  const lastDismissed =
+    asks.lastDismissed && (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === botHandle
+      ? asks.lastDismissed
+      : null;
+
+  return {
+    ...asks,
+    rows,
+    groups,
+    counts,
+    lastDismissed,
   };
 }

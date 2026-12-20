@@ -132,12 +132,14 @@ function makeFixtures(rows: EnvelopeRow[], bots = boardBots): WorkbenchFixtures 
     '/api/devices/requests/pending': { requests: [], current_device_id: null },
     '/api/config': { ...settingsConfig, language: undefined },
     '/api/session': { remote: true, authenticated: true, email: 'owner@example.com' },
+    '/api/board': { enabled: false, bots: [], sessions: [] },
     '/api/inbox/envelopes': { enabled: true, rows, truncated: false },
     'POST /api/inbox/envelopes/cso_wrapup/dismiss': { ok: true },
     'POST /api/inbox/envelopes/cso_wrapup/reopen': { ok: true },
     'POST /api/sessions/ses_cso_panel/messages': { id: 'reply_1' },
   };
   return vaultFixtures(api, {
+    sessionWhiteboard: true,
     bots,
     botStatus: { ses_pm: 'running' },
     inboxSessions: teamInbox,

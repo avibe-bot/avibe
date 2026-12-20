@@ -74,8 +74,16 @@ describe('useAsks', () => {
     vi.useRealTimers();
   });
 
-  it('defaults to off and stays completely inert with zero requests and zero SSE subscriptions', () => {
-    const { result } = renderHook(() => useAsks());
+  it('defaults to off when session-whiteboard is off and stays completely inert with zero requests and zero SSE subscriptions', () => {
+    const defaultHook = renderHook(() => useAsks());
+    expect(defaultHook.result.current.enabled).toBe(false);
+    expect(defaultHook.result.current.rows).toEqual([]);
+    expect(defaultHook.result.current.groups).toEqual([]);
+    expect(mockApiFetch).not.toHaveBeenCalled();
+    expect(mockConnectWorkbenchEvents).not.toHaveBeenCalled();
+    defaultHook.unmount();
+
+    const { result } = renderHook(() => useAsks({ enabled: false }));
     expect(result.current.enabled).toBe(false);
     expect(result.current.rows).toEqual([]);
     expect(result.current.groups).toEqual([]);

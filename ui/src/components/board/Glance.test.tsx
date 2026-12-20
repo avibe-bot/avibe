@@ -1,0 +1,368 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
+import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
+import i18n from '@/i18n';
+import { deriveGlance, type BoardBot, type BoardSession, type EnvelopeRow } from '@/lib/board';
+import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
+import { InboxPage } from '@/components/workbench/InboxPage';
+
+import { Glance } from './Glance';
+import { GlanceMount } from './GlanceMount';
+
+const mockApiFetch = vi.hoisted(() => vi.fn());
+const mockSendSessionMessage = vi.hoisted(() => vi.fn());
+const mockConnectWorkbenchEvents = vi.hoisted(() => vi.fn(() => () => {}));
+
+vi.mock('@/lib/apiFetch', () => ({
+  apiFetch: (...args: unknown[]) => mockApiFetch(...args),
+}));
+
+vi.mock('@/context/ApiContext', () => ({
+  useApi: () => ({
+    connectWorkbenchEvents: mockConnectWorkbenchEvents,
+    sendSessionMessage: mockSendSessionMessage,
+  }),
+}));
+
+vi.mock('@/context/BotsContext', () => ({
+  useBots: () => ({
+    enabled: true,
+    bots: [],
+    botForSession: () => undefined,
+    botForHandle: (handle: string) =>
+      handle === 'pm'
+        ? { handle: 'pm', display_name: '产品经理', avatar: { kind: 'emoji', emoji: '🧭', hue: 42 }, session_id: 'ses_pm' }
+        : handle === 'cso'
+          ? { handle: 'cso', display_name: '首席安全官', avatar: { kind: 'emoji', emoji: '🛡️', hue: 200 }, session_id: 'ses_cso' }
+          : undefined,
+    displayName: (bot: { display_name?: string; handle: string }) => bot.display_name ?? bot.handle,
+  }),
+}));
+
+const NOW = Date.UTC(2026, 11, 20, 12, 0, 0);
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeBot(handle: string, name: string, sentence: string | null = null): BoardBot {
+  return { handle, name, sentence };
+}
+
+function makeSession(
+  session_id: string,
+  lane_bot_handle: string,
+  state: BoardSession['state'],
+  blocked = false,
+): BoardSession {
+  return {
+    session_id,
+    title: session_id,
+    lane_bot_handle,
+    dispatched_by_title: null,
+    state,
+    state_source: 'system',
+    state_at: new Date(NOW).toISOString(),
+    line: null,
+    waits_on: null,
+    blocked,
+  };
+}
+
+function makeAsk(
+  message_id: string,
+  lane_bot_handle: string,
+  overrides: Partial<EnvelopeRow> = {},
+): EnvelopeRow {
+  return {
+    message_id,
+    session_id: `ses_${message_id}`,
+    session_title: null,
+    lane_bot_handle,
+    bot_handle: lane_bot_handle,
+    dispatched_by_session_id: null,
+    dispatched_by_title: null,
+    subject: `Subject ${message_id}`,
+    expects: 'reply',
+    when: 'whenever',
+    created_at: new Date(NOW - 60_000).toISOString(),
+    answered_at: null,
+    buttons: [],
+    chosen: null,
+    ...overrides,
+  };
+}
+
+function RouteProbe() {
+  const loc = useLocation();
+  return <div data-testid="route-probe">{`${loc.pathname}${loc.search}`}</div>;
+}
+
+const emptyInboxState: InboxState = {
+  inboxSessions: [],
+  unreadBySession: {},
+  totalUnread: 0,
+  unreadSessions: 0,
+  unreadByCategory: { bot: 0, session: 0 },
+  badgeTotal: 0,
+  nextCursor: null,
+  feedStatus: 'loaded',
+  loading: false,
+  loadingMore: false,
+  refresh: async () => {},
+  loadMore: async () => {},
+  markRead: async () => true,
+  activateFeed: () => () => {},
+};
+
+describe('Glance view', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh');
+    mockApiFetch.mockReset();
+    mockSendSessionMessage.mockReset();
+    mockConnectWorkbenchEvents.mockClear();
+  });
+
+  afterEach(async () => {
+    cleanup();
+    await i18n.changeLanguage('zh');
+  });
+
+  it('renders head, bots, null sentences omitted, wordless dots in column order, top 2 asks, tails, and no foot handle by default', () => {
+    const vm = deriveGlance({
+      bots: [
+        makeBot('pm', '产品经理', '2.4 已发布；在带 2.5'),
+        makeBot('cso', '首席安全官', null),
+      ],
+      sessions: [
+        makeSession('s_stuck', 'pm', 'stuck'),
+        makeSession('s_go', 'pm', 'go'),
+        makeSession('s_wait_block', 'pm', 'wait', true),
+        makeSession('s_done', 'pm', 'done'),
+      ],
+      asks: [
+        makeAsk('a1', 'pm', { when: 'blocked', subject: '签名的密码改为保护档' }),
+        makeAsk('a2', 'pm', { when: 'today', subject: '每周用量报告上不上 2.5' }),
+        makeAsk('a3', 'pm', { when: 'whenever', subject: '更新公告写哪几项' }),
+        makeAsk('a4', 'cso', { expects: 'read', subject: '外置盘腾出 170 GB' }),
+      ],
+    });
+
+    const onOpenAsk = vi.fn();
+    const onOpenList = vi.fn();
+
+    const { container } = render(
+      <Glance
+        lanes={vm.lanes}
+        allClear={vm.allClear}
+        onOpenAsk={onOpenAsk}
+        onOpenList={onOpenList}
+      />,
+    );
+
+    expect(screen.getByText('现场')).toBeTruthy();
+    expect(screen.queryByText('没有事找你')).toBeNull();
+    expect(screen.getByText('2.4 已发布；在带 2.5')).toBeTruthy();
+    expect(screen.getByText('签名的密码改为保护档')).toBeTruthy();
+    expect(screen.getByText('每周用量报告上不上 2.5')).toBeTruthy();
+    expect(screen.queryByText('更新公告写哪几项')).toBeNull();
+    expect(screen.getByText('还有 1 件')).toBeTruthy();
+    expect(screen.getByText('1 条看一眼')).toBeTruthy();
+
+    // Never uses 等你 anywhere.
+    expect(container.textContent).not.toContain('等你');
+
+    // No foot handle unless onExpand is supplied.
+    expect(container.querySelector('[data-glance-handle]')).toBeNull();
+    expect(screen.queryByText('展开')).toBeNull();
+
+    // Dot columns in exact order stuck -> go -> wait -> done, with warm dot on blocked session
+    // and working pulse class on `go` dot only.
+    const cols = Array.from(container.querySelectorAll('[data-dot-column]')).map((el) =>
+      el.getAttribute('data-dot-column'),
+    );
+    expect(cols).toEqual(['stuck', 'go', 'wait', 'done']);
+    const goDot = container.querySelector('[data-dot-column="go"] span') as HTMLElement;
+    expect(goDot.className).toContain('live-dot-pulse');
+    expect(goDot.style.animationDelay).toMatch(/^-\d+(\.\d+)?s$/);
+    const warmDot = container.querySelector('[data-dot-column="wait"] span') as HTMLElement;
+    expect(warmDot.getAttribute('data-phase')).toBe('blocked');
+    expect(warmDot.className).not.toContain('live-dot-pulse');
+
+    // Clicking an ask line calls onOpenAsk; clicking a tail calls onOpenList.
+    fireEvent.click(screen.getByText('签名的密码改为保护档'));
+    expect(onOpenAsk).toHaveBeenCalledWith(expect.objectContaining({ kind: 'envelope', id: 'a1' }));
+    fireEvent.click(screen.getByText('还有 1 件'));
+    expect(onOpenList).toHaveBeenCalledWith('pm');
+  });
+
+  it('shows 没有事找你 on a quiet day and renders the optional foot handle only when onExpand is given', () => {
+    const onExpand = vi.fn();
+    const vm = deriveGlance({
+      bots: [makeBot('pm', '产品经理', '一切正常')],
+      sessions: [makeSession('s_go', 'pm', 'go')],
+      asks: [],
+    });
+
+    render(<Glance lanes={vm.lanes} allClear={vm.allClear} onExpand={onExpand} />);
+    expect(screen.getByText('没有事找你')).toBeTruthy();
+    const handle = screen.getByRole('button', { name: '展开' });
+    fireEvent.click(handle);
+    expect(onExpand).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('GlanceMount interactive wiring', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh');
+    mockApiFetch.mockReset();
+    mockSendSessionMessage.mockReset();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('opens an ask at /chat/<sid>?msg=<mid> and opens that Bot’s scoped 找你 list from the tail', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [
+            makeBot('pm', '产品经理', '在带 2.5'),
+            makeBot('cso', '首席安全官', '安全收尾'),
+          ],
+          sessions: [makeSession('ses_s1', 'pm', 'wait', true)],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({
+          enabled: true,
+          rows: [
+            makeAsk('pm_1', 'pm', { session_id: 'ses_signing', when: 'blocked', subject: '签名的密码改为保护档' }),
+            makeAsk('pm_2', 'pm', { when: 'today', subject: '每周用量报告上不上 2.5' }),
+            makeAsk('pm_3', 'pm', { when: 'whenever', subject: '更新公告写哪几项' }),
+            makeAsk('cso_1', 'cso', { when: 'blocked', subject: '密钥轮换给个时段' }),
+          ],
+          truncated: false,
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route path="/inbox" element={<GlanceMount />} />
+            <Route path="/chat/:sessionId" element={<RouteProbe />} />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('还有 1 件')).toBeTruthy());
+
+    // Clicking 「还有 1 件」 opens pm's scoped 找你 list (shows pm_3, never cso_1).
+    fireEvent.click(screen.getByText('还有 1 件'));
+    await waitFor(() => expect(screen.getByText('产品经理 找你')).toBeTruthy());
+    expect(screen.getByText('更新公告写哪几项')).toBeTruthy();
+    expect(screen.queryByText('首席安全官 找你')).toBeNull();
+
+    // Clicking an ask line navigates to /chat/<sid>?msg=<mid>.
+    fireEvent.click(screen.getAllByText('签名的密码改为保护档')[0]!);
+    await waitFor(() =>
+      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_signing?msg=pm_1'),
+    );
+  });
+});
+
+describe('InboxPage mount gating', () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage('zh');
+    mockApiFetch.mockReset();
+    mockConnectWorkbenchEvents.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  function renderInbox(sessionWhiteboard: boolean) {
+    return render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard,
+          }}
+        >
+          <WorkbenchInboxContext.Provider value={emptyInboxState}>
+            <InboxPage onOpenSearch={() => {}} />
+          </WorkbenchInboxContext.Provider>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+  }
+
+  it('makes ZERO requests and leaves the Inbox DOM unchanged when session-whiteboard is off', () => {
+    const { container } = renderInbox(false);
+    expect(mockApiFetch).not.toHaveBeenCalled();
+    expect(mockConnectWorkbenchEvents).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-glance]')).toBeNull();
+    expect(screen.queryByText('现场')).toBeNull();
+  });
+
+  it('renders no summary when session-whiteboard is on but GET /api/board returns 404', async () => {
+    mockApiFetch.mockImplementation(async () => jsonResponse({ error: 'not_found' }, 404));
+    const { container } = renderInbox(true);
+    await waitFor(() =>
+      expect(mockApiFetch.mock.calls.some(([url]) => url === '/api/board')).toBe(true),
+    );
+    expect(container.querySelector('[data-glance]')).toBeNull();
+  });
+
+  it('mounts Glance at the top of Inbox above mobile search when session-whiteboard and E4 are active', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [makeSession('s1', 'pm', 'go')],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    const { container } = renderInbox(true);
+    await waitFor(() => expect(container.querySelector('[data-glance]')).toBeTruthy());
+
+    const glance = container.querySelector('[data-glance]')!;
+    const searchBtn = screen.getByRole('button', { name: /搜索/ });
+    // Glance precedes the mobile search button in DOM order.
+    expect(
+      Boolean(glance.compareDocumentPosition(searchBtn) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+  });
+});

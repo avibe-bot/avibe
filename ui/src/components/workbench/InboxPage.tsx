@@ -15,6 +15,7 @@ import type { InboxSession } from '../../context/ApiContext';
 import type { Bot } from '../../lib/bots';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { InboxCard } from './InboxCard';
+import { GlanceMount } from '../board/GlanceMount';
 import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsContext';
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
@@ -532,6 +533,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
           </button>
         </div>
       </div>
+
+      {/* 现场 closed summary (behind session-whiteboard, default off): first item
+          under the desktop header, and first item on phone above mobile search. */}
+      <GlanceMount />
 
       {/* Mobile search entry: the search bar a phone app keeps at the top of a list
           (iOS, WeChat, Telegram, Lark) -- a 36px rounded field one shade off the page,
