@@ -1217,7 +1217,8 @@ _TERM_SURVIVING_TOOL = 'trap \'echo TERM > "$1"\' TERM; while :; do sleep 1; don
 
 def _exited(process: psutil.Process) -> bool:
     try:
-        return not process.is_running() or process.status() == psutil.STATUS_ZOMBIE
+        # Linux can report X (dead) between zombie and PID removal during reaping.
+        return not process.is_running() or process.status() in {psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD}
     except psutil.NoSuchProcess:
         return True
 
