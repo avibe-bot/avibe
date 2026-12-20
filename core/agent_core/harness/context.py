@@ -123,7 +123,7 @@ CLEARED_PLACEHOLDER = (
     "[Old tool result cleared to save context. Re-run the tool or re-read the file if you need it again.]"
 )
 
-#: A checkpoint request asks for at most this many output tokens, its reasoning included (section 6).
+#: Checkpoint admission and follow-up ceiling. A first max-effort request may use spare room after admission.
 CHECKPOINT_MAX_TOKENS = 64_000
 CHECKPOINT_TRUNCATED = (
     "[Output truncated to fit this checkpoint turn: showing about {shown} of {total} tokens. "
@@ -702,7 +702,7 @@ def output_tokens(capabilities: ModelCapabilities, configured: int) -> int:
 
 
 def checkpoint_max_tokens(capabilities: ModelCapabilities, configured: int) -> int:
-    """A checkpoint request's ``max_tokens``: ``min(64,000, O)`` (section 6)."""
+    """A checkpoint's output reserve and follow-up cap: ``min(64,000, O)`` (section 6)."""
     return min(CHECKPOINT_MAX_TOKENS, output_tokens(capabilities, configured))
 
 
@@ -801,9 +801,13 @@ class Budget:
         return self.est + self.output <= self.input_limit
 
     @property
+    def checkpoint_output_room(self) -> int:
+        """Output space after the composed first request and its 3% estimation margin."""
+        return self.input_limit - self.est - math.ceil(MARGIN_RATIO * min(self.input_limit, self.window))
+
+    @property
     def can_start_checkpoint(self) -> bool:
-        """Even with the entire prompt counted, leave 3% for estimation error on the first request."""
-        return self.est + self.output + math.ceil(MARGIN_RATIO * min(self.input_limit, self.window)) <= self.input_limit
+        return self.output <= self.checkpoint_output_room
 
     @property
     def over_image_guardrail(self) -> bool:

@@ -318,7 +318,7 @@ turn runs inside the caller's run, in these steps:
      messages (hook state, which are not rows; C-5 §3 step 6), then `prefix(caller, (latest, units))`, then `prompt`,
      then the turn so far, as `_fork` composes it today (`loop.py:1284-1302`).
    - It uses the caller's endpoint, system prompt, tool definitions, and reasoning settings. `max_tokens` comes from
-     the spec, per route.
+     the spec per route, with C-9 §6's first-request extension for max-effort checkpoints.
    - The request actually composed is budgeted. One that cannot fit is never sent, and the turn fails as an overflow.
    - The dry run that decides whether to start (`side_turn_fits`; C-9's `_fork_fits`, `:1304-1309`) composes the same
      request, rehydrated messages included (C-9 §10, invariant 1).
@@ -510,7 +510,7 @@ through `reserve_forked_session`:
 
 - When to compact: the trigger, the overflow ladder, and the bounds.
 - Which prefix to use: the whole view for a normal checkpoint, or `units` from `rolling_cut` for a rolling one.
-- The checkpoint request and `max_tokens = min(64,000, O)`.
+- The checkpoint request and its `min(64,000, O)` reserve (C-9 §6).
 - The validator (the side turn's check, with its one repair), the row, and the events.
 
 Behavior does not change. The C-9 tests pass, with only the audit kind renamed.

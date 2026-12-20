@@ -2485,7 +2485,8 @@ class Agent:
         turn = self._checkpoint_turn(request, view, plan, cut, mode="rolling", reason="overflow", skip_units=skip)
         empty = replace(turn, skip_units=len(view.units))
         fixed = self._side_request(system, selected, empty, view, (), None)[2]
-        room = fixed.input_limit - fixed.output - fixed.margin - fixed.est
+        # Select history against the ordinary reserve, not the bonus space an empty view would offer.
+        room = fixed.input_limit - turn.max_tokens(selected.capabilities) - fixed.margin - fixed.est
         start = len(view.units)
         while start > skip:
             room -= unit_tokens(view.units[start - 1], extra=fixed.extra)
@@ -2953,7 +2954,15 @@ class Agent:
         request, tools = self._built(
             system, route, messages=(*self._rehydrated(), *transcript), max_tokens=turn.max_tokens(route.capabilities)
         )
-        return request, tools, budget(request, route.capabilities, transcript=transcript, anchor=anchor)
+        plan = budget(request, route.capabilities, transcript=transcript, anchor=anchor)
+        if turn.purpose == "checkpoint" and not so_far and request.reasoning_effort == "max":
+            # Reasoning alone can consume the checkpoint reserve. Only grow it, so a view that would
+            # fail admission still takes the overflow ladder. Tool accounting uses the actual cap sent.
+            output = min(output_tokens(route.capabilities, self.max_tokens), plan.checkpoint_output_room)
+            if output > plan.output:
+                request = replace(request, max_tokens=output)
+                plan = replace(plan, output=output)
+        return request, tools, plan
 
     def _turn_usage(self, start: int) -> Optional[Usage]:
         """The usage every attempt of a side turn reported, from the ledger."""
