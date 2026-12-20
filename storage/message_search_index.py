@@ -23,13 +23,15 @@ from sqlalchemy.sql.selectable import Subquery
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
+from core.read_attribution import track_read_op
 from storage.db import SQLITE_BUSY_TIMEOUT_MS, _is_sqlite_busy
 from vibe.message_types import types_with
 
 logger = logging.getLogger(__name__)
 
 # Keep writer-lock occupancy small, even for messages with large rendered text.
-BATCH_SIZE = 16
+BATCH_SIZE = 16  # Keep historical backfill transactions short.
+DIRTY_BATCH_SIZE = 64  # Avoid splitting ordinary steady-state bursts into tiny FTS segments.
 # Bounded legacy prune parameters: scan outside write lock, delete in tiny
 # transactions so live writers always win.
 PRUNE_SCAN_BATCH = 256
@@ -294,15 +296,17 @@ def _unsupported(exc: OperationalError) -> bool:
 
 
 def _index_message(conn: Connection, message_id: str, content_text: str | None) -> None:
+    inserted = False
     if content_text is not None:
-        conn.exec_driver_sql(
+        inserted = conn.exec_driver_sql(
             "INSERT OR IGNORE INTO message_search_documents (message_id) VALUES (?)", (message_id,)
-        )
+        ).rowcount > 0
     docid = conn.exec_driver_sql(
         "SELECT id FROM message_search_documents WHERE message_id = ?", (message_id,)
     ).scalar()
     if docid is not None:
-        conn.exec_driver_sql("DELETE FROM message_search_fts WHERE rowid = ?", (docid,))
+        if not inserted:
+            conn.exec_driver_sql("DELETE FROM message_search_fts WHERE rowid = ?", (docid,))
         if content_text is None:
             conn.exec_driver_sql("DELETE FROM message_search_documents WHERE id = ?", (docid,))
         else:
@@ -623,7 +627,7 @@ def _run_batch_detailed(engine: Engine, *, cancel_event: Event | None = None) ->
                         LEFT JOIN messages AS m ON m.id = q.message_id
                         ORDER BY q.message_id LIMIT ?
                     """,
-                        (*searchable_types, BATCH_SIZE),
+                        (*searchable_types, DIRTY_BATCH_SIZE),
                     ).all()
                     if rows:
                         batch_kind = "dirty"
@@ -699,6 +703,7 @@ def run_batch(engine: Engine, *, cancel_event: Event | None = None) -> str:
     return _run_batch_detailed(engine, cancel_event=cancel_event).status
 
 
+@track_read_op("fts_maintenance")
 def run_pass(engine: Engine, *, cancel_event: Event | None = None) -> str:
     """Background maintenance only: bounded work, with writer opportunities between batches.
 

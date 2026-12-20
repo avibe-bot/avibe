@@ -66,6 +66,7 @@ def _accepted_input(
     message_type: str,
     text: str | None,
     metadata: dict[str, Any] | None = None,
+    backend: str = "vibey",
 ) -> tuple[str, str]:
     delivery_id = f"dlv_recovery_{session_id}_{ordinal}"
     turn_id = f"turn_recovery_{session_id}_{ordinal}"
@@ -94,7 +95,7 @@ def _accepted_input(
             conn,
             turn_id=turn_id,
             session_id=session_id,
-            backend="vibey",
+            backend=backend,
             deliveries=[delivery],
             dispatch_text=dispatch_text,
         )
@@ -299,6 +300,83 @@ def test_recovery_excludes_hidden_history_before_delivery_and_attachment_hydrati
     delivery_lookups.clear()
     assert agent._sessions_with_unconsumed_inputs() == [_SESSION]
     assert delivery_lookups == []
+
+
+def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):
+    agent = _agent(recovery_engine)
+    ordinary = dict(author="user", source="user", message_type="user", text="pending")
+    with recovery_engine.begin() as conn:
+        for i in range(80):
+            _insert_session(conn, f"other-{i}")
+    for i in range(80):
+        _accepted_input(recovery_engine, f"other-{i}", i, backend="claude", **ordinary)
+    _accepted_input(recovery_engine, _SESSION, 100, **ordinary)
+    _accepted_input(recovery_engine, "other-1", 101, **ordinary)
+    for analyzed in (False, True):
+        if analyzed:
+            with recovery_engine.begin() as conn:
+                conn.exec_driver_sql("ANALYZE")
+        assert agent._sessions_with_unconsumed_inputs() == sorted([_SESSION, "other-1"])
+        plan = _recovery_query_plan(recovery_engine, agent._sessions_with_unconsumed_inputs)
+        assert "SEARCH session_turns USING COVERING INDEX ix_session_turns_recovery_owner (backend=?)" in plan, plan
+        assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id=?)" in plan, plan
+        assert "SCAN messages" not in plan and "SCAN message_deliveries" not in plan, plan
+
+
+def test_consumed_vibey_history_does_not_drive_input_recovery(recovery_engine):
+    from storage.models import message_deliveries as deliveries, messages, session_turns
+
+    ordinary = dict(author="user", source="user", message_type="user", text="pending")
+    _accepted_input(recovery_engine, _SESSION, 0, **ordinary)
+    with recovery_engine.begin() as conn:
+        # Clone one real, completed acceptance; only the non-Vibey inputs remain unconsumed.
+        conn.execute(messages.update().values(context_seq=1))
+        turn, delivery, message = [dict(conn.execute(table.select()).mappings().one())
+                                   for table in (session_turns, deliveries, messages)]
+        _insert_session(conn, "claude")
+        conn.execute(session_turns.insert(), [
+            dict(turn, id=f"t{i}", initial_delivery_id=f"d{i}", start_attempt_id=f"a{i}") for i in range(1, 2000)
+        ])
+        conn.execute(messages.insert(), [dict(message, id=f"d{i}", context_seq=i + 1) for i in range(1, 2000)])
+        conn.execute(deliveries.insert(), [
+            dict(delivery, id=f"d{i}", message_id=f"d{i}", turn_id=f"t{i}") for i in range(1, 2000)
+        ])
+    for i in range(100):
+        _accepted_input(recovery_engine, "claude", i, backend="claude", **ordinary)
+    with recovery_engine.begin() as conn:
+        conn.exec_driver_sql("ANALYZE")
+
+    steps = 0
+
+    def count():
+        nonlocal steps
+        steps += 1
+        return 0
+
+    def measure(db, *_):
+        db.set_progress_handler(count, 1)
+
+    def stop(db, *_):
+        db.set_progress_handler(None, 0)
+
+    event.listen(recovery_engine, "checkout", measure)
+    event.listen(recovery_engine, "checkin", stop)
+    try:
+        assert _agent(recovery_engine)._sessions_with_unconsumed_inputs() == []
+        current = steps
+        steps = 0
+        with recovery_engine.connect() as conn:
+            assert not conn.exec_driver_sql(
+                "select messages.session_id from messages "
+                "cross join message_deliveries on message_deliveries.message_id = messages.id "
+                "cross join session_turns on session_turns.id = message_deliveries.turn_id "
+                f"where {VIBEY_RECOVERY_INPUT_PREDICATE} and messages.session_id is not null "
+                "and message_deliveries.state = 'accepted' and session_turns.backend = 'vibey'"
+            ).all()
+        assert 0 < current < steps, (current, steps)
+    finally:
+        event.remove(recovery_engine, "checkout", measure)
+        event.remove(recovery_engine, "checkin", stop)
 
 
 def test_recovery_queries_seek_the_partial_index(recovery_engine) -> None:

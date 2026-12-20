@@ -833,8 +833,8 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             self._verified_binary_cache = None
             return None
 
-        cache_key = self._verification_cache_key(verified, metadata, manifest, archive)
-        self._verified_binary_cache = (cache_key, verified) if cache_key is not None else None
+        after = self._verification_cache_key(verified, metadata, manifest, archive)
+        self._verified_binary_cache = (after, verified) if after is not None and after == cache_key else None
         return verified
 
     @staticmethod
@@ -850,6 +850,8 @@ class EngineRuntimeManager(ManagedRuntimeManager):
         except OSError:
             return None
 
+        if not all(managed_runtime.cacheable_file_stat(info) for info in (binary_stat, metadata_stat)):
+            return None
         return (
             manifest.digest,
             manifest.runtime_version,
@@ -945,15 +947,23 @@ class EngineRuntimeManager(ManagedRuntimeManager):
             return ManifestResolution.UNSUPPORTED, None
         return ManifestResolution.RESOLVED, archive
 
-    def _binary_digest_matches_manifest(self, binary: Path, manifest: ManagedRuntimeManifest) -> bool:
-        archive = self._manifest_archive_for_platform(manifest)
-        return bool(archive and archive.binary_sha256 and managed_runtime.file_sha256(binary) == archive.binary_sha256)
+    @property
+    def _digest_only(self) -> bool:
+        return self.lifecycle_enabled
+
+    def _selection_matches_manifest(self, binary, manifest, verified_digest):
+        if self._digest_only:
+            # Selection has already authenticated these exact bytes. Still require
+            # the platform manifest's digest, never just an installation record.
+            archive = self._manifest_archive_for_platform(manifest)
+            return bool(archive and archive.binary_sha256 and verified_digest == archive.binary_sha256)
+        return super()._selection_matches_manifest(binary, manifest, verified_digest)
 
     def _binary_matches_manifest(self, binary: Path, manifest: ManagedRuntimeManifest) -> bool:
-        # Lifecycle inspection/staging authenticates bytes; only the owner may
-        # execute them in isolated preflight or a fenced real-config start.
-        if self.lifecycle_enabled:
-            return self._binary_digest_matches_manifest(binary, manifest)
+        # Staging has no selection proof. Only the owner may execute the binary.
+        if self._digest_only:
+            archive = self._manifest_archive_for_platform(manifest)
+            return bool(archive and archive.binary_sha256 and managed_runtime.file_sha256(binary) == archive.binary_sha256)
         return super()._binary_matches_manifest(binary, manifest)
 
     def _binary_version(self, binary: Path | None) -> str | None:
@@ -1006,8 +1016,9 @@ class _EngineStager(EngineRuntimeManager):
         # stage has a stronger completion boundary, including native rename.
         write_durable(metadata, metadata.read_bytes())
 
-    def _binary_matches_manifest(self, binary: Path, manifest: ManagedRuntimeManifest) -> bool:
-        return self._binary_digest_matches_manifest(binary, manifest)
+    @property
+    def _digest_only(self) -> bool:
+        return True
 
     def _current_install_dir(self, versions_dir: Path) -> Path | None:
         # A legacy pointer must never introduce a staging or retention root.

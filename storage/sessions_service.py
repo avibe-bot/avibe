@@ -25,6 +25,7 @@ from config.json_time import (
     utc_now_iso as _utc_now_iso,
 )
 from config.workdirs import ensure_workdir
+from core.read_attribution import track_read_op
 from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
@@ -1822,6 +1823,7 @@ class SQLiteSessionsService:
             _publish_definition_reclaim_hint()
         return deleted
 
+    @track_read_op("sessions_load_state")
     def load_state(self) -> SessionState:
         target: _BulkPublishTarget | None = getattr(self._bulk_publish_local, "target", None)
         if target is not None:

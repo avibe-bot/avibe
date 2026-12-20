@@ -97,6 +97,20 @@ def _conserved():
     return part
 
 
+@pytest.mark.parametrize("outer,load", [("watch_cycle", "watch_store_reload"),
+                                        ("watch_reconcile", "watch_store_reload"),
+                                        ("scheduler_tick", "task_store_reload")])
+def test_reload_only_creates_an_independent_span_outside_its_owner(monkeypatch, outer, load):
+    monkeypatch.setattr(reads, "_reader", iter((i, i * 2) for i in range(100)).__next__)
+    with reads.track_read_op(outer), reads.track_read_op(load):
+        assert _conserved()["active"] == {outer: 1}
+    with reads.track_read_op(load):
+        assert _conserved()["active"] == {load: 1}
+    part = _conserved()
+    assert set(part["single"]) == {outer, load}
+    assert not any(part["overlap_multi"].values())
+
+
 def test_partitions_at_inflight_and_thread_boundaries(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event

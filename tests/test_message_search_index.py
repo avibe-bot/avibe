@@ -66,6 +66,49 @@ def ids(result):
     return [match["id"] for session in result["sessions"] for match in session["matches"]]
 
 
+def test_only_existing_documents_delete_old_fts_postings(engine):
+    seed(engine, count=1)
+    deletes = []
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def capture(_conn, _cursor, sql, params, *_):
+        if sql.startswith("DELETE FROM message_search_fts WHERE rowid"):
+            deletes.append(params)
+
+    def hits(term):
+        with engine.connect() as conn:
+            return conn.exec_driver_sql(
+                "SELECT rowid FROM message_search_fts WHERE message_search_fts MATCH ?", (term,)
+            ).scalars().all()
+
+    drain(engine)
+    assert not deletes
+    assert ids(search(engine)) == ["m0000"]
+    docid, = hits("wat")
+    with engine.begin() as conn:
+        conn.execute(messages.update().values(content_text="replacement"))
+    drain(engine)
+    assert deletes == [(docid,)]
+    assert hits("wat") == [] and hits("rep") == [docid]
+    with engine.begin() as conn:
+        conn.execute(messages.delete())
+    drain(engine)
+    assert deletes == [(docid,), (docid,)]
+    assert not hits("rep")
+
+
+def test_ready_index_drains_a_dirty_burst_in_one_batch(engine):
+    seed(engine, count=30)
+    drain(engine)
+    with engine.begin() as conn:
+        conn.execute(messages.update().values(content_text="replacement"))
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_dirty").scalar_one() == 30
+    index.run_batch(engine)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_dirty").scalar_one() == 0
+    assert search(engine, "replacement")["total"] == 30
+
+
 def test_backfill_partial_restart_and_pending_writes_keep_complete_results(engine):
     scope = seed(engine)
     expected = search(engine)

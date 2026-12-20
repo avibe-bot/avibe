@@ -2030,12 +2030,14 @@ def test_task_reload_and_scheduler_snapshot_share_one_mirror_lock(
     class _SQLite:
         probes = 0
 
-        def maybe_reload(self) -> bool:
+        def resident_changed(self, kind, baseline) -> bool:
+            assert kind == "scheduled"
             self.probes += 1
             return self.probes == 1
 
         @staticmethod
-        def list_scheduled_tasks(*, include_retired=True):
+        def list_scheduled_tasks(*, include_retired=True, resident_rows=None):
+            assert not include_retired and resident_rows == []
             load_started.set()
             assert release_load.wait(timeout=1)
             return [disabled.to_dict()]

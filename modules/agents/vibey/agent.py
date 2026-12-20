@@ -2976,7 +2976,32 @@ class VibeyAgent(BaseAgent):
         with self._engine.connect() as conn:
             rows = conn.execute(
                 sql_text(
-                    "select messages.session_id from messages "
+                    # Initial batches come from one Session's FIFO/request; steer
+                    # acceptance checks Turn ownership; both use that Session's
+                    # snapshot. Seek distinct (state, session_id) prefixes rather
+                    # than walking completed Turns or hydrating their deliveries.
+                    """with recursive states(state) as (
+                        select min(state) from session_turns indexed by ix_session_turns_recovery_owner
+                        where backend = :backend
+                        union all
+                        select (select min(state) from session_turns indexed by ix_session_turns_recovery_owner
+                                where backend = :backend and state > states.state)
+                        from states where state is not null
+                    ), owners(state, session_id) as (
+                        select state, (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
+                                       where backend = :backend and state = states.state)
+                        from states where state is not null
+                        union all
+                        select state, (select min(session_id) from session_turns indexed by ix_session_turns_recovery_owner
+                                       where backend = :backend and state = owners.state
+                                       and session_id > owners.session_id)
+                        from owners where session_id is not null
+                    ), vibey_sessions as materialized (
+                        select distinct session_id from owners where session_id is not null
+                    )
+                    select distinct messages.session_id from vibey_sessions """
+                    "cross join messages indexed by ix_messages_vibey_recovery_input "
+                    "on messages.session_id = vibey_sessions.session_id "
                     "cross join message_deliveries on message_deliveries.message_id = messages.id "
                     "cross join session_turns on session_turns.id = message_deliveries.turn_id "
                     f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "

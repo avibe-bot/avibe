@@ -66,10 +66,11 @@ def _unreleased_job_watch_rows(conn: Connection, job_ids: list[str] | None = Non
 
 class _BackgroundDefinitionsMixin:
     def list_scheduled_tasks(
-        self, *, include_retired: bool = True, enrich: bool = True
+        self, *, include_retired: bool = True, enrich: bool = True, resident_rows: list[tuple] | None = None
     ) -> list[dict[str, Any]]:
         return self._list_definitions(
             "scheduled",
+            resident_rows=resident_rows,
             converter=self._scheduled_task_from_row,
             include_retired=include_retired,
             enrich=enrich,
@@ -349,10 +350,11 @@ class _BackgroundDefinitionsMixin:
         return bool(result.rowcount)
 
     def list_watches(
-        self, *, include_retired: bool = True, enrich: bool = True
+        self, *, include_retired: bool = True, enrich: bool = True, resident_rows: list[tuple] | None = None
     ) -> list[dict[str, Any]]:
         return self._list_definitions(
             "watch",
+            resident_rows=resident_rows,
             converter=self._watch_from_row,
             include_retired=include_retired,
             enrich=enrich,

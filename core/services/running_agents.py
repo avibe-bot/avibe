@@ -33,6 +33,8 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, Optional
 
+from core.read_attribution import track_read_op
+
 if TYPE_CHECKING:
     from core.controller import Controller
 
@@ -415,6 +417,7 @@ def _get_agent(controller: "Controller", name: str):
     return agents.get(name)
 
 
+@track_read_op("running_agents")
 def _enrich_from_db(rows: list[dict[str, Any]]) -> None:
     """Best-effort: fill platform/scope/title/session_id from agent_sessions.
 
@@ -425,7 +428,7 @@ def _enrich_from_db(rows: list[dict[str, Any]]) -> None:
     if not anchors:
         return
     try:
-        from sqlalchemy import select
+        from sqlalchemy import bindparam, select, text
 
         from storage.db import get_cached_sqlite_engine
         from storage.models import agent_sessions, scopes
@@ -460,7 +463,20 @@ def _enrich_from_db(rows: list[dict[str, Any]]) -> None:
                     scopes.c.native_type.label("scope_native_type"),
                 )
                 .select_from(agent_sessions.outerjoin(scopes, scopes.c.id == agent_sessions.c.scope_id))
-                .where(agent_sessions.c.session_anchor.in_(anchors))
+                # Status and id cannot constrain the winner. Walk distinct scope
+                # keys by successor seeks, including NULL and dangling scope IDs,
+                # then fetch only matching table rows via the covering index.
+                .where(text("""agent_sessions.rowid IN (
+                    WITH RECURSIVE keys(scope) AS (
+                        SELECT min(scope_id) FROM agent_sessions
+                        UNION ALL SELECT (SELECT min(scope_id) FROM agent_sessions
+                                          WHERE scope_id > keys.scope)
+                        FROM keys WHERE scope IS NOT NULL
+                    )
+                    SELECT candidate.rowid FROM keys
+                    CROSS JOIN agent_sessions AS candidate INDEXED BY uq_agent_sessions_scope_anchor
+                    WHERE candidate.scope_id IS keys.scope AND candidate.session_anchor IN :anchors
+                )""").bindparams(bindparam("anchors", value=anchors, expanding=True)))
             ).mappings()
             for row in result:
                 anchor = row["session_anchor"]
