@@ -35,6 +35,7 @@ from .message_facts import (
 )
 from .download_target import open_download_target
 from .connected_account import account_fact
+from .user_info import UserInfoBackoff
 from .feishu_api import FeishuApi
 from .feishu_events import FeishuEventDispatcher
 from .feishu_ws import ConnectionState, FeishuLongConnection
@@ -47,6 +48,13 @@ from modules.agents.native_sessions.display import format_display_summary, forma
 from modules.agents.native_sessions.types import NativeResumeSession
 
 logger = logging.getLogger(__name__)
+
+# Contact v3 users.get and common gateway errors: invalid/missing user or
+# denied scope. Everything else (including 40003 and 99991400) retries soon.
+_PROFILE_DENIED = {
+    40007, 41012, 41050, 99991672, 99991676, 99991679,
+    99992351, 99992352, 99992353, 99992359, 99992360, 99992361,
+}
 
 # Let ordinary socket replacement finish before withdrawing transport readiness.
 _RECONNECT_GRACE_SECONDS = 30.0
@@ -175,7 +183,7 @@ class FeishuBot(BaseIMClient):
         self._token: Optional[Tuple[str, float]] = None
         self._token_fetches: Dict[asyncio.AbstractEventLoop, "asyncio.Task[str]"] = {}
         self._user_info_cache: Dict[str, Dict[str, Any]] = {}
-        self._user_info_retry_at: dict[str, float] = {}
+        self.user_info_backoff = UserInfoBackoff()
         self._dm_chat_ids: set = set()
         self._message_text_cache: Dict[str, str] = {}
         # Concise-status footer (subtext) per message, so removing quick-reply
@@ -1481,7 +1489,7 @@ class FeishuBot(BaseIMClient):
     # User / channel info
     # ------------------------------------------------------------------
     def retry_user_info(self, user_id: str) -> None:
-        self._user_info_retry_at.pop(user_id, None)
+        self.user_info_backoff.clear(user_id)
         self._user_info_cache.pop(user_id, None)
 
     async def get_user_info(self, user_id: str) -> Dict[str, Any]:
@@ -1489,7 +1497,7 @@ class FeishuBot(BaseIMClient):
         cached = self._user_info_cache.get(user_id)
         if cached is not None:
             return cached
-        if self._user_info_retry_at.get(user_id, 0) > time.monotonic():
+        if self.user_info_backoff.remaining(user_id):
             return {"id": user_id}
         try:
             token = await self._tenant_token()
@@ -1497,21 +1505,24 @@ class FeishuBot(BaseIMClient):
             async with aiohttp.ClientSession() as session:
                 async with session.get(url, headers={"Authorization": f"Bearer {token}"}) as resp:
                     result = await resp.json()
-                    if result.get("code") != 0:
-                        self._user_info_retry_at[user_id] = time.monotonic() + 6 * 3600
-                        logger.debug("Feishu user info unavailable: code=%s", result.get("code"))
+                    code = result.get("code")
+                    if code != 0 or not 200 <= resp.status < 300:
+                        permanent = resp.status not in (408, 429) and resp.status < 500 and code in _PROFILE_DENIED
+                        self.user_info_backoff.fail(user_id, permanent=permanent)
+                        logger.debug("Feishu user info unavailable: HTTP %s, code=%s", resp.status, code)
                         return {"id": user_id}
-                    user = result.get("data", {}).get("user", {})
+                    user = result["data"]["user"]
                     info = {
                         "id": user_id,
                         "name": user.get("name", ""),
                         "display_name": user.get("name", ""),
                         "email": user.get("email"),
                     }
+                    self.user_info_backoff.clear(user_id)
                     self._user_info_cache[user_id] = info
                     return info
         except Exception:
-            self._user_info_retry_at[user_id] = time.monotonic() + 6 * 3600
+            self.user_info_backoff.fail(user_id)
             logger.debug("Feishu user info unavailable")
             return {"id": user_id}
 

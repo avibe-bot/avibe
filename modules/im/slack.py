@@ -24,6 +24,7 @@ from .base import (
     FileAttachment,
 )
 from .connected_account import account_fact
+from .user_info import UserInfoBackoff
 from .message_facts import (
     is_original_human_slack_attachment,
     is_original_human_slack_text,
@@ -65,6 +66,22 @@ _TRAILING_URL_PUNCTUATION = ".,!?;:"
 # only way a two-line label can reach Slack as one link.
 _SOFT_LINE_BREAK_RE = re.compile(r"[ \t]*(?:\r\n|\r|\n)[ \t]*")
 _EVENT_TASK_SHUTDOWN_DRAIN_TIMEOUT_SECONDS = 70.0
+_RTM_UNSUPPORTED = {
+    "missing_scope", "not_allowed_token_type", "method_not_supported_for_channel_type",
+    "method_deprecated", "deprecated_endpoint", "enterprise_is_restricted",
+}
+_PROFILE_DENIED = {"user_not_found", "user_not_visible", "missing_scope", "not_authed", "invalid_auth", "account_inactive"}
+
+
+def _definite_slack_error(response: Any, errors: set[str]) -> bool:
+    # The SDK normally raises SlackApiError for ok:false, even on HTTP 200.
+    status = getattr(response, "status_code", None)
+    if status in (408, 429) or (isinstance(status, int) and status >= 500):
+        return False
+    try:
+        return response.get("error") in errors
+    except (AttributeError, TypeError, ValueError):
+        return False  # Missing or non-JSON gateway response.
 
 
 # Invisible, and enough to keep mrkdwn from reading the delimiter after it as
@@ -145,7 +162,7 @@ class SlackBot(BaseIMClient):
         self._event_tasks: set[asyncio.Task] = set()
         self._event_task_shutdown_drain_timeout = _EVENT_TASK_SHUTDOWN_DRAIN_TIMEOUT_SECONDS
         self._user_info_cache: Dict[str, Dict[str, Any]] = {}
-        self._user_info_retry_at: dict[str, float] = {}
+        self.user_info_backoff = UserInfoBackoff()
         self._channel_info_cache: Dict[str, Dict[str, Any]] = {}
         self._bot_user_id: Optional[str] = None
         self._bot_id: Optional[str] = None
@@ -158,7 +175,10 @@ class SlackBot(BaseIMClient):
         # RTM typing indicator (best-effort, may not work with modern Slack apps)
         self._rtm_ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._rtm_session: Optional[aiohttp.ClientSession] = None
-        self._rtm_available: Optional[bool] = None  # None = not yet attempted
+        self._rtm_available: Optional[bool] = None  # False only for unsupported apps
+        self._rtm_retry_at = 0.0
+        self._rtm_delay = 0
+        self._rtm_connect_task: Optional[asyncio.Task] = None
         self._rtm_msg_id: int = 0
         self._rtm_drain_task: Optional[asyncio.Task] = None
 
@@ -1722,45 +1742,37 @@ class SlackBot(BaseIMClient):
     # ------------------------------------------------------------------
 
     async def _ensure_rtm_connection(self) -> Optional[aiohttp.ClientWebSocketResponse]:
-        """Lazily establish an RTM WebSocket solely for typing indicator events.
-
-        Returns the WebSocket on success or ``None`` when RTM is unavailable
-        (e.g. modern Slack apps that lack the ``rtm:stream`` scope).  A
-        negative result is cached so subsequent calls return immediately.
-        """
-        if self._rtm_available is False:
+        """Only an explicit capability refusal disables RTM for this client."""
+        if self._rtm_available is False or time.monotonic() < self._rtm_retry_at:
             return None
-
-        # Reuse an existing live connection
         if self._rtm_ws is not None and not self._rtm_ws.closed:
             return self._rtm_ws
 
-        # Close stale resources before reconnecting
         await self._close_rtm()
-
-        self._ensure_clients()
         try:
-            resp = await self.web_client.rtm_connect()
+            self._ensure_clients()
+            resp = await asyncio.wait_for(self.web_client.rtm_connect(), timeout=3)
             if not resp.get("ok"):
-                err_msg = resp.get("error", "unknown")
-                logger.info("Slack RTM unavailable (%s) — typing indicator disabled", err_msg)
-                self._rtm_available = False
-                return None
+                raise SlackApiError("RTM connection refused", resp)
 
-            wss_url = resp["url"]
             self._rtm_session = aiohttp.ClientSession()
-            self._rtm_ws = await self._rtm_session.ws_connect(
-                wss_url,
-                heartbeat=30,
-                autoclose=True,
+            self._rtm_ws = await asyncio.wait_for(
+                self._rtm_session.ws_connect(resp["url"], heartbeat=30, autoclose=True), timeout=3
             )
             self._rtm_available = True
+            self._rtm_retry_at = self._rtm_delay = 0
             self._rtm_drain_task = asyncio.create_task(self._rtm_drain_loop())
             logger.info("Slack RTM WebSocket connected for typing indicator")
             return self._rtm_ws
         except Exception as exc:
-            logger.info("Slack RTM connect failed: %s — typing indicator disabled", exc)
-            self._rtm_available = False
+            if isinstance(exc, SlackApiError) and _definite_slack_error(exc.response, _RTM_UNSUPPORTED):
+                self._rtm_available = False
+                logger.info("Slack RTM unavailable (%s) — typing indicator disabled", exc.response.get("error"))
+                return None
+            self._rtm_available = None
+            self._rtm_delay = min(600, max(30, self._rtm_delay * 2))
+            self._rtm_retry_at = time.monotonic() + self._rtm_delay
+            logger.info("Slack RTM connect failed (%s); retry in %ss", type(exc).__name__, self._rtm_delay)
             await self._close_rtm()
             return None
 
@@ -1776,6 +1788,13 @@ class SlackBot(BaseIMClient):
             raise
         except Exception:
             pass  # connection lost — handled on next send attempt
+
+    async def _stop_rtm(self) -> None:
+        task, self._rtm_connect_task = self._rtm_connect_task, None
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await self._close_rtm()
 
     async def _close_rtm(self) -> None:
         """Tear down RTM WebSocket and its aiohttp session."""
@@ -1803,18 +1822,21 @@ class SlackBot(BaseIMClient):
 
     async def send_typing_indicator(self, context: MessageContext) -> bool:
         """Send a typing indicator via RTM WebSocket (best-effort)."""
-        ws = await self._ensure_rtm_connection()
-        if ws is None:
+        ws = self._rtm_ws
+        if ws is None or ws.closed:
+            # The first ack is on the reply path. Let it fall back while one
+            # bounded connection warms up for subsequent typing calls.
+            if (
+                self._rtm_available is not False
+                and time.monotonic() >= self._rtm_retry_at
+                and (self._rtm_connect_task is None or self._rtm_connect_task.done())
+            ):
+                self._rtm_connect_task = asyncio.create_task(self._ensure_rtm_connection())
             return False
         try:
             self._rtm_msg_id += 1
-            await ws.send_json(
-                {
-                    "id": self._rtm_msg_id,
-                    "type": "typing",
-                    "channel": context.channel_id,
-                }
-            )
+            event = {"id": self._rtm_msg_id, "type": "typing", "channel": context.channel_id}
+            await asyncio.wait_for(ws.send_json(event), timeout=0.5)
             return True
         except Exception as exc:
             logger.debug("Slack RTM typing send failed: %s", exc)
@@ -2875,7 +2897,7 @@ class SlackBot(BaseIMClient):
         if self._loop and self._loop.is_running() and self._loop is not current_loop:
             try:
                 future = asyncio.run_coroutine_threadsafe(self._async_close(), self._loop)
-                future.result(timeout=5)
+                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(future)), timeout=5)
             except Exception as exc:
                 logger.debug(f"Slack shutdown dispatch failed: {exc}")
             return
@@ -2902,7 +2924,12 @@ class SlackBot(BaseIMClient):
                 logger.debug(f"Socket mode close failed: {exc}")
 
         await self._drain_event_tasks()
-        await self._close_rtm()
+        # Typing runs on the caller's loop, which can differ from Socket Mode's.
+        task = self._rtm_connect_task
+        if task and task.get_loop() is not asyncio.get_running_loop() and task.get_loop().is_running():
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(self._stop_rtm(), task.get_loop()))
+        else:
+            await self._stop_rtm()
 
         if self.web_client is not None:
             try:
@@ -2911,7 +2938,7 @@ class SlackBot(BaseIMClient):
                 logger.debug(f"Slack web client close failed: {exc}")
 
     def retry_user_info(self, user_id: str) -> None:
-        self._user_info_retry_at.pop(user_id, None)
+        self.user_info_backoff.clear(user_id)
         self._user_info_cache.pop(user_id, None)
 
     async def get_user_info(self, user_id: str) -> Dict[str, Any]:
@@ -2919,11 +2946,13 @@ class SlackBot(BaseIMClient):
         cached = self._user_info_cache.get(user_id)
         if cached is not None:
             return cached
-        if self._user_info_retry_at.get(user_id, 0) > time.monotonic():
+        if self.user_info_backoff.remaining(user_id):
             return {"id": user_id}
-        self._ensure_clients()
         try:
+            self._ensure_clients()
             response = await self.web_client.users_info(user=user_id)
+            if response.get("ok") is False:
+                raise SlackApiError("User info unavailable", response)
             user = response["user"]
             profile = user.get("profile", {})
             info = {
@@ -2936,10 +2965,12 @@ class SlackBot(BaseIMClient):
                 "email": profile.get("email"),
                 "is_bot": user.get("is_bot", False),
             }
-        except SlackApiError:
-            logger.debug("Slack user info unavailable")
-            self._user_info_retry_at[user_id] = time.monotonic() + 6 * 3600
+        except Exception as exc:
+            permanent = isinstance(exc, SlackApiError) and _definite_slack_error(exc.response, _PROFILE_DENIED)
+            self.user_info_backoff.fail(user_id, permanent=permanent)
+            logger.debug("Slack user info unavailable (%s)", type(exc).__name__)
             return {"id": user_id}
+        self.user_info_backoff.clear(user_id)
         self._user_info_cache[user_id] = info
         return info
 
@@ -3869,20 +3900,25 @@ class SlackBot(BaseIMClient):
     async def send_slash_response(self, response_url: str, text: str, ephemeral: bool = True) -> bool:
         """Send response to a slash command via response_url"""
         try:
-            import aiohttp
-
             async with aiohttp.ClientSession() as session:
-                await session.post(
+                resp = await session.post(
                     response_url,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                    allow_redirects=False,
                     json={
                         "text": text,
                         "response_type": "ephemeral" if ephemeral else "in_channel",
                     },
                 )
-            return True
-        except Exception as e:
-            logger.error(f"Error sending slash command response: {e}")
-            return False
+                if 200 <= resp.status < 300:
+                    return True
+                logger.warning("Slack slash response failed: HTTP %s", resp.status)
+        except asyncio.TimeoutError:
+            logger.warning("Slack slash response timed out")
+        except Exception as exc:
+            # Exception text may contain the secret response URL.
+            logger.warning("Slack slash response failed (%s)", type(exc).__name__)
+        return False
 
     async def _is_authorized_channel(self, channel_id: str) -> bool:
         """Check if a channel is authorized based on whitelist configuration"""
