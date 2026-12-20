@@ -292,6 +292,8 @@ def _frontmatter_fields(lines: Sequence[str]) -> dict[str, str]:
     if "name" in fields and "description" in fields:
         return fields
 
+    # Track declarations in this pass, not keys prefilled by partial YAML parsing.
+    saw_switch = False
     index = 0
     while index < len(lines):
         matched = _top_level_catalog_field(lines[index].rstrip("\r\n"))
@@ -300,6 +302,10 @@ def _frontmatter_fields(lines: Sequence[str]) -> dict[str, str]:
             continue
 
         field, raw_value = matched
+        if field == "requires_switch":
+            if saw_switch:
+                fields[field] = ""
+            saw_switch = True
         if field in fields:
             index += 1
             continue

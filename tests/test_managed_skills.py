@@ -2249,7 +2249,12 @@ def test_switch_on_a_project_skill_controls_catalog_and_explicit_load(tmp_path, 
     state_meta.create(engine, checkfirst=True)
     with engine.begin() as conn:
         conn.execute(state_meta.insert().values(key=key, value_json='{"enabled":true}', updated_at="t"))
-    for index, declaration in enumerate(("", f"[{key}]", f"{key}\nrequires_switch: {key}")):
+    invalid_declarations = (
+        "", f"[{key}]", f"{key}\nrequires_switch: {key}",
+        # Unrelated invalid YAML invokes the loose parser; the first declaration must not win.
+        f"{key}\nunknown: [invalid yaml\nrequires_switch: experimental.off",
+    )
+    for index, declaration in enumerate(invalid_declarations):
         malformed = _write_skill(cwd / ".agents/skills", f"bad-{index}", f"bad-{index}", "Hidden")
         malformed.write_text(malformed.read_text().replace("description:", f"requires_switch: {declaration}\ndescription:"))
     catalog = resolve_skills()
