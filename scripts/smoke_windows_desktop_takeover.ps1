@@ -425,11 +425,11 @@ marker.write_text(encoded, encoding='utf-8')
 
     # Phase 5: install.ps1 -Uninstall leaves Desktop trampoline in place; reinstall restores script mode!
     $report.phase = 'uninstall_and_reinstall'
-    Start-Sleep -Seconds 2
+    # Allow tray-stopped processes to release handles before uninstall checks blocking processes.
+    Start-Sleep -Seconds 3
     $trampCmd = Join-Path $isoBin 'vibe.cmd'
     $uninstallRes = Run-Captured (Get-Command pwsh.exe).Source @('-NoLogo', '-NoProfile', '-NonInteractive', '-File', (Join-Path $repoRoot 'install.ps1'), '-Uninstall') @{ AVIBE_HOME = $null }
     if ($uninstallRes.exit -ne 0) {
-        Write-Host ("UNINSTALL_DIAG exit={0}`nSTDOUT:`n{1}`nSTDERR:`n{2}" -f $uninstallRes.exit, $uninstallRes.stdout, $uninstallRes.stderr)
         throw "install_ps1_uninstall_failed_$($uninstallRes.exit)"
     }
     if (-not (Test-Path -LiteralPath $trampCmd -PathType Leaf)) { throw 'uninstall_removed_desktop_trampoline' }
@@ -464,7 +464,8 @@ marker.write_text(encoded, encoding='utf-8')
     $report.verdict = 'PASS'
     $report.phase = 'complete'
 } catch {
-    $report.error = $_.Exception.GetType().Name + ': ' + $_.Exception.Message
+    $msg = $_.Exception.Message
+    $report.error = if ($msg -cmatch '^[a-z][a-z0-9_]{2,79}$') { $msg } else { $_.Exception.GetType().Name }
 } finally {
     try {
         if ($desktopProc -and -not $desktopProc.HasExited) {

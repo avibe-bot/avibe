@@ -1574,14 +1574,17 @@ def _expand_process_explicit_home(raw: str, env: Mapping[str, str], *, is_window
         user_home = _process_user_home_dir(env, is_windows=is_windows)
         if not user_home:
             return None
-        suffix = raw[2:] if len(raw) > 2 else ""
         if is_windows:
             import ntpath
 
+            suffix = raw[1:].lstrip("/\\")
+            if suffix and ntpath.splitdrive(suffix)[0]:
+                return None
             expanded = ntpath.join(user_home, suffix) if suffix else user_home
         else:
             import posixpath
 
+            suffix = raw[1:].lstrip("/")
             expanded = posixpath.join(user_home, suffix) if suffix else user_home
         return expanded if _is_unambiguous_absolute_path(expanded, is_windows=is_windows) else None
     if raw.startswith("~"):

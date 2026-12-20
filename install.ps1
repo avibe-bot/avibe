@@ -661,12 +661,6 @@ function Invoke-UvToolInstallAttempt {
                     Write-Warning "Activated $stableLauncher, but could not remove Avibe Desktop trampoline $desktopTrampoline."
                 }
             }
-        } elseif (Test-DesktopTrampoline $desktopTrampoline) {
-            try {
-                Remove-Item -LiteralPath $desktopTrampoline -Force -ErrorAction Stop
-            } catch {
-                Write-Warning "Activated $stableLauncher, but could not remove Avibe Desktop trampoline $desktopTrampoline."
-            }
         }
         if ($activation.Output) {
             # Retention may defer safely while activation succeeds. Do not hide
@@ -1634,12 +1628,10 @@ function Uninstall-Avibe {
 
     # Nothing is removed while Avibe could still be using it: first ask it to
     # stop, then check that no process runs from or names what goes next.
-    $generationStoppers = @(if ($launchers.Count -eq 0 -and (Test-Path -LiteralPath $root -PathType Container)) {
-        Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-            ForEach-Object { Join-Path $_.FullName "bin\vibe.exe" } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
-    })
-    $stoppers = @($launchers) + @($generationStoppers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
+    # Never invoke retained old install-generations stoppers when no managed
+    # stable launcher owns the home (e.g. after Desktop take-over): an older
+    # generation may predate managed-stop refusal and stop Desktop's live service.
+    $stoppers = @($launchers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
     $doomed = @($launchers) + @($root) + @($uvTools | ForEach-Object { Join-Path $toolDirectory $_ }) + @($doomedData)
     $stopped = Stop-AvibeService -Launchers $stoppers -RuntimeHome $runtimeHome
     if ($stopped) {

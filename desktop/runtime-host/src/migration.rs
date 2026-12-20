@@ -807,8 +807,14 @@ pub trait TakeoverOps: Send + Sync {
     async fn reconcile_trampoline_on_mine_recovery(
         &self,
         launcher: &Path,
-        backup_dir: Option<&Path>,
-    ) -> crate::trampoline::TrampolineRecoveryState;
+        _backup_dir: Option<&Path>,
+    ) -> crate::trampoline::TrampolineRecoveryState {
+        if self.is_trampoline_installed(launcher).await {
+            crate::trampoline::TrampolineRecoveryState::Installed
+        } else {
+            crate::trampoline::TrampolineRecoveryState::NeedsInstall
+        }
+    }
 }
 
 /// Executes the take-over state machine once, with affirmative pre-checks
@@ -2263,11 +2269,11 @@ impl TakeoverOps for HostTakeoverOps {
                 let Some(cmd_path) = crate::trampoline::windows_trampoline_sibling_path(&launcher_owned) else {
                     return false;
                 };
-                let Some(cmd_str) = cmd_path.to_str() else {
-                    return false;
-                };
-                let mut cmd = Command::new("cmd.exe");
-                cmd.args(["/D", "/C", cmd_str, "version", "--json"]);
+                // Invoke `.cmd` directly via std::process::Command (Rust 1.77.2+ safely
+                // wraps `.cmd`/`.bat` arguments even when the path contains spaces and
+                // special characters like `(` `)` `&`).
+                let mut cmd = Command::new(&cmd_path);
+                cmd.args(["version", "--json"]);
                 cmd
             } else {
                 let mut cmd = Command::new(&launcher_owned);
@@ -2323,25 +2329,38 @@ impl TakeoverOps for HostTakeoverOps {
         let launcher_owned = launcher.to_path_buf();
         let backup_owned = backup_dir.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            // Whenever backup metadata was persisted, ALWAYS delegate to the
-            // verified backup restore so both original launcher and sibling
-            // `vibe.cmd` are checked against recorded hashes/symlink target
-            // before writing or deleting anything (GPT Blocking 6).
-            if crate::trampoline::trampoline_backup_exists(&backup_owned) {
-                return crate::trampoline::restore_trampoline_from_backup(&backup_owned);
+            if cfg!(windows) {
+                // On Windows, whenever backup metadata was persisted, ALWAYS
+                // delegate to the verified backup restore bound to
+                // `launcher_owned` so both `vibe.exe` and sibling `vibe.cmd`
+                // are checked against recorded hashes/symlink target before
+                // writing or deleting anything (GPT Blocking 6).
+                if crate::trampoline::trampoline_backup_exists(&backup_owned) {
+                    return crate::trampoline::restore_trampoline_from_backup_for_launcher(
+                        &backup_owned,
+                        Some(&launcher_owned),
+                    );
+                }
+                if crate::trampoline::is_desktop_trampoline(&launcher_owned)
+                    || fs::symlink_metadata(&launcher_owned).is_err()
+                {
+                    return false;
+                }
+                if crate::trampoline::has_windows_trampoline_collision(&launcher_owned) {
+                    return false;
+                }
+                return true;
             }
-            // No backup metadata was written yet (crash before backup started):
-            // accept as intact ONLY if launcher still exists and is NOT a
-            // trampoline, and on Windows no sibling `vibe.cmd` exists.
-            if crate::trampoline::is_desktop_trampoline(&launcher_owned)
-                || fs::symlink_metadata(&launcher_owned).is_err()
+            // POSIX: preserve the non-trampoline guard so a repaired or
+            // upgraded launcher installed via `install.sh` is NEVER overwritten
+            // by an older backup during rollback or journal recovery (Codex P2 /
+            // GPT Blocking 1 / Opus P2). Caller still re-verifies the launcher.
+            if !crate::trampoline::is_desktop_trampoline(&launcher_owned)
+                && fs::symlink_metadata(&launcher_owned).is_ok()
             {
-                return false;
+                return true;
             }
-            if cfg!(windows) && crate::trampoline::has_windows_trampoline_collision(&launcher_owned) {
-                return false;
-            }
-            true
+            crate::trampoline::restore_trampoline_from_backup_for_launcher(&backup_owned, Some(&launcher_owned))
         })
         .await
         .unwrap_or(false)

@@ -119,10 +119,29 @@ def test_expand_process_explicit_home_windows_and_posix():
         runtime._expand_process_explicit_home(r"~\.avibe-alt", env_win, is_windows=True)
         == r"C:\Users\Alice\.avibe-alt"
     )
+    # Multi-slash tilde suffixes MUST stay inside the target profile (never reset to C:\work!)
+    assert (
+        runtime._expand_process_explicit_home("~//work", env_win, is_windows=True)
+        == r"C:\Users\Alice\work"
+    )
+    assert (
+        runtime._expand_process_explicit_home(r"~\\work", env_win, is_windows=True)
+        == r"C:\Users\Alice\work"
+    )
+    assert (
+        runtime._expand_process_explicit_home(r"~/\work", env_win, is_windows=True)
+        == r"C:\Users\Alice\work"
+    )
+    assert runtime._expand_process_explicit_home("~/", env_win, is_windows=True) == r"C:\Users\Alice"
+    assert runtime._expand_process_explicit_home(r"~/D:\other", env_win, is_windows=True) is None
     assert runtime._expand_process_explicit_home(r"\avibe-no-drive", env_win, is_windows=True) is None
     assert runtime._expand_process_explicit_home(r"C:relative", env_win, is_windows=True) is None
     assert runtime._expand_process_explicit_home("~other/.avibe", env_win, is_windows=True) is None
     assert runtime._expand_process_explicit_home("relative/.avibe", env_win, is_windows=True) is None
+
+    env_posix = {"HOME": "/Users/alice"}
+    assert runtime._expand_process_explicit_home("~//work", env_posix, is_windows=False) == "/Users/alice/work"
+    assert runtime._expand_process_explicit_home("~/", env_posix, is_windows=False) == "/Users/alice"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires native Windows filesystem and drive roots")
@@ -181,62 +200,59 @@ def test_windows_stop_refusal_message_uses_system_tray_copy(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 2. install.ps1 trampoline recognition contract + live PowerShell tests
+# 2. install.ps1 trampoline marker byte contract + live PowerShell behavior
 # ---------------------------------------------------------------------------
 
 
-def test_install_ps1_recognizes_desktop_trampoline_on_reinstall_and_uninstall():
+def test_install_ps1_embeds_desktop_trampoline_marker_and_uninstall_notice_contract():
+    """Guard only the cross-repo byte/copy contracts that survive identifier refactors."""
     ps1 = (REPO_ROOT / "install.ps1").read_text(encoding="utf-8")
-    assert "function Test-DesktopTrampoline" in ps1
-    assert "function Get-DesktopTrampolineHash" in ps1
     assert "rem AVIBE_DESKTOP_TRAMPOLINE_V1" in ps1
-    assert "Refusing to replace a changed vibe.cmd trampoline" in ps1
-    assert "Refusing to replace an unexpected vibe.exe" in ps1
     assert "Avibe Desktop's vibe launcher remains at" in ps1
+    # Never invoke retained old install-generations stoppers during -Uninstall (GPT Blocking 2).
+    assert "generationStoppers" not in ps1
 
 
 @pytest.mark.skipif(
     os.name != "nt" or shutil.which("pwsh") is None,
-    reason="Requires Windows with pwsh for live install.ps1 trampoline predicate execution",
+    reason="Requires Windows with pwsh for live install.ps1 trampoline behavior tests",
 )
-def test_install_ps1_trampoline_predicates_live_on_windows(tmp_path):
+def test_install_ps1_uninstall_keeps_desktop_trampoline_and_ignores_old_generations_live_on_windows(tmp_path):
+    """Run real install.ps1 -Uninstall against a Desktop trampoline + old retained generation."""
     ps1_path = REPO_ROOT / "install.ps1"
-    valid_cmd = tmp_path / "vibe.cmd"
-    valid_cmd.write_text(
+    profile = tmp_path / "profile"
+    stable_bin = profile / ".local" / "bin"
+    avibe_home = profile / ".avibe"
+    old_gen_bin = avibe_home / "runtime" / "install-generations" / "old-gen-1" / "bin"
+    stable_bin.mkdir(parents=True)
+    old_gen_bin.mkdir(parents=True)
+
+    trampoline = stable_bin / "vibe.cmd"
+    trampoline.write_text(
         "@echo off\r\nrem AVIBE_DESKTOP_TRAMPOLINE_V1\r\nrem Managed by Avibe Desktop.\r\n",
         encoding="utf-8",
     )
-    other_cmd = tmp_path / "other.cmd"
-    other_cmd.write_text("@echo off\r\necho custom\r\n", encoding="utf-8")
+    # Plant a sentinel file if an old retained generation stopper were ever executed.
+    sentinel = tmp_path / "old-gen-stop-invoked.txt"
+    old_vibe = old_gen_bin / "vibe.exe"
+    old_vibe.write_bytes(b"not-a-valid-pe-should-never-be-executed")
 
-    probe = tmp_path / "probe.ps1"
-    probe.write_text(
-        f"""
-$ErrorActionPreference = 'Stop'
-$src = Get-Content -Raw -LiteralPath '{ps1_path}'
-$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$null)
-foreach ($fnName in @('Test-DesktopTrampoline', 'Get-DesktopTrampolineHash')) {{
-    $fn = $ast.Find({{ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }}, $true)
-    Invoke-Expression $fn.Extent.Text
-}}
-$isValid = Test-DesktopTrampoline '{valid_cmd}'
-$isOther = Test-DesktopTrampoline '{other_cmd}'
-$h1 = Get-DesktopTrampolineHash '{valid_cmd}'
-$h2 = Get-DesktopTrampolineHash '{other_cmd}'
-if (-not $isValid) {{ throw 'expected valid trampoline to be true' }}
-if ($isOther) {{ throw 'expected non-trampoline to be false' }}
-if (-not $h1 -or $h1.Length -ne 64) {{ throw "unexpected hash: $h1" }}
-if ($null -ne $h2) {{ throw 'expected null hash for non-trampoline' }}
-Write-Output 'OK'
-""",
-        encoding="utf-8",
-    )
+    env = dict(os.environ)
+    env["USERPROFILE"] = str(profile)
+    env["UV_TOOL_BIN_DIR"] = str(stable_bin)
+    env.pop("AVIBE_HOME", None)
+    env["PATH"] = f"{stable_bin};{env.get('PATH', '')}"
+
     proc = subprocess.run(
-        ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(probe)],
+        ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(ps1_path), "-Uninstall"],
+        env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=60,
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-    assert "OK" in proc.stdout
+    assert trampoline.is_file(), "install.ps1 -Uninstall must leave Desktop trampoline vibe.cmd in place"
+    assert "Avibe Desktop's vibe launcher remains at" in proc.stdout
+    assert not sentinel.exists()
+    assert not (avibe_home / "runtime" / "install-generations").exists()

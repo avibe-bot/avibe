@@ -180,9 +180,9 @@ try {
     $effectiveBtnRegex = $LabelRegex
     if ($Action -eq 'click-migration-action' -and -not $effectiveBtnRegex) {
         $effectiveBtnRegex = switch ($MigrationAction) {
-            'accept'  { '(?i)(Switch to Desktop|Switch to Avibe Desktop|Move to Avibe Desktop|Let Avibe Desktop|Accept|Switch now|\u4ea4\u7531\u684c\u9762\u5e94\u7528|\u5207\u6362)' }
-            'decline' { '(?i)(Keep using|Not now|Decline|Keep CLI|Stay in window mode|\u6682\u4e0d|\u4ee5\u540e\u518d\u8bf4|\u4fdd\u7559)' }
-            'retry'   { '(?i)(Retry|Try again|\u91cd\u8bd5)' }
+            'accept'  { '^(Switch to Desktop|\u5207\u6362\u5230\u684c\u9762\u5e94\u7528)$' }
+            'decline' { '^(Not now|\u6682\u4e0d)$' }
+            'retry'   { '^(Try again|Retry|\u91cd\u8bd5)$' }
             default   { throw 'migration_action_required' }
         }
     }
@@ -228,7 +228,8 @@ try {
         $result.ok = ($result.pattern_used -ne 'none')
     }
 } catch {
-    $result.error = $_.Exception.GetType().Name + ': ' + $_.Exception.Message
+    $msg = $_.Exception.Message
+    $result.error = if ($msg -cmatch '^[a-z][a-z0-9_]{2,79}$') { $msg } else { $_.Exception.GetType().Name }
 }
 
 $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutputPath -Encoding utf8
