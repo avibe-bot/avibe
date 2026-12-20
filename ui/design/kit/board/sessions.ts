@@ -111,12 +111,26 @@ export const lanes = (lang: Lang = 'zh'): Lane[] => [
   { bot: 'cso', name: pick(lang)(['首席安全官', 'Security Lead']), line: pick(lang)(['依赖、权限和密钥的收尾', 'Wrapping up dependencies, permissions and keys']), asks: 6, sessions: build(cso, lang) },
 ];
 
-/** The same day with nothing stopped for the reader and nothing stuck: what the summary looks like when quiet. */
-export const quietLanes = (lang: Lang = 'zh'): Lane[] =>
-  lanes(lang).map((lane) => ({ ...lane, asks: 0, sessions: lane.sessions.map((s) => (s.phase === 'you' || s.phase === 'stuck' ? { ...s, phase: 'go' as Phase, stopped: undefined, waits: undefined, asks: undefined } : s)) }));
+const working = (s: Sess): Sess => ({ ...s, phase: 'go', stopped: undefined, waits: undefined, asks: undefined });
+
+/** The same day with nothing stopped for the reader, nothing stuck and nothing a Bot wants from them: the
+ *  summary on a quiet day. */
+export const quietLanes = (lang: Lang = 'zh'): Lane[] => lanes(lang).map((lane) => ({ ...lane, asks: 0, sessions: lane.sessions.map((s) => (s.phase === 'you' || s.phase === 'stuck' ? working(s) : s)) }));
+
+const NORMAL_ASKS: Record<BotKey, number> = { pm: 3, cso: 1 };
+const STILL_WORKING = ['export', 'trial', 'reads', 'teammate', 'history', 'gate', 'route'];
+
+/** The same day around noon, as an ordinary day looks in the summary: one Session has stopped for the reader,
+ *  nothing is stuck, the second Bot has no line at all, and some of what is done by evening is still in work. */
+export const normalLanes = (lang: Lang = 'zh'): Lane[] =>
+  lanes(lang).map((lane) => ({
+    ...lane,
+    asks: NORMAL_ASKS[lane.bot],
+    sessions: lane.sessions.map((s) => ((lane.bot === 'cso' && (s.phase === 'you' || s.phase === 'stuck')) || STILL_WORKING.includes(s.id) ? working(s) : s)),
+  }));
 
 /** The same day after the reader answered one of a Bot's asks. `resumed` is a Session that had stopped for that
- *  answer: it goes back to work, so the summary's first count drops with it. */
+ *  answer: it goes back to work, so its line leaves the summary and its dot turns mint. */
 export const answered = (all: Lane[], bot: BotKey, resumed?: { id: string; line: string; age: string }): Lane[] =>
   all.map((lane) =>
     lane.bot !== bot

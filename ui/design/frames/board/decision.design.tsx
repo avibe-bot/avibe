@@ -32,7 +32,7 @@ const desktop = (over?: React.ReactNode, all = lanes()) => desktopInbox(<Glance 
 const phone = (over?: React.ReactNode, all = lanes()) => phoneInbox(<Glance lanes={all} phone />, over);
 const after = answered(lanes(), 'pm');
 // The popover hangs under 「9 件找你」 at the right end of 产品经理's strip.
-const popover = (settled?: Settled) => <AsksPopover className="absolute right-46 top-70 z-40">{list(settled)}</AsksPopover>;
+const popover = (settled?: Settled) => <AsksPopover className="absolute right-46 top-58 z-40">{list(settled)}</AsksPopover>;
 // The 「12 张截图」 attachment: three thumbnails on a desktop, two on a phone, the rest as 「+N」. The images
 // are sample pages already under design/assets, standing in for screenshots.
 const shots: Shot[] = [
