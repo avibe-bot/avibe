@@ -443,7 +443,9 @@ def _classify_message_item(
     content: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     activity_role = _activity_role(mtype, metadata)
-    if _is_terminal(mtype, author, metadata):
+    if mtype == 'assistant' and metadata.get('reply_tool_envelope') is True:
+        kind = 'ignore'
+    elif _is_terminal(mtype, author, metadata):
         kind = "terminal"
     elif is_detached_completion(
         mtype if isinstance(mtype, str) else "",
@@ -837,7 +839,7 @@ def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, An
             ).label("model_message_json"),
         )
         .where(messages.c.session_id == session_id)
-        .where(messages.c.type.in_(_RELEVANT_MESSAGE_TYPES))
+        .where(messages_service.activity_message_filter(_RELEVANT_MESSAGE_TYPES))
         .where(*context_visibility.visible_activity(_mask, messages))
         .order_by(order_value.desc(), messages.c.id.desc())
         .limit(effective_limit)

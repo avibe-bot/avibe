@@ -1129,9 +1129,11 @@ class Roster:
             queued = _batch.queued_counts[sid]
             waits.append(f"queued input ({queued})")
         if pending:
-            waits.extend(f'open envelope "{_envelope_subject(row["subject"])}"' for row in pending.unanswered[:3])
-            if pending.asks_open > 3:
-                waits.append(f"+{pending.asks_open - 3} more")
+            shown = pending.unanswered[:3]
+            waits.extend(f'open envelope "{_envelope_subject(row["subject"])}"' for row in shown)
+            remaining = pending.asks_open - len(shown)
+            if remaining > 0:
+                waits.append(f"+{remaining} more")
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )

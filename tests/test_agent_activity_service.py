@@ -505,6 +505,27 @@ def test_narration_the_transcript_draws_is_not_repeated_in_activity(isolated_sta
     assert [row["id"] for row in detail["rows"]] == ["e_tool", "m_short"]
 
 
+def test_room_envelope_is_not_web_chat_activity(isolated_state, monkeypatch):
+    """Private receipts must not add steps, expose text or displace narration at the scan limit."""
+    engine = create_sqlite_engine()
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        scope = _seed_session(conn, session_id=sid)
+        _msg(conn, scope, sid, mid='normal', mtype='assistant', author='agent',
+             created_at='2026-06-01T10:00:01Z', text='working')
+        _msg(conn, scope, sid, mid='room', mtype='assistant', author='agent',
+             created_at='2026-06-01T10:00:02Z', text='private', metadata={'reply_tool_envelope': True})
+        _msg(conn, scope, sid, mid='end', mtype='result', author='agent',
+             created_at='2026-06-01T10:00:03Z', text='done')
+        for limit in (3, 2):
+            monkeypatch.setattr(agent_activity_service, 'MESSAGE_SCAN_LIMIT', limit)
+            summary = agent_activity_service.list_turn_groups(conn, session_id=sid)
+            detail = agent_activity_service.get_turn_group(conn, session_id=sid, group_id='normal')
+            assert detail and [row['text'] for row in detail['rows']] == ['working']
+            assert [group['steps'] for group in summary['groups']] == [1]
+            assert agent_activity_service.get_turn_group(conn, session_id=sid, group_id='room') is None
+
+
 def test_agent_annotation_marks_are_not_activity(isolated_state):
     engine = create_sqlite_engine()
     sid = "ses_sp"

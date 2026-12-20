@@ -285,6 +285,14 @@ def test_waits_cap_open_envelopes_and_name_them_as_open_envelopes(tmp_path, monk
         assert [w for w in waits if 'nvelope' in w or w.startswith('+')] == [
             'open envelope "Question 4"', 'open envelope "Question 3"', 'open envelope "Question 2"', '+2 more',
         ], waits
+        # A full first page of read-only rows leaves all older replies unshown.
+        for n in range(100):
+            _ask(conn, 'worker', f'read{n}', t=n + 6, expects='read')
+        waits = Roster(conn, 'worker', NOW).detail('worker')['waits']
+        assert waits == ['+5 more']
+        for n in range(3):
+            envelopes.record_answer(conn, 'worker', f'q{n}')
+        assert Roster(conn, 'worker', NOW).detail('worker')['waits'] == ['+2 more']
     engine.dispose()
 
 
