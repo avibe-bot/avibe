@@ -255,3 +255,76 @@ def test_evaluate_variant_passes_clean_restart_and_fails_on_product_regressions(
     md = case_d.render_case_d_markdown("gh-v3.2.15rc4", "gh-v3.2.15rc5", [ok, failed])
     assert "| restart | PASS | 0 | script_install_generation | 3.2.15rc4 |" in md
     assert "| restart | FAIL | 2 | desktop_private_tree | 3.2.15rc4 |" in md
+
+
+def test_inspect_updater_status_reads_top_level_phase_and_install_record(tmp_path: Path):
+    status_file = tmp_path / "update-status.json"
+    assert case_d.inspect_updater_status(status_file) == (None, False)
+
+    # Idle status record (install=null, remote_request=null) -> idle.
+    status_file.write_text(
+        '{"schema_version":1,"phase":"current","current":"3.2.15-rc.4","install":null,"remote_request":null}\n',
+        encoding="utf-8",
+    )
+    assert case_d.inspect_updater_status(status_file) == ("current", False)
+
+    # Active local download: LocalInstall has no `phase` key; top-level phase is `downloading`.
+    status_file.write_text(
+        '{"schema_version":1,"phase":"downloading","current":"3.2.15-rc.4",'
+        '"install":{"target":"3.2.15-rc.5","started_at":"2026-12-20T06:00:00Z","shell_pid":123,"restarting_at":null}}\n',
+        encoding="utf-8",
+    )
+    assert case_d.inspect_updater_status(status_file) == ("downloading", True)
+
+    # Non-null LocalInstall even while top-level phase is still `available` -> active!
+    status_file.write_text(
+        '{"schema_version":1,"phase":"available","current":"3.2.15-rc.4",'
+        '"install":{"target":"3.2.15-rc.5","started_at":"2026-12-20T06:00:00Z","shell_pid":123,"restarting_at":null}}\n',
+        encoding="utf-8",
+    )
+    assert case_d.inspect_updater_status(status_file) == ("available", True)
+
+    # Active remote request downloading -> active!
+    status_file.write_text(
+        '{"schema_version":1,"phase":"available","current":"3.2.15-rc.4",'
+        '"install":null,"remote_request":{"phase":"downloading"}}\n',
+        encoding="utf-8",
+    )
+    assert case_d.inspect_updater_status(status_file) == ("available", True)
+
+    # Malformed JSON -> fail closed (active=True).
+    status_file.write_text("{broken", encoding="utf-8")
+    assert case_d.inspect_updater_status(status_file) == ("<unreadable>", True)
+
+
+def test_aborted_variant_preserves_recorded_poll_evidence_and_distinguishes_unobserved():
+    observed_poll = {
+        "ticks": 12,
+        "desktop_private_ever_appeared": True,
+        "desktop_private_ticks": 5,
+        "max_desktop_private_count": 2,
+        "first_desktop_private_sec": 7.0,
+        "desktop_private_processes_seen": [
+            {
+                "role": "service",
+                "rel_exe": "trees.noindex/3.2.15rc4/slot/bin/python",
+                "args_summary": "service_main",
+                "first_seen_sec": 7.0,
+                "pid_count": 1,
+            }
+        ],
+        "ready_ever_had_desktop_runtime_id": True,
+    }
+    aborted_with_poll = case_d.build_aborted_variant_verdict("upgrade", "TimeoutExpired", observed_poll)
+    assert aborted_with_poll["poll"]["observed"] is True
+    assert aborted_with_poll["poll"]["max_desktop_private_count"] == 2
+    assert "desktop_private_runtime_appeared" in aborted_with_poll["failures"]
+    assert "trees.noindex/3.2.15rc4/slot/bin/python" in aborted_with_poll["what_desktop_did"]
+
+    aborted_before_poll = case_d.build_aborted_variant_verdict("restart", "install_exit_1", None)
+    assert aborted_before_poll["poll"]["observed"] is False
+    assert aborted_before_poll["poll"]["max_desktop_private_count"] is None
+
+    md = case_d.render_case_d_markdown("gh-v3.2.15rc4", "gh-v3.2.15rc5", [aborted_with_poll, aborted_before_poll])
+    assert "| upgrade | FAIL | 2 | unknown | none |" in md
+    assert "| restart | FAIL | n/a | unknown | none |" in md

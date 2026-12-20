@@ -563,13 +563,89 @@ def render_case_d_markdown(
     ]
     for v in variants:
         poll = v.get("poll") or {}
+        max_desktop = poll.get("max_desktop_private_count")
+        max_desktop_str = "n/a" if max_desktop is None else str(max_desktop)
         origin = (v.get("final_service_origin") or {}).get("origin", "unknown")
         what = str(v.get("what_desktop_did", "")).replace("|", "/").replace("\n", " ")
         lines.append(
-            f"| {v['variant']} | {str(v['status']).upper()} | {poll.get('max_desktop_private_count', 0)} "
+            f"| {v['variant']} | {str(v['status']).upper()} | {max_desktop_str} "
             f"| {origin} | {v.get('final_version') or 'none'} | {what} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def inspect_updater_status(status_path: Path) -> tuple[str | None, bool]:
+    """Read top-level `phase` and active-install indicators from `update-status.json`.
+
+    `LocalInstall` carries `{target, started_at, shell_pid, restarting_at}` without
+    its own `phase` field; the phase belongs to the enclosing `UpdateStatusRecord`
+    and any non-null `install` object itself indicates an active local update.
+    """
+    if not status_path.exists() and not status_path.is_symlink():
+        return None, False
+    if status_path.is_symlink() or not status_path.is_file():
+        return "<invalid>", True
+    try:
+        raw_status = json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return "<unreadable>", True
+    if not isinstance(raw_status, dict):
+        return "<invalid>", True
+    raw_phase = raw_status.get("phase")
+    top_phase = raw_phase if isinstance(raw_phase, str) else None
+    local_install_present = raw_status.get("install") is not None
+    remote_req = raw_status.get("remote_request")
+    remote_phase = remote_req.get("phase") if isinstance(remote_req, dict) and isinstance(remote_req.get("phase"), str) else None
+    active = (
+        (top_phase in UPDATER_ACTIVE_PHASES)
+        or local_install_present
+        or (remote_phase in UPDATER_ACTIVE_PHASES)
+    )
+    return top_phase, active
+
+
+def build_aborted_variant_verdict(
+    variant_id: str,
+    reason: str,
+    poll_snapshot: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build a fail verdict for an aborted variant, preserving any recorded poll evidence."""
+    failures = [reason]
+    if poll_snapshot is None:
+        poll_data: dict[str, Any] = {
+            "observed": False,
+            "ticks": 0,
+            "desktop_private_ever_appeared": None,
+            "max_desktop_private_count": None,
+            "desktop_private_processes_seen": [],
+        }
+        what = f"Variant {variant_id} aborted with {reason} before process polling started (observations unavailable)."
+    else:
+        poll_data = {"observed": True, **poll_snapshot}
+        if poll_snapshot.get("desktop_private_ever_appeared"):
+            failures.append("desktop_private_runtime_appeared")
+            proc_desc = ", ".join(
+                f"{p['role']}({p['args_summary']} @ {p['rel_exe']} t={p['first_seen_sec']}s)"
+                for p in (poll_snapshot.get("desktop_private_processes_seen") or [])[:6]
+            )
+            what = (
+                f"Variant {variant_id} aborted with {reason}; Desktop spawned "
+                f"{poll_snapshot.get('max_desktop_private_count')} private-runtime process(es) before abort: {proc_desc}."
+            )
+        else:
+            what = (
+                f"Variant {variant_id} aborted with {reason}; 0 trees.noindex processes observed "
+                f"over {poll_snapshot.get('ticks', 0)}s poll before abort."
+            )
+    return {
+        "variant": variant_id,
+        "status": "fail",
+        "failures": failures,
+        "what_desktop_did": what,
+        "poll": poll_data,
+        "final_service_origin": {"origin": "unknown"},
+        "final_version": None,
+    }
 
 
 def _seed_disable_auto_update(home: Path) -> Path:
@@ -696,6 +772,7 @@ def _run_one_variant(
     manifest: dict[str, Any],
     long_gap_seconds: int,
     post_gap_poll_seconds: int,
+    poll_capture: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     intel_smoke.require(not intel_smoke.occupied())
     case_root.mkdir(parents=True, exist_ok=True)
@@ -833,12 +910,7 @@ def _run_one_variant(
             auto_pref = json.loads(auto_pref_path.read_text(encoding="utf-8"))
             staging_dirs = tuple(sorted(p.name for p in app.parent.glob(".avibe-update-*")))
             status_path = home / UPDATE_STATUS_REL
-            updater_phase: str | None = None
-            if status_path.is_file() and not status_path.is_symlink():
-                raw_status = json.loads(status_path.read_text(encoding="utf-8"))
-                if isinstance(raw_status, dict):
-                    inst = raw_status.get("install")
-                    updater_phase = inst.get("phase") if isinstance(inst, dict) else raw_status.get("phase")
+            updater_phase, updater_active = inspect_updater_status(status_path)
             app_info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             upgrade_checks = {
                 "method": "vibe_upgrade_pinned_local_wheel",
@@ -853,7 +925,7 @@ def _run_one_variant(
                 "updater_idle": (
                     not bool(auto_pref.get("enabled"))
                     and not staging_dirs
-                    and updater_phase not in UPDATER_ACTIVE_PHASES
+                    and not updater_active
                     and app_info.get("CFBundleShortVersionString") == desktop_version
                 ),
                 "updater_phase": updater_phase,
@@ -896,6 +968,8 @@ def _run_one_variant(
             raise ValueError(f"Unknown Case D variant: {variant_id}")
 
         poll_summary = poller.stop()
+        if poll_capture is not None:
+            poll_capture["snapshot"] = poll_summary
         poller = None
 
         final_samples = scan_home_processes(home, avibe_home)
@@ -946,7 +1020,10 @@ def _run_one_variant(
         )
     finally:
         if poller is not None:
-            poller.stop()
+            stopped_poll = poller.stop()
+            if poll_capture is not None:
+                poll_capture["snapshot"] = stopped_poll
+            poller = None
         _teardown_variant(
             home=home,
             avibe_home=avibe_home,
@@ -994,6 +1071,7 @@ def run_case_d(
     for variant_id, stage_name, target_wheel, expected_version in specs:
         started = time.monotonic()
         evidence.data["verdicts"][stage_name] = "fail"
+        poll_capture: dict[str, Any] = {}
         try:
             verdict = _run_one_variant(
                 variant_id=variant_id,
@@ -1010,6 +1088,7 @@ def run_case_d(
                 manifest=manifest,
                 long_gap_seconds=long_gap_seconds,
                 post_gap_poll_seconds=post_gap_poll_seconds,
+                poll_capture=poll_capture,
             )
             if verdict["status"] == "pass":
                 evidence.data["verdicts"][stage_name] = "pass"
@@ -1022,15 +1101,7 @@ def run_case_d(
             reason = exc.reason if isinstance(exc, base.AttachAssertionError) else type(exc).__name__
             if not evidence.data["failure_reason"]:
                 evidence.data["failure_reason"] = f"case_d_{variant_id}_{reason}"
-            verdict = {
-                "variant": variant_id,
-                "status": "fail",
-                "failures": [reason],
-                "what_desktop_did": f"Variant {variant_id} aborted with {reason}.",
-                "poll": {"max_desktop_private_count": 0},
-                "final_service_origin": {"origin": "unknown"},
-                "final_version": None,
-            }
+            verdict = build_aborted_variant_verdict(variant_id, reason, poll_capture.get("snapshot"))
         finally:
             evidence.data["ms"][stage_name] = round((time.monotonic() - started) * 1000)
         results.append(verdict)
