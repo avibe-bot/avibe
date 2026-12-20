@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from config.v2_settings import SettingsStore, dm_display_name
+from modules.im.user_info import UserInfoBackoff
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import get_cached_sqlite_engine
 from storage.settings_service import fill_dm_display_name
@@ -65,6 +66,7 @@ class DMNames:
         # Reserve before yielding so simultaneous admission and startup share one attempt.
         attempt = (loop.time() + _RETRY_SECONDS, "")
         self._cache[key] = attempt
+        backoff = getattr(client, "user_info_backoff", None)
         try:
             info = await asyncio.wait_for(client.get_user_info(uid), timeout=_LOOKUP_SECONDS)
             for field in ("display_name", "display_name_normalized", "real_name", "real_name_normalized", "name"):
@@ -76,8 +78,16 @@ class DMNames:
             if self._cache.get(key) is attempt:
                 del self._cache[key]
             raise
+        except asyncio.TimeoutError:
+            # wait_for cancels the adapter before it can record the timeout.
+            if isinstance(backoff, UserInfoBackoff) and self._cache.get(key) is attempt:
+                backoff.fail(uid)
         except Exception:
             logger.debug("DM name unavailable on %s", platform)
+        # Don't let the reservation mask a shorter adapter cooldown in Settings.
+        if isinstance(backoff, UserInfoBackoff) and self._cache.get(key) is attempt:
+            if remaining := backoff.remaining(uid):
+                self._cache[key] = (loop.time() + remaining, "")
         return ""
 
     def start(self, platform: str, client: Any) -> None:
