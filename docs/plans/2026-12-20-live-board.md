@@ -677,6 +677,13 @@ drag surface.
   phone a drag up pushes the board closed.
 - The arrow shows where a release would go: it points down, flattens to a bar
   half-way, and bends up past half.
+- In flight the handle is above both layouts, plate and words together. It has
+  no blur while it moves, so it flies on an opaque face: a backing in
+  `live-raised` comes in as the foot leaves the sheet (`ss(0.05, 0.35)`; on the
+  fast duration when a flight starts from the open pill) and fades into the
+  pill's glass on the base duration once the board is open. A short summary
+  sends the handle across the column in front, and no card may show through it
+  or lie over its plate.
 - There is no other open or close control on the screen. Back (the browser's,
   Android's, the iOS edge swipe) closes the open board, as a tap on the pill
   does: opening is the summary growing in place, not a page the reader went to,
