@@ -245,7 +245,7 @@ class SideTurn:
     refused: Optional[str] = None
     #: Omit older units from an overflow retry only. The fork point and committed rows don't change.
     skip_units: int = 0
-    #: Conversation route and window whose consecutive length stops this checkpoint counts.
+    #: Conversation route and window to which a length retry or cooldown applies.
     length_key: Optional[str] = None
 
     def __post_init__(self) -> None:

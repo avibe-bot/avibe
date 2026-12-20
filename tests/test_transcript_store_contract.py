@@ -300,7 +300,7 @@ async def test_append_payloads_commits_every_entry_in_order_or_none(backend):
 async def test_only_the_sessions_latest_checkpoint_audit_supplies_length_state(backend):
     store = backend.store
     before = [await _started(backend)]
-    state = {"key": "route-and-window", "count": 1}
+    state = {"key": "route-and-window", "action": "lower", "at": 10_000.5}
     if isinstance(backend, _SQLite):
         with backend.engine.connect() as conn:
             rows = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + CHECKPOINT_LENGTHS_SQL, {"session_id": SESSION})

@@ -125,6 +125,8 @@ CLEARED_PLACEHOLDER = (
 
 #: Admission and ordinary follow-up ceiling. The first request can spend spare room at any effort.
 CHECKPOINT_MAX_TOKENS = 64_000
+#: Time since the last failed length recovery before a fresh threshold probe is allowed.
+CHECKPOINT_LENGTH_COOLDOWN_S = 3_600
 #: A ~26 KiB checkpoint can exceed 8,192 tokens in CJK. Never override a known smaller model limit.
 UNKNOWN_CHECKPOINT_OUTPUT = 16_384
 CHECKPOINT_TRUNCATED = (
@@ -713,7 +715,7 @@ def checkpoint_output_limit(capabilities: ModelCapabilities, configured: int) ->
 
 
 def checkpoint_max_tokens(capabilities: ModelCapabilities, configured: int) -> int:
-    """A checkpoint's output reserve and follow-up cap: ``min(64,000, O)`` (section 6)."""
+    """Admission reserve, before any measured growth (section 6)."""
     return min(CHECKPOINT_MAX_TOKENS, output_tokens(capabilities, configured))
 
 

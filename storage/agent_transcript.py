@@ -316,7 +316,7 @@ class SQLiteTranscriptStore:
                 conn.exec_driver_sql("BEGIN")
             runtime, publications = read_runtime(conn, session_id)
             # Session-local, never inherited. Read only the tiny metadata, not a checkpoint's entire
-            # thinking/tool transcript. The newest audit without a count supersedes all older ones.
+            # thinking/tool transcript. The newest audit without a retry hint supersedes all older ones.
             raw = conn.execute(text(CHECKPOINT_LENGTHS_SQL), {"session_id": session_id}).scalar()
             if raw:
                 try:

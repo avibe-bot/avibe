@@ -160,7 +160,7 @@ before a retry alike:
 2. **Clear**, when enabled (§4), if the provider cache is cold (the request's route has not used it for longer than
    its lifetime, below; after a restart, measured from the response rows' `created_at`) or `est >= 0.8 * T`, which
    does not depend on the lifetime.
-3. **Checkpoint** when `est >= T`, the run still takes checkpoints (§10), and there is something to summarize,
+3. **Checkpoint** when `est >= T`, the run still takes checkpoints, the Session is not cooling (§10), and there is something to summarize,
    at most once per model request: a normal checkpoint (§6, reason `threshold`) when the fork it would send can fit,
    otherwise the overflow ladder from (b) (§8, reason `overflow`). A checkpoint request that overflows continues at
    (b).
@@ -251,11 +251,11 @@ out, and §8 (d) applies.
 A checkpoint is written by a **side turn** of the conversation (C-10 `fork.md` §7), the only delivery path:
 
 - The request uses the conversation's hop, system prompt, tool definitions and tool choice. Its first attempt keeps
-  reasoning and effort unchanged, so a normal checkpoint can reuse the whole warm prefix. The exception is the next
-  checkpoint after `length`: take one lower advertised reasoning level with a distinct wire setting, never turn
-  thinking off. Use it for the side turn only, including its tool and repair requests. This may miss the cache.
-  If no such step exists, roll the older prefix nearest half instead, leaving the tail verbatim. Neither path
-  replays a truncated response or changes the conversation's effort. A length stop fails the turn. Three checkpoints measured at
+  reasoning and effort unchanged, so a normal checkpoint can reuse the whole warm prefix. After a first reply
+  stops at `length` at its output cap (or usage is unavailable), the next eligible checkpoint may take one lower
+  advertised reasoning level with a distinct wire setting, never turning thinking off. Use it for that side turn
+  only, including its tool and repair requests. This can cost a cache miss. Never replay the truncated reply or
+  change the conversation's effort. A length stop fails the turn. Three checkpoints measured at
   `xhigh` effort on 246,000 to 307,000-token contexts wrote 9,200 to 10,600 tokens of checkpoint text, and 11,552 to
   20,644 tokens of output with their reasoning. Reasoning varied from 2,070 to 10,018 tokens and may grow with the
   context; a checkpoint near `T` on a 1,000,000-token window reads about three times those contexts. Output is billed
@@ -298,11 +298,12 @@ applies them:
   scratch directory sent the model looking for the files with `bash`, and a denial that said "write the checkpoint as
   your reply text, not into a file" made it write its whole mind into its now. The request names the directory's
   absolute path (§11).
-- The first request at any effort uses up to `min(O, L_in - est - ceil(0.03 * min(L_in, W)))` after composition.
-  Never lower the `min(64,000, O)` reserve to admit a request. Thresholds and rolling view selection use that
-  reserve. Follow-ups ask for at most 64,000. Only when the hop states no output maximum, the checkpoint may
-  use up to 16,384 rather than 8,192 (including after tools, as space permits): a 26 KiB multibyte block alone
-  can exceed 8,192 estimated tokens. The Agent cap, quarter-window bound and every known smaller limit still apply.
+- Admission, threshold and rolling view selection use `R = min(64,000, O)`; never shrink it to fit. At any effort
+  the first request can grow only into room left **after** the composed estimate, the 3% margin and a follow-up:
+  `max(R, min(C, L_in - est - ceil(0.03 * min(L_in, W)) - F))`. Here `C` is the checkpoint limit and
+  `F = min(64,000, C)` is the follow-up cap. Normally `C = O`. Only when the hop declares no output limit,
+  `C` uses 16,384 instead of 8,192 (also after tools, as room permits): a 26 KiB multibyte block alone can
+  exceed 8,192 estimated tokens. The Agent cap, quarter-window bound and every known smaller limit still apply.
 - Before each call, `room = L_in - est - follow_up_cap - reserved` using this route's follow-up allowance:
   the first response is counted once, not reserved again. `est` is the latest request's estimate plus the
   tokens of the response and results since, and `reserved` is one fixed-text result (the longer of the two below)
@@ -541,8 +542,9 @@ detail in its earlier record, and every checkpoint stays in its own row.
 Bounded per model request. Each step makes the next request smaller; the ladder takes at least one step and stops
 once the request fits:
 
-- (a) **Normal checkpoint**, unless one already ran for this request, there is nothing to summarize, or the whole
-  context cannot fit a forked request. A checkpoint request the provider rejects as overflow moves on to (b).
+- (a) **Normal checkpoint**, unless one already ran for this request, there is nothing to summarize, the Session
+  is cooling (§10), or the whole context cannot fit a forked request. A provider overflow moves on to (b).
+  During cooldown a required reduction starts with the old-prefix roll in (b), not the same full request.
 - (b) **Rolling**: if the full checkpoint would overflow or the provider refused it for size, retry once with
   the recent half by tokens, omitting more whole units from the front to fit with `M`. Keep the previous checkpoint,
   forget the old usage anchor, and say what was omitted in the prompt. Fold at the normal cut, so verbatim recent
@@ -659,11 +661,14 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   (§8 d). A provider's refusal of a checkpoint is no exception: the next run would drop anyway, so ending this one
   would only make the user start over. The bound is read live first on every request, so nothing is built for a
   compaction that cannot follow (a request sent as it is asks the host nothing), and before every step of the
-  overflow ladder. The general count starts at zero each Run. Separately, two `length` stops in the same Session
-  window exhaust checkpoints across Runs, including restarts. The first changes the next attempt (§6), not the
-  number allowed. This uses the latest local `fork_turn` audit's small count and key (model, protocol, provider,
-  effort, limits and projected window). Success, drop, reset or a changed key starts fresh. Missing, old or pruned
-  audits contribute nothing. Forks inherit no count. Neither bound stops a fitting conversation or prevents a drop.
+  overflow ladder. The general count starts at zero each Run.
+- **Length recovery across Runs.** The latest local `fork_turn` audit can carry one pending lower-effort retry (§6)
+  or a cooldown, its time and a key for the provider, protocol, model, Source, effort, limits and projected window.
+  A failed retry starts cooldown even if the failure changes. Cool immediately if there is no lower step, the
+  provider reports length below the cap (possibly a full window), or a follow-up hits length. Both actions expire
+  after 60 minutes; skipped Turns never extend them. While cooling, skip optional checkpoints. A request that
+  cannot fit or was refused for overflow still gets relief (§8). Success, drop, reset or a changed key starts fresh.
+  Missing, old, malformed or pruned audits contribute nothing. Fork Sessions inherit no retry state.
 - **The mind and the memo hold, whatever the model wrote.** The turn's files are checked when it gives a final reply
   (§6). One repair names every problem; after it, a file still rejected takes its fallback and never fails the turn.
   Every check compares with what the harness wrote, or reads a box; nothing parses the model's free text:
@@ -743,7 +748,7 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
    every call that ran (§6). The two fixed texts are never cut.
 3. **One commit for C-9 state.** A transition (its `context_edit` rows or its `context_compaction` row, and the hook
    state of that commit point in `AgentState`) is written in one transaction (`append_payloads`), before any event
-   announces it; a failed commit leaves nothing. The length counter is a scheduling hint in the audit, not context.
+   announces it; a failed commit leaves nothing. The length retry is a scheduling hint in the audit, not context.
 4. **One attempt ledger.** Every model attempt of a run (success, overflow, error, retry, checkpoint) records its
    request, its response or partial, and so its usage, in one place. The checkpoint audit and the request facts of a
    committed response (the anchor) read only from it. An attempt that does not become the run's response is never
