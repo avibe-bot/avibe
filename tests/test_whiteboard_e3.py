@@ -5,10 +5,12 @@ from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import sqlite3
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine
 
 from core.services.digest_question import question, validate
+from modules.agents.vibey.instructions import project_context
 from storage import session_digest
 from storage.models import metadata
 
@@ -37,9 +39,93 @@ def test_digest_question_hands_in_bounded_open_envelopes():
     text = question(now, None, "English", [
         {"subject": "Choose the release path", "expects": "reply", "when": "blocked",
          "created_at": "2026-12-20T10:00:00Z"},
+        {"subject": "L" * 70, "expects": "read", "when": "whenever", "created_at": None},
     ]).text
-    assert 'Your open envelopes (rows on the user\'s board; only you can close them):' in text
-    assert '"Choose the release path" (reply, blocked, 2h)' in text
+    slot = [ln for ln in text.splitlines() if ln.startswith('Your open envelopes')]
+    # A bare "3h" reads as a deadline, "only you can close them" is false (the user clears rows too), and a
+    # model told nothing about closing may claim it closed a row. A cut subject says so; no date does not crash.
+    assert slot == [
+        'Your open envelopes (rows on the user\'s board; they stay until you or the user close them): '
+        '"Choose the release path" (reply, blocked, 2h ago); "' + 'L' * 59 + '…" (read, whenever, 0s ago). '
+        'In notes, name any that is no longer true; this digest closes none.'
+    ]
+
+
+def test_digest_wrapper_example_is_valid_json_and_asks_for_nothing_it_removed():
+    """The prompt says 'exactly this shape': a trailing comma teaches a model invalid JSON (every digest 'repaired')."""
+    text = question(datetime(2026, 12, 20, tzinfo=timezone.utc), None, "English").text
+    start = text.index('{"doing"')
+    example = json.loads(text[start:text.index('\n\ndoing is one line')])
+    assert example['refs'][0]['relation'] == 'waits-on'
+    assert 'still ask' not in text and 'wait on or are blocked on, and what changed' in text
+
+
+def test_earlier_digest_block_does_not_reteach_attention_or_asks():
+    now = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+    previous = validate('{"doing":"x","state":"needs-owner","attention":"urgent","refs":['
+                        '{"relation":"asks","ref":"owner","text":"which way?"},'
+                        '{"relation":"waits-on","ref":"external","text":"CI"}],"changed":[],"notes":""}')
+    previous['finished_at'] = '2026-12-20T11:00:00+00:00'
+    block = question(now, previous, "English").text.split('written ', 1)[1].split('\n', 1)[1].split('\n\n', 1)[0]
+    earlier = json.loads(block)
+    assert 'attention' not in earlier
+    assert [r['relation'] for r in earlier['refs']] == ['waits-on']
+    # The reader still stores both for the older digests that carry them.
+    assert previous['attention'] == 'urgent' and previous['refs'][0]['relation'] == 'asks'
+
+
+def test_needs_owner_without_an_owner_ref_is_not_a_warning():
+    """`asks` is no longer requested, so a needs-owner digest cannot be faulted for lacking one."""
+    result = validate('{"doing":"Waiting for a decision","state":"needs-owner","refs":[],"changed":[],"notes":""}')
+    assert result['warnings'] == []
+
+
+def test_message_envelope_module_is_the_decided_text():
+    """The module is the Agent-facing contract; a stray blank line or edit changes every Session's cached prefix."""
+    from pathlib import Path
+
+    module = Path('core/prompts/message-envelope.md').read_text(encoding='utf-8')
+    heading, body = module.split('\n', 1)
+    assert heading == '## Message envelope'
+    assert body == (
+        'A message worth finding later may end with one line, above any buttons:\n'
+        '<envelope subject="one line that stands alone" expects="reply|read" when="blocked|today|whenever" '
+        'closes="an earlier subject"/>\n'
+        "subject and closes are each optional; one is needed. Avibe removes the line and lists the message on the "
+        "user's board under its subject, labelled reply (default: an answer is wanted) or read (news needing no "
+        "answer); the same subject again updates its row. A row closes only when the user clears it or a later "
+        "envelope of yours names it in closes, the earlier subject word for word; an answer or a button tap does "
+        "not, and a row you leave alone stays as it is. With both, one row opens and another closes (answered, or "
+        "changed: the new subject is true now); closes alone only closes. when: blocked = all your work stopped "
+        "until they answer; today = needed in a day or two; whenever = no deadline (default). One envelope per "
+        "message; two questions share one subject. Most messages carry none.\n"
+    )
+
+
+def test_system_blocks_name_the_envelope_module_in_both_languages(monkeypatch, tmp_path):
+    """With the switch on the editor lists the module; a missing i18n entry would show the raw key."""
+    from core.prompt_registry import join_prompt_blocks
+    from modules.agents.vibey.prompt import system_prompt
+    from modules.agents.vibey.prompt_snapshot import SnapshotStore, candidate_prefix, decide
+    from modules.agents.vibey.system_blocks import split_system
+    from tests.test_vibey_system_blocks import _shape
+
+    monkeypatch.setattr('core.system_prompt_injection._session_whiteboard_enabled', lambda context: True)
+    tools, files, sections = _shape(monkeypatch, 'web')
+    system = system_prompt([t.spec.name for t in tools], join_prompt_blocks(sections), builtin_agent=True,
+                           rg=True, project_context=project_context(files))
+    prefix = candidate_prefix(tools, SimpleNamespace(hosted_tools={}), sections, files, builtin_agent=True, rg=True)
+    snapshots = SnapshotStore(tmp_path)
+    assert snapshots.save('s', decide(None, prefix, now=1., route=('route',), checkpoint_seq=0, cold=False).state,
+                          snapshot=True)
+    stored = snapshots.load('s').snapshot.prefix
+    titles = {}
+    for language in ('en', 'zh'):
+        blocks = split_system(stored, language)
+        assert ''.join(b.text for b in blocks) == system
+        assert all(b.label and b.hint and 'systemBlocks.' not in b.label + b.hint for b in blocks)
+        titles[language] = {b.id: b.label for b in blocks}['message-envelope-prompt']
+    assert titles['en'] != titles['zh']
 
 
 def test_answer_and_open_envelope_share_the_harness_clock(monkeypatch):
@@ -90,7 +176,7 @@ def test_who_prints_open_envelopes_with_sent_time_in_the_instance_zone(monkeypat
     def items():
         return [
             {'message_id': 'm1', 'created_at': '2026-12-29T19:23:45Z', 'subject': 'Old "call"',
-             'expects': 'reply', 'when': 'blocked'},
+             'expects': 'reply', 'when': 'blocked', 'answered_at': '2026-12-30T00:00:00Z'},
             {'message_id': 'm2', 'created_at': '2026-12-31T16:23:45Z', 'subject': 'Fresh',
              'expects': 'read', 'when': 'whenever'},
         ]
@@ -114,7 +200,7 @@ def test_who_prints_open_envelopes_with_sent_time_in_the_instance_zone(monkeypat
     finally:
         time.tzset()
     line = [ln for ln in on.splitlines() if 'open envelopes' in ln]
-    assert line == ['  open envelopes: "Old \'call\'" (reply, blocked, 12-30 01:08, 2d ago)'
+    assert line == ['  open envelopes: "Old \'call\'" (reply, blocked, 12-30 01:08, 2d ago, answered)'
                     ' · "Fresh" (read, whenever, 12-31 22:08, 3h ago)']
     assert [ln for ln in on.splitlines() if ln not in line] == off.splitlines()
     assert 'envelope' not in off
@@ -136,6 +222,86 @@ def test_enabled_at_is_written_once_and_keeps_unknown_sections(tmp_path):
     engine.dispose()
     assert first["enabled_at"] == second["enabled_at"]
     assert first["future"] == {"x": 1}
+
+
+def _who_row(**extra):
+    return dict(
+        {'ref': '#<sesaaaaaaaaaa>', 'title': 'T', 'state': 'idle', 'state_age_seconds': 60, 'from': None,
+         'own_line': None, 'doing': 'Goal', 'last': None, 'project': None, 'started_at': None,
+         'last_active_at': None, 'waits': []}, **extra)
+
+
+def test_open_envelopes_line_is_the_callers_and_the_one_session_not_every_row_of_all():
+    """`vibe who --all` lists many Sessions: a peer's envelope subjects there are noise (and its rows are not the reader's)."""
+    from vibe.who_output import _session, render
+
+    mine = [{'subject': 'Mine', 'expects': 'reply', 'when': 'today', 'age_seconds': 60}]
+    others = [{'subject': 'Theirs', 'expects': 'reply', 'when': 'today', 'age_seconds': 60}]
+    assert not any('open envelopes' in ln for ln in _session(_who_row(open_envelopes=others)))
+    assert any('open envelopes' in ln for ln in _session(_who_row(open_envelopes=others), show_open_envelopes=True))
+    snapshot = {
+        'hours': 6, 'you': _who_row(open_envelopes=mine), 'waiting_on_you': [], 'waiting_on_you_more': 0,
+        'waiting_on_you_is_lower_bound': False, 'dispatched': [], 'waiting_on': {'waits': []},
+        'sessions': {'yours': [_who_row(ref='#<sesbbbbbbbbbb>', open_envelopes=others)]}, 'remaining': 0,
+    }
+    text = render(snapshot)
+    assert '"Mine"' in text and 'Theirs' not in text
+    assert '"Theirs"' in render({'session': _who_row(open_envelopes=others)})
+
+
+def test_session_id_view_omits_attention_unless_the_digest_has_one():
+    """A digest that never said `attention` is stored as `none`; printing `| none` shows a field nobody asked for."""
+    from vibe.who_output import _digest_full
+
+    def view(attention):
+        digest = {
+            'has_digest': True, 'state': 'ready', 'cooldown_left_seconds': 0, 'currency': 'fresh', 'age_seconds': 60,
+            'finished_at': '2026-12-20T10:00:00Z', 'attention': attention, 'refs': [], 'warnings': [],
+            'tags': {'doing': 'Working', 'state': 'advancing', 'changed': '', 'notes': ''},
+        }
+        return '\n'.join(_digest_full({'digest': digest, 'session_id': 'ses1'}))
+
+    assert 'advancing' in view('none') and 'advancing |' not in view('none') and '| none' not in view('none')
+    assert 'advancing |' not in view(None)
+    assert 'advancing | soon' in view('soon')
+
+
+def test_waits_cap_open_envelopes_and_name_them_as_open_envelopes(tmp_path, monkeypatch):
+    """Each unanswered row adds an item; 100 rows must not become a 7 KB line of `waits:`."""
+    from core.services.who import Roster
+    from storage import envelopes
+    from tests.test_open_envelopes import _ask
+    from tests.test_inbox_questions import _chat, NOW
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    engine = create_engine('sqlite://')
+    metadata.create_all(engine)
+    with engine.begin() as conn:
+        _chat(conn, 'worker')
+        for n in range(5):
+            _ask(conn, 'worker', f'q{n}', t=n + 1, subject=f'Question {n}')
+        session_digest.update_settings(conn, {'enabled': True})
+        waits = Roster(conn, 'worker', NOW).detail('worker')['waits']
+        assert [w for w in waits if 'nvelope' in w or w.startswith('+')] == [
+            'open envelope "Question 4"', 'open envelope "Question 3"', 'open envelope "Question 2"', '+2 more',
+        ], waits
+    engine.dispose()
+
+
+def test_answer_line_marks_a_cut_subject_and_first_line_with_an_ellipsis():
+    """A cut subject looks whole; an Agent copying it into `closes` fails silently unless the cut shows."""
+    from core.agent_input import answer_reference, input_answer
+
+    created = '2026-12-20T10:00:00Z'
+    whole = answer_reference(created, 'x', subject='S' * 80)
+    assert whole['subject'] == 'S' * 80
+    cut = answer_reference(created, 'x', subject='S' * 81)
+    assert cut['subject'] == 'S' * 79 + '…' and len(cut['subject']) == 80
+    line = answer_reference(created, 'long\n' + 'y' * 90)['first_line']
+    assert line == 'long'
+    line = answer_reference(created, '继' * 90)['first_line']
+    assert line == '继' * 79 + '…'
+    assert input_answer({'answers_message': 'm', '_answer_reference': cut}) == cut
 
 
 def test_roster_waits_use_unanswered_rows_and_indexed_queue_counts(tmp_path, monkeypatch):

@@ -628,7 +628,7 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
     local = datetime.fromisoformat(r['question']['created_at'].replace('Z', '+00:00')).astimezone()
     stamp = f'{local:%m-%d %H:%M}'
     if kind.startswith('envelope_'):
-        subject = "'Q'" + '长' * 77
+        subject = "'Q'" + '长' * 76 + '…'
         assert stored['_answer_reference'] == {'time': stamp, 'subject': subject}
         expected = f'[Answers: your message of {stamp}, "{subject}"]'
     else:

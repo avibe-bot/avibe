@@ -72,6 +72,10 @@
       "title": "Quick-reply button rules",
       "hint": "Makes the Agent end messages with clickable reply buttons, 2 to 4 of them, guessed from what you likely want next."
     },
+    "message-envelope-prompt": {
+      "title": "Message envelope rules",
+      "hint": "Lets the Agent add one line to a message so it is listed under a subject, marked as wanting your reply or just to read, and how soon."
+    },
     "vault-routing-prompt": {
       "title": "Vault for secrets",
       "hint": "Sends the Agent to the Vault whenever a task needs a password, key or signing."

@@ -88,7 +88,7 @@ def answer_reference(created_at: str, text: str, *, subject: str | None = None) 
     for line in candidates:
         cleaned = ''.join(c for c in line if unicodedata.category(c) not in ('Cc', 'Cf', 'Zl', 'Zp')).strip()
         if cleaned:
-            quote = cleaned[:80]
+            quote = cleaned if len(cleaned) <= 80 else cleaned[:79].rstrip() + '…'
             break
     return {'time': stamp, key: quote.translate(str.maketrans({'"': "'", '[': '(', ']': ')', '\\': '/'}))}
 

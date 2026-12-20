@@ -80,6 +80,7 @@ def _open_envelope(item: dict, now: datetime) -> dict:
         'when': item['when'],
         'sent_time': format_harness_time(sent.astimezone(), compact=True) if sent else None,
         'age_seconds': max(0, int((now - sent).total_seconds())) if sent else 0,
+        'answered': item.get('answered_at') is not None,
     }
 
 
@@ -1128,10 +1129,9 @@ class Roster:
             queued = _batch.queued_counts[sid]
             waits.append(f"queued input ({queued})")
         if pending:
-            waits.extend(
-                f'envelope "{_envelope_subject(row["subject"])}"'
-                for row in pending.unanswered
-            )
+            waits.extend(f'open envelope "{_envelope_subject(row["subject"])}"' for row in pending.unanswered[:3])
+            if pending.asks_open > 3:
+                waits.append(f"+{pending.asks_open - 3} more")
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )

@@ -41,7 +41,7 @@ COPY = {
     'digest.tool_refused': 'No tool runs while you write the digest. Answer now with the digest block only.',
 }
 
-QUESTION = """Describe your own work in this conversation for an Agent that coordinates with you and for the owner glancing at a board: your state, what you hold, wait on, are blocked on or still ask, and what changed. Use only what the conversation shows; say so where it does not, and mark an inference `(guess)`. Copy ids exactly as shown above; never make up an id, ask, approval or decision."""
+QUESTION = """Describe your own work in this conversation for an Agent that coordinates with you and for the owner glancing at a board: your state, what you hold, wait on or are blocked on, and what changed. Use only what the conversation shows; say so where it does not, and mark an inference `(guess)`. Copy ids exactly as shown above; never make up an id, ask, approval or decision."""
 WRAPPER = r"""This is a request for a status digest, not new work. Do not call tools; none will run.
 
 {question}
@@ -55,7 +55,7 @@ Answer with one JSON object and nothing else, in exactly this shape:
 {{"doing": "Migrating the billing export to the new schema; the dry run passed.",
  "state": "healthy-wait",
  "refs": [
-  {{"relation": "waits-on", "ref": "external", "text": "the nightly export job's 02:00 run"}},
+  {{"relation": "waits-on", "ref": "external", "text": "the nightly export job's 02:00 run"}}
  ],
  "changed": ["Dry run passed on the new schema"],
  "notes": "Nothing is blocked."}}
@@ -140,8 +140,6 @@ def _fields(doing='', state='', attention='', refs=(), changed=(), notes='', war
         warnings.append('rule:R1')
     if state == 'stuck' and 'blocked-on' not in rels:
         warnings.append('rule:R2')
-    if state == 'needs-owner' and 'asks' not in rels and not any(r['ref'].lower() == 'owner' for r in items):
-        warnings.append('rule:R3')
     return dict(doing=doing, state=state, attention=attention, refs=items, changed=changes,
                 notes=notes, warnings=list(dict.fromkeys(warnings)), raw=raw)
 
@@ -249,9 +247,10 @@ def _read(text):
 
 
 def _previous(digest):
+    # Only what the question asks for: `attention` and `asks` are still read and stored, never shown back.
     tags = digest['tags']
-    return json.dumps({**tags, 'attention': digest['attention'], 'refs': digest['refs'],
-                       'changed': tags['changed'].splitlines()}, ensure_ascii=False)
+    refs = [r for r in digest['refs'] if r['relation'] != 'asks']
+    return json.dumps({**tags, 'refs': refs, 'changed': tags['changed'].splitlines()}, ensure_ascii=False)
 
 
 def _stamp(value: datetime) -> str:
@@ -261,7 +260,7 @@ def _stamp(value: datetime) -> str:
 
 def _envelope_age(now: datetime, created_at: str) -> str:
     try:
-        seconds = max(0, int((now - datetime.fromisoformat(created_at.replace('Z', '+00:00'))).total_seconds()))
+        seconds = max(0, int((now - datetime.fromisoformat(str(created_at or '').replace('Z', '+00:00'))).total_seconds()))
     except (TypeError, ValueError):
         seconds = 0
     if seconds < 60:
@@ -278,12 +277,16 @@ def _envelope_slot(now: datetime, rows) -> str:
         return ''
     items = []
     for row in list(rows)[:10]:
-        subject = _line(str(row.get('subject') or ''))[:60].rstrip().replace('"', "'")
+        subject = _line(str(row.get('subject') or '')).replace('"', "'")
+        if len(subject) > 60:
+            subject = subject[:59].rstrip() + '…'
         if subject:
-            items.append(f'"{subject}" ({row.get("expects", "reply")}, {row.get("when", "whenever")}, {_envelope_age(now, row.get("created_at", ""))})')
+            age = _envelope_age(now, row.get('created_at'))
+            items.append(f'"{subject}" ({row.get("expects", "reply")}, {row.get("when", "whenever")}, {age} ago)')
     if not items:
         return ''
-    return "Your open envelopes (rows on the user's board; only you can close them): " + '; '.join(items) + '. Say in notes which of them are no longer true.'
+    return ("Your open envelopes (rows on the user's board; they stay until you or the user close them): "
+            + '; '.join(items) + '. In notes, name any that is no longer true; this digest closes none.')
 
 
 def question(now: datetime, previous: dict | None, language: str, envelopes=()) -> Question:

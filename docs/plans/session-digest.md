@@ -27,7 +27,7 @@ The standard digest keeps accepting and storing `attention` for older reports, b
 Each admitted digest attempt appends one row to `session_digest_runs` with its Session, UTC start/end, outcome, model, token usage, elapsed seconds and number of open envelope rows handed in. The maintenance worker deletes rows older than 90 days. `enabled_at` is written once, when the owner first turns the experiment on, and remains part of the setting object for measurement baselines.
 
 ## Read contract
- `read(conn, session_id) -> dict | None`; `read_many(conn, session_ids) -> dict[str, dict]` on a SQLAlchemy Connection. Only request visible Vibey ids. Missing rows mean no attempts. Timestamps are UTC ISO 8601.
+ `storage.session_digest.enabled(conn) -> bool`; `read(conn, session_id) -> dict | None`; `read_many(conn, session_ids) -> dict[str, dict]` on a SQLAlchemy Connection. Only request visible Vibey ids. Missing rows mean no attempts. Timestamps are UTC ISO 8601.
 
 - `session_id`, `status` (`refreshing`, `ready`, `failed`), `last_attempt_at`, `cooldown_until`, `error` (short code or null).
 - `digest` (last success or null): `text`, `tags` (strings `doing`, `state`, `changed`, `notes`; `state` is the enum alone), `refs` (objects with `relation`, `ref`, `text`; unknown relations retain `raw_relation`), `raw` (unknown enum values), `attention`, `state_detail`, `warnings`, `ids_verified` (false), `started_at`, `finished_at`, `context_seq`, `projection`, `model`, `usage` (fresh `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`).

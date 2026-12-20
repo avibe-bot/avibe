@@ -184,7 +184,8 @@ def _digest_full(row):
         for tag in DIGEST_TAGS:
             value = digest["tags"].get(tag)
             if tag == "state":
-                value = f"{value} | {digest['attention']}" if digest.get('attention') else value
+                attention = digest.get("attention")
+                value = f"{value} | {attention}" if attention and attention != "none" else value
             if tag == "notes" and not value:
                 continue
             body.extend(_items(tag, value))
@@ -204,7 +205,7 @@ def _digest_full(row):
     return lines
 
 
-def _session(row, *, full=False, show_waits=True):
+def _session(row, *, full=False, show_waits=True, show_open_envelopes=False):
     origin = f" · from {row['from']}" if row["from"] is not None else ""
     lines = [f"{row['ref']} {row['title']} · {_state(row)}{origin}"]
     own = row["own_line"]
@@ -222,13 +223,14 @@ def _session(row, *, full=False, show_waits=True):
             lines.append(f"  own line, possibly stale ({note}): {_quote(own['text'])}")
     if show_waits and (full or row["waits"]):
         lines.append("  waits: " + (" · ".join(row["waits"]) or "—"))
-    if row.get("open_envelopes"):
+    if show_open_envelopes and row.get("open_envelopes"):
         entries = []
         for envelope in row["open_envelopes"][:3]:
             entries.append(
                 f'"{_envelope_subject(envelope.get("subject"))}" '
                 f'({envelope.get("expects", "reply")}, {envelope.get("when", "whenever")}, '
-                f'{_sent_time(envelope)}{_age(envelope.get("age_seconds", 0))} ago)'
+                f'{_sent_time(envelope)}{_age(envelope.get("age_seconds", 0))} ago'
+                f'{", answered" if envelope.get("answered") else ""})'
             )
         extra = len(row["open_envelopes"]) - len(entries)
         suffix = f" · +{extra} more" if extra else ""
@@ -269,7 +271,7 @@ def _more(n, lower):
 
 def _tree(snapshot):
     hours = snapshot["hours"]
-    sections = ["\n".join(_session(snapshot["you"], show_waits=False))]
+    sections = ["\n".join(_session(snapshot["you"], show_waits=False, show_open_envelopes=True))]
     waiting = snapshot["waiting_on_you"]
     if waiting:
         total = len(waiting) + snapshot["waiting_on_you_more"]
@@ -299,7 +301,7 @@ def _tree(snapshot):
 
 def render(snapshot):
     if "session" in snapshot:
-        return "\n".join(_session(snapshot["session"], full=True))
+        return "\n".join(_session(snapshot["session"], full=True, show_open_envelopes=True))
     if "bot" in snapshot:
         bot = snapshot["bot"]
         lines = [_bot(bot)]
