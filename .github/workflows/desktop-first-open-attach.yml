@@ -24,7 +24,7 @@ on:
         required: true
         type: string
       mode:
-        description: Rehearsal mode (auto, first_open, case_d, or all)
+        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, or all)
         required: false
         default: auto
         type: string
@@ -63,6 +63,7 @@ jobs:
           persist-credentials: false
       - name: Verify Desktop first-open attach and Case D restart/upgrade rehearsal
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           ATTACH_MODE: ${{ inputs.mode }}
           UPGRADE_RELEASE_TAG: ${{ inputs.upgrade_release_tag }}

@@ -24,6 +24,16 @@ PRIVATE_RUNTIME_REL = APP_SUPPORT_REL / "runtime/trees.noindex"
 AUTO_UPDATE_REL = APP_SUPPORT_REL / "update-auto.json"
 UPDATE_STATUS_REL = APP_SUPPORT_REL / "update-status.json"
 UPDATER_ACTIVE_PHASES = frozenset({"downloading", "installing", "installed"})
+PRIVATE_RUNTIME_SPAWN_EVENTS = frozenset(
+    {
+        "runtime.start",
+        "runtime.start.receipt",
+        "runtime.start.receipt.accepted",
+        "runtime.start.final_presence",
+        "runtime.login_path",
+    }
+)
+RETRY_RECOVERY_TIMEOUT_WAIT_SECONDS = 150
 SAFE_BOOTSTRAP_FIELD_KEYS = frozenset({"outcome", "ms", "attempt"})
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 
@@ -44,9 +54,9 @@ def resolve_mode(raw_mode: str, upgrade_tag: str) -> str:
     has_upgrade = bool((upgrade_tag or "").strip())
     if not value or value == "auto":
         return "case_d" if has_upgrade else "first_open"
-    if value not in {"first_open", "case_d", "all"}:
+    if value not in {"first_open", "case_d", "case_d_retry", "all"}:
         raise ValueError(f"Unsupported mode: {value!r}")
-    if value in {"case_d", "all"} and not has_upgrade:
+    if value in {"case_d", "case_d_retry", "all"} and not has_upgrade:
         raise ValueError(f"mode={value} requires upgrade_release_tag")
     return value
 
@@ -431,6 +441,51 @@ def format_bootstrap_lines(text: str, *, skip_lines: int = 0, limit: int = 40) -
     return lines
 
 
+def extract_private_runtime_spawn_events(bootstrap_lines: list[str]) -> list[str]:
+    """Return formatted bootstrap.log lines that indicate a private Runtime spawn attempt."""
+    matched: list[str] = []
+    for line in bootstrap_lines:
+        event = line.split(None, 1)[0] if line.strip() else ""
+        if event in PRIVATE_RUNTIME_SPAWN_EVENTS:
+            matched.append(line)
+    return matched
+
+
+def summarize_private_tree_diff(
+    before_tree: dict[str, base.FileEntry] | None,
+    after_tree: dict[str, base.FileEntry] | None,
+) -> dict[str, Any]:
+    """Compare Application Support/bot.avibe.desktop/runtime/trees.noindex before vs after."""
+    if before_tree is None or after_tree is None:
+        return {
+            "observed": False,
+            "mutated": False,
+            "added_count": 0,
+            "removed_count": 0,
+            "modified_count": 0,
+            "sample": [],
+        }
+    added, removed, modified = base.diff_tree(before_tree, after_tree)
+    return {
+        "observed": True,
+        "mutated": bool(added or removed or modified),
+        "added_count": len(added),
+        "removed_count": len(removed),
+        "modified_count": len(modified),
+        "sample": base._safe_rel_names(added | removed | modified, limit=25),
+    }
+
+
+def find_updater_staging_dirs(app: Path, binary: Path) -> tuple[str, ...]:
+    """Scan both app.parent (update_install.rs current.parent) and binary.parent (Contents/MacOS)."""
+    found: set[str] = set()
+    for label, directory in (("app_parent", app.parent), ("macos_bin", binary.parent)):
+        if directory.is_dir():
+            for entry in directory.glob(".avibe-update-*"):
+                found.add(f"{label}/{entry.name}")
+    return tuple(sorted(found))
+
+
 def evaluate_variant(
     *,
     variant_id: str,
@@ -452,15 +507,23 @@ def evaluate_variant(
     final_version: dict[str, Any],
     desktop_alive: bool,
     bootstrap_lines_during_variant: list[str],
+    private_tree_diff: dict[str, Any] | None = None,
     upgrade_checks: dict[str, Any] | None = None,
+    retry_checks: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one Case D variant; returns a structured PASS/FAIL verdict with exact failure reasons."""
     failures: list[str] = []
+    spawn_events = extract_private_runtime_spawn_events(bootstrap_lines_during_variant)
+    tree_diff = private_tree_diff or summarize_private_tree_diff(None, None)
 
     if action_exit_code != 0:
         failures.append(f"action_exit_{action_exit_code}")
     if poll_summary["desktop_private_ever_appeared"]:
         failures.append("desktop_private_runtime_appeared")
+    if spawn_events:
+        failures.append("bootstrap_private_runtime_spawn_logged")
+    if tree_diff.get("mutated"):
+        failures.append("private_tree_mutated")
     if poll_summary["ready_ever_had_desktop_runtime_id"]:
         failures.append("ready_had_desktop_runtime_id")
     if not desktop_alive or poll_summary["app_died_during_poll"]:
@@ -503,6 +566,10 @@ def evaluate_variant(
         if not upgrade_checks.get("updater_idle"):
             failures.append("desktop_updater_active")
 
+    if retry_checks is not None:
+        if not retry_checks.get("service_stayed_down_during_hold"):
+            failures.append("service_did_not_stay_down_during_hold")
+
     status = "pass" if not failures else "fail"
     desktop_seen = poll_summary["desktop_private_processes_seen"]
     if desktop_seen:
@@ -515,10 +582,23 @@ def evaluate_variant(
             f"final service origin={final_service_origin.get('origin')}, managed_by={final_version.get('managed_by')}, "
             f"version={final_version.get('current')}, app_alive={desktop_alive}."
         )
-    elif status == "pass":
+    elif spawn_events or tree_diff.get("mutated"):
         what_desktop_did = (
-            f"Desktop stayed alive and attached; 0 trees.noindex processes over {poll_summary['ticks']}s poll; "
-            f"1 script service + 1 UI ({expected_version}) on port {base.PORT}, unmanaged /ready."
+            f"0 trees.noindex processes caught on 1s ps poll, but private-runtime spawn evidence appeared: "
+            f"bootstrap_spawn_events={spawn_events[:4]}, private_tree_diff={tree_diff.get('sample', [])[:6]}."
+        )
+    elif status == "pass":
+        extra = ""
+        if retry_checks is not None:
+            extra = (
+                f" service stayed down through recovery+60s hold; "
+                f"auto_reconnected_after_start={retry_checks.get('auto_reconnected_after_start')}; "
+                "UI Try-again tap not automatable on hosted runner (no Accessibility/release hook; covered by #5882 Rust tests)."
+            )
+        what_desktop_did = (
+            f"Desktop stayed alive and attached; 0 trees.noindex processes, 0 spawn events, 0 private-tree mutations "
+            f"over {poll_summary['ticks']}s poll; 1 script service + 1 UI ({expected_version}) on port {base.PORT}, "
+            f"unmanaged /ready.{extra}"
         )
     else:
         what_desktop_did = (
@@ -546,7 +626,10 @@ def evaluate_variant(
         "desktop_alive": desktop_alive,
         "poll": poll_summary,
         "bootstrap_events_during_variant": bootstrap_lines_during_variant,
+        "bootstrap_private_spawn_events": spawn_events,
+        "private_tree_diff": tree_diff,
         "upgrade_checks": upgrade_checks,
+        "retry_checks": retry_checks,
     }
 
 
@@ -820,6 +903,8 @@ def _run_one_variant(
         time.sleep(2)
         app_known_members.update(base.pgid_member_entries(app_pgid))
         initial_log_line_count = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines())
+        private_tree_root = home / PRIVATE_RUNTIME_REL
+        private_tree_before = base.snapshot_tree(private_tree_root)
 
         launcher_after_desktop_open = os.readlink(vibe_bin)
         generations_after_desktop_open = _install_generations(avibe_home)
@@ -834,6 +919,7 @@ def _run_one_variant(
 
         action_exit = 0
         upgrade_checks: dict[str, Any] | None = None
+        retry_checks: dict[str, Any] | None = None
 
         if variant_id == "restart":
             res = subprocess.run(
@@ -862,6 +948,12 @@ def _run_one_variant(
 
         elif variant_id == "upgrade":
             assert target_wheel is not None
+            # Release discovery and the target avibe-os wheel are pinned locally
+            # (never reading live PyPI/GitHub release feeds). Transitive Python
+            # dependencies resolve from the shared UV_CACHE_DIR or, for versions
+            # bumped between tags, from PyPI verified against exact == and
+            # --hash=sha256: pins inside the verified wheel's embedded
+            # vibe/dependency_constraints.txt.
             advertised = case_root / "latest.json"
             advertised.write_text('{"info":{"version":"9999.0.0"}}\n', encoding="utf-8")
             upgrade_env = {
@@ -908,12 +1000,12 @@ def _run_one_variant(
             )
             ver_out = ver_cmd.stdout.decode("utf-8", errors="replace")
             auto_pref = json.loads(auto_pref_path.read_text(encoding="utf-8"))
-            staging_dirs = tuple(sorted(p.name for p in app.parent.glob(".avibe-update-*")))
+            staging_dirs = find_updater_staging_dirs(app, binary)
             status_path = home / UPDATE_STATUS_REL
             updater_phase, updater_active = inspect_updater_status(status_path)
             app_info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             upgrade_checks = {
-                "method": "vibe_upgrade_pinned_local_wheel",
+                "method": "vibe_upgrade_pinned_local_wheel_hashed_constraints",
                 "vibe_version_ok": ver_cmd.returncode == 0 and expected_version in ver_out,
                 "launcher_switched": launcher_after_upgrade != launcher_before_desktop,
                 "updater_cli_untouched": (
@@ -929,6 +1021,7 @@ def _run_one_variant(
                     and app_info.get("CFBundleShortVersionString") == desktop_version
                 ),
                 "updater_phase": updater_phase,
+                "staging_dirs": list(staging_dirs),
             }
 
         elif variant_id == "long_gap":
@@ -964,6 +1057,64 @@ def _run_one_variant(
             )
             action_exit = stop_res.returncode if stop_res.returncode != 0 else start_res.returncode
             time.sleep(post_gap_poll_seconds)
+
+        elif variant_id == "retry_with_service_down":
+            stop_res = subprocess.run(
+                [str(vibe_bin), "stop"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            try:
+                intel_smoke.wait_for(
+                    lambda: not base.pid_alive(initial_service_pid) and not base.pid_alive(initial_ui_pid),
+                    30,
+                )
+            except TimeoutError:
+                pass
+            # Wait past Desktop's 3-miss detection (~6s) + DEFAULT_READY_TIMEOUT (120s),
+            # then hold post_gap_poll_seconds (60s) with service down.
+            time.sleep(RETRY_RECOVERY_TIMEOUT_WAIT_SECONDS + post_gap_poll_seconds)
+            stayed_down = (
+                not intel_smoke.occupied()
+                and intel_smoke.local_json("/ready").get("ready") is not True
+            )
+            log_lines_before_start = (
+                len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines())
+                if bootstrap_log.is_file()
+                else initial_log_line_count
+            )
+            start_res = subprocess.run(
+                [str(vibe_bin), "start", "--no-open-browser"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+            action_exit = stop_res.returncode if stop_res.returncode != 0 else start_res.returncode
+            time.sleep(min(30, post_gap_poll_seconds))
+            post_start_lines = (
+                format_bootstrap_lines(
+                    bootstrap_log.read_text(encoding="utf-8", errors="replace"),
+                    skip_lines=log_lines_before_start,
+                )
+                if bootstrap_log.is_file()
+                else []
+            )
+            auto_reconnected = any(line.startswith("runtime.start.navigation ") for line in post_start_lines)
+            retry_checks = {
+                "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
+                "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
+                "service_stayed_down_during_hold": stayed_down,
+                "auto_reconnected_after_start": auto_reconnected,
+            }
         else:
             raise ValueError(f"Unknown Case D variant: {variant_id}")
 
@@ -971,6 +1122,9 @@ def _run_one_variant(
         if poll_capture is not None:
             poll_capture["snapshot"] = poll_summary
         poller = None
+
+        private_tree_after = base.snapshot_tree(private_tree_root)
+        private_tree_diff = summarize_private_tree_diff(private_tree_before, private_tree_after)
 
         final_samples = scan_home_processes(home, avibe_home)
         final_service_count = sum(1 for s in final_samples if s.role == "service")
@@ -1016,7 +1170,9 @@ def _run_one_variant(
             final_version=final_version,
             desktop_alive=desktop_alive,
             bootstrap_lines_during_variant=variant_bootstrap_lines,
+            private_tree_diff=private_tree_diff,
             upgrade_checks=upgrade_checks,
+            retry_checks=retry_checks,
         )
     finally:
         if poller is not None:
@@ -1054,17 +1210,20 @@ def run_case_d(
     manifest: dict[str, Any],
     long_gap_seconds: int,
     post_gap_poll_seconds: int,
+    include_retry_variant: bool = False,
 ) -> list[dict[str, Any]]:
     uv_cache = root / "d-uv-cache"
     uv_python = root / "d-uv-python"
     uv_cache.mkdir(parents=True, exist_ok=True)
     uv_python.mkdir(parents=True, exist_ok=True)
 
-    specs = (
+    specs: list[tuple[str, str, Path | None, str]] = [
         ("restart", "case_d_restart", None, package_version),
         ("upgrade", "case_d_upgrade", upgrade_wheel, upgrade_package_version),
         ("long_gap", "case_d_long_gap", None, package_version),
-    )
+    ]
+    if include_retry_variant:
+        specs.append(("retry_with_service_down", "case_d_retry_with_service_down", None, package_version))
     results: list[dict[str, Any]] = []
     any_failed = False
 

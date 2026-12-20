@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from scripts import smoke_desktop_case_d as case_d
+from scripts import smoke_desktop_first_open_attach as attach
 
 
 @pytest.mark.parametrize(
@@ -15,6 +16,7 @@ from scripts import smoke_desktop_case_d as case_d
         ("auto", "gh-v3.2.15rc5", "case_d"),
         ("first_open", "", "first_open"),
         ("case_d", "gh-v3.2.15rc5", "case_d"),
+        ("case_d_retry", "gh-v3.2.15rc5", "case_d_retry"),
         ("all", "gh-v3.2.15rc5", "all"),
     ],
 )
@@ -26,6 +28,7 @@ def test_resolve_mode_valid(raw_mode: str, upgrade_tag: str, expected: str):
     ("raw_mode", "upgrade_tag"),
     [
         ("case_d", ""),
+        ("case_d_retry", ""),
         ("all", ""),
         ("bogus", "gh-v3.2.15rc5"),
     ],
@@ -328,3 +331,81 @@ def test_aborted_variant_preserves_recorded_poll_evidence_and_distinguishes_unob
     md = case_d.render_case_d_markdown("gh-v3.2.15rc4", "gh-v3.2.15rc5", [aborted_with_poll, aborted_before_poll])
     assert "| upgrade | FAIL | 2 | unknown | none |" in md
     assert "| restart | FAIL | n/a | unknown | none |" in md
+
+
+def test_short_lived_spawn_missed_by_ps_poll_fails_via_bootstrap_log_or_private_tree_diff(tmp_path: Path):
+    # Case 1: 0 processes seen on 1s ps poll, but bootstrap.log recorded runtime.start.
+    log_spawn_kwargs = _clean_variant_kwargs()
+    log_spawn_kwargs["bootstrap_lines_during_variant"] = [
+        'endpoint.query outcome="ok" ms="200"',
+        'runtime.start outcome="Started" ms="410"',
+    ]
+    res_log = case_d.evaluate_variant(**log_spawn_kwargs)
+    assert res_log["status"] == "fail"
+    assert "bootstrap_private_runtime_spawn_logged" in res_log["failures"]
+    assert res_log["bootstrap_private_spawn_events"] == ['runtime.start outcome="Started" ms="410"']
+
+    # Case 2: 0 processes seen on 1s ps poll and no spawn log line, but a pid/state file
+    # appeared under Application Support/bot.avibe.desktop/runtime/trees.noindex.
+    trees_dir = tmp_path / "trees.noindex"
+    trees_dir.mkdir()
+    (trees_dir / "marker.json").write_text("{}", encoding="utf-8")
+    before_snap = attach.snapshot_tree(trees_dir)
+    (trees_dir / "transient.pid").write_text("9999\n", encoding="utf-8")
+    after_snap = attach.snapshot_tree(trees_dir)
+    tree_diff = case_d.summarize_private_tree_diff(before_snap, after_snap)
+    assert tree_diff["observed"] is True
+    assert tree_diff["mutated"] is True
+    assert tree_diff["sample"] == ["transient.pid"]
+
+    tree_kwargs = _clean_variant_kwargs()
+    tree_kwargs["private_tree_diff"] = tree_diff
+    res_tree = case_d.evaluate_variant(**tree_kwargs)
+    assert res_tree["status"] == "fail"
+    assert "private_tree_mutated" in res_tree["failures"]
+    assert "transient.pid" in res_tree["what_desktop_did"]
+
+
+def test_find_updater_staging_dirs_scans_both_app_parent_and_contents_macos(tmp_path: Path):
+    app = tmp_path / "Applications" / "Avibe.app"
+    macos_dir = app / "Contents" / "MacOS"
+    macos_dir.mkdir(parents=True)
+    binary = macos_dir / "Avibe"
+    binary.write_bytes(b"bin")
+
+    assert case_d.find_updater_staging_dirs(app, binary) == ()
+
+    (macos_dir / ".avibe-update-stage1").mkdir()
+    assert case_d.find_updater_staging_dirs(app, binary) == ("macos_bin/.avibe-update-stage1",)
+
+    (app.parent / ".avibe-update-stage2").mkdir()
+    assert case_d.find_updater_staging_dirs(app, binary) == (
+        "app_parent/.avibe-update-stage2",
+        "macos_bin/.avibe-update-stage1",
+    )
+
+
+def test_evaluate_variant_retry_with_service_down_checks_hold_and_reports_honest_tap_limit():
+    ok_kwargs = _clean_variant_kwargs()
+    ok_kwargs["variant_id"] = "retry_with_service_down"
+    ok_kwargs["retry_checks"] = {
+        "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
+        "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
+        "service_stayed_down_during_hold": True,
+        "auto_reconnected_after_start": False,
+    }
+    res_ok = case_d.evaluate_variant(**ok_kwargs)
+    assert res_ok["status"] == "pass"
+    assert "not automatable on hosted runner" in res_ok["what_desktop_did"]
+
+    bad_kwargs = _clean_variant_kwargs()
+    bad_kwargs["variant_id"] = "retry_with_service_down"
+    bad_kwargs["retry_checks"] = {
+        "retry_tap_status": "not_automatable_on_hosted_runner_no_accessibility_or_release_hook",
+        "retry_command": "bootstrap_retry (desktop/src-tauri/src/lib.rs:1676)",
+        "service_stayed_down_during_hold": False,
+        "auto_reconnected_after_start": False,
+    }
+    res_bad = case_d.evaluate_variant(**bad_kwargs)
+    assert res_bad["status"] == "fail"
+    assert "service_did_not_stay_down_during_hold" in res_bad["failures"]

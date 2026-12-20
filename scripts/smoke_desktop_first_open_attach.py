@@ -15,11 +15,15 @@ import pwd
 import re
 import signal
 import sqlite3
+import ssl
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
 from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 try:
     from scripts import smoke_published_intel_desktop as intel_smoke
@@ -205,6 +209,7 @@ STAGES = (
     "case_d_restart",
     "case_d_upgrade",
     "case_d_long_gap",
+    "case_d_retry_with_service_down",
 )
 
 
@@ -275,14 +280,135 @@ class Evidence:
             self.data["failure_reason"] = self.data["failure_reason"] or f"{name}_missing_asset"
             raise
         except AttachAssertionError as exc:
-            self.data["failure_reason"] = exc.reason
+            self.data["failure_reason"] = self.data["failure_reason"] or exc.reason
             if exc.details:
                 self.data["diff_summary"] = exc.details
+            raise
+        except intel_smoke.DownloadError:
+            self.data["failure_reason"] = self.data["failure_reason"] or f"{name}_download_error"
+            raise
+        except subprocess.TimeoutExpired:
+            self.data["failure_reason"] = self.data["failure_reason"] or f"{name}_timeout"
+            raise
+        except subprocess.CalledProcessError as exc:
+            self.data["failure_reason"] = self.data["failure_reason"] or f"{name}_cmd_exit_{exc.returncode}"
+            raise
+        except TimeoutError:
+            self.data["failure_reason"] = self.data["failure_reason"] or f"{name}_timeout"
+            raise
+        except Exception as exc:
+            self.data["failure_reason"] = self.data["failure_reason"] or f"{name}_{type(exc).__name__}"
             raise
         else:
             self.data["verdicts"][name] = "pass"
         finally:
             self.data["ms"][name] = round((time.monotonic() - started) * 1000)
+
+
+class _HttpsOnlyApiRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise AttachAssertionError("github_api_non_https_redirect")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None:
+            for hdr_map in (redirected.headers, redirected.unredirected_hdrs):
+                for key in list(hdr_map):
+                    if key.lower() == "authorization":
+                        del hdr_map[key]
+        return redirected
+
+
+API_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+
+
+def _https_context() -> ssl.SSLContext:
+    verify = ssl.get_default_verify_paths()
+    if verify.cafile and Path(verify.cafile).is_file():
+        return ssl.create_default_context()
+    if Path("/etc/ssl/cert.pem").is_file():
+        return ssl.create_default_context(cafile="/etc/ssl/cert.pem")
+    return ssl.create_default_context()
+
+
+def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
+    """Read GitHub REST API JSON for this repo, authenticating with GITHUB_TOKEN when set.
+
+    Never sends Authorization off `api.github.com` (unredirected header + stripped
+    on redirects) and reports closed-field HTTP/network reason codes on failure.
+    """
+    if not API_PATH_RE.fullmatch(api_path) or api_path.startswith("/") or ".." in Path(api_path).parts:
+        raise AttachAssertionError("github_api_invalid_path")
+    url = f"{intel_smoke.GH_API}/{api_path}"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "avibe-desktop-first-open-attach/1",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=_https_context()),
+        _HttpsOnlyApiRedirectHandler(),
+    )
+    try:
+        with opener.open(request, timeout=30) as response:
+            body = response.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        remaining = exc.headers.get("X-RateLimit-Remaining", "") if exc.headers else ""
+        retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+        exc.close()
+        if exc.code == 404:
+            raise intel_smoke.MissingAsset(api_path) from exc
+        if exc.code in {403, 429} and (remaining == "0" or retry_after or exc.code == 429):
+            raise AttachAssertionError("github_api_rate_limited") from exc
+        raise AttachAssertionError(f"github_api_http_{exc.code}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise AttachAssertionError("github_api_network_error") from exc
+    if len(body) > 1024 * 1024:
+        raise AttachAssertionError("github_api_response_too_large")
+    try:
+        parsed = json.loads(body)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise AttachAssertionError("github_api_invalid_json") from exc
+    if not isinstance(parsed, dict):
+        raise AttachAssertionError("github_api_non_object")
+    return parsed
+
+
+def github_tag_commit(tag: str, root: Path) -> str:
+    obj = github_api_json(f"git/ref/tags/{tag}", root)["object"]
+    if obj["type"] == "tag":
+        intel_smoke.require(re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is not None)
+        obj = github_api_json(f"git/tags/{obj['sha']}", root)["object"]
+    intel_smoke.require(obj["type"] == "commit" and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is not None)
+    return obj["sha"]
+
+
+def signed_digest_for_tag(tag: str, target: str, root: Path) -> str:
+    """Verify signed DMG checksums using authenticated GitHub API tag lookup + intel_smoke verifier."""
+    version = intel_smoke._producer["desktop_version_from_tag"](tag)
+    dmg_name, *_, sums_name = intel_smoke._producer["asset_names"](version, target)
+
+    def read(name: str, limit: int) -> bytes:
+        dest = root / name
+        intel_smoke.download(f"{intel_smoke.GH_DOWNLOAD}/{tag}/{name}", dest, limit)
+        return dest.read_bytes()
+
+    return intel_smoke._verified_digests(
+        tag,
+        github_tag_commit(tag, root),
+        version,
+        target,
+        intel_smoke._updater["checksum_entries"](version, target),
+        sums_name,
+        read,
+        intel_smoke.KEY.read_text(encoding="ascii"),
+    )[dmg_name]
 
 
 def validate_release_tag(tag: str, event: str) -> tuple[str, str]:
@@ -300,7 +426,7 @@ def validate_release_tag(tag: str, event: str) -> tuple[str, str]:
 
 def published_wheel_asset(tag: str, package_version: str, root: Path) -> tuple[str, str, int | None]:
     """Read the wheel asset's published SHA-256 digest from the GitHub Release API."""
-    release = intel_smoke.api_json(f"releases/tags/{tag}", root)
+    release = github_api_json(f"releases/tags/{tag}", root)
     intel_smoke.require(isinstance(release, dict) and release.get("tag_name") == tag and release.get("draft") is False)
     assets = release.get("assets")
     intel_smoke.require(isinstance(assets, list))
@@ -1349,7 +1475,7 @@ def run(evidence: Evidence, root: Path) -> None:
             raw_post_poll, default=60, minimum=10, maximum=180, name="post_gap_poll_seconds"
         )
         upgrade_package_version = ""
-        if mode in {"case_d", "all"}:
+        if mode in {"case_d", "case_d_retry", "all"}:
             _, upgrade_package_version = validate_release_tag(upgrade_tag, event)
             intel_smoke.require(upgrade_tag != tag)
         evidence.data["tag"] = tag
@@ -1372,11 +1498,11 @@ def run(evidence: Evidence, root: Path) -> None:
     with evidence.stage("wheel_verify"):
         wheel = verified_wheel(tag, package_version, downloads)
     upgrade_wheel: Path | None = None
-    if mode in {"case_d", "all"}:
+    if mode in {"case_d", "case_d_retry", "all"}:
         with evidence.stage("upgrade_wheel_verify"):
             upgrade_wheel = verified_wheel(upgrade_tag, upgrade_package_version, downloads)
     with evidence.stage("signed_checksums"):
-        dmg_digest = intel_smoke.signed_digest(tag, ARM, downloads)
+        dmg_digest = signed_digest_for_tag(tag, ARM, downloads)
     with evidence.stage("dmg_checksum"):
         dmg = intel_smoke.verified_dmg(tag, ARM, dmg_digest, downloads)
 
@@ -1625,7 +1751,7 @@ def run(evidence: Evidence, root: Path) -> None:
                     evidence.data["failure_reason"] = cleanup_error.reason
                 raise cleanup_error
 
-    if mode in {"case_d", "all"}:
+    if mode in {"case_d", "case_d_retry", "all"}:
         assert upgrade_wheel is not None
         case_d.run_case_d(
             evidence=evidence,
@@ -1642,6 +1768,7 @@ def run(evidence: Evidence, root: Path) -> None:
             manifest=manifest,
             long_gap_seconds=long_gap_seconds,
             post_gap_poll_seconds=post_gap_poll_seconds,
+            include_retry_variant=(mode == "case_d_retry"),
         )
         if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
             raise AttachAssertionError("launch_agents_changed")
@@ -1654,12 +1781,15 @@ def main() -> int:
         return 1
     temp = Path(os.environ["RUNNER_TEMP"]).resolve()
     evidence = Evidence()
+    exit_code = 0
     try:
         with TemporaryDirectory(prefix="foa-", dir=temp) as directory:
             run(evidence, Path(directory))
-    except Exception:
+    except Exception as exc:
         # Exceptions, HTTP, subprocess and state can contain paths or PII.
-        return 1
+        if not evidence.data.get("failure_reason"):
+            evidence.data["failure_reason"] = f"unhandled_{type(exc).__name__}"
+        exit_code = 1
     finally:
         case_d_md = evidence.data.pop("case_d_markdown", None)
         text = json.dumps(evidence.data, indent=2) + "\n"
@@ -1670,6 +1800,9 @@ def main() -> int:
             summaries.append(render_diff_summary_markdown(evidence.data))
         if isinstance(case_d_md, str) and case_d_md:
             summaries.append(case_d_md)
+        if exit_code != 0:
+            reason = str(evidence.data.get("failure_reason") or "unknown_failure")
+            summaries.append(f"FAILURE_REASON={reason}\n")
         if summaries:
             combined = "\n".join(summaries)
             print(combined, end="")
@@ -1678,7 +1811,7 @@ def main() -> int:
                 with Path(step_summary).open("a", encoding="utf-8") as stream:
                     stream.write(combined)
         print(text, end="")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
