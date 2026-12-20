@@ -23,7 +23,7 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from html.parser import HTMLParser
@@ -4823,9 +4823,20 @@ async def websocket_echo(websocket: WebSocket):
         return
 
 
+async def _show_page_store_call(operation):
+    """Keep even cold SQLite bootstrap, the lookup and close on one worker."""
+    def run():
+        from core.show_pages import ShowPageStore
+
+        with closing(ShowPageStore()) as store:
+            return operation(store)
+
+    return await asyncio.to_thread(run)
+
+
 @app.websocket("/show/{session_id}/__vite_hmr")
 async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError
 
     if not _show_runtime_hmr_origin_allowed(websocket):
         await websocket.close(code=1008)
@@ -4856,24 +4867,19 @@ async def show_runtime_hmr_websocket(websocket: WebSocket, session_id: str):
             await websocket.close(code=1008)
             return
 
-    store = ShowPageStore()
     try:
-        try:
-            page = store.require_access(
-                session_id,
-                user_context=authorization_context,
-            )
-        except ShowPageError:
-            await websocket.close(code=1008)
-            return
-        # The authenticated /show/ surface is the editor path for every online
-        # audience mode. Limited /p admission remains a separate shared-runtime
-        # boundary, but choosing Limited must not break the owner's live preview.
-        if page is None or page.visibility not in {"private", "limited", "public"}:
-            await websocket.close(code=1008)
-            return
-    finally:
-        store.close()
+        page = await _show_page_store_call(
+            lambda store: store.require_access(session_id, user_context=authorization_context)
+        )
+    except ShowPageError:
+        await websocket.close(code=1008)
+        return
+    # The authenticated /show/ surface is the editor path for every online
+    # audience mode. Limited /p admission remains a separate shared-runtime
+    # boundary, but choosing Limited must not break the owner's live preview.
+    if page is None or page.visibility not in {"private", "limited", "public"}:
+        await websocket.close(code=1008)
+        return
 
     if not await asyncio.to_thread(paths.get_show_page_dir(session_id).is_dir):
         await websocket.close(code=1008)
@@ -4933,22 +4939,16 @@ async def _serve_show_hmr(websocket, fence, *, external_prefix=None):
 
 @app.websocket("/p/{share_id}/__vite_hmr")
 async def public_show_runtime_hmr_websocket(websocket: WebSocket, share_id: str):
-    from core.show_pages import ShowPageStore
-
     # Public visibility lets anyone view the page; it does not let a cross-site
     # page attach to its live socket.
     if not _show_runtime_hmr_origin_allowed(websocket):
         await websocket.close(code=1008)
         return
-    store = ShowPageStore()
-    try:
-        page = store.get_by_share_id(share_id)
-        if page is None or page.visibility != "public":
-            await websocket.close(code=1008)
-            return
-        session_id = page.session_id
-    finally:
-        store.close()
+    page = await _show_page_store_call(lambda store: store.get_by_share_id(share_id))
+    if page is None or page.visibility != "public":
+        await websocket.close(code=1008)
+        return
+    session_id = page.session_id
 
     if not await asyncio.to_thread(paths.get_show_page_dir(session_id).is_dir):
         await websocket.close(code=1008)
@@ -19409,132 +19409,127 @@ def redirect_private_show_page_to_canonical_path(session_id):
     methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 )
 async def serve_private_show_page(session_id, asset_path):
-    from core.show_pages import ShowPageError, ShowPageStore, ensure_show_page_dir
+    from core.show_pages import ShowPageError, ensure_show_page_dir
 
     authorization_context = _request_authorization_context()
     runtime_retry_authorized = bool(authorization_context and authorization_context.can_manage_instance)
     markdown_requested = _is_show_page_markdown_request(asset_path, request._request)
-    store = ShowPageStore()
     try:
-        try:
-            page = store.require_access(
-                session_id,
-                user_context=authorization_context,
-            )
-        except ShowPageError as exc:
-            if exc.code == "resource_access_forbidden":
-                if markdown_requested:
-                    return _show_page_markdown_error_response("forbidden", 403)
-                return _show_page_access_forbidden_response()
-            if markdown_requested:
-                return _show_page_markdown_error_response("session_unknown", 404)
-            return _show_page_not_found_response()
-        if page.visibility == "offline":
-            if markdown_requested:
-                return _show_page_markdown_error_response("page_offline", 404)
-            return _show_page_offline_response()
-        # The Workbench editor route serves every online audience mode. This is
-        # no new anonymous exposure: `/show` stays behind Workbench and resource
-        # authorization, while `/p` owns shared navigation admission. `offline`
-        # (handled above) and unexpected states still fail closed.
-        if page.visibility not in {"private", "limited", "public"}:
-            if markdown_requested:
-                return _show_page_markdown_error_response("session_unknown", 404)
-            return _show_page_not_found_response()
-        if _is_show_system_entry_asset(asset_path):
-            return _show_system_entry_response(
-                page,
-                asset_path,
-                base_path=f"/show/{quote(page.session_id, safe='')}/",
-                language=_request_ui_language(),
-            )
-        # A remote viewer is an untrusted viewer even on the private surface: keep
-        # its asset reads inside the page workspace so an authored symlink cannot
-        # serve out-of-Project disk files across the tunnel.
-        if _is_show_page_runtime_denied_path(
-            asset_path,
-            session_id=page.session_id,
-            confine_to_workspace=_is_remote_show_page_request(),
-        ):
-            if markdown_requested:
-                return _show_page_markdown_error_response("session_unknown", 404)
-            return _show_page_file_not_found_response()
-        show_author = _show_request_author()
-        can_annotate = _show_annotation_capability(
-            author=show_author,
-            page=page,
+        page = await _show_page_store_call(
+            lambda store: store.require_access(session_id, user_context=authorization_context)
         )
-        # §3.2: /show reads admit every Instance Viewer, but the route forwards
-        # mutation methods straight to Show Runtime — keep Viewers read-only.
-        if request.method not in {"GET", "HEAD"} and not _show_page_mutation_allowed(
-            authorization_context
-        ):
+    except ShowPageError as exc:
+        if exc.code == "resource_access_forbidden":
+            if markdown_requested:
+                return _show_page_markdown_error_response("forbidden", 403)
             return _show_page_access_forbidden_response()
-        markdown_requested = markdown_requested and _show_page_markdown_target_is_document(
+        if markdown_requested:
+            return _show_page_markdown_error_response("session_unknown", 404)
+        return _show_page_not_found_response()
+    if page.visibility == "offline":
+        if markdown_requested:
+            return _show_page_markdown_error_response("page_offline", 404)
+        return _show_page_offline_response()
+    # The Workbench editor route serves every online audience mode. This is
+    # no new anonymous exposure: `/show` stays behind Workbench and resource
+    # authorization, while `/p` owns shared navigation admission. `offline`
+    # (handled above) and unexpected states still fail closed.
+    if page.visibility not in {"private", "limited", "public"}:
+        if markdown_requested:
+            return _show_page_markdown_error_response("session_unknown", 404)
+        return _show_page_not_found_response()
+    if _is_show_system_entry_asset(asset_path):
+        return _show_system_entry_response(
+            page,
+            asset_path,
+            base_path=f"/show/{quote(page.session_id, safe='')}/",
+            language=_request_ui_language(),
+        )
+    # A remote viewer is an untrusted viewer even on the private surface: keep
+    # its asset reads inside the page workspace so an authored symlink cannot
+    # serve out-of-Project disk files across the tunnel.
+    if _is_show_page_runtime_denied_path(
+        asset_path,
+        session_id=page.session_id,
+        confine_to_workspace=_is_remote_show_page_request(),
+    ):
+        if markdown_requested:
+            return _show_page_markdown_error_response("session_unknown", 404)
+        return _show_page_file_not_found_response()
+    show_author = _show_request_author()
+    can_annotate = _show_annotation_capability(
+        author=show_author,
+        page=page,
+    )
+    # §3.2: /show reads admit every Instance Viewer, but the route forwards
+    # mutation methods straight to Show Runtime — keep Viewers read-only.
+    if request.method not in {"GET", "HEAD"} and not _show_page_mutation_allowed(
+        authorization_context
+    ):
+        return _show_page_access_forbidden_response()
+    markdown_requested = markdown_requested and _show_page_markdown_target_is_document(
+        page.session_id,
+        asset_path,
+    )
+    if markdown_requested:
+        return await _show_page_markdown_runtime_response(
             page.session_id,
             asset_path,
+            request._request,
+            runtime_retry_authorized=runtime_retry_authorized,
         )
-        if markdown_requested:
-            return await _show_page_markdown_runtime_response(
+    if asset_path.strip("/") == "__show/me":
+        if request.method not in {"GET", "HEAD"}:
+            return jsonify({"ok": False, "code": "method_not_allowed"}), 405
+        return _show_me_response(
+            show_author,
+            can_annotate=can_annotate,
+            write_token=show_event_write_token(page.session_id) if can_annotate else None,
+        )
+    if asset_path.strip("/") in {"__show/events", "__events"}:
+        return await _show_events_response(page.session_id)
+    page_dir = ensure_show_page_dir(page.session_id)
+    response = None
+    if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
+        from core.show_runtime import (
+            ShowRuntimeRequestTimeoutError,
+            ShowRuntimeUnavailableError,
+        )
+
+        try:
+            starlette_request = request._request
+            response = await _show_page_runtime_response(
+                page.session_id,
+                asset_path,
+                starlette_request,
+                inject_show_config=request.method == "GET" and not _is_show_api_asset(asset_path),
+                show_authenticated=can_annotate,
+                runtime_retry_authorized=runtime_retry_authorized,
+            )
+        except (ShowRuntimeUnavailableError, ShowRuntimeRequestTimeoutError) as exc:
+            if isinstance(exc, ShowRuntimeRequestTimeoutError):
+                return _show_page_runtime_error_response(asset_path, exc)
+            reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
+            if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
+                return _show_page_runtime_error_response(asset_path, exc)
+            response = await asyncio.to_thread(
+                _show_page_runtime_failure_response, page_dir,
                 page.session_id,
                 asset_path,
                 request._request,
-                runtime_retry_authorized=runtime_retry_authorized,
+                reason=reason,
+                failure_class=failure_class,
+                recovery_action=recovery_action,
+                retry_authorized=runtime_retry_authorized,
             )
-        if asset_path.strip("/") == "__show/me":
-            if request.method not in {"GET", "HEAD"}:
-                return jsonify({"ok": False, "code": "method_not_allowed"}), 405
-            return _show_me_response(
-                show_author,
-                can_annotate=can_annotate,
-                write_token=show_event_write_token(page.session_id) if can_annotate else None,
-            )
-        if asset_path.strip("/") in {"__show/events", "__events"}:
-            return await _show_events_response(page.session_id)
-        page_dir = ensure_show_page_dir(page.session_id)
-        response = None
-        if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
-            from core.show_runtime import (
-                ShowRuntimeRequestTimeoutError,
-                ShowRuntimeUnavailableError,
-            )
-
-            try:
-                starlette_request = request._request
-                response = await _show_page_runtime_response(
-                    page.session_id,
-                    asset_path,
-                    starlette_request,
-                    inject_show_config=request.method == "GET" and not _is_show_api_asset(asset_path),
-                    show_authenticated=can_annotate,
-                    runtime_retry_authorized=runtime_retry_authorized,
-                )
-            except (ShowRuntimeUnavailableError, ShowRuntimeRequestTimeoutError) as exc:
-                if isinstance(exc, ShowRuntimeRequestTimeoutError):
-                    return _show_page_runtime_error_response(asset_path, exc)
-                reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
-                if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
-                    return _show_page_runtime_error_response(asset_path, exc)
-                response = await asyncio.to_thread(
-                    _show_page_runtime_failure_response, page_dir,
-                    page.session_id,
-                    asset_path,
-                    request._request,
-                    reason=reason,
-                    failure_class=failure_class,
-                    recovery_action=recovery_action,
-                    retry_authorized=runtime_retry_authorized,
-                )
-                _log_show_runtime_unavailable(reason, public=False, fallback=response is not None)
-        if response is None:
-            response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
-        if request.method in {"GET", "HEAD"}:
-            if _is_show_runtime_immutable_asset_path(asset_path):
-                return response
-            return _with_show_event_write_cookie(response, page.session_id, enabled=can_annotate)
-        return response
-    finally:
-        store.close()
+            _log_show_runtime_unavailable(reason, public=False, fallback=response is not None)
+    if response is None:
+        response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
+    if request.method in {"GET", "HEAD"}:
+        if _is_show_runtime_immutable_asset_path(asset_path):
+            return response
+        return _with_show_event_write_cookie(response, page.session_id, enabled=can_annotate)
+    return response
 
 
 def _show_identity_error_response(error: str, status: int):
@@ -19651,7 +19646,6 @@ def _show_limited_not_found_response():
 
 @app.route("/auth/show-identity/callback", methods=["POST"])
 async def complete_show_identity_login():
-    from core.show_pages import ShowPageStore
     from vibe import show_identity
 
     if _auth_rate_limited():
@@ -19690,8 +19684,9 @@ async def complete_show_identity_login():
         logger.warning("Show identity callback failed", exc_info=True)
         return _show_identity_error_response("identity_unavailable", 503)
 
-    store = ShowPageStore()
-    try:
+    # Keep the access recheck and consumption of the in-memory replay entry
+    # together, without an await between admission and issuing the lease.
+    def finish_login(store):
         page = store.get_by_share_id(state.share_id)
         if page is None:
             return _show_identity_not_found_response()
@@ -19749,8 +19744,8 @@ async def complete_show_identity_login():
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         return response
-    finally:
-        store.close()
+
+    return await _show_page_store_call(finish_login)
 
 
 @app.route("/p/<share_id>")
@@ -19885,7 +19880,7 @@ async def public_show_post(starlette_request: FastAPIRequest, share_id: str, ass
     methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
 )
 async def serve_public_show_page(share_id, asset_path):
-    from core.show_pages import ShowPageError, ShowPageStore, ensure_show_page_dir
+    from core.show_pages import ShowPageError, ensure_show_page_dir
     from vibe import show_identity
 
     representation_candidate = _is_public_show_page_document_candidate(
@@ -19899,138 +19894,102 @@ async def serve_public_show_page(share_id, asset_path):
     request._request.state.public_show_representation_varies_cookie = lease is not None
     editor_admitted = False
     limited_authenticated = False
-    store = ShowPageStore()
-    try:
-        page = store.get_by_share_id(share_id)
-        if page is None and lease is not None:
-            page = store.get(lease.page_id)
-            if page is not None:
-                access = store.get_access(page.session_id)
-                if access is None or access.share_id != share_id:
-                    if markdown_requested:
-                        return _show_page_markdown_error_response("session_unknown", 404)
-                    return _show_limited_not_found_response()
-        if page is None:
-            if markdown_requested:
-                return _show_page_markdown_error_response("session_unknown", 404)
-            return _show_page_not_found_response()
-        if page.visibility == "limited":
-            request._request.state.public_show_representation_varies_cookie = True
-        system_entry_asset = _is_show_system_entry_asset(asset_path)
-        limited_guest = (
-            lease is not None
-            and lease.page_id == page.session_id
-            and page.visibility != "public"
+    page = await _show_page_store_call(lambda store: store.get_by_share_id(share_id))
+    if page is None and lease is not None:
+        page = await _show_page_store_call(lambda store: store.get(lease.page_id))
+        if page is not None:
+            access = await _show_page_store_call(lambda store: store.get_access(page.session_id))
+            if access is None or access.share_id != share_id:
+                if markdown_requested:
+                    return _show_page_markdown_error_response("session_unknown", 404)
+                return _show_limited_not_found_response()
+    if page is None:
+        if markdown_requested:
+            return _show_page_markdown_error_response("session_unknown", 404)
+        return _show_page_not_found_response()
+    if page.visibility == "limited":
+        request._request.state.public_show_representation_varies_cookie = True
+    system_entry_asset = _is_show_system_entry_asset(asset_path)
+    limited_guest = (
+        lease is not None
+        and lease.page_id == page.session_id
+        and page.visibility != "public"
+    )
+    if page.visibility == "offline":
+        if markdown_requested:
+            return _show_page_markdown_error_response("page_offline", 404)
+        return _show_page_offline_response()
+    runtime_path_denied = _is_show_page_runtime_denied_path(
+        asset_path,
+        session_id=page.session_id,
+        confine_to_workspace=True,
+    )
+    if not runtime_path_denied:
+        representation_candidate = (
+            representation_candidate
+            and _show_page_markdown_target_is_document(page.session_id, asset_path)
         )
-        if page.visibility == "offline":
-            if markdown_requested:
-                return _show_page_markdown_error_response("page_offline", 404)
-            return _show_page_offline_response()
-        runtime_path_denied = _is_show_page_runtime_denied_path(
-            asset_path,
-            session_id=page.session_id,
-            confine_to_workspace=True,
+        request._request.state.public_show_representation_varies = (
+            representation_candidate
         )
-        if not runtime_path_denied:
-            representation_candidate = (
-                representation_candidate
-                and _show_page_markdown_target_is_document(page.session_id, asset_path)
-            )
-            request._request.state.public_show_representation_varies = (
-                representation_candidate
-            )
-            markdown_requested = markdown_requested and representation_candidate
-        is_spa_navigation = markdown_requested or system_entry_asset or _is_show_page_spa_route_request(
-            asset_path,
-            request._request,
-        )
-        admission_navigation_method = request.method == "GET" or (
-            markdown_requested and request.method == "HEAD"
-        )
-        if page.visibility != "public" and is_spa_navigation:
-            editor_context = await asyncio.to_thread(_show_public_editor_context)
-            if editor_context is not None:
-                try:
-                    store.require_access(
-                        page.session_id,
-                        user_context=editor_context,
-                    )
-                except ShowPageError:
-                    pass
+        markdown_requested = markdown_requested and representation_candidate
+    is_spa_navigation = markdown_requested or system_entry_asset or _is_show_page_spa_route_request(
+        asset_path,
+        request._request,
+    )
+    admission_navigation_method = request.method == "GET" or (
+        markdown_requested and request.method == "HEAD"
+    )
+    if page.visibility != "public" and is_spa_navigation:
+        editor_context = await asyncio.to_thread(_show_public_editor_context)
+        if editor_context is not None:
+            try:
+                await _show_page_store_call(
+                    lambda store: store.require_access(page.session_id, user_context=editor_context)
+                )
+            except ShowPageError:
+                pass
+            else:
+                if markdown_requested:
+                    editor_admitted = True
                 else:
-                    if markdown_requested:
-                        editor_admitted = True
-                    else:
-                        private_target = f"/show/{quote(page.session_id, safe='')}/"
-                        if asset_path:
-                            private_target += quote(asset_path.lstrip("/"), safe="/@:-._~")
-                        query = urlsplit(request.full_path).query
-                        if query:
-                            private_target = f"{private_target}?{query}"
-                        return redirect(private_target)
-        if limited_guest:
-            # A guest lease does not grant a grace period after access changes.
-            # Already-rendered pages are not proactively closed, but every
-            # subsequent request must match the current local access record.
-            access = store.get_access(page.session_id)
-            lease_is_current = (
+                    private_target = f"/show/{quote(page.session_id, safe='')}/"
+                    if asset_path:
+                        private_target += quote(asset_path.lstrip("/"), safe="/@:-._~")
+                    query = urlsplit(request.full_path).query
+                    if query:
+                        private_target = f"{private_target}?{query}"
+                    return redirect(private_target)
+    if limited_guest:
+        # A guest lease does not grant a grace period after access changes.
+        # Already-rendered pages are not proactively closed, but every
+        # subsequent request must match the current local access record.
+        access = await _show_page_store_call(lambda store: store.get_access(page.session_id))
+        lease_is_current = (
+            access is not None
+            and page.visibility == "limited"
+            and access.access_mode == "limited"
+            and access.share_id == share_id
+            and _limited_show_access_grant_is_current(access, lease.grant)
+        )
+        if not lease_is_current:
+            current_limited_binding = (
                 access is not None
                 and page.visibility == "limited"
                 and access.access_mode == "limited"
                 and access.share_id == share_id
-                and _limited_show_access_grant_is_current(access, lease.grant)
             )
-            if not lease_is_current:
-                current_limited_binding = (
-                    access is not None
-                    and page.visibility == "limited"
-                    and access.access_mode == "limited"
-                    and access.share_id == share_id
-                )
-                if current_limited_binding:
-                    authenticated_context = await asyncio.to_thread(
-                        _show_public_authenticated_context,
-                        config,
-                    )
-                    if (
-                        authenticated_context is not None
-                        and admission_navigation_method
-                        and is_spa_navigation
-                        and (_show_page_accepts_html() or markdown_requested)
-                    ):
-                        if not _show_limited_viewer_is_allowed(
-                            authenticated_context,
-                            access,
-                        ):
-                            if markdown_requested:
-                                return _show_page_markdown_error_response("forbidden", 403)
-                            return _show_page_access_denied_response(
-                                include_back_link=True
-                            )
-                        # The current identity may be allowed again, but the
-                        # old lease must not be treated as valid guest access.
-                        limited_guest = False
-                        limited_authenticated = markdown_requested
-                    else:
-                        if markdown_requested:
-                            return _show_page_markdown_error_response("session_unknown", 404)
-                        return _show_limited_not_found_response()
-                else:
-                    if markdown_requested:
-                        return _show_page_markdown_error_response("session_unknown", 404)
-                    return _show_limited_not_found_response()
-        if page.visibility == "limited":
-            if not limited_guest and not editor_admitted and not limited_authenticated:
-                if not admission_navigation_method or not is_spa_navigation:
-                    if markdown_requested:
-                        return _show_page_markdown_error_response("session_unknown", 404)
-                    return _show_page_not_found_response()
+            if current_limited_binding:
                 authenticated_context = await asyncio.to_thread(
                     _show_public_authenticated_context,
                     config,
                 )
-                if authenticated_context is not None:
-                    access = store.get_access(page.session_id)
+                if (
+                    authenticated_context is not None
+                    and admission_navigation_method
+                    and is_spa_navigation
+                    and (_show_page_accepts_html() or markdown_requested)
+                ):
                     if not _show_limited_viewer_is_allowed(
                         authenticated_context,
                         access,
@@ -20040,180 +19999,211 @@ async def serve_public_show_page(share_id, asset_path):
                         return _show_page_access_denied_response(
                             include_back_link=True
                         )
+                    # The current identity may be allowed again, but the
+                    # old lease must not be treated as valid guest access.
+                    limited_guest = False
+                    limited_authenticated = markdown_requested
+                else:
                     if markdown_requested:
-                        limited_authenticated = True
-                elif markdown_requested:
-                    return _show_page_markdown_error_response("authentication_required", 401)
-                if not limited_authenticated:
-                    if config is None:
-                        return _show_identity_error_response("identity_unavailable", 503)
-                    return_target = request.full_path if request.query_string else request.path
-                    try:
-                        authorization_url = show_identity.begin_show_identity_authorization(
-                            config,
-                            callback_origin=_current_origin(),
-                            share_id=share_id,
-                            return_target=return_target,
-                        )
-                    except show_identity.ShowIdentityError:
-                        return _show_identity_error_response("identity_unavailable", 503)
-                    response = redirect(authorization_url)
-                    response.headers["Cache-Control"] = "private, no-store"
-                    response.headers["Referrer-Policy"] = "no-referrer"
-                    return response
-        if not limited_guest and not editor_admitted and not limited_authenticated and page.visibility != "public":
-            if markdown_requested:
-                return _show_page_markdown_error_response("session_unknown", 404)
-            return _show_page_not_found_response()
-        if system_entry_asset:
-            response = _show_system_entry_response(
-                page,
-                asset_path,
-                base_path=f"/p/{quote(share_id, safe='')}/",
-                language=_request_ui_language(),
+                        return _show_page_markdown_error_response("session_unknown", 404)
+                    return _show_limited_not_found_response()
+            else:
+                if markdown_requested:
+                    return _show_page_markdown_error_response("session_unknown", 404)
+                return _show_limited_not_found_response()
+    if page.visibility == "limited":
+        if not limited_guest and not editor_admitted and not limited_authenticated:
+            if not admission_navigation_method or not is_spa_navigation:
+                if markdown_requested:
+                    return _show_page_markdown_error_response("session_unknown", 404)
+                return _show_page_not_found_response()
+            authenticated_context = await asyncio.to_thread(
+                _show_public_authenticated_context,
+                config,
             )
-            return _with_limited_show_policy(response) if limited_guest else response
-        if runtime_path_denied:
-            if markdown_requested:
-                return _show_page_markdown_error_response("session_unknown", 404)
-            return _show_page_file_not_found_response()
+            if authenticated_context is not None:
+                access = await _show_page_store_call(lambda store: store.get_access(page.session_id))
+                if not _show_limited_viewer_is_allowed(
+                    authenticated_context,
+                    access,
+                ):
+                    if markdown_requested:
+                        return _show_page_markdown_error_response("forbidden", 403)
+                    return _show_page_access_denied_response(
+                        include_back_link=True
+                    )
+                if markdown_requested:
+                    limited_authenticated = True
+            elif markdown_requested:
+                return _show_page_markdown_error_response("authentication_required", 401)
+            if not limited_authenticated:
+                if config is None:
+                    return _show_identity_error_response("identity_unavailable", 503)
+                return_target = request.full_path if request.query_string else request.path
+                try:
+                    authorization_url = show_identity.begin_show_identity_authorization(
+                        config,
+                        callback_origin=_current_origin(),
+                        share_id=share_id,
+                        return_target=return_target,
+                    )
+                except show_identity.ShowIdentityError:
+                    return _show_identity_error_response("identity_unavailable", 503)
+                response = redirect(authorization_url)
+                response.headers["Cache-Control"] = "private, no-store"
+                response.headers["Referrer-Policy"] = "no-referrer"
+                return response
+    if not limited_guest and not editor_admitted and not limited_authenticated and page.visibility != "public":
         if markdown_requested:
-            return await _show_page_markdown_runtime_response(
+            return _show_page_markdown_error_response("session_unknown", 404)
+        return _show_page_not_found_response()
+    if system_entry_asset:
+        response = _show_system_entry_response(
+            page,
+            asset_path,
+            base_path=f"/p/{quote(share_id, safe='')}/",
+            language=_request_ui_language(),
+        )
+        return _with_limited_show_policy(response) if limited_guest else response
+    if runtime_path_denied:
+        if markdown_requested:
+            return _show_page_markdown_error_response("session_unknown", 404)
+        return _show_page_file_not_found_response()
+    if markdown_requested:
+        return await _show_page_markdown_runtime_response(
+            page.session_id,
+            asset_path,
+            request._request,
+            external_prefix=f"/p/{quote(share_id, safe='')}",
+        )
+    if asset_path.strip("/") == "__show/me":
+        if request.method not in {"GET", "HEAD"}:
+            return jsonify({"ok": False, "code": "method_not_allowed"}), 405
+        author = None if limited_guest else await _show_public_request_author()
+        can_annotate = _show_annotation_capability(
+            author=author,
+            page=page,
+            public_share_id=share_id,
+        ) if not limited_guest else False
+        response = _show_me_response(
+            author,
+            can_annotate=can_annotate,
+            write_token=(
+                show_public_event_write_token(share_id, page.session_id) if can_annotate else None
+            ),
+        )
+        return _with_limited_show_policy(response) if limited_guest else response
+    if asset_path.strip("/").startswith("__show/media/"):
+        if limited_guest:
+            return _show_page_file_not_found_response()
+        if request.method not in {"GET", "HEAD"}:
+            return jsonify({"ok": False, "code": "method_not_allowed"}), 405
+        token = asset_path.strip("/").removeprefix("__show/media/")
+        if not token or "/" in token:
+            return _show_page_file_not_found_response()
+        return await asyncio.to_thread(
+            _registered_media_response, token,
+            expected_session_id=page.session_id,
+            expected_source="show_annotation",
+            public_show_page=True,
+        )
+    if asset_path.strip("/") in {"__show/events", "__events"}:
+        if limited_guest:
+            return _show_page_file_not_found_response()
+        if request.method == "GET":
+            return await _show_events_response(
+                page.session_id,
+                public=True,
+                public_share_id=share_id,
+            )
+        if request.method != "POST":
+            return jsonify({"ok": False, "code": "method_not_allowed"}), 405
+        # One resolution for the whole write: the admission decision below,
+        # the display author, and the authority the event is stored under all
+        # come from this object, so they cannot describe different people.
+        write_context = await asyncio.to_thread(_show_public_editor_context)
+        author = _show_public_author_from_context(write_context)
+        if author is None:
+            return jsonify({"ok": False, "code": "public_show_events_login_required"}), 403
+        can_annotate = _show_annotation_capability(
+            author=author,
+            page=page,
+            public_share_id=share_id,
+        )
+        if not can_annotate:
+            return jsonify({"ok": False, "code": "public_show_events_forbidden"}), 403
+        if not _public_show_referer_matches(share_id):
+            return jsonify({"ok": False, "code": "public_show_events_origin_mismatch"}), 403
+        if not _public_show_event_write_authorized(share_id, page.session_id):
+            return jsonify({"ok": False, "code": "show_event_write_forbidden"}), 403
+        payload = _sanitize_public_show_event_payload(_show_events_payload_from_request())
+        event_type = str(payload.get("type") or "").strip()
+        if event_type not in HUMAN_EVENT_TYPES and event_type != "assistant.mark.resolved":
+            return _unsupported_show_event_type_response()
+        return await _show_event_response_from_payload(
+            page.session_id,
+            payload,
+            author=author,
+            public=True,
+            public_share_id=share_id,
+            allow_dispatch=can_annotate,
+            authorization_context=write_context,
+        )
+    if request.method in {"GET", "HEAD"}:
+        if shim_response := _show_runtime_public_client_shim_response(asset_path):
+            return shim_response
+        if limited_guest and _is_show_annotation_asset(asset_path):
+            return _show_page_file_not_found_response()
+    page_dir = ensure_show_page_dir(page.session_id)
+    response = None
+    if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
+        from core.show_runtime import (
+            ShowRuntimeRequestTimeoutError,
+            ShowRuntimeUnavailableError,
+        )
+
+        try:
+            starlette_request = request._request
+            show_authenticated = False
+            if not limited_guest:
+                show_authenticated = await _show_public_request_author() is not None
+            response = await _show_page_runtime_response(
+                page.session_id,
+                asset_path,
+                starlette_request,
+                external_prefix=f"/p/{quote(share_id, safe='')}",
+                inject_show_config=request.method == "GET" and not _is_show_api_asset(asset_path),
+                show_authenticated=show_authenticated,
+                runtime_retry_authorized=False,
+                show_config_session_id=share_id,
+                include_annotation_bootstrap=not limited_guest,
+            )
+        except (ShowRuntimeUnavailableError, ShowRuntimeRequestTimeoutError) as exc:
+            if isinstance(exc, ShowRuntimeRequestTimeoutError):
+                return _show_page_runtime_error_response(asset_path, exc)
+            reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
+            if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
+                return _show_page_runtime_error_response(asset_path, exc)
+            response = await asyncio.to_thread(
+                _show_page_runtime_failure_response, page_dir,
                 page.session_id,
                 asset_path,
                 request._request,
-                external_prefix=f"/p/{quote(share_id, safe='')}",
+                reason=reason,
+                failure_class=failure_class,
+                recovery_action=recovery_action,
+                retry_authorized=False,
             )
-        if asset_path.strip("/") == "__show/me":
-            if request.method not in {"GET", "HEAD"}:
-                return jsonify({"ok": False, "code": "method_not_allowed"}), 405
-            author = None if limited_guest else await _show_public_request_author()
-            can_annotate = _show_annotation_capability(
-                author=author,
-                page=page,
-                public_share_id=share_id,
-            ) if not limited_guest else False
-            response = _show_me_response(
-                author,
-                can_annotate=can_annotate,
-                write_token=(
-                    show_public_event_write_token(share_id, page.session_id) if can_annotate else None
-                ),
-            )
-            return _with_limited_show_policy(response) if limited_guest else response
-        if asset_path.strip("/").startswith("__show/media/"):
-            if limited_guest:
-                return _show_page_file_not_found_response()
-            if request.method not in {"GET", "HEAD"}:
-                return jsonify({"ok": False, "code": "method_not_allowed"}), 405
-            token = asset_path.strip("/").removeprefix("__show/media/")
-            if not token or "/" in token:
-                return _show_page_file_not_found_response()
-            return await asyncio.to_thread(
-                _registered_media_response, token,
-                expected_session_id=page.session_id,
-                expected_source="show_annotation",
-                public_show_page=True,
-            )
-        if asset_path.strip("/") in {"__show/events", "__events"}:
-            if limited_guest:
-                return _show_page_file_not_found_response()
-            if request.method == "GET":
-                return await _show_events_response(
-                    page.session_id,
-                    public=True,
-                    public_share_id=share_id,
-                )
-            if request.method != "POST":
-                return jsonify({"ok": False, "code": "method_not_allowed"}), 405
-            # One resolution for the whole write: the admission decision below,
-            # the display author, and the authority the event is stored under all
-            # come from this object, so they cannot describe different people.
-            write_context = await asyncio.to_thread(_show_public_editor_context)
-            author = _show_public_author_from_context(write_context)
-            if author is None:
-                return jsonify({"ok": False, "code": "public_show_events_login_required"}), 403
-            can_annotate = _show_annotation_capability(
-                author=author,
-                page=page,
-                public_share_id=share_id,
-            )
-            if not can_annotate:
-                return jsonify({"ok": False, "code": "public_show_events_forbidden"}), 403
-            if not _public_show_referer_matches(share_id):
-                return jsonify({"ok": False, "code": "public_show_events_origin_mismatch"}), 403
-            if not _public_show_event_write_authorized(share_id, page.session_id):
-                return jsonify({"ok": False, "code": "show_event_write_forbidden"}), 403
-            payload = _sanitize_public_show_event_payload(_show_events_payload_from_request())
-            event_type = str(payload.get("type") or "").strip()
-            if event_type not in HUMAN_EVENT_TYPES and event_type != "assistant.mark.resolved":
-                return _unsupported_show_event_type_response()
-            return await _show_event_response_from_payload(
-                page.session_id,
-                payload,
-                author=author,
-                public=True,
-                public_share_id=share_id,
-                allow_dispatch=can_annotate,
-                authorization_context=write_context,
-            )
-        if request.method in {"GET", "HEAD"}:
-            if shim_response := _show_runtime_public_client_shim_response(asset_path):
-                return shim_response
-            if limited_guest and _is_show_annotation_asset(asset_path):
-                return _show_page_file_not_found_response()
-        page_dir = ensure_show_page_dir(page.session_id)
-        response = None
-        if request.method in {"GET", "HEAD"} or _is_show_api_asset(asset_path):
-            from core.show_runtime import (
-                ShowRuntimeRequestTimeoutError,
-                ShowRuntimeUnavailableError,
-            )
-
-            try:
-                starlette_request = request._request
-                show_authenticated = False
-                if not limited_guest:
-                    show_authenticated = await _show_public_request_author() is not None
-                response = await _show_page_runtime_response(
-                    page.session_id,
-                    asset_path,
-                    starlette_request,
-                    external_prefix=f"/p/{quote(share_id, safe='')}",
-                    inject_show_config=request.method == "GET" and not _is_show_api_asset(asset_path),
-                    show_authenticated=show_authenticated,
-                    runtime_retry_authorized=False,
-                    show_config_session_id=share_id,
-                    include_annotation_bootstrap=not limited_guest,
-                )
-            except (ShowRuntimeUnavailableError, ShowRuntimeRequestTimeoutError) as exc:
-                if isinstance(exc, ShowRuntimeRequestTimeoutError):
-                    return _show_page_runtime_error_response(asset_path, exc)
-                reason, failure_class, recovery_action = _show_page_runtime_failure_evidence(exc)
-                if _is_show_api_asset(asset_path) or _is_show_annotation_asset(asset_path):
-                    return _show_page_runtime_error_response(asset_path, exc)
-                response = await asyncio.to_thread(
-                    _show_page_runtime_failure_response, page_dir,
-                    page.session_id,
-                    asset_path,
-                    request._request,
-                    reason=reason,
-                    failure_class=failure_class,
-                    recovery_action=recovery_action,
-                    retry_authorized=False,
-                )
-                _log_show_runtime_unavailable(reason, public=True, fallback=response is not None)
-        if response is None:
-            response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
-        if limited_guest:
-            return _with_limited_show_policy(response)
-        if request.method in {"GET", "HEAD"}:
-            if _is_show_runtime_immutable_asset_path(asset_path):
-                return response
-            return _with_show_event_write_cookie(response, page.session_id, enabled=False)
-        return response
-    finally:
-        store.close()
+            _log_show_runtime_unavailable(reason, public=True, fallback=response is not None)
+    if response is None:
+        response = await asyncio.to_thread(_show_page_file_response, page_dir, asset_path)
+    if limited_guest:
+        return _with_limited_show_policy(response)
+    if request.method in {"GET", "HEAD"}:
+        if _is_show_runtime_immutable_asset_path(asset_path):
+            return response
+        return _with_show_event_write_cookie(response, page.session_id, enabled=False)
+    return response
 
 
 def _ui_static_file_response(

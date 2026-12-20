@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -333,6 +333,135 @@ def test_migration_refuses_show_auth_and_socket_reconnect_before_storage(monkeyp
         forbidden.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route, reads', [
+    ('private', ['require_access']),
+    ('private_hmr', ['require_access']),
+    ('public_hmr', ['get_by_share_id']),
+    ('callback', ['get_by_share_id', 'get_access']),
+    ('public', ['get_by_share_id', 'require_access', 'get_access']),
+    ('guest', ['get_by_share_id', 'get', 'get_access']),
+])
+async def test_show_store_lifetime_stays_on_one_worker(monkeypatch, route, reads):
+    from core import show_pages
+    from vibe import show_identity
+    from vibe.authorization import instance_owner_context
+
+    loop_thread = threading.get_ident()
+    page = SimpleNamespace(session_id='ses123', visibility='limited')
+    active = set()
+    calls = []
+
+    class Store:
+        def __init__(self):
+            self.owner = threading.get_ident()
+            assert self.owner != loop_thread
+            active.add(self)
+
+        def record(self, method):
+            assert self in active and threading.get_ident() == self.owner
+            calls.append(method)
+
+        def require_access(self, session_id, *, user_context):
+            self.record('require_access')
+            raise show_pages.ShowPageError('Denied', code='resource_access_forbidden')
+
+        def get_by_share_id(self, share_id):
+            self.record('get_by_share_id')
+            return None if route == 'guest' else page
+
+        def get(self, session_id):
+            self.record('get')
+            return page
+
+        def get_access(self, session_id):
+            self.record('get_access')
+            return None
+
+        def close(self):
+            assert threading.get_ident() == self.owner
+            active.remove(self)
+
+    def context(*args):
+        assert not active, 'store held across context resolution'
+        return instance_owner_context()
+
+    monkeypatch.setattr(show_pages, 'ShowPageStore', Store)
+    monkeypatch.setattr(ui_server, '_load_remote_access_config', V2Config.default)
+    with ui_server.app.test_request_context('/p/share/'):
+        if route.endswith('_hmr'):
+            monkeypatch.setattr(ui_server, '_show_runtime_hmr_origin_allowed', lambda ws: True)
+            monkeypatch.setattr(ui_server, '_websocket_is_local_request', lambda *args: True)
+            ws = AsyncMock()
+            if route == 'private_hmr':
+                await ui_server.show_runtime_hmr_websocket(ws, 'ses123')
+            else:
+                await ui_server.public_show_runtime_hmr_websocket(ws, 'share')
+            ws.close.assert_awaited_once_with(code=1008)
+        elif route == 'private':
+            await ui_server.serve_private_show_page('ses123', '')
+        elif route == 'callback':
+            state = SimpleNamespace(share_id='share', nonce='nonce')
+            monkeypatch.setattr(ui_server, '_auth_rate_limited', lambda: False)
+            monkeypatch.setattr(ui_server, '_show_identity_callback_fields', AsyncMock(return_value={}))
+            monkeypatch.setattr(show_identity, 'read_show_identity_state', Mock(return_value=state))
+            monkeypatch.setattr(show_identity, 'verify_show_identity_assertion', Mock())
+            await ui_server.complete_show_identity_login()
+        else:
+            lease = SimpleNamespace(page_id='ses123') if route == 'guest' else None
+            monkeypatch.setattr(ui_server, '_show_guest_lease', lambda *args: lease)
+            monkeypatch.setattr(ui_server, '_show_public_editor_context', context)
+            monkeypatch.setattr(ui_server, '_show_public_authenticated_context', context)
+            await ui_server.serve_public_show_page('share', '')
+    assert calls == reads
+    assert not active
+
+
+def _assert_cold_show_during_backup(monkeypatch, client, db, path):
+    from core import show_pages
+    from storage import importer
+
+    # The service prepared the home, but the UI process has no memo and the
+    # bound home's deferred context still prevents a read-only fast path.
+    importer.reset_ensured_sqlite_state()
+    assert not importer.probe_current_sqlite_state(db)
+    waiting = threading.Event()
+    opened, closed = [], []
+
+    class ObservedStore(show_pages.ShowPageStore):
+        def __init__(self):
+            opened.append(threading.get_ident())
+            super().__init__()
+
+        def close(self):
+            super().close()
+            closed.append(threading.get_ident())
+
+    class ObservedLock(lock.MigrationFileLock):
+        def acquire(self):
+            if self.lock_path == lock.migration_lock_path_for(db) and threading.get_ident() in opened:
+                waiting.set()
+            super().acquire()
+
+    monkeypatch.setattr(show_pages, 'ShowPageStore', ObservedStore)
+    monkeypatch.setattr(importer, 'MigrationFileLock', ObservedLock)
+    # Release the lock before joining the request, even on a probe timeout.
+    with ThreadPoolExecutor(1) as requests:
+        with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+            show = requests.submit(client.get, path, timeout=10)
+            assert waiting.wait(3), 'Show lookup never entered SQLite repair'
+            start = time.monotonic()
+            health = client.get('/health', timeout=.4)
+            assert health.status_code == 200 and health.json() == {'status': 'ok'}
+            ready = client.get('/ready', timeout=.4)
+            assert ready.status_code == 200 and ready.json()['ready'] is True
+            assert client.get('/', timeout=.4).status_code == 200
+            assert time.monotonic() - start < .5
+            assert not show.done()
+        assert show.result(timeout=5).status_code == 404
+        assert len(opened) == 1 and closed == opened
+
+
 def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monkeypatch, tmp_path, caplog):
     config = _bound(monkeypatch, tmp_path)
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
@@ -463,6 +592,9 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                 assert ready.status_code == 200 and ready.json()['ready'] is True
                 assert client.get('/health').json() == {'status': 'ok'}
                 assert client.get('/api/config').status_code == 200
+            for path in ('/show/ses123/', '/p/share/'):
+                with monkeypatch.context() as cold:
+                    _assert_cold_show_during_backup(cold, client, db, path)
             repaired = client.post(route, json={'subscription': payload, 'binding_repair': True}, headers=csrf)
             assert repaired.status_code == 200 and repaired.json()['accepted']
         finally:
