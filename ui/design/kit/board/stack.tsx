@@ -116,7 +116,8 @@ export function AsksList({
           </span>
         )}
       </header>
-      <div className="flex min-h-0 flex-col overflow-hidden">
+      {/* The rows scroll under the head; the head and the foot stay. */}
+      <div className="flex min-h-0 flex-col overflow-y-auto overscroll-contain">
         {groups.length === 0 && <p className={clsx('pb-6 text-scope-lead text-muted', phone ? 'px-5' : 'px-5.5')}>{t(lang, 'live.clear')}</p>}
         {groups.map(({ tier, rows }) => (
           <section key={tier} className={clsx('flex border-t border-border', phone && 'flex-col')}>
