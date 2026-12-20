@@ -1117,18 +1117,26 @@ def _run_attach_and_cu_case(
             app_proc, app_pgid, app_known_members = _launch_desktop(desktop_bundle.binary, desktop_env, case_root)
             _wait_desktop_attach(app_proc, bootstrap_log, skip_lines=lines_before_phase3)
             app_known_members.update(base.pgid_member_entries(app_pgid))
-            time.sleep(5)
-            click_res = ax_helper.click_matching_element(
-                app_proc.pid,
-                roles=frozenset({"AXButton", "AXPopUpButton"}),
-                in_web_area=True,
-                label_substrings=(cli_bundle.package_version, desktop_bundle.desktop_version, "v3."),
-                require_frame=True,
-                verify_after=lambda nodes: bool(
-                    ax_helper.match_nodes(nodes, in_web_area=True, label_substrings=UPDATE_POPOVER_AX_LABELS)
-                ),
-                settle_seconds=1.5,
-            )
+            time.sleep(4)
+            click_res: dict[str, Any] = {"found": False, "clicked": False, "method": "none", "reason": "timeout"}
+            badge_deadline = time.monotonic() + 25.0
+            while time.monotonic() < badge_deadline:
+                if app_proc.poll() is not None:
+                    raise base.AttachAssertionError("app_exited_during_phase3_badge_click")
+                click_res = ax_helper.click_matching_element(
+                    app_proc.pid,
+                    roles=frozenset({"AXButton", "AXPopUpButton"}),
+                    in_web_area=True,
+                    label_substrings=(cli_bundle.package_version, desktop_bundle.desktop_version, "v3."),
+                    require_frame=True,
+                    verify_after=lambda nodes: bool(
+                        ax_helper.match_nodes(nodes, in_web_area=True, label_substrings=UPDATE_POPOVER_AX_LABELS)
+                    ),
+                    settle_seconds=1.5,
+                )
+                if click_res.get("clicked"):
+                    break
+                time.sleep(1.5)
             post_nodes = ax_helper.walk_app_ax_tree(app_proc.pid)
             badge_click_summary = evaluate_version_badge_popover_click(
                 click_result=click_res,

@@ -491,6 +491,24 @@ def click_matching_element(
             label_substrings=label_substrings,
             require_frame=require_frame,
         )
+        # WKWebView initializes its WebContent accessibility tree lazily on the
+        # first AXChildren query (returning only native chrome nodes initially).
+        # If the first pass saw no AXWebArea or no match, re-walk once after 1.5s.
+        if not matched and (in_web_area is True or not any(n.role == "AXWebArea" for n in nodes)):
+            for _node, ref in pairs:
+                rt.cf.CFRelease(ref)
+            pairs = []
+            time.sleep(1.5)
+            pairs = rt.walk_with_refs(app_el)
+            nodes = [node for node, _ref in pairs]
+            matched = match_nodes(
+                nodes,
+                roles=roles,
+                in_web_area=in_web_area,
+                dom_ids=dom_ids,
+                label_substrings=label_substrings,
+                require_frame=require_frame,
+            )
         if not matched:
             return {"found": False, "clicked": False, "reason": "ax_target_not_found", "nodes_visited": len(nodes)}
         chosen_node = matched[0]
