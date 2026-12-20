@@ -755,9 +755,9 @@ present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
-| `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `desktop-en`, `phone-en` |
+| `board/glance` | `phone`, `phone-quiet`, `desktop`, `desktop-normal`, `desktop-quiet` (2026-12-20) | `phone-normal`, `desktop-en`, `phone-en` |
 | `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en`, `desktop-many`, `desktop-many-en`, `phone-failed` |
-| `board/board` | | `desktop`, `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
+| `board/board` | `desktop` (2026-12-20) | `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
 | `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `board-desktop`, `board-phone`, `list-desktop-en`, `list-phone-en` |
@@ -773,12 +773,14 @@ present form.
   on a day with nothing for him, `board/glance/phone-quiet`, he approved the
   same day in the form before; it draws the same in this one and stays
   `approved`.
+- The same evening he approved the summary on a desktop on all three days and
+  the board in four columns on a desktop, on these frames: `board/glance/desktop`,
+  `desktop-normal`, `desktop-quiet` and `board/board/desktop`.
 - Everything else is drawn to the same rules and waits for his look: the
-  summary on a desktop and on a normal day, the list on a desktop and
-  after a tap and a clear, the board in four columns, the entry above the
-  composer, the page of one matter, and all English frames. The board's frames
-  were `approved` with five columns; in four they are `proposed` until he has
-  seen them.
+  summary on a phone on a normal day, the list on a desktop and after a tap and
+  a clear, the board's open card and its phones, the entry above the composer,
+  the page of one matter (which also waits for what a matter is), and all
+  English frames.
 - `board/decision` and `board/forms` are `proposed` because the card has no way
   in (section 4.7). They are not part of the flow and are not to be built.
 - `board/vault` is a proposal he has not seen (section 4.9). Its `open-*` frames
