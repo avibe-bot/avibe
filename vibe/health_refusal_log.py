@@ -2,6 +2,9 @@
 
 import logging
 import re
+import time
+from pathlib import Path
+from traceback import walk_tb
 
 from core.mobile_health_contract import METRICS, MobileError
 
@@ -29,3 +32,51 @@ def log_refusal(route: str, error: MobileError, device_id=None, app_version=None
                    device_id[:8] if device_id else 'unknown',
                    app_version if isinstance(app_version, str) and re.fullmatch(r'(?=[0-9. ()]{1,16}\Z)[0-9]+(?:\.[0-9]+)*(?: \([0-9]+(?:\.[0-9]+)*\))?', app_version) else 'unknown',
                    error.field if error.field in _FIELDS else 'unknown')
+
+
+_DEVICE_503_CODES = frozenset({
+    'device_channel_not_ready', 'instance_eligibility_unavailable', 'private_storage_unavailable',
+    'registry_unavailable',
+})
+_DEVICE_503_REASONS = frozenset({
+    'cloud_unavailable', 'cloud_owner_subject_unsupported', 'legacy_owner_unproven', 'owner_record_missing',
+})
+_SOURCE_ROOT = Path(__file__).parent.parent
+
+
+def _raise_site(error: Exception) -> str:
+    # Installed packages share a site-packages root with third-party code.
+    site = 'none'
+    for frame, line in walk_tb(error.__traceback__):
+        path = Path(frame.f_code.co_filename)
+        if path.is_relative_to(_SOURCE_ROOT):
+            relative = path.relative_to(_SOURCE_ROOT)
+            if relative.parts[0] in {'config', 'core', 'modules', 'storage', 'tests', 'vibe'} and re.fullmatch(
+                r'[a-zA-Z0-9_]+\.py', path.name
+            ):
+                site = f'{path.name}:{line}'
+    return site
+
+
+def log_device_503(path: str, error: Exception, started: float, retry_after: str | None) -> None:
+    try:
+        from vibe.ui_device_channel_routes import DEVICE_ROUTE_LABELS
+
+        reason = None
+        exception = ''
+        if isinstance(error, MobileError):
+            code = error.code
+            if isinstance(error.details, dict):
+                reason = error.details.get('reason')
+        else:
+            code = 'registry_unavailable'
+            name = type(error).__name__
+            exception = ' exception=' + (name if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}', name) else 'other')
+        logger.warning('device_503 route=%s code=%s reason=%s%s site=%s elapsed_ms=%d retry_after=%s',
+                       DEVICE_ROUTE_LABELS.get(path, 'other'),
+                       code if type(code) is str and code in _DEVICE_503_CODES else 'other',
+                       reason if type(reason) is str and reason in _DEVICE_503_REASONS else 'none',
+                       exception, _raise_site(error), int((time.monotonic() - started) * 1000),
+                       retry_after if retry_after and re.fullmatch(r'[0-9]{1,6}', retry_after) else 'none')
+    except Exception:
+        pass  # Diagnostics must not replace the original refusal.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from functools import partial
 from sqlite3 import DatabaseError as SQLiteError
 
@@ -14,7 +15,7 @@ from starlette.responses import JSONResponse, Response
 from core import device_channel_release
 from core.mobile_health_contract import HeldPollStillLocked, MobileError, object_fields
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
-from vibe.health_refusal_log import log_refusal
+from vibe.health_refusal_log import log_device_503, log_refusal
 from storage import device_channel_registry as registry
 from storage.compatibility import CompatibilityEpochError
 from storage.db import get_cached_sqlite_engine
@@ -38,6 +39,11 @@ RESULT_PATH = PREFIX + '/requests/result'
 CHANNEL_NATIVE_ROUTES = frozenset({('DELETE', LINK_PATH), ('POST', REDEEM_PATH), ('PUT', MANIFEST_PATH),
                                    ('POST', CONSENT_PATH), ('PUT', DAYS_PATH),
                                    ('POST', CLAIM_PATH), ('POST', PROGRESS_PATH), ('POST', RESULT_PATH)})
+DEVICE_ROUTE_LABELS = {
+    LINK_PATH: 'link', SIGNED_LINK_PATH: 'signed_link', SIGNED_APPROVAL_PATH: 'approval',
+    CONSENT_PATH: 'consent', DAYS_PATH: 'days', REDEEM_PATH: 'redeem', MANIFEST_PATH: 'manifest',
+    CLAIM_PATH: 'claim', PROGRESS_PATH: 'progress', RESULT_PATH: 'result',
+}
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -85,8 +91,6 @@ async def body(request, *, optional=False, limit=16384):
 
 
 def _close(token, code):
-    import time
-
     if not device_channel_release.SHIPS_V1:
         raise MobileError('not_found', 404)
     # Complete the commit before emitting an ACK; an uncertain commit is retryable.
@@ -150,6 +154,7 @@ async def _attached_claim(request, operation, token, data, *, open_source, ticke
 def register_device_channel_routes(app):
     async def dispatch(request: Request):
         async def handler():
+            started = time.monotonic()
             from vibe.ui_server import device_listener_ticket
             path = request.scope['path']
             native = (request.method, path) in CHANNEL_NATIVE_ROUTES
@@ -252,9 +257,13 @@ def register_device_channel_routes(app):
                     from vibe.device_quiet_home import restart_hint
                     if hint := await asyncio.to_thread(restart_hint):
                         answer['hint'] = hint  # Additive: a client that ignores it behaves as before.
-                    return JSONResponse(answer, status_code=503, headers={**NO_STORE, 'Retry-After': '2'})
-                headers = {**NO_STORE, 'Retry-After': '1'} if isinstance(err, HeldPollStillLocked) else NO_STORE
-                return reply({'ok': False, 'code': err.code}, err.status, headers)
+                    response = JSONResponse(answer, status_code=503, headers={**NO_STORE, 'Retry-After': '2'})
+                else:
+                    headers = {**NO_STORE, 'Retry-After': '1'} if isinstance(err, HeldPollStillLocked) else NO_STORE
+                    response = reply({'ok': False, 'code': err.code}, err.status, headers)
+                if response.status_code == 503 and not isinstance(err, HeldPollStillLocked):
+                    log_device_503(path, err, started, response.headers.get('Retry-After'))
+                return response
             except (
                 SQLAlchemyError,
                 SQLiteError,
@@ -263,8 +272,10 @@ def register_device_channel_routes(app):
                 IncompatibleDatabaseRevisionError,
                 DatabaseDiskFullError,
                 UnsafeDefaultStateMigrationError,
-            ):
-                return reply({'ok': False, 'code': 'registry_unavailable'}, 503, {**NO_STORE, 'Retry-After': '30'})
+            ) as err:
+                response = reply({'ok': False, 'code': 'registry_unavailable'}, 503, {**NO_STORE, 'Retry-After': '30'})
+                log_device_503(path, err, started, response.headers.get('Retry-After'))
+                return response
 
         return await app.dispatch_native_request(request, handler, parse_json=False)
 
