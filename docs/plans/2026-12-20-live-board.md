@@ -486,6 +486,10 @@ see that it is.
 - **Sending** (typed or spoken) binds the message to that ask. The sign goes,
   and the row moves to 你回过 with 「你 {at} 回过」 and none of the words: they
   are in the conversation.
+- **A fact, not a closure.** A tapped button and a sent reply both record one
+  thing: the reader answered. Neither closes the ask. The row stays listed, in
+  你回过, until its author closes it or the reader clears it; a build must not
+  make it vanish on send.
 - **×** makes the message an ordinary one. Nothing is recorded on the row.
 - One sign at a time: opening another row of the same conversation replaces it.
 - It stays with the unsent draft of that conversation, as a staged file does,
