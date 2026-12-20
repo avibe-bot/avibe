@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 from pathlib import Path
+import platform
 import re
 import signal
 import subprocess
@@ -29,24 +30,34 @@ VALID_READY = {"schema_version": 1, "product": "avibe", "ready": True}
 VALID_HEALTH = {"status": "ok"}
 
 
+def _base_avibe_tree() -> dict[str, attach.FileEntry]:
+    return {
+        "config": attach.FileEntry(kind="dir", mode=0o755),
+        "config/config.json": attach.FileEntry(kind="file", mode=0o600, sha256=VALID_CONFIG_HASH),
+        "config/config.json.lock": attach.FileEntry(kind="file", mode=0o600, sha256="1" * 64),
+        "logs": attach.FileEntry(kind="dir", mode=0o755),
+        "logs/vibe_remote.log": attach.FileEntry(kind="file", mode=0o644, sha256="2" * 64),
+        "logs/vibe_ui.log": attach.FileEntry(kind="file", mode=0o644, sha256="3" * 64),
+        "runtime": attach.FileEntry(kind="dir", mode=0o755),
+        "runtime/service.lock": attach.FileEntry(kind="file", mode=0o600, sha256="4" * 64),
+        "runtime/vibe-ui.pid": attach.FileEntry(kind="file", mode=0o644, sha256="5" * 64),
+        "runtime/vibe.pid": attach.FileEntry(kind="file", mode=0o644, sha256="6" * 64),
+        "state": attach.FileEntry(kind="dir", mode=0o755),
+        "state/vibe.sqlite": attach.FileEntry(kind="file", mode=0o644, sha256="7" * 64),
+        "state/vibe.sqlite-wal": attach.FileEntry(kind="file", mode=0o644, sha256="8" * 64),
+        "state/vibe.sqlite-shm": attach.FileEntry(kind="file", mode=0o644, sha256="9" * 64),
+    }
+
+
 def _base_snapshot() -> attach.AttachSnapshot:
     return attach.AttachSnapshot(
         service_pid=4201,
         ui_pid=4202,
-        avibe_files=(
-            "config/",
-            "config/config.json",
-            "logs/",
-            "logs/vibe_remote.log",
-            "runtime/",
-            "runtime/service.lock",
-            "runtime/vibe-ui.pid",
-            "runtime/vibe.pid",
-            "state/",
-            "state/vibe.sqlite",
-        ),
+        avibe_tree=_base_avibe_tree(),
         config_sha256=VALID_CONFIG_HASH,
-        launch_agents=(),
+        launch_agents={},
+        real_launch_agents={},
+        launchctl_avibe_labels=(),
     )
 
 
@@ -64,6 +75,9 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
 
     assert wf["permissions"] == {"contents": "read"}
     assert "secrets." not in raw
+    # Workflow header states the real ephemeral-VM keychain/launchd boundary honestly.
+    assert "ephemeral" in raw.lower()
+    assert "keychain" in raw.lower()
 
     assert list(wf["jobs"]) == ["attach"]
     job = wf["jobs"]["attach"]
@@ -187,21 +201,18 @@ def test_bootstrap_log_parser_requires_ordered_real_records():
     assert ok is True
     assert events == ["runtime.prepare", "endpoint.fast_path.adopted", "runtime.start.navigation"]
 
-    # Forged event tokens inside another event's quoted stderr field must not match.
     forged = (
         '2026-12-20T03:00:01.000Z endpoint.query app="3.2.15-rc.4" '
         'stderr="endpoint.fast_path.adopted runtime.start.navigation outcome=\\"success\\""\n'
     )
     assert attach.bootstrap_attach_complete(forged)[0] is False
 
-    # Wrong order (navigation before adoption) must not pass.
     reversed_order = (
         '2026-12-20T03:00:01.100Z runtime.start.navigation app="3.2.15-rc.4" outcome="success"\n'
         '2026-12-20T03:00:01.400Z endpoint.fast_path.adopted app="3.2.15-rc.4"\n'
     )
     assert attach.bootstrap_attach_complete(reversed_order)[0] is False
 
-    # Navigation without outcome="success" must not pass.
     failed_nav = (
         '2026-12-20T03:00:01.100Z endpoint.fast_path.adopted app="3.2.15-rc.4"\n'
         '2026-12-20T03:00:01.400Z runtime.start.navigation app="3.2.15-rc.4" outcome="error"\n'
@@ -209,9 +220,30 @@ def test_bootstrap_log_parser_requires_ordered_real_records():
     assert attach.bootstrap_attach_complete(failed_nav)[0] is False
 
 
-def test_assert_attach_invariants_passes_on_matching_snapshots():
+def test_parse_launchctl_avibe_labels_ignores_transient_desktop_app_and_catches_persistent_agents():
+    sample = (
+        "gui/501 = {\n"
+        "\tservices = {\n"
+        "\t\t   977      - \tcom.apple.Finder\n"
+        "\t\t  4205      - \tapplication.bot.avibe.desktop.123456.789012\n"
+        "\t\t     0      - \tbot.avibe.autostart\n"
+        "\t}\n"
+        "\tdisabled services = {\n"
+        "\t\t\"bot.avibe.disabled\" => enabled\n"
+        "\t}\n"
+        "}\n"
+    )
+    assert attach.parse_launchctl_avibe_labels(sample) == ("bot.avibe.autostart",)
+
+
+def test_assert_attach_invariants_passes_on_matching_snapshots_and_allowlisted_log_growth():
     before = _base_snapshot()
-    after = _base_snapshot()
+    after_tree = dict(before.avibe_tree)
+    # Allowlisted log/lock/-shm content updates with unchanged kind and mode must pass.
+    after_tree["logs/vibe_ui.log"] = replace(after_tree["logs/vibe_ui.log"], sha256="f" * 64)
+    after_tree["runtime/service.lock"] = replace(after_tree["runtime/service.lock"], sha256="e" * 64)
+    after_tree["state/vibe.sqlite-shm"] = replace(after_tree["state/vibe.sqlite-shm"], sha256="d" * 64)
+    after = replace(before, avibe_tree=after_tree)
 
     summary = attach.assert_attach_invariants(
         before,
@@ -228,7 +260,9 @@ def test_assert_attach_invariants_passes_on_matching_snapshots():
     assert summary["ready_unmanaged"] is True
     assert summary["added_avibe_files"] == []
     assert summary["removed_avibe_files"] == []
+    assert summary["modified_avibe_entries"] == []
     assert summary["added_launch_agents"] == []
+    assert summary["added_launchctl_labels"] == []
 
 
 @pytest.mark.parametrize(
@@ -240,8 +274,15 @@ def test_assert_attach_invariants_passes_on_matching_snapshots():
         ("ui_dead", "ui_not_alive"),
         ("avibe_file_appeared", "avibe_files_changed"),
         ("avibe_file_removed", "avibe_files_changed"),
+        ("sqlite_modified_in_place", "avibe_entries_modified"),
+        ("mode_changed_on_sqlite", "avibe_entries_modified"),
+        ("mode_changed_on_allowlisted_log", "avibe_entries_modified"),
+        ("swapped_symlink_on_sqlite", "avibe_entries_modified"),
+        ("swapped_symlink_on_allowlisted_log", "avibe_entries_modified"),
         ("config_hash_changed", "config_sha256_changed"),
         ("launch_agent_appeared", "launch_agents_changed"),
+        ("real_launch_agent_appeared", "launch_agents_changed"),
+        ("launchctl_label_appeared", "launchctl_labels_changed"),
         ("ready_has_desktop_runtime_id", "ready_has_desktop_runtime_id"),
         ("ready_has_desktop_ui_runtime_id", "ready_has_desktop_runtime_id"),
         ("ready_false", "ready_not_ready"),
@@ -252,7 +293,8 @@ def test_assert_attach_invariants_passes_on_matching_snapshots():
 )
 def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_reason: str):
     before = _base_snapshot()
-    after = _base_snapshot()
+    after_tree = dict(before.avibe_tree)
+    after = replace(before, avibe_tree=after_tree)
     ready = dict(VALID_READY)
     health = dict(VALID_HEALTH)
     log_text = VALID_BOOTSTRAP_LOG
@@ -268,13 +310,33 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
     elif mutation == "ui_dead":
         ui_alive = False
     elif mutation == "avibe_file_appeared":
-        after = replace(after, avibe_files=tuple(sorted((*before.avibe_files, "state/unexpected.json"))))
+        after_tree["state/unexpected.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
     elif mutation == "avibe_file_removed":
-        after = replace(after, avibe_files=tuple(p for p in before.avibe_files if p != "state/vibe.sqlite"))
+        del after_tree["state/vibe.sqlite"]
+    elif mutation == "sqlite_modified_in_place":
+        after_tree["state/vibe.sqlite"] = replace(after_tree["state/vibe.sqlite"], sha256="b" * 64)
+    elif mutation == "mode_changed_on_sqlite":
+        after_tree["state/vibe.sqlite"] = replace(after_tree["state/vibe.sqlite"], mode=0o600)
+    elif mutation == "mode_changed_on_allowlisted_log":
+        after_tree["logs/vibe_ui.log"] = replace(after_tree["logs/vibe_ui.log"], mode=0o600)
+    elif mutation == "swapped_symlink_on_sqlite":
+        after_tree["state/vibe.sqlite"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.db")
+    elif mutation == "swapped_symlink_on_allowlisted_log":
+        after_tree["logs/vibe_ui.log"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.log")
     elif mutation == "config_hash_changed":
         after = replace(after, config_sha256="b" * 64)
     elif mutation == "launch_agent_appeared":
-        after = replace(after, launch_agents=("bot.avibe.autostart.plist",))
+        after = replace(
+            after,
+            launch_agents={"bot.avibe.autostart.plist": attach.FileEntry(kind="file", mode=0o644, sha256="c" * 64)},
+        )
+    elif mutation == "real_launch_agent_appeared":
+        after = replace(
+            after,
+            real_launch_agents={"bot.avibe.autostart.plist": attach.FileEntry(kind="file", mode=0o644, sha256="c" * 64)},
+        )
+    elif mutation == "launchctl_label_appeared":
+        after = replace(after, launchctl_avibe_labels=("bot.avibe.autostart",))
     elif mutation == "ready_has_desktop_runtime_id":
         ready["desktop_runtime_id"] = "c" * 64
     elif mutation == "ready_has_desktop_ui_runtime_id":
@@ -301,53 +363,95 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
     assert exc_info.value.reason == expected_reason
     if mutation == "avibe_file_appeared":
         assert exc_info.value.details["added_avibe_files"] == ["state/unexpected.json"]
-    if mutation == "launch_agent_appeared":
+    if mutation in {"sqlite_modified_in_place", "mode_changed_on_sqlite", "swapped_symlink_on_sqlite"}:
+        assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
+    if mutation in {"mode_changed_on_allowlisted_log", "swapped_symlink_on_allowlisted_log"}:
+        assert exc_info.value.details["modified_avibe_entries"] == ["logs/vibe_ui.log"]
+    if mutation in {"launch_agent_appeared", "real_launch_agent_appeared"}:
         assert exc_info.value.details["added_launch_agents"] == ["bot.avibe.autostart.plist"]
+    if mutation == "launchctl_label_appeared":
+        assert exc_info.value.details["added_launchctl_labels"] == ["bot.avibe.autostart"]
 
 
-def test_take_snapshot_detects_real_filesystem_mutations(tmp_path: Path):
+def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mutations(tmp_path: Path):
     avibe_home = tmp_path / ".avibe"
     launch_agents = tmp_path / "LaunchAgents"
+    real_launch_agents = tmp_path / "RealLaunchAgents"
     (avibe_home / "runtime").mkdir(parents=True)
     (avibe_home / "config").mkdir(parents=True)
+    (avibe_home / "state").mkdir(parents=True)
+    (avibe_home / "logs").mkdir(parents=True)
     launch_agents.mkdir(parents=True)
+    real_launch_agents.mkdir(parents=True)
 
     (avibe_home / "runtime" / "vibe.pid").write_text("1001\n", encoding="utf-8")
     (avibe_home / "runtime" / "vibe-ui.pid").write_text("1002\n", encoding="utf-8")
     (avibe_home / "config" / "config.json").write_text('{"ui": {"setup_port": 5123}}\n', encoding="utf-8")
+    db_path = avibe_home / "state" / "vibe.sqlite"
+    db_path.write_bytes(b"initial-sqlite-bytes")
+    db_path.chmod(0o644)
+    log_path = avibe_home / "logs" / "vibe_ui.log"
+    log_path.write_text("line1\n", encoding="utf-8")
+    log_path.chmod(0o644)
 
-    before = attach.take_snapshot(avibe_home, launch_agents)
-    after_unchanged = attach.take_snapshot(avibe_home, launch_agents)
-    attach.assert_attach_invariants(before, after_unchanged, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+    before = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
 
-    # A new file appearing inside ~/.avibe fails the checker.
+    # Allowlisted log growth passes.
+    log_path.write_text("line1\nline2\n", encoding="utf-8")
+    after_log = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
+    attach.assert_attach_invariants(before, after_log, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+
+    # In-place content mutation of non-allowlisted file fails.
+    db_path.write_bytes(b"mutated-sqlite-bytes")
+    after_mod = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.assert_attach_invariants(before, after_mod, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+    assert exc_info.value.reason == "avibe_entries_modified"
+    assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
+    db_path.write_bytes(b"initial-sqlite-bytes")
+
+    # Mode change on same content fails.
+    db_path.chmod(0o600)
+    after_mode = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.assert_attach_invariants(before, after_mode, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+    assert exc_info.value.reason == "avibe_entries_modified"
+    assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
+    db_path.chmod(0o644)
+
+    # Swapping regular file for same-name symlink (even with identical target bytes) fails.
+    decoy = tmp_path / "decoy.sqlite"
+    decoy.write_bytes(b"initial-sqlite-bytes")
+    db_path.unlink()
+    db_path.symlink_to(decoy)
+    after_symlink = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.assert_attach_invariants(before, after_symlink, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+    assert exc_info.value.reason == "avibe_entries_modified"
+    assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
+    db_path.unlink()
+    db_path.write_bytes(b"initial-sqlite-bytes")
+    db_path.chmod(0o644)
+
+    # A new file appearing inside ~/.avibe fails.
     extra = avibe_home / "state" / "leaked.txt"
-    extra.parent.mkdir(parents=True)
     extra.write_text("x", encoding="utf-8")
-    after_extra = attach.take_snapshot(avibe_home, launch_agents)
+    after_extra = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
     with pytest.raises(attach.AttachAssertionError) as exc_info:
         attach.assert_attach_invariants(before, after_extra, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
     assert exc_info.value.reason == "avibe_files_changed"
-    assert "state/leaked.txt" in exc_info.value.details["added_avibe_files"]
-
-    # Clean up extra file; a new LaunchAgent plist must fail.
+    assert exc_info.value.details["added_avibe_files"] == ["state/leaked.txt"]
     extra.unlink()
-    extra.parent.rmdir()
-    plist = launch_agents / "bot.avibe.autostart.plist"
-    plist.write_text("<plist/>", encoding="utf-8")
-    after_plist = attach.take_snapshot(avibe_home, launch_agents)
+
+    # A new plist appearing in the REAL user's LaunchAgents dir fails.
+    real_plist = real_launch_agents / "bot.avibe.autostart.plist"
+    real_plist.write_text("<plist/>", encoding="utf-8")
+    after_real_plist = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
     with pytest.raises(attach.AttachAssertionError) as exc_info:
-        attach.assert_attach_invariants(before, after_plist, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+        attach.assert_attach_invariants(before, after_real_plist, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
     assert exc_info.value.reason == "launch_agents_changed"
     assert exc_info.value.details["added_launch_agents"] == ["bot.avibe.autostart.plist"]
-
-    # Clean up plist; changing vibe.pid must fail.
-    plist.unlink()
-    (avibe_home / "runtime" / "vibe.pid").write_text("9999\n", encoding="utf-8")
-    after_pid = attach.take_snapshot(avibe_home, launch_agents)
-    with pytest.raises(attach.AttachAssertionError) as exc_info:
-        attach.assert_attach_invariants(before, after_pid, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
-    assert exc_info.value.reason == "service_pid_changed"
+    real_plist.unlink()
 
 
 @pytest.mark.parametrize(
@@ -397,8 +501,97 @@ def test_assert_post_quit_alive_checks_survival(
         assert exc_info.value.reason == expected_reason
 
 
-def test_quit_app_gracefully_requires_normal_appkit_exit_zero(monkeypatch):
-    calls: list[list[str]] = []
+def test_request_appkit_quit_explicitly_invokes_terminate_and_checks_bundle_id(monkeypatch):
+    sent: list[tuple[bytes, tuple]] = []
+    state = {"app": 0x2000, "bundle": b"bot.avibe.desktop", "terminate_ok": True, "pool_popped": False}
+
+    class FakeFn:
+        def __init__(self, fn):
+            self._fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *args):
+            return self._fn(*args)
+
+    class FakeObjC:
+        def __init__(self) -> None:
+            self.objc_getClass = FakeFn(lambda name: 0x1000 if name == b"NSRunningApplication" else None)
+            self.sel_registerName = FakeFn(lambda name: name)
+            self.objc_autoreleasePoolPush = FakeFn(lambda: 0x9000)
+            self.objc_autoreleasePoolPop = FakeFn(self._pop)
+
+        def _pop(self, pool):
+            assert pool == 0x9000
+            state["pool_popped"] = True
+
+    fake_objc = FakeObjC()
+
+    def fake_cdll(_path: str):
+        return fake_objc
+
+    def fake_cfunctype(_restype, *_argtypes):
+        def factory(spec):
+            assert spec[0] == "objc_msgSend"
+
+            def call(receiver, selector, *args):
+                sent.append((selector, (receiver, *args)))
+                if selector == b"runningApplicationWithProcessIdentifier:":
+                    return state["app"]
+                if selector == b"bundleIdentifier":
+                    return 0x3000 if state["bundle"] is not None else None
+                if selector == b"UTF8String":
+                    return state["bundle"]
+                if selector == b"terminate":
+                    return state["terminate_ok"]
+                raise AssertionError(f"Unexpected selector: {selector!r}")
+
+            return call
+
+        return factory
+
+    monkeypatch.setattr(attach.ctypes, "CDLL", fake_cdll)
+    monkeypatch.setattr(attach.ctypes, "CFUNCTYPE", fake_cfunctype)
+
+    assert attach.request_appkit_quit(7777) is True
+    assert state["pool_popped"] is True
+    assert [sel for sel, _ in sent] == [
+        b"runningApplicationWithProcessIdentifier:",
+        b"bundleIdentifier",
+        b"UTF8String",
+        b"terminate",
+    ]
+    assert sent[0][1] == (0x1000, 7777)
+
+    # Negative: terminate returns False -> fails closed.
+    sent.clear()
+    state["terminate_ok"] = False
+    assert attach.request_appkit_quit(7777) is False
+    assert b"terminate" in [sel for sel, _ in sent]
+
+    # Negative: bundle mismatch -> must NEVER invoke terminate.
+    sent.clear()
+    state["terminate_ok"] = True
+    state["bundle"] = b"com.apple.Finder"
+    assert attach.request_appkit_quit(7777) is False
+    assert b"terminate" not in [sel for sel, _ in sent]
+
+    # Negative: PID not found -> must NEVER invoke terminate.
+    sent.clear()
+    state["bundle"] = b"bot.avibe.desktop"
+    state["app"] = None
+    assert attach.request_appkit_quit(7777) is False
+    assert b"terminate" not in [sel for sel, _ in sent]
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="Darwin libobjc smoke")
+def test_request_appkit_quit_real_darwin_returns_false_for_missing_pid():
+    assert attach.request_appkit_quit(99999999) is False
+
+
+def test_quit_app_gracefully_requires_terminate_call_exit_zero_and_empty_group(monkeypatch):
+    quit_calls: list[tuple[int, str]] = []
+    group_members: list[tuple[int, ...]] = [()]
 
     class FakeProc:
         def __init__(self, *, pid: int = 7777, poll_result: int | None = None, wait_result: int | Exception = 0) -> None:
@@ -414,42 +607,90 @@ def test_quit_app_gracefully_requires_normal_appkit_exit_zero(monkeypatch):
                 raise self._wait_result
             return self._wait_result
 
-    def fake_run(cmd: list[str], **_kwargs):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0)
+    def fake_request(pid: int, *, expected_bundle_id: str = attach.DESKTOP_BUNDLE_ID) -> bool:
+        quit_calls.append((pid, expected_bundle_id))
+        return True
 
-    monkeypatch.setattr(attach.subprocess, "run", fake_run)
-    attach.quit_app_gracefully(FakeProc(pid=7777, wait_result=0))  # type: ignore[arg-type]
-    assert len(calls) == 1
-    assert calls[0][:4] == ["/usr/bin/osascript", "-l", "JavaScript", "-e"]
-    assert calls[0][-2:] == ["--", "7777"]
-    assert "runningApplicationWithProcessIdentifier" in calls[0][4]
-    assert "bot.avibe.desktop" in calls[0][4]
-    assert "if (!app.terminate)" in calls[0][4]
-    assert "app.terminate()" not in calls[0][4]
+    monkeypatch.setattr(attach, "request_appkit_quit", fake_request)
+    monkeypatch.setattr(attach, "pgid_member_pids", lambda _pgid: group_members[0])
+
+    attach.quit_app_gracefully(FakeProc(pid=7777, wait_result=0), 7777)  # type: ignore[arg-type]
+    assert quit_calls == [(7777, "bot.avibe.desktop")]
 
     # Abrupt SIGTERM termination must NOT pass the graceful-quit gate.
     with pytest.raises(attach.AttachAssertionError) as sig_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=-signal.SIGTERM))  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=-signal.SIGTERM), 7777)  # type: ignore[arg-type]
     assert sig_exc.value.reason == f"app_quit_exit_{-signal.SIGTERM}"
 
     # Non-zero exit must fail.
     with pytest.raises(attach.AttachAssertionError) as exit_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=1))  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=1), 7777)  # type: ignore[arg-type]
     assert exit_exc.value.reason == "app_quit_exit_1"
 
     # Hanging on a modal quit dialog must fail on timeout.
     with pytest.raises(attach.AttachAssertionError) as timeout_exc:
         attach.quit_app_gracefully(
-            FakeProc(wait_result=subprocess.TimeoutExpired(cmd="avibe", timeout=30))  # type: ignore[arg-type]
+            FakeProc(wait_result=subprocess.TimeoutExpired(cmd="avibe", timeout=30)), 7777  # type: ignore[arg-type]
         )
     assert timeout_exc.value.reason == "app_quit_timeout"
 
-    # Refused quit request must fail before waiting.
-    monkeypatch.setattr(attach.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1))
+    # Surviving descendant in the app process group must fail.
+    group_members[0] = (7778,)
+    clock = iter([0.0, 5.0, 11.0])
+    monkeypatch.setattr(attach.time, "monotonic", lambda: next(clock, 12.0))
+    monkeypatch.setattr(attach.time, "sleep", lambda _s: None)
+    with pytest.raises(attach.AttachAssertionError) as desc_exc:
+        attach.quit_app_gracefully(FakeProc(wait_result=0), 7777)  # type: ignore[arg-type]
+    assert desc_exc.value.reason == "app_descendants_remain"
+
+    # Refused quit request (or missing terminate call) must fail before waiting.
+    group_members[0] = ()
+    monkeypatch.setattr(attach, "request_appkit_quit", lambda _pid, **_kw: False)
     with pytest.raises(attach.AttachAssertionError) as req_exc:
-        attach.quit_app_gracefully(FakeProc(wait_result=0))  # type: ignore[arg-type]
+        attach.quit_app_gracefully(FakeProc(wait_result=0), 7777)  # type: ignore[arg-type]
     assert req_exc.value.reason == "app_quit_request_failed"
+
+
+def test_process_group_parsing_and_cleanup_kills_descendants(monkeypatch):
+    ps_out = "  100   100\n 7777  7777\n 7778  7777\n 7779  8888\n"
+    assert attach.parse_ps_pgid_members(ps_out, 7777) == (7777, 7778)
+    assert attach.parse_ps_pgid_members(ps_out, 9999) == ()
+
+    signals_sent: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        signals_sent.append((pgid, sig))
+
+    def fake_members(_pgid: int) -> tuple[int, ...]:
+        if any(sig == signal.SIGKILL for _, sig in signals_sent):
+            return ()
+        return (7777, 7778)
+
+    class FakeProc:
+        def __init__(self) -> None:
+            self.alive = True
+
+        def poll(self):
+            return None if self.alive else -signal.SIGKILL
+
+        def wait(self, timeout=None):
+            if any(sig == signal.SIGKILL for _, sig in signals_sent):
+                self.alive = False
+                return -signal.SIGKILL
+            raise subprocess.TimeoutExpired(cmd="avibe", timeout=timeout or 1)
+
+    monkeypatch.setattr(attach.os, "killpg", fake_killpg)
+    monkeypatch.setattr(attach, "pgid_member_pids", fake_members)
+    monkeypatch.setattr(attach.time, "sleep", lambda _s: None)
+
+    attach.cleanup_app_process_group(FakeProc(), 7777, timeout=0.01)  # type: ignore[arg-type]
+    assert signals_sent == [(7777, signal.SIGTERM), (7777, signal.SIGKILL)]
+
+    # If a descendant stubbornly remains even after SIGKILL, cleanup must fail closed.
+    monkeypatch.setattr(attach, "pgid_member_pids", lambda _pgid: (7778,))
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.cleanup_app_process_group(None, 7777, timeout=0.01)
+    assert exc_info.value.reason == "app_descendants_remain"
 
 
 def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch, tmp_path: Path):

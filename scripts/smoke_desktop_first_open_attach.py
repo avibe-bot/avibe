@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import json
@@ -9,7 +10,10 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import pwd
 import re
+import signal
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -28,6 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SCRIPT = REPO_ROOT / "install.sh"
 BOOTSTRAP_LOG_REL = Path("Library/Application Support/bot.avibe.desktop/bootstrap.log")
 LAUNCH_AGENTS_REL = Path("Library/LaunchAgents")
+DESKTOP_BUNDLE_ID = "bot.avibe.desktop"
 RESULT_FILENAME = "desktop-first-open-attach.json"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_REL_PATH_RE = re.compile(r"^[A-Za-z0-9._/@+-]+$")
@@ -36,17 +41,24 @@ BOOTSTRAP_RECORD_RE = re.compile(
     r'(?P<fields>(?: [A-Za-z0-9_.-]+="(?:\\.|[^"\\])*")*)$'
 )
 BOOTSTRAP_FIELD_RE = re.compile(r' ([A-Za-z0-9_.-]+)="((?:\\.|[^"\\])*)"')
-JXA_QUIT_BY_PID = (
-    'ObjC.import("AppKit");\n'
-    "function run(argv) {\n"
-    '  const raw = String(argv[0] ?? "");\n'
-    '  if (!/^[1-9][0-9]*$/.test(raw)) { throw new Error("invalid_pid"); }\n'
-    "  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(raw));\n"
-    '  if (!app || app.isNil()) { throw new Error("app_not_found"); }\n'
-    '  if (ObjC.unwrap(app.bundleIdentifier) !== "bot.avibe.desktop") { throw new Error("bundle_mismatch"); }\n'
-    '  if (!app.terminate) { throw new Error("terminate_refused"); }\n'
-    "}\n"
-)
+
+# Exact relative paths inside ~/.avibe whose regular-file bytes may legitimately
+# change while the running script service serves read-only Desktop probes and
+# WebView loads. File kind (regular vs symlink/dir), permissions (mode), and
+# presence are STILL strictly verified for every entry, including these paths.
+AVIBE_CONTENT_MUTATION_ALLOWLIST: dict[str, str] = {
+    "logs/vibe_remote.log": "controller appends routine runtime/IPC log lines while serving",
+    "logs/vibe_ui.log": "UI server appends HTTP/SSE access lines when Desktop connects",
+    "runtime/service_stdout.log": "controller captured stdout appends runtime output",
+    "runtime/service_stderr.log": "controller captured stderr appends runtime output",
+    "runtime/ui_stdout.log": "UI server captured stdout appends uvicorn access logs",
+    "runtime/ui_stderr.log": "UI server captured stderr appends uvicorn access logs",
+    "runtime/service.lock": "flock file opened by /ready service-ownership probes",
+    "runtime/ui-start.lock": "flock file opened by UI runtime probes",
+    "config/config.json.lock": "flock file opened by read-only config/local-instance helpers",
+    "state/update_state.json.lock": "flock file opened by read-only UpdateState.load()",
+    "state/vibe.sqlite-shm": "SQLite WAL shared-memory index updates read-mark slots on read-only SELECTs",
+}
 
 STAGES = (
     "admission",
@@ -82,12 +94,28 @@ class AttachAssertionError(ValueError):
 
 
 @dataclass(frozen=True)
+class FileEntry:
+    """Observed metadata and digest for one filesystem entry (no symlink traversal)."""
+
+    kind: str  # "dir", "file", "symlink", "socket", "other"
+    mode: int
+    sha256: str | None = None
+    link_target: str | None = None
+
+
+@dataclass(frozen=True)
 class AttachSnapshot:
     service_pid: int
     ui_pid: int
-    avibe_files: tuple[str, ...]
+    avibe_tree: dict[str, FileEntry]
     config_sha256: str
-    launch_agents: tuple[str, ...]
+    launch_agents: dict[str, FileEntry]
+    real_launch_agents: dict[str, FileEntry]
+    launchctl_avibe_labels: tuple[str, ...] = ()
+
+    @property
+    def avibe_files(self) -> tuple[str, ...]:
+        return tuple(sorted(self.avibe_tree))
 
 
 class Evidence:
@@ -97,6 +125,7 @@ class Evidence:
             "desktop_version": None,
             "package_version": None,
             "launch_mode": "direct_exec_after_assessment",
+            "isolation_scope": "ephemeral_hosted_vm_home_avibe_home_and_real_launch_agents_verified",
             "failure_reason": None,
             "bootstrap_events": [],
             "before_counts": None,
@@ -132,7 +161,9 @@ def validate_release_tag(tag: str, event: str) -> tuple[str, str]:
     intel_smoke.require(event == "workflow_dispatch")
     rc_tag = intel_smoke._producer["RC_TAG"]
     stable_tag = intel_smoke._producer["STABLE_TAG"]
-    intel_smoke.require(isinstance(tag, str) and (rc_tag.fullmatch(tag) is not None or stable_tag.fullmatch(tag) is not None))
+    intel_smoke.require(
+        isinstance(tag, str) and (rc_tag.fullmatch(tag) is not None or stable_tag.fullmatch(tag) is not None)
+    )
     desktop_version = intel_smoke._producer["desktop_version_from_tag"](tag)
     package_version = intel_smoke._producer["package_version_from_release_tag"](tag)
     return desktop_version, package_version
@@ -198,34 +229,126 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def list_tree_names(root: Path) -> tuple[str, ...]:
+def _inspect_entry(path: Path) -> FileEntry:
+    st = os.lstat(path)
+    mode = stat.S_IMODE(st.st_mode)
+    if stat.S_ISLNK(st.st_mode):
+        return FileEntry(kind="symlink", mode=mode, link_target=os.readlink(path))
+    if stat.S_ISDIR(st.st_mode):
+        return FileEntry(kind="dir", mode=mode)
+    if stat.S_ISREG(st.st_mode):
+        return FileEntry(kind="file", mode=mode, sha256=sha256_file(path))
+    if stat.S_ISSOCK(st.st_mode):
+        return FileEntry(kind="socket", mode=mode)
+    return FileEntry(kind="other", mode=mode)
+
+
+def snapshot_tree(root: Path) -> dict[str, FileEntry]:
+    """Snapshot every path under root with kind, permission bits, symlink target, and file SHA-256."""
     if root.is_symlink():
         raise ValueError("Refusing symlinked snapshot root")
     if not root.exists():
-        return ()
+        return {}
     if not root.is_dir():
         raise ValueError("Snapshot root is not a directory")
-    entries: list[str] = []
+    entries: dict[str, FileEntry] = {}
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
         filenames.sort()
-        rel_dir = Path(dirpath).relative_to(root)
-        for name in dirnames:
+        base = Path(dirpath)
+        rel_dir = base.relative_to(root)
+        for name in (*dirnames, *filenames):
+            full = base / name
             rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
-            entries.append(rel + "/")
-        for name in filenames:
-            rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
-            entries.append(rel)
-    return tuple(sorted(entries))
+            entries[rel] = _inspect_entry(full)
+    return entries
 
 
-def take_snapshot(avibe_home: Path, launch_agents_dir: Path) -> AttachSnapshot:
+def diff_tree(
+    before: dict[str, FileEntry],
+    after: dict[str, FileEntry],
+    *,
+    content_allowlist: dict[str, str] | None = None,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return (added, removed, modified) relative paths.
+
+    For paths in ``content_allowlist``, regular-file SHA-256 changes are allowed,
+    but kind (e.g. swapping a file for a symlink), permission mode, and presence
+    still must match exactly.
+    """
+    allowlist = content_allowlist or {}
+    before_keys = set(before)
+    after_keys = set(after)
+    added = after_keys - before_keys
+    removed = before_keys - after_keys
+    modified: set[str] = set()
+    for rel in before_keys & after_keys:
+        prev = before[rel]
+        curr = after[rel]
+        if prev == curr:
+            continue
+        if (
+            rel in allowlist
+            and prev.kind == "file"
+            and curr.kind == "file"
+            and prev.mode == curr.mode
+            and prev.link_target == curr.link_target
+        ):
+            continue
+        modified.add(rel)
+    return added, removed, modified
+
+
+def parse_launchctl_avibe_labels(text: str) -> tuple[str, ...]:
+    """Extract persistent Avibe-related launchd labels from `launchctl print gui/<uid>`.
+
+    Excludes macOS's transient LaunchServices `application.bot.avibe.desktop.*`
+    registration for the running foreground app bundle.
+    """
+    in_services = False
+    labels: set[str] = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_services:
+            if stripped == "services = {":
+                in_services = True
+            continue
+        if stripped == "}":
+            break
+        parts = stripped.split()
+        if not parts:
+            continue
+        label = parts[-1]
+        if "avibe" in label.lower() and not label.startswith(f"application.{DESKTOP_BUNDLE_ID}."):
+            labels.add(label)
+    return tuple(sorted(labels))
+
+
+def current_launchctl_avibe_labels() -> tuple[str, ...]:
+    output = intel_smoke.command("/bin/launchctl", "print", f"gui/{os.getuid()}").decode("utf-8", errors="replace")
+    return parse_launchctl_avibe_labels(output)
+
+
+def real_user_launch_agents_dir() -> Path:
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / LAUNCH_AGENTS_REL
+
+
+def take_snapshot(
+    avibe_home: Path,
+    launch_agents_dir: Path,
+    *,
+    real_launch_agents_dir: Path | None = None,
+    launchctl_labels: tuple[str, ...] = (),
+) -> AttachSnapshot:
+    real_dir = real_launch_agents_dir if real_launch_agents_dir is not None else launch_agents_dir
     return AttachSnapshot(
         service_pid=read_pid_file(avibe_home / "runtime" / "vibe.pid"),
         ui_pid=read_pid_file(avibe_home / "runtime" / "vibe-ui.pid"),
-        avibe_files=list_tree_names(avibe_home),
+        avibe_tree=snapshot_tree(avibe_home),
         config_sha256=sha256_file(avibe_home / "config" / "config.json"),
-        launch_agents=list_tree_names(launch_agents_dir),
+        launch_agents=snapshot_tree(launch_agents_dir),
+        real_launch_agents=snapshot_tree(real_dir),
+        launchctl_avibe_labels=launchctl_labels,
     )
 
 
@@ -300,18 +423,26 @@ def assert_attach_invariants(
         raise AttachAssertionError("invalid_before_snapshot")
 
     bootstrap_ok, events = bootstrap_attach_complete(bootstrap_log_text)
-    added_avibe = set(after.avibe_files) - set(before.avibe_files)
-    removed_avibe = set(before.avibe_files) - set(after.avibe_files)
-    added_agents = set(after.launch_agents) - set(before.launch_agents)
-    removed_agents = set(before.launch_agents) - set(after.launch_agents)
-    ready_ok = isinstance(ready_payload, dict) and ready_payload.get("product") == "avibe" and ready_payload.get("ready") is True
+    added_avibe, removed_avibe, modified_avibe = diff_tree(
+        before.avibe_tree, after.avibe_tree, content_allowlist=AVIBE_CONTENT_MUTATION_ALLOWLIST
+    )
+    added_agents, removed_agents, modified_agents = diff_tree(before.launch_agents, after.launch_agents)
+    added_real_agents, removed_real_agents, modified_real_agents = diff_tree(
+        before.real_launch_agents, after.real_launch_agents
+    )
+    added_launchctl = set(after.launchctl_avibe_labels) - set(before.launchctl_avibe_labels)
+    removed_launchctl = set(before.launchctl_avibe_labels) - set(after.launchctl_avibe_labels)
+
+    ready_ok = (
+        isinstance(ready_payload, dict) and ready_payload.get("product") == "avibe" and ready_payload.get("ready") is True
+    )
     ready_unmanaged = is_unmanaged_ready(ready_payload)
     health_ok = isinstance(health_payload, dict) and health_payload.get("status") == "ok"
 
     summary = {
         "bootstrap_ok": bootstrap_ok,
-        "service_pid_unchanged": after.service_pid == before.service_pid,
-        "ui_pid_unchanged": after.ui_pid == before.ui_pid,
+        "service_pid_unchanged": type(after.service_pid) is int and after.service_pid == before.service_pid,
+        "ui_pid_unchanged": type(after.ui_pid) is int and after.ui_pid == before.ui_pid,
         "service_alive": service_alive,
         "ui_alive": ui_alive,
         "ready_unmanaged": ready_unmanaged,
@@ -319,8 +450,12 @@ def assert_attach_invariants(
         "config_sha256_unchanged": after.config_sha256 == before.config_sha256,
         "added_avibe_files": _safe_rel_names(added_avibe),
         "removed_avibe_files": _safe_rel_names(removed_avibe),
-        "added_launch_agents": _safe_rel_names(added_agents),
-        "removed_launch_agents": _safe_rel_names(removed_agents),
+        "modified_avibe_entries": _safe_rel_names(modified_avibe),
+        "added_launch_agents": _safe_rel_names(added_agents | added_real_agents),
+        "removed_launch_agents": _safe_rel_names(removed_agents | removed_real_agents),
+        "modified_launch_agents": _safe_rel_names(modified_agents | modified_real_agents),
+        "added_launchctl_labels": _safe_rel_names(added_launchctl),
+        "removed_launchctl_labels": _safe_rel_names(removed_launchctl),
         "bootstrap_events": events[:30],
     }
 
@@ -344,8 +479,19 @@ def assert_attach_invariants(
         raise AttachAssertionError("config_sha256_changed", summary)
     if added_avibe or removed_avibe:
         raise AttachAssertionError("avibe_files_changed", summary)
-    if added_agents or removed_agents:
+    if modified_avibe:
+        raise AttachAssertionError("avibe_entries_modified", summary)
+    if (
+        added_agents
+        or removed_agents
+        or modified_agents
+        or added_real_agents
+        or removed_real_agents
+        or modified_real_agents
+    ):
         raise AttachAssertionError("launch_agents_changed", summary)
+    if added_launchctl or removed_launchctl:
+        raise AttachAssertionError("launchctl_labels_changed", summary)
     return summary
 
 
@@ -368,12 +514,143 @@ def assert_post_quit_alive(
         raise AttachAssertionError("service_not_alive_after_quit")
     if not ui_alive:
         raise AttachAssertionError("ui_not_alive_after_quit")
-    if not (isinstance(ready_payload, dict) and ready_payload.get("product") == "avibe" and ready_payload.get("ready") is True):
+    if not (
+        isinstance(ready_payload, dict) and ready_payload.get("product") == "avibe" and ready_payload.get("ready") is True
+    ):
         raise AttachAssertionError("ready_not_ready_after_quit")
     if not is_unmanaged_ready(ready_payload):
         raise AttachAssertionError("ready_has_desktop_runtime_id_after_quit")
     if not (isinstance(health_payload, dict) and health_payload.get("status") == "ok"):
         raise AttachAssertionError("health_not_ok_after_quit")
+
+
+def request_appkit_quit(pid: int, *, expected_bundle_id: str = DESKTOP_BUNDLE_ID) -> bool:
+    """Invoke `-[NSRunningApplication terminate]` directly via libobjc for one exact PID.
+
+    Uses ctypes + typed `objc_msgSend` signatures rather than JXA so the selector
+    invocation is explicit and unambiguous (in JXA, zero-arg ObjC methods are
+    bridged as getters and calling `app.terminate()` throws TypeError).
+    """
+    if type(pid) is not int or pid <= 0:
+        raise ValueError("Invalid PID for AppKit quit")
+    ctypes.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+    objc = ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+    objc.objc_getClass.argtypes = [ctypes.c_char_p]
+    objc.objc_getClass.restype = ctypes.c_void_p
+    objc.sel_registerName.argtypes = [ctypes.c_char_p]
+    objc.sel_registerName.restype = ctypes.c_void_p
+    objc.objc_autoreleasePoolPush.argtypes = []
+    objc.objc_autoreleasePoolPush.restype = ctypes.c_void_p
+    objc.objc_autoreleasePoolPop.argtypes = [ctypes.c_void_p]
+    objc.objc_autoreleasePoolPop.restype = None
+
+    msg_id_int = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32)(
+        ("objc_msgSend", objc)
+    )
+    msg_id = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_cstr = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+    msg_bool = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)(("objc_msgSend", objc))
+
+    pool = objc.objc_autoreleasePoolPush()
+    try:
+        cls = objc.objc_getClass(b"NSRunningApplication")
+        if not cls:
+            return False
+        app = msg_id_int(cls, objc.sel_registerName(b"runningApplicationWithProcessIdentifier:"), pid)
+        if not app:
+            return False
+        bundle_obj = msg_id(app, objc.sel_registerName(b"bundleIdentifier"))
+        if not bundle_obj:
+            return False
+        bundle_bytes = msg_cstr(bundle_obj, objc.sel_registerName(b"UTF8String"))
+        if bundle_bytes != expected_bundle_id.encode("ascii"):
+            return False
+        return bool(msg_bool(app, objc.sel_registerName(b"terminate")))
+    finally:
+        objc.objc_autoreleasePoolPop(pool)
+
+
+def parse_ps_pgid_members(ps_output: str, pgid: int) -> tuple[int, ...]:
+    if type(pgid) is not int or pgid <= 0:
+        return ()
+    members: list[int] = []
+    for line in ps_output.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        if re.fullmatch(r"[1-9][0-9]*", parts[0]) and re.fullmatch(r"[1-9][0-9]*", parts[1]):
+            if int(parts[1]) == pgid:
+                members.append(int(parts[0]))
+    return tuple(sorted(set(members)))
+
+
+def pgid_member_pids(pgid: int) -> tuple[int, ...]:
+    if type(pgid) is not int or pgid <= 0:
+        return ()
+    output = intel_smoke.command("/bin/ps", "-axo", "pid=,pgid=").decode("utf-8", errors="replace")
+    return parse_ps_pgid_members(output, pgid)
+
+
+def wait_for_empty_process_group(pgid: int, *, timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not pgid_member_pids(pgid):
+            return True
+        time.sleep(0.25)
+    return not pgid_member_pids(pgid)
+
+
+def cleanup_app_process_group(
+    proc: subprocess.Popen[bytes] | None,
+    pgid: int | None,
+    *,
+    timeout: float = 10.0,
+) -> None:
+    """Terminate and reap the app and every descendant in its dedicated process group."""
+    if pgid is None:
+        return
+    if (proc is not None and proc.poll() is None) or pgid_member_pids(pgid):
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=min(5.0, timeout))
+            except subprocess.TimeoutExpired:
+                pass
+        if not wait_for_empty_process_group(pgid, timeout=min(3.0, timeout)):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+    elif proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+
+    if not wait_for_empty_process_group(pgid, timeout=timeout):
+        raise AttachAssertionError("app_descendants_remain")
+
+
+def quit_app_gracefully(proc: subprocess.Popen[bytes], pgid: int, *, timeout: float = 30.0) -> None:
+    """Request a normal AppKit quit for this exact child and require clean exit 0 + empty group."""
+    if proc.poll() is not None:
+        raise AttachAssertionError("app_exited_before_quit")
+    if not request_appkit_quit(proc.pid, expected_bundle_id=DESKTOP_BUNDLE_ID):
+        raise AttachAssertionError("app_quit_request_failed")
+    try:
+        exit_code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise AttachAssertionError("app_quit_timeout") from exc
+    if exit_code != 0:
+        raise AttachAssertionError(f"app_quit_exit_{exit_code}")
+    if not wait_for_empty_process_group(pgid, timeout=10.0):
+        raise AttachAssertionError("app_descendants_remain")
 
 
 def _isolated_envs(root: Path) -> tuple[Path, Path, Path, Path, dict[str, str], dict[str, str]]:
@@ -435,20 +712,46 @@ def _isolated_envs(root: Path) -> tuple[Path, Path, Path, Path, dict[str, str], 
     return home, avibe_home, bin_dir, launch_agents, service_env, desktop_env
 
 
-def _settled_before_snapshot(avibe_home: Path, launch_agents: Path, *, timeout: float = 30.0) -> AttachSnapshot:
+def _snapshots_settled_equal(prev: AttachSnapshot, curr: AttachSnapshot) -> bool:
+    if (
+        prev.service_pid != curr.service_pid
+        or prev.ui_pid != curr.ui_pid
+        or prev.config_sha256 != curr.config_sha256
+        or prev.launchctl_avibe_labels != curr.launchctl_avibe_labels
+    ):
+        return False
+    avibe_diff = diff_tree(prev.avibe_tree, curr.avibe_tree, content_allowlist=AVIBE_CONTENT_MUTATION_ALLOWLIST)
+    agents_diff = diff_tree(prev.launch_agents, curr.launch_agents)
+    real_agents_diff = diff_tree(prev.real_launch_agents, curr.real_launch_agents)
+    return not any(avibe_diff) and not any(agents_diff) and not any(real_agents_diff)
+
+
+def _settled_before_snapshot(
+    avibe_home: Path,
+    launch_agents: Path,
+    real_launch_agents: Path,
+    *,
+    timeout: float = 30.0,
+) -> AttachSnapshot:
     deadline = time.monotonic() + timeout
     previous: AttachSnapshot | None = None
     stable_ticks = 0
     while time.monotonic() < deadline:
         try:
-            current = take_snapshot(avibe_home, launch_agents)
+            current = take_snapshot(
+                avibe_home,
+                launch_agents,
+                real_launch_agents_dir=real_launch_agents,
+                launchctl_labels=current_launchctl_avibe_labels(),
+            )
         except ValueError:
             previous = None
             stable_ticks = 0
             time.sleep(1)
             continue
         if (
-            current == previous
+            previous is not None
+            and _snapshots_settled_equal(previous, current)
             and pid_alive(current.service_pid)
             and pid_alive(current.ui_pid)
             and current.service_pid != current.ui_pid
@@ -468,28 +771,6 @@ def _detach_dmg(mount: Path) -> None:
         intel_smoke.command("/usr/bin/hdiutil", "detach", mount)
     except subprocess.CalledProcessError:
         intel_smoke.command("/usr/bin/hdiutil", "detach", "-force", mount)
-
-
-def quit_app_gracefully(proc: subprocess.Popen[bytes], *, timeout: float = 30.0) -> None:
-    """Request a normal AppKit quit for this exact child and require clean exit 0."""
-    if proc.poll() is not None:
-        raise AttachAssertionError("app_exited_before_quit")
-    result = subprocess.run(
-        ["/usr/bin/osascript", "-l", "JavaScript", "-e", JXA_QUIT_BY_PID, "--", str(proc.pid)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=15,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise AttachAssertionError("app_quit_request_failed")
-    try:
-        exit_code = proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
-        raise AttachAssertionError("app_quit_timeout") from exc
-    if exit_code != 0:
-        raise AttachAssertionError(f"app_quit_exit_{exit_code}")
 
 
 def run(evidence: Evidence, root: Path) -> None:
@@ -530,8 +811,10 @@ def run(evidence: Evidence, root: Path) -> None:
         intel_smoke.notarized(dmg, "open")
 
     home, avibe_home, bin_dir, launch_agents, service_env, desktop_env = _isolated_envs(root)
+    real_launch_agents = real_user_launch_agents_dir()
     vibe_bin = bin_dir / "vibe"
     app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
     service_started = False
     service_stopped = False
 
@@ -583,10 +866,12 @@ def run(evidence: Evidence, root: Path) -> None:
             intel_smoke.wait_for(script_ready, 90)
 
         with evidence.stage("before_snapshot"):
-            before = _settled_before_snapshot(avibe_home, launch_agents)
+            before = _settled_before_snapshot(avibe_home, launch_agents, real_launch_agents)
             evidence.data["before_counts"] = {
-                "avibe_files": len(before.avibe_files),
+                "avibe_files": len(before.avibe_tree),
                 "launch_agents": len(before.launch_agents),
+                "real_launch_agents": len(before.real_launch_agents),
+                "launchctl_avibe_labels": len(before.launchctl_avibe_labels),
             }
 
         mount = root / "mount"
@@ -612,7 +897,7 @@ def run(evidence: Evidence, root: Path) -> None:
 
         with evidence.stage("app_launch"):
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-            intel_smoke.require(info.get("CFBundleIdentifier") == "bot.avibe.desktop")
+            intel_smoke.require(info.get("CFBundleIdentifier") == DESKTOP_BUNDLE_ID)
             intel_smoke.require(info.get("CFBundleShortVersionString") == desktop_version)
             executable = info.get("CFBundleExecutable", "")
             intel_smoke.require(isinstance(executable, str) and re.fullmatch(r"[A-Za-z0-9_-]+", executable) is not None)
@@ -626,7 +911,9 @@ def run(evidence: Evidence, root: Path) -> None:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
+                app_pgid = app_proc.pid
             except PermissionError:
                 evidence.data["failure_reason"] = "exec_permission_denied"
                 raise
@@ -665,10 +952,17 @@ def run(evidence: Evidence, root: Path) -> None:
             bootstrap_text = bootstrap_log.read_text(encoding="utf-8", errors="replace")
             _, latest_events = bootstrap_attach_complete(bootstrap_text)
             evidence.data["bootstrap_events"] = latest_events[:30]
-            after = take_snapshot(avibe_home, launch_agents)
+            after = take_snapshot(
+                avibe_home,
+                launch_agents,
+                real_launch_agents_dir=real_launch_agents,
+                launchctl_labels=current_launchctl_avibe_labels(),
+            )
             evidence.data["after_counts"] = {
-                "avibe_files": len(after.avibe_files),
+                "avibe_files": len(after.avibe_tree),
                 "launch_agents": len(after.launch_agents),
+                "real_launch_agents": len(after.real_launch_agents),
+                "launchctl_avibe_labels": len(after.launchctl_avibe_labels),
             }
             summary = assert_attach_invariants(
                 before,
@@ -682,9 +976,9 @@ def run(evidence: Evidence, root: Path) -> None:
             evidence.data["diff_summary"] = summary
 
         with evidence.stage("app_quit"):
-            intel_smoke.require(app_proc is not None)
-            assert app_proc is not None
-            quit_app_gracefully(app_proc)
+            intel_smoke.require(app_proc is not None and app_pgid is not None)
+            assert app_proc is not None and app_pgid is not None
+            quit_app_gracefully(app_proc, app_pgid)
 
         with evidence.stage("service_alive_after_quit"):
             time.sleep(2)
@@ -715,9 +1009,11 @@ def run(evidence: Evidence, root: Path) -> None:
                 30,
             )
     finally:
-        if app_proc is not None and app_proc.poll() is None:
-            app_proc.kill()
-            app_proc.wait(timeout=5)
+        cleanup_error: BaseException | None = None
+        try:
+            cleanup_app_process_group(app_proc, app_pgid)
+        except BaseException as exc:
+            cleanup_error = exc
         if service_started and not service_stopped and vibe_bin.is_file():
             subprocess.run(
                 [str(vibe_bin), "stop"],
@@ -729,6 +1025,10 @@ def run(evidence: Evidence, root: Path) -> None:
                 timeout=30,
                 check=False,
             )
+        if cleanup_error is not None:
+            if not evidence.data["failure_reason"] and isinstance(cleanup_error, AttachAssertionError):
+                evidence.data["failure_reason"] = cleanup_error.reason
+            raise cleanup_error
 
 
 def main() -> int:

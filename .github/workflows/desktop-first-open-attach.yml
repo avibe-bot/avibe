@@ -3,6 +3,13 @@ name: Desktop first-open attach
 # Dispatch-only check that Desktop's first open over a script-installed service
 # adopts the running service on the fast path without replacing it or altering
 # ~/.avibe or LaunchAgents.
+#
+# Isolation boundary: runs on an ephemeral GitHub-hosted macos-26 VM with no
+# secrets and contents: read. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
+# under $RUNNER_TEMP; the runner's ephemeral login keychain and gui/<uid>
+# launchd domain are not separately sandboxed. Both isolated and real-user
+# ~/Library/LaunchAgents directories (plus persistent Avibe labels in
+# launchctl print gui/<uid>) are snapshotted and asserted unchanged.
 on:
   workflow_dispatch:
     inputs:
