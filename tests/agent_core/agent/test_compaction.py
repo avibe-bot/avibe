@@ -1108,6 +1108,56 @@ async def test_a_threshold_checkpoint_on_a_1m_route_asks_for_64k_and_can_fit_at_
     assert events[-1].reason == "completed"
 
 
+MAX_EFFORT = replace(
+    MILLION, capabilities=replace(MILLION.capabilities, supports_reasoning=True, reasoning_efforts=("high", "max")),
+)
+
+
+@pytest.mark.parametrize("limit,estimate,expected", [(128_000, 830_000, 128_000), (None, 870_000, 8_192)])
+async def test_max_effort_checkpoint_respects_the_hop_output_limit(limit, estimate, expected):
+    selection = replace(MAX_EFFORT, capabilities=replace(MAX_EFFORT.capabilities, max_output_tokens=limit))
+    store = InMemoryTranscriptStore()
+    size = await at_threshold(store, selection, estimate, [100_000] * 8, max_tokens=128_000)
+
+    def consolidate(request):
+        if limit is None:
+            return [Done(assistant(CHECKPOINT))]
+        thinking = ThinkingBlock(tokens(64_000))
+        if request.max_tokens <= 64_000:
+            return [Done(AssistantMessage((thinking,), assistant().origin, "length"))]
+        return [Done(AssistantMessage((thinking, text(CHECKPOINT)), assistant().origin, "stop"))]
+
+    model = Model([[Done(assistant("done"))]], [consolidate])
+    agent = make_agent(
+        model, store=store, tools=[reader("")], selection=selection, max_tokens=128_000, reasoning_effort="max",
+    )
+    events = await run(agent, tokens(size), row="crossing")
+    (fork,) = model.checkpoint_requests
+    (conversation,) = model.conversation_requests
+    assert request_tokens(fork.system, fork.tools, fork.messages[:-1]) == estimate
+    assert fork.max_tokens == conversation.max_tokens == expected
+    assert fork.reasoning_effort == conversation.reasoning_effort == "max"
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+    assert CHECKPOINT_BODY in checkpoint_message(conversation)
+
+
+async def test_max_effort_checkpoint_spends_only_spare_room_and_keeps_the_follow_up():
+    model = Model(reads(4), [call("read", "peek", path="f"), [Done(assistant(CHECKPOINT))]])
+    tool = sized_reader(*([217_000] * 4), 80_000)
+    agent = make_agent(model, selection=MAX_EFFORT, tools=[tool], max_tokens=128_000, reasoning_effort="max")
+    events = await run(agent)
+    first, second = model.checkpoint_requests
+    measured = request_tokens(first.system, first.tools, first.messages)
+    assert 64_000 < first.max_tokens < 128_000
+    assert measured + first.max_tokens + 30_000 == 1_000_000
+    # The tool result is priced against the actual first request, not the smaller follow-up cap.
+    assert 28_000 < message_tokens(second.messages[-1]) <= 29_000
+    assert second.max_tokens == 64_000
+    assert first.reasoning_effort == second.reasoning_effort == "max"
+    assert request_tokens(second.system, second.tools, second.messages) + second.max_tokens <= 1_000_000
+    assert [event.mode for event in events if isinstance(event, CompactionFinished)] == ["normal"]
+
+
 async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batches():
     # Even below T, the provider can count more than the estimate on both the conversation and its fork.
     model = Model(
@@ -1128,10 +1178,14 @@ async def test_the_overflow_ladder_on_a_1m_route_retries_with_recent_whole_batch
     assert events[-1].reason == "completed"
 
 
-async def test_a_batch_that_jumps_into_the_checkpoint_margin_trims_before_sending():
+@pytest.mark.parametrize("effort", [None, "max"])
+async def test_a_batch_that_jumps_into_the_checkpoint_margin_trims_before_sending(effort):
     # 910k plus the prompt and 64k output would fit, but not with 30k safety. No full attempt goes out.
     model = Model(reads(4), [[Done(assistant(CHECKPOINT))]])
-    agent = make_agent(model, selection=MILLION, max_tokens=128_000, tools=[sized_reader(*([240_000] * 3), 190_000)])
+    agent = make_agent(
+        model, selection=MAX_EFFORT, max_tokens=128_000, reasoning_effort=effort,
+        tools=[sized_reader(*([240_000] * 3), 190_000)],
+    )
     events = await run(agent)
     assert events[-1].reason == "completed"
     (fork,) = model.checkpoint_requests
