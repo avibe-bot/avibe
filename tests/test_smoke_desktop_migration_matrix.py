@@ -305,13 +305,27 @@ def test_full_desktop_switch_i18n_lookup_reads_real_en_and_zh_catalogs():
     assert unknown["ui_text_zh"]
 
 
+def test_version_at_least_pr5885_compares_rc_and_stable_versions():
+    assert matrix.version_at_least_pr5885("3.2.15rc4") is False
+    assert matrix.version_at_least_pr5885("3.2.15rc5") is False
+    assert matrix.version_at_least_pr5885("3.2.15-rc.5") is False
+    assert matrix.version_at_least_pr5885("3.2.15rc6") is True
+    assert matrix.version_at_least_pr5885("3.2.15-rc.6") is True
+    assert matrix.version_at_least_pr5885("3.2.15rc7") is True
+    assert matrix.version_at_least_pr5885("3.2.15") is True
+    assert matrix.version_at_least_pr5885("3.2.16rc1") is True
+    with pytest.raises(attach.AttachAssertionError) as bad_v:
+        matrix.version_at_least_pr5885("not-a-version")
+    assert bad_v.value.reason == "version_badge_unparseable_service_version"
+
+
 def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership():
     pages = {
         "/": (200, "text/html", b'<html><script type="module" src="/assets/index-aaa.js"></script></html>'),
         "/assets/index-aaa.js": (
             200,
             "application/javascript",
-            b'const chunks=["assets/VersionBadge-bbb.js","../evil.js"];'
+            b'const chunks=[`assets/VersionBadge-bbb.js`,"../evil.js"];'
             b'const a="data-version-trigger";',
         ),
         "/assets/VersionBadge-bbb.js": (
@@ -332,17 +346,18 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
     )
     assert summary["service_managed_by"] is None
     assert summary["markers_missing"] == []
+    assert summary["pr5885_markers_required"] is True
     assert summary["desktop_managed_property_marker_seen_in_sampled_chunks"] is True
 
-    # Pre-PR-#5885 bundle containing existing `dashboard.desktopManagedUpdate*` i18n keys
-    # must NOT false-positive on the sampled-chunk property marker.
+    # Pre-PR-#5885 release (3.2.15rc5) with only chip+trigger and existing `dashboard.desktopManagedUpdate*`
+    # i18n keys PASSES and records 'marker absent: predates #5885' as informational (not a failure).
     pre_fix_pages = {
         "/": (200, "text/html", b'<html><script type="module" src="/assets/index-old.js"></script></html>'),
         "/assets/index-old.js": (
             200,
             "application/javascript",
             b'const k="dashboard.desktopManagedUpdate dashboard.desktopManagedUpdateMemberHint '
-            b'data-version-trigger data-version-chip data-update-panel /api/upgrade confirm_interrupt";',
+            b'data-version-trigger data-version-chip";',
         ),
     }
     pre_summary = matrix.inspect_served_ui_badge_bundle(
@@ -350,8 +365,18 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
         expected_version="3.2.15rc5",
         fetcher=lambda p: pre_fix_pages.get(p, (404, "", b"")),
     )
-    assert pre_summary["markers_missing"] == []
+    assert pre_summary["pr5885_markers_required"] is False
+    assert pre_summary["pr5885_check_status"] == "marker absent: predates #5885"
     assert pre_summary["desktop_managed_property_marker_seen_in_sampled_chunks"] is False
+
+    # Same bundle on >= 3.2.15rc6 MUST FAIL because #5885 markers are required.
+    with pytest.raises(attach.AttachAssertionError) as rc6_miss:
+        matrix.inspect_served_ui_badge_bundle(
+            version_payload={"current": "3.2.15rc6", "managed_by": None},
+            expected_version="3.2.15rc6",
+            fetcher=lambda p: pre_fix_pages.get(p, (404, "", b"")),
+        )
+    assert rc6_miss.value.reason == "version_badge_pr5885_markers_missing"
 
     # Oversized bundle chunks (e.g. > 2 MiB Vite chunks) must sample without raising local_http_response_too_large.
     big_chunk = (
@@ -400,8 +425,8 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
         ),
     }
     prioritized = matrix.inspect_served_ui_badge_bundle(
-        version_payload={"current": "3.2.15rc5", "managed_by": None},
-        expected_version="3.2.15rc5",
+        version_payload={"current": "3.2.15rc6", "managed_by": None},
+        expected_version="3.2.15rc6",
         fetcher=lambda p: decoy_pages.get(p, (200, "application/javascript", b"")),
     )
     assert prioritized["markers_missing"] == []
@@ -416,11 +441,11 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
         )
     assert mgd_exc.value.reason == "version_badge_not_standalone_service"
 
-    # Missing required markers fails closed.
+    # Missing always-required chip/trigger fails closed even on rc5.
     with pytest.raises(attach.AttachAssertionError) as miss_exc:
         matrix.inspect_served_ui_badge_bundle(
-            version_payload={"current": "3.2.15rc6", "managed_by": None},
-            expected_version="3.2.15rc6",
+            version_payload={"current": "3.2.15rc5", "managed_by": None},
+            expected_version="3.2.15rc5",
             fetcher=lambda p: (200, "text/html", b"<html></html>") if p == "/" else (404, "", b""),
         )
     assert miss_exc.value.reason == "version_badge_bundle_markers_missing"
@@ -681,13 +706,17 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
                 "desktop_tag": "gh-v3.2.15rc5",
                 "cli_tag": "gh-v3.2.15rc4",
                 "what_a_user_gets": "Skewed attach succeeded.",
-                "details": {"full_desktop_switch_preseeded": fd},
+                "details": {
+                    "full_desktop_switch_preseeded": fd,
+                    "skew_profile_note": matrix.NO_PROFILE_SKEW_NOTE,
+                },
             }
         ],
     )
     assert "| C1 | gh-v3.2.15rc5 -> gh-v3.2.15rc4 | PASS |" in md
     assert "desktop_profile_unavailable" in md
     assert "当前 Avibe Desktop 不提供整个桌面操作" in md
+    assert matrix.NO_PROFILE_SKEW_NOTE in md
 
 
 def test_case_b_cleans_up_partially_started_cli_seed_on_failure(monkeypatch, tmp_path: Path):

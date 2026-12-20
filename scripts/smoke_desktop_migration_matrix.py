@@ -62,19 +62,24 @@ DESKTOP_CONTROL_AVAILABILITY_KEYS: dict[str, str] = {
 }
 DEFAULT_DESKTOP_CONTROL_UNAVAILABLE_KEY = "settings.computerUse.desktopControl.availability.unavailable"
 
-REQUIRED_BADGE_BUNDLE_MARKERS = (
+BASE_REQUIRED_BADGE_MARKERS = (
     "data-version-chip",
     "data-version-trigger",
+)
+PR5885_REQUIRED_BADGE_MARKERS = (
     "data-update-panel",
     "/api/upgrade",
-    "confirm_interrupt",
 )
+ALL_TRACKED_BADGE_MARKERS = (*BASE_REQUIRED_BADGE_MARKERS, *PR5885_REQUIRED_BADGE_MARKERS, "confirm_interrupt")
+PR5885_MIN_VERSION = "3.2.15rc6"
 # Matches PR #5885's exact `probeOwner.current.desktopManaged` property (`desktopManaged:null`
 # or `.desktopManaged`), never existing i18n keys like `dashboard.desktopManagedUpdate*`.
 PR5885_BADGE_FIX_RE = re.compile(r"\.desktopManaged\b|\bdesktopManaged\s*:")
+AVIBE_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:(?:-rc\.|rc)(0|[1-9][0-9]*))?$")
+NO_PROFILE_SKEW_NOTE = "no skew in this pair: the older-Desktop reason needs a Desktop with an older profile: use the unit tests"
 
 HTML_ASSET_JS_RE = re.compile(r"""(?:src|href)=["'](/assets/[A-Za-z0-9._-]+\.js)["']""")
-JS_CHUNK_REF_RE = re.compile(r"""["'](?:\./|/?assets/)([A-Za-z0-9._-]+\.js)["']""")
+JS_CHUNK_REF_RE = re.compile(r"""["'`](?:\./|/?assets/)([A-Za-z0-9._-]+\.js)["'`]""")
 SAFE_JS_ASSET_PATH_RE = re.compile(r"^/assets/[A-Za-z0-9._-]+\.js$")
 PRIORITY_CHUNK_HINTS = (
     "index",
@@ -366,6 +371,38 @@ def _unpack_sample_fetch(result: tuple[Any, ...]) -> tuple[int, str, bytes, bool
     return int(result[0]), str(result[1]), bytes(result[2]), False
 
 
+def version_at_least_pr5885(raw_version: str) -> bool:
+    """Return True iff `raw_version` is >= 3.2.15rc6 using the repo's PEP 440 parser.
+
+    Uses `packaging.version.Version` when available (matching `vibe/api.py` and
+    `scripts/migration_release_guard.py`) with a strict PEP 440 tuple fallback for
+    stdlib-only `python3` environments on hosted macOS runners.
+    """
+    value = raw_version.strip() if isinstance(raw_version, str) else ""
+    if not value:
+        raise base.AttachAssertionError("version_badge_unparseable_service_version", {"version": raw_version})
+    try:
+        from packaging.version import InvalidVersion, Version
+
+        try:
+            return Version(value) >= Version(PR5885_MIN_VERSION)
+        except InvalidVersion as exc:
+            raise base.AttachAssertionError("version_badge_unparseable_service_version", {"version": value}) from exc
+    except ImportError:
+        pass
+    match = AVIBE_VERSION_RE.fullmatch(value)
+    min_match = AVIBE_VERSION_RE.fullmatch(PR5885_MIN_VERSION)
+    if match is None or min_match is None:
+        raise base.AttachAssertionError("version_badge_unparseable_service_version", {"version": value})
+
+    def _key(m: re.Match[str]) -> tuple[int, int, int, int, int]:
+        major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        rc = m.group(4)
+        return (major, minor, patch, 1 if rc is None else 0, 0 if rc is None else int(rc))
+
+    return _key(match) >= _key(min_match)
+
+
 def inspect_served_ui_badge_bundle(
     *,
     version_payload: dict[str, Any],
@@ -389,6 +426,8 @@ def inspect_served_ui_badge_bundle(
                 "managed_by": version_payload.get("managed_by") if isinstance(version_payload, dict) else None,
             },
         )
+    served_version = str(version_payload["current"])
+    pr5885_required = version_at_least_pr5885(served_version)
 
     index_status, index_ct, index_body, _index_trunc = _unpack_sample_fetch(fetch("/"))
     if index_status != 200 or "text/html" not in index_ct.lower():
@@ -414,7 +453,7 @@ def inspect_served_ui_badge_bundle(
     total_bytes = 0
     found_markers: set[str] = set()
     pr5885_present = False
-    target_markers = set(REQUIRED_BADGE_BUNDLE_MARKERS)
+    tracked_markers = set(ALL_TRACKED_BADGE_MARKERS)
 
     while queue and fetched_count < max_chunks and total_bytes < max_total_bytes:
         queue.sort(key=_chunk_priority)
@@ -427,12 +466,12 @@ def inspect_served_ui_badge_bundle(
             continue
         total_bytes += len(body)
         text = body.decode("utf-8", errors="replace")
-        for marker in target_markers:
+        for marker in tracked_markers:
             if marker in text:
                 found_markers.add(marker)
         if PR5885_BADGE_FIX_RE.search(text) is not None:
             pr5885_present = True
-        if found_markers == target_markers and pr5885_present:
+        if found_markers == tracked_markers and pr5885_present:
             break
         for ref in JS_CHUNK_REF_RE.findall(text):
             candidate = f"/assets/{ref}"
@@ -440,22 +479,36 @@ def inspect_served_ui_badge_bundle(
                 seen.add(candidate)
                 queue.append(candidate)
 
-    missing_markers = sorted(target_markers - found_markers)
+    missing_base = sorted(set(BASE_REQUIRED_BADGE_MARKERS) - found_markers)
+    missing_pr5885 = sorted(set(PR5885_REQUIRED_BADGE_MARKERS) - found_markers)
+    if not pr5885_present:
+        missing_pr5885.append("desktopManaged_property")
+    if pr5885_required:
+        pr5885_status = (
+            "required_and_markers_seen_in_sampled_chunks" if not missing_pr5885 else "required_markers_missing"
+        )
+    else:
+        pr5885_status = "markers_seen_in_sampled_chunks" if not missing_pr5885 else "marker absent: predates #5885"
+
     summary = {
-        "service_version": version_payload.get("current"),
+        "service_version": served_version,
         "service_managed_by": version_payload.get("managed_by"),
         "chunks_inspected": fetched_count,
         "truncated_chunk_count": truncated_chunk_count,
         "markers_found": sorted(found_markers),
-        "markers_missing": missing_markers,
+        "markers_missing": missing_base + (missing_pr5885 if pr5885_required else []),
+        "pr5885_markers_required": pr5885_required,
+        "pr5885_check_status": pr5885_status,
         "desktop_managed_property_marker_seen_in_sampled_chunks": pr5885_present,
         "ui_click_coverage": (
             "not_automatable_on_hosted_runner_no_accessibility_service_version_and_sampled_bundle_markers_only_"
             "click_covered_by_rc_walk_and_pr5885_tests"
         ),
     }
-    if missing_markers:
+    if missing_base:
         raise base.AttachAssertionError("version_badge_bundle_markers_missing", summary)
+    if pr5885_required and missing_pr5885:
+        raise base.AttachAssertionError("version_badge_pr5885_markers_missing", summary)
     return summary
 
 
@@ -972,19 +1025,28 @@ def _run_attach_and_cu_case(
 
         bootstrap_lines = case_d.format_bootstrap_lines(bootstrap_text)
         fd_summary = preseeded_full_desktop
+        skew_profile_note: str | None = None
+        if (
+            case_id in {"C1", "C2"}
+            and cold_cu.get("capabilities_desktop_profile") == "mac-desktop-control-v1"
+            and preseeded_cu.get("negotiated_profile") == "mac-desktop-control-v1"
+            and fd_summary.get("reason") != "desktop_profile_unavailable"
+        ):
+            skew_profile_note = NO_PROFILE_SKEW_NOTE
         fd_note = (
             f"full-desktop switch: available={fd_summary['available']}, reason={fd_summary['reason']} "
             f"(en={fd_summary['ui_text_en']!r}, zh={fd_summary['ui_text_zh']!r})"
         )
+        if skew_profile_note:
+            fd_note += f" [{skew_profile_note}]"
         badge_note = ""
         if badge_summary is not None:
-            marker_seen = badge_summary["desktop_managed_property_marker_seen_in_sampled_chunks"]
             badge_note = (
-                f"; version badge standalone (managed_by=null, sampled_chunks_property_marker={marker_seen}, "
+                f"; version badge standalone (managed_by=null, pr5885={badge_summary['pr5885_check_status']}, "
                 "UI click not automatable on hosted runner)"
             )
         cu_phase2_state = (
-            f"ready (hosted runner pre-granted)"
+            "ready (hosted runner pre-granted)"
             if preseeded_cu["status"] == "ready"
             else f"{preseeded_cu['status']}/{preseeded_cu['reason']}"
         )
@@ -1007,6 +1069,7 @@ def _run_attach_and_cu_case(
                 "computer_use_preseeded": preseeded_cu,
                 "full_desktop_switch_cold": cold_full_desktop,
                 "full_desktop_switch_preseeded": preseeded_full_desktop,
+                "skew_profile_note": skew_profile_note,
                 "version_badge": badge_summary,
             },
         }
@@ -1337,11 +1400,14 @@ def render_matrix_markdown(tag: str, peer_tag: str | None, records: list[dict[st
         "| --- | --- | --- | --- |",
     ]
     switch_rows: list[str] = []
+    skew_notes: list[str] = []
     for rec in records:
         pair = f"{rec.get('desktop_tag') or tag} -> {rec.get('cli_tag') or tag}"
         what = str(rec.get("what_a_user_gets", "")).replace("|", "/").replace("\n", " ")
         lines.append(f"| {rec['id']} | {pair} | {str(rec['status']).upper()} | {what} |")
         details = rec.get("details") or {}
+        if isinstance(details.get("skew_profile_note"), str) and details["skew_profile_note"]:
+            skew_notes.append(f"- Case {rec['id']} ({pair}): {details['skew_profile_note']}")
         for phase_label, key in (("cold", "full_desktop_switch_cold"), ("preseeded", "full_desktop_switch_preseeded")):
             fd = details.get(key)
             if isinstance(fd, dict):
@@ -1362,6 +1428,8 @@ def render_matrix_markdown(tag: str, peer_tag: str | None, records: list[dict[st
                 *switch_rows,
             ]
         )
+    if skew_notes:
+        lines.extend(["", *skew_notes])
     return "\n".join(lines) + "\n"
 
 
