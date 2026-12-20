@@ -1,0 +1,1284 @@
+"""Hosted macOS CLI-to-Desktop migration matrix rehearsal (Cases A, B, C1/C2, and E).
+
+Reuses the verified release artifacts, isolated environment setup, control-phase
+diffing, SQLite/update_state checks, and AppKit lifecycle helpers from
+`smoke_desktop_first_open_attach.py` and process inspection from
+`smoke_desktop_case_d.py`.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import time
+from typing import Any
+
+try:
+    from scripts import smoke_desktop_case_d as case_d
+    from scripts import smoke_desktop_first_open_attach as base
+    from scripts import smoke_published_intel_desktop as intel_smoke
+except ImportError:  # pragma: no cover - direct invocation from scripts/
+    import smoke_desktop_case_d as case_d  # type: ignore[no-redef]
+    import smoke_desktop_first_open_attach as base  # type: ignore[no-redef]
+    import smoke_published_intel_desktop as intel_smoke  # type: ignore[no-redef]
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+I18N_EN_PATH = REPO_ROOT / "ui/src/i18n/en.json"
+I18N_ZH_PATH = REPO_ROOT / "ui/src/i18n/zh.json"
+
+APP_SUPPORT_REL = case_d.APP_SUPPORT_REL
+COMPUTER_USE_STATE_REL = APP_SUPPORT_REL / "computer-use.json"
+
+COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256 = "ea6792faad8df794862b89393f62608912cced1f39a3aa851432106cd8f352f6"
+COMPUTER_USE_SESSION_DISPLAY_SHA256 = "e38623596a52f7caf03fc4ec173897af2a336e2baed762dbd0a8c265cc21b3e4"
+APPROVED_MACOS_SNAPSHOT_PROFILES: dict[str, str] = {
+    COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256: "mac-desktop-control-v1",
+    COMPUTER_USE_SESSION_DISPLAY_SHA256: "session-display-v1",
+    "3fe24ebf57c56f778e91cdba2ec77d4c3882e68477acb4919c6d3a25374eba97": "menu-v1",
+    "45e30d82b6744d334029fae30b350a9e611fe5fe6f90b403126f6a4d819dc456": "legacy",
+}
+EXPECTED_NEEDED_PERMISSION_REASONS = frozenset({"accessibility", "screen_recording"})
+
+# Exact mapping from `ui/src/components/settings/DesktopControlSettingRow.tsx`.
+DESKTOP_CONTROL_AVAILABILITY_KEYS: dict[str, str] = {
+    "owner_only": "settings.computerUse.desktopControl.ownerOnly",
+    "desktop_runtime_unavailable": "settings.computerUse.desktopControl.availability.desktopRuntimeUnavailable",
+    "desktop_profile_unavailable": "settings.computerUse.desktopControl.availability.desktopProfileUnavailable",
+    "controller_unavailable": "settings.computerUse.desktopControl.availability.controllerUnavailable",
+    "computer_use_off": "settings.computerUse.desktopControl.availability.computerUseOff",
+    "computer_use_state_unverified": "settings.computerUse.desktopControl.availability.computerUseStateUnverified",
+    "shell_not_running": "settings.computerUse.desktopControl.availability.desktopRuntimeUnavailable",
+    "daemon_unreachable": "settings.computerUse.desktopControl.availability.desktopRuntimeUnavailable",
+    "accessibility": "settings.computerUse.desktopControl.availability.accessibility",
+    "screen_recording": "settings.computerUse.desktopControl.availability.screenRecording",
+    "permission_required": "settings.computerUse.desktopControl.availability.permissionRequired",
+}
+DEFAULT_DESKTOP_CONTROL_UNAVAILABLE_KEY = "settings.computerUse.desktopControl.availability.unavailable"
+
+REQUIRED_BADGE_BUNDLE_MARKERS = (
+    "data-version-chip",
+    "data-version-trigger",
+    "data-update-panel",
+    "/api/upgrade",
+    "confirm_interrupt",
+)
+PR5885_BADGE_FIX_MARKER = "desktopManaged"
+
+HTML_ASSET_JS_RE = re.compile(r"""(?:src|href)=["'](/assets/[A-Za-z0-9._-]+\.js)["']""")
+JS_CHUNK_REF_RE = re.compile(r"""["'](?:\./|/?assets/)([A-Za-z0-9._-]+\.js)["']""")
+SAFE_JS_ASSET_PATH_RE = re.compile(r"^/assets/[A-Za-z0-9._-]+\.js$")
+PRIORITY_CHUNK_HINTS = ("index", "version", "update", "sidebar", "desktop", "app", "workbench", "main", "vendor")
+
+
+@dataclass(frozen=True)
+class VerifiedReleaseBundle:
+    tag: str
+    desktop_version: str
+    package_version: str
+    wheel: Path
+    app: Path
+    binary: Path
+    manifest: dict[str, Any]
+
+
+def local_http_get(path: str, *, timeout: float = 10.0, max_bytes: int = 2 * 1024 * 1024) -> tuple[int, str, bytes]:
+    """Perform a bounded plain-HTTP GET against loopback 127.0.0.1:5123."""
+    conn = HTTPConnection("127.0.0.1", base.PORT, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Host": f"127.0.0.1:{base.PORT}", "Connection": "close"})
+        resp = conn.getresponse()
+        body = resp.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise base.AttachAssertionError("local_http_response_too_large")
+        content_type = resp.getheader("Content-Type", "")
+        return resp.status, content_type, body
+    except (OSError, HTTPException):
+        return 0, "", b""
+    finally:
+        conn.close()
+
+
+def local_http_json(path: str, *, timeout: float = 10.0) -> tuple[int, dict[str, Any]]:
+    status, _ct, body = local_http_get(path, timeout=timeout, max_bytes=1024 * 1024)
+    if status == 0 or not body:
+        return status, {}
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except ValueError:
+        return status, {}
+    return status, parsed if isinstance(parsed, dict) else {}
+
+
+def _lookup_dotted_key(catalog: dict[str, Any], dotted_key: str) -> str | None:
+    current: Any = catalog
+    for segment in dotted_key.split("."):
+        if not isinstance(current, dict) or segment not in current:
+            return None
+        current = current[segment]
+    return current if isinstance(current, str) else None
+
+
+def resolve_desktop_control_i18n(
+    reason: str | None,
+    *,
+    en_path: Path = I18N_EN_PATH,
+    zh_path: Path = I18N_ZH_PATH,
+) -> dict[str, str | None]:
+    """Look up the exact en/zh UI strings DesktopControlSettingRow renders for `reason`."""
+    if not isinstance(reason, str) or not reason:
+        return {"reason": reason, "i18n_key": None, "en": None, "zh": None}
+    key = DESKTOP_CONTROL_AVAILABILITY_KEYS.get(reason, DEFAULT_DESKTOP_CONTROL_UNAVAILABLE_KEY)
+    en_text: str | None = None
+    zh_text: str | None = None
+    if en_path.is_file():
+        en_text = _lookup_dotted_key(json.loads(en_path.read_text(encoding="utf-8")), key)
+    if zh_path.is_file():
+        zh_text = _lookup_dotted_key(json.loads(zh_path.read_text(encoding="utf-8")), key)
+    return {"reason": reason, "i18n_key": key, "en": en_text, "zh": zh_text}
+
+
+def summarize_full_desktop_switch(
+    http_status: int,
+    payload: dict[str, Any],
+    *,
+    en_path: Path = I18N_EN_PATH,
+    zh_path: Path = I18N_ZH_PATH,
+) -> dict[str, Any]:
+    """Summarize `/api/settings/computer-use/full-desktop` with verbatim en/zh UI copy."""
+    reason: str | None = None
+    if http_status == 403 and (payload.get("error") == "instance_access_forbidden" or payload.get("code") == "not_owner"):
+        reason = "owner_only"
+    elif isinstance(payload.get("reason"), str):
+        reason = payload["reason"]
+    i18n = resolve_desktop_control_i18n(reason, en_path=en_path, zh_path=zh_path)
+    return {
+        "http_status": http_status,
+        "supported": payload.get("supported") if isinstance(payload, dict) else None,
+        "available": payload.get("available") if isinstance(payload, dict) else None,
+        "enabled": payload.get("enabled") if isinstance(payload, dict) else None,
+        "reason": i18n["reason"],
+        "i18n_key": i18n["i18n_key"],
+        "ui_text_en": i18n["en"],
+        "ui_text_zh": i18n["zh"],
+    }
+
+
+def write_preseeded_computer_use_state(home: Path) -> Path:
+    """Pre-seed a valid `computer-use.json` with `enabled: true`, `state: needs_runtime`."""
+    app_support = home / APP_SUPPORT_REL
+    app_support.mkdir(parents=True, exist_ok=True)
+    state_path = home / COMPUTER_USE_STATE_REL
+    record = {
+        "schema_version": 1,
+        "enabled": True,
+        "state": "needs_runtime",
+        "reason": "needs_runtime",
+        "shell_pid": 1,
+        "instance_id": "preseeded-migration-matrix",
+        "generation": 1,
+        "driver_version": "0.31.0",
+        "tool_snapshot": {
+            "path": str((app_support / "tool-snapshot.json").resolve()),
+            "sha256": COMPUTER_USE_SESSION_DISPLAY_SHA256,
+        },
+    }
+    state_path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    os.chmod(state_path, 0o600)
+    return state_path
+
+
+def assert_cold_computer_use_handshake(
+    *,
+    page_status: int,
+    page_content_type: str,
+    page_body: bytes,
+    cu_status: dict[str, Any],
+    capabilities_status: int,
+    capabilities_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Assert cold first-open Computer Use handshake (`supported: true`, `off`, `never_enabled`)."""
+    summary = {
+        "page_status": page_status,
+        "page_is_html": "text/html" in page_content_type.lower() and b"<html" in page_body.lower(),
+        "supported": cu_status.get("supported") if isinstance(cu_status, dict) else None,
+        "status": cu_status.get("status") if isinstance(cu_status, dict) else None,
+        "reason": cu_status.get("reason") if isinstance(cu_status, dict) else None,
+        "enabled": cu_status.get("enabled") if isinstance(cu_status, dict) else None,
+        "host_platform": cu_status.get("host_platform") if isinstance(cu_status, dict) else None,
+        "capabilities_status": capabilities_status,
+        "capabilities_computer_use_schema": (
+            capabilities_payload.get("computer_use_schema") if isinstance(capabilities_payload, dict) else None
+        ),
+        "capabilities_tool_profile": (
+            capabilities_payload.get("computer_use_tool_profile") if isinstance(capabilities_payload, dict) else None
+        ),
+        "capabilities_desktop_profile": (
+            capabilities_payload.get("computer_use_desktop_profile") if isinstance(capabilities_payload, dict) else None
+        ),
+    }
+    if page_status != 200 or not summary["page_is_html"]:
+        raise base.AttachAssertionError("cu_settings_page_unreachable", summary)
+    if capabilities_status != 200 or not isinstance(capabilities_payload, dict) or not capabilities_payload:
+        raise base.AttachAssertionError("desktop_capabilities_unavailable", summary)
+    if not isinstance(cu_status, dict) or cu_status.get("supported") is not True:
+        raise base.AttachAssertionError("cu_cold_handshake_not_supported", summary)
+    if cu_status.get("status") != "off" or cu_status.get("reason") != "never_enabled":
+        raise base.AttachAssertionError("cu_cold_status_unexpected", summary)
+    if cu_status.get("host_platform") != "macos":
+        raise base.AttachAssertionError("cu_host_platform_unexpected", summary)
+    return summary
+
+
+def assert_preseeded_computer_use_handshake(
+    *,
+    cu_status: dict[str, Any],
+    state_record: dict[str, Any],
+    expected_shell_pid: int,
+    require_desktop_control_snapshot: bool,
+) -> dict[str, Any]:
+    """Assert pre-seeded `computer-use.json` reaches `needs_permission` with verified shell PID and snapshot."""
+    tool_snapshot = state_record.get("tool_snapshot") if isinstance(state_record, dict) else None
+    snapshot_sha256 = tool_snapshot.get("sha256") if isinstance(tool_snapshot, dict) else None
+    negotiated_profile = (
+        APPROVED_MACOS_SNAPSHOT_PROFILES.get(snapshot_sha256) if isinstance(snapshot_sha256, str) else None
+    )
+    summary = {
+        "supported": cu_status.get("supported") if isinstance(cu_status, dict) else None,
+        "status": cu_status.get("status") if isinstance(cu_status, dict) else None,
+        "reason": cu_status.get("reason") if isinstance(cu_status, dict) else None,
+        "enabled": cu_status.get("enabled") if isinstance(cu_status, dict) else None,
+        "host_platform": cu_status.get("host_platform") if isinstance(cu_status, dict) else None,
+        "state_shell_pid_matches": isinstance(state_record, dict) and state_record.get("shell_pid") == expected_shell_pid,
+        "tool_snapshot_sha256": snapshot_sha256 if isinstance(snapshot_sha256, str) else None,
+        "negotiated_profile": negotiated_profile,
+    }
+    if not isinstance(cu_status, dict) or cu_status.get("supported") is not True:
+        raise base.AttachAssertionError("cu_preseeded_not_supported", summary)
+    if cu_status.get("status") != "needs_permission":
+        raise base.AttachAssertionError("cu_preseeded_not_needs_permission", summary)
+    if cu_status.get("reason") not in EXPECTED_NEEDED_PERMISSION_REASONS:
+        raise base.AttachAssertionError("cu_preseeded_unexpected_reason", summary)
+    if cu_status.get("enabled") is not True:
+        raise base.AttachAssertionError("cu_preseeded_not_enabled", summary)
+    if cu_status.get("host_platform") != "macos":
+        raise base.AttachAssertionError("cu_preseeded_host_platform_mismatch", summary)
+    if not summary["state_shell_pid_matches"]:
+        raise base.AttachAssertionError("cu_state_shell_pid_mismatch", summary)
+    if require_desktop_control_snapshot:
+        if snapshot_sha256 != COMPUTER_USE_DESKTOP_SNAPSHOT_SHA256:
+            raise base.AttachAssertionError("cu_snapshot_not_mac_desktop_control_v1", summary)
+    elif negotiated_profile is None:
+        raise base.AttachAssertionError("cu_snapshot_unapproved", summary)
+    return summary
+
+
+def inspect_served_ui_badge_bundle(
+    *,
+    version_payload: dict[str, Any],
+    expected_version: str,
+    fetcher=None,
+    max_chunks: int = 160,
+    max_total_bytes: int = 25 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Assert standalone `/api/version` ownership and inspect the served JS bundle for badge markers."""
+    fetch = fetcher or local_http_get
+    if (
+        not isinstance(version_payload, dict)
+        or version_payload.get("current") != expected_version
+        or version_payload.get("managed_by") is not None
+    ):
+        raise base.AttachAssertionError(
+            "version_badge_not_standalone_service",
+            {
+                "expected_version": expected_version,
+                "current": version_payload.get("current") if isinstance(version_payload, dict) else None,
+                "managed_by": version_payload.get("managed_by") if isinstance(version_payload, dict) else None,
+            },
+        )
+
+    index_status, index_ct, index_body = fetch("/")
+    if index_status != 200 or "text/html" not in index_ct.lower():
+        raise base.AttachAssertionError("version_badge_index_unavailable", {"index_status": index_status})
+    index_text = index_body.decode("utf-8", errors="replace")
+
+    queue: list[str] = []
+    seen: set[str] = set()
+    for match in HTML_ASSET_JS_RE.findall(index_text):
+        if SAFE_JS_ASSET_PATH_RE.fullmatch(match) and match not in seen:
+            seen.add(match)
+            queue.append(match)
+
+    def _chunk_priority(path: str) -> tuple[int, str]:
+        lower = path.lower()
+        for rank, hint in enumerate(PRIORITY_CHUNK_HINTS):
+            if hint in lower:
+                return (rank, path)
+        return (len(PRIORITY_CHUNK_HINTS), path)
+
+    fetched_count = 0
+    total_bytes = 0
+    found_markers: set[str] = set()
+    pr5885_present = False
+    target_markers = set(REQUIRED_BADGE_BUNDLE_MARKERS)
+
+    while queue and fetched_count < max_chunks and total_bytes < max_total_bytes:
+        queue.sort(key=_chunk_priority)
+        asset_path = queue.pop(0)
+        status, _ct, body = fetch(asset_path)
+        fetched_count += 1
+        if status != 200 or not body:
+            continue
+        total_bytes += len(body)
+        text = body.decode("utf-8", errors="replace")
+        for marker in target_markers:
+            if marker in text:
+                found_markers.add(marker)
+        if PR5885_BADGE_FIX_MARKER in text:
+            pr5885_present = True
+        if found_markers == target_markers and pr5885_present:
+            break
+        for ref in JS_CHUNK_REF_RE.findall(text):
+            candidate = f"/assets/{ref}"
+            if SAFE_JS_ASSET_PATH_RE.fullmatch(candidate) and candidate not in seen:
+                seen.add(candidate)
+                queue.append(candidate)
+
+    missing_markers = sorted(target_markers - found_markers)
+    summary = {
+        "service_version": version_payload.get("current"),
+        "service_managed_by": version_payload.get("managed_by"),
+        "chunks_inspected": fetched_count,
+        "markers_found": sorted(found_markers),
+        "markers_missing": missing_markers,
+        "pr5885_badge_fix_present": pr5885_present,
+        "ui_click_coverage": (
+            "not_automatable_on_hosted_runner_no_accessibility_service_version_and_bundle_verified_"
+            "click_covered_by_rc_walk_and_pr5885_tests"
+        ),
+    }
+    if missing_markers:
+        raise base.AttachAssertionError("version_badge_bundle_markers_missing", summary)
+    return summary
+
+
+def evaluate_case_b_cli_start(
+    *,
+    expected_runtime_id: str,
+    expected_version: str,
+    desktop_service_pid: int,
+    desktop_ui_pid: int,
+    desktop_service_origin: dict[str, str],
+    desktop_ui_origin: dict[str, str],
+    desktop_ready: dict[str, Any],
+    desktop_version_payload: dict[str, Any],
+    desktop_listeners: tuple[int, ...],
+    cli_start_exit: int,
+    after_service_pid: int,
+    after_ui_pid: int,
+    after_service_alive: bool,
+    after_ui_alive: bool,
+    after_ready: dict[str, Any],
+    after_listeners: tuple[int, ...],
+    extra_cli_samples: list[case_d.ProcessSample],
+) -> dict[str, Any]:
+    """Verify Case B: Desktop starts its private runtime on ~/.avibe, then `vibe start` leaves ONE service."""
+    summary = {
+        "desktop_service_origin": desktop_service_origin,
+        "desktop_ui_origin": desktop_ui_origin,
+        "desktop_version": desktop_version_payload.get("current") if isinstance(desktop_version_payload, dict) else None,
+        "desktop_managed_by": (
+            desktop_version_payload.get("managed_by") if isinstance(desktop_version_payload, dict) else None
+        ),
+        "desktop_listener_count": len(desktop_listeners),
+        "cli_start_exit": cli_start_exit,
+        "after_listener_count": len(after_listeners),
+        "extra_cli_process_count": len(extra_cli_samples),
+        "service_count": (
+            1
+            if (not extra_cli_samples and after_service_pid == desktop_service_pid and after_ui_pid == desktop_ui_pid)
+            else 2
+        ),
+        "cli_start_behavior": "unknown",
+    }
+    if (
+        desktop_service_origin.get("origin") != "desktop_private_tree"
+        or desktop_ui_origin.get("origin") != "desktop_private_tree"
+    ):
+        raise base.AttachAssertionError("case_b_not_desktop_private_tree", summary)
+    if (
+        not isinstance(desktop_ready, dict)
+        or desktop_ready.get("product") != "avibe"
+        or desktop_ready.get("ready") is not True
+        or desktop_ready.get("desktop_runtime_id") != expected_runtime_id
+    ):
+        raise base.AttachAssertionError("case_b_desktop_ready_mismatch", summary)
+    if (
+        not isinstance(desktop_version_payload, dict)
+        or desktop_version_payload.get("managed_by") != "desktop"
+        or desktop_version_payload.get("current") != expected_version
+    ):
+        raise base.AttachAssertionError("case_b_desktop_version_mismatch", summary)
+    if desktop_listeners != (desktop_ui_pid,):
+        raise base.AttachAssertionError("case_b_port_5123_listener_mismatch", summary)
+    if not after_service_alive or not after_ui_alive:
+        raise base.AttachAssertionError("case_b_service_died_after_cli_start", summary)
+    if extra_cli_samples:
+        summary["cli_start_behavior"] = "started_second_service"
+        raise base.AttachAssertionError("case_b_duplicate_service_started", summary)
+    if after_service_pid != desktop_service_pid or after_ui_pid != desktop_ui_pid:
+        summary["cli_start_behavior"] = "replaced_service"
+        raise base.AttachAssertionError("case_b_service_replaced_by_cli_start", summary)
+    if after_listeners != desktop_listeners:
+        summary["cli_start_behavior"] = "listeners_changed"
+        raise base.AttachAssertionError("case_b_listeners_changed_after_cli_start", summary)
+    if (
+        not isinstance(after_ready, dict)
+        or after_ready.get("ready") is not True
+        or after_ready.get("desktop_runtime_id") != expected_runtime_id
+    ):
+        raise base.AttachAssertionError("case_b_ready_lost_after_cli_start", summary)
+    summary["cli_start_behavior"] = (
+        "adopted_existing_single_service" if cli_start_exit == 0 else "refused_leaving_single_service"
+    )
+    return summary
+
+
+def assert_case_e_after_desktop_removal(
+    *,
+    before: base.AttachSnapshot,
+    after: base.AttachSnapshot,
+    control_after: base.AttachSnapshot | None = None,
+    expected_version: str,
+    app_exists: bool,
+    app_support_exists: bool,
+    service_alive: bool,
+    ui_alive: bool,
+    ready_payload: dict[str, Any],
+    health_payload: dict[str, Any],
+    version_payload: dict[str, Any],
+    cu_status: dict[str, Any],
+    vibe_version_exit: int,
+    vibe_version_output: str,
+    vibe_launcher_intact: bool,
+) -> dict[str, Any]:
+    """Assert deleting Avibe.app and ~/Library/Application Support/bot.avibe.desktop leaves CLI whole and live."""
+    classified = base.classify_avibe_diff(
+        before.avibe_tree,
+        after.avibe_tree,
+        control_tree=control_after.avibe_tree if control_after is not None else None,
+    )
+    unexplained_added, unexplained_removed, unexplained_modified = classified.pop("_raw_unexplained")
+    sqlite_baseline = control_after.sqlite_core_digests if control_after is not None else before.sqlite_core_digests
+    sqlite_invalid = (sqlite_baseline is None) != (after.sqlite_core_digests is None)
+    changed_sqlite_tables: list[str] = []
+    if sqlite_baseline is not None and after.sqlite_core_digests is not None:
+        all_tables = sorted(set(sqlite_baseline) | set(after.sqlite_core_digests))
+        changed_sqlite_tables = [t for t in all_tables if sqlite_baseline.get(t) != after.sqlite_core_digests.get(t)]
+    update_baseline = (
+        control_after.update_state_protected if control_after is not None else before.update_state_protected
+    )
+    update_state_unchanged = update_baseline == after.update_state_protected
+    cu_degraded = (
+        isinstance(cu_status, dict)
+        and cu_status.get("supported") is False
+        and cu_status.get("status") == "unavailable"
+    )
+    summary = {
+        "app_deleted": not app_exists,
+        "app_support_deleted": not app_support_exists,
+        "service_pid_unchanged": after.service_pid == before.service_pid,
+        "ui_pid_unchanged": after.ui_pid == before.ui_pid,
+        "service_alive": service_alive,
+        "ui_alive": ui_alive,
+        "ready_unmanaged": base.is_unmanaged_ready(ready_payload),
+        "health_ok": isinstance(health_payload, dict) and health_payload.get("status") == "ok",
+        "running_version": version_payload.get("current") if isinstance(version_payload, dict) else None,
+        "vibe_version_ok": vibe_version_exit == 0 and expected_version in vibe_version_output,
+        "vibe_launcher_intact": vibe_launcher_intact,
+        "sqlite_core_tables_changed": changed_sqlite_tables,
+        "update_state_protected_unchanged": update_state_unchanged,
+        "cu_degraded_cleanly": cu_degraded,
+        "added_avibe_files": classified["unexplained_added"],
+        "removed_avibe_files": classified["unexplained_removed"],
+        "modified_avibe_entries": classified["unexplained_modified"],
+        "diff_classification": classified,
+    }
+    if app_exists or app_support_exists:
+        raise base.AttachAssertionError("case_e_desktop_files_not_removed", summary)
+    if after.service_pid != before.service_pid or after.ui_pid != before.ui_pid:
+        raise base.AttachAssertionError("case_e_pids_changed_after_removal", summary)
+    if not service_alive or not ui_alive:
+        raise base.AttachAssertionError("case_e_service_died_after_removal", summary)
+    if not base.is_unmanaged_ready(ready_payload):
+        raise base.AttachAssertionError("case_e_ready_lost_after_removal", summary)
+    if not summary["health_ok"]:
+        raise base.AttachAssertionError("case_e_health_lost_after_removal", summary)
+    if (
+        not isinstance(version_payload, dict)
+        or version_payload.get("current") != expected_version
+        or version_payload.get("managed_by") is not None
+    ):
+        raise base.AttachAssertionError("case_e_version_mismatch_after_removal", summary)
+    if not summary["vibe_version_ok"] or not vibe_launcher_intact:
+        raise base.AttachAssertionError("case_e_cli_broken_after_removal", summary)
+    if after.config_sha256 != before.config_sha256 or unexplained_added or unexplained_removed or unexplained_modified:
+        raise base.AttachAssertionError("case_e_avibe_home_altered", summary)
+    if (
+        any(base.diff_tree(before.launch_agents, after.launch_agents))
+        or any(base.diff_tree(before.real_launch_agents, after.real_launch_agents))
+        or after.launchctl_labels != before.launchctl_labels
+    ):
+        raise base.AttachAssertionError("case_e_launch_agents_changed", summary)
+    if sqlite_invalid or changed_sqlite_tables:
+        raise base.AttachAssertionError("case_e_sqlite_core_state_changed", summary)
+    if not update_state_unchanged:
+        raise base.AttachAssertionError("case_e_update_state_protected_changed", summary)
+    if not cu_degraded:
+        raise base.AttachAssertionError("case_e_computer_use_did_not_degrade", summary)
+    return summary
+
+
+def _launch_desktop(
+    binary: Path,
+    desktop_env: dict[str, str],
+    case_root: Path,
+) -> tuple[subprocess.Popen[bytes], int, dict[int, str]]:
+    app_proc = subprocess.Popen(
+        [str(binary)],
+        env=desktop_env,
+        cwd=case_root,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    app_pgid = app_proc.pid
+    known_members = base.pgid_member_entries(app_pgid)
+    return app_proc, app_pgid, known_members
+
+
+def _wait_desktop_attach(
+    app_proc: subprocess.Popen[bytes],
+    bootstrap_log: Path,
+    *,
+    skip_lines: int = 0,
+    timeout: float = 180.0,
+) -> str:
+    def attached() -> bool:
+        if app_proc.poll() is not None:
+            raise base.AttachAssertionError("app_exited_before_attach")
+        if not bootstrap_log.is_file() or bootstrap_log.is_symlink():
+            return False
+        lines = bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        segment = "\n".join(lines[skip_lines:])
+        complete, _ = base.bootstrap_attach_complete(segment)
+        return complete
+
+    intel_smoke.wait_for(attached, timeout)
+    time.sleep(2)
+    lines = bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[skip_lines:])
+
+
+def _stop_cli_service(
+    vibe_bin: Path,
+    case_root: Path,
+    service_env: dict[str, str],
+    pids: tuple[int, ...] = (),
+) -> None:
+    res = subprocess.run(
+        [str(vibe_bin), "stop"],
+        cwd=case_root,
+        env=service_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise base.AttachAssertionError(f"script_stop_exit_{res.returncode}")
+    intel_smoke.wait_for(
+        lambda: not intel_smoke.occupied() and all(not base.pid_alive(p) for p in pids),
+        30,
+    )
+
+
+def _run_attach_and_cu_case(
+    *,
+    case_id: str,
+    cli_bundle: VerifiedReleaseBundle,
+    desktop_bundle: VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    real_launch_agents: Path,
+    pre_install_real_launch_agents: dict[str, base.FileEntry],
+    pre_install_launchctl_labels: tuple[str, ...],
+    require_desktop_control_snapshot: bool,
+    check_version_badge: bool,
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, launch_agents, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(cli_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known_members: dict[int, str] = {}
+    service_started = False
+    service_stopped = False
+    try:
+        service_started = True
+        case_d._start_cli_service(vibe_bin, case_root, service_env)
+        before = base._settled_before_snapshot(
+            avibe_home,
+            launch_agents,
+            pre_install_real_launch_agents,
+            pre_install_launchctl_labels,
+        )
+        base.run_control_probes()
+        control_after = base.take_snapshot(
+            avibe_home,
+            launch_agents,
+            real_launch_agents_dir=real_launch_agents,
+            launchctl_labels=base.current_launchctl_labels(),
+        )
+        intel_smoke.require(
+            control_after.service_pid == before.service_pid
+            and control_after.ui_pid == before.ui_pid
+            and control_after.config_sha256 == before.config_sha256
+        )
+
+        # Phase 1: Cold first-open attach + cold Computer Use handshake (+ version badge on Case A).
+        bootstrap_log = home / base.BOOTSTRAP_LOG_REL
+        app_proc, app_pgid, app_known_members = _launch_desktop(desktop_bundle.binary, desktop_env, case_root)
+        bootstrap_text = _wait_desktop_attach(app_proc, bootstrap_log, skip_lines=0)
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+
+        after = base.take_snapshot(
+            avibe_home,
+            launch_agents,
+            real_launch_agents_dir=real_launch_agents,
+            launchctl_labels=base.current_launchctl_labels(),
+        )
+        attach_summary = base.assert_attach_invariants(
+            before,
+            after,
+            intel_smoke.local_json("/ready"),
+            intel_smoke.local_json("/health"),
+            bootstrap_text,
+            control_after=control_after,
+            service_alive=base.pid_alive(before.service_pid),
+            ui_alive=base.pid_alive(before.ui_pid),
+        )
+        version_payload = intel_smoke.local_json("/api/version")
+        intel_smoke.require(
+            version_payload.get("current") == cli_bundle.package_version
+            and version_payload.get("managed_by") is None
+        )
+
+        try:
+            intel_smoke.wait_for(
+                lambda: (
+                    (app_proc.poll() is not None)
+                    or intel_smoke.local_json("/api/desktop/computer-use/status").get("supported") is True
+                ),
+                20,
+            )
+        except TimeoutError:
+            pass
+        if app_proc.poll() is not None:
+            raise base.AttachAssertionError("app_exited_during_cold_cu_handshake")
+        page_status, page_ct, page_body = local_http_get("/settings/computer-use")
+        cap_status, cap_payload = local_http_json("/api/desktop/capabilities")
+        cold_cu = assert_cold_computer_use_handshake(
+            page_status=page_status,
+            page_content_type=page_ct,
+            page_body=page_body,
+            cu_status=intel_smoke.local_json("/api/desktop/computer-use/status"),
+            capabilities_status=cap_status,
+            capabilities_payload=cap_payload,
+        )
+        cold_fd_status, cold_fd_payload = local_http_json("/api/settings/computer-use/full-desktop")
+        cold_full_desktop = summarize_full_desktop_switch(cold_fd_status, cold_fd_payload)
+
+        badge_summary: dict[str, Any] | None = None
+        if check_version_badge:
+            badge_summary = inspect_served_ui_badge_bundle(
+                version_payload=version_payload,
+                expected_version=cli_bundle.package_version,
+            )
+
+        base.quit_app_gracefully(app_proc, app_pgid, app_known_members)
+        app_proc = None
+        app_pgid = None
+        app_known_members = {}
+        time.sleep(2)
+        base.assert_post_quit_alive(
+            before,
+            base.read_pid_file(avibe_home / "runtime/vibe.pid"),
+            base.read_pid_file(avibe_home / "runtime/vibe-ui.pid"),
+            service_alive=base.pid_alive(before.service_pid),
+            ui_alive=base.pid_alive(before.ui_pid),
+            ready_payload=intel_smoke.local_json("/ready"),
+            health_payload=intel_smoke.local_json("/health"),
+        )
+
+        # Phase 2: Pre-seed computer-use.json (enabled=true, state=needs_runtime) BEFORE reopening Desktop.
+        state_path = write_preseeded_computer_use_state(home)
+        lines_before_phase2 = (
+            len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines())
+            if bootstrap_log.is_file()
+            else 0
+        )
+        app_proc, app_pgid, app_known_members = _launch_desktop(desktop_bundle.binary, desktop_env, case_root)
+        _wait_desktop_attach(app_proc, bootstrap_log, skip_lines=lines_before_phase2)
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+
+        try:
+            intel_smoke.wait_for(
+                lambda: (
+                    (app_proc.poll() is not None)
+                    or intel_smoke.local_json("/api/desktop/computer-use/status").get("status") == "needs_permission"
+                ),
+                30,
+            )
+        except TimeoutError:
+            pass
+        if app_proc.poll() is not None:
+            raise base.AttachAssertionError("app_exited_during_preseeded_cu_handshake")
+        preseeded_cu_status = intel_smoke.local_json("/api/desktop/computer-use/status")
+        persisted_state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.is_file() else {}
+        preseeded_cu = assert_preseeded_computer_use_handshake(
+            cu_status=preseeded_cu_status,
+            state_record=persisted_state,
+            expected_shell_pid=app_proc.pid,
+            require_desktop_control_snapshot=require_desktop_control_snapshot,
+        )
+        preseeded_fd_status, preseeded_fd_payload = local_http_json("/api/settings/computer-use/full-desktop")
+        preseeded_full_desktop = summarize_full_desktop_switch(preseeded_fd_status, preseeded_fd_payload)
+        if base.sha256_file(avibe_home / "config/config.json") != before.config_sha256:
+            raise base.AttachAssertionError("phase2_config_sha256_changed")
+
+        base.quit_app_gracefully(app_proc, app_pgid, app_known_members)
+        app_proc = None
+        app_pgid = None
+        app_known_members = {}
+        time.sleep(2)
+        base.assert_post_quit_alive(
+            before,
+            base.read_pid_file(avibe_home / "runtime/vibe.pid"),
+            base.read_pid_file(avibe_home / "runtime/vibe-ui.pid"),
+            service_alive=base.pid_alive(before.service_pid),
+            ui_alive=base.pid_alive(before.ui_pid),
+            ready_payload=intel_smoke.local_json("/ready"),
+            health_payload=intel_smoke.local_json("/health"),
+        )
+        _stop_cli_service(vibe_bin, case_root, service_env, (before.service_pid, before.ui_pid))
+        service_stopped = True
+
+        bootstrap_lines = case_d.format_bootstrap_lines(bootstrap_text)
+        fd_summary = preseeded_full_desktop
+        fd_note = (
+            f"full-desktop switch: reason={fd_summary['reason']} "
+            f"(en={fd_summary['ui_text_en']!r}, zh={fd_summary['ui_text_zh']!r})"
+        )
+        badge_note = ""
+        if badge_summary is not None:
+            badge_note = (
+                f"; version badge standalone (managed_by=null, pr5885_fix={badge_summary['pr5885_badge_fix_present']}, "
+                "UI click not automatable on hosted runner)"
+            )
+        verdict = (
+            f"Desktop ({desktop_bundle.tag}) fast-attached to CLI ({cli_bundle.tag}) with PIDs/home/LaunchAgents intact; "
+            f"cold CU=off/never_enabled; pre-seeded CU=needs_permission/{preseeded_cu['reason']} "
+            f"(profile={preseeded_cu['negotiated_profile']}, shell_pid matched); {fd_note}{badge_note}."
+        )
+        return {
+            "id": case_id,
+            "status": "pass",
+            "desktop_tag": desktop_bundle.tag,
+            "cli_tag": cli_bundle.tag,
+            "what_a_user_gets": verdict,
+            "details": {
+                "attach": attach_summary,
+                "bootstrap_lines": bootstrap_lines[:30],
+                "computer_use_cold": cold_cu,
+                "computer_use_preseeded": preseeded_cu,
+                "full_desktop_switch_cold": cold_full_desktop,
+                "full_desktop_switch_preseeded": preseeded_full_desktop,
+                "version_badge": badge_summary,
+            },
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known_members)
+        except BaseException as exc:
+            cleanup_error = exc
+        if service_started and not service_stopped and vibe_bin.is_file():
+            subprocess.run(
+                [str(vibe_bin), "stop"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _run_case_b(
+    *,
+    main_bundle: VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, _launch_agents, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    # Seed realistic CLI-user ~/.avibe state, then stop CLI so Desktop opens over a stopped CLI home.
+    case_d._start_cli_service(vibe_bin, case_root, service_env)
+    _stop_cli_service(vibe_bin, case_root, service_env)
+    intel_smoke.require(not intel_smoke.occupied())
+
+    runtime_id = str(main_bundle.manifest["archive_sha256"])
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known_members: dict[int, str] = {}
+    desktop_runtime_started = False
+    desktop_runtime_stopped = False
+    try:
+        app_proc, app_pgid, app_known_members = _launch_desktop(main_bundle.binary, desktop_env, case_root)
+        desktop_runtime_started = True
+
+        def desktop_ready_probe() -> bool:
+            assert app_proc is not None
+            if app_proc.poll() is not None:
+                raise base.AttachAssertionError("case_b_app_exited_before_ready")
+            ready = intel_smoke.local_json("/ready")
+            return (
+                ready.get("product") == "avibe"
+                and ready.get("ready") is True
+                and ready.get("desktop_runtime_id") == runtime_id
+                and intel_smoke.local_json("/health").get("status") == "ok"
+            )
+
+        intel_smoke.wait_for(desktop_ready_probe, 180)
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+        desktop_service_pid = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        desktop_ui_pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        desktop_service_origin = case_d.inspect_pid_origin(desktop_service_pid, home, avibe_home)
+        desktop_ui_origin = case_d.inspect_pid_origin(desktop_ui_pid, home, avibe_home)
+        desktop_ready = intel_smoke.local_json("/ready")
+        desktop_ver = intel_smoke.local_json("/api/version")
+        desktop_listeners = case_d.port_listener_pids(base.PORT)
+
+        cli_start = subprocess.run(
+            [str(vibe_bin), "start", "--no-open-browser"],
+            cwd=case_root,
+            env=service_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+        )
+        time.sleep(2)
+        after_service_pid = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        after_ui_pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        extra_cli = [
+            s
+            for s in case_d.scan_home_processes(home, avibe_home, uv_python=uv_python)
+            if s.origin == "script_install_generation"
+        ]
+        after_listeners = case_d.port_listener_pids(base.PORT)
+        details = evaluate_case_b_cli_start(
+            expected_runtime_id=runtime_id,
+            expected_version=main_bundle.package_version,
+            desktop_service_pid=desktop_service_pid,
+            desktop_ui_pid=desktop_ui_pid,
+            desktop_service_origin=desktop_service_origin,
+            desktop_ui_origin=desktop_ui_origin,
+            desktop_ready=desktop_ready,
+            desktop_version_payload=desktop_ver,
+            desktop_listeners=desktop_listeners,
+            cli_start_exit=cli_start.returncode,
+            after_service_pid=after_service_pid,
+            after_ui_pid=after_ui_pid,
+            after_service_alive=base.pid_alive(after_service_pid),
+            after_ui_alive=base.pid_alive(after_ui_pid),
+            after_ready=intel_smoke.local_json("/ready"),
+            after_listeners=after_listeners,
+            extra_cli_samples=extra_cli,
+        )
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known_members)
+        app_proc = None
+        app_pgid = None
+        app_known_members = {}
+        intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        desktop_runtime_stopped = True
+        verdict = (
+            f"With CLI stopped, Desktop started its private runtime ({main_bundle.package_version}) on ~/.avibe "
+            f"port {base.PORT}; running `vibe start` exited {cli_start.returncode} ({details['cli_start_behavior']}) "
+            "leaving ONE service (0 duplicate CLI processes)."
+        )
+        return {
+            "id": "B",
+            "status": "pass",
+            "desktop_tag": main_bundle.tag,
+            "cli_tag": main_bundle.tag,
+            "what_a_user_gets": verdict,
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known_members)
+        except BaseException as exc:
+            cleanup_error = exc
+        if desktop_runtime_started and not desktop_runtime_stopped:
+            try:
+                intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+            except Exception:
+                subprocess.run(
+                    [str(vibe_bin), "stop"],
+                    cwd=case_root,
+                    env=service_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def _run_case_e(
+    *,
+    main_bundle: VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    real_launch_agents: Path,
+    pre_install_real_launch_agents: dict[str, base.FileEntry],
+    pre_install_launchctl_labels: tuple[str, ...],
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, launch_agents, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    case_app = case_root / "Avibe.app"
+    intel_smoke.command("/usr/bin/ditto", main_bundle.app, case_app, timeout=90)
+    info = plistlib.loads((case_app / "Contents/Info.plist").read_bytes())
+    case_binary = case_app / "Contents/MacOS" / info["CFBundleExecutable"]
+
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known_members: dict[int, str] = {}
+    service_started = False
+    service_stopped = False
+    try:
+        service_started = True
+        case_d._start_cli_service(vibe_bin, case_root, service_env)
+        before = base._settled_before_snapshot(
+            avibe_home,
+            launch_agents,
+            pre_install_real_launch_agents,
+            pre_install_launchctl_labels,
+        )
+        base.run_control_probes()
+        control_after = base.take_snapshot(
+            avibe_home,
+            launch_agents,
+            real_launch_agents_dir=real_launch_agents,
+            launchctl_labels=base.current_launchctl_labels(),
+        )
+        app_proc, app_pgid, app_known_members = _launch_desktop(case_binary, desktop_env, case_root)
+        _wait_desktop_attach(app_proc, home / base.BOOTSTRAP_LOG_REL)
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+        base.quit_app_gracefully(app_proc, app_pgid, app_known_members)
+        app_proc = None
+        app_pgid = None
+        app_known_members = {}
+
+        app_support = home / APP_SUPPORT_REL
+        shutil.rmtree(case_app)
+        if app_support.exists():
+            shutil.rmtree(app_support)
+        time.sleep(2)
+
+        after = base.take_snapshot(
+            avibe_home,
+            launch_agents,
+            real_launch_agents_dir=real_launch_agents,
+            launchctl_labels=base.current_launchctl_labels(),
+        )
+        ver_cmd = subprocess.run(
+            [str(vibe_bin), "version"],
+            cwd=case_root,
+            env=service_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+        details = assert_case_e_after_desktop_removal(
+            before=before,
+            after=after,
+            control_after=control_after,
+            expected_version=main_bundle.package_version,
+            app_exists=case_app.exists(),
+            app_support_exists=app_support.exists(),
+            service_alive=base.pid_alive(before.service_pid),
+            ui_alive=base.pid_alive(before.ui_pid),
+            ready_payload=intel_smoke.local_json("/ready"),
+            health_payload=intel_smoke.local_json("/health"),
+            version_payload=intel_smoke.local_json("/api/version"),
+            cu_status=intel_smoke.local_json("/api/desktop/computer-use/status"),
+            vibe_version_exit=ver_cmd.returncode,
+            vibe_version_output=ver_cmd.stdout.decode("utf-8", errors="replace"),
+            vibe_launcher_intact=vibe_bin.is_file() and vibe_bin.resolve().is_relative_to(avibe_home.resolve()),
+        )
+        _stop_cli_service(vibe_bin, case_root, service_env, (before.service_pid, before.ui_pid))
+        service_stopped = True
+        verdict = (
+            "Deleting Avibe.app and ~/Library/Application Support/bot.avibe.desktop left the CLI install, "
+            f"running service ({main_bundle.package_version}), ~/.avibe, SQLite state, and `vibe version` intact; "
+            "Computer Use degraded cleanly to unavailable."
+        )
+        return {
+            "id": "E",
+            "status": "pass",
+            "desktop_tag": main_bundle.tag,
+            "cli_tag": main_bundle.tag,
+            "what_a_user_gets": verdict,
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known_members)
+        except BaseException as exc:
+            cleanup_error = exc
+        if service_started and not service_stopped and vibe_bin.is_file():
+            subprocess.run(
+                [str(vibe_bin), "stop"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
+def render_matrix_markdown(tag: str, peer_tag: str | None, records: list[dict[str, Any]]) -> str:
+    pair_label = f"{tag} / {peer_tag}" if peer_tag else tag
+    lines = [
+        f"## CLI-to-Desktop migration matrix ({pair_label})",
+        "",
+        "| Case | Desktop -> CLI | Status | What a user gets |",
+        "| --- | --- | --- | --- |",
+    ]
+    switch_rows: list[str] = []
+    for rec in records:
+        pair = f"{rec.get('desktop_tag') or tag} -> {rec.get('cli_tag') or tag}"
+        what = str(rec.get("what_a_user_gets", "")).replace("|", "/").replace("\n", " ")
+        lines.append(f"| {rec['id']} | {pair} | {str(rec['status']).upper()} | {what} |")
+        details = rec.get("details") or {}
+        for phase_label, key in (("cold", "full_desktop_switch_cold"), ("preseeded", "full_desktop_switch_preseeded")):
+            fd = details.get(key)
+            if isinstance(fd, dict):
+                en = str(fd.get("ui_text_en") or "none").replace("|", "/")
+                zh = str(fd.get("ui_text_zh") or "none").replace("|", "/")
+                switch_rows.append(
+                    f"| {rec['id']} ({phase_label}) | {pair} | {fd.get('http_status')} | {fd.get('reason') or 'none'} | {en} | {zh} |"
+                )
+    if switch_rows:
+        lines.extend(
+            [
+                "",
+                "### Whole-desktop switch UI copy (`GET /api/settings/computer-use/full-desktop`)",
+                "",
+                "| Case | Desktop -> CLI | HTTP | Reason | UI text (en) | UI text (zh) |",
+                "| --- | --- | ---: | --- | --- | --- |",
+                *switch_rows,
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def run_migration_matrix(
+    *,
+    evidence: base.Evidence,
+    root: Path,
+    selected_cases: tuple[str, ...],
+    main_bundle: VerifiedReleaseBundle,
+    peer_bundle: VerifiedReleaseBundle | None,
+    real_launch_agents: Path,
+    pre_install_real_launch_agents: dict[str, base.FileEntry],
+    pre_install_launchctl_labels: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    uv_cache = root / "m-uv-cache"
+    uv_python = root / "m-uv-python"
+    uv_cache.mkdir(parents=True, exist_ok=True)
+    uv_python.mkdir(parents=True, exist_ok=True)
+
+    records: list[dict[str, Any]] = []
+    any_failed = False
+
+    def execute_one(stage_name: str, case_id: str, desktop_tag: str, cli_tag: str, fn) -> None:
+        nonlocal any_failed
+        started = time.monotonic()
+        evidence.data["verdicts"][stage_name] = "fail"
+        try:
+            rec = fn()
+            evidence.data["verdicts"][stage_name] = "pass"
+        except Exception as exc:
+            any_failed = True
+            reason = exc.reason if isinstance(exc, base.AttachAssertionError) else type(exc).__name__
+            if not evidence.data.get("failure_reason"):
+                evidence.data["failure_reason"] = f"{stage_name}_{reason}"
+            rec = {
+                "id": case_id,
+                "status": "fail",
+                "desktop_tag": desktop_tag,
+                "cli_tag": cli_tag,
+                "failure_reason": reason,
+                "what_a_user_gets": f"Case {case_id} failed ({reason}).",
+                "details": exc.details if isinstance(exc, base.AttachAssertionError) else {},
+            }
+        finally:
+            evidence.data["ms"][stage_name] = round((time.monotonic() - started) * 1000)
+        records.append(rec)
+        try:
+            intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 15)
+        except TimeoutError:
+            pass
+
+    if "A" in selected_cases:
+        execute_one(
+            "case_a",
+            "A",
+            main_bundle.tag,
+            main_bundle.tag,
+            lambda: _run_attach_and_cu_case(
+                case_id="A",
+                cli_bundle=main_bundle,
+                desktop_bundle=main_bundle,
+                case_root=root / "m-a",
+                uv_cache=uv_cache,
+                uv_python=uv_python,
+                real_launch_agents=real_launch_agents,
+                pre_install_real_launch_agents=pre_install_real_launch_agents,
+                pre_install_launchctl_labels=pre_install_launchctl_labels,
+                require_desktop_control_snapshot=True,
+                check_version_badge=True,
+            ),
+        )
+    if "B" in selected_cases:
+        execute_one(
+            "case_b",
+            "B",
+            main_bundle.tag,
+            main_bundle.tag,
+            lambda: _run_case_b(
+                main_bundle=main_bundle,
+                case_root=root / "m-b",
+                uv_cache=uv_cache,
+                uv_python=uv_python,
+            ),
+        )
+    if "C" in selected_cases:
+        assert peer_bundle is not None
+        execute_one(
+            "case_c1",
+            "C1",
+            main_bundle.tag,
+            peer_bundle.tag,
+            lambda: _run_attach_and_cu_case(
+                case_id="C1",
+                cli_bundle=peer_bundle,
+                desktop_bundle=main_bundle,
+                case_root=root / "m-c1",
+                uv_cache=uv_cache,
+                uv_python=uv_python,
+                real_launch_agents=real_launch_agents,
+                pre_install_real_launch_agents=pre_install_real_launch_agents,
+                pre_install_launchctl_labels=pre_install_launchctl_labels,
+                require_desktop_control_snapshot=False,
+                check_version_badge=False,
+            ),
+        )
+        execute_one(
+            "case_c2",
+            "C2",
+            peer_bundle.tag,
+            main_bundle.tag,
+            lambda: _run_attach_and_cu_case(
+                case_id="C2",
+                cli_bundle=main_bundle,
+                desktop_bundle=peer_bundle,
+                case_root=root / "m-c2",
+                uv_cache=uv_cache,
+                uv_python=uv_python,
+                real_launch_agents=real_launch_agents,
+                pre_install_real_launch_agents=pre_install_real_launch_agents,
+                pre_install_launchctl_labels=pre_install_launchctl_labels,
+                require_desktop_control_snapshot=False,
+                check_version_badge=False,
+            ),
+        )
+    if "E" in selected_cases:
+        execute_one(
+            "case_e",
+            "E",
+            main_bundle.tag,
+            main_bundle.tag,
+            lambda: _run_case_e(
+                main_bundle=main_bundle,
+                case_root=root / "m-e",
+                uv_cache=uv_cache,
+                uv_python=uv_python,
+                real_launch_agents=real_launch_agents,
+                pre_install_real_launch_agents=pre_install_real_launch_agents,
+                pre_install_launchctl_labels=pre_install_launchctl_labels,
+            ),
+        )
+
+    evidence.data["matrix"] = {
+        "peer_tag": peer_bundle.tag if peer_bundle is not None else None,
+        "cases": records,
+    }
+    evidence.data["matrix_markdown"] = render_matrix_markdown(
+        main_bundle.tag,
+        peer_bundle.tag if peer_bundle is not None else None,
+        records,
+    )
+    if any_failed:
+        raise base.AttachAssertionError(evidence.data.get("failure_reason") or "matrix_failed")
+    return records

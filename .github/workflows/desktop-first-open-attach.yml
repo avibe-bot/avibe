@@ -24,12 +24,12 @@ on:
         required: true
         type: string
       mode:
-        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, or all)
+        description: Rehearsal mode (auto, first_open, case_d, case_d_retry, all, case_a, case_b, case_c, case_e, cases_a_e, or cases_a_e_with_d)
         required: false
         default: auto
         type: string
       upgrade_release_tag:
-        description: Target release tag for Case D upgrade variant (e.g. gh-v3.2.15rc5)
+        description: Second release tag for Case D upgrade or Case C version skew (e.g. gh-v3.2.15rc5)
         required: false
         default: ''
         type: string
@@ -55,7 +55,7 @@ jobs:
   attach:
     if: github.repository == 'avibe-bot/avibe'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

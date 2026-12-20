@@ -53,15 +53,34 @@ class ProcessSample:
     args_summary: str
 
 
+VALID_MODES = frozenset(
+    {
+        "first_open",
+        "case_d",
+        "case_d_retry",
+        "all",
+        "case_a",
+        "case_b",
+        "case_c",
+        "case_e",
+        "cases_a_e",
+        "cases_a_e_with_d",
+    }
+)
+SECOND_TAG_REQUIRED_MODES = frozenset(
+    {"case_d", "case_d_retry", "all", "case_c", "cases_a_e", "cases_a_e_with_d"}
+)
+
+
 def resolve_mode(raw_mode: str, upgrade_tag: str) -> str:
     """Resolve workflow_dispatch `mode` fail-closed against `upgrade_release_tag`."""
     value = (raw_mode or "").strip().lower()
     has_upgrade = bool((upgrade_tag or "").strip())
     if not value or value == "auto":
         return "case_d" if has_upgrade else "first_open"
-    if value not in {"first_open", "case_d", "case_d_retry", "all"}:
+    if value not in VALID_MODES:
         raise ValueError(f"Unsupported mode: {value!r}")
-    if value in {"case_d", "case_d_retry", "all"} and not has_upgrade:
+    if value in SECOND_TAG_REQUIRED_MODES and not has_upgrade:
         raise ValueError(f"mode={value} requires upgrade_release_tag")
     return value
 

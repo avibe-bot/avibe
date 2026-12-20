@@ -206,6 +206,12 @@ STAGES = (
     "service_alive_after_quit",
     "script_stop",
     "upgrade_wheel_verify",
+    "peer_dmg_verify",
+    "case_a",
+    "case_b",
+    "case_c1",
+    "case_c2",
+    "case_e",
     "case_d_restart",
     "case_d_upgrade",
     "case_d_long_gap",
@@ -1411,17 +1417,33 @@ def _load_case_d():
     return case_d
 
 
-def _extract_and_verify_app(
+def _load_matrix():
+    try:
+        from scripts import smoke_desktop_migration_matrix as matrix
+    except ImportError:  # pragma: no cover - direct invocation from scripts/
+        import smoke_desktop_migration_matrix as matrix  # type: ignore[no-redef]
+    return matrix
+
+
+def _verify_extracted_app(
     dmg: Path,
     desktop_version: str,
     attribute: str,
-    root: Path,
-    evidence: Evidence,
+    extract_root: Path,
+    evidence: Evidence | None,
 ) -> tuple[Path, Path, dict[str, Any]]:
-    mount = root / "mount"
-    mount.mkdir(exist_ok=True)
-    app = root / "Avibe.app"
-    with evidence.stage("app_install"):
+    @contextmanager
+    def _maybe_stage(name: str):
+        if evidence is not None:
+            with evidence.stage(name):
+                yield
+        else:
+            yield
+
+    mount = extract_root / "mount"
+    mount.mkdir(parents=True, exist_ok=True)
+    app = extract_root / "Avibe.app"
+    with _maybe_stage("app_install"):
         intel_smoke.command(
             "/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount, dmg
         )
@@ -1429,12 +1451,12 @@ def _extract_and_verify_app(
             intel_smoke.command("/usr/bin/ditto", mount / "Avibe.app", app, timeout=90)
         finally:
             _detach_dmg(mount)
-    with evidence.stage("app_signature"):
+    with _maybe_stage("app_signature"):
         intel_smoke.command("/usr/bin/codesign", "--verify", "--deep", "--strict", app, timeout=90)
-    with evidence.stage("app_notarization"):
+    with _maybe_stage("app_notarization"):
         intel_smoke.quarantine(app, attribute)
         intel_smoke.notarized(app, "exec")
-    with evidence.stage("quarantine"):
+    with _maybe_stage("quarantine"):
         intel_smoke.require(
             intel_smoke.command("/usr/bin/xattr", "-p", "com.apple.quarantine", app).strip() == attribute.encode()
         )
@@ -1448,6 +1470,28 @@ def _extract_and_verify_app(
     manifest = json.loads((app / "Contents/Resources/runtime/runtime-manifest.json").read_bytes())
     intel_smoke.require(HEX64_RE.fullmatch(str(manifest.get("archive_sha256", ""))) is not None)
     return app, binary, manifest
+
+
+def _extract_and_verify_app(
+    dmg: Path,
+    desktop_version: str,
+    attribute: str,
+    root: Path,
+    evidence: Evidence,
+) -> tuple[Path, Path, dict[str, Any]]:
+    return _verify_extracted_app(dmg, desktop_version, attribute, root, evidence)
+
+
+def _matrix_cases_for_mode(mode: str) -> tuple[str, ...]:
+    mapping = {
+        "case_a": ("A",),
+        "case_b": ("B",),
+        "case_c": ("C",),
+        "case_e": ("E",),
+        "cases_a_e": ("A", "B", "C", "E"),
+        "cases_a_e_with_d": ("A", "B", "C", "E"),
+    }
+    return mapping.get(mode, ())
 
 
 def run(evidence: Evidence, root: Path) -> None:
@@ -1474,9 +1518,11 @@ def run(evidence: Evidence, root: Path) -> None:
         post_gap_poll_seconds = case_d.parse_bounded_int(
             raw_post_poll, default=60, minimum=10, maximum=180, name="post_gap_poll_seconds"
         )
+        upgrade_desktop_version = ""
         upgrade_package_version = ""
-        if mode in {"case_d", "case_d_retry", "all"}:
-            _, upgrade_package_version = validate_release_tag(upgrade_tag, event)
+        needs_second_tag = mode in case_d.SECOND_TAG_REQUIRED_MODES
+        if needs_second_tag:
+            upgrade_desktop_version, upgrade_package_version = validate_release_tag(upgrade_tag, event)
             intel_smoke.require(upgrade_tag != tag)
         evidence.data["tag"] = tag
         evidence.data["mode"] = mode
@@ -1498,7 +1544,7 @@ def run(evidence: Evidence, root: Path) -> None:
     with evidence.stage("wheel_verify"):
         wheel = verified_wheel(tag, package_version, downloads)
     upgrade_wheel: Path | None = None
-    if mode in {"case_d", "case_d_retry", "all"}:
+    if needs_second_tag:
         with evidence.stage("upgrade_wheel_verify"):
             upgrade_wheel = verified_wheel(upgrade_tag, upgrade_package_version, downloads)
     with evidence.stage("signed_checksums"):
@@ -1515,6 +1561,21 @@ def run(evidence: Evidence, root: Path) -> None:
         intel_smoke.notarized(dmg, "open")
 
     app, binary, manifest = _extract_and_verify_app(dmg, desktop_version, attribute, root, evidence)
+
+    peer_app_tuple: tuple[Path, Path, dict[str, Any]] | None = None
+    selected_matrix_cases = _matrix_cases_for_mode(mode)
+    if "C" in selected_matrix_cases:
+        peer_dl = root / "dl-peer"
+        peer_dl.mkdir()
+        peer_extract = root / "peer-app"
+        peer_extract.mkdir()
+        with evidence.stage("peer_dmg_verify"):
+            peer_digest = signed_digest_for_tag(upgrade_tag, ARM, peer_dl)
+            peer_dmg = intel_smoke.verified_dmg(upgrade_tag, ARM, peer_digest, peer_dl)
+            intel_smoke.quarantine(peer_dmg, attribute)
+            intel_smoke.command("/usr/bin/codesign", "--verify", "--strict", peer_dmg)
+            intel_smoke.notarized(peer_dmg, "open")
+            peer_app_tuple = _verify_extracted_app(peer_dmg, upgrade_desktop_version, attribute, peer_extract, None)
 
     if mode in {"first_open", "all"}:
         home, avibe_home, bin_dir, launch_agents, service_env, desktop_env = _isolated_envs(root)
@@ -1751,7 +1812,52 @@ def run(evidence: Evidence, root: Path) -> None:
                     evidence.data["failure_reason"] = cleanup_error.reason
                 raise cleanup_error
 
-    if mode in {"case_d", "case_d_retry", "all"}:
+    deferred_matrix_error: BaseException | None = None
+    if selected_matrix_cases:
+        matrix = _load_matrix()
+        main_bundle = matrix.VerifiedReleaseBundle(
+            tag=tag,
+            desktop_version=desktop_version,
+            package_version=package_version,
+            wheel=wheel,
+            app=app,
+            binary=binary,
+            manifest=manifest,
+        )
+        peer_bundle = None
+        if peer_app_tuple is not None:
+            assert upgrade_wheel is not None
+            peer_bundle = matrix.VerifiedReleaseBundle(
+                tag=upgrade_tag,
+                desktop_version=upgrade_desktop_version,
+                package_version=upgrade_package_version,
+                wheel=upgrade_wheel,
+                app=peer_app_tuple[0],
+                binary=peer_app_tuple[1],
+                manifest=peer_app_tuple[2],
+            )
+        try:
+            matrix.run_migration_matrix(
+                evidence=evidence,
+                root=root,
+                selected_cases=selected_matrix_cases,
+                main_bundle=main_bundle,
+                peer_bundle=peer_bundle,
+                real_launch_agents=real_launch_agents,
+                pre_install_real_launch_agents=pre_install_real_launch_agents,
+                pre_install_launchctl_labels=pre_install_launchctl_labels,
+            )
+        except Exception as exc:
+            if mode == "cases_a_e_with_d":
+                deferred_matrix_error = exc
+            else:
+                raise
+        if any(diff_tree(pre_install_real_launch_agents, snapshot_tree(real_launch_agents))):
+            raise AttachAssertionError("launch_agents_changed")
+        if current_launchctl_labels() != pre_install_launchctl_labels:
+            raise AttachAssertionError("launchctl_labels_changed")
+
+    if mode in {"case_d", "case_d_retry", "all", "cases_a_e_with_d"}:
         assert upgrade_wheel is not None
         case_d.run_case_d(
             evidence=evidence,
@@ -1775,6 +1881,9 @@ def run(evidence: Evidence, root: Path) -> None:
         if current_launchctl_labels() != pre_install_launchctl_labels:
             raise AttachAssertionError("launchctl_labels_changed")
 
+    if deferred_matrix_error is not None:
+        raise deferred_matrix_error
+
 
 def main() -> int:
     if os.environ.get("GITHUB_ACTIONS") != "true" or "RUNNER_TEMP" not in os.environ:
@@ -1792,12 +1901,15 @@ def main() -> int:
         exit_code = 1
     finally:
         case_d_md = evidence.data.pop("case_d_markdown", None)
+        matrix_md = evidence.data.pop("matrix_markdown", None)
         text = json.dumps(evidence.data, indent=2) + "\n"
         (temp / RESULT_FILENAME).write_text(text, encoding="utf-8")
         summaries: list[str] = []
         diff_summary = evidence.data.get("diff_summary")
         if isinstance(diff_summary, dict) and "diff_classification" in diff_summary:
             summaries.append(render_diff_summary_markdown(evidence.data))
+        if isinstance(matrix_md, str) and matrix_md:
+            summaries.append(matrix_md)
         if isinstance(case_d_md, str) and case_d_md:
             summaries.append(case_d_md)
         if exit_code != 0:
