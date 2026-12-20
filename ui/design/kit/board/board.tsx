@@ -34,6 +34,8 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
   // repeated here.
   const finds = session.finds && <span className="shrink-0 text-scope-meta font-semibold text-foreground">{t(lang, 'live.card.finds')}</span>;
   if (dense) {
+    // A Session that has written no self-description is its title alone.
+    const second = session.phase === 'wait' && session.waits ? t(lang, 'live.card.waitFor', { what: session.waits }) : session.line;
     return (
       <div
         className={clsx(
@@ -46,7 +48,7 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
           <span className={clsx('min-w-0 flex-1 truncate text-scope-row', session.hold ? 'font-semibold' : 'font-medium', session.phase === 'done' ? 'text-foreground/70' : 'text-foreground')}>{session.title}</span>
           {finds}
         </div>
-        <span className="truncate pl-4 text-scope-meta text-muted">{session.phase === 'wait' && session.waits ? t(lang, 'live.card.waitFor', { what: session.waits }) : session.line}</span>
+        {second && <span className="truncate pl-4 text-scope-meta text-muted">{second}</span>}
       </div>
     );
   }
@@ -60,7 +62,7 @@ export function SessionCard({ session, lang = 'zh', dense = false, selected = fa
           {session.age}
         </span>
       </div>
-      <p className="line-clamp-2 text-pretty text-scope-row leading-snug text-muted">{session.line}</p>
+      {session.line && <p className="line-clamp-2 text-pretty text-scope-row leading-snug text-muted">{session.line}</p>}
       {session.phase === 'stuck' && session.waits && <p className="text-pretty text-scope-row font-semibold leading-snug text-foreground">{t(lang, 'live.card.stuckOn', { what: session.waits })}</p>}
       {session.parent && (
         <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
@@ -98,14 +100,14 @@ function ColumnHead({ phase, n, lang, counts }: { phase: Phase; n: number; lang:
 }
 
 /** A Bot's lane head: the Bot (its own conversation), its one line, and how many of its asks still want a
- *  reply from the reader (the way to its list). */
+ *  reply from the reader (the way to its list). The last lane, 其他会话, is named instead of faced. */
 export function LaneHead({ lane, lang, compact = false, asks = true }: { lane: Lane; lang: Lang; compact?: boolean; asks?: boolean }) {
-  const bot = bots[lane.bot];
+  const bot = lane.bot ? bots[lane.bot] : null;
   return (
     <div className={clsx('flex min-w-0 items-center', compact ? 'gap-2' : 'gap-2.75')}>
-      <BotFace avatar={bot.avatar} name={lane.name} size={compact ? 24 : 28} />
-      <b className={clsx('shrink-0 tracking-tight text-foreground', compact ? 'text-scope-row font-semibold' : 'text-base font-bold')}>{lane.name}</b>
-      {!compact && <span className="min-w-0 truncate text-scope-row text-muted">{lane.line}</span>}
+      {bot ? <BotFace avatar={bot.avatar} name={lane.name} size={compact ? 24 : 28} /> : !compact && <span aria-hidden className="size-7 shrink-0" />}
+      <b className={clsx('shrink-0 tracking-tight', bot ? 'text-foreground' : 'text-muted', compact ? 'text-scope-row font-semibold' : bot ? 'text-base font-bold' : 'text-scope-lead font-semibold')}>{lane.name}</b>
+      {!compact && lane.line && <span className="min-w-0 truncate text-scope-row text-muted">{lane.line}</span>}
       {asks && <Asks n={lane.asks} lang={lang} className="ml-auto" />}
     </div>
   );
@@ -124,7 +126,7 @@ export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true, cou
         ))}
       </div>
       {lanes.map((lane) => (
-        <section key={lane.bot} className={clsx(GLASS, 'flex flex-col gap-3 rounded-3xl px-4.5 pb-4 pt-3.25 shadow-live-lane')}>
+        <section key={lane.bot ?? 'others'} className={clsx(GLASS, 'flex flex-col gap-3 rounded-3xl px-4.5 pb-4 pt-3.25 shadow-live-lane')}>
           <LaneHead lane={lane} lang={lang} asks={asks} />
           <div className={GRID}>
             {PHASES.map((phase) => {
@@ -161,7 +163,7 @@ function PageTitle({ lanes, lang, phone = false }: { lanes: Lane[]; lang: Lang; 
   return (
     <header className={clsx('flex items-baseline gap-2.5', phone && 'px-5.5 pb-3 pt-4')}>
       <h1 className="text-3xl font-bold tracking-tight text-foreground">{t(lang, 'live.title')}</h1>
-      <span className="text-scope-lead text-muted">{t(lang, 'live.count', { bots: lanes.length, sessions: total(lanes) })}</span>
+      <span className="text-scope-lead text-muted">{t(lang, 'live.count', { bots: lanes.filter((lane) => lane.bot !== null).length, sessions: total(lanes) })}</span>
     </header>
   );
 }
@@ -193,7 +195,7 @@ export function Strip({ lanes, lang, picked, counts = true, className }: { lanes
             <span className={clsx('overflow-hidden whitespace-nowrap text-scope-meta', on ? 'font-semibold text-foreground' : 'text-muted')}>{t(lang, `live.phase.${phase}`)}</span>
             <span className="flex flex-col gap-1">
               {lanes.map((lane) => (
-                <span key={lane.bot} className="flex min-h-1.5 flex-wrap gap-0.75">
+                <span key={lane.bot ?? 'others'} className="flex min-h-1.5 flex-wrap gap-0.75">
                   {lane.sessions
                     .filter((s) => s.phase === phase)
                     .map((s) => (
@@ -239,7 +241,7 @@ export function BoardPhone({
       <div key={phase} className="flex min-w-0 shrink-0 basis-live-column flex-col gap-4">
         {groups.length === 0 && front && <p className="px-1 py-4.5 text-scope-row text-muted">{t(lang, 'live.empty')}</p>}
         {groups.map(({ lane, sessions }) => (
-          <section key={lane.bot} className="flex flex-col gap-2">
+          <section key={lane.bot ?? 'others'} className="flex flex-col gap-2">
             <div className="px-0.5 pb-0.5">
               <LaneHead lane={lane} lang={lang} compact asks={asks} />
             </div>

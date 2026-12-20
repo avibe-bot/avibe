@@ -12,8 +12,9 @@ export interface Sess {
   id: string;
   title: string;
   phase: Phase;
-  /** One line: what it is doing (or, when done, what came of it). */
-  line: string;
+  /** One line: what it is doing (or, when done, what came of it). A Session that has written no
+   *  self-description has none: its card is its title alone. */
+  line?: string;
   /** Whom or what it waits for. */
   waits?: string;
   /** How old its self-description is. */
@@ -27,10 +28,11 @@ export interface Sess {
 }
 
 export interface Lane {
-  bot: BotKey;
+  /** Null for the last lane, 其他会话: the Sessions in no Bot's lane (the reader's own, started in a project). */
+  bot: BotKey | null;
   name: string;
   /** The Bot's own conversation: what it is doing, in one line. */
-  line: string;
+  line?: string;
   /** How many asks of this Bot and of the Sessions it dispatched still want a reply from the reader. */
   asks: number;
   sessions: Sess[];
@@ -41,7 +43,7 @@ interface Row {
   id: string;
   phase: Phase;
   title: T;
-  line: T;
+  line?: T;
   age: T;
   waits?: T;
   parent?: T;
@@ -103,7 +105,7 @@ const cso: Row[] = [
 const pick = (lang: Lang) => (text: T) => text[lang === 'en' ? 1 : 0];
 const build = (rows: Row[], lang: Lang): Sess[] => {
   const t = pick(lang);
-  return rows.map((row) => ({ id: row.id, phase: row.phase, title: t(row.title), line: t(row.line), age: t(row.age), waits: row.waits && t(row.waits), parent: row.parent && t(row.parent) }));
+  return rows.map((row) => ({ id: row.id, phase: row.phase, title: t(row.title), line: row.line && t(row.line), age: t(row.age), waits: row.waits && t(row.waits), parent: row.parent && t(row.parent) }));
 };
 
 /** The board's columns: the states of work. */
@@ -122,8 +124,9 @@ const marked = (all: Lane[], asks: Ask[]): Lane[] => {
     sessions: lane.sessions
       .map((session) => {
         const own = mine.filter((ask) => ask.session === session.id);
-        const ask = own.find((a) => a.when === 'blocked') ?? own[0];
-        return { ...session, finds: ask?.subject, hold: ask?.when === 'blocked' };
+        // A request to the Vault waits for the reader, but its Session need not have stopped for it.
+        const stopped = own.find((a) => a.when === 'blocked' && !a.vault);
+        return { ...session, finds: (stopped ?? own[0])?.subject, hold: !!stopped };
       })
       .sort(byAsk),
   }));
@@ -136,6 +139,19 @@ const day = (lang: Lang): Lane[] => [
 
 /** The busy day. `asks` is what is listed for the reader (the day's own unless a frame shows a later moment). */
 export const lanes = (lang: Lang = 'zh', asks: Ask[] = busyAsks(lang)): Lane[] => marked(day(lang), asks);
+
+// Sessions in no Bot's lane. They have a state like any other, from what the system knows of them, but
+// usually no self-description: their cards are their titles.
+const others: Row[] = [
+  { id: 'renew', phase: 'go', title: ['给域名续费', 'Renew the domain'], age: ['8 分钟前', '8 min ago'] },
+  { id: 'cdn', phase: 'wait', title: ['刷新线上 CDN 缓存', 'Purge the CDN cache'], age: ['9 分钟前', '9 min ago'] },
+  { id: 'paper', phase: 'done', title: ['读论文：检索增强', 'Reading: retrieval augmentation'], age: H3 },
+  { id: 'invoices', phase: 'done', title: ['整理十二月发票', 'Sort the December invoices'], age: H3 },
+];
+
+/** The busy day with the last lane as well: the Sessions in no Bot's lane. */
+export const withOthers = (lang: Lang = 'zh', asks: Ask[] = busyAsks(lang)): Lane[] =>
+  marked([...day(lang), { bot: null, name: pick(lang)(['其他会话', 'Other Sessions']), asks: 0, sessions: build(others, lang) }], asks);
 
 const working = (s: Sess): Sess => ({ ...s, phase: 'go', waits: undefined });
 const at = (lang: Lang, back: string[]) => day(lang).map((lane) => ({ ...lane, sessions: lane.sessions.map((s) => (back.includes(s.id) ? working(s) : s)) }));

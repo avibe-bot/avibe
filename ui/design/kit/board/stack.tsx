@@ -4,28 +4,38 @@
 // replied to and the author has not closed (你回过).
 // A row: the subject, who raised it and when, the buttons the message itself carries, and a way to clear it.
 // It opens the message. Only the author and the reader close a row, so a replied one stays, with the fact
-// 「你 … 回过」. After a row is cleared the list's foot says so and offers 撤销.
+// 「你 … 回过」. After a row is cleared the list's foot says so and offers 撤销. The foot is where the list says
+// what just happened: a tap, a clear or an undo that did not go through is one line there too.
+// On a desktop the buttons sit beside the words; more than two, or long labels, go under them as on a phone.
 // It opens from 「还有 N 件」 on a Bot's strip in the summary, from 「N 件找你」 on its lane head on the board,
 // and from the small entry above a conversation's composer: a popover on a desktop, a bottom sheet on a
 // phone. Both shells are the shipped ones (the popover's surface, the menu sheet over the dialog scrim), so
-// neither blurs anything of its own. On the page of one matter the same list sits in the page. Props only.
-import { ArrowUpRight, ChevronDown, ChevronUp, X } from 'lucide-react';
+// neither blurs anything of its own. On the page of one matter the same list sits in the page.
+// A request to the Vault that waits for the reader is a row here too, in 停着等: its subject is the request,
+// its time is when it expires, its one button opens the shipped approval dialog (a fingerprint when approving
+// takes the Passkey), and it has no ×: only approving, denying or expiry end it. Props only.
+import { ArrowUpRight, ChevronDown, ChevronUp, Fingerprint, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { Button } from '@/components/ui/button';
 import { BotFace } from '@/components/workbench/bots/BotFace';
 
-import { type Ask, type Tier, tierOf, TIERS } from './asks';
+import { type Ask, stacked, type Tier, tierOf, TIERS } from './asks';
 import { type BotKey, bots } from './cases';
 import { type CopyKey, type Lang, t } from './copy';
 import { WarmDot, WhenMark } from './marks';
+import { Subject } from './subject';
 
 const NAME: Record<Tier, CopyKey> = { blocked: 'live.when.blocked', today: 'live.when.today', whenever: 'live.when.whenever', read: 'live.tier.read', answered: 'live.tier.answered' };
 /** The two groups that press carry their mark and ink; the rest step back. */
 const PRESSING: Tier[] = ['blocked', 'today'];
 
 function Row({ ask, tier, who, lang, phone }: { ask: Ask; tier: Tier; who: string; lang: Lang; phone: boolean }) {
-  const subject = <span className={clsx('line-clamp-2 leading-snug', phone ? 'text-scope-heading' : 'text-scope-lead', tier === 'answered' ? 'font-medium text-muted' : tier === 'read' ? 'font-medium text-foreground' : 'font-semibold text-foreground')}>{ask.subject}</span>;
+  const subject = (
+    <span className={clsx('line-clamp-2 leading-snug', phone ? 'text-scope-heading' : 'text-scope-lead', tier === 'answered' ? 'font-medium text-muted' : tier === 'read' ? 'font-medium text-foreground' : 'font-semibold text-foreground')}>
+      <Subject ask={ask} lang={lang} />
+    </span>
+  );
   const fact = ask.answered && (ask.answered.text ? t(lang, 'live.asks.youRepliedWith', { at: ask.answered.at, text: ask.answered.text }) : t(lang, 'live.asks.youReplied', { at: ask.answered.at }));
   const meta = (
     <span className={clsx('flex flex-wrap items-center gap-x-1.5 text-muted', phone ? 'text-scope-sentence' : 'text-scope-body')}>
@@ -33,27 +43,42 @@ function Row({ ask, tier, who, lang, phone }: { ask: Ask; tier: Tier; who: strin
       {fact && who && <span aria-hidden>·</span>}
       {who && <span>{who}</span>}
       {!fact && who && <span aria-hidden>·</span>}
-      {!fact && <span>{ask.age}</span>}
+      {!fact && <span>{ask.vault ? t(lang, 'live.asks.expires', { left: ask.vault.left }) : ask.age}</span>}
     </span>
   );
-  const buttons = ask.buttons && !ask.answered && (
-    <span className={clsx('flex shrink-0 gap-1.5', phone && 'flex-wrap')}>
-      {ask.buttons.map((label) => (
-        <Button key={label} type="button" size="sm" variant="secondary">
-          {label}
-        </Button>
-      ))}
+  // The buttons go under the words on a phone, and on a desktop when they would not fit beside them.
+  const under = phone || (!ask.vault && stacked(ask.buttons));
+  const buttons = ask.vault ? (
+    <span className="flex shrink-0">
+      <Button type="button" size="sm" variant="secondary">
+        {ask.vault.passkey && <Fingerprint />}
+        {t(lang, ask.vault.type === 'provision' ? 'live.vault.provide' : 'live.vault.review')}
+      </Button>
     </span>
+  ) : (
+    ask.buttons &&
+    !ask.answered && (
+      <span className={clsx('flex gap-1.5', under ? 'min-w-0 flex-wrap' : 'shrink-0')}>
+        {ask.buttons.map((label) => (
+          <Button key={label} type="button" size="sm" variant="secondary">
+            {label}
+          </Button>
+        ))}
+      </span>
+    )
   );
-  const clear = (
+  // A request to the Vault cannot be cleared; its place stays empty, so the buttons of a list line up.
+  const clear = ask.vault ? (
+    <span aria-hidden className="size-7.5 shrink-0" />
+  ) : (
     <span role="img" aria-label={t(lang, 'live.asks.clear')} className="grid size-7.5 shrink-0 place-items-center rounded-full text-muted/70">
       <X className="size-4" />
     </span>
   );
-  if (phone) {
+  if (under) {
     return (
-      <div className="flex flex-col gap-2 pb-3 pl-5 pr-2.5 pt-2.5">
-        <div className="flex items-start gap-1">
+      <div className={clsx('flex flex-col gap-2', phone ? 'pb-3 pl-5 pr-2.5 pt-2.5' : 'py-2.5 pr-2.5')}>
+        <div className={clsx('flex items-start', phone ? 'gap-1' : 'gap-2')}>
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
             {subject}
             {meta}
@@ -81,6 +106,7 @@ export function AsksList({
   of,
   names = {},
   cleared,
+  failed,
   toBoard = false,
   lang = 'zh',
   phone = false,
@@ -94,6 +120,8 @@ export function AsksList({
   names?: Partial<Record<BotKey, string>>;
   /** The subject of a row the reader has just cleared: the foot offers to put it back. */
   cleared?: string;
+  /** The reader's last tap, clear or undo did not go through: the foot says which, above the undo line. */
+  failed?: 'answer' | 'dismiss' | 'undo';
   /** In a conversation and on the page of one matter, the list links to the board. */
   toBoard?: boolean;
   lang?: Lang;
@@ -103,7 +131,7 @@ export function AsksList({
   className?: string;
 }) {
   const groups = TIERS.map((tier) => ({ tier, rows: asks.filter((ask) => tierOf(ask) === tier) })).filter((group) => group.rows.length > 0);
-  const who = (ask: Ask) => [of ? null : (names[ask.bot] ?? null), ask.by ?? null].filter(Boolean).join(' › ');
+  const who = (ask: Ask) => [of || ask.bot === null ? null : (names[ask.bot] ?? null), ask.by ?? null].filter(Boolean).join(' › ');
   return (
     <div className={clsx('flex min-h-0 flex-col', className)}>
       <header className={clsx('flex shrink-0 items-center gap-2.5 pb-3 pt-4', phone ? 'px-5' : 'px-5.5')}>
@@ -133,6 +161,11 @@ export function AsksList({
           </section>
         ))}
       </div>
+      {failed && (
+        <div role="alert" className={clsx('shrink-0 border-t border-border py-2.5 text-scope-row text-destructive-ink', phone ? 'px-5' : 'px-5.5')}>
+          {t(lang, `live.asks.failed.${failed}`)}
+        </div>
+      )}
       {cleared && (
         <div className={clsx('flex shrink-0 items-center gap-3 border-t border-border py-3 text-scope-row text-muted', phone ? 'px-5' : 'px-5.5')}>
           <span className="min-w-0 truncate">{t(lang, 'live.asks.cleared', { subject: cleared })}</span>

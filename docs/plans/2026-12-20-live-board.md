@@ -47,7 +47,7 @@ English, and it looks right standing still. Motion is extra.
 | Thing | What it is |
 | --- | --- |
 | Column | A state of work: 卡住 · 推进中 · 等待中 · 今天完成 (`stuck`, `go`, `wait`, `done`) |
-| Lane | A Bot |
+| Lane | A Bot. One more lane, last and without a face, holds the Sessions in no Bot's lane: 其他会话 (proposed; section 4.9) |
 | Card | A Session of that Bot (one it runs or one it dispatched) |
 | Dot | The same Session, where there is no room for a card |
 | Ask | A message with an envelope written by its author: a subject that stands alone, whether a reply is wanted or it is only worth a look (`expects`: `reply`, `read`), and how pressing it is (`when`: `blocked`, the author's work has stopped for it; `today`; `whenever`) |
@@ -71,6 +71,9 @@ English, and it looks right standing still. Motion is extra.
 - **Order.** Asks are grouped by how pressing they are, then the ones only worth
   a look, then the replied ones (section 4.5). Inside a group the newest is
   first.
+- **A request to the Vault is an ask too** (proposed; section 4.9). It is not a
+  message, but a pending request waits for the reader as surely as anything
+  does, so it is a row and a line like the others and counts in N.
 - **Only Bots have faces.** A Session has no avatar anywhere: its identity is
   its title.
 - The two quiet columns (等待中, 今天完成) use two-line cards and show at most
@@ -213,6 +216,9 @@ The board shows work, not asks.
   on, then 「X 派出」 when another Session dispatched it.
 - `SessionCard` dense (等待中, 今天完成): title, then 「等 X」 or what came of it,
   one line each.
+- A Session that has written no self-description is its title alone, on either
+  card: the state is known to the system, the sentence is the Session's to
+  write.
 - **A Session with an open ask** carries a small 「找你」 at the right of its
   title, on either card. The ask's subject is not repeated on the card; the card
   opens its panel, which holds the ask (section 4.4).
@@ -293,8 +299,10 @@ the page of one matter it sits in the page (section 4.8).
   Bot's), then the age.
 - The buttons the message itself carries, as the shipped small secondary button
   (36 px high, 13 px, medium), so the subject stays the only semibold thing in a
-  row. A desktop puts them to the right of the words; a phone under them, and
-  they wrap.
+  row. A phone puts them under the words, and they wrap. A desktop puts them to
+  the right of the words, unless there are more than two or their labels are
+  long (one over 14 characters, or over 22 together): then they go under the
+  words there too, and × stays at the row's top right.
 - × at the right end: 清掉.
 - The row opens the message in its conversation.
 
@@ -307,6 +315,17 @@ second before it moves.
 **Clearing.** × takes the row out. A line at the list's foot, below the rows and
 not scrolling with them, says 「清掉了「{subject}」」 with 撤销 at its right end. It
 names the last cleared row only.
+
+**When it did not go through.** A tap on a button, a clear or an undo that
+fails is one line at the foot, above the undo line, in `destructive-ink`:
+「没发出去，再点一次」, 「没清掉，再点一次」 or 「没撤销，再点一次」. The row is back as
+it was. The line goes with the next action that succeeds. The foot is where the
+list says what just happened.
+
+**No field for a typed reply.** A row without buttons opens its message, and the
+reader answers there with the context in front of them. Whether a reply typed in
+a conversation opened from a row is bound to that message is not designed
+(section 12).
 
 **Times** come from the product's relative-time helper (「3 小时前」, 「1 天前」).
 
@@ -401,6 +420,57 @@ Open: how a Session and an ask come to belong to a matter (the Bot names them,
 or they are tagged when dispatched) is not decided. The page only needs the two
 lists.
 
+### 4.9 A request to the Vault as an ask (proposed): `Subject` (`kit/board/subject.tsx`)
+
+An Agent asked to use a secret, to sign with one, to delete one or to be given
+one, and the request waits for the reader's approval until it expires. The
+shipped Inbox lists these in a block of their own; with 现场 they are part of
+找你, so there is one place for what waits on the reader.
+
+- **Where.** In the list, a row in 停着等: the request itself is what cannot go
+  on. It is usually the newest there, so it leads. On the summary it is a line
+  with the warm dot like any other in that group, and it counts in 「还有 N 件」
+  and 「N 件找你」.
+- **Subject.** Written by the interface from the request: the shipped word for
+  its type (使用密钥, 签名, 删除请求, 填写密钥), a dot, and the secret's name in
+  the monospaced type a name has everywhere. A signing request whose summary
+  withholds the name keeps the shipped line 「签名请求 · 点审阅查看详情」.
+- **Under it**: the Session that asked, then when the request expires
+  (「28 分钟后过期」, 「6 天后过期」) in place of its age. An approval usually has
+  minutes and a secret to be given has days, so the row reads the request's own
+  expiry and assumes neither. A request with no expiry shows its age.
+- **One button**: 审阅, or 填写 when a secret is to be given, with a fingerprint
+  when approving takes the Passkey. It opens the shipped approval dialog;
+  nothing of that dialog is redrawn.
+- **No ×.** Only approving, denying or expiry end a request, so there is nothing
+  to clear and no 你回过 stage: the row leaves when the request is decided. The
+  place of × stays empty, so the buttons of a list line up.
+- **Its Session is not drawn as stopped.** An Agent may go on with other work
+  while its request waits. The Session's card says 「找你」 and keeps its own
+  mark; the warm dot is for a Session that says itself that it has stopped.
+- **A request in no Bot's lane** (from a Session of no Bot, or from the command
+  line) has no Bot to sit under, and neither has a message with an envelope
+  from such a Session. So 现场 gets one more lane, the last: 「其他会话」, the
+  Sessions the reader started themselves. It is named instead of faced and has
+  no sentence. On the summary it is a strip with its dots, its lines and its
+  tail; on the board a lane with its cards and 「N 件找你」; its list is titled
+  「找你」. These Sessions have a state like any other (the system knows it), so
+  no work and no ask is out of reach. They have usually written no
+  self-description, so a card there is its title alone (section 4.2). The lane
+  is absent when no such Session is active today and none has an ask. The count
+  beside the page title counts Bots only.
+
+The data comes from two reads that the interface joins: the list of open
+envelopes, and the pending Vault requests it reads today (which name the
+requesting Session; the lane is found the same way as for an envelope).
+
+Decided by Product (2026-12-20): the subject uses the shipped type words; the
+strip and the lane head for asks in no Bot's lane, under the name 「其他会话」
+until the owner has seen it; and pending device requests (an alarm or a
+reminder waiting to be confirmed on a device) stay in the shipped block under
+the summary, which shows only them once Vault requests are part of 找你:
+waiting on a device is not proof of waiting on the reader.
+
 ## 5. Copy
 
 Chinese is the copy. English is a working translation whose only job so far is
@@ -435,7 +505,12 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.clear` | 清掉 | Clear |
 | `live.asks.cleared` | 清掉了「{subject}」 | Cleared “{subject}” |
 | `live.asks.undo` | 撤销 | Undo |
+| `live.asks.failed.answer` | 没发出去，再点一次 | Not sent. Try again. |
+| `live.asks.failed.dismiss` | 没清掉，再点一次 | Not cleared. Try again. |
+| `live.asks.failed.undo` | 没撤销，再点一次 | Not undone. Try again. |
 | `live.asks.toBoard` | 现场 | Board |
+| `live.asks.others` | 其他会话 | Other Sessions |
+| `live.asks.expires` | {left}后过期 | expires in {left} |
 | `live.expand` | 展开 | Open |
 | `live.collapse` | 收起 | Close |
 | `live.more` | 还有 {n} | {n} more |
@@ -450,6 +525,12 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.panel.toChat` | 去它的对话 | Open its chat |
 | `live.panel.close` | 关闭 | Close |
 | `live.matter.wrote` | {age}写的 | wrote this {age} |
+
+A request to the Vault (section 4.9) uses the shipped words:
+`vaults.requests.access`, `.sign`, `.delete` and `.provision` for its type,
+`.detailsOnReview` for a summary without a name, `.review` and `.provideAction`
+for its button. The kit carries them as `live.vault.*` only because a kit
+cannot read the product's catalogue.
 
 Gone with the one concept: `live.phase.you` (等你), `live.card.asksYou` (问你),
 `live.panel.asksYou` (它问你).
@@ -669,16 +750,17 @@ Everything else uses the existing scales.
 
 ## 11. Frames
 
-51 frames in seven files. `approved` is what the owner himself was shown in its
+67 frames in eight files. `approved` is what the owner himself was shown in its
 present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
-| `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `desktop-en`, `phone-en` |
-| `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en` |
-| `board/board` | | `desktop`, `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
+| `board/glance` | `phone`, `phone-quiet`, `desktop`, `desktop-normal`, `desktop-quiet` (2026-12-20) | `phone-normal`, `desktop-en`, `phone-en` |
+| `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en`, `desktop-many`, `desktop-many-en`, `phone-failed` |
+| `board/board` | `desktop` (2026-12-20) | `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
+| `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `board-desktop`, `board-phone`, `list-desktop-en`, `list-phone-en` |
 | `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
@@ -691,14 +773,18 @@ present form.
   on a day with nothing for him, `board/glance/phone-quiet`, he approved the
   same day in the form before; it draws the same in this one and stays
   `approved`.
+- The same evening he approved the summary on a desktop on all three days and
+  the board in four columns on a desktop, on these frames: `board/glance/desktop`,
+  `desktop-normal`, `desktop-quiet` and `board/board/desktop`.
 - Everything else is drawn to the same rules and waits for his look: the
-  summary on a desktop and on a normal day, the list on a desktop and
-  after a tap and a clear, the board in four columns, the entry above the
-  composer, the page of one matter, and all English frames. The board's frames
-  were `approved` with five columns; in four they are `proposed` until he has
-  seen them.
+  summary on a phone on a normal day, the list on a desktop and after a tap and
+  a clear, the board's open card and its phones, the entry above the composer,
+  the page of one matter (which also waits for what a matter is), and all
+  English frames.
 - `board/decision` and `board/forms` are `proposed` because the card has no way
   in (section 4.7). They are not part of the flow and are not to be built.
+- `board/vault` is a proposal he has not seen (section 4.9). Its `open-*` frames
+  show the shipped approval dialog over the list.
 
 Some frames are drawn taller than a screen, because a frame cannot scroll:
 `board/list/desktop*` (so the whole list shows under the summary),
@@ -727,6 +813,8 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
   a cleared row leaving. And a list long enough to scroll inside its popover.
 - A Session that wrote an ask marked as stopping it and is not in 等待中
   (section 4.2).
+- A typed reply bound to an ask: what the composer shows when a conversation is
+  opened from a row, so that the reader sees which message their words answer.
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.

@@ -59,8 +59,10 @@ export const phoneInbox = (node: ReactNode, over?: ReactNode) => {
 const base = { themes: ['light'] as ('light' | 'dark')[], route: '/inbox', fixtures };
 /** A phone frame the owner has approved, on the prototype or on stills (which, and when: the plan's section 11). */
 export const P = { ...base, width: 390, height: 844, status: 'approved' as const };
+/** A desktop frame he has approved, on stills. */
+export const D = { ...base, width: 1440, height: 900, status: 'approved' as const };
 /** A desktop and a phone frame he has not approved in this form. */
-export const DRAFT = { ...base, width: 1440, height: 900, status: 'proposed' as const };
+export const DRAFT = { ...D, status: 'proposed' as const };
 export const DRAFT_P = { ...P, status: 'proposed' as const };
 
 /** The full decision card over a desktop window: the shipped dialog scrim, the card centred. */

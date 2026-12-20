@@ -18,6 +18,7 @@ import { bots } from './cases';
 import { type Lang, t } from './copy';
 import { PhaseDot, WhenMark } from './marks';
 import { type Lane, PHASES } from './sessions';
+import { Subject } from './subject';
 
 const STRIP = 'relative bg-linear-to-b from-surface/65 to-surface/55 shadow-live-strip';
 
@@ -62,7 +63,9 @@ export function AskLine({ ask, lang = 'zh', phone = false }: { ask: Ask; lang?: 
       <span className={MARK(phone)}>
         <WhenMark when={ask.when} lang={lang} />
       </span>
-      <span className={clsx('min-w-0 flex-1 leading-normal text-foreground', ask.when === 'blocked' ? 'font-semibold' : 'font-medium', phone ? 'line-clamp-2 text-scope-heading' : 'truncate text-scope-lead')}>{ask.subject}</span>
+      <span className={clsx('min-w-0 flex-1 leading-normal text-foreground', ask.when === 'blocked' ? 'font-semibold' : 'font-medium', phone ? 'line-clamp-2 text-scope-heading' : 'truncate text-scope-lead')}>
+        <Subject ask={ask} lang={lang} />
+      </span>
       <ChevronRight className="ml-2 size-4 shrink-0 text-muted" />
     </div>
   );
@@ -80,12 +83,13 @@ function Tail({ text, phone }: { text: string; phone: boolean }) {
 }
 
 function BotStrip({ lane, asks, lang, phone }: { lane: Lane; asks: Ask[]; lang: Lang; phone: boolean }) {
-  const bot = bots[lane.bot];
+  // The last lane, 其他会话 (Sessions in no Bot's lane), is named instead of faced and has no sentence.
+  const bot = lane.bot ? bots[lane.bot] : null;
   const lines = open(asks).slice(0, 2);
   const more = tail(asks, lines.length, lang);
   const below = lines.length > 0 || more !== null;
-  const face = <BotFace avatar={bot.avatar} name={lane.name} size={phone ? 36 : 30} />;
-  const name = <b className={clsx('truncate font-bold tracking-tight text-foreground', phone ? 'text-lg' : 'text-base')}>{lane.name}</b>;
+  const face = bot ? <BotFace avatar={bot.avatar} name={lane.name} size={phone ? 36 : 30} /> : !phone && <span aria-hidden className="size-7.5 shrink-0" />;
+  const name = <b className={clsx('truncate tracking-tight', bot ? 'font-bold text-foreground' : 'font-semibold text-muted', bot ? (phone ? 'text-lg' : 'text-base') : 'text-scope-lead')}>{lane.name}</b>;
   return (
     <div className={clsx(STRIP, 'flex flex-col', phone ? 'px-5.5 pt-4' : 'px-9 pt-4', below ? 'pb-2' : phone ? 'pb-3.5' : 'pb-4')}>
       {phone ? (
@@ -94,7 +98,7 @@ function BotStrip({ lane, asks, lang, phone }: { lane: Lane; asks: Ask[]; lang: 
             {face}
             <span className="flex min-w-0 flex-1">{name}</span>
           </div>
-          <p className="line-clamp-2 pt-1.75 text-scope-lead text-muted">{lane.line}</p>
+          {lane.line && <p className="line-clamp-2 pt-1.75 text-scope-lead text-muted">{lane.line}</p>}
           <div className="pt-2.75">
             <Field lane={lane} phone />
           </div>
@@ -135,7 +139,7 @@ export function HandleWords({ open: opened, lang }: { open: boolean; lang: Lang 
   );
 }
 
-/** `asks` is everything listed for the reader; each Bot's strip takes its own. */
+/** `asks` is everything listed for the reader; each lane's strip takes its own. */
 export function Glance({ lanes, asks, lang = 'zh', phone = false, className }: { lanes: Lane[]; asks: Ask[]; lang?: Lang; phone?: boolean; className?: string }) {
   return (
     <section className={clsx('flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}>
@@ -147,7 +151,7 @@ export function Glance({ lanes, asks, lang = 'zh', phone = false, className }: {
         </div>
       </div>
       {lanes.map((lane) => (
-        <BotStrip key={lane.bot} lane={lane} asks={listed(asks, lane.bot)} lang={lang} phone={phone} />
+        <BotStrip key={lane.bot ?? 'others'} lane={lane} asks={listed(asks, lane.bot)} lang={lang} phone={phone} />
       ))}
       <div className={clsx('relative grid place-items-center bg-linear-to-b from-surface/60 to-surface/50 shadow-live-foot', phone ? 'h-12' : 'h-11.5')}>
         <HandleWords open={false} lang={lang} />
