@@ -73,8 +73,8 @@
       "hint": "Makes the Agent end messages with clickable reply buttons, 2 to 4 of them, guessed from what you likely want next."
     },
     "message-envelope-prompt": {
-      "title": "Message envelope rules",
-      "hint": "Lets the Agent add one line to a message so it is listed under a subject, marked as wanting your reply or just to read, and how soon."
+      "title": "Message envelope",
+      "hint": "The Agent ends a message with one line: its subject, whether it wants your reply or only a look, and how soon. The Board lists messages from that line."
     },
     "vault-routing-prompt": {
       "title": "Vault for secrets",
