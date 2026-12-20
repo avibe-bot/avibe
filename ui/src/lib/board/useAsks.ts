@@ -78,6 +78,19 @@ function exitAnimationMs(): number {
   return readMotionMs('--motion-duration-base');
 }
 
+function parseAlreadyAnswered(value: unknown): { choice: string | null } | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  const answer = record.answer && typeof record.answer === 'object'
+    ? (record.answer as Record<string, unknown>)
+    : null;
+  const already = record.already_answered === true || answer?.outcome === 'already_handled';
+  if (!already) return null;
+  if (answer?.answer_kind === 'text') return { choice: null };
+  const choice = typeof answer?.choice === 'string' && answer.choice.length > 0 ? answer.choice : null;
+  return { choice };
+}
+
 export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const { botHandle = null, enabled: callerEnabled = true, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
   const api = useApi();
@@ -102,7 +115,9 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const abortRef = useRef<AbortController | null>(null);
 
   // Optimistic mutation bookkeeping so concurrent refreshes and dismiss/undo races stay consistent.
+  const opSeqRef = useRef(0);
   const pendingDismissalsRef = useRef<Set<string>>(new Set());
+  const completedDismissalsRef = useRef<Map<string, number>>(new Map());
   const inFlightDismissRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const undoneDismissalsRef = useRef<Set<string>>(new Set());
   const pendingAnswersRef = useRef<Map<string, { answered_at: string; chosen: string; inFlight: boolean }>>(new Map());
@@ -149,23 +164,26 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     });
   }, []);
 
-  const applyFetchedRows = useCallback((rows: EnvelopeRow[]) => {
+  const applyFetchedRows = useCallback((rows: EnvelopeRow[], readSeq: number) => {
+    // Prune tombstones for dismissals committed before this read started: the server's answer is now authoritative.
+    for (const [id, dismissedAtSeq] of completedDismissalsRef.current) {
+      if (dismissedAtSeq < readSeq) {
+        completedDismissalsRef.current.delete(id);
+      }
+    }
+
     const next: EnvelopeRow[] = [];
     for (const row of rows) {
       if (pendingDismissalsRef.current.has(row.message_id)) continue;
+      const dismissedAtSeq = completedDismissalsRef.current.get(row.message_id);
+      if (dismissedAtSeq !== undefined && dismissedAtSeq > readSeq) continue;
       const pendingAnswer = pendingAnswersRef.current.get(row.message_id);
       if (pendingAnswer) {
         if (row.answered_at) {
           pendingAnswersRef.current.delete(row.message_id);
           next.push(row.chosen ? row : { ...row, chosen: pendingAnswer.chosen });
-        } else if (pendingAnswer.inFlight) {
-          next.push({
-            ...row,
-            answered_at: pendingAnswer.answered_at,
-            chosen: pendingAnswer.chosen,
-          });
         } else {
-          // Send already succeeded; keep optimistic display if read raced ahead of indexing.
+          // Send is still in flight or read raced ahead of indexing; keep optimistic display.
           next.push({
             ...row,
             answered_at: pendingAnswer.answered_at,
@@ -191,6 +209,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       do {
         fetchPendingRef.current = false;
         const generation = ++fetchGenerationRef.current;
+        const readSeq = ++opSeqRef.current;
         const controller = new AbortController();
         abortRef.current = controller;
         if (serverEnabledRef.current === null && mountedRef.current) {
@@ -211,7 +230,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
             serverEnabledRef.current = true;
             setServerEnabled(true);
             setTruncated(result.truncated);
-            applyFetchedRows(result.rows);
+            applyFetchedRows(result.rows, readSeq);
           }
         } catch (error) {
           if (controller.signal.aborted || !mountedRef.current) continue;
@@ -240,20 +259,23 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   }, [callerEnabled, runFetch]);
 
   // Reuse WorkbenchInboxProvider's SSE signals to stay fresh with zero polling loop.
+  // Retry discovery while `serverEnabledRef.current === null` (after an initial transient error),
+  // but continue suppressing reads once the server explicitly reports the switch is off (`false`).
   useEffect(() => {
     if (!callerEnabled) return;
-    const refreshIfEnabled = () => {
-      if (serverEnabledRef.current === true) void runFetch();
+    const refreshIfNotDisabled = () => {
+      if (serverEnabledRef.current !== false) void runFetch();
     };
     return api.connectWorkbenchEvents({
-      onConnected: refreshIfEnabled,
-      onInboxSessionUpdated: refreshIfEnabled,
-      onTurnEnd: refreshIfEnabled,
-      onSessionActivity: refreshIfEnabled,
-      onBotsChanged: refreshIfEnabled,
+      onConnected: refreshIfNotDisabled,
+      onInboxSessionUpdated: refreshIfNotDisabled,
+      onTurnEnd: refreshIfNotDisabled,
+      onSessionActivity: refreshIfNotDisabled,
+      onBotsChanged: refreshIfNotDisabled,
       onAuthorizationChanged: () => {
         // Authorization changes void cached rows and may change whether the reader sees the feature.
         fetchGenerationRef.current += 1;
+        completedDismissalsRef.current.clear();
         allRowsRef.current = [];
         setAllRows([]);
         lastDismissedRef.current = null;
@@ -312,6 +334,9 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       const opPromise = (async (): Promise<boolean> => {
         try {
           await envelopesApi.dismiss(messageId);
+          if (!undoneDismissalsRef.current.has(messageId)) {
+            completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
+          }
           return true;
         } catch (error) {
           console.debug('[board] dismiss envelope failed', error);
@@ -352,7 +377,14 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     setLastDismissed(null);
     undoneDismissalsRef.current.add(messageId);
     pendingDismissalsRef.current.delete(messageId);
+    completedDismissalsRef.current.delete(messageId);
     clearExitTimer(messageId);
+
+    // Fence any pre-reopen read in flight so it cannot drop the restored row when it settles.
+    if (fetchInFlightRef.current) {
+      fetchGenerationRef.current += 1;
+      fetchPendingRef.current = true;
+    }
 
     setAllRows((prev) => {
       const restored = upsertRow(prev, target);
@@ -375,6 +407,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       if (!mountedRef.current) return false;
       if (!result.ok) {
         // 409 author_closed: the author has since closed it — keep it gone and say nothing more.
+        completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
         setAllRows((prev) => {
           const filtered = prev.filter((row) => row.message_id !== messageId);
           allRowsRef.current = filtered;
@@ -387,6 +420,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       console.debug('[board] reopen envelope failed', error);
       if (mountedRef.current) {
         // Roll back the optimistic restore and keep the undo line available if nothing replaced it.
+        completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
         setAllRows((prev) => {
           const filtered = prev.filter((row) => row.message_id !== messageId);
           allRowsRef.current = filtered;
@@ -453,15 +487,47 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         holdTimersRef.current.set(messageId, timer);
       }
 
+      const reconcileAlreadyAnswered = (acceptedChoice: string | null) => {
+        pendingAnswersRef.current.delete(messageId);
+        if (!mountedRef.current) return;
+        clearHoldTimer(messageId);
+        setAllRows((prev) => {
+          const reconciled = prev.map((row) =>
+            row.message_id === messageId
+              ? { ...row, answered_at: row.answered_at ?? answeredAt, chosen: acceptedChoice }
+              : row,
+          );
+          allRowsRef.current = reconciled;
+          return reconciled;
+        });
+        // Refresh so the row adopts the server's exact `answered_at` and latest state.
+        void runFetch();
+      };
+
       try {
-        await api.sendSessionMessage(target.session_id, {
+        const response = await api.sendSessionMessage(target.session_id, {
           text: choice,
           metadata: { quick_reply_for: target.message_id },
         });
+        const already = parseAlreadyAnswered(response);
+        if (already) {
+          reconcileAlreadyAnswered(already.choice);
+          return false;
+        }
         const entry = pendingAnswersRef.current.get(messageId);
         if (entry) entry.inFlight = false;
         return true;
       } catch (error) {
+        const errPayload =
+          error && typeof error === 'object'
+            ? ((error as { body?: unknown; payload?: unknown }).body ??
+              (error as { payload?: unknown }).payload)
+            : null;
+        const already = parseAlreadyAnswered(errPayload);
+        if (already) {
+          reconcileAlreadyAnswered(already.choice);
+          return false;
+        }
         console.debug('[board] quick reply send failed', error);
         pendingAnswersRef.current.delete(messageId);
         if (mountedRef.current) {
@@ -488,7 +554,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         }
       }
     },
-    [api, clearHoldTimer, replyHoldMs],
+    [api, clearHoldTimer, replyHoldMs, runFetch],
   );
 
   const openRow = useCallback(

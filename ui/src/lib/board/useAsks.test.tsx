@@ -306,4 +306,140 @@ describe('useAsks', () => {
     expect(result.current.lastDismissed).toBeNull();
     expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/r1/dismiss', { method: 'POST' });
   });
+
+  it('retries discovery on reconnect after an initial transient fetch failure', async () => {
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ error: 'unavailable' }, 503))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [row({ message_id: 'm_rec' })], truncated: false }));
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
+    expect(result.current.enabled).toBe(false);
+
+    act(() => {
+      eventHandlers?.onConnected?.();
+    });
+
+    await waitFor(() => expect(result.current.enabled).toBe(true));
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m_rec']);
+  });
+
+  it('does not resurrect a completed dismissal when a pre-dismiss list read finishes late', async () => {
+    const r1 = row({ message_id: 'm1', subject: 'Cleared ask' });
+    const r2 = row({ message_id: 'm2', subject: 'Newer ask', created_at: '2026-12-20T11:00:00Z' });
+    let resolveStaleRead!: (res: Response) => void;
+    const staleReadPromise = new Promise<Response>((resolve) => {
+      resolveStaleRead = resolve;
+    });
+
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockReturnValueOnce(staleReadPromise)
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
+
+    const { result } = renderHook(() => useAsks());
+    await waitFor(() => expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']));
+
+    // Start an SSE-triggered read BEFORE the dismissal begins.
+    act(() => {
+      eventHandlers?.onInboxSessionUpdated?.({} as never);
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(2);
+
+    // Dismiss m1 and let POST .../dismiss finish BEFORE the stale read resolves.
+    await act(async () => {
+      expect(await result.current.dismiss('m1')).toBe(true);
+    });
+    expect(result.current.rows).toEqual([]);
+
+    // Now the pre-dismiss read resolves with its stale snapshot containing m1 plus new m2.
+    await act(async () => {
+      resolveStaleRead(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // m1 must stay dismissed while m2 is adopted.
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
+
+    // A subsequent post-dismiss read confirms removal cleanly.
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
+  });
+
+  it('reconciles with the server choice when sendSessionMessage returns already_answered', async () => {
+    const r1 = row({ message_id: 'm1', session_id: 'ses_pm', when: 'today', buttons: ['Do it', 'Skip'] });
+    const serverAnsweredAt = '2026-12-20T10:30:00Z';
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          enabled: true,
+          rows: [{ ...r1, answered_at: serverAnsweredAt, chosen: 'Skip' }],
+          truncated: false,
+        }),
+      );
+    mockSendSessionMessage.mockResolvedValueOnce({
+      already_answered: true,
+      answer: {
+        operation_id: 'op_1',
+        request_id: 'm1',
+        outcome: 'already_handled',
+        choice: 'Skip',
+        answer_kind: 'choice',
+        delivery_id: 'del_1',
+      },
+    });
+
+    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    await waitFor(() => expect(result.current.enabled).toBe(true));
+
+    let accepted = true;
+    await act(async () => {
+      accepted = await result.current.answer('m1', 'Do it');
+    });
+
+    expect(accepted).toBe(false);
+    expect(result.current.groups).toHaveLength(1);
+    expect(result.current.groups[0]!.tier).toBe('answered');
+    expect(result.current.rows[0]!.chosen).toBe('Skip');
+    await waitFor(() => expect(result.current.rows[0]!.answered_at).toBe(serverAnsweredAt));
+  });
+
+  it('clears optimistic chosen label when already_answered reports a prior text reply', async () => {
+    const r1 = row({ message_id: 'm1', session_id: 'ses_pm', when: 'today', buttons: ['Do it', 'Skip'] });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          enabled: true,
+          rows: [{ ...r1, answered_at: '2026-12-20T10:30:00Z', chosen: null }],
+          truncated: false,
+        }),
+      );
+    mockSendSessionMessage.mockResolvedValueOnce({
+      already_answered: true,
+      answer: {
+        operation_id: 'op_1',
+        request_id: 'm1',
+        outcome: 'already_handled',
+        choice: null,
+        answer_kind: 'text',
+        delivery_id: 'del_1',
+      },
+    });
+
+    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    await waitFor(() => expect(result.current.enabled).toBe(true));
+
+    await act(async () => {
+      expect(await result.current.answer('m1', 'Do it')).toBe(false);
+    });
+
+    expect(result.current.groups[0]!.tier).toBe('answered');
+    expect(result.current.rows[0]!.chosen).toBeNull();
+  });
 });

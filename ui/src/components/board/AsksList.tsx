@@ -146,7 +146,7 @@ export function AsksList({
           <button
             type="button"
             onClick={onUndo}
-            className="ml-auto shrink-0 rounded-md px-1 py-0.5 font-semibold text-foreground transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="ml-auto -mr-1 shrink-0 rounded-md px-1 py-0.5 font-semibold text-foreground transition-colors hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {t('live.asks.undo')}
           </button>

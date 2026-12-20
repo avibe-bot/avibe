@@ -106,10 +106,9 @@ export function AsksRow({
         <Button
           key={label}
           type="button"
-          size={phone ? 'sm' : 'xs'}
+          size="sm"
           variant="secondary"
           disabled={answering}
-          className={clsx('font-semibold', phone ? 'text-scope-lead' : 'text-scope-row')}
           onClick={() => onAnswer?.(row.message_id, label)}
         >
           {label}
