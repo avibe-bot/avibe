@@ -6062,6 +6062,7 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
 
 
 @pytest.mark.parametrize('shape,stops,ending', [
+    ('patient_drop', [300], 'failed'),
     ('hang', [300], 'answered'), ('always_400', [300], 'answered'), ('admitted', [300], 'answered'),
     ('headers_only', [300], 'answered'), ('always_silent', [300, 600], 'cut_again'),
     ('retry_error', [300], 'failed'), ('slow', [], 'answered'), ('ping', [], 'answered'),
@@ -6149,6 +6150,13 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                     await response.write(b': ping\n\n')
                     await asyncio.wait_for(reading.wait(), 2)  # next read: ping received
                     clock.advance(200)
+            if shape == 'patient_drop' and index == 2:
+                # The late answer starts, then fails before completion.
+                clock.advance(400)
+                await response.prepare(incoming)
+                await response.write(b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n')
+                await response.write(b'data: {"error":{"type":"invalid_request_error","message":"failed"}}\n\n')
+                return response
             if shape == 'slow':
                 clock.advance(290)
             elif (index == 1 and shape != 'ping') or shape in ('always_silent', 'always_400') or shape in routes:
@@ -6199,6 +6207,7 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
     # successful patient attempt, or expose an earlier failed patient attempt.
     posts = report('model-hub-first-byte.sql')
     assert len(posts) == int(bool(stops))
+    patient_byte = shape == 'patient_drop' or (bool(stops) and ending == 'answered' and shape != 'fast_backup')
     if stops:
         post, = posts
         assert post['total_s'] == clock.elapsed  # includes recovery sleeps, not just the last hop
@@ -6213,7 +6222,9 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
             assert [(h['policy'], h['ending']) for h in chain] == [
                 ('short', 'short_cut'), ('short', 'short_cut'), ('patient', 'cut_again'), ('patient', 'answered'),
             ]
+        if shape in ('dead_then_slow', 'patient_drop'):
             assert chain[-1]['first_byte_s'] == chain[-1]['first_output_s'] == 400
+        assert post['patient_first_byte'] == int(patient_byte)
     rows = report('model-hub-first-byte-counts.sql')
     metrics = {row['source']: row for row in rows}
     if shape in ('dead_then_slow', 'slow_then_dead'):
@@ -6225,6 +6236,9 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert len(rows) == 1
     row = metrics[source.id]
     assert row['measured'] == 1 and row['protocol'] == 'openai_chat'
+    assert row['patient_first_byte'] == int(patient_byte)
+    if other.id in metrics:
+        assert metrics[other.id]['patient_first_byte'] == 0
     assert row['slow_same_source'] == int(shape == 'always_400' or shape in routes)
     if stops:
         assert row['cuts'] == row[ending] == 1

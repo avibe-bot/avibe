@@ -10,6 +10,9 @@ WITH routes AS (
                         AND json_extract(prior.value, '$.source_id')=json_extract(h.value, '$.source_id'))
 ), results AS (
     SELECT source, protocol, model, hop, last_hop,
+           EXISTS (SELECT 1 FROM json_each(post -> 'hops') p
+                   WHERE p.value ->> 'source_id' = source AND p.value ->> 'policy' = 'patient'
+                     AND p.value ->> 'first_byte_ms' IS NOT NULL) AS patient_first_byte,
            CASE WHEN json_extract(hop, '$.cut_ms') IS NULL THEN 'uncut'
                 WHEN EXISTS (SELECT 1 FROM json_each(post, '$.hops') later
                              WHERE later.key>i AND json_extract(later.value, '$.source_id')=source
@@ -21,6 +24,7 @@ WITH routes AS (
 SELECT protocol, model, source, count(*) AS measured,
        sum(ending!='uncut') AS cuts, sum(ending='answered') AS answered,
        sum(ending='failed') AS failed, sum(ending='cut_again') AS cut_again,
+       sum(patient_first_byte) AS patient_first_byte,
        sum(CASE WHEN ending='answered' AND source=json_extract(last_hop, '$.source_id')
                      AND json_extract(last_hop, '$.first_byte_ms')>=json_extract(hop, '$.cut_ms')
                 THEN 1 ELSE 0 END) AS slow_same_source
