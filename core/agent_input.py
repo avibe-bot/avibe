@@ -74,6 +74,14 @@ HARNESS_MARKER = "[Harness:"
 #: The line a dictated input carries, after its time and sender lines (``AgentInputMetadata.render``).
 VOICE_INPUT_LINE = "[Input: voice dictation; may contain speech-recognition errors]"
 ANSWER_INPUT_LINE = '[Answers: your message of {time}: "{first_line}"]'
+#: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
+MAIL_NOTICE_TEXT = "Mailbox: {count} unread {noun}. `vibe mail read` prints them."
+
+
+def mail_notice_text(count: int) -> str:
+    """Format the unread-letter notice with exact singular/plural wording."""
+    noun = "letter" if count == 1 else "letters"
+    return MAIL_NOTICE_TEXT.format(count=count, noun=noun)
 
 
 def answer_reference(created_at: str, text: str) -> dict[str, str]:
@@ -205,6 +213,8 @@ def harness_source(spec: Mapping[str, Any]) -> str:
         parts = ["Watch", definition, name]
     elif trigger == "scheduled":
         parts = ["Task", definition, name]
+    elif trigger == "mail":
+        parts = ["Mail"]
     elif trigger == "hook":
         # The one hook a definition still queues is a Task's on-failure Agent turn. A bare
         # one is a ``hook_send`` run an earlier release queued: ``vibe hook send`` now

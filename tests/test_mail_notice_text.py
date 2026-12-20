@@ -1,0 +1,78 @@
+"""Byte contracts for the Mail notice text, [Harness: Mail], and prior trigger/label mappings."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+from core.agent_input import (
+    MAIL_NOTICE_TEXT,
+    AgentInputMetadata,
+    harness_hint,
+    harness_label,
+    harness_source,
+    mail_notice_text,
+)
+from core.message_priority import delivery_intent_for_trigger
+
+
+@pytest.mark.parametrize(
+    ("count", "expected"),
+    [
+        pytest.param(1, "Mailbox: 1 unread letter. `vibe mail read` prints them.", id="singular"),
+        pytest.param(2, "Mailbox: 2 unread letters. `vibe mail read` prints them.", id="plural-two"),
+        pytest.param(5, "Mailbox: 5 unread letters. `vibe mail read` prints them.", id="plural-five"),
+    ],
+)
+def test_mail_notice_text_exact_bytes(count: int, expected: str) -> None:
+    assert isinstance(MAIL_NOTICE_TEXT, str)
+    assert mail_notice_text(count) == expected
+
+
+def test_mail_trigger_renders_harness_mail_label_and_notice() -> None:
+    spec = {
+        "task_trigger_kind": "mail",
+        "task_execution_id": "run-1",
+        "task_definition_id": "def-1",
+        "source_kind": "agent",
+        "source_actor": "ses_main",
+    }
+    assert harness_source({"task_trigger_kind": "mail"}) == "Mail"
+    assert harness_source(spec) == "Mail"
+    assert harness_label(spec) == "Mail"
+    assert harness_hint(spec) == ""
+
+    metadata = AgentInputMetadata(harness_source=harness_source(spec))
+    no_time = SimpleNamespace(include_time_info=False, include_user_info=True)
+    assert metadata.render(mail_notice_text(1), no_time) == (
+        "[Harness: Mail]\n"
+        "Mailbox: 1 unread letter. `vibe mail read` prints them."
+    )
+
+    with_time = SimpleNamespace(include_time_info=True, include_user_info=True)
+    now = datetime(2026, 12, 21, 3, 20, 0, tzinfo=timezone(timedelta(hours=8)))
+    assert metadata.render(mail_notice_text(2), with_time, now=now) == (
+        "[Harness: Mail]\n"
+        "[Now: 2026-12-21 03:20:00 UTC+08:00]\n"
+        "Mailbox: 2 unread letters. `vibe mail read` prints them."
+    )
+
+
+@pytest.mark.parametrize("trigger, intent, label", [
+    ("im", "steer", "im"),
+    ("scheduled", "queue", "Task"),
+    ("task_run", "queue", "task_run"),
+    ("watch", "steer", "Watch"),
+    ("hook", "steer", "hook send"),
+    ("webhook", "steer", "webhook"),
+    ("agent_run", "steer", "agent run"),
+    ("show_annotation", "steer", "show_annotation"),
+    ("callback", "steer", "callback"),
+    ("mail", "queue", "Mail"),
+])
+def test_trigger_defaults_and_bare_labels(trigger, intent, label):
+    # tests/test_agent_input.py covers the full labels with names, ids and callback provenance.
+    assert delivery_intent_for_trigger(trigger) == intent
+    assert harness_source({"task_trigger_kind": trigger}) == label
