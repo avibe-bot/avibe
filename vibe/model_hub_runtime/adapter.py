@@ -1723,6 +1723,7 @@ class CLIProxyEngineAdapter:
         self._withdrawal_timer: asyncio.TimerHandle | None = None
         self._withdrawal_interrupt_task: asyncio.Task | None = None
         self._routing_lock = asyncio.Lock()
+        self._projection_epoch = 0
         self._active_transports = 0
         self._transports_idle = asyncio.Event()
         self._transports_idle.set()
@@ -1941,6 +1942,7 @@ class CLIProxyEngineAdapter:
                     self.lifecycle._status.update(state="deferred", reason="waiting_for_idle")
                 return False
             async with self._routing_lock:
+                self._projection_epoch += 1
                 await run_owned_in_thread(self.lifecycle.activate, generation, reason=reason)
             activated = True
             return True
@@ -2370,6 +2372,7 @@ class CLIProxyEngineAdapter:
                 reason = str(install.get("reason") or "engine_install_failed")
                 raise self._install_failure(reason, os_errno=install.get("os_errno"))
             if install.get("changed"):
+                self._projection_epoch += 1
                 await self._transports_idle.wait()
                 await run_owned_in_thread(self.supervisor.restart_if_running)
             return EngineEnsureResult(
@@ -2409,6 +2412,7 @@ class CLIProxyEngineAdapter:
                 return await self.status()
 
     async def stop(self) -> None:
+        self._projection_epoch += 1
         async with self._installation_lock:
             self._installation_stopping = True
             install_task = self._install_task
@@ -2497,6 +2501,7 @@ class CLIProxyEngineAdapter:
 
     @engine_operation
     async def sync_sources(self, bindings: Sequence[SourceBinding]) -> None:
+        self._projection_epoch += 1
         async with self._routing_lock:
             # The routing lock orders the projection against new admissions.
             # An admitted request keeps the projection it was admitted under
@@ -2579,6 +2584,7 @@ class CLIProxyEngineAdapter:
         Avibe renders once the streams it still serves have ended, so none of
         them is cut.
         """
+        self._projection_epoch += 1
         await self._transports_idle.wait()
         await run_owned_in_thread(self.supervisor.restart_lost_engine)
 
@@ -3001,6 +3007,7 @@ class CLIProxyEngineAdapter:
     async def activate_oauth_credential(self, credential_ref: str) -> None:
         """Publish a staged grant without replacing a live auth file."""
 
+        self._projection_epoch += 1
         async with self._routing_lock:
             await self._transports_idle.wait()
 
@@ -3257,10 +3264,12 @@ class CLIProxyEngineAdapter:
             credential_ref,
         )
         if not is_search:
+            self._projection_epoch += 1
             await run_owned_in_thread(self.supervisor.invalidate_configs)
         await run_owned_in_thread(self.state_store.revoke_api_key_credential, credential_ref)
 
     async def revoke_credential(self, credential_ref: str) -> None:
+        self._projection_epoch += 1
         metadata = await run_owned_in_thread(self.state_store.credential_metadata_if_present, credential_ref)
         if metadata is not None and metadata.get("kind") == "api_key" and metadata.get("protocol") == "search":
             await self.revoke_search_credential(credential_ref)
@@ -4212,6 +4221,9 @@ class CLIProxyEngineAdapter:
                 if metadata["kind"] == "api_key":
                     source = replace(source, prefix=image_prefix(source))
             admitted_engine_release = await run_owned_in_thread(self.engine_release)
+            registry_bindings = getattr(self.supervisor, "registry_bindings", None)
+            admitted_bindings = registry_bindings() if callable(registry_bindings) else None
+            admitted_epoch = self._projection_epoch
             transport_lease = self._engine_admission.retain()
             release = self._acquire_transport(transport_lease)
             request_sent = self._hold_unsent_request()
@@ -4222,6 +4234,19 @@ class CLIProxyEngineAdapter:
                 request_sent()
                 release()
                 raise
+        def begin_startup_retry() -> Callable[[], None] | None:
+            if (
+                self._projection_epoch != admitted_epoch
+                or self._engine_admission.reason is not None
+                or transport_lease.interrupted
+                or (
+                    admitted_bindings is not None
+                    and callable(registry_bindings)
+                    and registry_bindings() is not admitted_bindings
+                )
+            ):
+                return None
+            return self._hold_unsent_request()
         try:
             request_protocol = {
                 "claude": "anthropic",
@@ -4239,6 +4264,7 @@ class CLIProxyEngineAdapter:
                 request_headers=getattr(request, "headers", None),
                 on_transport_done=release,
                 on_request_sent=request_sent,
+                prepare_startup_retry=begin_startup_retry,
                 **probe_args,
                 # Vibey gives measured streams its larger caller-owned pre-response
                 # patience; the engine resumes the measured inter-byte bound once
@@ -4247,7 +4273,7 @@ class CLIProxyEngineAdapter:
             )
             handle.engine_release = admitted_engine_release
             transport_lease.abort = getattr(handle, "withdraw", handle.close_stream)
-            if handle.outcome_available and engine_disowned_call(await handle.outcome()):
+            if handle.engine_disowned or (handle.outcome_available and engine_disowned_call(await handle.outcome())):
                 # The engine's last health check vouches for it no longer: the
                 # next admission checks it, finds the lost configuration, and
                 # restores it once the open streams end (#2753, #2755).

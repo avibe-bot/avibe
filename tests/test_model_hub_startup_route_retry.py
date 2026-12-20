@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -14,8 +15,9 @@ from typing import Any
 
 import pytest
 
-from core.handlers.model_hub.adapter import RawOutcomeKind
+from core.handlers.model_hub.adapter import RawOutcomeKind, SourceBinding
 from core.handlers.model_hub.classification import classify_outcome
+from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 import vibe.model_hub_runtime.client as client_module
 from vibe.model_hub_runtime.client import EngineClient, EngineConnection
 from vibe.model_hub_runtime.state import EngineStateStore, SourceRecord
@@ -44,6 +46,12 @@ class _FixtureInstaller:
         }
 
 
+class _RequestDict(dict):
+    def __init__(self, *args: Any, protocol: str | None = None, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.protocol = protocol
+
+
 def _cpa_unknown_provider(protocol: str, routed_model: str) -> dict[str, Any]:
     message = f"unknown provider for model {routed_model}"
     if protocol == "anthropic":
@@ -58,10 +66,21 @@ def _cpa_unknown_provider(protocol: str, routed_model: str) -> dict[str, Any]:
     }
 
 
-def _source(*, protocol: str = "openai_chat", prefix: str = "source-gemini-oauth", model_id: str = "gemini-4-neon-high") -> SourceRecord:
+def _source(
+    *,
+    protocol: str = "openai_chat",
+    prefix: str = "source-gemini-oauth",
+    model_id: str = "gemini-4-neon-high",
+) -> SourceRecord:
+    vendor = {
+        "anthropic": "anthropic",
+        "openai_responses": "openai",
+        "google": "gemini",
+        "openai_images": "openai",
+    }.get(protocol, "gemini")
     return SourceRecord(
         source_id="src_02875cb56390",
-        vendor="gemini" if protocol == "openai_chat" else "anthropic",
+        vendor=vendor,
         protocol=protocol,
         base_url="https://api.example.test/v1",
         credential_ref="cred_02875cb56390",
@@ -80,7 +99,11 @@ def _start_loopback_engine(
     stream: bool = False,
     post_always_local_miss: bool = False,
     post_override: tuple[int, dict[str, Any]] | None = None,
+    post_headers: dict[str, str] | None = None,
     models_status_after_post: int | None = None,
+    models_oversized_after_post: bool = False,
+    on_models_poll: Any = None,
+    on_post: Any = None,
 ) -> tuple[ThreadingHTTPServer, dict[str, Any]]:
     state: dict[str, Any] = {
         "registered": False,
@@ -94,11 +117,18 @@ def _start_loopback_engine(
         def log_message(self, _format: str, *_args: Any) -> None:
             return
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            for key, value in (extra_headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(raw)
 
@@ -115,10 +145,13 @@ def _start_loopback_engine(
                 self._send_json(200, {"models": [{"id": other_model.split("/", 1)[1]}]})
                 return
             if self.path == "/v1/models":
+                is_after_post = False
                 with state["lock"]:
                     models = [{"id": other_model}]
                     if state["ready"] and state["posts"]:
+                        is_after_post = True
                         state["post_models_polls"] += 1
+                        poll_index = state["post_models_polls"]
                         if models_status_after_post is not None:
                             status_code = models_status_after_post
                             models = None
@@ -126,15 +159,30 @@ def _start_loopback_engine(
                             status_code = 200
                             if (
                                 register_after_model_polls is not None
-                                and state["post_models_polls"] >= register_after_model_polls
+                                and poll_index >= register_after_model_polls
                             ):
                                 state["registered"] = True
                     else:
                         status_code = 200
+                        poll_index = 0
+                if is_after_post and on_models_poll is not None:
+                    on_models_poll(poll_index, state)
+                with state["lock"]:
                     if models is not None and state["registered"]:
                         models.append({"id": routed_model})
                 if status_code != 200:
                     self._send_json(status_code, {"error": "unauthorized"})
+                    return
+                if is_after_post and models_oversized_after_post:
+                    oversized = b'{"object":"list","data":[{"id":"' + b"x" * (client_module._REGISTERED_MODEL_LIST_MAX_BYTES + 128) + b'"}]}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(oversized)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(oversized)
+                    except OSError:
+                        pass
                     return
                 assert models is not None
                 self._send_json(200, {"object": "list", "data": models})
@@ -146,19 +194,31 @@ def _start_loopback_engine(
             body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
             with state["lock"]:
                 state["posts"].append((self.path, body))
+                post_index = len(state["posts"])
                 registered = state["registered"]
+            if on_post is not None:
+                on_post(post_index, state)
             if post_override is not None:
                 status, payload = post_override
-                self._send_json(status, payload)
+                self._send_json(status, payload, post_headers)
                 return
             if post_always_local_miss or not registered:
-                self._send_json(400, _cpa_unknown_provider(protocol, routed_model))
+                self._send_json(400, _cpa_unknown_provider(protocol, routed_model), post_headers)
                 return
             if stream:
                 if protocol == "anthropic":
                     chunks = (
                         b'event: content_block_delta\ndata: {"type":"content_block_delta"}\n\n'
                         b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                    )
+                elif protocol == "openai_responses":
+                    chunks = (
+                        b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta"}\n\n'
+                        b'event: response.completed\ndata: {"type":"response.completed","sequence_number":2}\n\n'
+                    )
+                elif protocol == "google":
+                    chunks = (
+                        b'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n'
                     )
                 else:
                     chunks = (
@@ -180,6 +240,31 @@ def _start_loopback_engine(
                         "role": "assistant",
                         "content": [{"type": "text", "text": "ok"}],
                         "stop_reason": "end_turn",
+                    },
+                )
+            elif protocol == "openai_responses":
+                self._send_json(
+                    200,
+                    {
+                        "id": "resp_1",
+                        "object": "response",
+                        "status": "completed",
+                        "output": [],
+                    },
+                )
+            elif protocol == "google":
+                self._send_json(
+                    200,
+                    {
+                        "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+                    },
+                )
+            elif protocol == "openai_images":
+                self._send_json(
+                    200,
+                    {
+                        "created": 1,
+                        "data": [{"b64_json": "AAAA"}],
                     },
                 )
             else:
@@ -216,8 +301,17 @@ def _spawn_tracked_sleeper(_argv: list[str], **kwargs: Any) -> subprocess.Popen[
     [
         ("openai_chat", True),
         ("anthropic", False),
+        ("openai_responses", True),
+        ("google", False),
+        ("openai_images", False),
     ],
-    ids=["openai-chat-stream", "anthropic-buffered"],
+    ids=[
+        "openai-chat-stream",
+        "anthropic-buffered",
+        "openai-responses-stream",
+        "google-buffered",
+        "openai-images-buffered",
+    ],
 )
 def test_startup_local_route_miss_waits_for_exact_route_and_retries_once(
     tmp_path: Path,
@@ -266,7 +360,7 @@ def test_startup_local_route_miss_waits_for_exact_route_and_retries_once(
             handle = await client.invoke(
                 source,
                 model_id,
-                {"messages": [{"role": "user", "content": "hi"}]},
+                {"prompt": "hi"} if protocol == "openai_images" else {"messages": [{"role": "user", "content": "hi"}]},
                 stream=stream,
                 request_protocol=protocol,
                 on_transport_done=on_transport_done,
@@ -305,6 +399,7 @@ def test_startup_local_route_miss_is_bounded_and_never_retries_if_route_never_re
         routed_model=routed_model,
         other_model=f"{prefix}/gemini-4-hydrogen-high",
         register_after_model_polls=None,
+        post_headers={"Retry-After": "60", "x-request-id": "req-attempt-1"},
     )
     state["ready"] = True
     client = EngineClient(
@@ -325,6 +420,9 @@ def test_startup_local_route_miss_is_bounded_and_never_retries_if_route_never_re
             assert outcome.http_status == 400
             assert outcome.local_model_unregistered
             assert outcome.error_code is None
+            assert outcome.retry_after == "60"
+            assert outcome.response_correlation_ids == (("x-request-id", "req-attempt-1"),)
+            assert outcome.response_received_at is not None
             assert classify_outcome(outcome).reason == "model_unavailable"
 
         asyncio.run(run())
@@ -332,6 +430,53 @@ def test_startup_local_route_miss_is_bounded_and_never_retries_if_route_never_re
         assert elapsed < 1.0
         assert len(state["posts"]) == 1
         assert state["post_models_polls"] >= 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_startup_retry_does_not_fire_if_grace_deadline_elapses_during_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the grace deadline elapses before the poll finishes, never send a retry POST."""
+
+    monkeypatch.setattr(client_module, "MODEL_HUB_STARTUP_ROUTE_GRACE_SECONDS", 0.12)
+    monkeypatch.setattr(client_module, "_STARTUP_ROUTE_POLL_INTERVAL_SECONDS", 0.02)
+
+    original_contains = client_module._model_list_contains
+
+    def delayed_contains(raw: bytes, routed_model: str, deadline: float) -> bool:
+        time.sleep(0.16)
+        return original_contains(raw, routed_model, deadline)
+
+    monkeypatch.setattr(client_module, "_model_list_contains", delayed_contains)
+
+    prefix = "source-gemini-oauth"
+    model_id = "gemini-4-neon-high"
+    routed_model = f"{prefix}/{model_id}"
+    server, state = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{prefix}/gemini-4-hydrogen-high",
+        register_after_model_polls=1,
+    )
+    state["ready"] = True
+    client = EngineClient(
+        EngineConnection(
+            f"http://127.0.0.1:{server.server_address[1]}",
+            "management",
+            "gateway",
+            ready_at=time.monotonic(),
+        )
+    )
+    try:
+        async def run() -> None:
+            handle = await client.invoke(_source(prefix=prefix, model_id=model_id), model_id, {}, stream=False)
+            outcome = await handle.outcome()
+            assert outcome.local_model_unregistered
+            assert outcome.http_status == 400
+
+        asyncio.run(run())
+        assert len(state["posts"]) == 1
     finally:
         server.shutdown()
         server.server_close()
@@ -459,8 +604,13 @@ def test_startup_local_route_miss_retries_at_most_once_even_if_retry_misses() ->
         server.server_close()
 
 
-def test_startup_route_wait_stops_immediately_if_engine_disowns_key() -> None:
-    """A 401/403/404 from /v1/models ends the startup wait immediately without burning the grace budget."""
+def test_startup_route_wait_contains_oversized_and_oserror_witness_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized /v1/models or witness OSError must never turn Attempt 1's local 400 into engine_down."""
+
+    monkeypatch.setattr(client_module, "MODEL_HUB_STARTUP_ROUTE_GRACE_SECONDS", 0.12)
+    monkeypatch.setattr(client_module, "_STARTUP_ROUTE_POLL_INTERVAL_SECONDS", 0.02)
 
     prefix = "source-gemini-oauth"
     model_id = "gemini-4-neon-high"
@@ -469,7 +619,8 @@ def test_startup_route_wait_stops_immediately_if_engine_disowns_key() -> None:
         routed_model=routed_model,
         other_model=f"{prefix}/gemini-4-hydrogen-high",
         register_after_model_polls=None,
-        models_status_after_post=401,
+        post_headers={"Retry-After": "45"},
+        models_oversized_after_post=True,
     )
     state["ready"] = True
     client = EngineClient(
@@ -481,18 +632,266 @@ def test_startup_route_wait_stops_immediately_if_engine_disowns_key() -> None:
         )
     )
     try:
-        started = time.monotonic()
-
         async def run() -> None:
             handle = await client.invoke(_source(prefix=prefix, model_id=model_id), model_id, {}, stream=False)
             outcome = await handle.outcome()
+            assert outcome.kind is RawOutcomeKind.HTTP_ERROR
+            assert outcome.http_status == 400
+            assert outcome.local_model_unregistered
+            assert outcome.error_code is None
+            assert outcome.retry_after == "45"
+
+        asyncio.run(run())
+        assert len(state["posts"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Also verify OSError inside the witness reader is contained cleanly.
+    server2, state2 = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{prefix}/gemini-4-hydrogen-high",
+        register_after_model_polls=1,
+        post_headers={"Retry-After": "30"},
+    )
+    state2["ready"] = True
+
+    async def fail_oserror(_content: Any, *, max_bytes: int) -> bytes:
+        raise OSError(errno.ENOSPC, "no space left on device")
+
+    monkeypatch.setattr(client_module, "_read_bounded_bytes", fail_oserror)
+    client2 = EngineClient(
+        EngineConnection(
+            f"http://127.0.0.1:{server2.server_address[1]}",
+            "management",
+            "gateway",
+            ready_at=time.monotonic(),
+        )
+    )
+    try:
+        async def run2() -> None:
+            handle = await client2.invoke(_source(prefix=prefix, model_id=model_id), model_id, {}, stream=False)
+            outcome = await handle.outcome()
+            assert outcome.kind is RawOutcomeKind.HTTP_ERROR
+            assert outcome.http_status == 400
+            assert outcome.local_model_unregistered
+            assert outcome.error_code is None
+            assert outcome.retry_after == "30"
+
+        asyncio.run(run2())
+        assert len(state2["posts"]) == 1
+    finally:
+        server2.shutdown()
+        server2.server_close()
+
+
+class _AdapterStubSupervisor:
+    def __init__(self, origin: str, *, ready_at: float) -> None:
+        self.connection = EngineConnection(origin, "fixture-management", "fixture-gateway", ready_at=ready_at)
+        self.recheck_calls = 0
+        self.reload_calls = 0
+        self._bindings = object()
+
+    def client(self) -> EngineClient:
+        return EngineClient(self.connection)
+
+    def registry_bindings(self) -> object:
+        return self._bindings
+
+    def reload_config_if_running(self, _previous: Any = None) -> None:
+        self.reload_calls += 1
+        self._bindings = object()
+
+    def recheck_engine(self) -> None:
+        self.recheck_calls += 1
+
+
+def test_sync_sources_during_startup_poll_invalidates_retry(tmp_path: Path) -> None:
+    """A sync_sources that changes credentials/origins while polling must prevent Attempt 2."""
+
+    store = EngineStateStore(tmp_path / "state")
+    cred1 = store.store_api_key("key-1", base_url="https://api.example.test/v1")
+    cred2 = store.store_api_key("key-2", base_url="https://api.example.test/v1")
+    model_id = "gemini-4-neon-high"
+    binding_initial = SourceBinding(
+        source_id="src_syncrace01",
+        vendor="custom",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        credential_ref=cred1,
+        allowed_origins=("opencode",),
+        model_ids=(model_id,),
+    )
+    store.sync_sources((binding_initial,))
+    saved = store.get_source("src_syncrace01")
+    assert saved is not None
+    routed_model = f"{saved.prefix}/{model_id}"
+
+    poll_seen = threading.Event()
+    release_poll = threading.Event()
+
+    def on_models_poll(poll_index: int, state: dict[str, Any]) -> None:
+        if poll_index == 1:
+            poll_seen.set()
+            assert release_poll.wait(5.0)
+            with state["lock"]:
+                state["registered"] = True
+
+    server, state = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{saved.prefix}/other-model",
+        register_after_model_polls=None,
+        on_models_poll=on_models_poll,
+    )
+    state["ready"] = True
+    supervisor = _AdapterStubSupervisor(f"http://127.0.0.1:{server.server_address[1]}", ready_at=time.monotonic())
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    try:
+        async def run() -> None:
+            invoke_task = asyncio.create_task(
+                adapter.invoke("src_syncrace01", model_id, _RequestDict(protocol="openai_chat"), False, "opencode")
+            )
+            await asyncio.to_thread(poll_seen.wait, 5.0)
+            assert poll_seen.is_set()
+            # While the invoke is polling /v1/models, sync_sources replaces the
+            # credential and excludes opencode under the same prefix/model.
+            binding_updated = SourceBinding(
+                source_id="src_syncrace01",
+                vendor="custom",
+                protocol="openai_chat",
+                base_url="https://api.example.test/v1",
+                credential_ref=cred2,
+                allowed_origins=("vibey",),
+                model_ids=(model_id,),
+            )
+            await adapter.sync_sources((binding_updated,))
+            assert supervisor.reload_calls == 1
+            release_poll.set()
+            handle = await invoke_task
+            outcome = await handle.outcome()
             assert outcome.local_model_unregistered
             assert outcome.http_status == 400
+            assert adapter._unsent_requests == 0
+            assert adapter._active_transports == 0
+
+        asyncio.run(run())
+        assert len(state["posts"]) == 1
+    finally:
+        release_poll.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_startup_route_disown_triggers_supervisor_recheck_for_next_admission(tmp_path: Path) -> None:
+    """A 401/403/404 from /v1/models ends the startup wait immediately and invalidates cached health."""
+
+    store = EngineStateStore(tmp_path / "state")
+    cred = store.store_api_key("key-1", base_url="https://api.example.test/v1")
+    model_id = "gemini-4-neon-high"
+    store.sync_sources(
+        (
+            SourceBinding(
+                source_id="src_disown0001",
+                vendor="custom",
+                protocol="openai_chat",
+                base_url="https://api.example.test/v1",
+                credential_ref=cred,
+                allowed_origins=("vibey",),
+                model_ids=(model_id,),
+            ),
+        )
+    )
+    saved = store.get_source("src_disown0001")
+    assert saved is not None
+    routed_model = f"{saved.prefix}/{model_id}"
+
+    server, state = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{saved.prefix}/other-model",
+        register_after_model_polls=None,
+        models_status_after_post=401,
+    )
+    state["ready"] = True
+    supervisor = _AdapterStubSupervisor(f"http://127.0.0.1:{server.server_address[1]}", ready_at=time.monotonic())
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    try:
+        started = time.monotonic()
+
+        async def run() -> None:
+            handle = await adapter.invoke(
+                "src_disown0001", model_id, _RequestDict(protocol="openai_chat"), False, "vibey"
+            )
+            outcome = await handle.outcome()
+            assert handle.engine_disowned
+            assert outcome.local_model_unregistered
+            assert outcome.http_status == 400
+            assert supervisor.recheck_calls == 1
 
         asyncio.run(run())
         assert time.monotonic() - started < 1.0
         assert len(state["posts"]) == 1
         assert state["post_models_polls"] == 1
     finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_startup_route_wait_honors_owner_cancellation_and_cleans_up() -> None:
+    """Cancelling an invoke while waiting for startup registration stops immediately without retrying."""
+
+    prefix = "source-gemini-oauth"
+    model_id = "gemini-4-neon-high"
+    routed_model = f"{prefix}/{model_id}"
+    poll_started = threading.Event()
+    release_poll = threading.Event()
+
+    def on_models_poll(_poll_index: int, _state: dict[str, Any]) -> None:
+        poll_started.set()
+        release_poll.wait(5.0)
+
+    server, state = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{prefix}/other-model",
+        register_after_model_polls=1,
+        on_models_poll=on_models_poll,
+    )
+    state["ready"] = True
+    client = EngineClient(
+        EngineConnection(
+            f"http://127.0.0.1:{server.server_address[1]}",
+            "management",
+            "gateway",
+            ready_at=time.monotonic(),
+        )
+    )
+    transport_done = 0
+
+    def on_done() -> None:
+        nonlocal transport_done
+        transport_done += 1
+
+    try:
+        async def run() -> None:
+            task = asyncio.create_task(
+                client.invoke(
+                    _source(prefix=prefix, model_id=model_id),
+                    model_id,
+                    {},
+                    stream=False,
+                    on_transport_done=on_done,
+                )
+            )
+            await asyncio.to_thread(poll_started.wait, 5.0)
+            assert poll_started.is_set()
+            task.cancel()
+            release_poll.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(run())
+        assert len(state["posts"]) == 1
+        assert transport_done == 1
+    finally:
+        release_poll.set()
         server.shutdown()
         server.server_close()
