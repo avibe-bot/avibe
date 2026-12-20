@@ -39,6 +39,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -130,22 +131,38 @@ def load_rc8_i18n_contract(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     }
 
 
+_WS_RE = re.compile(r"\s+")
+_PUNCT_SPACE_RE = re.compile(r"\s+([.,!?;:。，！？；：])")
+
+
+def _normalize_ax_text(text: str) -> str:
+    collapsed = _WS_RE.sub(" ", text).strip().lower()
+    return _PUNCT_SPACE_RE.sub(r"\1", collapsed)
+
+
 def _web_area_blobs(nodes: list[Any]) -> list[str]:
     return [n.label_blob for n in nodes if n.in_web_area and n.label_blob]
 
 
 def _web_area_joined(nodes: list[Any]) -> str:
-    return "\n".join(_web_area_blobs(nodes))
+    return _normalize_ax_text(" ".join(_web_area_blobs(nodes)))
 
 
 def _contains_label(nodes: list[Any], needle: str) -> bool:
-    low = needle.lower()
-    return any(low in blob for blob in _web_area_blobs(nodes))
+    norm_needle = _normalize_ax_text(needle)
+    if not norm_needle:
+        return False
+    blobs = _web_area_blobs(nodes)
+    if any(norm_needle in _normalize_ax_text(blob) for blob in blobs):
+        return True
+    # WebKit splits inline <span> fragments (such as `vibe start` in bootstrapView.ts
+    # or `Settings › General` in DesktopTakeoverDialog.tsx) into separate AXStaticText
+    # siblings; match normalized text across AXWebArea descendants as well.
+    return norm_needle in _normalize_ax_text(" ".join(blobs))
 
 
 def _find_label_hits(nodes: list[Any], needles: tuple[str, ...]) -> list[str]:
-    blobs = _web_area_blobs(nodes)
-    return [needle for needle in needles if any(needle.lower() in blob for blob in blobs)]
+    return [needle for needle in needles if _contains_label(nodes, needle)]
 
 
 def _settings_general_state(nodes: list[Any], copy: dict[str, Any]) -> dict[str, Any]:

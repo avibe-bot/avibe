@@ -27,6 +27,46 @@ def test_load_rc8_i18n_contract_reads_all_required_keys_from_repo_catalogs():
     assert len(copy["forbidden_takeover_labels"]) >= 10
 
 
+def test_contains_label_matches_split_webkit_ax_static_text_fragments():
+    from scripts import macos_ax_helper as ax_helper
+
+    def _node(label: str, *, in_web_area: bool = True) -> ax_helper.AXNode:
+        return ax_helper.AXNode(
+            role="AXStaticText",
+            subrole="",
+            depth=2,
+            in_web_area=in_web_area,
+            dom_id="",
+            identifier="",
+            labels=(label,),
+            frame=None,
+            actions=(),
+        )
+
+    copy = rc8.load_rc8_i18n_contract(rc8.REPO_ROOT)
+    # bootstrapView.ts splits `vibe start` into a separate command <span>, producing
+    # three sibling AXStaticText nodes inside AXWebArea.
+    split_nodes = [
+        _node("Run "),
+        _node("vibe start"),
+        _node(" in a terminal, then press Try again."),
+    ]
+    assert rc8._contains_label(split_nodes, copy["unrecovered_cli_do"]) is True
+    assert rc8._contains_label(split_nodes, copy["unrecovered_cli_why"]) is False
+
+    # Punctuation immediately after a nowrap span (e.g. `Settings › General` + `.`) also matches.
+    punct_nodes = [
+        _node("You can switch later in"),
+        _node("Settings › General"),
+        _node("."),
+    ]
+    assert rc8._contains_label(punct_nodes, "You can switch later in Settings › General.") is True
+
+    # Non-web-area chrome nodes are still ignored.
+    outside_nodes = [_node(copy["unrecovered_cli_do"], in_web_area=False)]
+    assert rc8._contains_label(outside_nodes, copy["unrecovered_cli_do"]) is False
+
+
 def test_bootstrap_migration_steps_parser_checks_all_three_steps_and_completed():
     log = (
         '2026-12-21T00:00:01.000Z migration.precheck app="3.2.15-rc.8" outcome="ok"\n'
