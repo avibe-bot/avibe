@@ -323,9 +323,8 @@ it was. The line goes with the next action that succeeds. The foot is where the
 list says what just happened.
 
 **No field for a typed reply.** A row without buttons opens its message, and the
-reader answers there with the context in front of them. Whether a reply typed in
-a conversation opened from a row is bound to that message is not designed
-(section 12).
+reader answers there with the context in front of them; the composer says which
+ask their words answer (section 4.10).
 
 **Times** come from the product's relative-time helper (「3 小时前」, 「1 天前」).
 
@@ -471,6 +470,30 @@ reminder waiting to be confirmed on a device) stay in the shipped block under
 the summary, which shows only them once Vault requests are part of 找你:
 waiting on a device is not proof of waiting on the reader.
 
+### 4.10 A typed reply to an ask (proposed): `ReplySign` (`kit/board/reply.tsx`)
+
+A typed message closes nothing by itself: the interface does not guess which
+ask it answers. So a reply in words is bound to an ask only when the reader can
+see that it is.
+
+- **When.** The reader opens a row that still wants a reply. The conversation
+  opens at that message, and the composer carries the sign. Nothing else arms
+  it: the web conversation has no gesture for replying to one message today, and
+  if one is added it arms the same sign.
+- **What.** One small piece above the composer's box, in the row where staged
+  files sit and drawn as they are (the shipped chip): 「回复」 in muted ink, the
+  ask's subject, and ×. One line; a long subject ends in an ellipsis.
+- **Sending** (typed or spoken) binds the message to that ask. The sign goes,
+  and the row moves to 你回过 with 「你 {at} 回过」 and none of the words: they
+  are in the conversation.
+- **×** makes the message an ordinary one. Nothing is recorded on the row.
+- One sign at a time: opening another row of the same conversation replaces it.
+- It stays with the unsent draft of that conversation, as a staged file does,
+  and goes when the ask is closed meanwhile (its author wrote again, the row was
+  cleared, one of its buttons was tapped).
+- A row that is only worth a look, a replied row and a request to the Vault arm
+  no sign: there is nothing to answer in words.
+
 ## 5. Copy
 
 Chinese is the copy. English is a working translation whose only job so far is
@@ -509,6 +532,8 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.failed.dismiss` | 没清掉，再点一次 | Not cleared. Try again. |
 | `live.asks.failed.undo` | 没撤销，再点一次 | Not undone. Try again. |
 | `live.asks.toBoard` | 现场 | Board |
+| `live.reply.to` | 回复 | Reply to |
+| `live.reply.remove` | 不作为回复 | Send as an ordinary message |
 | `live.asks.others` | 其他会话 | Other Sessions |
 | `live.asks.expires` | {left}后过期 | expires in {left} |
 | `live.expand` | 展开 | Open |
@@ -750,7 +775,7 @@ Everything else uses the existing scales.
 
 ## 11. Frames
 
-67 frames in eight files. `approved` is what the owner himself was shown in its
+74 frames in nine files. `approved` is what the owner himself was shown in its
 present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
@@ -761,6 +786,7 @@ present form.
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
 | `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `board-desktop`, `board-phone`, `list-desktop-en`, `list-phone-en` |
+| `board/reply` | | `desktop`, `desktop-typed`, `desktop-long`, `phone`, `phone-long`, `desktop-en`, `list-after` |
 | `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
@@ -785,6 +811,8 @@ present form.
   in (section 4.7). They are not part of the flow and are not to be built.
 - `board/vault` is a proposal he has not seen (section 4.9). Its `open-*` frames
   show the shipped approval dialog over the list.
+- `board/reply` is a proposal he has not seen (section 4.10): the shipped
+  conversation with the sign above its composer.
 
 Some frames are drawn taller than a screen, because a frame cannot scroll:
 `board/list/desktop*` (so the whole list shows under the summary),
@@ -813,8 +841,6 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
   a cleared row leaving. And a list long enough to scroll inside its popover.
 - A Session that wrote an ask marked as stopping it and is not in 等待中
   (section 4.2).
-- A typed reply bound to an ask: what the composer shows when a conversation is
-  opened from a row, so that the reader sees which message their words answer.
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.
