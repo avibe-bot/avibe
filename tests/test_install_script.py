@@ -315,13 +315,15 @@ def _write_fake_uv(path: Path, uv_log: Path) -> None:
         mkdir -p "$fixture_bin/test-module/vibe"
         touch "$fixture_bin/test-module/vibe/__init__.py"
         cat > "$fixture_bin/test-module/vibe/cli.py" <<'EOF'
-        import subprocess, sys
+        import os, sys
         from pathlib import Path
         def main():
             driver = Path(__file__).resolve().parents[2] / "vibe-test-driver"
             if sys.argv[1:3] == ["__activate-install", "--protocol-version"] and (driver.parent / ".legacy-activation").exists():
                 return 2
-            return subprocess.call(["bash", "-c", driver.read_text(), *sys.argv])
+            # Match the real single-process entry point. A waiting Python
+            # wrapper would itself pin --source-generation through its argv.
+            os.execvp("bash", ["bash", "-c", driver.read_text(), *sys.argv])
         EOF
         cat > "$fixture_bin/vibe" <<'EOF'
         #!{sys.executable}
