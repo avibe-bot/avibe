@@ -241,7 +241,11 @@ def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str,
 
 
 def answer_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, Any]:
-    out = {"count": 0, "estimated_tokens": 0, "line": ANSWER_LINE, "by_day": {}, "by_session": {}}
+    out = {
+        "count": 0, "estimated_tokens": 0, "line": ANSWER_LINE, "by_day": {}, "by_session": {},
+        "stale_bound_replies": 0, "stale_by_day": {}, "stale_by_session": {},
+        "stale_day_basis": "request_message_created_at",
+    }
     if not has_table(conn, "messages"):
         return out
     for row in rows(conn, "SELECT id, session_id, created_at, metadata_json, content_json FROM messages"):
@@ -267,6 +271,26 @@ def answer_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, A
             item = value.setdefault(key, {"count": 0, "estimated_tokens": 0})
             item["count"] += 1
             item["estimated_tokens"] += token_count(ANSWER_LINE)
+    if has_table(conn, "message_answer_operations"):
+        # Refusal receipts have no timestamp. Attribute each operation to its
+        # question's local creation day, not a guessed refusal time.
+        for row in rows(conn, """
+            SELECT o.session_id, m.created_at
+            FROM message_answer_operations o
+            JOIN messages m ON m.id=o.request_id AND m.session_id=o.session_id
+            WHERE o.delivery_id IS NULL
+              AND json_valid(o.receipt_json)
+              AND json_extract(o.receipt_json, '$.outcome')='stale'
+              AND json_extract(o.receipt_json, '$.answer_kind')='text'
+        """):
+            request_day = local_day(row["created_at"])
+            if request_day is None or not start <= request_day <= end:
+                continue
+            day = request_day.isoformat()
+            session = str(row["session_id"] or "unknown")
+            out["stale_bound_replies"] += 1
+            out["stale_by_day"][day] = out["stale_by_day"].get(day, 0) + 1
+            out["stale_by_session"][session] = out["stale_by_session"].get(session, 0) + 1
     return out
 
 

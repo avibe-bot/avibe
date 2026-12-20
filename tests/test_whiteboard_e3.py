@@ -70,6 +70,8 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
         CREATE TABLE session_digest_runs(id TEXT PRIMARY KEY, session_id TEXT, started_at TEXT,
             finished_at TEXT, outcome TEXT, model TEXT, fresh_tokens INTEGER, cache_read_tokens INTEGER,
             cache_write_tokens INTEGER, output_tokens INTEGER, seconds REAL, open_rows_handed_in INTEGER);
+        CREATE TABLE message_answer_operations(session_id TEXT, principal TEXT, operation_id TEXT,
+            request_id TEXT, fingerprint TEXT, choice TEXT, delivery_id TEXT, receipt_json TEXT);
     """)
     conn.execute("INSERT INTO state_meta VALUES (?,?)", (
         "experimental.session-whiteboard", json.dumps({"enabled": True, "enabled_at": "2026-12-10T00:00:00Z"}),
@@ -79,7 +81,7 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
         ("after", "2026-12-12T00:00:00Z", "2026-12-12T00:00:00Z", 100, 20, 120),
     ])
     conn.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (
-        "m1", "after", "2026-12-12T01:00:00Z", "{}",
+        "m1", "after", datetime(2026, 12, 12, 12).astimezone().isoformat(), "{}",
         json.dumps({"envelope": {"subject": "A long enough decision", "closes_matched": False}}),
     ))
     conn.execute("INSERT INTO session_envelopes VALUES (?,?,?,?,?,?,?,?,?,?)", (
@@ -90,6 +92,25 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
         "r1", "after", "2026-12-12T02:00:00Z", "2026-12-12T02:00:03Z", "ready", "m",
         20, 100, 3, 4, 3.0, 1,
     ))
+    # Only undelivered typed stale receipts count, once per operation, on the question's local day.
+    conn.execute("INSERT INTO messages VALUES (?,?,?,?,?)", (
+        "m2", "before", datetime(2026, 12, 8, 12).astimezone().isoformat(), "{}", "{}",
+    ))
+    conn.executemany(
+        "INSERT INTO message_answer_operations (session_id, operation_id, request_id, delivery_id, receipt_json) "
+        "VALUES (?,?,?,?,?)",
+        [
+            (session, op, request, delivery, json.dumps({"outcome": outcome, "answer_kind": kind}))
+            for session, op, request, delivery, outcome, kind in [
+                ("after", "op-1", "m1", None, "stale", "text"),
+                ("after", "op-2", "m1", None, "stale", "text"),
+                ("after", "op-3", "m1", None, "stale", "choice"),
+                ("after", "op-4", "m1", None, "already_handled", "text"),
+                ("after", "op-5", "m1", "delivery", "stale", "text"),
+                ("before", "op-6", "m2", None, "stale", "text"),
+            ]
+        ],
+    )
     conn.commit()
     report = REPORT.report_window(conn, datetime(2026, 12, 12).date(), datetime(2026, 12, 12).date(),
                                  "2026-12-10T00:00:00Z")
@@ -98,6 +119,12 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
     assert report["envelopes"]["count"] == 1
     assert report["envelopes"]["closes_matched_false"] == 1
     assert report["digest_runs"]["runs"] == 1
+    assert report["answers"]["stale_bound_replies"] == 2
+    assert report["answers"]["stale_by_day"] == {"2026-12-12": 2}
+    assert report["answers"]["stale_by_session"] == {"after": 2}
+    assert baseline["answers"]["stale_by_day"] == {"2026-12-08": 1}
+    assert report["parts"]["answers"] == 0
+    assert report["answers"]["stale_day_basis"] == "request_message_created_at"
     assert report["prompt"]["cached_tokens"] > 0
     assert baseline["prompt"]["requests"] == 1
     assert abs(sum(report["share"].values()) - 1.0) < 1e-9
