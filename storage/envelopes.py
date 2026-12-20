@@ -16,6 +16,7 @@ from storage.messages_service import TRANSCRIPT_TYPES
 from vibe.authorization import AuthorizationContext, require_instance_role
 
 _LIMIT = 100
+_OPEN_WINDOW = 2048
 _OPEN = 'closed_at IS NULL'
 
 
@@ -87,7 +88,7 @@ def _rows(conn, mask, chat, limit, sid=None):
     from core.message_answers import revision
     where, args = ('', ()) if sid is None else ('AND session_id=?', (sid,))
     # Limit physical open candidates too, even if a caller cannot read any of them.
-    window = 2048 if sid is None else 256
+    window = _OPEN_WINDOW if sid is None else 256
     candidates = conn.exec_driver_sql(f'''
         SELECT message_id, session_id, subject, expects, when_, created_at, answered_at FROM session_envelopes
         WHERE {_OPEN} {where} ORDER BY created_at DESC, message_id DESC LIMIT ?
@@ -135,10 +136,12 @@ def _reply_totals(conn, mask, sid):
     blocked = False
     for mid, when, author, kind, seq in conn.exec_driver_sql(f'''
         SELECT e.message_id,e.when_,m.author,m.type,m.context_seq
-        FROM session_envelopes e CROSS JOIN messages m
-        WHERE e.session_id=? AND e.{_OPEN} AND e.expects='reply' AND e.answered_at IS NULL
+        FROM (SELECT message_id,session_id,when_,expects,answered_at FROM session_envelopes
+              WHERE session_id=? AND {_OPEN} ORDER BY created_at DESC,message_id DESC LIMIT ?) e
+        CROSS JOIN messages m
+        WHERE e.expects='reply' AND e.answered_at IS NULL
           AND m.id=e.message_id AND m.session_id=e.session_id
-    ''', (sid,)):
+    ''', (sid, _OPEN_WINDOW)):
         if visible_target(mask, sid, mid, author, kind, seq):
             count += 1
             blocked |= when == 'blocked'

@@ -6,7 +6,7 @@ from itertools import chain, islice
 
 from sqlalchemy.engine import Connection
 
-from core.bots import bot_display_name
+from core.bots import bot_display_name, list_bots_by_recent_use
 from core.services import who_digest
 from core.services.who import COUNT_WINDOW, Roster, _chunks, _instant, _placeholders
 from storage import envelopes
@@ -38,13 +38,15 @@ def _facts(roster, ids):
     return roster.query(f"""
         SELECT s.id, s.title, s.agent_backend, coalesce(s.last_active_at,s.created_at) AS activity,
                coalesce(l.started_at,l.created_at) AS running_since, t.terminal_at,
-               (t.terminal_outcome='failed' OR (t.terminal_outcome='not_written'
-                AND t.terminal_evidence_kind='definitive_prewrite_failure'
-                AND CASE WHEN json_valid(t.terminal_evidence_json)
-                    THEN json_type(t.terminal_evidence_json,'$.retire_input')='true' END)) AS failed
+               ((t.terminal_outcome='failed' AND coalesce(t.settled_by,'') NOT IN ('restarted','stopped'))
+                OR (t.terminal_outcome='not_written' AND t.terminal_evidence_kind='definitive_prewrite_failure'
+                    AND CASE WHEN json_valid(t.terminal_evidence_json) THEN
+                        json_type(t.terminal_evidence_json,'$.retire_input')='true' OR
+                        json_type(t.terminal_evidence_json,'$.requires_explicit_retry')='true' END)) AS failed
         FROM agent_sessions s
         LEFT JOIN session_turns l ON l.session_id=s.id AND l.state in ('starting', 'active')
         LEFT JOIN session_turns t ON t.id=(SELECT id FROM session_turns WHERE session_id=s.id
+                                          AND state='terminal' AND start_attempt_id IS NOT NULL
                                           ORDER BY created_at DESC,id DESC LIMIT 1)
         WHERE s.id IN ({_placeholders(len(ids))}) AND s.status='active'
     """, *ids)
@@ -111,16 +113,20 @@ def _classify(roster, context, today, ids):
 
 def _bots(roster, context, language):
     lanes = envelopes.lanes_for_sessions(roster.conn, roster.bots, context=context)
+    if not lanes:
+        return
     digests = roster.digest_source.read_many(list(lanes))
-    for sid, bot in roster.bots.items():
-        if sid not in lanes or lanes[sid]['bot_handle'] != bot.handle:
+    facts = {r['id']: r for r in _facts(roster, list(lanes))}
+    for bot in list_bots_by_recent_use(roster.conn, visible_only=True):
+        sid = bot.session_id
+        if sid not in facts or lanes[sid]['bot_handle'] != bot.handle:
             continue
-        row = roster.session(sid)
-        state, since = roster.state(row)
+        row = facts[sid]
+        state, since = roster.live_state(sid) or ('idle', row['terminal_at'] or row['activity'])
         digest = who_digest.view(digests.get(sid), now=roster.now, session_state=state, state_since=since)
         sentence = digest['tags'].get('doing') if digest['currency'] == 'fresh' else None
         if not sentence:
-            own = roster.own(row)
+            own = roster.own(roster.session(sid))
             sentence = own['text'] if own and not own['possibly_stale'] else None
         yield dict(handle=bot.handle, name=bot_display_name(bot.agent, language) or bot.handle, sentence=sentence)
 

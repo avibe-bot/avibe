@@ -747,7 +747,7 @@ class Roster:
     def pending_candidates(self):
         """Bounded index seeds, not evidence of a wait or permission to see it."""
         for sql in (
-            "SELECT session_id FROM session_envelopes WHERE closed_at IS NULL "
+            "SELECT DISTINCT session_id FROM session_envelopes WHERE closed_at IS NULL "
             "ORDER BY created_at DESC,message_id DESC",
             "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued'",
             "SELECT session_id FROM run_definitions WHERE definition_type='watch' AND enabled=1 "

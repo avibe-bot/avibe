@@ -29,7 +29,7 @@ def _stamp(dt):
     return dt.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
-def _turn(conn, sid, outcome='completed', *, at=MIDNIGHT, evidence=None, kind=None):
+def _turn(conn, sid, outcome='completed', *, at=MIDNIGHT, evidence=None, kind=None, settled_by=None):
     tid = sid + _stamp(at)
     conn.execute(session_turns.insert().values(
         id=tid, session_id=sid, initial_delivery_id=tid, state='terminal' if outcome else 'active',
@@ -37,7 +37,7 @@ def _turn(conn, sid, outcome='completed', *, at=MIDNIGHT, evidence=None, kind=No
         start_receipt_outcome='not_written' if outcome == 'not_written' else 'accepted',
         created_at=_stamp(at), updated_at=_stamp(at), started_at=_stamp(at),
         terminal_at=_stamp(at) if outcome else None, terminal_outcome=outcome,
-        terminal_evidence_kind=kind, terminal_evidence_json=json.dumps(evidence or {}),
+        terminal_evidence_kind=kind, terminal_evidence_json=json.dumps(evidence or {}), settled_by=settled_by,
     ))
 
 
@@ -64,21 +64,55 @@ def test_board_http_switch_and_role_floor(management_http):
     assert management_http('viewer')('GET', '/api/board').status_code == 403
 
 
-def test_only_terminal_failure_or_confirmed_retired_input_counts_as_system_stuck(db):
+@pytest.mark.parametrize('kind', ['service_shutdown_deferred_successor', 'replacement_run_canceled', None])
+def test_an_unstarted_replacement_cannot_hide_the_turn_that_failed_after_midnight(db, kind):
+    session_digest.update_settings(db, {'enabled': True})
+    session(db, 'night', at=_stamp(OLD))
+    _turn(db, 'night', 'failed', at=OLD - timedelta(minutes=2))
+    db.exec_driver_sql('UPDATE session_turns SET terminal_at=?', (_stamp(MIDNIGHT),))
+    db.execute(session_turns.insert().values(
+        id='replacement', session_id='night', initial_delivery_id='replacement', backend='vibey',
+        state='terminal' if kind else 'waiting', created_at=_stamp(OLD), updated_at=_stamp(OLD),
+        terminal_at=_stamp(OLD) if kind else None, terminal_outcome='not_written' if kind else None,
+        terminal_evidence_kind=kind,
+    ))
+    row = _cards(db)['night']
+    assert (row['state'], row['state_at']) == ('stuck', _stamp(MIDNIGHT))
+
+
+@pytest.mark.parametrize('settled_by,kind', [('stopped', 'runtime_gone'), ('restarted', 'service_shutdown')])
+def test_control_interruptions_are_not_session_failures(db, settled_by, kind):
+    session_digest.update_settings(db, {'enabled': True})
+    session(db, 'interrupted')
+    _turn(db, 'interrupted', 'failed', settled_by=settled_by, kind=kind)
+    assert _cards(db)['interrupted']['state'] == 'done'
+
+
+def test_permanent_prewrite_failure_needs_retry_even_though_input_remains_queued(db):
+    session_digest.update_settings(db, {'enabled': True})
+    for sid, retry in [('permanent', True), ('transient', False)]:
+        session(db, sid)
+        _turn(db, sid, 'not_written', kind='definitive_prewrite_failure', evidence={'requires_explicit_retry': retry})
+        db.execute(message_deliveries.insert().values(
+            id=sid, session_id=sid, priority='p1', state='queued', snapshot_json='{}',
+            dispatch_sha256='d', snapshot_sha256='s', submitted_at=_stamp(NOW), updated_at=_stamp(NOW),
+        ))
+    assert {sid: row['state'] for sid, row in _cards(db).items()} == {'permanent': 'stuck', 'transient': 'wait'}
+
+
+def test_system_failure_requires_a_failed_turn_or_a_permanent_prewrite_error(db):
     session_digest.update_settings(db, {'enabled': True})
     for sid, outcome, kind, retired in (
         ('failure', 'failed', None, False), ('stop', 'canceled', None, False),
         ('resend', 'not_written', 'definitive_prewrite_failure', True),
         ('requeue', 'not_written', 'definitive_prewrite_failure', False),
-        ('shutdown', 'not_written', 'service_shutdown_deferred_successor', False),
-        ('replacement', 'not_written', 'replacement_run_canceled', False),
         ('prewrite-stop', 'not_written', 'user_stop_before_native_write', True),
         ('success', 'completed', None, False),
     ):
         session(db, sid, at=_stamp(OLD))
         _turn(db, sid, outcome, kind=kind, evidence={'retire_input': retired})
     cards = _cards(db)
-    assert len(cards) == 8
+    assert len(cards) == 6
     for sid, row in cards.items():
         assert row['state'] == ('stuck' if sid in ('failure', 'resend') else 'done')
         assert row['state_at'] == _stamp(MIDNIGHT) and row['state_source'] == 'system'
@@ -147,8 +181,39 @@ def test_an_old_blocker_survives_the_envelope_display_limit(db):
             message_id=mid, session_id='many', subject=mid, subject_key=mid, created_at=_stamp(OLD),
             expects='reply', when_='blocked' if i == 0 else 'today',
         ))
+    plans = []
+
+    def explain(conn, cursor, sql, params, *args):
+        if 'CROSS JOIN messages m' in sql and 'session_envelopes' in sql:
+            plans.extend(row[3] for row in cursor.execute('EXPLAIN QUERY PLAN ' + sql, params))
+
+    event.listen(db, 'before_cursor_execute', explain)
     row = _cards(db)['many']
     assert row['asks_open'] == 101 and row['blocked']
+    assert any('SEARCH' in p and 'ix_session_envelopes_open_session' in p for p in plans), plans
+    assert any('SEARCH m ' in p and '(id=?)' in p for p in plans), plans
+    assert not any('TEMP B-TREE FOR ORDER BY' in p for p in plans), plans
+
+
+def test_busy_session_has_a_bounded_overflow_window_and_cannot_evict_another_ask(db):
+    session_digest.update_settings(db, {'enabled': True})
+    for sid in ('older', 'busy'):
+        session(db, sid)
+        message(db, sid, sid, 'result', 'Question', _stamp(OLD))
+        db.execute(session_envelopes.insert().values(
+            message_id=sid, session_id=sid, subject=sid, subject_key=sid, created_at=_stamp(OLD),
+            expects='reply', when_='blocked',
+        ))
+    # Newer read notices occupy the full physical overflow window. The older
+    # Session must still be seeded, but busy's ask is outside its own window.
+    db.exec_driver_sql('''WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+        INSERT INTO session_envelopes(message_id,session_id,subject,subject_key,created_at,expects,when_)
+        SELECT 'm'||i,'busy','news'||i,'news'||i,?,'read','today' FROM n''', (_stamp(NOW),))
+    db.exec_driver_sql('''INSERT INTO messages(id, session_id, platform, author, type, content_json,
+                                              metadata_json, created_at, updated_at)
+        SELECT message_id,session_id,'avibe','agent','result','{}','{}',created_at,created_at
+        FROM session_envelopes WHERE expects='read' ''')
+    assert set(_cards(db)) == {'older'}
 
 
 def test_old_sessions_share_roster_waits_and_only_queued_inputs_or_open_reply_envelopes_add_waits(db):
@@ -184,16 +249,31 @@ def test_old_sessions_share_roster_waits_and_only_queued_inputs_or_open_reply_en
     assert 'queued' not in _cards(db)
 
 
+def _bot(db, handle, name):
+    sid = 'ses_' + handle
+    session(db, sid, at=_stamp(OLD))
+    db.execute(agents.insert().values(
+        id=handle, name=handle, normalized_name=handle, backend='vibey', enabled=1, source='user',
+        metadata_json=json.dumps({'bot': {'display_name': name, 'handle': handle}}),
+        created_at=_stamp(OLD), updated_at=_stamp(OLD),
+    ))
+    db.exec_driver_sql('UPDATE agent_sessions SET agent_id=?,metadata_json=? WHERE id=?', (handle, '{"kind":"bot"}', sid))
+    return sid
+
+
+def test_bot_lanes_follow_workbench_recent_use_not_creation_order(db):
+    session_digest.update_settings(db, {'enabled': True})
+    for handle in ('alpha', 'beta'):
+        _bot(db, handle, handle.title())
+    message(db, 'ses_beta', 'newest', 'user', 'Hi', _stamp(NOW))
+    assert [b['handle'] for b in read_board(db, MEMBER, 'en', now=NOW)['bots']] == ['beta', 'alpha']
+
+
 def test_bot_sentence_fallback_and_unreadable_ancestor_never_supplies_a_lane_or_title(db):
     session_digest.update_settings(db, {'enabled': True})
-    sid = 'ses_team'
-    db.execute(agents.insert().values(
-        id='team', name='team', normalized_name='team', backend='vibey', enabled=1, source='user',
-        metadata_json='{"bot":{"display_name":"Team","handle":"team"}}', created_at=_stamp(OLD), updated_at=_stamp(OLD),
-    ))
-    for s in (sid, 'parent', 'worker'):
+    sid = _bot(db, 'team', 'Team')
+    for s in ('parent', 'worker'):
         session(db, s, at=_stamp(OLD))
-    db.exec_driver_sql('UPDATE agent_sessions SET agent_id=?,metadata_json=? WHERE id=?', ('team', '{"kind":"bot"}', sid))
     _run(db, 'parent', sid, 'a')
     _run(db, 'worker', 'parent', 'b', 'a')
     _turn(db, 'worker')
