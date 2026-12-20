@@ -1,0 +1,42 @@
+name: Desktop first-open attach
+
+# Dispatch-only check that Desktop's first open over a script-installed service
+# adopts the running service on the fast path without replacing it or altering
+# ~/.avibe or LaunchAgents.
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release tag (e.g. gh-v3.2.15rc4 or v3.2.15)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-first-open-attach
+  cancel-in-progress: false
+
+jobs:
+  attach:
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify Desktop first-open attach over script-installed service
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 scripts/smoke_desktop_first_open_attach.py
+      - name: Upload only the closed-field attach verdict
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: desktop-first-open-attach-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/desktop-first-open-attach.json
+          if-no-files-found: error
+          retention-days: 7

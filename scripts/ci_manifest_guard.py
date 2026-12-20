@@ -31,6 +31,7 @@ WORKFLOW_NAMES = {
     "desktop-shell-nightly.yml",
     "windows-driver.yml",
     "desktop-native-update-acceptance.yml",
+    "desktop-first-open-attach.yml",
     "web-fetch-runtime.yml",
     "ui-browser-main-flow-smoke.yml",
     "release_ai.yml",
