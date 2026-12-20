@@ -32,7 +32,10 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Install npm with trusted publishing support
-        run: npm install -g npm@latest
+        # OIDC publishing requires npm >=11.5.1; verify the CLI selected on PATH.
+        run: |
+          npm install -g npm@12.2.3
+          test "$(npm --version)" = "12.2.3"
 
       - name: Test npm entrypoint
         working-directory: npm/avibe

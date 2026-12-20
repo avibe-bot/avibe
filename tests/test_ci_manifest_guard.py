@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,17 @@ def test_npm_publish_uses_only_the_admitted_dispatch_commit(tmp_path: Path) -> N
         assert (result.returncode == 0) == allowed, ref
         if not allowed:
             assert "::error::" in result.stdout, ref
+
+
+def test_npm_publish_pins_the_trusted_publishing_cli() -> None:
+    path = Path(__file__).resolve().parents[1] / ".github/workflows/publish_npm.yml"
+    steps = guard.read_yaml(path)["jobs"]["publish"]["steps"]
+    install, = [step for step in steps if "npm install -g" in step.get("run", "")]
+    publish, = [step for step in steps if step.get("run", "").startswith("npm publish ")]
+    assert steps.index(install) < steps.index(publish)
+    assert "if" not in install and "continue-on-error" not in install
+    match = re.fullmatch(r'npm install -g npm@(\d+\.\d+\.\d+)\ntest "\$\(npm --version\)" = "\1"', install["run"].strip())
+    assert match and tuple(map(int, match[1].split("."))) >= (11, 5, 1)
 
 
 def put(root: Path, name: str, content: str) -> Path:
