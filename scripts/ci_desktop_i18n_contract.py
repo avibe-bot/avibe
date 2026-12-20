@@ -74,7 +74,9 @@ STRUCTURED_NOTICE_CODES = frozenset({
     "registry_phase_unknown",
     "registry_recovery_files_present",
     "registry_unreadable",
-    "takeover_unrecovered",
+    "takeover_unrecovered_cli",
+    "takeover_unrecovered_desktop",
+    "takeover_unrecovered_reinstall",
 })
 DISK_SPACE_NOTICE_CODE = "insufficient_disk_space"
 EXPECTED_NOTICE_CODES = tuple(sorted(PLAIN_NOTICE_CODES | STRUCTURED_NOTICE_CODES | {DISK_SPACE_NOTICE_CODE}))

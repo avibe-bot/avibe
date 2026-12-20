@@ -41,12 +41,15 @@
       "close": "关闭",
       "checking": "正在检查版本与环境…",
       "failedRestored": "没能完成切换，已恢复为你原来的命令行版 Avibe（登录自启设置也已保持原样）。你可以继续正常使用，稍后在「设置 › 常规」里再试。",
+      "unrecoveredCli": "上次切换没有完成，也没能自动恢复。数据和会话都还在。请在终端里运行 vibe start，然后重新打开 Avibe。",
+      "unrecoveredDesktop": "上次切换没有完成，也没能自动恢复。数据和会话都还在。请退出 Avibe 桌面端，再重新打开。",
       "refused": {
         "databaseAhead": "当前数据版本高于这个桌面应用支持的版本。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
-        "newerRuntime": "当前命令行版 Avibe 版本高于这个桌面应用。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
+        "newerRuntime": "命令行版 Avibe（v{{runtimeVersion}}）比当前桌面应用（v{{appVersion}}）更新。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
+        "newerRuntimeNoVersions": "当前命令行版 Avibe 版本高于这个桌面应用。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
         "versionCheckUnavailable": "暂时无法确认命令行版 Avibe 的版本。没有改动任何内容；请稍后再试。",
         "databaseCheckUnavailable": "暂时无法检查当前数据版本。没有改动任何内容；请稍后再试。",
-        "unverifiedLauncher": "未能确认这台电脑上的命令行安装来源。没有改动任何内容。",
+        "unverifiedLauncher": "未能确认这台电脑上的命令行安装来源。没有改动任何内容；可重新运行官方安装脚本后，在「设置 › 常规」里再试。",
         "bundledUnavailable": "这个桌面应用不包含内置 Avibe 运行环境。没有改动任何内容。",
         "targetChanged": "当前连接的 Avibe 服务已变化。没有改动任何内容；请稍后再试。",
         "pendingRecovery": "上次切换尚未恢复完成。没有改动任何内容；请先重启 Avibe 桌面应用。",
@@ -64,8 +67,11 @@
       "managedDescription": "启停和更新由桌面端管理，终端里的 vibe 命令照常可用。",
       "reasons": {
         "newerRuntime": "请先更新 Avibe 桌面应用后再切换",
+        "databaseAhead": "请先更新 Avibe 桌面应用后再切换",
         "pendingRecovery": "请先重启 Avibe 桌面应用以完成上次恢复",
         "versionCheckUnavailable": "暂时无法确认命令行版 Avibe 的版本",
+        "databaseCheckUnavailable": "暂时无法检查当前数据版本",
+        "unverifiedLauncher": "请先重新运行官方安装脚本后再切换",
         "generic": "暂时无法切换"
       }
     }
@@ -154,8 +160,16 @@
       "takeover_updating_cli": "正在更新终端里的 vibe 命令…",
       "takeover_rolling_back": "切换未能完成，正在恢复命令行版 Avibe…",
       "takeover_recovering": "上次切换没有完成，正在恢复…",
-      "takeover_unrecovered": {
+      "takeover_unrecovered_cli": {
         "do": "在终端里运行 vibe start，然后点「重试」。",
+        "why": "上次切换没有完成，也没能自动恢复。数据和会话都还在。"
+      },
+      "takeover_unrecovered_desktop": {
+        "do": "退出 Avibe 桌面端，再重新打开。",
+        "why": "上次切换没有完成，也没能自动恢复。数据和会话都还在。"
+      },
+      "takeover_unrecovered_reinstall": {
+        "do": "重新运行 Avibe 安装脚本，然后点「重试」。",
         "why": "上次切换没有完成，也没能自动恢复。数据和会话都还在。"
       }
     },

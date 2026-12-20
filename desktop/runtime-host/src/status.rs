@@ -80,8 +80,15 @@ pub enum BootstrapNoticeCode {
     TakeoverRollingBack,
     /// Desktop launched or retried with an unfinished take-over journal and is recovering it.
     TakeoverRecovering,
-    /// Take-over did not finish and could not automatically restore the service.
-    TakeoverUnrecovered,
+    /// Take-over did not finish and could not automatically restore the CLI service
+    /// while the original script launcher is still intact (stages 1–2).
+    TakeoverUnrecoveredCli,
+    /// Take-over did not finish and could not automatically restore after the bundled
+    /// Runtime started under the fence or the trampoline has a valid pointer (stages 3b, 4a).
+    TakeoverUnrecoveredDesktop,
+    /// Take-over did not finish and could not automatically restore while the terminal
+    /// trampoline is installed with a missing or invalid runtime pointer (stage 4b).
+    TakeoverUnrecoveredReinstall,
 }
 
 /// Typed, bounded arguments for one localized bootstrap notice.
@@ -304,15 +311,28 @@ impl BootstrapStatus {
     }
 
     /// Take-over did not finish and could not automatically restore the service.
-    /// Origin is omitted so the card renders only the recovery action, explanation,
-    /// and Retry control (matching `ui/design: desktop/takeover/unrecovered`).
-    pub fn takeover_unrecovered() -> Self {
+    /// Origin is omitted so the card renders only the recovery action and
+    /// explanation (matching `ui/design: desktop/takeover/unrecovered`).
+    /// `TakeoverUnrecoveredCli` (stages 1–2) and `TakeoverUnrecoveredReinstall`
+    /// (stage 4b) are retryable; `TakeoverUnrecoveredDesktop` (stages 3b, 4a)
+    /// instructs the user to quit and reopen Avibe Desktop without a Retry button.
+    pub fn takeover_unrecovered(code: BootstrapNoticeCode) -> Self {
+        debug_assert!(matches!(
+            code,
+            BootstrapNoticeCode::TakeoverUnrecoveredCli
+                | BootstrapNoticeCode::TakeoverUnrecoveredDesktop
+                | BootstrapNoticeCode::TakeoverUnrecoveredReinstall
+        ));
+        let retryable = matches!(
+            code,
+            BootstrapNoticeCode::TakeoverUnrecoveredCli | BootstrapNoticeCode::TakeoverUnrecoveredReinstall
+        );
         Self {
             phase: BootstrapPhase::Failed,
             origin: String::new(),
             attempt: 0,
-            notice: BootstrapNotice::new(BootstrapNoticeCode::TakeoverUnrecovered),
-            retryable: true,
+            notice: BootstrapNotice::new(code),
+            retryable,
         }
     }
 }
@@ -447,7 +467,15 @@ mod tests {
             (BootstrapNoticeCode::TakeoverUpdatingCli, "takeover_updating_cli"),
             (BootstrapNoticeCode::TakeoverRollingBack, "takeover_rolling_back"),
             (BootstrapNoticeCode::TakeoverRecovering, "takeover_recovering"),
-            (BootstrapNoticeCode::TakeoverUnrecovered, "takeover_unrecovered"),
+            (BootstrapNoticeCode::TakeoverUnrecoveredCli, "takeover_unrecovered_cli"),
+            (
+                BootstrapNoticeCode::TakeoverUnrecoveredDesktop,
+                "takeover_unrecovered_desktop",
+            ),
+            (
+                BootstrapNoticeCode::TakeoverUnrecoveredReinstall,
+                "takeover_unrecovered_reinstall",
+            ),
         ];
         for (code, expected) in cases {
             assert_eq!(serde_json::to_value(code).expect("code serializes"), expected);
@@ -468,14 +496,32 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(keys, ["attempt", "notice", "origin", "phase", "retryable"]);
 
-        let unrecovered = serde_json::to_value(BootstrapStatus::takeover_unrecovered()).expect("unrecovered");
-        assert_eq!(unrecovered["phase"], "failed");
-        assert_eq!(unrecovered["origin"], "");
-        assert_eq!(unrecovered["notice"]["code"], "takeover_unrecovered");
-        assert_eq!(unrecovered["retryable"], true);
-        let mut unrec_keys: Vec<&str> = unrecovered.as_object().unwrap().keys().map(String::as_str).collect();
-        unrec_keys.sort_unstable();
-        assert_eq!(unrec_keys, ["attempt", "notice", "origin", "phase", "retryable"]);
+        for (code, expected, expected_retryable) in [
+            (
+                BootstrapNoticeCode::TakeoverUnrecoveredCli,
+                "takeover_unrecovered_cli",
+                true,
+            ),
+            (
+                BootstrapNoticeCode::TakeoverUnrecoveredDesktop,
+                "takeover_unrecovered_desktop",
+                false,
+            ),
+            (
+                BootstrapNoticeCode::TakeoverUnrecoveredReinstall,
+                "takeover_unrecovered_reinstall",
+                true,
+            ),
+        ] {
+            let unrecovered = serde_json::to_value(BootstrapStatus::takeover_unrecovered(code)).expect("unrecovered");
+            assert_eq!(unrecovered["phase"], "failed");
+            assert_eq!(unrecovered["origin"], "");
+            assert_eq!(unrecovered["notice"]["code"], expected);
+            assert_eq!(unrecovered["retryable"], expected_retryable);
+            let mut unrec_keys: Vec<&str> = unrecovered.as_object().unwrap().keys().map(String::as_str).collect();
+            unrec_keys.sort_unstable();
+            assert_eq!(unrec_keys, ["attempt", "notice", "origin", "phase", "retryable"]);
+        }
     }
 
     #[test]

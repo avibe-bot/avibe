@@ -1708,21 +1708,22 @@ fn bootstrap_status(window: Webview, app: AppHandle) -> Result<Option<BootstrapS
 /// Starts another bootstrap run after a failure. Returns as soon as the run is
 /// scheduled; progress arrives through [`STATUS_EVENT`].
 ///
-/// When no pending take-over journal exists (fresh install, upgraded home, or
-/// ordinary recovery), executes the exact `spawn_bootstrap(..., Retry)` path
-/// without touching `desktop-migration.json`. When an unrecovered take-over
-/// journal is pending, reconciles that journal first (`takeover_recovering`)
+/// When no pending take-over journal exists for the CURRENT `AVIBE_HOME` (fresh
+/// install, upgraded home, or ordinary recovery — even if another home has a
+/// stale journal), executes the exact `spawn_bootstrap(..., Retry)` path
+/// without touching `desktop-migration.json`. When THIS home has an unrecovered
+/// take-over journal, reconciles that journal first (`takeover_recovering`)
 /// before handing off to bootstrap or re-showing `takeover_unrecovered`.
 #[tauri::command]
 fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
     ensure_shell_ui(&window)?;
-    if !migration::has_pending_journals(&app) {
+    if !migration::has_pending_journal_for_current_home(&app) {
         return Ok(spawn_bootstrap(app, BootstrapTrigger::Retry));
     }
-    Ok(spawn_journal_recovery_and_bootstrap(app))
+    Ok(spawn_retry_journal_recovery_and_bootstrap(app))
 }
 
-fn spawn_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
+fn spawn_retry_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
     if !app.state::<Shell>().is_bootstrap_ready() {
         return false;
     }
@@ -1734,27 +1735,27 @@ fn spawn_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
         return false;
     }
     tauri::async_runtime::spawn(async move {
-        run_startup_journal_recovery_and_bootstrap(app).await;
+        match migration::recover_pending_journal_for_current_home(&app).await {
+            migration::StartupRecoveryResult::Unrecovered(code) => {
+                publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(code));
+                let _ = app.state::<Shell>().activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_IDLE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                refresh_latest_tray(&app);
+            }
+            // Positive reconciliation cleared the temporary startup-recovery fence
+            // and proved a live service is running; Recovery adopts either `Mine`
+            // or `Unmanaged` without forcing a handover. If the journal vanished
+            // before recovery (`NonePending`), Recovery keeps any `#5882` fence.
+            migration::StartupRecoveryResult::Recovered | migration::StartupRecoveryResult::NonePending => {
+                spawn_owned_bootstrap(app, BootstrapTrigger::Recovery);
+            }
+        }
     });
     true
-}
-
-async fn run_startup_journal_recovery_and_bootstrap(app: AppHandle) {
-    match migration::recover_pending_journals_on_startup(&app).await {
-        migration::StartupRecoveryResult::Unrecovered => {
-            publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered());
-            let _ = app.state::<Shell>().activity.compare_exchange(
-                ACTIVITY_BOOTSTRAP,
-                ACTIVITY_IDLE,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            refresh_latest_tray(&app);
-        }
-        migration::StartupRecoveryResult::NonePending | migration::StartupRecoveryResult::Recovered => {
-            spawn_owned_bootstrap(app, BootstrapTrigger::Launch);
-        }
-    }
 }
 
 /// Opens installation guidance in the system browser.
@@ -2187,10 +2188,46 @@ fn recover_after_readiness_loss(
 
 /// Hands the shell back to bootstrap and, only once that succeeded, gives up
 /// the notification connection the abandoned origin owned.
-pub(crate) fn return_to_bootstrap(app: &AppHandle) -> bool {
+fn return_to_bootstrap(app: &AppHandle) -> bool {
     if !restore_bootstrap_view(app) {
         return false;
     }
+    notifications::stop(app);
+    true
+}
+
+/// Navigates the main window to the shell's bootstrap page for live take-over
+/// progress, returning `true` ONLY when `window.navigate(bootstrap_url)`
+/// actually ran and succeeded (unlike `restore_bootstrap_view`, never returns
+/// `true` without navigating when `instance_client` withholds window ownership).
+pub(crate) fn return_to_bootstrap_page(app: &AppHandle) -> bool {
+    let client_enabled = instance_client::enabled(app);
+    let _client_navigation = instance_client::bootstrap_navigation(app);
+    if client_enabled && _client_navigation.is_none() {
+        return false;
+    }
+    let (Some(bootstrap_url), latest) = ({
+        let shell = app.state::<Shell>();
+        (
+            shell.bootstrap_url.lock().ok().and_then(|url| url.clone()),
+            shell.latest.clone(),
+        )
+    }) else {
+        return false;
+    };
+    if !is_shell_ui_url(&bootstrap_url) {
+        return false;
+    }
+    let Some(window) = instance_client::active_webview(app) else {
+        return false;
+    };
+    if let Ok(mut latest) = latest.lock() {
+        *latest = None;
+    }
+    if window.navigate(bootstrap_url).is_err() {
+        return false;
+    }
+    let _ = set_active_origin(app, None);
     notifications::stop(app);
     true
 }
@@ -2542,7 +2579,23 @@ fn start_bootstrap_when_shell_url_ready(
                     .is_ok()
                 {
                     tauri::async_runtime::spawn(async move {
-                        run_startup_journal_recovery_and_bootstrap(app).await;
+                        match migration::recover_pending_journals_on_startup(&app).await {
+                            migration::StartupRecoveryResult::Unrecovered(code) => {
+                                publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(code));
+                                let _ = app.state::<Shell>().activity.compare_exchange(
+                                    ACTIVITY_BOOTSTRAP,
+                                    ACTIVITY_IDLE,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                                refresh_latest_tray(&app);
+                            }
+                            migration::StartupRecoveryResult::NonePending
+                            | migration::StartupRecoveryResult::Recovered => {
+                                let trigger = BootstrapTrigger::Launch;
+                                spawn_owned_bootstrap(app, trigger);
+                            }
+                        }
                     });
                 }
             }

@@ -648,6 +648,8 @@ pub struct TakeoverOfferStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_outcome_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_outcome: Option<TakeoverOutcome>,
 }
 
@@ -658,6 +660,55 @@ pub enum JournalRecoveryOutcome {
     CompletedAlreadyRunning,
     RolledBack,
     RollbackIncomplete,
+}
+
+/// Engine-derived classification of an unrecovered take-over state, matching
+/// `docs/plans/desktop-migration-unrecovered-state-table.md` so the shell
+/// picks the exact recovery card from engine facts rather than guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrecoveredStateKind {
+    /// Stages 1–2: script launcher is intact and bundled Runtime is not serving under the fence.
+    CliLauncherIntact,
+    /// Stages 3b & 4a: bundled Runtime is serving (`Presence::Mine`) under the fence,
+    /// or the terminal trampoline is installed with a valid runtime pointer.
+    DesktopReopen,
+    /// Stage 4b: terminal trampoline is installed AND the runtime pointer/target is
+    /// missing or invalid while `Presence::Mine` is not serving.
+    ReinstallCli,
+}
+
+/// Pure discriminator mapping verified engine facts (`Presence`, launcher kind,
+/// and runtime pointer validity) to the three unrecovered card states.
+pub fn classify_unrecovered_state(
+    presence: &Presence,
+    launcher_is_trampoline: bool,
+    pointer_valid: bool,
+) -> UnrecoveredStateKind {
+    if matches!(presence, Presence::Mine { .. }) {
+        return UnrecoveredStateKind::DesktopReopen;
+    }
+    if launcher_is_trampoline {
+        return if pointer_valid {
+            UnrecoveredStateKind::DesktopReopen
+        } else {
+            UnrecoveredStateKind::ReinstallCli
+        };
+    }
+    UnrecoveredStateKind::CliLauncherIntact
+}
+
+/// Inspects live engine facts (presence, launcher kind, and runtime pointer
+/// validity) to classify an unrecovered take-over state.
+pub async fn inspect_unrecovered_state<O: TakeoverOps>(ops: &O, launcher: &Path) -> UnrecoveredStateKind {
+    let presence = ops.probe_bundled_presence().await;
+    let launcher_is_trampoline = ops.is_trampoline_launcher(launcher).await;
+    let pointer_valid = if launcher_is_trampoline {
+        ops.has_valid_trampoline_pointer().await
+    } else {
+        false
+    };
+    classify_unrecovered_state(&presence, launcher_is_trampoline, pointer_valid)
 }
 
 /// Result of running one clean-env external script CLI verb.
@@ -802,6 +853,20 @@ pub trait TakeoverOps: Send + Sync {
     /// `launcher` was not yet replaced). Returns `true` iff the original script
     /// launcher is in place.
     async fn restore_trampoline_backup(&self, launcher: &Path, backup_dir: &Path) -> bool;
+
+    /// Returns `true` iff `launcher` is currently Desktop's terminal `vibe` trampoline.
+    async fn is_trampoline_launcher(&self, launcher: &Path) -> bool {
+        let path = launcher.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::trampoline::is_desktop_trampoline(&path))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` iff `current-runtime.json` is readable, valid, and points
+    /// at an existing bundled runtime root with its marker and Python interpreter.
+    async fn has_valid_trampoline_pointer(&self) -> bool {
+        false
+    }
 }
 
 /// Executes the take-over state machine once, with affirmative pre-checks
@@ -2290,6 +2355,26 @@ impl TakeoverOps for HostTakeoverOps {
         .await
         .unwrap_or(false)
     }
+
+    async fn has_valid_trampoline_pointer(&self) -> bool {
+        let Some(install_root) = self.host.private_install_root() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(&install_root) else {
+                return false;
+            };
+            let Some(pointer) = crate::trampoline::read_current_runtime_pointer(&pointer_path) else {
+                return false;
+            };
+            let runtime_root = PathBuf::from(&pointer.runtime_root);
+            let marker = runtime_root.join(DESKTOP_RUNTIME_MARKER_NAME);
+            let python = PathBuf::from(&pointer.python);
+            runtime_root.is_dir() && marker.is_file() && python.is_file()
+        })
+        .await
+        .unwrap_or(false)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2491,6 +2576,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
             app_version: None,
             runtime_version: None,
             refusal_code: Some("unsupported_platform".to_owned()),
+            last_outcome_id: None,
             last_outcome,
         };
     }
@@ -2505,6 +2591,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
             runtime_version: None,
             refusal_code: (!ops.has_bundled_runtime() && has_external_adoption)
                 .then(|| "bundled_unavailable".to_owned()),
+            last_outcome_id: None,
             last_outcome,
         };
     }
@@ -2518,6 +2605,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
             app_version,
             runtime_version: None,
             refusal_code: Some("target_changed".to_owned()),
+            last_outcome_id: None,
             last_outcome,
         };
     };
@@ -2531,13 +2619,30 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
     let refusal_code = if has_pending {
         Some("pending_recovery".to_owned())
     } else {
-        match (valid_runtime_version.as_deref(), valid_app_version.as_deref()) {
+        let version_refusal = match (valid_runtime_version.as_deref(), valid_app_version.as_deref()) {
             (Some(script_ver), Some(bundled_ver)) => match compare_script_vs_bundled_version(script_ver, bundled_ver) {
                 VersionCompatibility::Compatible => None,
                 VersionCompatibility::ScriptNewer { .. } => Some("newer_runtime".to_owned()),
                 VersionCompatibility::Unparseable => Some("version_check_unavailable".to_owned()),
             },
             _ => Some("version_check_unavailable".to_owned()),
+        };
+        if version_refusal.is_some() {
+            version_refusal
+        } else {
+            let db_refusal = match ops.check_database_revision(&avibe_home).await {
+                DatabaseRevisionCheck::Compatible => None,
+                DatabaseRevisionCheck::Ahead => Some("database_ahead".to_owned()),
+                DatabaseRevisionCheck::Unavailable => Some("database_check_unavailable".to_owned()),
+            };
+            if db_refusal.is_some() {
+                db_refusal
+            } else {
+                match ops.resolve_verified_script_launcher(&avibe_home).await {
+                    Ok(_) => None,
+                    Err(_) => Some("unverified_launcher".to_owned()),
+                }
+            }
         }
     };
 
@@ -2549,6 +2654,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
         app_version: valid_app_version,
         runtime_version: valid_runtime_version,
         refusal_code,
+        last_outcome_id: None,
         last_outcome,
     }
 }

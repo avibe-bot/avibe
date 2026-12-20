@@ -9,10 +9,12 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useToast } from '../../context/ToastContext';
 import { desktopMigrationActions, isDesktopShell } from '../../lib/desktopShell';
 import {
+  formatRefusalOutcomeMessage,
+  isPreStopFailedRestored,
   isTakeoverUnsupportedPlatform,
   notifyDesktopTakeoverStatusChanged,
   OPEN_DESKTOP_TAKEOVER_EVENT,
-  refusalOutcomeTranslationKey,
+  unrecoveredFallbackTranslationKey,
 } from '../../lib/desktopTakeover';
 import { DesktopTakeoverDialog, type DesktopTakeoverDialogMode } from './DesktopTakeoverDialog';
 
@@ -25,6 +27,13 @@ export function DesktopTakeoverHost() {
   const mountedRef = useRef(true);
   const outcomeConsumedRef = useRef(false);
   const busyRef = useRef(false);
+  const tRef = useRef(t);
+  const showToastRef = useRef(showToast);
+
+  useEffect(() => {
+    tRef.current = t;
+    showToastRef.current = showToast;
+  }, [t, showToast]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -33,6 +42,8 @@ export function DesktopTakeoverHost() {
     };
   }, []);
 
+  // Depend only on `remote` (not `t` or `showToast`) so switching UI language
+  // never re-runs the initial offer check or re-opens a declined dialog.
   useEffect(() => {
     if (remote || !isDesktopShell()) return;
     const actions = desktopMigrationActions();
@@ -43,24 +54,28 @@ export function DesktopTakeoverHost() {
       if (!active || !mountedRef.current) return;
       if (isTakeoverUnsupportedPlatform(status)) return;
 
+      const translate = tRef.current;
       if (status.last_outcome && !outcomeConsumedRef.current) {
         if (status.last_outcome.code === 'succeeded') {
           outcomeConsumedRef.current = true;
-          showToast(t('desktopTakeover.toast.finished'), 'success');
-          void actions.ackOutcome().catch(() => {});
+          showToastRef.current(translate('desktopTakeover.toast.finished'), 'success');
+          void actions.ackOutcome(status.last_outcome_id).catch(() => {});
           notifyDesktopTakeoverStatusChanged();
           return;
         }
         if (status.last_outcome.code === 'failed_restored') {
           outcomeConsumedRef.current = true;
-          setMode({ kind: 'failed', message: t('desktopTakeover.dialog.failedRestored') });
-          void actions.ackOutcome().catch(() => {});
+          const message = isPreStopFailedRestored(status.last_outcome)
+            ? translate('desktopTakeover.dialog.refused.generic')
+            : translate('desktopTakeover.dialog.failedRestored');
+          setMode({ kind: 'failed', message });
+          void actions.ackOutcome(status.last_outcome_id).catch(() => {});
           return;
         }
         if (status.last_outcome.code === 'refused_target_changed') {
           outcomeConsumedRef.current = true;
-          setMode({ kind: 'refused', message: t(refusalOutcomeTranslationKey(status.last_outcome)) });
-          void actions.ackOutcome().catch(() => {});
+          setMode({ kind: 'refused', message: formatRefusalOutcomeMessage(translate, status.last_outcome) });
+          void actions.ackOutcome(status.last_outcome_id).catch(() => {});
           return;
         }
       }
@@ -75,7 +90,7 @@ export function DesktopTakeoverHost() {
     return () => {
       active = false;
     };
-  }, [remote, showToast, t]);
+  }, [remote]);
 
   useEffect(() => {
     if (remote || !isDesktopShell()) return;
@@ -116,34 +131,39 @@ export function DesktopTakeoverHost() {
 
     void actions.start().then((outcome) => {
       if (!mountedRef.current) return;
+      const translate = tRef.current;
       if (outcome.code === 'succeeded') {
         setMode(null);
-        showToast(t('desktopTakeover.toast.finished'), 'success');
+        showToastRef.current(translate('desktopTakeover.toast.finished'), 'success');
         void actions.ackOutcome().catch(() => {});
         notifyDesktopTakeoverStatusChanged();
         return;
       }
       if (outcome.code === 'failed_restored') {
-        setMode({ kind: 'failed', message: t('desktopTakeover.dialog.failedRestored') });
-        void actions.ackOutcome().catch(() => {});
+        const message = isPreStopFailedRestored(outcome)
+          ? translate('desktopTakeover.dialog.refused.generic')
+          : translate('desktopTakeover.dialog.failedRestored');
+        setMode({ kind: 'failed', message });
         notifyDesktopTakeoverStatusChanged();
         return;
       }
       if (outcome.code === 'failed_restore_incomplete') {
-        // The shell navigates the window to the bootstrap unrecovered card.
+        // Leave `checking` even if bootstrap navigation failed or did not replace
+        // this page, showing the honest unrecovered guidance with a Close exit.
+        setMode({ kind: 'failed', message: translate(unrecoveredFallbackTranslationKey(outcome)) });
+        notifyDesktopTakeoverStatusChanged();
         return;
       }
-      setMode({ kind: 'refused', message: t(refusalOutcomeTranslationKey(outcome)) });
-      void actions.ackOutcome().catch(() => {});
+      setMode({ kind: 'refused', message: formatRefusalOutcomeMessage(translate, outcome) });
       notifyDesktopTakeoverStatusChanged();
     }).catch(() => {
       if (!mountedRef.current) return;
-      setMode({ kind: 'refused', message: t('desktopTakeover.dialog.refused.generic') });
+      setMode({ kind: 'refused', message: tRef.current('desktopTakeover.dialog.refused.generic') });
       notifyDesktopTakeoverStatusChanged();
     }).finally(() => {
       busyRef.current = false;
     });
-  }, [showToast, t]);
+  }, []);
 
   if (!mode) return null;
 

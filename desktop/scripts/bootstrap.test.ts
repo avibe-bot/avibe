@@ -3,7 +3,11 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 
 import { bootstrapCardMarkup } from '../../ui/src/desktop/bootstrapDom.ts'
-import { projectBootstrapCard, type BootstrapCatalog } from '../../ui/src/desktop/bootstrapView.ts'
+import {
+  INSTALL_SCRIPT_COMMAND,
+  projectBootstrapCard,
+  type BootstrapCatalog,
+} from '../../ui/src/desktop/bootstrapView.ts'
 
 async function loadCatalog(locale: 'en' | 'zh'): Promise<BootstrapCatalog> {
   const source = await readFile(new URL(`../../ui/src/i18n/${locale}.json`, import.meta.url), 'utf8')
@@ -158,33 +162,70 @@ test('takeover_cards render locked zh copy, immediate keepOpen hint, and unrecov
     assert.equal(enView.origin, null)
   }
 
-  const zhUnrecovered = projectBootstrapCard(
-    { phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered' }, retryable: true },
-    zh,
-  )
-  assert.equal(zhUnrecovered.message, locked.get('bootstrap.takeover_unrecovered.do.zh'))
-  assert.equal(zhUnrecovered.hint, locked.get('bootstrap.takeover_unrecovered.why.zh'))
-  assert.equal(zhUnrecovered.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start'), true)
-  assert.deepEqual(
-    zhUnrecovered.hintParts,
-    [
-      { kind: 'nowrap', text: '上次切换没有完成，也没能自动恢复。' },
-      { kind: 'nowrap', text: '数据和会话都还在。' },
-    ],
-  )
-  assert.equal(zhUnrecovered.showTrack, false)
-  assert.equal(zhUnrecovered.showRetry, true)
-  assert.equal(zhUnrecovered.showHelp, false)
-  assert.equal(zhUnrecovered.origin, null)
+  const unrecoveredCases = [
+    {
+      code: 'takeover_unrecovered_cli' as const,
+      retryable: true,
+      expectCommandToken: 'vibe start',
+      expectOrigin: null,
+    },
+    {
+      code: 'takeover_unrecovered_desktop' as const,
+      retryable: false,
+      expectCommandToken: null,
+      expectOrigin: null,
+    },
+    {
+      code: 'takeover_unrecovered_reinstall' as const,
+      retryable: true,
+      expectCommandToken: null,
+      expectOrigin: INSTALL_SCRIPT_COMMAND,
+    },
+  ]
 
-  const enUnrecovered = projectBootstrapCard(
-    { phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered' }, retryable: true },
-    en,
-  )
-  assert.equal(enUnrecovered.message, en.notices.takeover_unrecovered.do)
-  assert.equal(enUnrecovered.hint, en.notices.takeover_unrecovered.why)
-  assert.equal(enUnrecovered.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start'), true)
-  assert.equal(enUnrecovered.showTrack, false)
-  assert.equal(enUnrecovered.showRetry, true)
-  assert.equal(enUnrecovered.origin, null)
+  for (const item of unrecoveredCases) {
+    const zhView = projectBootstrapCard(
+      { phase: 'failed', origin: '', attempt: 0, notice: { code: item.code }, retryable: item.retryable },
+      zh,
+    )
+    assert.equal(zhView.message, locked.get(`bootstrap.${item.code}.do.zh`))
+    assert.equal(zhView.hint, locked.get(`bootstrap.${item.code}.why.zh`))
+    assert.deepEqual(
+      zhView.hintParts,
+      [
+        { kind: 'nowrap', text: '上次切换没有完成，也没能自动恢复。' },
+        { kind: 'nowrap', text: '数据和会话都还在。' },
+      ],
+    )
+    if (item.expectCommandToken) {
+      assert.equal(
+        zhView.messageParts.some((part) => part.kind === 'command' && part.text === item.expectCommandToken),
+        true,
+      )
+    }
+    assert.equal(zhView.showTrack, false)
+    assert.equal(zhView.showRetry, item.retryable)
+    assert.equal(zhView.showHelp, false)
+    assert.equal(zhView.showActions, item.retryable)
+    assert.equal(zhView.origin, item.expectOrigin)
+
+    const enView = projectBootstrapCard(
+      { phase: 'failed', origin: '', attempt: 0, notice: { code: item.code }, retryable: item.retryable },
+      en,
+    )
+    assert.equal(enView.message, locked.get(`bootstrap.${item.code}.do.en`))
+    assert.equal(enView.hint, locked.get(`bootstrap.${item.code}.why.en`))
+    assert.equal(enView.showTrack, false)
+    assert.equal(enView.showRetry, item.retryable)
+    assert.equal(enView.showActions, item.retryable)
+    assert.equal(enView.origin, item.expectOrigin)
+  }
+
+  // Pin the canonical install one-liner against the public install doc and installer guard workflow.
+  const [installDoc, installerGuard] = await Promise.all([
+    readFile(new URL('../../docs/INSTALL_FOR_AI.md', import.meta.url), 'utf8'),
+    readFile(new URL('../../.github/workflows/installer-guard.yml', import.meta.url), 'utf8'),
+  ])
+  assert.ok(installDoc.includes(INSTALL_SCRIPT_COMMAND), 'INSTALL_SCRIPT_COMMAND must match docs/INSTALL_FOR_AI.md')
+  assert.ok(installerGuard.includes(INSTALL_SCRIPT_COMMAND), 'INSTALL_SCRIPT_COMMAND must match installer-guard.yml')
 })

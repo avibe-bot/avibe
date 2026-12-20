@@ -512,6 +512,7 @@ export type DesktopTakeoverStatus = {
   app_version?: string;
   runtime_version?: string;
   refusal_code?: string;
+  last_outcome_id?: number;
   last_outcome?: DesktopTakeoverOutcome;
 };
 
@@ -519,7 +520,7 @@ export type DesktopMigrationActions = {
   status: () => Promise<DesktopTakeoverStatus>;
   dismiss: () => Promise<void>;
   start: () => Promise<DesktopTakeoverOutcome>;
-  ackOutcome: () => Promise<void>;
+  ackOutcome: (outcomeId?: number) => Promise<void>;
 };
 
 /**
@@ -535,6 +536,11 @@ export function desktopMigrationActions(): DesktopMigrationActions | null {
     status: async () => (await invoke('desktop_migration_status')) as DesktopTakeoverStatus,
     dismiss: async () => { await invoke('desktop_migration_dismiss'); },
     start: async () => (await invoke('desktop_migration_start')) as DesktopTakeoverOutcome,
-    ackOutcome: async () => { await invoke('desktop_migration_ack_outcome'); },
+    ackOutcome: async (outcomeId) => {
+      await invoke(
+        'desktop_migration_ack_outcome',
+        outcomeId === undefined ? undefined : { outcomeId },
+      );
+    },
   };
 }

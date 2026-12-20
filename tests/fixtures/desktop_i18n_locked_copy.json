@@ -198,6 +198,20 @@
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
+      "id": "desktopTakeover.dialog.unrecoveredCli.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.unrecoveredCli",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。请在终端里运行 vibe start，然后重新打开 Avibe。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.unrecoveredDesktop.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.unrecoveredDesktop",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。请退出 Avibe 桌面端，再重新打开。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
       "id": "desktopTakeover.dialog.refused.databaseAhead.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.refused.databaseAhead",
@@ -208,6 +222,17 @@
       "id": "desktopTakeover.dialog.refused.newerRuntime.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.refused.newerRuntime",
+      "params": {
+        "runtimeVersion": "3.2.16",
+        "appVersion": "3.2.15"
+      },
+      "expected": "命令行版 Avibe（v3.2.16）比当前桌面应用（v3.2.15）更新。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.newerRuntimeNoVersions.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.newerRuntimeNoVersions",
       "expected": "当前命令行版 Avibe 版本高于这个桌面应用。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
@@ -229,7 +254,7 @@
       "id": "desktopTakeover.dialog.refused.unverifiedLauncher.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.refused.unverifiedLauncher",
-      "expected": "未能确认这台电脑上的命令行安装来源。没有改动任何内容。",
+      "expected": "未能确认这台电脑上的命令行安装来源。没有改动任何内容；可重新运行官方安装脚本后，在「设置 › 常规」里再试。",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
@@ -310,6 +335,13 @@
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
+      "id": "desktopTakeover.settings.reasons.databaseAhead.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.databaseAhead",
+      "expected": "请先更新 Avibe 桌面应用后再切换",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
       "id": "desktopTakeover.settings.reasons.pendingRecovery.zh",
       "locale": "zh",
       "key": "desktopTakeover.settings.reasons.pendingRecovery",
@@ -321,6 +353,20 @@
       "locale": "zh",
       "key": "desktopTakeover.settings.reasons.versionCheckUnavailable",
       "expected": "暂时无法确认命令行版 Avibe 的版本",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.reasons.databaseCheckUnavailable.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.databaseCheckUnavailable",
+      "expected": "暂时无法检查当前数据版本",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.reasons.unverifiedLauncher.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.unverifiedLauncher",
+      "expected": "请先重新运行官方安装脚本后再切换",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
@@ -373,17 +419,87 @@
       "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
     },
     {
-      "id": "bootstrap.takeover_unrecovered.do.zh",
+      "id": "bootstrap.takeover_unrecovered_cli.do.zh",
       "locale": "zh",
-      "key": "desktopBootstrap.notices.takeover_unrecovered.do",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_cli.do",
       "expected": "在终端里运行 vibe start，然后点「重试」。",
       "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
     },
     {
-      "id": "bootstrap.takeover_unrecovered.why.zh",
+      "id": "bootstrap.takeover_unrecovered_cli.why.zh",
       "locale": "zh",
-      "key": "desktopBootstrap.notices.takeover_unrecovered.why",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_cli.why",
       "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_cli.do.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_cli.do",
+      "expected": "Run vibe start in a terminal, then press Try again.",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_cli.why.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_cli.why",
+      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here.",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_desktop.do.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_desktop.do",
+      "expected": "退出 Avibe 桌面端，再重新打开。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_desktop.why.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_desktop.why",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_desktop.do.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_desktop.do",
+      "expected": "Quit Avibe Desktop, then open it again.",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_desktop.why.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_desktop.why",
+      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here.",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_reinstall.do.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_reinstall.do",
+      "expected": "重新运行 Avibe 安装脚本，然后点「重试」。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_reinstall.why.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_reinstall.why",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_reinstall.do.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_reinstall.do",
+      "expected": "Run the Avibe install script again, then press Try again.",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered_reinstall.why.en",
+      "locale": "en",
+      "key": "desktopBootstrap.notices.takeover_unrecovered_reinstall.why",
+      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here.",
       "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
     }
   ]

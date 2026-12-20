@@ -37,7 +37,9 @@ const expectedNoticeCodes = [
   'takeover_rolling_back',
   'takeover_starting',
   'takeover_stopping',
-  'takeover_unrecovered',
+  'takeover_unrecovered_cli',
+  'takeover_unrecovered_desktop',
+  'takeover_unrecovered_reinstall',
   'takeover_updating_cli',
   'workbench_navigation_failed',
 ]

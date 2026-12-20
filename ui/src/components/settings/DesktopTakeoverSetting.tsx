@@ -84,7 +84,7 @@ export const DesktopTakeoverSetting: React.FC = () => {
         </>
       )}
       actions={(
-        <Button variant="outline" disabled={refused} onClick={requestDesktopTakeoverDialog}>
+        <Button variant="outline" disabled={refused || status.in_progress} onClick={requestDesktopTakeoverDialog}>
           {t('desktopTakeover.settings.action')}
         </Button>
       )}

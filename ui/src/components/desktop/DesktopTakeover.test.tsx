@@ -85,8 +85,10 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.dialog.close.zh', dt.dialog.close],
       ['desktopTakeover.dialog.checking.zh', dt.dialog.checking],
       ['desktopTakeover.dialog.failedRestored.zh', dt.dialog.failedRestored],
+      ['desktopTakeover.dialog.unrecoveredCli.zh', dt.dialog.unrecoveredCli],
+      ['desktopTakeover.dialog.unrecoveredDesktop.zh', dt.dialog.unrecoveredDesktop],
       ['desktopTakeover.dialog.refused.databaseAhead.zh', dt.dialog.refused.databaseAhead],
-      ['desktopTakeover.dialog.refused.newerRuntime.zh', dt.dialog.refused.newerRuntime],
+      ['desktopTakeover.dialog.refused.newerRuntimeNoVersions.zh', dt.dialog.refused.newerRuntimeNoVersions],
       ['desktopTakeover.dialog.refused.versionCheckUnavailable.zh', dt.dialog.refused.versionCheckUnavailable],
       ['desktopTakeover.dialog.refused.databaseCheckUnavailable.zh', dt.dialog.refused.databaseCheckUnavailable],
       ['desktopTakeover.dialog.refused.unverifiedLauncher.zh', dt.dialog.refused.unverifiedLauncher],
@@ -101,14 +103,20 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.settings.managed.zh', dt.settings.managed],
       ['desktopTakeover.settings.managedDescription.zh', dt.settings.managedDescription],
       ['desktopTakeover.settings.reasons.newerRuntime.zh', dt.settings.reasons.newerRuntime],
+      ['desktopTakeover.settings.reasons.databaseAhead.zh', dt.settings.reasons.databaseAhead],
       ['desktopTakeover.settings.reasons.pendingRecovery.zh', dt.settings.reasons.pendingRecovery],
       ['desktopTakeover.settings.reasons.versionCheckUnavailable.zh', dt.settings.reasons.versionCheckUnavailable],
+      ['desktopTakeover.settings.reasons.databaseCheckUnavailable.zh', dt.settings.reasons.databaseCheckUnavailable],
+      ['desktopTakeover.settings.reasons.unverifiedLauncher.zh', dt.settings.reasons.unverifiedLauncher],
       ['desktopTakeover.settings.reasons.generic.zh', dt.settings.reasons.generic],
     ];
     for (const [id, actual] of checks) {
       expect(locked.get(id), `missing locked entry ${id}`).toBeTruthy();
       expect(actual).toBe(locked.get(id));
     }
+    expect(
+      i18n.t('desktopTakeover.dialog.refused.newerRuntime', { runtimeVersion: '3.2.16', appVersion: '3.2.15' }),
+    ).toBe(locked.get('desktopTakeover.dialog.refused.newerRuntime.zh'));
   });
 
   it('opens the first-time ask dialog without a close mark, blocks Escape, and persists decline', async () => {
@@ -181,7 +189,6 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     expect(
       await within(dialog).findByText(locked.get('desktopTakeover.dialog.refused.databaseAhead.zh')!),
     ).toBeTruthy();
-    expect(invoke).toHaveBeenCalledWith('desktop_migration_ack_outcome');
 
     const closeBtn = within(dialog).getAllByRole('button', { name: locked.get('desktopTakeover.dialog.close.zh')! })[0];
     fireEvent.click(closeBtn);
@@ -195,6 +202,7 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       should_prompt: false,
       in_progress: false,
       managed_by_desktop: true,
+      last_outcome_id: 7,
       last_outcome: { code: 'succeeded', origin: 'http://127.0.0.1:5123' },
     };
     const invoke = vi.fn(async (command: string) => {
@@ -209,7 +217,7 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     const toasts = await screen.findAllByText(locked.get('desktopTakeover.toast.finished.zh')!);
     expect(toasts).toHaveLength(1);
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(invoke).toHaveBeenCalledWith('desktop_migration_ack_outcome');
+    expect(invoke).toHaveBeenCalledWith('desktop_migration_ack_outcome', { outcomeId: 7 });
   });
 
   it('shows the restored-failure dialog once after reload and acknowledges last_outcome', async () => {
@@ -219,6 +227,7 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       should_prompt: false,
       in_progress: false,
       managed_by_desktop: false,
+      last_outcome_id: 9,
       last_outcome: { code: 'failed_restored', failed_step: 'start_bundled' },
     };
     const invoke = vi.fn(async (command: string) => {
@@ -233,7 +242,7 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     const dialog = await screen.findByRole('dialog');
     expect(dialog.textContent).toContain('没能完成切换，已恢复为你原来的命令行版 Avibe');
     expect(dialog.textContent).toContain('「设置 › 常规」');
-    expect(invoke).toHaveBeenCalledWith('desktop_migration_ack_outcome');
+    expect(invoke).toHaveBeenCalledWith('desktop_migration_ack_outcome', { outcomeId: 9 });
     const closeBtn = within(dialog).getAllByRole('button', { name: locked.get('desktopTakeover.dialog.close.zh')! })[0];
     fireEvent.click(closeBtn);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -348,5 +357,130 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     expect(statusBadge.textContent).toContain(locked.get('desktopTakeover.settings.managed.zh')!);
     expect(screen.getByText(locked.get('desktopTakeover.settings.managedDescription.zh')!)).toBeTruthy();
     expect(screen.queryByRole('button', { name: locked.get('desktopTakeover.settings.action.zh')! })).toBeNull();
+  });
+
+  it('hides the Settings row for a Desktop-only install (managed_by_desktop false, eligible false)', async () => {
+    const status: DesktopTakeoverStatus = {
+      eligible: false,
+      should_prompt: false,
+      in_progress: false,
+      managed_by_desktop: false,
+    };
+    const invoke = vi.fn(async () => status);
+    stubDesktopShell(invoke);
+
+    await act(async () => {
+      renderHost({ withSetting: true });
+    });
+
+    expect(screen.queryByText(zhJson.desktopTakeover.settings.title)).toBeNull();
+  });
+
+  it('disables the Settings row button while a take-over is already in_progress', async () => {
+    const locked = loadLockedCopy();
+    const status: DesktopTakeoverStatus = {
+      eligible: true,
+      should_prompt: false,
+      in_progress: true,
+      managed_by_desktop: false,
+    };
+    const invoke = vi.fn(async () => status);
+    stubDesktopShell(invoke);
+
+    renderHost({ withSetting: true });
+    const btn = (await screen.findByRole('button', {
+      name: locked.get('desktopTakeover.settings.action.zh')!,
+    })) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+  });
+
+  it('does not re-open a declined ask dialog when the UI language changes', async () => {
+    const locked = loadLockedCopy();
+    const status: DesktopTakeoverStatus = {
+      eligible: true,
+      should_prompt: true,
+      in_progress: false,
+      managed_by_desktop: false,
+    };
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktop_migration_status') return status;
+      if (command === 'desktop_migration_dismiss') return null;
+      throw new Error(`unexpected ${command}`);
+    });
+    stubDesktopShell(invoke);
+
+    renderHost();
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: locked.get('desktopTakeover.dialog.decline.zh')! }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves checking on failed_restore_incomplete with honest unrecovered copy and maps pre-stop failed_restored to generic', async () => {
+    const locked = loadLockedCopy();
+    const status: DesktopTakeoverStatus = {
+      eligible: true,
+      should_prompt: true,
+      in_progress: false,
+      managed_by_desktop: false,
+    };
+    let nextOutcome: DesktopTakeoverOutcome = { code: 'failed_restore_incomplete', failed_step: 'start_bundled' };
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktop_migration_status') return status;
+      if (command === 'desktop_migration_start') return nextOutcome;
+      throw new Error(`unexpected ${command}`);
+    });
+    stubDesktopShell(invoke);
+
+    renderHost({ withSetting: true });
+    const dialog = await screen.findByRole('dialog');
+    // Persistent live region is mounted before checking and aria-busy marks checking.
+    expect(within(dialog).getByRole('status').textContent).toBe('');
+    fireEvent.click(within(dialog).getByRole('button', { name: locked.get('desktopTakeover.dialog.accept.zh')! }));
+
+    // Leaves checking cleanly with unrecovered guidance (never "Nothing was changed").
+    expect(
+      await within(dialog).findByText(locked.get('desktopTakeover.dialog.unrecoveredDesktop.zh')!),
+    ).toBeTruthy();
+    expect(dialog.textContent).not.toContain('没有改动任何内容');
+    fireEvent.click(within(dialog).getAllByRole('button', { name: locked.get('desktopTakeover.dialog.close.zh')! })[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Pre-stop failed_restored (Precheck) shows generic "Nothing was changed" instead of "running again as before".
+    nextOutcome = { code: 'failed_restored', failed_step: 'precheck' };
+    fireEvent.click(await screen.findByRole('button', { name: locked.get('desktopTakeover.settings.action.zh')! }));
+    const reopened = await screen.findByRole('dialog');
+    fireEvent.click(within(reopened).getByRole('button', { name: locked.get('desktopTakeover.dialog.accept.zh')! }));
+    expect(await within(reopened).findByText(locked.get('desktopTakeover.dialog.refused.generic.zh')!)).toBeTruthy();
+  });
+
+  it('interpolates both versions verbatim for refused_newer_runtime', async () => {
+    const locked = loadLockedCopy();
+    const status: DesktopTakeoverStatus = {
+      eligible: true,
+      should_prompt: true,
+      in_progress: false,
+      managed_by_desktop: false,
+    };
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktop_migration_status') return status;
+      if (command === 'desktop_migration_start') {
+        return { code: 'refused_newer_runtime', app_version: 'v3.2.15', runtime_version: '3.2.16' };
+      }
+      throw new Error(`unexpected ${command}`);
+    });
+    stubDesktopShell(invoke);
+
+    renderHost();
+    const dialog = await screen.findByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: locked.get('desktopTakeover.dialog.accept.zh')! }));
+    expect(
+      await within(dialog).findByText(locked.get('desktopTakeover.dialog.refused.newerRuntime.zh')!),
+    ).toBeTruthy();
   });
 });

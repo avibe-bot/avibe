@@ -64,11 +64,15 @@ export function DesktopTakeoverDialog({
 
   return (
     <Dialog open={open} onOpenChange={noop}>
-      {/* Two named ways out: no close mark, and Escape or outside click does nothing. */}
+      {/* Two named ways out: no close mark, and Escape or outside click does nothing.
+          tabIndex=-1 keeps focus inside the dialog when both buttons disable during checking,
+          and the persistent role=status node announces the transition reliably to screen readers. */}
       <DialogContent
         className="max-w-lg [&>button:last-child]:hidden"
         closeLabel={closeLabel}
         keepOnOutsideClick
+        aria-busy={checking || undefined}
+        tabIndex={-1}
         onEscapeKeyDown={(event) => event.preventDefault()}
       >
         <DialogHeader>
@@ -87,11 +91,9 @@ export function DesktopTakeoverDialog({
             {checking && <LoaderCircle className="size-4 motion-safe:animate-spin" />}
             {t('desktopTakeover.dialog.accept')}
           </Button>
-          {checking && (
-            <span role="status" className="sr-only">
-              {t('desktopTakeover.dialog.checking')}
-            </span>
-          )}
+          <span role="status" className="sr-only">
+            {checking ? t('desktopTakeover.dialog.checking') : ''}
+          </span>
         </DialogFooter>
       </DialogContent>
     </Dialog>

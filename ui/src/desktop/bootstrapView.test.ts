@@ -9,6 +9,7 @@ import { SUPPORT_EMAIL } from '../lib/support';
 import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
   DEFAULT_SUPPORT_EMAIL,
+  INSTALL_SCRIPT_COMMAND,
   projectBootstrapCard,
   selectLocale,
   type BootstrapCatalog,
@@ -798,28 +799,59 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       expect(enView.origin).toBeNull();
     }
 
-    const zhUnrec = projectBootstrapCard(
-      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered' }, retryable: true }),
+    const zhCli = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered_cli' }, retryable: true }),
       zhCatalog,
     );
-    expect(zhUnrec.message).toBe(locked.get('bootstrap.takeover_unrecovered.do.zh'));
-    expect(zhUnrec.hint).toBe(locked.get('bootstrap.takeover_unrecovered.why.zh'));
-    expect(zhUnrec.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
-    expect(zhUnrec.hintParts).toEqual([
+    expect(zhCli.message).toBe(locked.get('bootstrap.takeover_unrecovered_cli.do.zh'));
+    expect(zhCli.hint).toBe(locked.get('bootstrap.takeover_unrecovered_cli.why.zh'));
+    expect(zhCli.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
+    expect(zhCli.hintParts).toEqual([
       { kind: 'nowrap', text: '上次切换没有完成，也没能自动恢复。' },
       { kind: 'nowrap', text: '数据和会话都还在。' },
     ]);
-    expect(zhUnrec.showTrack).toBe(false);
-    expect(zhUnrec.showRetry).toBe(true);
-    expect(zhUnrec.showHelp).toBe(false);
-    expect(zhUnrec.origin).toBeNull();
+    expect(zhCli.showTrack).toBe(false);
+    expect(zhCli.showRetry).toBe(true);
+    expect(zhCli.showHelp).toBe(false);
+    expect(zhCli.origin).toBeNull();
+
+    const zhDesktop = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered_desktop' }, retryable: false }),
+      zhCatalog,
+    );
+    expect(zhDesktop.message).toBe(locked.get('bootstrap.takeover_unrecovered_desktop.do.zh'));
+    expect(zhDesktop.hint).toBe(locked.get('bootstrap.takeover_unrecovered_desktop.why.zh'));
+    expect(zhDesktop.showTrack).toBe(false);
+    expect(zhDesktop.showRetry).toBe(false);
+    expect(zhDesktop.showActions).toBe(false);
+    expect(zhDesktop.origin).toBeNull();
+
+    const zhReinstall = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered_reinstall' }, retryable: true }),
+      zhCatalog,
+    );
+    expect(zhReinstall.message).toBe(locked.get('bootstrap.takeover_unrecovered_reinstall.do.zh'));
+    expect(zhReinstall.hint).toBe(locked.get('bootstrap.takeover_unrecovered_reinstall.why.zh'));
+    expect(zhReinstall.showTrack).toBe(false);
+    expect(zhReinstall.showRetry).toBe(true);
+    expect(zhReinstall.origin).toBe(INSTALL_SCRIPT_COMMAND);
 
     const container = document.createElement('div');
     const card = mountBootstrapCard(container, '/logo.png');
-    applyBootstrapCardView(card, zhUnrec, zhCatalog);
+    applyBootstrapCardView(card, zhCli, zhCatalog);
     expect(card.messageEl.querySelector('.desktop-bootstrap__command')?.textContent).toBe('vibe start');
     expect(card.hintEl.querySelectorAll('.desktop-bootstrap__nowrap')).toHaveLength(2);
     expect(card.retryEl.hidden).toBe(false);
+    expect(card.originRowEl.hidden).toBe(true);
+
+    applyBootstrapCardView(card, zhReinstall, zhCatalog);
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(INSTALL_SCRIPT_COMMAND);
+    expect(card.retryEl.hidden).toBe(false);
+
+    applyBootstrapCardView(card, zhDesktop, zhCatalog);
+    expect(card.retryEl.hidden).toBe(true);
+    expect(card.actionsEl.hidden).toBe(true);
     expect(card.originRowEl.hidden).toBe(true);
   });
 });
