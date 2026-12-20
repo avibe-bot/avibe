@@ -16,16 +16,22 @@ import {
   BoardMorphController,
   DRAG_SLOP_PX,
   FLICK_VELOCITY_PX_PER_MS,
+  LANE_ASKS_FADE,
   MIN_TRAVEL_SPAN_PX,
+  MORPH_CARD_BASE_Z_INDEX,
   MORPH_SPRING,
   RECENT_TRACK_MAX_AGE_MS,
+  RIDE_FADE_DEFAULT,
   chevronPath,
   computeTrackVelocity,
   computeTravelSpan,
   decideReleaseTarget,
   dragProgress,
+  evaluateHandleBacking,
   evaluateHandleMorph,
   evaluateReducedCrossfade,
+  evaluateRideOpacity,
+  morphCardColumnZIndex,
   planMorphPairing,
   rectFromBox,
   stepSpring,
@@ -174,6 +180,45 @@ describe('boardMorph pure spring & progress math', () => {
     expect(open.collapseOpacity).toBe(1);
 
     expect(evaluateReducedCrossfade(0.3)).toEqual({ summaryOpacity: 0.7, boardOpacity: 0.3 });
+  });
+
+  it('evaluates handle opaque backing timing (ss(0.05, 0.35) forwards and backwards, base-duration open settle token)', () => {
+    // Opening from closed: 0 at sheet, smoothstep 0..1 across 0.05..0.35, 1 across 0.35..1 (and symmetrical backwards on closing).
+    expect(evaluateHandleBacking(0)).toBe(0);
+    expect(evaluateHandleBacking(0.05)).toBe(0);
+    expect(evaluateHandleBacking(0.2)).toBeCloseTo(0.5, 4);
+    expect(evaluateHandleBacking(0.3)).toBeGreaterThan(0.9);
+    expect(evaluateHandleBacking(0.35)).toBe(1);
+    expect(evaluateHandleBacking(0.7)).toBe(1);
+    expect(evaluateHandleBacking(1)).toBe(1);
+
+    // Open-pill settle backing fades out on `--motion-duration-base` in CSS.
+    const css = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8');
+    expect(css).toContain("[data-live-handle='open'][data-live-handle-settling]::after");
+    expect(css).toContain('live-fly-backing-out var(--motion-duration-base)');
+  });
+
+  it('orders card flight z-index strictly by column (stuck < go < wait < done) and gates lane-head asks fade on ss(0.82, 1)', () => {
+    expect(morphCardColumnZIndex('stuck')).toBe(MORPH_CARD_BASE_Z_INDEX);
+    expect(morphCardColumnZIndex('go')).toBe(MORPH_CARD_BASE_Z_INDEX + 1);
+    expect(morphCardColumnZIndex('wait')).toBe(MORPH_CARD_BASE_Z_INDEX + 2);
+    expect(morphCardColumnZIndex('done')).toBe(MORPH_CARD_BASE_Z_INDEX + 3);
+    expect(morphCardColumnZIndex(null)).toBe(MORPH_CARD_BASE_Z_INDEX);
+
+    // Lane-head asks stay invisible through p=0.82, enter smoothly at 0.85/0.91, and land at 1.
+    expect(evaluateRideOpacity(0, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBe(0);
+    expect(evaluateRideOpacity(0.3, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBe(0);
+    expect(evaluateRideOpacity(0.6, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBe(0);
+    expect(evaluateRideOpacity(0.82, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBe(0);
+    expect(evaluateRideOpacity(0.85, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBeGreaterThan(0);
+    expect(evaluateRideOpacity(0.85, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBeLessThan(0.15);
+    expect(evaluateRideOpacity(0.91, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBeCloseTo(0.5, 2);
+    expect(evaluateRideOpacity(1, LANE_ASKS_FADE.from, LANE_ASKS_FADE.to)).toBe(1);
+
+    // Default ride curve (`mk:` / `more:`) stays on ss(0.4, 0.9).
+    expect(evaluateRideOpacity(0.4, RIDE_FADE_DEFAULT.from, RIDE_FADE_DEFAULT.to)).toBe(0);
+    expect(evaluateRideOpacity(0.65, RIDE_FADE_DEFAULT.from, RIDE_FADE_DEFAULT.to)).toBeCloseTo(0.5, 2);
+    expect(evaluateRideOpacity(0.9, RIDE_FADE_DEFAULT.from, RIDE_FADE_DEFAULT.to)).toBe(1);
   });
 });
 
@@ -385,6 +430,77 @@ describe('planMorphPairing (pairing table and glass plates)', () => {
       h: 700,
     });
   });
+
+  it('rides lane-head asks with the lane head vertically and plate right edge horizontally, fading in on ss(0.82, 1)', () => {
+    const desktopPlan = planMorphPairing({
+      itemsA: [
+        { ref: 'a-name-pm', key: 'name:pm', rect: rectFromBox(400, 260, 64, 20), scalable: true },
+        { ref: 'a-name-other', key: 'name:__other__', rect: rectFromBox(400, 420, 64, 20), scalable: true },
+      ],
+      itemsB: [
+        { ref: 'b-name-pm', key: 'name:pm', rect: rectFromBox(280, 320, 64, 20), scalable: true },
+        { ref: 'b-asks-pm', key: 'asks:pm', rect: rectFromBox(1320, 320, 68, 20), late: true },
+        { ref: 'b-name-other', key: 'name:__other__', rect: rectFromBox(280, 560, 64, 20), scalable: true },
+        { ref: 'b-asks-other', key: 'asks:__other__', rect: rectFromBox(1320, 560, 68, 20), late: true },
+        { ref: 'b-asks-orphan', key: 'asks:orphan', rect: rectFromBox(1320, 620, 68, 20), late: true },
+      ],
+      platesA: [
+        { ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(360, 240, 896, 80), radii: [0, 0, 0, 0], look: '' },
+        { ref: 'pa-other', key: 'bot:__other__', rect: rectFromBox(360, 400, 896, 80), radii: [0, 0, 0, 0], look: '' },
+      ],
+      platesB: [
+        { ref: 'pb-pm', key: 'bot:pm', rect: rectFromBox(240, 300, 1160, 180), radii: [24, 24, 24, 24], look: '' },
+        { ref: 'pb-other', key: 'bot:__other__', rect: rectFromBox(240, 540, 1160, 120), radii: [24, 24, 24, 24], look: '' },
+      ],
+      plateHintsB: [],
+      vw: 1440,
+      vh: 900,
+    });
+
+    expect(desktopPlan.actions).toContainEqual({
+      kind: 'ride',
+      b: 'b-asks-pm',
+      dx: -144,
+      dy: -60,
+      fadeFrom: 0.82,
+      fadeTo: 1,
+    });
+    expect(desktopPlan.actions).toContainEqual({
+      kind: 'ride',
+      b: 'b-asks-other',
+      dx: -144,
+      dy: -140,
+      fadeFrom: 0.82,
+      fadeTo: 1,
+    });
+    expect(desktopPlan.actions).toContainEqual({
+      kind: 'fadeIn',
+      b: 'b-asks-orphan',
+      from: 0.82,
+    });
+
+    // Phone (no `bot:pm` plate in `platesB`): falls back to exact name offset `(an.x - bn.x, an.cy - bn.cy)`.
+    const phonePlan = planMorphPairing({
+      itemsA: [{ ref: 'a-name-pm', key: 'name:pm', rect: rectFromBox(64, 200, 64, 20), scalable: true }],
+      itemsB: [
+        { ref: 'b-name-pm', key: 'name:pm', rect: rectFromBox(48, 280, 64, 20), scalable: true },
+        { ref: 'b-asks-pm', key: 'asks:pm', rect: rectFromBox(290, 280, 68, 20), late: true },
+      ],
+      platesA: [{ ref: 'pa-pm', key: 'bot:pm', rect: rectFromBox(16, 180, 358, 90), radii: [0, 0, 0, 0], look: '' }],
+      platesB: [],
+      plateHintsB: [],
+      vw: 390,
+      vh: 844,
+    });
+    expect(phonePlan.actions).toContainEqual({
+      kind: 'ride',
+      b: 'b-asks-pm',
+      dx: 16,
+      dy: -80,
+      fadeFrom: 0.82,
+      fadeTo: 1,
+    });
+  });
 });
 
 // ---- DOM controller & integration tests ----
@@ -476,7 +592,7 @@ function mockLayoutRects(root: HTMLElement) {
 
 function snapshotInlineStyles(root: HTMLElement): string[] {
   return Array.from(root.querySelectorAll<HTMLElement>('*'))
-    .filter((el) => el.style.length > 0 || Boolean(el.getAttribute('style')))
+    .filter((el) => el.style.length > 0 || el.hasAttribute('style'))
     .map((el) => `${el.tagName}.${el.className}:${el.getAttribute('style') ?? ''}`);
 }
 
@@ -487,9 +603,9 @@ function collectMorphInlineStyles(root: HTMLElement): string[] {
       '[data-live-m], [data-live-plate], [data-live-mbg], [data-live-layer], [data-live-layer-slot], [data-live-handle-bar], [data-live-backdrop]',
     )
     .forEach((el) => {
-      if (el.style.length > 0 || el.getAttribute('style')) {
+      if (el.style.length > 0 || el.hasAttribute('style')) {
         offenders.push(
-          `${el.tagName}[${el.getAttribute('data-live-m') ?? el.getAttribute('data-live-layer') ?? el.getAttribute('data-live-plate')}]: ${el.getAttribute('style')}`,
+          `${el.tagName}[${el.getAttribute('data-live-m') ?? el.getAttribute('data-live-layer') ?? el.getAttribute('data-live-plate')}]: ${JSON.stringify(el.getAttribute('style'))}`,
         );
       }
     });
@@ -1072,6 +1188,215 @@ describe('BoardMorphController DOM lifecycle', () => {
     expect(Boolean(plates.inert)).toBe(false);
     expect(root.querySelectorAll('.live-morph-plate')).toHaveLength(0);
     expect(collectMorphInlineStyles(root)).toEqual([]);
+  });
+
+  it('flies handle plate and words together in [data-live-handle-layer] with opaque backing and base-duration open settle', () => {
+    vi.useFakeTimers();
+    const bots = [makeBot('pm', '产品经理')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    const animateSpy = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+    Object.defineProperty(Element.prototype, 'animate', {
+      configurable: true,
+      writable: true,
+      value: animateSpy,
+    });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} phone manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    const handleLayer = root.querySelector<HTMLElement>('[data-live-handle-layer]')!;
+    mockLayoutRects(root);
+
+    // Drag open to p ~ 0.5: handle plate + cloned words live inside `[data-live-handle-layer]` (above both layouts).
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 230, timeStamp: 140 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    const morphHandle = handleLayer.querySelector<HTMLElement>('[data-live-handle="morph"]')!;
+    expect(morphHandle).toBeTruthy();
+    expect(morphHandle.querySelector('[data-live-handle-words]')).toBeTruthy();
+    const backing = morphHandle.querySelector<HTMLElement>('[data-live-handle-backing]')!;
+    expect(backing).toBeTruthy();
+    expect(Number(backing.style.opacity)).toBe(1);
+    // Both real handle word spans stay hidden while the elevated clone travels with the plate.
+    expect(root.querySelector<HTMLElement>('[data-live-layer="glance"] [data-live-m="handle"]')?.style.opacity).toBe('0');
+    expect(root.querySelector<HTMLElement>('[data-live-layer="board"] [data-live-m="handle"]')?.style.opacity).toBe('0');
+    // Opening from closed did NOT run open-start WAAPI entry animation.
+    expect(animateSpy).not.toHaveBeenCalled();
+
+    // Release past 50% -> settles open; `[data-live-handle="open"]` fades its settling backing out over base duration (240ms).
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 310, timeStamp: 300 }));
+      flushFrames(90, 16, 316);
+    });
+    expect(root.dataset.state).toBe('open');
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    expect(openHandle.hasAttribute('data-live-handle-settling')).toBe(true);
+    expect(handleLayer.children).toHaveLength(0);
+
+    act(() => {
+      vi.advanceTimersByTime(240);
+    });
+    expect(openHandle.hasAttribute('data-live-handle-settling')).toBe(false);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+
+    // Start closing from open pill -> runs fast-duration (160ms) WAAPI entry fade on inner backing,
+    // and `[data-live-handle-layer]` stays non-inert on phone so it stays catchable.
+    expect(Boolean(handleLayer.inert)).toBe(false);
+    act(() => {
+      openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 1000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 200, timeStamp: 1040 }));
+    });
+    expect(animateSpy).toHaveBeenCalledTimes(1);
+    expect(animateSpy.mock.calls[0]?.[1]).toMatchObject({ duration: 160, easing: 'ease-out' });
+
+    // Finish closing -> zero settling attribute on open handle and zero leftover styles/plates.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 320, timeStamp: 1180 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 889 - 320, timeStamp: 1200 }));
+      flushFrames(90, 16, 1216);
+    });
+    expect(root.dataset.state).toBe('closed');
+    expect(openHandle.hasAttribute('data-live-handle-settling')).toBe(false);
+    expect(handleLayer.children).toHaveLength(0);
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    vi.useRealTimers();
+  });
+
+  it('gives every card an opaque flying face stacked by column in opening/closing flights, settles on landing open, and rides lane-head asks on ss(0.82, 1)', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [
+      makeSession('s_stuck', 'pm', 'stuck', { title: '签名失败', waits_on: '证书' }),
+      makeSession('s_go', 'pm', 'go', { title: '搜索改造', line: '在做' }),
+      makeSession('s_wait', 'pm', 'wait', { title: '等待审核', line: '排队中' }),
+      makeSession('s_done', 'pm', 'done', { title: '已完成项', line: '合并了' }),
+    ];
+    const asks = [
+      {
+        message_id: 'a1',
+        session_id: 's_wait',
+        session_title: '等待审核',
+        lane_bot_handle: 'pm',
+        bot_handle: 'pm',
+        dispatched_by_session_id: null,
+        dispatched_by_title: null,
+        subject: '确认发布范围',
+        expects: 'reply' as const,
+        when: 'today' as const,
+        created_at: '2026-12-20T11:59:00Z',
+        answered_at: null,
+        buttons: [],
+        chosen: null,
+      },
+    ];
+    const glance = deriveGlance({ bots, sessions, asks });
+    const board = deriveBoard({ bots, sessions, asks });
+
+    function Harness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <MotionPreferenceContext.Provider value={false}>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} manageHistory={false} />
+        </MotionPreferenceContext.Provider>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const root = container.querySelector<HTMLElement>('[data-live-page]')!;
+    mockLayoutRects(root);
+
+    const closedHandle = root.querySelector<HTMLElement>('[data-live-handle="closed"]')!;
+    const cardStuck = root.querySelector<HTMLElement>('[data-live-card="s_stuck"]')!;
+    const cardGo = root.querySelector<HTMLElement>('[data-live-card="s_go"]')!;
+    const cardWait = root.querySelector<HTMLElement>('[data-live-card="s_wait"]')!;
+    const cardDone = root.querySelector<HTMLElement>('[data-live-card="s_done"]')!;
+    const laneAsks = root.querySelector<HTMLElement>('[data-live-layer="board"] [data-live-m="asks:pm"]')!;
+
+    // Drag to p ≈ 0.5 during opening: EVERY card (including quiet wait/done) carries data-live-flying="active"
+    // with column-ordered z-index (stuck 5 < go 6 < wait 7 < done 8), and lane-head asks is still invisible.
+    act(() => {
+      closedHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 441, timeStamp: 100 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 224, timeStamp: 140 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    for (const [card, expectedZ] of [
+      [cardStuck, '5'],
+      [cardGo, '6'],
+      [cardWait, '7'],
+      [cardDone, '8'],
+    ] as const) {
+      expect(card.getAttribute('data-live-flying')).toBe('active');
+      expect(card.style.zIndex).toBe(expectedZ);
+    }
+    expect(Number(laneAsks.style.opacity)).toBe(0);
+
+    // Drag to p ≈ 0.88: lane-head asks fades in smoothly with a translate3d ride offset.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 441 + 394, timeStamp: 180 }));
+    });
+    expect(Number(laneAsks.style.opacity)).toBeGreaterThan(0);
+    expect(Number(laneAsks.style.opacity)).toBeLessThan(1);
+    expect(laneAsks.style.transform).toContain('translate3d(');
+
+    // Release -> lands open: cards transition to `settling` with zero inline styles, then clear after base duration.
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 441 + 394, timeStamp: 320 }));
+      flushFrames(90, 16, 336);
+    });
+    expect(root.dataset.state).toBe('open');
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    for (const card of [cardStuck, cardGo, cardWait, cardDone]) {
+      expect(card.getAttribute('data-live-flying')).toBe('settling');
+    }
+
+    // Simulate an active live phase-travel starting on `cardGo` during settling -> timer must not clobber it.
+    cardGo.setAttribute('data-live-flying', 'active');
+    act(() => {
+      vi.advanceTimersByTime(240);
+    });
+    expect(cardStuck.hasAttribute('data-live-flying')).toBe(false);
+    expect(cardWait.hasAttribute('data-live-flying')).toBe(false);
+    expect(cardDone.hasAttribute('data-live-flying')).toBe(false);
+    expect(cardGo.getAttribute('data-live-flying')).toBe('active');
+    cardGo.removeAttribute('data-live-flying');
+
+    // Closing flight from open: EVERY card again carries `data-live-flying="active"` and column z-index,
+    // and lands closed with zero `data-live-flying` and zero inline styles.
+    const openHandle = root.querySelector<HTMLElement>('[data-live-handle="open"]')!;
+    act(() => {
+      openHandle.dispatchEvent(pointerEvent('pointerdown', { clientY: 889, timeStamp: 1000 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 224, timeStamp: 1040 }));
+    });
+    expect(root.dataset.state).toBe('morph');
+    expect(cardWait.getAttribute('data-live-flying')).toBe('active');
+    expect(cardDone.getAttribute('data-live-flying')).toBe('active');
+    expect(Number(cardDone.style.zIndex)).toBeGreaterThan(Number(cardWait.style.zIndex));
+
+    act(() => {
+      window.dispatchEvent(pointerEvent('pointermove', { clientY: 889 - 360, timeStamp: 1120 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientY: 889 - 360, timeStamp: 1260 }));
+      flushFrames(90, 16, 1276);
+    });
+    expect(root.dataset.state).toBe('closed');
+    for (const card of [cardStuck, cardGo, cardWait, cardDone]) {
+      expect(card.hasAttribute('data-live-flying')).toBe(false);
+    }
+    expect(collectMorphInlineStyles(root)).toEqual([]);
+    vi.useRealTimers();
   });
 
   it('supports direct controller mount/unmount cleanly without leaking window listeners', () => {

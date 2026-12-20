@@ -128,7 +128,7 @@ def _bots(roster, context, language):
         if not sentence:
             own = roster.own(roster.session(sid))
             sentence = own['text'] if own and not own['possibly_stale'] else None
-        yield dict(handle=bot.handle, name=bot_display_name(bot.agent, language) or bot.handle, sentence=sentence)
+        yield sid, dict(handle=bot.handle, name=bot_display_name(bot.agent, language) or bot.handle, sentence=sentence)
 
 
 def read_board(conn: Connection, context: AuthorizationContext, language: str, *, now: datetime | None = None) -> dict:
@@ -142,4 +142,9 @@ def read_board(conn: Connection, context: AuthorizationContext, language: str, *
         # Resolve local midnight independently of the current DST offset.
         midnight = datetime.combine(today, time.min).astimezone(timezone.utc)
         cards = list(islice(_cards(roster, context, today, midnight), LIMIT))
-        return dict(enabled=True, bots=list(_bots(roster, context, language)), sessions=cards)
+        bots = dict(_bots(roster, context, language))
+        for card in cards:
+            # A dispatched Session shares the lane, not the permanent Session's title.
+            if bot := bots.get(card['session_id']):
+                card['title'] = bot['name']
+        return dict(enabled=True, bots=list(bots.values()), sessions=cards)

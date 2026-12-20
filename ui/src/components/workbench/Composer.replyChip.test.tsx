@@ -13,6 +13,7 @@ vi.hoisted(() => {
 });
 
 import { ToastProvider } from '../../context/ToastProvider';
+import { MotionPreferenceContext } from '../../lib/motion';
 import en from '../../i18n/en.json';
 import zh from '../../i18n/zh.json';
 import {
@@ -216,5 +217,92 @@ describe('Composer reply chip', () => {
       expect(screen.getByText('What the 2.4 announcement lists')).toBeTruthy();
       expect(screen.getByLabelText(en.live.reply.remove)).toBeTruthy();
     });
+  });
+
+  it('replaces the chip words in place with muted closed notice and no ×, skips transition under reduced motion, and leaves when cleared', () => {
+    const { rerender } = render(
+      providers(
+        <MotionPreferenceContext.Provider value={false}>
+          <Composer
+            sessionId="ses_reply_test"
+            layout="stacked"
+            onSend={vi.fn()}
+            replyTarget={{ messageId: 'm2', subject: '2.4 的更新公告写哪几项' }}
+            replyClosed={false}
+            onDismissReply={vi.fn()}
+          />
+        </MotionPreferenceContext.Provider>,
+      ),
+    );
+
+    const armedChip = document.querySelector<HTMLElement>('[data-reply-chip]')!;
+    expect(armedChip).not.toBeNull();
+    expect(screen.getByLabelText(zh.live.reply.remove)).toBeTruthy();
+
+    // Ask closed meanwhile: same chip slot shows muted closed sentence with no ×.
+    rerender(
+      providers(
+        <MotionPreferenceContext.Provider value={false}>
+          <Composer
+            sessionId="ses_reply_test"
+            layout="stacked"
+            onSend={vi.fn()}
+            replyTarget={null}
+            replyClosed
+            onDismissReply={vi.fn()}
+            replyAnnouncement={zh.live.reply.closed}
+          />
+        </MotionPreferenceContext.Provider>,
+      ),
+    );
+
+    const closedChip = document.querySelector<HTMLElement>('[data-reply-chip="closed"]')!;
+    expect(closedChip).not.toBeNull();
+    expect(closedChip.textContent).toBe(zh.live.reply.closed);
+    expect(screen.queryByLabelText(zh.live.reply.remove)).toBeNull();
+    const closedSpan = closedChip.querySelector('span')!;
+    expect(closedSpan.className).toContain('text-muted');
+    expect(closedSpan.className).toContain('motion-safe:animate-');
+    expect(closedSpan.className).toContain('motion-reduce:animate-none');
+    // Still only one role="status" (the sr-only live region) so screen readers do not double-announce.
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+
+    // Reduced motion: no transition/animation class applied.
+    rerender(
+      providers(
+        <MotionPreferenceContext.Provider value={true}>
+          <Composer
+            sessionId="ses_reply_test"
+            layout="stacked"
+            onSend={vi.fn()}
+            replyTarget={null}
+            replyClosed
+            onDismissReply={vi.fn()}
+            replyAnnouncement={zh.live.reply.closed}
+          />
+        </MotionPreferenceContext.Provider>,
+      ),
+    );
+    const reducedSpan = document.querySelector<HTMLElement>('[data-reply-chip="closed"] span')!;
+    expect(reducedSpan.className).not.toContain('motion-safe:animate-');
+
+    // Once the 5 s timer elapses or user sends, replyClosed turns false and the chip leaves.
+    rerender(
+      providers(
+        <MotionPreferenceContext.Provider value={true}>
+          <Composer
+            sessionId="ses_reply_test"
+            layout="stacked"
+            onSend={vi.fn()}
+            replyTarget={null}
+            replyClosed={false}
+            onDismissReply={vi.fn()}
+          />
+        </MotionPreferenceContext.Provider>,
+      ),
+    );
+    expect(document.querySelector('[data-reply-chip]')).toBeNull();
+    // With neither an armed target, a closed notice, nor attachments, the chip row is not rendered at all.
+    expect(document.querySelector('[data-composer-root] .flex.flex-wrap.gap-2')).toBeNull();
   });
 });

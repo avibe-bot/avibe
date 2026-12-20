@@ -1170,6 +1170,43 @@ def test_distinct_same_name_candidates_keep_precedence_winner(tmp_path: Path) ->
     assert skills[0].description == "Codex"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX publication modes")
+@pytest.mark.parametrize("damage", ["content", "mode", "directory", "extra", "symlink", "hardlink", "bytecode"])
+def test_publication_reuses_only_equivalent_private_catalog(tmp_path, damage):
+    source = tmp_path / "source"
+    destination = tmp_path / "builtin-skills"
+    original = _write_skill(source, "example", "example", "Example", "one\n")
+    publish_builtin_skills(source_root=source, destination_root=destination)
+    installed = destination / "example" / "SKILL.md"
+    with installed.open("rb") as previous:
+        _write_skill(tmp_path / ".builtin-skills.previous", "retired", "retired", "Retired", "old\n")
+        publish_builtin_skills(source_root=source, destination_root=destination)
+        assert not (tmp_path / ".builtin-skills.previous" / "retired").exists()
+        assert os.path.samestat(os.fstat(previous.fileno()), installed.stat())
+        if damage == "content":
+            installed.write_bytes(original.read_bytes().replace(b"one", b"two"))
+        elif damage == "mode":
+            installed.chmod(0o755)
+        elif damage == "directory":
+            installed.parent.chmod(0o755)
+        elif damage == "extra":
+            (installed.parent / "extra").touch()
+        elif damage == "symlink":
+            installed.unlink()
+            installed.symlink_to(original)
+        elif damage == "hardlink":
+            os.link(installed, tmp_path / "alias")
+        else:
+            (installed.parent / "__pycache__").mkdir()
+        publish_builtin_skills(source_root=source, destination_root=destination)
+        assert not os.path.samestat(os.fstat(previous.fileno()), installed.stat())
+    assert not installed.is_symlink()
+    assert installed.read_bytes() == original.read_bytes()
+    assert installed.stat().st_mode & 0o777 == 0o644
+    assert installed.parent.stat().st_mode & 0o777 == 0o700
+    assert list(installed.parent.iterdir()) == [installed]
+
+
 def test_publication_overwrites_the_named_catalog_and_preserves_executable_modes(
     tmp_path: Path,
 ) -> None:

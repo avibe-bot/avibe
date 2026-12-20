@@ -6,6 +6,7 @@ import {
   BoundReplyOperationTracker,
   SESSION_DRAFT_REPLY_STORAGE_PREFIX,
   SessionDraftReplyCache,
+  buildAskOpenNavigation,
   buildBoundReplyPayload,
   canArmReplyForAsk,
   classifyBoundReplyResponse,
@@ -89,6 +90,51 @@ describe('replyDraft arm eligibility & router state', () => {
     expect(stripBoardReplyLocationState({ ...state, keepMe: 123 })).toEqual({ keepMe: 123 });
     expect(stripBoardReplyLocationState({ keepMe: 123 })).toEqual({ keepMe: 123 });
     expect(BOARD_REPLY_STATE_KEY).toBe('boardReply');
+  });
+
+  it('builds consistent ask-open navigation via buildAskOpenNavigation across all surfaces', () => {
+    const opened: string[] = [];
+    const openRow = (row: EnvelopeRow) => {
+      opened.push(row.message_id);
+      return `/chat/${row.session_id}?msg=${row.message_id}`;
+    };
+
+    const replyNav = buildAskOpenNavigation(makeRow(), openRow);
+    expect(replyNav).toEqual({
+      to: '/chat/ses_pm?msg=m2',
+      options: {
+        state: {
+          boardReply: {
+            sessionId: 'ses_pm',
+            messageId: 'm2',
+            subject: '2.4 的更新公告写哪几项',
+            revision: REV,
+          },
+        },
+      },
+    });
+
+    const replaceReplyNav = buildAskOpenNavigation(makeRow(), openRow, { replace: true });
+    expect(replaceReplyNav.options).toEqual({
+      replace: true,
+      state: replyNav.options?.state,
+    });
+
+    // Read-only, answered, or revisionless asks do not attach boardReply state.
+    expect(buildAskOpenNavigation(makeRow({ expects: 'read' }), openRow)).toEqual({
+      to: '/chat/ses_pm?msg=m2',
+    });
+    expect(buildAskOpenNavigation(makeRow({ expects: 'read' }), openRow, { replace: true })).toEqual({
+      to: '/chat/ses_pm?msg=m2',
+      options: { replace: true },
+    });
+    expect(buildAskOpenNavigation(makeRow({ answered_at: '2026-12-20T11:00:00Z' }), openRow)).toEqual({
+      to: '/chat/ses_pm?msg=m2',
+    });
+    expect(buildAskOpenNavigation(makeRow({ revision: null }), openRow)).toEqual({
+      to: '/chat/ses_pm?msg=m2',
+    });
+    expect(opened).toEqual(['m2', 'm2', 'm2', 'm2', 'm2', 'm2']);
   });
 });
 

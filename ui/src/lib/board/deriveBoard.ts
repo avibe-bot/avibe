@@ -4,7 +4,13 @@
 // deterministic and testable without React or DOM.
 import type { BotAvatar } from '@/lib/bots';
 
-import { BOARD_PHASES, type BoardBot, type BoardPhase, type BoardSession } from './boardFeed';
+import {
+  BOARD_PHASES,
+  OTHER_SESSIONS_LANE_KEY,
+  type BoardBot,
+  type BoardPhase,
+  type BoardSession,
+} from './boardFeed';
 import { askCounts, listed, open } from './groupAsks';
 import type { EnvelopeRow } from './types';
 
@@ -56,9 +62,9 @@ export interface BoardCard {
   stateAt: string;
   /** Dispatching Session's title when another Session dispatched this one; null otherwise. */
   parent: string | null;
-  /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot). */
+  /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot and solid card). */
   hold: boolean;
-  /** True when `hold` is true or this Session has an open reply ask (renders 「找你」 on the card). */
+  /** True when `hold` is true, `session.asks_open > 0`, or this Session has an open unanswered reply ask (renders 「找你」 on full or dense cards). */
   hasAsk: boolean;
 }
 
@@ -74,14 +80,14 @@ export interface BoardLaneColumn {
 }
 
 export interface BoardLane {
-  /** Bot handle, or `null` reserved for a future non-Bot lane (not emitted yet; see #5903). */
+  /** Bot handle, or `null` for 「其他会话」 (Sessions in no Bot's lane). */
   bot: string | null;
-  /** Stable React/DOM key for pairing (`bot` handle when present). */
+  /** Stable React/DOM key for pairing (`bot` handle, or `OTHER_SESSIONS_LANE_KEY`). */
   key: string;
   name: string;
   sentence: string | null;
   avatar: BotAvatar | null;
-  /** Count of this Bot's asks still wanting a reply (`expects === 'reply'`, not answered). */
+  /** Count of this lane's asks still wanting a reply (`expects === 'reply'`, not answered). */
   askCount: number;
   columns: Record<BoardPhase, BoardLaneColumn>;
 }
@@ -96,7 +102,7 @@ export interface BoardViewModel {
   totalSessions: number;
   /** First column with at least one Session (phone landing & reset target). */
   firstNonEmptyPhase: BoardPhase;
-  /** False when there are no Bots, or neither Sessions nor asks (matches `deriveGlance.visible`). */
+  /** False when there are neither Sessions nor listed asks in any rendered lane (matches `deriveGlance.visible`). */
   visible: boolean;
 }
 
@@ -106,6 +112,10 @@ export interface DeriveBoardInput {
   asks: readonly EnvelopeRow[];
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
+  /** Localized display name for the 「其他会话」 lane (optional; views fall back to `t('live.asks.others')`). */
+  otherName?: string;
+  /** Keep an otherwise-empty 「其他会话」 lane mounted while its 找你 list stays open (e.g. for Undo). */
+  keepOtherLane?: boolean;
   /** Desktop quiet-column cap per lane (defaults to `DEFAULT_QUIET_FOLD` = 5). */
   fold?: number;
 }
@@ -116,17 +126,76 @@ function trimOrNull(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function buildLaneColumns(
+  laneSessions: readonly BoardSession[],
+  openAskSessionIds: ReadonlySet<string>,
+  fold: number,
+  counts: Record<BoardPhase, number>,
+): Record<BoardPhase, BoardLaneColumn> {
+  const columns = {} as Record<BoardPhase, BoardLaneColumn>;
+
+  for (const phase of BOARD_PHASES) {
+    const quiet = isQuietPhase(phase);
+    const cards: BoardCard[] = laneSessions
+      .filter((session) => session.state === phase)
+      .map((session, index) => {
+        const hold = session.blocked === true;
+        const hasAsk =
+          hold ||
+          (session.asks_open ?? 0) > 0 ||
+          openAskSessionIds.has(session.session_id);
+        return {
+          index,
+          card: {
+            id: session.session_id,
+            title: session.title,
+            phase,
+            line: trimOrNull(session.line),
+            waitsOn: trimOrNull(session.waits_on),
+            stateAt: session.state_at,
+            parent: trimOrNull(session.dispatched_by_title),
+            hold,
+            hasAsk,
+          },
+        };
+      })
+      .sort(
+        (a, b) =>
+          Number(b.card.hold) - Number(a.card.hold) ||
+          Number(b.card.hasAsk) - Number(a.card.hasAsk) ||
+          a.index - b.index,
+      )
+      .map(({ card }) => card);
+
+    const { shown, overflowCount } = foldBoardColumn(cards, phase, fold);
+    counts[phase] += cards.length;
+
+    columns[phase] = {
+      phase,
+      quiet,
+      sessions: cards,
+      shown,
+      overflowCount,
+    };
+  }
+
+  return columns;
+}
+
 /**
  * Derive the four-column board view model from `GET /api/board` and `GET /api/inbox/envelopes`.
  *
  * Invariants:
- * - Warm dot (`hold`) comes strictly from `session.blocked`, never inferred from `asks`.
+ * - Warm dot (`hold`) and solid first-in-等待中 card come strictly from `session.blocked`, never inferred from `asks` or `asks_open`.
+ * - 「找你」 (`hasAsk`) shows when `session.blocked`, `session.asks_open > 0`, or an unanswered open reply envelope in `asks` matches the Session.
  * - A Session's column is always its own `session.state` (`stuck | go | wait | done`).
  * - Inside every column, stopped Sessions (`hold`) come first, then Sessions with an open
  *   reply ask (`hasAsk`), then the rest (stable within each bucket).
  * - Quiet columns (`wait`, `done`) fold to at most `fold` (default 5) cards per lane on desktop;
  *   active columns (`stuck`, `go`) never fold; phone renders the full `sessions` list.
- * - Sessions whose `lane_bot_handle` does not match any Bot in `bots` are omitted (no fallback lane).
+ * - Sessions with `lane_bot_handle === null` (and null-lane asks) form one last lane, 「其他会话」,
+ *   omitted whenever it has neither Sessions nor listed asks (unless `keepOtherLane` is true).
+ * - Sessions whose non-null `lane_bot_handle` does not match any Bot in `bots` are omitted.
  */
 export function deriveBoard({
   bots,
@@ -134,6 +203,8 @@ export function deriveBoard({
   asks,
   avatarFor,
   nameFor,
+  otherName,
+  keepOtherLane = false,
   fold = DEFAULT_QUIET_FOLD,
 }: DeriveBoardInput): BoardViewModel {
   const openAskSessionIds = new Set<string>();
@@ -141,9 +212,15 @@ export function deriveBoard({
     openAskSessionIds.add(row.session_id);
   }
 
+  const botHandles = new Set(bots.map((bot) => bot.handle));
   const sessionsByBot = new Map<string, BoardSession[]>();
+  const otherSessions: BoardSession[] = [];
   for (const session of sessions) {
-    if (!session.lane_bot_handle) continue;
+    if (session.lane_bot_handle === null) {
+      otherSessions.push(session);
+      continue;
+    }
+    if (!botHandles.has(session.lane_bot_handle)) continue;
     const list = sessionsByBot.get(session.lane_bot_handle);
     if (list) list.push(session);
     else sessionsByBot.set(session.lane_bot_handle, [session]);
@@ -156,53 +233,13 @@ export function deriveBoard({
     done: 0,
   };
 
+  let listedAskTotal = 0;
+
   const lanes: BoardLane[] = bots.map((bot) => {
     const botSessions = sessionsByBot.get(bot.handle) ?? [];
-    const columns = {} as Record<BoardPhase, BoardLaneColumn>;
-
-    for (const phase of BOARD_PHASES) {
-      const quiet = isQuietPhase(phase);
-      const cards: BoardCard[] = botSessions
-        .filter((session) => session.state === phase)
-        .map((session, index) => {
-          const hold = session.blocked === true;
-          const hasAsk = hold || openAskSessionIds.has(session.session_id);
-          return {
-            index,
-            card: {
-              id: session.session_id,
-              title: session.title,
-              phase,
-              line: trimOrNull(session.line),
-              waitsOn: trimOrNull(session.waits_on),
-              stateAt: session.state_at,
-              parent: trimOrNull(session.dispatched_by_title),
-              hold,
-              hasAsk,
-            },
-          };
-        })
-        .sort(
-          (a, b) =>
-            Number(b.card.hold) - Number(a.card.hold) ||
-            Number(b.card.hasAsk) - Number(a.card.hasAsk) ||
-            a.index - b.index,
-        )
-        .map(({ card }) => card);
-
-      const { shown, overflowCount } = foldBoardColumn(cards, phase, fold);
-      counts[phase] += cards.length;
-
-      columns[phase] = {
-        phase,
-        quiet,
-        sessions: cards,
-        shown,
-        overflowCount,
-      };
-    }
-
+    const columns = buildLaneColumns(botSessions, openAskSessionIds, fold, counts);
     const botAsks = listed(asks, bot.handle);
+    listedAskTotal += botAsks.length;
     const askCount = askCounts(botAsks).reply;
 
     return {
@@ -216,9 +253,23 @@ export function deriveBoard({
     };
   });
 
+  const otherAsks = listed(asks, null);
+  if (otherSessions.length > 0 || otherAsks.length > 0 || keepOtherLane) {
+    listedAskTotal += otherAsks.length;
+    lanes.push({
+      bot: null,
+      key: OTHER_SESSIONS_LANE_KEY,
+      name: trimOrNull(otherName) ?? '',
+      sentence: null,
+      avatar: null,
+      askCount: askCounts(otherAsks).reply,
+      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts),
+    });
+  }
+
   const totalSessions = counts.stuck + counts.go + counts.wait + counts.done;
   const botCount = lanes.filter((lane) => lane.bot !== null).length;
-  const visible = bots.length > 0 && (totalSessions > 0 || asks.length > 0);
+  const visible = lanes.length > 0 && (totalSessions > 0 || listedAskTotal > 0);
 
   return {
     lanes,

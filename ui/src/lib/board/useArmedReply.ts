@@ -3,7 +3,7 @@ import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { useApi } from '@/context/ApiContext';
 
-import { envelopesApi } from './envelopesApi';
+import { envelopesApi, subscribeLocalEnvelopeMutation } from './envelopesApi';
 import {
   BoundReplyOperationTracker,
   readBoardReplyLocationState,
@@ -14,6 +14,8 @@ import {
 
 /** Minimum gap between consecutive envelope verification reads so bursts coalesce. */
 const VERIFY_COALESCE_MS = 250;
+/** How long the inline closed-ask notice stays in the reply chip's place before leaving. */
+export const REPLY_CLOSED_NOTICE_MS = 5_000;
 
 export interface UseArmedReplyOptions {
   sessionId: string | undefined;
@@ -41,6 +43,8 @@ export interface UseArmedReplyResult {
   armedReplyRef: React.MutableRefObject<ArmedReplyAsk | null>;
   /** Polite screen-reader status when a chip arms or is dropped because the ask closed. */
   replyNotice: ArmedReplyNotice | null;
+  /** Clear the transient closed-ask notice (e.g. when the user sends a message). */
+  clearClosedNotice: () => void;
   /** Dismiss the chip (`×`): clears draft persistence and resets retry tracking. */
   dismissReply: () => void;
   /**
@@ -221,6 +225,22 @@ export function useArmedReply({
     clearForSession(sessionIdRef.current, null);
   }, [clearForSession]);
 
+  const clearClosedNotice = useCallback(() => {
+    setState((prev) =>
+      prev.notice?.kind === 'closed' ? { ...prev, notice: null } : prev,
+    );
+  }, []);
+
+  useEffect(() => {
+    if (replyNotice?.kind !== 'closed') return undefined;
+    const timer = setTimeout(() => {
+      setState((prev) =>
+        prev.notice === replyNotice ? { ...prev, notice: null } : prev,
+      );
+    }, REPLY_CLOSED_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [replyNotice]);
+
   const markMessageAnswered = useCallback((messageId: string) => {
     const current = armedReplyRef.current;
     if (!current || current.messageId !== messageId) return;
@@ -315,13 +335,22 @@ export function useArmedReply({
         scheduleVerify();
       }
     };
-    return connectWorkbenchEvents({
+    const unsubscribeEvents = connectWorkbenchEvents({
       onConnected: recheck,
       onInboxSessionUpdated: recheck,
       onTurnEnd: recheckIfSession,
       onSessionActivity: recheckIfSession,
       onAuthorizationChanged: recheck,
     });
+    const unsubscribeLocalEnvelope = subscribeLocalEnvelopeMutation((event) => {
+      if (armedReplyRef.current?.messageId === event.messageId) {
+        scheduleVerify();
+      }
+    });
+    return () => {
+      unsubscribeEvents();
+      unsubscribeLocalEnvelope();
+    };
   }, [armedKey, connectWorkbenchEvents, scheduleVerify, sessionId, verifyArmedAsk]);
 
   const beginBoundSend = useCallback((
@@ -403,6 +432,7 @@ export function useArmedReply({
     armedReply,
     armedReplyRef,
     replyNotice,
+    clearClosedNotice,
     dismissReply,
     beginBoundSend,
     confirmBoundSend,

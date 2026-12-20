@@ -792,7 +792,15 @@ class VibeyAgent(BaseAgent):
         return unsettled
 
     def _recovery_candidates(self) -> list[str]:
-        return sorted({*self._sessions_with_open_tail(), *self._sessions_with_unconsumed_inputs()})
+        started = time.monotonic()
+        tails = self._sessions_with_open_tail()
+        inputs_started = time.monotonic()
+        inputs = self._sessions_with_unconsumed_inputs()
+        logger.info(
+            "Vibey recovery queries open_tail_ms=%d unconsumed_inputs_ms=%d",
+            round((inputs_started - started) * 1000), round((time.monotonic() - inputs_started) * 1000),
+        )
+        return sorted({*tails, *inputs})
 
     def _durable_recovery_turn_query(self, *, include_id: bool = False):
         columns = (session_turns.c.session_id, session_turns.c.id) if include_id else (session_turns.c.session_id,)
@@ -832,7 +840,6 @@ class VibeyAgent(BaseAgent):
         ).where(session_turns.c.backend == BACKEND)
 
         return union(
-            self._durable_recovery_turn_query(),
             delivery_by_turn,
             delivery_by_target,
             select(agent_runs.c.session_id).where(
@@ -901,7 +908,7 @@ class VibeyAgent(BaseAgent):
         )
 
     def _durable_recovery_sessions(self) -> set[str]:
-        """Return Sessions whose durable work can own a restart-open Vibey tail.
+        """Additional durable owners beyond the nonterminal Turns already loaded.
 
         The transcript check is exact, but it must not begin by walking all
         historical responses. A live/non-terminal Vibey Turn is the durable owner
@@ -911,8 +918,14 @@ class VibeyAgent(BaseAgent):
         tail and only while that tail still has an unmatched tool call.
         """
         with self._engine.connect() as conn:
+            started = time.monotonic()
             candidates = set(conn.execute(self._durable_recovery_query()).scalars())
+            interrupted_started = time.monotonic()
             candidates.update(conn.execute(self._unsettled_interrupted_sessions_query()).scalars())
+            logger.info(
+                "Vibey recovery queries delivery_run_ms=%d interrupted_ms=%d",
+                round((interrupted_started - started) * 1000), round((time.monotonic() - interrupted_started) * 1000),
+            )
         return {str(session_id) for session_id in candidates if session_id is not None}
 
     def _durable_recovery_turns(self) -> dict[str, set[str]]:
@@ -2904,10 +2917,15 @@ class VibeyAgent(BaseAgent):
         """
         from sqlalchemy import func
 
+        started = time.monotonic()
         durable_turns = self._durable_recovery_turns()
-        candidate_sessions = self._durable_recovery_sessions()
+        live_done = time.monotonic()
+        # The same rows own both the indexed lookup and the Session fallback
+        # when a legacy response has no Turn metadata.
+        candidate_sessions = durable_turns.keys() | self._durable_recovery_sessions()
         turn_ids = {turn_id for ids in durable_turns.values() for turn_id in ids}
         responses = []
+        turn_started = time.monotonic()
         if turn_ids:
             # Keep this expression byte-identical to ix_messages_turn_id; SQLite
             # will otherwise fall back to the all-history transcript index.
@@ -2938,6 +2956,7 @@ class VibeyAgent(BaseAgent):
         # Legacy rows predating the per-response Turn metadata still need the
         # session-based check. Restrict that fallback to durable Sessions for
         # which the indexed Turn lookup found no response at all.
+        legacy_started = time.monotonic()
         seen_sessions = {str(session_id) for session_id, _seq, _raw in responses}
         legacy_sessions = candidate_sessions - seen_sessions
         if legacy_sessions:
@@ -2964,6 +2983,7 @@ class VibeyAgent(BaseAgent):
                     ).all()
                 )
 
+        results_started = time.monotonic()
         candidates = []
         for session_id, seq, raw in responses:
             message = (_json_object(raw).get("model") or {}).get("message") or {}
@@ -2984,6 +3004,11 @@ class VibeyAgent(BaseAgent):
             if settled < len(calls):
                 candidates.append(str(session_id))
 
+        logger.info(
+            "Vibey recovery queries live_turns_ms=%d turn_tail_ms=%d legacy_tail_ms=%d results_ms=%d",
+            round((live_done - started) * 1000), round((legacy_started - turn_started) * 1000),
+            round((results_started - legacy_started) * 1000), round((time.monotonic() - results_started) * 1000),
+        )
         return sorted(candidates)
 
     def _sessions_with_unconsumed_inputs(self) -> list[str]:

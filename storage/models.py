@@ -290,6 +290,37 @@ session_who_lines = Table(
     Column("set_at", String, nullable=False),
 )
 
+mail_letters = Table(
+    "mail_letters",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("message_id", String, nullable=False, unique=True),
+    Column("in_reply_to", String),
+    Column("thread_id", String, nullable=False),
+    Column("from_addr", String, nullable=False),
+    Column("to_addr", String, nullable=False),
+    Column("from_bot", String, nullable=False),
+    Column("to_bot", String, nullable=False),
+    Column("subject", Text, nullable=False),
+    Column("date", String, nullable=False),
+    Column("hops", Integer, nullable=False),
+    Column("size_bytes", Integer, nullable=False),
+    Column("content_type", String, nullable=False),
+    Column("body", Text, nullable=False),
+    Column("headers_json", Text, nullable=False),
+    Column("route", String, nullable=False),
+    Column("verified", String, nullable=False),
+    Column("read_at", String),
+    Column("read_by_session", String),
+    Column("created_at", String, nullable=False),
+    Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
+    Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
+    Index("ix_mail_letters_sent", "from_bot", "date", "id"),
+    Index("ix_mail_letters_thread", "thread_id"),
+    Index("ix_mail_letters_reads", "read_by_session", "read_at"),
+    Index("ix_mail_letters_date", "date", "id"),
+)
+
 session_status = Table(
     "session_status", metadata,
     Column("session_id", String, primary_key=True),
@@ -1018,23 +1049,6 @@ messages = Table(
         "read_at",
         text("coalesce(delivered_at, created_at)"),
         "id",
-    ),
-    # Keep author/read_at as keys as well as filters: SQLite needs both to
-    # cover the probes. The unfiltered indexes above remain for rollback.
-    Index(
-        "ix_messages_unread_scope_open",
-        "platform", "type", "author", "read_at", "scope_id", "session_id",
-        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
-    ),
-    Index(
-        "ix_messages_unread_session_open",
-        "platform", "type", "author", "read_at", "session_id",
-        sqlite_where=text("author = 'agent' AND read_at IS NULL AND type <> 'assistant'"),
-    ),
-    Index(
-        "ix_messages_mark_read_open",
-        "session_id", "author", "read_at", text("coalesce(delivered_at, created_at)"), "id",
-        sqlite_where=text("author = 'agent' AND read_at IS NULL"),
     ),
     Index(
         "ix_messages_inbox_activity",

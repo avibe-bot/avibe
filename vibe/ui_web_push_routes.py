@@ -149,8 +149,10 @@ def _local_push_registration_state(conn) -> BindingState | None:
     No config lock under SQLite's writer: the publisher holds the locks in the
     opposite order. A fresh atomic config read under the DB reservation suffices.
     """
-    from storage.web_push_cutover import receipt_current
+    from storage.web_push_cutover import attestation_pending, receipt_current
 
+    if attestation_pending():
+        return None
     ui_server = _ui_server()
     conn.exec_driver_sql("BEGIN IMMEDIATE")
     config, state = ui_server.position_snapshot()

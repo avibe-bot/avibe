@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WorkbenchEventHandlers } from '@/context/ApiContext';
 
 import type { EnvelopeRow } from './types';
-import { useAsks } from './useAsks';
+import { scopeAsksResult, useAsks } from './useAsks';
 
 const mockApiFetch = vi.hoisted(() => vi.fn());
 const mockSendSessionMessage = vi.hoisted(() => vi.fn());
@@ -570,5 +570,43 @@ describe('useAsks', () => {
     expect(mockApiFetch).toHaveBeenCalledTimes(4);
     expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/m1/dismiss', { method: 'POST' });
     expect(result.current.rows).toEqual([]);
+  });
+
+  it('scopes useAsks({ botHandle: null }) and scopeAsksResult(asks, null) strictly to null-lane asks', async () => {
+    const pmRow = row({ message_id: 'm_pm', lane_bot_handle: 'pm', bot_handle: null, subject: 'PM ask' });
+    const nullRow = row({
+      message_id: 'm_null',
+      lane_bot_handle: null,
+      bot_handle: null,
+      session_title: 'CDN purge',
+      subject: 'Null-lane ask',
+    });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [pmRow, nullRow], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }));
+
+    // Unscoped hook receives both; scopeAsksResult(asks, null) keeps only the null-lane ask.
+    const { result: allResult } = renderHook(() => useAsks({ enabled: true }));
+    await waitFor(() => expect(allResult.current.rows).toHaveLength(2));
+
+    const scopedNull = scopeAsksResult(allResult.current, null);
+    expect(scopedNull.rows.map((r) => r.message_id)).toEqual(['m_null']);
+    expect(scopedNull.groups.flatMap((g) => g.rows.map((r) => r.message_id))).toEqual(['m_null']);
+    expect(scopedNull.counts.reply).toBe(1);
+
+    // Dismissing the null-lane ask exposes lastDismissed only to null-lane scope, not pm scope.
+    await act(async () => {
+      expect(await allResult.current.dismiss('m_null')).toBe(true);
+    });
+    expect(scopeAsksResult(allResult.current, null).lastDismissed?.message_id).toBe('m_null');
+    expect(scopeAsksResult(allResult.current, 'pm').lastDismissed).toBeNull();
+
+    // Direct useAsks({ botHandle: null }) also returns only null-lane rows.
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({ enabled: true, rows: [pmRow, nullRow], truncated: false }),
+    );
+    const { result: nullResult } = renderHook(() => useAsks({ botHandle: null, enabled: true }));
+    await waitFor(() => expect(nullResult.current.enabled).toBe(true));
+    expect(nullResult.current.rows.map((r) => r.message_id)).toEqual(['m_null']);
   });
 });

@@ -116,9 +116,13 @@ export interface WorkbenchFixtures {
   sockets?: Record<string, DesignSocketMessage[]>;
   /** Events the page's event stream delivers, each `after` ms once the page opens it (a reply arriving, a turn ending). */
   stream?: DesignStreamEvent[];
-  /** Toasts on screen when the frame opens, as the App's toast draws them, by locale key: what the page
-   *  just said (「已退出…」). */
-  toasts?: { key: TranslationKey; values?: Record<string, string>; type?: 'success' | 'error' | 'warning' }[];
+  /** Toasts on screen when the frame opens, as the App's toast draws them: what the page just said
+   *  (「已退出…」). By locale key for a shipped sentence; `draft` for a proposed one that has no key yet
+   *  (it moves to `src/i18n` when the surface ships). */
+  toasts?: (
+    | { key: TranslationKey; values?: Record<string, string>; type?: 'success' | 'error' | 'warning' }
+    | { draft: { zh: string; en: string }; type?: 'success' | 'error' | 'warning' }
+  )[];
 }
 
 /** Everything the frame's providers fetch, as the network stub serves it. */

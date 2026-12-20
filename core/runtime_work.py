@@ -103,6 +103,7 @@ OUTAGE_RECHECK_SECONDS = 5.0
 
 class RuntimeWorkLane(str, Enum):
     SESSION_DELIVERIES = "delivery_queue_recovery"
+    MAIL_NOTICES = "mail_notices"
     TASK_DEFINITIONS = "task_definitions"
     WATCH_DEFINITIONS = "watch_definitions"
     REQUESTS = "requests"
@@ -174,6 +175,7 @@ class _Registration:
 
 
 _EVENT_LANES = {
+    "mail.updated": (RuntimeWorkLane.MAIL_NOTICES,),
     QUEUE_UPDATED_EVENT: (RuntimeWorkLane.SESSION_DELIVERIES, RuntimeWorkLane.DELEGATION_SAFETY_NET),
     RUNS_UPDATED_EVENT: (
         RuntimeWorkLane.REQUESTS,
@@ -656,13 +658,20 @@ class RuntimeWorkSupervisor:
         if event_type == DEFINITIONS_UPDATED_EVENT and type(_payload) is WatchBookkeeping:
             return
         lanes = _EVENT_LANES.get(event_type)
+        if (event_type == "session.status" and isinstance(_payload, dict)
+                and _payload.get("agent_status") in ("idle", "failed") and str(_payload.get("session_id")).startswith("ses_")):
+            lanes = (RuntimeWorkLane.MAIL_NOTICES,)
         if not lanes:
             return
         loop = self._loop
         if loop is None or loop.is_closed() or not self._active:
             return
         try:
-            loop.call_soon_threadsafe(self._notify_on_loop, lanes)
+            if RuntimeWorkLane.MAIL_NOTICES in lanes:
+                # A previously blocked Bot can precede the last scan cursor.
+                loop.call_soon_threadsafe(self._notify_on_loop, lanes, True)
+            else:
+                loop.call_soon_threadsafe(self._notify_on_loop, lanes)
         except RuntimeError:
             pass
 

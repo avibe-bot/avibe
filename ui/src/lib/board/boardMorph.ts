@@ -12,7 +12,7 @@
 // travel, and treats a drag on the handle as a tap.
 import { readMotionMs } from '@/lib/motion';
 
-import { cancelLiveTravelAnimations } from './boardPhaseTravel';
+import { LIVE_FLYING_ATTR, cancelLiveTravelAnimations } from './boardPhaseTravel';
 
 export type MorphState = 'closed' | 'open' | 'morph';
 export type MorphSide = 'closed' | 'open';
@@ -254,6 +254,57 @@ export function evaluateReducedCrossfade(p: number): {
   };
 }
 
+/** Progress window over which the handle's opaque `live-raised` backing enters as the foot leaves the sheet. */
+const HANDLE_BACKING_START = 0.05;
+const HANDLE_BACKING_END = 0.35;
+const DEFAULT_HANDLE_FAST_MS = 160;
+const DEFAULT_HANDLE_BASE_MS = 240;
+
+/** Base z-index for cards during pull-open/close flights (`stuck: 5 < go: 6 < wait: 7 < done: 8`). */
+export const MORPH_CARD_BASE_Z_INDEX = 5;
+/** Default smoothstep opacity window for `ride` pieces (`mk:`, `more:`). */
+export const RIDE_FADE_DEFAULT = { from: 0.4, to: 0.9 } as const;
+/** Late smoothstep opacity window for lane-head 「N 件找你 ›」 (`asks:`), entering as the plate nears width. */
+export const LANE_ASKS_FADE = { from: 0.82, to: 1 } as const;
+
+/**
+ * Pure opacity curve for the handle's opaque `live-raised` backing during flight (plan §6):
+ * ramps `0 -> 1` on `ss(0.05, 0.35, p)` as the foot leaves the closed summary sheet, and runs
+ * backwards (`1 -> 0`) on closing as the foot rejoins the sheet.
+ */
+export function evaluateHandleBacking(p: number): number {
+  return smoothstep(HANDLE_BACKING_START, HANDLE_BACKING_END, p);
+}
+
+/**
+ * Stacking z-index for a card during opening/closing morph flight so a later column
+ * (`stuck` < `go` < `wait` < `done`) always paints above an earlier one (and all stay
+ * beneath the sticky column header `z-10` and elevated handle layer).
+ */
+export function morphCardColumnZIndex(phase: string | null | undefined): number {
+  switch (phase) {
+    case 'stuck':
+      return MORPH_CARD_BASE_Z_INDEX;
+    case 'go':
+      return MORPH_CARD_BASE_Z_INDEX + 1;
+    case 'wait':
+      return MORPH_CARD_BASE_Z_INDEX + 2;
+    case 'done':
+      return MORPH_CARD_BASE_Z_INDEX + 3;
+    default:
+      return MORPH_CARD_BASE_Z_INDEX;
+  }
+}
+
+/** Pure opacity curve for `ride` pieces (`mk:`, `more:`, and lane-head `asks:`). */
+export function evaluateRideOpacity(
+  p: number,
+  fadeFrom: number = RIDE_FADE_DEFAULT.from,
+  fadeTo: number = RIDE_FADE_DEFAULT.to,
+): number {
+  return smoothstep(fadeFrom, fadeTo, p);
+}
+
 export function rectFromBox(x: number, y: number, w: number, h: number): MorphRect {
   return { x, y, w, h, cx: x + w / 2, cy: y + h / 2 };
 }
@@ -375,7 +426,7 @@ export interface MorphPlateHintInput {
 export type MorphItemAction<T = string> =
   | { kind: 'solid'; a: T; b: T; dx: number; dy: number; scale: number; lead: boolean; isHandle: boolean }
   | { kind: 'say'; a: T; b: T; dx: number; dy: number; nx: number; ny: number }
-  | { kind: 'ride'; b: T; dx: number; dy: number }
+  | { kind: 'ride'; b: T; dx: number; dy: number; fadeFrom: number; fadeTo: number }
   | { kind: 'xfade'; a: T; b: T; dx: number; dy: number }
   | { kind: 'grow'; dot: T; card: T; dx: number; dy: number; originX: number; originY: number }
   | { kind: 'toPoint'; dot: T; dx: number; dy: number }
@@ -468,6 +519,8 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   const scrollerW = Math.max(1, scrollerRight - scrollerLeft);
   const a = collectItems(input.itemsA, false, vw, vh);
   const b = collectItems(input.itemsB, true, vw, vh);
+  const pa = collectPlates(input.platesA, false, vw, vh);
+  const pb = collectPlates(input.platesB, true, vw, vh);
   const actions: MorphItemAction<TItem>[] = [];
   const used = new Set<string>();
   const pairedLinePlates = new Set<string>();
@@ -525,6 +578,31 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
         ny: an && bn ? an.rect.cy - bn.rect.cy : 0,
       });
       used.add(key);
+    } else if (key.startsWith('asks:')) {
+      const bot = key.slice(5);
+      const an = a.map.get(`name:${bot}`);
+      const bn = b.map.get(`name:${bot}`);
+      if (an && bn) {
+        const plateA = pa.get(`bot:${bot}`);
+        const plateB = pb.get(`bot:${bot}`);
+        // Vertically ride the lane head (`name:<bot>`); horizontally track the lane plate's
+        // right edge on desktop (where the plate widens symmetrically) so right-aligned
+        // 「N 件找你 ›」 never pokes past the glass plate's right edge while fading in.
+        const dx =
+          plateA && plateB
+            ? plateA.rect.x + plateA.rect.w - (plateB.rect.x + plateB.rect.w)
+            : an.rect.x - bn.rect.x;
+        actions.push({
+          kind: 'ride',
+          b: bv.ref,
+          dx,
+          dy: an.rect.cy - bn.rect.cy,
+          fadeFrom: LANE_ASKS_FADE.from,
+          fadeTo: LANE_ASKS_FADE.to,
+        });
+      } else {
+        actions.push({ kind: 'fadeIn', b: bv.ref, from: LANE_ASKS_FADE.from });
+      }
     } else if (key.startsWith('mk:')) {
       const phase = key.slice(3);
       const aw = a.map.get(`w:${phase}`);
@@ -535,6 +613,8 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
           b: bv.ref,
           dx: aw.rect.x - bw.rect.x,
           dy: aw.rect.cy - bw.rect.cy,
+          fadeFrom: RIDE_FADE_DEFAULT.from,
+          fadeTo: RIDE_FADE_DEFAULT.to,
         });
       } else {
         pushFadeIn(bv);
@@ -559,6 +639,8 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
           b: bv.ref,
           dx: firstDot.rect.cx - bv.rect.x - 4,
           dy: firstDot.rect.cy - bv.rect.cy,
+          fadeFrom: RIDE_FADE_DEFAULT.from,
+          fadeTo: RIDE_FADE_DEFAULT.to,
         });
       } else {
         pushFadeIn(bv);
@@ -655,8 +737,6 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   }
 
   // ---- Glass plates ----
-  const pa = collectPlates(input.platesA, false, vw, vh);
-  const pb = collectPlates(input.platesB, true, vw, vh);
   const hints = input.plateHintsB
     .filter(
       (hint) =>
@@ -741,7 +821,11 @@ function readRadii(el: HTMLElement, r: MorphRect): [number, number, number, numb
 }
 
 function cleanEmptyStyleAttr(el: HTMLElement): void {
-  if (el.style.length === 0) el.removeAttribute('style');
+  // Synchronize lazy browser CSSOM style attributes (Chromium Blink `style_attribute_is_dirty_`)
+  // before removing `style`, otherwise empty `style=""` attributes survive at rest.
+  if (el.style.length === 0 && el.hasAttribute('style')) {
+    el.removeAttribute('style');
+  }
 }
 
 function isBoxMeasurable(r: MorphRect): boolean {
@@ -761,6 +845,12 @@ export class BoardMorphController {
   private dirty = new Set<HTMLElement>();
   private undo: (() => void)[] = [];
   private plates: HTMLElement[] = [];
+  private handleEntryAnim: Animation | null = null;
+  private handleSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private handleSettlingEl: HTMLElement | null = null;
+  private cardSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private settlingCards: HTMLElement[] = [];
+  private flyingMorphCards: HTMLElement[] = [];
   private rafId: number | null = null;
   private lastClosedGlanceTop: number | null = null;
   private unbindRoot: (() => void) | null = null;
@@ -817,6 +907,8 @@ export class BoardMorphController {
 
   unmount(): void {
     this.stopAnimation();
+    this.clearHandleSettling();
+    this.clearCardSettling();
     this.cancelDrag?.();
     this.cancelDrag = null;
     this.unbindRoot?.();
@@ -853,6 +945,17 @@ export class BoardMorphController {
     this.cancelDrag?.();
     this.cancelDrag = null;
     this.to(0, 0, true);
+  }
+
+  /**
+   * Close immediately with zero flight, zero plates, and zero inline styles (used when browser
+   * Back restores Inbox after a route navigation away from an open board).
+   */
+  closeImmediately(): void {
+    this.cancelDrag?.();
+    this.cancelDrag = null;
+    if (!this.root) return;
+    this.commitImmediately(0, true);
   }
 
   /** Animate from the current state to `target` (0 = summary, 1 = board). */
@@ -898,6 +1001,8 @@ export class BoardMorphController {
 
   private commitImmediately(target: 0 | 1, fromLifecycle = false): void {
     this.stopAnimation();
+    this.clearHandleSettling();
+    this.clearCardSettling();
     this.clear();
     const next: MorphSide = target === 1 ? 'open' : 'closed';
     this.state = next;
@@ -1172,6 +1277,8 @@ export class BoardMorphController {
   private begin(reduced: boolean, fromLifecycle = false): void {
     const root = this.root;
     if (!root || this.state === 'morph') return;
+    this.clearHandleSettling();
+    this.clearCardSettling();
     // Blur focus inside the morphing tree so a programmatic focus ring on `<h1>` does not stay
     // behind while the title text flies across the page.
     if (
@@ -1214,6 +1321,7 @@ export class BoardMorphController {
     const root = this.root;
     if (!root) return;
     const changed = this.from !== target;
+    const wasReduced = root.dataset.reduced === 'true';
     this.stopAnimation();
     this.clear();
     this.state = target;
@@ -1225,6 +1333,10 @@ export class BoardMorphController {
     delete root.dataset.from;
     delete root.dataset.reduced;
     this.callbacks.onCommit(target === 'open');
+    if (target === 'open' && !wasReduced) {
+      this.startHandleSettling(root);
+      this.startCardSettling(root);
+    }
     if (
       changed &&
       typeof window !== 'undefined' &&
@@ -1237,6 +1349,59 @@ export class BoardMorphController {
       this.recordClosedGlanceTop(root);
     }
     this.callbacks.onStateChange?.(target);
+  }
+
+  private startHandleSettling(root: HTMLElement): void {
+    this.clearHandleSettling();
+    const openHandle = root.querySelector<HTMLElement>('[data-live-layer="board"] [data-live-handle="open"]');
+    if (!openHandle) return;
+    openHandle.setAttribute('data-live-handle-settling', '');
+    this.handleSettlingEl = openHandle;
+    const baseMs = readMotionMs('--motion-duration-base') || DEFAULT_HANDLE_BASE_MS;
+    this.handleSettleTimer = setTimeout(() => {
+      this.clearHandleSettling();
+    }, baseMs);
+  }
+
+  private clearHandleSettling(): void {
+    if (this.handleSettleTimer !== null) {
+      clearTimeout(this.handleSettleTimer);
+      this.handleSettleTimer = null;
+    }
+    if (this.handleSettlingEl) {
+      this.handleSettlingEl.removeAttribute('data-live-handle-settling');
+      this.handleSettlingEl = null;
+    }
+  }
+
+  private startCardSettling(root: HTMLElement): void {
+    this.clearCardSettling();
+    const cards = Array.from(
+      root.querySelectorAll<HTMLElement>('[data-live-layer="board"] [data-live-card]'),
+    );
+    if (cards.length === 0) return;
+    for (const card of cards) {
+      card.setAttribute(LIVE_FLYING_ATTR, 'settling');
+    }
+    this.settlingCards = cards;
+    const baseMs = readMotionMs('--motion-duration-base') || DEFAULT_HANDLE_BASE_MS;
+    this.cardSettleTimer = setTimeout(() => {
+      this.clearCardSettling();
+    }, baseMs);
+  }
+
+  private clearCardSettling(): void {
+    if (this.cardSettleTimer !== null) {
+      clearTimeout(this.cardSettleTimer);
+      this.cardSettleTimer = null;
+    }
+    for (const card of this.settlingCards) {
+      // Never clobber a card that has since started an active live column-change flight.
+      if (card.getAttribute(LIVE_FLYING_ATTR) === 'settling') {
+        card.removeAttribute(LIVE_FLYING_ATTR);
+      }
+    }
+    this.settlingCards = [];
   }
 
   private setProgress(next: number): void {
@@ -1276,6 +1441,16 @@ export class BoardMorphController {
   }
 
   private clear(): void {
+    if (this.handleEntryAnim) {
+      this.handleEntryAnim.cancel();
+      this.handleEntryAnim = null;
+    }
+    for (const card of this.flyingMorphCards) {
+      if (card.getAttribute(LIVE_FLYING_ATTR) === 'active') {
+        card.removeAttribute(LIVE_FLYING_ATTR);
+      }
+    }
+    this.flyingMorphCards = [];
     for (const el of this.dirty) {
       el.style.transform = '';
       el.style.transformOrigin = '';
@@ -1621,6 +1796,7 @@ export class BoardMorphController {
     }
 
     const ops: Op[] = [];
+    let handleWordsSource: HTMLElement | null = null;
 
     // Compile pure pairing actions into per-frame style writers (transform & opacity only).
     for (const action of plan.actions) {
@@ -1629,29 +1805,19 @@ export class BoardMorphController {
           const sa = this.touch(action.a);
           const sb = this.touch(action.b);
           sa.opacity = '0';
+          if (action.isHandle) {
+            // Handle words travel inside the elevated handle plate above both layouts so no card
+            // can ever paint between the handle's plate and its words (plan §6).
+            sb.opacity = '0';
+            handleWordsSource = action.b;
+            break;
+          }
           sb.transformOrigin = '0 50%';
           const { dx, dy, scale, lead } = action;
           ops.push((p) => {
             const q = lead ? smoothstep(0, 0.62, p) : p;
             sb.transform = `translate3d(${roundPx(dx * (1 - q))},${roundPx(dy * (1 - q))},0) scale(${mix(scale, 1, q)})`;
           });
-          if (action.isHandle) {
-            const path = action.b.querySelector<SVGPathElement>('[data-live-handle-chev] path');
-            const expandWord = action.b.querySelector<HTMLElement>('[data-live-handle-word="expand"]');
-            const collapseWord = action.b.querySelector<HTMLElement>('[data-live-handle-word="collapse"]');
-            if (path && expandWord && collapseWord) {
-              const restD = path.getAttribute('d') ?? '';
-              this.undo.push(() => path.setAttribute('d', restD));
-              const sExpand = this.touch(expandWord);
-              const sCollapse = this.touch(collapseWord);
-              ops.push((p) => {
-                const h = evaluateHandleMorph(p);
-                path.setAttribute('d', h.path);
-                sExpand.opacity = String(h.expandOpacity);
-                sCollapse.opacity = String(h.collapseOpacity);
-              });
-            }
-          }
           break;
         }
         case 'say': {
@@ -1670,10 +1836,10 @@ export class BoardMorphController {
         }
         case 'ride': {
           const sb = this.touch(action.b);
-          const { dx, dy } = action;
+          const { dx, dy, fadeFrom, fadeTo } = action;
           ops.push((p) => {
             sb.transform = `translate3d(${roundPx(dx * (1 - p))},${roundPx(dy * (1 - p))},0)`;
-            sb.opacity = String(smoothstep(0.4, 0.9, p));
+            sb.opacity = String(evaluateRideOpacity(p, fadeFrom, fadeTo));
           });
           break;
         }
@@ -1736,6 +1902,16 @@ export class BoardMorphController {
       }
     }
 
+    // Every card carries the opaque `live-raised` face in opening and closing flights,
+    // stacked with later columns above earlier ones (`stuck < go < wait < done`) so a card
+    // hides its neighbour instead of printing through it; backing fades out on landing open.
+    layerB.querySelectorAll<HTMLElement>('[data-live-card]').forEach((card) => {
+      const colPhase = card.closest<HTMLElement>('[data-live-column]')?.dataset.liveColumn;
+      card.setAttribute(LIVE_FLYING_ATTR, 'active');
+      this.flyingMorphCards.push(card);
+      this.overrideStyle(card, { zIndex: String(morphCardColumnZIndex(colPhase)) });
+    });
+
     // Phone strip raised cell fill + text tone (`ss(0.55, 1)`).
     layerB.querySelectorAll<HTMLElement>('[data-live-mbg]').forEach((el) => {
       const s = this.touch(el);
@@ -1766,10 +1942,28 @@ export class BoardMorphController {
     }
 
     // Two-layer glass plates (summary look fades out, board look fades in).
+    // The moving handle plate (backing + glass + words together) mounts in `[data-live-handle-layer]`
+    // strictly above both Glance and Board layouts so no card shows through or paints over it.
+    const handleHolder = root.querySelector<HTMLElement>('[data-live-handle-layer]') ?? holder;
     for (const plateAction of plan.plates) {
       const plate = document.createElement('div');
       plate.className = 'live-morph-plate';
-      if (plateAction.isHandle) plate.dataset.liveHandle = 'morph';
+      let backingOuter: HTMLElement | null = null;
+      if (plateAction.isHandle) {
+        plate.dataset.liveHandle = 'morph';
+        backingOuter = document.createElement('i');
+        backingOuter.setAttribute('data-live-handle-backing', '');
+        const backingInner = document.createElement('b');
+        backingOuter.appendChild(backingInner);
+        plate.appendChild(backingOuter);
+        if (this.from === 'open' && typeof backingInner.animate === 'function') {
+          const fastMs = readMotionMs('--motion-duration-fast') || DEFAULT_HANDLE_FAST_MS;
+          this.handleEntryAnim = backingInner.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: fastMs,
+            easing: 'ease-out',
+          });
+        }
+      }
 
       const fromLayer = document.createElement('i');
       fromLayer.className = plateAction.fromLook;
@@ -1782,7 +1976,31 @@ export class BoardMorphController {
         plate.appendChild(toLayer);
       }
 
-      holder.appendChild(plate);
+      if (plateAction.isHandle && handleWordsSource) {
+        const wordsClone = handleWordsSource.cloneNode(true) as HTMLElement;
+        wordsClone.removeAttribute('data-live-m');
+        wordsClone.setAttribute('data-live-handle-words', '');
+        wordsClone.style.position = 'relative';
+        wordsClone.style.zIndex = '1';
+        wordsClone.style.pointerEvents = 'none';
+        wordsClone.style.opacity = '';
+        wordsClone.style.transform = '';
+        plate.appendChild(wordsClone);
+
+        const path = wordsClone.querySelector<SVGPathElement>('[data-live-handle-chev] path');
+        const expandWord = wordsClone.querySelector<HTMLElement>('[data-live-handle-word="expand"]');
+        const collapseWord = wordsClone.querySelector<HTMLElement>('[data-live-handle-word="collapse"]');
+        if (path && expandWord && collapseWord) {
+          ops.push((p) => {
+            const h = evaluateHandleMorph(p);
+            path.setAttribute('d', h.path);
+            expandWord.style.opacity = String(h.expandOpacity);
+            collapseWord.style.opacity = String(h.collapseOpacity);
+          });
+        }
+      }
+
+      (plateAction.isHandle ? handleHolder : holder).appendChild(plate);
       this.plates.push(plate);
 
       const s = plate.style;
@@ -1794,6 +2012,9 @@ export class BoardMorphController {
         s.borderRadius = fromRadii
           .map((r, i) => roundPx(mix(r, toRadii[i]!, p)))
           .join(' ');
+        if (backingOuter) {
+          backingOuter.style.opacity = String(evaluateHandleBacking(p));
+        }
         fromLayer.style.opacity = String(
           1 - (quick ? smoothstep(0, 0.4, p) : smoothstep(0.05, toLayer ? 0.7 : 0.95, p)),
         );

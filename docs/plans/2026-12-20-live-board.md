@@ -5,8 +5,9 @@
 > three things, each time with stills or the prototype in front of him: the
 > summary lost its column counts; everything that waits on him became one
 > concept, 找你; and the summary took the form in which each Bot is followed by
-> its two most pressing asks (section 4.1). The 找你 list is being built from
-> this plan in `ui/src/components/board/`; nothing else is built yet.
+> its two most pressing asks (section 4.1). The summary, the list, the board
+> with its two motions and the reply sign are built from this plan in
+> `ui/src/components/board/`; the page of one matter is not built yet.
 > **Design**: `ui/design/frames/board/` (`ui/design: board/*`), kit in
 > `ui/design/kit/board/`. Frame ids are listed in section 11.
 
@@ -242,6 +243,11 @@ The board shows work, not asks.
 - A Session that has written no self-description is its title alone, on either
   card: the state is known to the system, the sentence is the Session's to
   write.
+- **A Bot's own Session** (the conversation with the Bot itself) is a card
+  like any other, so the columns and their counts stay complete: a Bot whose
+  own Turn failed is in 卡住. Its title is the Bot's name, which the feed
+  gives it, never an id. It has no second line: the lane head already carries
+  the Bot's sentence. Its mark, 「找你」 and its age are as on any card.
 - **A Session with an open ask** carries a small 「找你」 at the right of its
   title, on either card. The ask's subject is not repeated on the card; the card
   opens its panel, which holds the ask (section 4.4).
@@ -550,6 +556,11 @@ see that it is.
 - It stays with the unsent draft of that conversation, as a staged file does,
   and goes when the ask is closed meanwhile (its author wrote again, the row was
   cleared, one of its buttons was tapped).
+- **Closed under the reader's hands**, it says so before it goes: the sign's
+  words give way, in the sign's own place, to 「这件事已结束，将按普通消息发送」
+  (muted, no ×), for 5 seconds or until he sends, and then it leaves as the
+  sign leaves. The line is worth showing because it changes what he does: the
+  question is over, and he may not want to send an answer at all.
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
 - A reply may be words, files, or both: a screenshot alone is an answer. With
@@ -597,6 +608,7 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.toBoard` | 现场 | Board |
 | `live.reply.to` | 回复 | Reply to |
 | `live.reply.remove` | 不作为回复 | Send as an ordinary message |
+| `live.reply.closed` | 这件事已结束，将按普通消息发送 | This is closed. Your message will send normally. |
 | `live.asks.others` | 其他会话 | Other Sessions |
 | `live.asks.expires` | {left}后过期 | expires in {left} |
 | `live.expand` | 展开 | Open |
@@ -711,7 +723,7 @@ lifted only for the length of the move.
 | A Bot's avatar and name | Its lane head |
 | The Bot's sentence | The same sentence in the lane head: it follows its name, is gone by `p` 0.28 and returns in place from 0.5 to 0.9, so it never slides across the name |
 | A dot in the Bot's row | Its card (desktop). On a phone the dots travel first to the strip, so they do not cross text |
-| An ask line, and the tail | Nothing: the board shows work. They fade where they stand, and 「N 件找你」 fades in on the lane head |
+| An ask line, and the tail | Nothing: the board shows work. They fade where they stand, and 「N 件找你」 fades in on the lane head, riding with it |
 | A Bot's strip of glass | Its lane; the head strip becomes the heads capsule |
 | The foot | The floating pill |
 
@@ -721,6 +733,22 @@ Rules that keep the flight readable:
   pairs with the summary; the next column's edge fades in where it stands.
 - Nothing crosses. The Bots keep their order from the summary in every column
   of the board, so a face and a name only ever travel towards their own place.
+  The one edge that is crossed is the heads capsule's top: the title 「现场」
+  is inside the summary's plate and above the board's capsule.
+- No card prints through another. Cards grow from dots that sit close
+  together, so mid-way they overlap. For the whole flight, opening and
+  closing, every card of the board carries the opaque face of a card that
+  changes column (the `live-raised` backing of section 3.1), the quiet ones
+  too, and the cards stack by column, a later one above an earlier one (卡住,
+  推进中, 等待中, 今天完成). So a card hides the end of its neighbour instead
+  of showing through it. Once the board is open the backing fades out on the
+  base duration and a quiet card is translucent again; closed, nothing of it
+  is left.
+- 「N 件找你」 belongs to its lane head. It takes the head's travel, the same
+  offset as the name, and keeps to the right end of the plate while the plate
+  widens, so it is never outside its lane; it fades in with the last pieces,
+  when the plate has nearly reached its width, and closing it leaves with the
+  first.
 - A travelling piece is never clipped by its own parent: a name that truncates
   at rest has that clip lifted for the length of the move, like any ancestor
   that clips.
@@ -753,7 +781,7 @@ Rules that keep the flight readable:
 | Full travel | The distance between the two handles, so it grows as the summary gets shorter. In the prototype on the heavy day: about 520 px on a desktop (1440 × 900), about 330 px on a phone (390 × 844), both measured before the summary listed asks. On a phone that day the present summary is 54 px taller, so its travel is that much shorter |
 | Dots | Lead on `ss(0, 0.62)` |
 | A card growing from its dot | Scale 0.3 → 1 on `ss(0, 0.9)`, opacity on `ss(0.06, 0.5)` |
-| What only the board has | Fades in on `ss(0.5, 1)`; the last pieces on `ss(0.82, 1)` |
+| What only the board has | Fades in on `ss(0.5, 1)`; the last pieces, 「N 件找你」 among them, on `ss(0.82, 1)` |
 | What only the summary has (ask lines and the tail among it) | Fades out on `1 - ss(0, 0.35)` |
 | Plate layers | Cross on `ss(0.05, 0.7)` |
 | The phone strip's raised cell | `ss(0.55, 1)` |

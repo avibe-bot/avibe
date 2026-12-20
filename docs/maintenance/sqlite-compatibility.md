@@ -433,17 +433,50 @@ ID, then `(created_at, id)`, including released and removed owners. Every JSON
 extract is guarded by `CASE` and `json_valid` so old writers can still store
 malformed metadata.
 
-On `messages`, `20261220_0129` is additive (epoch 4). Phase 1 adds
-`ix_messages_unread_scope_open` and `ix_messages_unread_session_open` for
-unread non-assistant agent messages, and `ix_messages_mark_read_open` for
-all unread agent messages, including assistants. The latter uses the existing
-`coalesce(delivered_at, created_at)` expression. All three retain `author` and
-`read_at` as keys for covering probes. Queries spell out the partial predicates
-without pinning an index: these queries also work on 0127 and 0128, and
-SQLite can still choose the unfiltered paths based on statistics. Keep those
-three unfiltered indexes and `ix_messages_session_created` for 3.2.15 rollback.
-Phase 2 may retire them only once a release containing both 0126 and 0129 is
-the published predecessor and surviving query plans have been verified.
+`20261220_0129` is an explicit additive no-op in both directions (epoch 4).
+The `gh-v3.2.15rc7` build already created three optional partial indexes on
+some databases. Leave those indexes in place. No opener pins them, and the
+unfiltered unread and mark-read indexes remain on both paths. The release
+guard pins the replacement body only against that RC; remove the inactive
+declaration once the next tag ships.
+
+### Startup cost is independent of compatibility
+
+`migration-release-guard` checks every new `upgrade()` against the latest
+release, even with a breaking declaration and a higher epoch. A partial
+index on a wide table can still visit every row and follow overflow pages
+to read its predicate. On a multi-GB database that can block startup for
+minutes before the service can answer a request.
+
+- `STARTUP_MIGRATION_HEAVY_TABLES` covers unbounded conversation, tool, event
+  and run history with wide text, JSON or search payloads: `messages`,
+  `agent_events`, `message_deliveries`, `agent_runs`, the one-per-message
+  search mapping `message_search_documents`, compressed cold payloads in
+  `payload_blobs`, the FTS5 table `message_search_fts` and its
+  `message_search_fts_*` shadow tables.
+  `messages_fts` and `messages_fts_*` are reserved under the same rule.
+  Add new tables of this class here.
+  Never build indexes, rebuild tables or mutate history at startup. Move
+  that work to resumable maintenance after readiness.
+- Use literal Alembic operations. The AST decoder rejects helpers, batch
+  operations, direct connection calls and opaque SQL, including `REINDEX`
+  and `VACUUM`. The only SQL exception is the exact journal bundle below.
+  Plain nullable or constant-default `add_column` without constraints or
+  indexes is metadata-only and allowed; so are the frozen drops below.
+- A nullable column on `session_envelopes` (0130) and a single index on
+  `session_turns(terminal_at, session_id)` (0131) are allowed. The latter
+  grows with turns but has narrow rows, not message payloads. Session and
+  configuration records such as `agent_sessions` and `run_definitions`
+  likewise do not accumulate a wide row per event. **Measure startup on a
+  large cold copy before merge**, even outside the blocked class. An install
+  must never be the first timing run.
+
+Shallow test checkouts may know only older tags. Exact source fingerprints
+identify the already-shipped operations that predate this guard. A different
+revision ID or changed body does not match. Do not add new exemptions; the
+full-history job independently enforces released body immutability.
+
+### Frozen index retirements
 
 Only literal `drop_index(..., if_exists=True)` calls on these frozen table/index
 pairs are permitted, without a schema or dialect options:

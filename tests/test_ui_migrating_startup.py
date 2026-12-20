@@ -1,0 +1,473 @@
+"""AUTH-SETUP-941: a bound UI must answer *before* SQLite bootstrap can finish."""
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import logging
+import os
+import sqlite3
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from config import paths
+from config.v2_config import V2Config
+from storage import lock, remote_access_authorization_service, web_push_cutover as cutover, web_push_service as push
+from storage.db import get_cached_sqlite_engine
+from storage.importer import ensure_sqlite_state
+from vibe import connection_runtime, instance_address, internal_client, remote_access, runtime, ui_server
+
+
+def test_probe_preserves_nested_local_owner_and_pid(tmp_path):
+    db = tmp_path / 'vibe.sqlite'
+    path = lock.migration_lock_path_for(db)
+    assert not lock.migration_lock_busy(db) and not path.exists()
+    with lock.MigrationFileLock(path):
+        with lock.MigrationFileLock(path):
+            assert lock.migration_lock_busy(db)
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(lock.migration_lock_busy, db).result(timeout=1)
+        assert lock.probe_lock_holder(path) == 'held'
+    assert not lock.migration_lock_busy(db)
+    assert path.read_text() == str(os.getpid())
+    path.unlink()
+    path.mkdir()  # Not a missing file: inspection failed.
+    assert lock.migration_lock_busy(db)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX flock')
+def test_probe_detects_independent_handle_but_not_another_reader(tmp_path):
+    import fcntl
+
+    db = tmp_path / 'vibe.sqlite'
+    path = lock.migration_lock_path_for(db)
+    with path.open('w') as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX)
+        assert runtime.database_migration_in_progress(db)
+        assert lock.probe_lock_holder(path) == 'held'
+        fcntl.flock(owner, fcntl.LOCK_SH)
+        assert not runtime.database_migration_in_progress(db)
+
+
+def test_windows_probe_only_tries_shared_byte_zero(monkeypatch, tmp_path):
+    import ctypes
+    import ctypes.wintypes  # noqa: F401
+
+    db = tmp_path / 'vibe.sqlite'
+    path = lock.migration_lock_path_for(db)
+    path.write_text('123')
+    # Exercise the real LockFileEx adapter without changing the host's os.name.
+    kernel = Mock()
+    monkeypatch.setattr(lock, 'os', SimpleNamespace(name='nt', path=os.path, fspath=os.fspath))
+    monkeypatch.setitem(sys.modules, 'msvcrt', SimpleNamespace(get_osfhandle=lambda fd: fd))
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda *a, **kw: kernel, raising=False)
+    monkeypatch.setattr(ctypes, 'get_last_error', lambda: 33, raising=False)
+    monkeypatch.setattr(ctypes, 'WinError', OSError, raising=False)
+    overlap_types = set()
+    for result in (0, 1):
+        kernel.LockFileEx.return_value = result
+        assert lock.migration_lock_busy(db) is (not result)
+        _, flags, reserved, low, high, overlap = kernel.LockFileEx.call_args.args
+        assert (flags, reserved, low, high) == (1, 0, 1, 0)  # FAIL_IMMEDIATELY, not EXCLUSIVE
+        assert overlap._obj.offset == overlap._obj.offset_high == 0
+        overlap_types.add(type(overlap._obj))
+    assert len(overlap_types) == 1
+    kernel.LockFileEx.side_effect = ValueError('invalid descriptor')
+    handle = path.open()
+    with pytest.raises(ValueError, match='invalid descriptor'):
+        lock._try_shared_lease(handle)
+    assert handle.closed
+    assert path.read_text() == '123'
+
+
+def test_only_live_service_phase_counts_without_lock(monkeypatch, tmp_path):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    runtime.acquire_service_instance_lock()
+    try:
+        with runtime.service_database_preparation():
+            assert runtime.database_migration_in_progress()
+            with monkeypatch.context() as stale:
+                stale.setattr(runtime, 'process_start_token', lambda pid: 'reused')
+                assert not runtime.database_migration_in_progress()
+        assert not runtime.database_migration_in_progress()
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def _bound(monkeypatch, tmp_path):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    config = V2Config.default()
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_id = 'fixture'
+    cloud.instance_secret = 'test-only'
+    cloud.session_secret = 'test-cookie'
+    cloud.public_url = 'https://fixture.example.test'
+    cloud.enabled = True
+    config.save()
+    monkeypatch.setattr(remote_access, '_device_json_request', lambda *args: {'authorization_revision': 17})
+    return config
+
+
+@pytest.mark.parametrize('owner', ['none', 'starting', 'stale', 'reused', 'invalid', 'running', 'legacy'])
+def test_only_live_running_owner_can_explain_backup_lock(monkeypatch, tmp_path, owner):
+    _bound(monkeypatch, tmp_path)
+    db = paths.get_sqlite_state_path()
+    if owner not in ('none', 'stale'):
+        runtime.acquire_service_instance_lock()
+    try:
+        if owner not in ('none', 'starting'):
+            if owner == 'stale':
+                # Even a matching process birth cannot replace a live flock.
+                runtime.acquire_service_instance_lock()
+            runtime.mark_service_instance_started()
+            record = runtime.read_service_instance_lock_record()
+            if owner == 'stale':
+                runtime.release_service_instance_lock()
+            if owner == 'legacy':
+                record.pop('start_token')
+            elif owner in ('reused', 'invalid'):
+                record['start_token'] = 'wrong-birth' if owner == 'reused' else 123
+            monkeypatch.setattr(runtime, 'read_service_instance_lock_record', lambda: record)
+
+        async def healthy():
+            return {'ok': True, 'service': 'vibe-remote-internal', 'version': 1}
+
+        monkeypatch.setattr(internal_client, 'health_identity', healthy)
+        client = ui_server.app.test_client()
+        with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+            migrating = owner not in ('running', 'legacy')
+            assert runtime.database_migration_in_progress() is migrating
+            assert runtime.database_migration_in_progress(db) is migrating
+            response = client.get('/ready')
+            if migrating:
+                assert response.status_code == 503 and response.get_json()['code'] == 'database_migrating'
+            else:
+                assert response.status_code == 200 and response.get_json()['ready']
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_running_service_cannot_override_unknown_or_other_database_lock(monkeypatch, tmp_path):
+    _bound(monkeypatch, tmp_path)
+    runtime.acquire_service_instance_lock()
+    try:
+        runtime.mark_service_instance_started()
+        other = tmp_path / 'other' / 'vibe.sqlite'
+        with lock.MigrationFileLock(lock.migration_lock_path_for(other)):
+            assert runtime.database_migration_in_progress(other)
+        path = lock.migration_lock_path_for(paths.get_sqlite_state_path())
+        path.unlink(missing_ok=True)
+        path.mkdir(parents=True)
+        assert runtime.database_migration_in_progress()
+        assert ui_server.app.test_client().get('/ready').get_json()['code'] == 'database_migrating'
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_revision_keeps_watermark_but_defers_sqlite_until_next_observation(monkeypatch, tmp_path):
+    config = _bound(monkeypatch, tmp_path)
+    write = Mock()
+    kind = Mock()
+    monkeypatch.setattr(remote_access, '_persist_instance_kind', kind)
+    monkeypatch.setattr(remote_access, '_post_runtime_status', lambda *args: {'instance_kind': 'personal'})
+    monkeypatch.setattr(remote_access_authorization_service, 'mark_matching_revision_checked', write)
+    with lock.MigrationFileLock(lock.migration_lock_path_for(paths.get_sqlite_state_path())):
+        assert remote_access.sync_authorization_revision_once(config)['ok']
+        assert remote_access.current_authorization_revision(config) == 17
+        write.assert_not_called()
+        assert remote_access.sync_resource_acl_once(config)['error'] == 'database_migrating'
+        assert remote_access.report_runtime_status(config)['ok']
+        kind.assert_not_called()
+        client = ui_server.app.test_client()
+        assert client.get('/health').get_json()['phase'] == 'database_migrating'
+        assert client.get('/ready').get_json()['code'] == 'database_migrating'
+    assert remote_access.sync_authorization_revision_once(config)['ok']
+    write.assert_called_once()
+    assert write.call_args.kwargs['authorization_revision'] == 17
+
+
+def test_bound_listener_waits_for_starting_owner_and_schema_without_repair(monkeypatch, tmp_path):
+    from storage import importer
+
+    config = _bound(monkeypatch, tmp_path)
+    db = paths.get_sqlite_state_path()
+    monkeypatch.setattr(cutover, '_POLICY_CHECK_INTERVAL', .01)
+    bootstrap = Mock(side_effect=AssertionError('listener must not bootstrap'))
+    monkeypatch.setattr(importer, 'ensure_sqlite_state', bootstrap)
+    runtime.acquire_service_instance_lock()
+    try:
+        assert runtime.service_instance_still_starting(os.getpid())
+        start = time.monotonic()
+        with cutover.serving_listener():
+            assert time.monotonic() - start < 1
+            assert cutover.attestation_pending() and not db.exists()
+            time.sleep(.15)
+            assert cutover.attestation_pending() and not db.exists()
+            bootstrap.assert_not_called()
+            # The service, not the listener, now prepares this bound home.
+            with runtime.service_database_preparation():
+                ensure_sqlite_state()
+            time.sleep(.15)
+            assert cutover.attestation_pending()
+            bootstrap.assert_not_called()
+            runtime.mark_service_instance_started()
+            deadline = time.monotonic() + 3
+            while cutover.attestation_pending():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            # Exercise steady-state polls too, not just the tick clearing the marker.
+            time.sleep(.15)
+            bootstrap.assert_not_called()
+            with get_cached_sqlite_engine().connect() as conn:
+                assert cutover.receipt_current(conn, config)
+    finally:
+        runtime.release_service_instance_lock()
+
+
+def test_listener_before_service_never_repairs_and_retries_contention(monkeypatch, tmp_path):
+    from storage import importer
+    from storage.migrations import ServiceUpdatePending
+
+    _bound(monkeypatch, tmp_path)
+    db = paths.get_sqlite_state_path()
+    with cutover.serving_listener():
+        assert cutover.attestation_pending() and not db.exists()
+    ensure_sqlite_state()
+    # This home is current but its independent resource-kind backfill is pending.
+    assert not importer.probe_current_sqlite_state(db)
+    assert not importer.probe_current_sqlite_state(db, pending_instance='another-instance')
+    assert importer.probe_current_sqlite_state(db, pending_instance='fixture')
+    with monkeypatch.context() as busy:
+        busy.setattr(cutover, 'get_cached_sqlite_engine', Mock(side_effect=ServiceUpdatePending()))
+        with cutover.serving_listener():
+            assert cutover.attestation_pending()
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        start = time.monotonic()
+        with cutover.serving_listener():
+            assert time.monotonic() - start < 1 and cutover.attestation_pending()
+    with cutover.serving_listener():
+        assert not cutover.attestation_pending()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX modes and symlinks')
+def test_pending_marker_is_private_and_never_follows_links(monkeypatch, tmp_path):
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    cutover._mark_pending()
+    path = cutover._pending_path()
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.unlink()
+    target = tmp_path / 'not-a-marker'
+    path.symlink_to(target)
+    with pytest.raises(OSError):
+        cutover._mark_pending()
+    assert not target.exists() and cutover.attestation_pending()
+
+
+def test_address_read_spanning_migration_never_advances_operation(monkeypatch):
+    waits = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 2:
+            raise StopIteration
+
+    monkeypatch.setattr(instance_address, '_worker_wake', SimpleNamespace(wait=wait, clear=lambda: None))
+    monkeypatch.setattr(runtime, 'database_migration_in_progress', Mock(side_effect=[False, True]))
+    monkeypatch.setattr(instance_address, '_read_when_asked', lambda: False)
+    advance = Mock(return_value=30)
+    monkeypatch.setattr(instance_address, '_advance_operation', advance)
+    with pytest.raises(StopIteration):
+        instance_address._worker_loop()
+    assert waits == [None, 1]
+    advance.assert_not_called()
+
+
+def test_mid_pull_migration_retries_resource_acl_in_one_second(monkeypatch):
+    dispatched = []
+    monkeypatch.setattr(remote_access, '_RESOURCE_ACL_SYNC_POLL_STARTED', False)
+    monkeypatch.setattr(remote_access, 'threading', SimpleNamespace(
+        Thread=lambda **kw: SimpleNamespace(start=lambda: dispatched.append(kw['target']))))
+    monkeypatch.setattr(remote_access, 'sync_resource_acl_once', lambda: {
+        'ok': False, 'organizations': [{'ok': False, 'error': 'database_migrating'}],
+    })
+    sleep = Mock(side_effect=StopIteration)
+    monkeypatch.setattr(remote_access, 'time', SimpleNamespace(sleep=sleep))
+    remote_access.start_resource_acl_sync_polling(interval_seconds=30)
+    with pytest.raises(StopIteration):
+        dispatched[0]()
+    sleep.assert_called_once_with(1)
+
+
+def test_migration_refuses_show_auth_and_socket_reconnect_before_storage(monkeypatch, tmp_path):
+    from core import show_pages
+    from starlette.websockets import WebSocketDisconnect
+    from storage import importer
+
+    _bound(monkeypatch, tmp_path)
+    client = ui_server.app.test_client()
+    forbidden = Mock(side_effect=AssertionError('unexpected storage access'))
+    monkeypatch.setattr(show_pages, 'ShowPageStore', forbidden)
+    monkeypatch.setattr(importer, 'ensure_sqlite_state', forbidden)
+    origin = 'http://127.0.0.1:5123'
+    headers = {'host': '127.0.0.1:5123', 'origin': origin}
+    with lock.MigrationFileLock(lock.migration_lock_path_for(paths.get_sqlite_state_path())):
+        for path in ('/show/ses123/', '/p/share/', '/auth/login', '/auth/callback', '/auth/logout',
+                     '/auth/show-identity/callback', '/remote/claim/callback'):
+            send = client.post if path in ('/auth/logout', '/auth/show-identity/callback') else client.get
+            response = send(path, base_url=origin, headers=headers)
+            assert response.status_code == 503 and response.get_json()['code'] == 'database_migrating'
+            assert response.get_json()['error']['code'] == 'database_migrating'
+            assert response.headers['Retry-After'] == '1' and response.headers['Cache-Control'] == 'no-store'
+            assert remote_access.SESSION_COOKIE_NAME not in response.headers.get('set-cookie', '')
+        for path in ('/show/ses123/__vite_hmr', '/p/share/__vite_hmr', '/api/terminal/ses123', '/api/events'):
+            with pytest.raises(WebSocketDisconnect) as refused:
+                with client.websocket_connect(path, headers=headers) as ws:
+                    ws.receive_text()
+            assert refused.value.code == 1013
+        forbidden.assert_not_called()
+
+
+def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monkeypatch, tmp_path, caplog):
+    config = _bound(monkeypatch, tmp_path)
+    monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
+    monkeypatch.setenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV, 'https://desk.example.test')
+    ensure_sqlite_state()
+    with cutover.listener_publications():
+        cutover.reconcile_startup(config)
+    engine = get_cached_sqlite_engine()
+    payload = {'endpoint': 'https://push.example.test/anon', 'keys': {'auth': 'auth', 'p256dh': 'key'}}
+    with engine.begin() as conn:
+        old = push.upsert_subscription(conn, user_key='local', payload=payload)
+    monkeypatch.delenv(ui_server.TRUSTED_PUBLIC_ORIGINS_ENV)
+    assert cutover.may_dispatch(engine, old)  # The old receipt still matches the config file.
+
+    # Keep the actual bind, listener contexts and ASGI lifespan. Isolate process-
+    # global workers, external transports, dependency installers and process scans.
+    import core.show_runtime
+    import vibe.browser_loopback
+
+    monkeypatch.setattr(core.show_runtime, 'sweep_orphan_show_runtime_servers', lambda: None)
+    monkeypatch.setattr(vibe.browser_loopback, 'local_browser_channel_enabled', lambda: False)
+    monkeypatch.setattr(ui_server, '_configure_ui_logging', lambda level: None)
+    monkeypatch.setattr(ui_server, 'shutdown_service_logging', lambda: None)
+    monkeypatch.setattr(ui_server, '_reconcile_remote_access_for_ui_start', lambda config: None)
+    monkeypatch.setattr(ui_server, '_wait_for_ui_host_ready', lambda: asyncio.Event().wait())
+    monkeypatch.setattr(connection_runtime, 'start', lambda: None)
+    monkeypatch.setattr(instance_address, 'start', lambda **kw: None)
+    monkeypatch.setattr(remote_access, '_post_runtime_status', lambda *args: {})
+    monkeypatch.setattr(remote_access, 'start_runtime_monitoring', remote_access.sync_authorization_revision_once)
+    monkeypatch.setattr(ui_server, '_server', None)
+    monkeypatch.setattr(ui_server, 'get_ui_dist_path', lambda: tmp_path / 'dist')
+    (tmp_path / 'dist/assets').mkdir(parents=True)
+    (tmp_path / 'dist/index.html').write_text('shell')
+    (tmp_path / 'dist/assets/app.js').write_text('asset')
+
+    async def controller():
+        return {'ok': True, 'service': 'vibe-remote-internal', 'version': 1}
+
+    monkeypatch.setattr(internal_client, 'health_identity', controller)
+    monkeypatch.setattr(cutover, '_POLICY_CHECK_INTERVAL', .05)
+    entered, resume = threading.Event(), threading.Event()
+    reconcile = cutover.reconcile_startup
+
+    def pause_before_write(snapshot, **kwargs):
+        entered.set()
+        if not runtime.database_migration_in_progress():
+            assert resume.wait(5)
+        return reconcile(snapshot, **kwargs)
+
+    monkeypatch.setattr(cutover, 'reconcile_startup', pause_before_write)
+    sockets = []
+    bind = ui_server._bind_ui_sockets
+
+    def capture_bind(*args, **kwargs):
+        sockets.extend(bind(*args, **kwargs))
+        return sockets
+
+    monkeypatch.setattr(ui_server, '_bind_ui_sockets', capture_bind)
+    caplog.set_level(logging.INFO)
+    db = paths.get_sqlite_state_path()
+    runtime.acquire_service_instance_lock()
+    with ThreadPoolExecutor(1) as pool, httpx.Client(trust_env=False, timeout=1) as client:
+        try:
+            with (
+                runtime.service_database_preparation(),
+                lock.MigrationFileLock(lock.migration_lock_path_for(db)),
+                closing(sqlite3.connect(db)) as writer,
+            ):
+                writer.execute('BEGIN IMMEDIATE')
+                runtime.publish_database_step('20261220_0129')
+                start = time.monotonic()
+                server = pool.submit(ui_server.run_ui_server, '127.0.0.1', 0)
+                while not getattr(ui_server._server, 'started', False):
+                    assert not server.done(), server.result()
+                    assert time.monotonic() - start < 2
+                    time.sleep(.01)
+                client.base_url = f'http://127.0.0.1:{sockets[0].getsockname()[1]}'
+                health = client.get('/health')
+                assert health.status_code == 200 and health.json() == {'status': 'ok', 'phase': 'database_migrating'}
+                ready = client.get('/ready')
+                assert ready.status_code == 503 and ready.json() == {
+                    'schema_version': 1, 'product': 'avibe', 'ready': False, 'code': 'database_migrating',
+                }
+                assert ready.headers['X-Avibe-Migration-Step'] == '20261220_0129'
+                assert int(ready.headers['X-Avibe-Migration-Elapsed-Seconds']) >= 0
+                route = '/api/web-push/subscriptions'
+                refused = client.post(route, json=payload)
+                assert refused.status_code == 503 and refused.json()['code'] == 'database_migrating'
+                assert time.monotonic() - start < 2
+                for path in ('/api/session', '/api/config', '/api/version', '/api/auth/status', '/api/status'):
+                    reply = client.get(path)
+                    assert reply.status_code == 503 and reply.json()['code'] == 'database_migrating'
+                with ThreadPoolExecutor(2) as probes:
+                    show = probes.submit(client.get, '/show/ses123/')
+                    public = probes.submit(client.get, '/p/share/')
+                    assert client.get('/health').status_code == 200
+                    assert client.get('/ready').json()['code'] == 'database_migrating'
+                    assert show.result().status_code == public.result().status_code == 503
+                assert client.get('/').text == 'shell'
+                assert client.get('/assets/app.js').text == 'asset'
+                remote = {'Host': 'fixture.example.test', 'Cookie': f'{remote_access.SESSION_COOKIE_NAME}=unverified'}
+                assert client.get('/', headers=remote).text == 'shell'
+                private = client.get('/ready', headers=remote)
+                assert private.status_code == 503 and 'X-Avibe-Migration-Step' not in private.headers
+                assert not entered.wait(.12) and not cutover.may_dispatch(engine, old)
+                for message in ('SQLite writer busy', 'Waiting for the migration lock', 'Authorization revision context update failed'):
+                    assert message not in caplog.text
+            runtime.mark_service_instance_started()
+            assert entered.wait(2)
+            assert not cutover.may_dispatch(engine, old)
+            csrf = {'Origin': str(client.base_url).rstrip('/'), ui_server.CSRF_HEADER_NAME: client.cookies[ui_server.CSRF_COOKIE_NAME]}
+            for mode in ('explicit_enable', 'binding_repair'):
+                assert client.post(route, json={'subscription': payload, mode: True}, headers=csrf).status_code == 503
+            resume.set()
+            deadline = time.monotonic() + 3
+            while cutover.attestation_pending():
+                assert time.monotonic() < deadline
+                time.sleep(.01)
+            with engine.connect() as conn:
+                assert push.is_binding_retired(conn, payload['endpoint'])
+                assert cutover.receipt_current(conn, config)
+            assert client.get('/health').json() == {'status': 'ok'}
+            assert client.get('/ready').json()['ready'] is True
+            # Startup pruning and hourly backup expiry reuse the migration
+            # lock after readiness. Neither is another service migration.
+            with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+                ready = client.get('/ready')
+                assert ready.status_code == 200 and ready.json()['ready'] is True
+                assert client.get('/health').json() == {'status': 'ok'}
+                assert client.get('/api/config').status_code == 200
+            repaired = client.post(route, json={'subscription': payload, 'binding_repair': True}, headers=csrf)
+            assert repaired.status_code == 200 and repaired.json()['accepted']
+        finally:
+            resume.set()
+            runtime.release_service_instance_lock()
+            if ui_server._server is not None:
+                ui_server._server.should_exit = True
+            server.result(timeout=5)

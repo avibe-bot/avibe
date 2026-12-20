@@ -1161,10 +1161,15 @@ class WeChatBot(BaseIMClient):
         try:
             await self._stop_event.wait()
         finally:
+            drain_started = time.monotonic()
             await self._stop_poll()
 
+        notify_started = time.monotonic()
         await self._notify_connection_state("stop")
-
+        logger.info(
+            "Shutdown phase=wechat_stop drain_ms=%d notify_stop_ms=%d",
+            round((notify_started - drain_started) * 1000), round((time.monotonic() - notify_started) * 1000),
+        )
         logger.info("WeChat bot stopped")
 
     def stop(self) -> None:

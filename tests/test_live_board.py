@@ -261,6 +261,25 @@ def _bot(db, handle, name):
     return sid
 
 
+def test_only_permanent_bot_sessions_take_their_lane_display_name(db):
+    # Lane order and sentence checks alone miss a null main title falling back to ses_main.
+    session_digest.update_settings(db, {'enabled': True})
+    main = _bot(db, 'main', '')
+    db.exec_driver_sql('''UPDATE agents SET source='builtin',
+        metadata_json=json_set(metadata_json,'$.builtin_bot','main') WHERE id='main' ''')
+    db.exec_driver_sql('''UPDATE agent_sessions SET title=NULL, metadata_json='{"kind":"main"}' WHERE id='ses_main' ''')
+    team = _bot(db, 'team', 'Team')
+    session(db, 'worker')
+    _run(db, 'worker', main, 'dispatch')
+    for sid in (main, team, 'worker'):
+        _turn(db, sid)
+    board = read_board(db, MEMBER, 'zh', now=NOW)
+    assert [bot['name'] for bot in board['bots']] == ['歪比', 'Team']
+    assert {c['session_id']: c['title'] for c in board['sessions']} == {
+        main: '歪比', team: 'Team', 'worker': 'Lane worker',
+    }
+
+
 def test_bot_lanes_follow_workbench_recent_use_not_creation_order(db):
     session_digest.update_settings(db, {'enabled': True})
     for handle in ('alpha', 'beta'):

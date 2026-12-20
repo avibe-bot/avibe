@@ -654,6 +654,12 @@ class DeliveryRequest:
     # P3 admission without the usual idle-session auto-start. This keeps the
     # admission and promotion decision on one post-admission queue snapshot.
     admission_only: bool = False
+    # Private P3 producers whose immutable input only exists at Turn claim.
+    reserve_when_idle: Callable[[Connection], dict[str, Any] | None] | None = None
+
+
+class IdleReservationDeferred(Exception):
+    """No claim: roll the late reservation back with the admission transaction."""
 
 
 @dataclass(frozen=True)
@@ -4348,12 +4354,15 @@ class SessionTurnManager:
                                 )
                                 return DeliveryResult(str(existing["id"]), None, "retired"), None, None, None, False, None, _NO_START_COMPENSATION
                             raise ValueError("Session is archived")
-                        tx_delivery = self._insert_delivery(
-                            conn,
-                            request,
-                            priority="p3",
-                            state="queued",
-                        )
+                        if request.reserve_when_idle is not None:
+                            if (delivery_store.active_turn(conn, request.session_id) is not None
+                                    or delivery_store.ordering_head(conn, request.session_id) is not None):
+                                raise IdleReservationDeferred
+                            tx_delivery = request.reserve_when_idle(conn)
+                            if tx_delivery is None:
+                                raise IdleReservationDeferred
+                        else:
+                            tx_delivery = self._insert_delivery(conn, request, priority="p3", state="queued")
                         if (
                             delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(tx_delivery))
                             and backend != "vibey"
@@ -4498,6 +4507,9 @@ class SessionTurnManager:
                                         use_caller_context = True
                                     break
                             break
+                        # The idle checks avoid useless reservations; this guard enforces claim or rollback.
+                        if request.reserve_when_idle is not None and not tx_delivery_turn_id:
+                            raise IdleReservationDeferred
                     fenced_during_commit, tx_retired_generation_only = (
                         self._admission_fence_state(
                             request.session_id,
