@@ -101,6 +101,22 @@
       "key": "desktopBootstrap.notices.external_service_unavailable",
       "expected": "Avibe on this computer was installed from the command line and is not running. Run vibe start in a terminal; this window reconnects by itself.",
       "source": "desktop/scripts/bootstrap.test.ts::external_service_unavailable"
+    },
+    {
+      "id": "desktopRuntime.stopRefused.en",
+      "catalog": "vibe/i18n",
+      "locale": "en",
+      "key": "desktopRuntime.stopRefused",
+      "expected": "This Avibe is managed by the Avibe desktop app. Stop it from the Avibe menu bar icon. Nothing was changed.",
+      "source": "tests/test_desktop_migration_pr2.py::test_managed_mode_vibe_stop_refuses_plain_terminal_and_agent_shell"
+    },
+    {
+      "id": "desktopRuntime.stopRefused.zh",
+      "catalog": "vibe/i18n",
+      "locale": "zh",
+      "key": "desktopRuntime.stopRefused",
+      "expected": "这个 Avibe 由桌面应用管理。请从菜单栏的 Avibe 图标停止。没有改动任何内容。",
+      "source": "tests/test_desktop_migration_pr2.py::test_managed_mode_vibe_stop_refuses_plain_terminal_and_agent_shell"
     }
   ]
 }

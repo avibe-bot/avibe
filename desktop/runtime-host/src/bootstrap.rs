@@ -955,6 +955,23 @@ impl RuntimeHost {
         self.launcher.private_install_root()
     }
 
+    /// Synchronously writes `<app_local_data_dir>/current-runtime.json` for
+    /// the active bundled Runtime slot (used during take-over right before
+    /// installing the terminal `vibe` trampoline).
+    pub async fn publish_current_runtime_pointer(&self) -> bool {
+        let existing_owner = self.launched_runtime().owner.clone();
+        let factory = self.launcher.clone();
+        tokio::task::spawn_blocking(move || match existing_owner {
+            Some(owner) => owner.publish_current_runtime_pointer(),
+            None => factory
+                .resolve()
+                .map(|resolved| resolved.publish_current_runtime_pointer())
+                .unwrap_or(false),
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// Proves that the live TCP listener at `origin` belongs to the service
     /// holding `avibe_home/runtime/service.lock` (failing closed on mismatch or
     /// missing proof).

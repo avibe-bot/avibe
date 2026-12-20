@@ -1990,4 +1990,42 @@ pub(crate) mod tests {
 
         fs::remove_dir_all(root).ok();
     }
+
+    #[test]
+    fn prune_superseded_preserves_sibling_current_runtime_pointer() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let app_dir = temp.path().join("bot.avibe.desktop");
+        let bundle_dir = temp.path().join("bundle");
+        let install_root = app_dir.join("runtime");
+        let trees_root = install_root.join("trees.noindex");
+        fs::create_dir_all(&bundle_dir).unwrap();
+
+        let active_root = trees_root.join("3.2.15").join("aaaaaaaaaaaaaaaa");
+        let old_root = trees_root.join("3.2.14").join("bbbbbbbbbbbbbbbb");
+        fs::create_dir_all(active_root.join("python/bin")).unwrap();
+        fs::create_dir_all(&old_root).unwrap();
+
+        let pointer_path = crate::trampoline::pointer_path_for_install_root(&install_root).unwrap();
+        let pointer = crate::trampoline::CurrentRuntimePointer::new(
+            "3.2.15".into(),
+            "a".repeat(64),
+            active_root.clone(),
+            active_root.join("python/bin/python3"),
+            active_root.join("tools/bin/node"),
+            active_root.join("tools/npm/bin/npm-cli.js"),
+            app_dir.join("backends"),
+        );
+        crate::trampoline::write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
+
+        let bundle = PrivateRuntimeBundle::new(bundle_dir, install_root);
+        bundle.prune_superseded(&active_root).expect("prune");
+
+        assert!(active_root.is_dir(), "active slot must remain");
+        assert!(!old_root.exists(), "superseded slot must be pruned");
+        assert_eq!(
+            crate::trampoline::read_current_runtime_pointer(&pointer_path),
+            Some(pointer),
+            "current-runtime.json must survive prune_superseded untouched"
+        );
+    }
 }

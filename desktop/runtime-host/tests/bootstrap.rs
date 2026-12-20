@@ -2984,6 +2984,21 @@ async fn takeover_clears_external_fence_and_adopts_bundled_runtime() {
                 .stop_bundled_for_takeover_rollback(&origin(), checked_home, settle_timeout)
                 .await
         }
+        async fn publish_current_runtime_pointer(&self) -> bool {
+            true
+        }
+        fn planned_trampoline_backup_dir(&self, _launcher: &Path) -> Option<PathBuf> {
+            Some(self.home.join("fake-backup"))
+        }
+        async fn install_trampoline(
+            &self,
+            _launcher: &Path,
+        ) -> Result<PathBuf, avibe_runtime_host::TakeoverFailureReason> {
+            Ok(self.home.join("fake-backup"))
+        }
+        async fn restore_trampoline_backup(&self, _launcher: &Path, _backup_dir: &Path) -> bool {
+            true
+        }
     }
 
     struct DynamicProbe {
@@ -3219,6 +3234,21 @@ async fn takeover_rollback_stops_partial_bundled_and_restores_fence_adoption_and
                 *self.lock_state.lock().expect("lock") = LockState::Free;
             }
             stopped
+        }
+        async fn publish_current_runtime_pointer(&self) -> bool {
+            true
+        }
+        fn planned_trampoline_backup_dir(&self, _launcher: &Path) -> Option<PathBuf> {
+            Some(self.home.join("fake-backup"))
+        }
+        async fn install_trampoline(
+            &self,
+            _launcher: &Path,
+        ) -> Result<PathBuf, avibe_runtime_host::TakeoverFailureReason> {
+            Ok(self.home.join("fake-backup"))
+        }
+        async fn restore_trampoline_backup(&self, _launcher: &Path, _backup_dir: &Path) -> bool {
+            true
         }
     }
 

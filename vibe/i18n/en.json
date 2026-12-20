@@ -1396,7 +1396,8 @@
   },
   "desktopRuntime": {
     "apiUpgrade": "This Runtime is managed by the Avibe desktop app.",
-    "backendUpgrade": "This Codex backend belongs to an older Avibe desktop Runtime and cannot be updated in place. Reopen the current desktop app to install it privately."
+    "backendUpgrade": "This Codex backend belongs to an older Avibe desktop Runtime and cannot be updated in place. Reopen the current desktop app to install it privately.",
+    "stopRefused": "This Avibe is managed by the Avibe desktop app. Stop it from the Avibe menu bar icon. Nothing was changed."
   },
   "cliHealth": {
     "versionMismatch": "Expected OpenCode {expected}, but the selected CLI reports {actual}. Check the selected path and try again.",

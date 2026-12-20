@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Mapping, Callable, NamedTuple
 
 import psutil
 
@@ -1436,7 +1436,51 @@ def _process_cwd(proc) -> str | None:
         return None
 
 
-def _process_home_matches_current(proc, *, require_marker: bool = True) -> bool | None:
+def _process_env_value(env: Mapping[str, str], key: str, *, case_insensitive: bool) -> str | None:
+    if not case_insensitive:
+        value = env.get(key)
+        return value if value else None
+    exact = env.get(key)
+    if exact:
+        return exact
+    target = key.casefold()
+    for name, value in env.items():
+        if name.casefold() == target and value:
+            return value
+    return None
+
+
+def _is_windows_env() -> bool:
+    return os.name == "nt"
+
+
+def _process_user_home_dir(env: Mapping[str, str], *, is_windows: bool | None = None) -> str | None:
+    """Resolve the user's home directory from another process's environment.
+
+    Mirrors ``Path.home()`` / ``config.paths`` semantics: ``HOME`` on POSIX,
+    and on Windows ``USERPROFILE`` (falling back to ``HOME`` or
+    ``HOMEDRIVE`` + ``HOMEPATH``) with case-insensitive variable matching.
+    """
+    windows = _is_windows_env() if is_windows is None else is_windows
+    if not windows:
+        return _process_env_value(env, "HOME", case_insensitive=False)
+    for key in ("USERPROFILE", "HOME"):
+        value = _process_env_value(env, key, case_insensitive=True)
+        if value:
+            return value
+    homepath = _process_env_value(env, "HOMEPATH", case_insensitive=True)
+    if homepath:
+        homedrive = _process_env_value(env, "HOMEDRIVE", case_insensitive=True) or ""
+        return f"{homedrive}{homepath}"
+    return None
+
+
+def _process_home_matches_current(
+    proc,
+    *,
+    require_marker: bool = True,
+    is_windows: bool | None = None,
+) -> bool | None:
     current_home = _safe_resolve_path(paths.get_vibe_remote_dir())
     if current_home is None:
         return None
@@ -1444,18 +1488,21 @@ def _process_home_matches_current(proc, *, require_marker: bool = True) -> bool 
         env = proc.environ()
     except (psutil.Error, OSError, AttributeError):
         return None
-    explicit_home = env.get(paths.AVIBE_HOME_ENV)
+    windows = _is_windows_env() if is_windows is None else is_windows
+    explicit_home = _process_env_value(env, paths.AVIBE_HOME_ENV, case_insensitive=windows)
     if explicit_home:
         return _safe_resolve_path(explicit_home) == current_home
-    has_avibe_marker = str(env.get(SHUTDOWN_INTENT_ENV) or "").lower() in {"1", "true", "yes"}
-    has_avibe_marker = has_avibe_marker or str(env.get("VIBE_DISABLE_STDOUT_LOGGING") or "").lower() in {
-        "1",
-        "true",
-        "yes",
-    }
+    has_avibe_marker = (
+        str(_process_env_value(env, SHUTDOWN_INTENT_ENV, case_insensitive=windows) or "").lower()
+        in {"1", "true", "yes"}
+    )
+    has_avibe_marker = has_avibe_marker or (
+        str(_process_env_value(env, "VIBE_DISABLE_STDOUT_LOGGING", case_insensitive=windows) or "").lower()
+        in {"1", "true", "yes"}
+    )
     if require_marker and not has_avibe_marker:
         return None
-    home = env.get("HOME")
+    home = _process_user_home_dir(env, is_windows=windows)
     if not home:
         return None
     candidates = [

@@ -343,6 +343,12 @@ pub trait ResolvedRuntimeLauncher: Send + Sync {
 
     fn prune_superseded(&self) {}
 
+    /// Atomically publishes `<app_local_data_dir>/current-runtime.json` for
+    /// this bundled Runtime slot so terminal `vibe` trampolines follow updates.
+    fn publish_current_runtime_pointer(&self) -> bool {
+        false
+    }
+
     /// Read-only database revision pre-check using this launcher's Runtime
     /// against `avibe_home/state/vibe.sqlite` before stopping a live external
     /// service.
@@ -541,6 +547,7 @@ impl RuntimeLauncher for InstalledVibeLauncher {
             command: RuntimeCommand::installed(self.resolve_executable()?),
             expected_runtime_id: None,
             cleanup: None,
+            pointer: None,
             // A development shell drives an install it does not own and has no
             // application data directory to write diagnostics into.
             log: BootstrapLog::disabled(),
@@ -583,6 +590,17 @@ impl RuntimeLauncher for BundledVibeLauncher {
             });
         }
         let runtime_id = runtime.runtime_id.clone();
+        let pointer = self.bundle.manifest_runtime_version().ok().map(|version| {
+            crate::trampoline::CurrentRuntimePointer::new(
+                version,
+                runtime_id.clone(),
+                runtime.root.clone(),
+                runtime.python.clone(),
+                runtime.node.clone(),
+                runtime.npm_cli.clone(),
+                self.backend_root.clone(),
+            )
+        });
         Ok(Arc::new(ResolvedVibeExecutable {
             command: RuntimeCommand::private(
                 runtime.root.clone(),
@@ -594,6 +612,7 @@ impl RuntimeLauncher for BundledVibeLauncher {
             ),
             expected_runtime_id: Some(runtime_id),
             cleanup: Some((self.bundle.clone(), runtime.root)),
+            pointer,
             log: self.log.clone(),
             login_path: OnceLock::new(),
             wants_runtime_replaced: AtomicBool::new(false),
@@ -650,6 +669,7 @@ struct ResolvedVibeExecutable {
     command: RuntimeCommand,
     expected_runtime_id: Option<String>,
     cleanup: Option<(PrivateRuntimeBundle, PathBuf)>,
+    pointer: Option<crate::trampoline::CurrentRuntimePointer>,
     log: BootstrapLog,
     /// The `PATH` this attempt's Runtime start inherits. See `login_path`.
     login_path: OnceLock<LoginPath>,
@@ -846,18 +866,15 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         )
     }
 
-    fn stop_for_home(&self, _runtime_id: &str, avibe_home: &Path) -> CliOutcome {
-        // Use home-scoped `vibe stop` (NOT `--expect-runtime-id`, which scans
-        // ALL processes of this user carrying the bundle archive SHA across
-        // every AVIBE_HOME). Because `self.command` is the private bundle
-        // carrying `AVIBE_DESKTOP_RUNTIME_ID` and running from the bundle tree,
-        // `cmd_stop()` enforces `desktop_caller_provenance()` on ONLY
-        // `avibe_home`'s service, UI, opencode, and connector — refusing with
-        // exit 3 if any process of `avibe_home` is foreign, and never touching
-        // another home running this same Desktop build.
+    fn stop_for_home(&self, runtime_id: &str, avibe_home: &Path) -> CliOutcome {
+        // Home-scoped AND runtime_id-scoped stop: passes both
+        // `--expect-runtime-id <id>` (authorizing Desktop's own rollback stop
+        // past the user-facing managed-mode `vibe stop` refusal) AND
+        // `--current-home` (restricting process selection strictly to
+        // `avibe_home`, never scanning other homes running this same build).
         run_lifecycle_verb(
             &self.command,
-            &HOME_SCOPED_STOP_ARGS,
+            &home_scoped_stop_arguments(runtime_id),
             Some(avibe_home),
             false,
             &self.log,
@@ -884,7 +901,26 @@ impl ResolvedRuntimeLauncher for ResolvedVibeExecutable {
         self.log.record(event, &[]);
     }
 
+    fn publish_current_runtime_pointer(&self) -> bool {
+        let (Some((bundle, _)), Some(pointer)) = (&self.cleanup, &self.pointer) else {
+            return false;
+        };
+        let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(bundle.install_root()) else {
+            return false;
+        };
+        let ok = crate::trampoline::write_current_runtime_pointer(&pointer_path, pointer).is_ok();
+        self.log.record(
+            "runtime.pointer",
+            &[("outcome", if ok { "ok" } else { "failed" }.to_owned())],
+        );
+        ok
+    }
+
     fn prune_superseded(&self) {
+        // Always advance `current-runtime.json` to the proved active slot
+        // BEFORE deleting superseded Runtime trees so terminal `vibe`
+        // trampolines never observe a dangling pointer across self-updates.
+        let _ = self.publish_current_runtime_pointer();
         if let Some((bundle, active_root)) = &self.cleanup {
             let _ = bundle.prune_superseded(active_root);
         }
@@ -1945,7 +1981,9 @@ fn stop_arguments(runtime_id: &str) -> [&str; 3] {
     ["stop", "--expect-runtime-id", runtime_id]
 }
 
-const HOME_SCOPED_STOP_ARGS: [&str; 1] = ["stop"];
+fn home_scoped_stop_arguments(runtime_id: &str) -> [&str; 4] {
+    ["stop", "--expect-runtime-id", runtime_id, "--current-home"]
+}
 
 /// Runs one lifecycle verb to completion and reads its verdict.
 ///
@@ -2933,6 +2971,7 @@ mod tests {
             command: RuntimeCommand::installed(executable),
             expected_runtime_id: Some("a".repeat(64)),
             cleanup: None,
+            pointer: None,
             log: BootstrapLog::disabled(),
             login_path: OnceLock::new(),
             wants_runtime_replaced: AtomicBool::new(false),
@@ -4131,12 +4170,10 @@ mod tests {
     }
 
     #[test]
-    fn home_scoped_stop_never_passes_bundle_wide_expect_runtime_id() {
-        assert_eq!(HOME_SCOPED_STOP_ARGS, ["stop"]);
-        assert!(
-            !HOME_SCOPED_STOP_ARGS.contains(&"--expect-runtime-id"),
-            "home-scoped rollback stop must never pass bundle-wide --expect-runtime-id"
-        );
+    fn home_scoped_stop_binds_both_runtime_id_and_current_home() {
+        let id = "a".repeat(64);
+        let args = home_scoped_stop_arguments(&id);
+        assert_eq!(args, ["stop", "--expect-runtime-id", id.as_str(), "--current-home"]);
     }
 
     #[test]
