@@ -8,6 +8,7 @@ import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
+import enJson from '@/i18n/en.json';
 import zhJson from '@/i18n/zh.json';
 import { ToastProvider } from '@/context/ToastProvider';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
@@ -86,8 +87,10 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.dialog.checking.zh', dt.dialog.checking],
       ['desktopTakeover.dialog.failedRestored.zh', dt.dialog.failedRestored],
       ['desktopTakeover.dialog.unrecoveredCli.zh', dt.dialog.unrecoveredCli],
+      ['desktopTakeover.dialog.unrecoveredCli.en', enJson.desktopTakeover.dialog.unrecoveredCli],
       ['desktopTakeover.dialog.unrecoveredDesktop.zh', dt.dialog.unrecoveredDesktop],
       ['desktopTakeover.dialog.unrecoveredReinstall.zh', dt.dialog.unrecoveredReinstall],
+      ['desktopTakeover.dialog.unrecoveredReinstall.en', enJson.desktopTakeover.dialog.unrecoveredReinstall],
       ['desktopTakeover.dialog.refused.databaseAhead.zh', dt.dialog.refused.databaseAhead],
       ['desktopTakeover.dialog.refused.newerRuntimeNoVersions.zh', dt.dialog.refused.newerRuntimeNoVersions],
       ['desktopTakeover.dialog.refused.versionCheckUnavailable.zh', dt.dialog.refused.versionCheckUnavailable],

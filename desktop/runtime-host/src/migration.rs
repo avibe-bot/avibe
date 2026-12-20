@@ -2694,13 +2694,22 @@ pub async fn inspect_offer_status_cached<O: TakeoverOps>(
                 } else {
                     false
                 };
-                fresh_cache = Some(CachedHeavyPrecheck {
-                    home: avibe_home.clone(),
-                    app_version: app_ver.to_owned(),
-                    runtime_version: script_ver.to_owned(),
-                    db_check,
-                    launcher_ok,
-                });
+                // Cache only stable results (all checks passed, or database ahead of
+                // this app version — which invalidates automatically when app_version
+                // changes). Never cache transient `Unavailable` or `unverified_launcher`
+                // failures so re-running the install script or clearing a transient
+                // timeout recovers immediately when Settings › General reopens.
+                let cacheable = db_check == DatabaseRevisionCheck::Ahead
+                    || (db_check == DatabaseRevisionCheck::Compatible && launcher_ok);
+                if cacheable {
+                    fresh_cache = Some(CachedHeavyPrecheck {
+                        home: avibe_home.clone(),
+                        app_version: app_ver.to_owned(),
+                        runtime_version: script_ver.to_owned(),
+                        db_check,
+                        launcher_ok,
+                    });
+                }
                 (db_check, launcher_ok)
             };
             match db_check {

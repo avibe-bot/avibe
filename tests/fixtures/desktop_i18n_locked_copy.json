@@ -201,7 +201,14 @@
       "id": "desktopTakeover.dialog.unrecoveredCli.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.unrecoveredCli",
-      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里运行 vibe start，然后点「重试」。",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.unrecoveredCli.en",
+      "locale": "en",
+      "key": "desktopTakeover.dialog.unrecoveredCli",
+      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Run vibe start in a terminal, then quit Avibe Desktop and open it again.",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
@@ -215,7 +222,14 @@
       "id": "desktopTakeover.dialog.unrecoveredReinstall.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.unrecoveredReinstall",
-      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后点「重试」。",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后退出 Avibe 桌面端，再重新打开。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.unrecoveredReinstall.en",
+      "locale": "en",
+      "key": "desktopTakeover.dialog.unrecoveredReinstall",
+      "expected": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {

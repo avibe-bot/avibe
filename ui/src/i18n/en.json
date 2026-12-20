@@ -41,9 +41,9 @@
       "close": "Close",
       "checking": "Checking version and environment…",
       "failedRestored": "The switch did not finish, and your command-line Avibe is running again as before (its start-at-login setting too). You can keep using it and try again later in Settings › General.",
-      "unrecoveredCli": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Run vibe start in a terminal, then press Try again.",
+      "unrecoveredCli": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Run vibe start in a terminal, then quit Avibe Desktop and open it again.",
       "unrecoveredDesktop": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Quit Avibe Desktop, then open it again.",
-      "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, and press Try again.",
+      "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
       "refused": {
         "databaseAhead": "Your Avibe data uses a newer format than this desktop app supports. Nothing was changed; update Avibe Desktop first, then switch.",
         "newerRuntime": "Your command-line Avibe (v{{runtimeVersion}}) is newer than this desktop app (v{{appVersion}}). Nothing was changed; update Avibe Desktop first, then switch.",
