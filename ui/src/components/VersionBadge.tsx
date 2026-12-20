@@ -105,6 +105,15 @@ export const VersionBadge: React.FC<{
     () => versionRead && keepCheckedOffer(versionRead, checkedOffer),
     [versionRead, checkedOffer],
   );
+  const isRemoteInDesktopClient = client?.connection.committed.kind === 'remote';
+  // Before `/api/version` answers inside the desktop shell, keep ownership
+  // fail-closed as desktop-managed without exposing native updater actions until
+  // `managed_by === 'desktop'` is confirmed; once loaded, a script-adopted
+  // Runtime (`managed_by !== 'desktop'`) owns its own updates just like a tab.
+  const desktopShellOwnsUpdater = inDesktopShell && !isRemoteInDesktopClient && versionInfo?.managed_by === 'desktop';
+  const isDesktopManaged = versionInfo ? versionInfo.managed_by === 'desktop' : inDesktopShell;
+  const standalone = Boolean(versionInfo) && !isDesktopManaged && !isRemoteInDesktopClient;
+  const standaloneManager = standalone && capabilities.can_manage_instance;
   const [desktopUpdateState, setDesktopUpdateState] = React.useState<DesktopUpdateState | null>(null);
   const [isPopupOpen, setIsPopupOpen] = React.useState(false);
   const [checking, setChecking] = React.useState(false);
@@ -159,11 +168,12 @@ export const VersionBadge: React.FC<{
   const handleAutoUpdateToggle = async (enabled: boolean) => {
     setSavingAutoUpdate(true);
     try {
-      if (desktopActions) {
+      if (desktopShellOwnsUpdater && desktopActions) {
         await desktopActions.setAutoUpdate(enabled);
         setDesktopUpdateState((previous) => previous && { ...previous, autoUpdate: enabled });
         return;
       }
+      if (!standaloneManager) return;
       await api.mutateConfig([setConfigField(['update', 'auto_update'], enabled)]);
       setAutoUpdate(enabled);
       setVersionInfo((previous) => previous && {
@@ -188,11 +198,11 @@ export const VersionBadge: React.FC<{
   const handlePrereleasesToggle = async (enabled: boolean) => {
     setSavingPrereleases(true);
     try {
-      if (desktopActions) {
+      if (desktopShellOwnsUpdater && desktopActions) {
         // The shell rechecks on its new channel and publishes the result.
         await desktopActions.setPrereleases(enabled);
         setDesktopUpdateState((previous) => previous && { ...previous, prereleases: enabled });
-      } else {
+      } else if (standaloneManager) {
         await api.mutateConfig([setConfigField(['update', 'prereleases'], enabled)]);
         setPrereleases(enabled);
         setUpgradeResult(null);
@@ -207,6 +217,14 @@ export const VersionBadge: React.FC<{
 
   const lastReadAtRef = React.useRef(0);
   const resetOutageRef = React.useRef(() => {});
+  const probeOwner = React.useRef<{
+    active: boolean; local: boolean; admitted: boolean; desktopManaged: boolean | null;
+    sequence: number; pending: Promise<DesktopUpdateState | null> | null; followup: boolean;
+    projection: DesktopClientProjection | null;
+  }>({
+    active: false, local: true, admitted: false, desktopManaged: null,
+    sequence: 0, pending: null, followup: false, projection: null,
+  });
   // A check or setting change asked of a desktop-managed host: its receipt arrives in the version snapshot.
   const [controlRequestId, setControlRequestId] = React.useState<string | null>(null);
   // A settled install receipt ends any wait for the host, however the snapshot was read.
@@ -219,6 +237,18 @@ export const VersionBadge: React.FC<{
   const applyVersionRead = React.useCallback((info: VersionInfo) => {
     lastReadAtRef.current = Date.now();
     resetOutageRef.current();
+    const managed = info.managed_by === 'desktop';
+    const owner = probeOwner.current;
+    owner.desktopManaged = managed;
+    if (!managed) {
+      owner.admitted = false;
+      owner.sequence += 1;
+      owner.pending = null;
+      owner.followup = false;
+      setDesktopActions(null);
+      setDesktopUpdateState(null);
+      setDesktopUpdaterStatus('unavailable');
+    }
     setVersionInfo(info);
     setVersionLoadFailed(false);
     reconcileInstall(info);
@@ -338,19 +368,14 @@ export const VersionBadge: React.FC<{
     };
   }, [api, followedControlId]);
 
-  const probeOwner = React.useRef<{
-    active: boolean; local: boolean; admitted: boolean; sequence: number;
-    pending: Promise<DesktopUpdateState | null> | null; followup: boolean;
-    projection: DesktopClientProjection | null;
-  }>({ active: false, local: true, admitted: false, sequence: 0, pending: null, followup: false, projection: null });
   // Keep the stable IPC facade after a candidate/old-shell refusal. Only a new
   // successful native read restores actions; client projections are wakeups.
   const readDesktopUpdateState = React.useCallback(function probe(): Promise<DesktopUpdateState | null> {
     const owner = probeOwner.current;
-    if (!shellActions || !owner.active || !owner.local) return Promise.resolve(null);
+    if (!shellActions || !owner.active || !owner.local || owner.desktopManaged !== true) return Promise.resolve(null);
     if (owner.pending) return owner.pending;
     const sequence = ++owner.sequence;
-    const current = () => owner.active && owner.local && owner.sequence === sequence;
+    const current = () => owner.active && owner.local && owner.desktopManaged === true && owner.sequence === sequence;
     const request = (async () => {
       try {
         const state = await shellActions.getState();
@@ -373,7 +398,7 @@ export const VersionBadge: React.FC<{
       } finally {
         if (owner.sequence === sequence) {
           owner.pending = null;
-          if (owner.followup && owner.active && owner.local) {
+          if (owner.followup && owner.active && owner.local && owner.desktopManaged === true) {
             owner.followup = false;
             void probe().catch(() => undefined);
           }
@@ -405,10 +430,11 @@ export const VersionBadge: React.FC<{
         owner.followup = false;
         setDesktopActions(null);
         setDesktopUpdateState(null);
-        setDesktopUpdaterStatus(owner.local ? 'pending' : 'unavailable');
+        setDesktopUpdaterStatus(owner.local && owner.desktopManaged !== false ? 'pending' : 'unavailable');
         setIsPopupOpen(false);
         if (!owner.local) return;
       }
+      if (owner.desktopManaged !== true) return;
       if (owner.pending) owner.followup = true;
       else void readDesktopUpdateState().catch(() => undefined);
     };
@@ -417,6 +443,7 @@ export const VersionBadge: React.FC<{
       window.removeEventListener(DESKTOP_CLIENT_STATE_EVENT, update);
       owner.active = false;
       owner.admitted = false;
+      owner.desktopManaged = null;
       owner.sequence += 1;
       owner.pending = null;
       owner.followup = false;
@@ -439,34 +466,35 @@ export const VersionBadge: React.FC<{
   // just finished shows at once.
   const checkVersion = async (fresh = false) => {
     setChecking(true);
-    const actions = fresh ? desktopActions : shellActions;
-    const rereadVersion = fresh || Boolean(actions);
-    let nativeStateAvailable = false;
+    const nativeActions = fresh && desktopShellOwnsUpdater ? desktopActions : null;
     try {
-      if (actions) {
-        if (fresh) {
-          await actions.check();
+      if (nativeActions) {
+        try {
+          await nativeActions.check();
           await waitForDesktopUpdate();
-        } else {
+        } catch (e) {
+          console.error('Failed to check desktop update state:', e);
+        }
+      }
+      // A manager's check on a standalone Runtime is the user's own: it also finds a silent release.
+      const checked = fresh && !nativeActions && standaloneManager
+        ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
+        : undefined;
+      if (checked) setCheckedOffer(checked);
+      const rereadVersion = fresh || Boolean(shellActions);
+      const info = checked ?? await api.getVersion(rereadVersion ? { cache: false } : undefined);
+      applyVersionRead(info);
+      setCheckedAt(new Date().toISOString());
+      if (info.managed_by === 'desktop' && shellActions && !nativeActions) {
+        try {
           const state = await readDesktopUpdateState();
           if (state && ['checking', 'downloading', 'installing'].includes(state.phase)) {
             await waitForDesktopUpdate();
           }
+        } catch (e) {
+          console.error('Failed to check desktop update state:', e);
         }
-        nativeStateAvailable = true;
       }
-    } catch (e) {
-      console.error('Failed to check desktop update state:', e);
-    }
-    try {
-      // A manager's check on a standalone Runtime is the user's own: it also finds a silent release.
-      const checked = fresh && !actions && standaloneManager
-        ? await api.requestUpdateControl('check').then((result) => (result.ok ? result.snapshot : undefined))
-        : undefined;
-      if (checked) setCheckedOffer(checked);
-      const info = checked ?? await api.getVersion(rereadVersion || nativeStateAvailable ? { cache: false } : undefined);
-      applyVersionRead(info);
-      setCheckedAt(new Date().toISOString());
     } catch (e) {
       console.error('Failed to check version:', e);
       setVersionLoadFailed(true);
@@ -476,21 +504,21 @@ export const VersionBadge: React.FC<{
   };
 
   React.useEffect(() => {
-    if (!inDesktopShell) return;
+    if (!desktopShellOwnsUpdater) return;
     const handleOpenUpdates = (event: Event) => {
-      if (!probeOwner.current.active || !probeOwner.current.local || !probeOwner.current.admitted || !desktopActions || desktopUpdaterStatus !== 'available') return;
+      if (!probeOwner.current.active || !probeOwner.current.local || !probeOwner.current.admitted || probeOwner.current.desktopManaged !== true || !desktopActions || desktopUpdaterStatus !== 'available') return;
       window.__AVIBE_DESKTOP_UPDATES_HANDLED__ = true;
       event.preventDefault();
       setIsPopupOpen(true);
       void readDesktopUpdateState().then((state) => {
-        if (!state || !probeOwner.current.admitted || !probeOwner.current.local) return;
+        if (!state || !probeOwner.current.admitted || !probeOwner.current.local || probeOwner.current.desktopManaged !== true) return;
         if (!state.remoteRequest || TERMINAL_REMOTE_PHASES.includes(state.remoteRequest.phase)) {
           void checkVersion(true);
         }
       }).catch(() => undefined);
     };
     window.addEventListener(DESKTOP_OPEN_UPDATES_EVENT, handleOpenUpdates);
-    if (probeOwner.current.admitted && desktopActions && desktopUpdaterStatus === 'available') {
+    if (probeOwner.current.admitted && probeOwner.current.desktopManaged === true && desktopActions && desktopUpdaterStatus === 'available') {
       // Page load is earlier than listener readiness. This notification cannot
       // create an open request; it only lets the shell deliver one it retained.
       // Older shells lack the command and keep the existing event-only path.
@@ -499,14 +527,14 @@ export const VersionBadge: React.FC<{
     return () => window.removeEventListener(DESKTOP_OPEN_UPDATES_EVENT, handleOpenUpdates);
     // The updater actions and API are stable for the lifetime of the Workbench.
     // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, [desktopUpdaterStatus, inDesktopShell]);
+  }, [desktopShellOwnsUpdater, desktopUpdaterStatus]);
 
   React.useEffect(() => {
-    if (!inDesktopShell || desktopUpdaterStatus !== 'available') return;
+    if (!desktopShellOwnsUpdater || desktopUpdaterStatus !== 'available') return;
     let active = true;
     let unlisten: (() => Promise<void>) | null = null;
     void listenDesktopUpdateState((state) => {
-      if (!active || !probeOwner.current.active || !probeOwner.current.local || !probeOwner.current.admitted) return;
+      if (!active || !probeOwner.current.active || !probeOwner.current.local || !probeOwner.current.admitted || probeOwner.current.desktopManaged !== true) return;
       setDesktopUpdateState(state);
       if (state.remoteRequest?.phase === 'awaiting_host') setIsPopupOpen(true);
       setChecking(state.phase === 'checking');
@@ -526,7 +554,7 @@ export const VersionBadge: React.FC<{
       active = false;
       void unlisten?.();
     };
-  }, [desktopUpdaterStatus, inDesktopShell]);
+  }, [desktopShellOwnsUpdater, desktopUpdaterStatus]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -540,16 +568,16 @@ export const VersionBadge: React.FC<{
   }, []);
 
   React.useEffect(() => {
-    // The shell owns updates; it reads the Runtime's version only to show skew.
-    if (inDesktopShell || !capabilities.can_manage_instance) return;
+    // Desktop-managed Runtimes and remote instances in the desktop client never read Runtime update config here.
+    if (isDesktopManaged || isRemoteInDesktopClient || !capabilities.can_manage_instance) return;
     const timer = window.setTimeout(() => {
       void loadAutoUpdateSetting();
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [capabilities.can_manage_instance, inDesktopShell, loadAutoUpdateSetting]);
+  }, [capabilities.can_manage_instance, isDesktopManaged, isRemoteInDesktopClient, loadAutoUpdateSetting]);
 
   const handleUpgrade = async () => {
-    if (isDesktopManaged && desktopActions) {
+    if (desktopShellOwnsUpdater && desktopActions) {
       setUpgrading(true);
       try {
         const target = desktopUpdateState?.latest;
@@ -565,7 +593,7 @@ export const VersionBadge: React.FC<{
       }
       return;
     }
-    if (!capabilities.can_manage_instance) return;
+    if (!capabilities.can_manage_instance || !versionInfo) return;
     // Clicking Update is the decision to update, interruption included: the
     // request carries that consent, so the server's active-work check never
     // asks a second time.
@@ -669,9 +697,6 @@ export const VersionBadge: React.FC<{
     }
   };
 
-  const isRemoteInDesktopClient = client?.connection.committed.kind === 'remote';
-  const isDesktopManaged = inDesktopShell || versionInfo?.managed_by === 'desktop';
-  const standaloneManager = Boolean(versionInfo) && !isDesktopManaged && capabilities.can_manage_instance;
   const remoteDesktopWeb = isDesktopManaged && !inDesktopShell && !isRemoteInDesktopClient && desktopUpdaterStatus === 'unavailable';
   const canRequestRemoteUpdate = remoteDesktopWeb && capabilities.can_manage_instance;
   const hostInstall = versionInfo?.install ?? null;
@@ -680,12 +705,12 @@ export const VersionBadge: React.FC<{
   const remoteCompleted = remoteRequest?.phase === 'completed' && remoteRequestSettled(remoteRequest, versionInfo?.current ?? '');
   const completedTargetStillReportedAvailable = remoteCompleted
     && normalizeVersion(versionInfo?.latest ?? '') === normalizeVersion(remoteRequest?.target ?? '');
-  const localRemoteRequest = desktopUpdateState?.remoteRequest?.phase === 'awaiting_host'
-    ? desktopUpdateState.remoteRequest : null;
-  const nativeUpdateStateAvailable = Boolean(desktopActions && desktopUpdateState);
-  const refreshBlockedByRemoteRequest = nativeUpdateStateAvailable
-    ? Boolean(desktopUpdateState?.remoteRequest
-      && !TERMINAL_REMOTE_PHASES.includes(desktopUpdateState.remoteRequest.phase))
+  const nativeState = desktopShellOwnsUpdater && desktopActions ? desktopUpdateState : null;
+  const localRemoteRequest = nativeState?.remoteRequest?.phase === 'awaiting_host'
+    ? nativeState.remoteRequest : null;
+  const refreshBlockedByRemoteRequest = nativeState
+    ? Boolean(nativeState.remoteRequest
+      && !TERMINAL_REMOTE_PHASES.includes(nativeState.remoteRequest.phase))
     : !hostInstall && remoteRequestActive && !remoteUpdateTimedOut;
   // A desktop-managed Runtime relays the desktop app's own conclusion. The
   // shell also exposes its in-memory state so a fresh native check lights the
@@ -694,8 +719,8 @@ export const VersionBadge: React.FC<{
   // skip is still consumed by the unattended installer, but it no longer
   // hides the signed offer from the user-facing availability badge.
   const activeBlock = activeSelfUpdateBlock(versionInfo);
-  const hasUpdate = desktopActions
-    ? desktopUpdateState?.phase === 'available'
+  const hasUpdate = nativeState
+    ? nativeState.phase === 'available'
     : versionInfo?.has_update === true && !completedTargetStillReportedAvailable && !activeBlock;
   const shellVersion = inDesktopShell ? window.__AVIBE_DESKTOP_VERSION__ : undefined;
   const runtimeVersion = versionInfo?.current;
@@ -707,7 +732,7 @@ export const VersionBadge: React.FC<{
   const relayedAppVersion = !inDesktopShell && versionInfo?.desktop_version
     ? normalizeVersion(versionInfo.desktop_version) : undefined;
   const currentVersion = (hasVersionSkew ? runtimeVersion : shellVersion ?? relayedAppVersion ?? runtimeVersion) || '...';
-  const isSourceBuild = !inDesktopShell && versionInfo?.build?.kind === 'source';
+  const isSourceBuild = !isDesktopManaged && versionInfo?.build?.kind === 'source';
   const sourceRevision = versionInfo?.build?.revision;
   const shortSourceRevision = sourceRevision?.slice(0, 12) || t('dashboard.unknownRevision');
   const displayVersion = isSourceBuild ? shortSourceRevision : shortenVersion(currentVersion);
@@ -723,7 +748,7 @@ export const VersionBadge: React.FC<{
   const Popup = isDesktop ? PopoverContent : 'div';
 
   const handleSkipDesktopUpdate = async () => {
-    if (!desktopActions) return;
+    if (!desktopShellOwnsUpdater || !desktopActions) return;
     try {
       if (desktopUpdateState?.remoteRequest?.phase === 'awaiting_host') {
         await desktopActions.declineRemoteRequest();
@@ -738,7 +763,7 @@ export const VersionBadge: React.FC<{
   };
 
   const handleBadgeClick = () => {
-    if (inDesktopShell && desktopUpdaterStatus !== 'available') {
+    if (desktopShellOwnsUpdater && desktopUpdaterStatus === 'unavailable') {
       window.location.href = 'avibe://updates';
     }
   };
@@ -746,7 +771,6 @@ export const VersionBadge: React.FC<{
   const requestSettled = remoteRequestSettled(remoteRequest, versionInfo?.current ?? '');
   const remoteRequestId = remoteDesktopWeb && !hostInstall && !requestSettled ? remoteRequest?.request_id : undefined;
   const trackingRemoteRequest = Boolean(remoteRequestId) && !remoteUpdateTimedOut;
-  const standalone = Boolean(versionInfo) && !isDesktopManaged;
   const managedObserver = Boolean(versionInfo) && remoteDesktopWeb && !upgrading && !restarting;
 
   // An install this page did not start (standalone CLI/web/auto-update, or a desktop-managed host's
@@ -898,9 +922,8 @@ export const VersionBadge: React.FC<{
 
   // One panel for every owner (ui/design: update/panel): the desktop app's own
   // updater, a desktop-managed host as its Runtime relays it, or a standalone Runtime.
-  const nativeModel = desktopActions && desktopUpdateState;
   const buildPanelModel = ({ modelFromDesktopRelay, modelFromDesktopState, modelFromRuntime }: PanelModels): UpdatePanelModel => {
-  const model: UpdatePanelModel = !versionInfo && !nativeModel
+  const model: UpdatePanelModel = !versionInfo && !nativeState
     ? {
       subject: isDesktopManaged ? 'host-desktop' : 'runtime', current: null, latest: null, prereleases: null, checkedAt: null,
       // A first read that failed is a failed check the user can retry, not a check still running.
@@ -908,8 +931,8 @@ export const VersionBadge: React.FC<{
         ? { kind: 'database-migrating' }
         : { kind: versionLoadFailed && !checking ? 'check-failed' : 'checking' },
     }
-    : nativeModel
-      ? modelFromDesktopState(desktopUpdateState, {
+    : nativeState
+      ? modelFromDesktopState(nativeState, {
         current: currentVersion,
         checkedAt: versionInfo?.checked_at ?? null,
         installFailed: nativeInstall.failed,
@@ -945,7 +968,7 @@ export const VersionBadge: React.FC<{
   return model;
   };
   // Whether the host's desktop app predates checks and settings from here (as modelFromDesktopRelay decides).
-  const legacyHost = !nativeModel && isDesktopManaged && Boolean(versionInfo?.phase)
+  const legacyHost = !nativeState && isDesktopManaged && Boolean(versionInfo?.phase)
     && !(['check', 'prereleases', 'auto_update'] as const).every((action) => versionInfo?.host_actions?.includes(action));
   const refresh = () => {
     // A new check supersedes the last install's result.
@@ -962,19 +985,24 @@ export const VersionBadge: React.FC<{
     || followingInstall || hostInstallActive || Boolean(followedControlId) || serviceMigrating;
   const panelActions: UpdatePanelActions = { close: () => setIsPopupOpen(false), settingsBusy };
   const checkDisabled = checking || restarting || followingInstall || hostInstallActive || refreshBlockedByRemoteRequest || Boolean(followedControlId) || serviceMigrating;
-  if (nativeModel) {
+  if (nativeState) {
     // The desktop app's own updater, over its IPC.
-    const actions = desktopUpdateState.hostActions;
+    const actions = nativeState.hostActions;
     panelActions.check = { run: refresh, disabled: checkDisabled };
-    if (desktopUpdateState.phase === 'available') {
+    if (nativeState.phase === 'available') {
       panelActions.update = { run: () => void handleUpgrade(), disabled: upgrading };
       panelActions.skip = { run: () => void handleSkipDesktopUpdate(), ignoreRequest: Boolean(localRemoteRequest), disabled: upgrading };
     }
-    if (typeof desktopUpdateState.prereleases === 'boolean') panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
+    if (typeof nativeState.prereleases === 'boolean') panelActions.setPrereleases = (enabled) => void handlePrereleasesToggle(enabled);
     if (actions?.includes('auto_update')) panelActions.setAutoUpdate = (enabled) => void handleAutoUpdateToggle(enabled);
-  } else if (inDesktopShell && !desktopActions) {
+  } else if (desktopShellOwnsUpdater && !desktopActions) {
     // An older shell without updater IPC checks through its own deep link.
-    panelActions.check = { run: () => { window.location.href = 'avibe://updates'; } };
+    if (desktopUpdaterStatus === 'unavailable') {
+      panelActions.check = { run: () => { window.location.href = 'avibe://updates'; } };
+    }
+  } else if (!versionInfo) {
+    // Ownership is unknown until `/api/version` answers: allow retrying the read, never mutating actions.
+    panelActions.check = { run: refresh, disabled: checkDisabled };
   } else if (remoteDesktopWeb) {
     // The host's desktop app, through its Runtime.
     const actions = versionInfo?.host_actions ?? [];
@@ -1017,8 +1045,8 @@ export const VersionBadge: React.FC<{
     return <ShownInstanceVersion name={client.connection.committed.name} appUpdate={client.desktop.update.phase === 'available'} size={size} />;
   }
 
-  const badgeUpdating = nativeModel
-    ? ['downloading', 'installing', 'installed'].includes(desktopUpdateState.phase)
+  const badgeUpdating = nativeState
+    ? ['downloading', 'installing', 'installed'].includes(nativeState.phase)
     : upgrading || restarting || followingInstall || hostInstallActive || remoteRequesting || (!hostInstall && remoteRequestActive && !remoteUpdateTimedOut) || serviceMigrating;
 
   return (
