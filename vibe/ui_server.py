@@ -14664,6 +14664,7 @@ async def sessions_messages_create(session_id: str):
             if answer is not None:
                 refused = message_answers.prepare(
                     conn, session_id, web_push_user_key, answer, context=authorization, metadata=incoming_metadata,
+                    resolved_files=len(attachment_specs),
                 )
                 if refused is not None and refused.get("legacy_passthrough"):
                     # Released clients dispatch unmatched targets/options as ordinary input.

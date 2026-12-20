@@ -32,6 +32,7 @@ class Answer:
     quick: bool
     legacy: bool
     fingerprint: str
+    file_count: int = 0
 
     def receipt(self, outcome: str | None, delivery_id=None, **extra) -> dict:
         return {
@@ -57,6 +58,7 @@ def parse(payload: dict) -> Answer | None:
     operation = payload.get("operation_id")
     rev = payload.get("revision")
     text = payload.get("text") or (payload.get("content") or {}).get("text")
+    files = (payload.get('content') or {}).get('attachments') or []
     legacy = operation is None and rev is None and bool(quick)
     if (
         bool(quick)
@@ -68,9 +70,14 @@ def parse(payload: dict) -> Answer | None:
         or not text.strip()
         or (not legacy and (not isinstance(operation, str) or not operation.strip() or len(operation) > 128))
         or (not legacy and (not isinstance(rev, str) or len(rev) != 64))
-        or bool((payload.get("content") or {}).get("attachments"))
+        or not isinstance(files, list) or (files and quick)
+        or any(not isinstance(f, dict) or not isinstance(f.get('token'), str) or not f['token'] for f in files)
     ):
         raise ValueError("invalid_answer")
+    fingerprint = [target, rev, bool(quick), text]
+    if files:
+        # Same ordered media identity as the composer; preserve released text-only fingerprints byte for byte.
+        fingerprint.append(hashlib.sha256(json.dumps([f['token'] for f in files]).encode()).hexdigest())
     return Answer(
         target,
         operation or str(uuid.uuid4()),
@@ -78,7 +85,7 @@ def parse(payload: dict) -> Answer | None:
         text,
         bool(quick),
         legacy,
-        json.dumps([target, rev, bool(quick), text], ensure_ascii=False),
+        json.dumps(fingerprint, ensure_ascii=False), len(files),
     )
 
 
@@ -90,7 +97,7 @@ def _key(session_id: str, principal: str, answer: Answer):
     )
 
 
-def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, metadata=None) -> dict | None:
+def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, metadata=None, resolved_files=0) -> dict | None:
     """Return refusal/replay or legacy passthrough; None reserves an answer Delivery."""
     existing = conn.execute(select(operations).where(_key(session_id, principal, answer))).mappings().first()
     if existing:
@@ -161,6 +168,9 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
                 return {'legacy_passthrough': True}
             return refuse('not_found', 404)
         open_text = visible and not answer.quick and envelopes.is_open(conn, session_id, answer.request_id)
+    # An accepted operation can replay after media expires. Never reserve a new partial answer.
+    if answer.file_count and (not visible or answer.file_count != resolved_files):
+        return {'status': 400, 'body': {'error': {'code': 'invalid_answer'}}}
     content = json.loads(target["content_json"] or "{}")
     chosen = content.get("quick_reply_chosen")
     winner = (

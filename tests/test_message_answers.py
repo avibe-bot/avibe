@@ -131,6 +131,41 @@ def test_concurrent_answers_reserve_before_dispatch(answer_route, second):
         )
 
 
+def test_bound_text_replay_includes_ordered_uploads_but_taps_never_take_files(answer_route):
+    """MESSAGE-DELIVERY-340: retries must not silently drop new files or dispatch twice."""
+    from storage import session_digest
+    from vibe.ui_server import app
+
+    r = answer_route
+    client = app.test_client()
+    files = []
+    for name in ('one', 'two'):
+        upload = client.post(f"/api/sessions/{r['session']}/attachments", headers=csrf_headers(client),
+                             data={'upload_id': 'upload-id-123456-' + name},
+                             files={'file': (name + '.txt', name.encode(), 'text/plain')})
+        assert upload.status_code == 201
+        files.append({'token': upload.get_json()['token']})
+    content = {'attachments': files}
+    assert r['post'](free=True, content=content).status_code == 400
+    with r['engine'].begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+    assert r['post'](content=content).status_code == 400
+    assert r['post'](free=True, content={'attachments': [*files, {'token': 'missing'}]}).status_code == 400
+    assert r['post'](free=True, content=content).get_json()['answer']['outcome'] == 'accepted'
+    assert r['post'](free=True, content=content).get_json()['answer']['outcome'] == 'duplicate'
+    for changed in (files[:1], files[::-1], []):
+        conflict = r['post'](free=True, content={'attachments': changed})
+        assert conflict.status_code == 409 and conflict.get_json()['error']['code'] == 'operation_conflict'
+    dispatch, = r['dispatches']
+    assert [Path(file['path']).read_bytes() for file in dispatch['files']] == [b'one', b'two']
+    with r['engine'].connect() as conn:
+        from storage.models import messages
+
+        saved = conn.execute(select(messages.c.content_json).where(
+            messages.c.session_id == r['session'], messages.c.author == 'user')).scalar_one()
+        assert json.loads(saved)['attachments'] == files
+
+
 def test_operation_replay_is_durable_and_bound_to_input(answer_route):
     """MESSAGE-DELIVERY-340: restart-safe replay keeps the original input and receipt."""
     r = answer_route
