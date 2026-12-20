@@ -9,7 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useBots } from '@/context/BotsContext';
 import {
-  createBoardReplyLocationState,
+  buildAskOpenNavigation,
   scopeAsksResult,
   useAsks,
   useWhiteboardEnabled,
@@ -32,6 +32,8 @@ export interface AsksListContainerProps {
   asksState?: UseAsksResult;
   /** Called right before navigating to a row's chat message (e.g. to close the popover/sheet). */
   onAfterOpen?: () => void;
+  /** Called right before route navigation so an open board can mark history-restore closes. */
+  onBeforeNavigate?: () => void;
   /** Replace the current history entry when opening an ask (used while an open board owns an extra Inbox entry). */
   replaceNavigation?: boolean;
   className?: string;
@@ -76,6 +78,7 @@ export function AsksListContainer({
   phone: phoneOverride,
   asksState,
   onAfterOpen,
+  onBeforeNavigate,
   replaceNavigation = false,
   className,
 }: AsksListContainerProps) {
@@ -93,16 +96,12 @@ export function AsksListContainer({
 
   const handleOpen = React.useCallback(
     (row: EnvelopeRow) => {
-      const target = asks.openRow(row);
-      const state = createBoardReplyLocationState(row);
+      const nav = buildAskOpenNavigation(row, asks.openRow, { replace: replaceNavigation });
       onAfterOpen?.();
-      const navOptions =
-        replaceNavigation || state
-          ? { ...(replaceNavigation ? { replace: true } : {}), ...(state ? { state } : {}) }
-          : undefined;
-      navigate(target, navOptions);
+      onBeforeNavigate?.();
+      navigate(nav.to, nav.options);
     },
-    [asks, navigate, onAfterOpen, replaceNavigation],
+    [asks, navigate, onAfterOpen, onBeforeNavigate, replaceNavigation],
   );
 
   if (!active || !asks.enabled) return null;
@@ -146,6 +145,8 @@ export interface AsksListPopoverProps {
   sideOffset?: number;
   /** Optional focus-restoration hook when the popover/sheet closes. */
   onCloseAutoFocus?: (event: Event) => void;
+  /** Called right before route navigation so an open board can mark history-restore closes. */
+  onBeforeNavigate?: () => void;
   /** Replace the current history entry when opening an ask row. */
   replaceNavigation?: boolean;
   className?: string;
@@ -168,6 +169,7 @@ export function AsksListPopover({
   align = 'end',
   sideOffset = 6,
   onCloseAutoFocus,
+  onBeforeNavigate,
   replaceNavigation = false,
   className,
 }: AsksListPopoverProps) {
@@ -211,6 +213,7 @@ export function AsksListPopover({
       phone={isMobile}
       asksState={asks}
       onAfterOpen={closeSheet}
+      onBeforeNavigate={onBeforeNavigate}
       replaceNavigation={replaceNavigation}
     />
   );

@@ -493,7 +493,7 @@ function mockLayoutRects(root: HTMLElement) {
 
 function snapshotInlineStyles(root: HTMLElement): string[] {
   return Array.from(root.querySelectorAll<HTMLElement>('*'))
-    .filter((el) => el.style.length > 0 || Boolean(el.getAttribute('style')))
+    .filter((el) => el.style.length > 0 || el.hasAttribute('style'))
     .map((el) => `${el.tagName}.${el.className}:${el.getAttribute('style') ?? ''}`);
 }
 
@@ -504,9 +504,9 @@ function collectMorphInlineStyles(root: HTMLElement): string[] {
       '[data-live-m], [data-live-plate], [data-live-mbg], [data-live-layer], [data-live-layer-slot], [data-live-handle-bar], [data-live-backdrop]',
     )
     .forEach((el) => {
-      if (el.style.length > 0 || el.getAttribute('style')) {
+      if (el.style.length > 0 || el.hasAttribute('style')) {
         offenders.push(
-          `${el.tagName}[${el.getAttribute('data-live-m') ?? el.getAttribute('data-live-layer') ?? el.getAttribute('data-live-plate')}]: ${el.getAttribute('style')}`,
+          `${el.tagName}[${el.getAttribute('data-live-m') ?? el.getAttribute('data-live-layer') ?? el.getAttribute('data-live-plate')}]: ${JSON.stringify(el.getAttribute('style'))}`,
         );
       }
     });

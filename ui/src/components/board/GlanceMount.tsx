@@ -8,7 +8,7 @@ import { useNavigate } from 'react-router-dom';
 import { useBots } from '@/context/BotsContext';
 import {
   OTHER_SESSIONS_LANE_KEY,
-  createBoardReplyLocationState,
+  buildAskOpenNavigation,
   deriveGlance,
   useAsks,
   useBoard,
@@ -74,10 +74,9 @@ function GlanceMountActive({
   const handleOpenAsk = useCallback(
     (ask: GlanceAskItem) => {
       if (ask.kind === 'envelope') {
-        const target = asks.openRow(ask.envelope);
-        const state = createBoardReplyLocationState(ask.envelope);
+        const nav = buildAskOpenNavigation(ask.envelope, asks.openRow);
         setOpenLaneKey(null);
-        navigate(target, state ? { state } : undefined);
+        navigate(nav.to, nav.options);
       }
     },
     [asks, navigate],

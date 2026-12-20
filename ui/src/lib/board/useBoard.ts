@@ -5,6 +5,7 @@ import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext
 import { getLocalSnapshotEpoch } from '@/lib/localSnapshots';
 
 import { boardFeedApi, type BoardBot, type BoardSession } from './boardFeed';
+import { subscribeLocalEnvelopeMutation } from './envelopesApi';
 import { createBoardSummaryCache } from './summaryCache';
 import { useWhiteboardEnabled } from './useWhiteboardEnabled';
 
@@ -137,7 +138,7 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
     const refreshIfNotDisabled = () => {
       if (serverEnabledRef.current !== false) void runFetch();
     };
-    return connectWorkbenchEvents({
+    const unsubscribeEvents = connectWorkbenchEvents({
       onConnected: refreshIfNotDisabled,
       onInboxSessionUpdated: refreshIfNotDisabled,
       onTurnStart: refreshIfNotDisabled,
@@ -158,6 +159,11 @@ export function useBoard(options: UseBoardOptions = {}): UseBoardResult {
         void runFetch();
       },
     });
+    const unsubscribeLocalEnvelope = subscribeLocalEnvelopeMutation(refreshIfNotDisabled);
+    return () => {
+      unsubscribeEvents();
+      unsubscribeLocalEnvelope();
+    };
   }, [connectWorkbenchEvents, principal, runFetch, sseActive]);
 
   const isEnabled = callerEnabled && serverEnabled === true;
