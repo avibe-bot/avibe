@@ -231,16 +231,18 @@ async def test_envelope_only_superseded_reply_is_emitted_for_its_close_and_not_r
     assert "reply-a" in persisted.get("emitted_assistant_messages", [])
 
 
-async def test_envelope_only_settlement_is_emitted_before_visible_fallback(monkeypatch):
+async def test_earlier_reply_opens_subject_before_envelope_only_settlement_closes_it(monkeypatch):
     monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
-    envelope = '<envelope closes="Old"/>'
+    opening = 'Proceed?\n<envelope subject="Old"/>'
+    closing = '<envelope closes="Old"/>'
     persisted: dict = {}
     agent = _agent([], persisted)
-    agent.controller.emit_agent_message = AsyncMock(return_value=None)
-    final_text = await _live_poll(_turn(REPORT, envelope), agent)
+    agent.controller.emit_agent_message = AsyncMock(return_value="delivered-a")
+    final_text = await _live_poll(_turn(opening, closing), agent)
 
-    assert final_text == REPORT
-    assert envelope in [call.args[2] for call in agent.controller.emit_agent_message.await_args_list]
+    assert _reply_emits(agent) == [opening]
+    assert final_text == closing
+    assert "reply-a" in persisted["emitted_assistant_messages"]
 
 
 async def test_an_undelivered_reply_is_not_recorded_as_emitted(monkeypatch):

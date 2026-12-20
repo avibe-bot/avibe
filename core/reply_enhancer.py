@@ -705,9 +705,13 @@ def _find_envelope_candidate(
             if token.type == "inline" and token.level > 1:
                 blocked = True
                 break
-            if token.type == "html_block" and (token.level > 0 or block_start < start):
-                blocked = True
-                break
+            if token.type == "html_block":
+                # CommonMark groups adjacent declarations in one HTML block.
+                # A valid top-level envelope is not an enclosing HTML example.
+                starts_with_envelope = candidate is not None and candidate[0] == block_start
+                if token.level > 0 or (block_start < start and not starts_with_envelope):
+                    blocked = True
+                    break
         if blocked:
             continue
         attrs: dict[str, str] = {}

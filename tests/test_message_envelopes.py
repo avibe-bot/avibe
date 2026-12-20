@@ -65,6 +65,8 @@ def test_remove_envelope_before_buttons_even_between_rule_and_labels(position, n
     'body\n<envelope subject="a"b"/>',
     'body\n<envelope subject="x" subject="y"/>',
     'body\n<envelope subject="one"/>\n<envelope closes="two"/>',
+    '<envelope closes="Old"/>\n<envelope subject="Next"/>',
+    '<envelope closes="Old"/>\r\n<envelope subject="Next"/>',
 ])
 def test_examples_malformed_or_multiple_declarations_remain_verbatim(source):
     parsed = process_reply(source)

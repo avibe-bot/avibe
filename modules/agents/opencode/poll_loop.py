@@ -456,13 +456,11 @@ class OpenCodePollLoop:
         A steer injected while the model is finishing a text reply moves the
         settlement to the reply that answers the steer. Every completed reply
         that is not a tool-calls step is a reply all the same
-        (docs/plans/reply-and-turn-end.md): the last visible one rides the
-        settlement, earlier visible ones are delivered first as replies that do
-        not end the Turn, and a silent reply never displaces a visible one.
-        A reply's id is recorded as emitted, and persisted so a restored poll does
-        not deliver it again, only once the dispatcher returned delivery evidence;
-        a reply whose every send failed is not retried (the dispatcher already
-        told the user), and the Turn still ends.
+        (docs/plans/reply-and-turn-end.md). A plain silent settlement falls
+        back to the last visible reply. An envelope-only settlement stays
+        last so its close runs after the replies that may open the subject.
+        A visible reply needs delivery evidence before a restored poll can
+        skip it. Envelope-only replies have no visible receipt.
         """
 
         settlement_id = _message_info(settlement_message).get("id")
@@ -510,20 +508,7 @@ class OpenCodePollLoop:
             if parsed.visible_text.strip() or parsed.envelope is not None
         ]
         settlement_reply_id = None
-        if not parsed_final.visible_text.strip() and visible:
-            if parsed_final.envelope is not None:
-                await emit_output(
-                    self._agent.controller,
-                    context,
-                    Reply(
-                        final_text,
-                        output=MessageOutput(
-                            completes_turn=False,
-                            completes_run=False,
-                            idempotency_key=f"{settlement_id}:envelope",
-                        ),
-                    ),
-                )
+        if not parsed_final.visible_text.strip() and parsed_final.envelope is None and visible:
             settlement_reply_id, final_text = visible.pop()
         for message_id, text, parsed in emittable:
             if message_id == settlement_reply_id:

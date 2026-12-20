@@ -1128,7 +1128,9 @@ def register_text_citations(
                         and text[trailing_envelope_anchor - 1] in "\r\n"
                     ):
                         trailing_envelope_anchor -= 1
-                    trailing_envelope_silent = not text[:trailing_envelope_anchor].strip()
+                    trailing_envelope_silent = not transform(
+                        text[:trailing_envelope_anchor]
+                    ).strip()
         for citation_index, citation in enumerate(citations or ()):
             ref = f"{nonce}:t{block_index}c{citation_index}"
             sources[ref] = CitationSource(ref_id=ref, title=citation.title or "", url=citation.url)

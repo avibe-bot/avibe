@@ -1588,6 +1588,17 @@ class TestTextBlockCitations:
         body, citations = finalize_citations(registered, bundle)
         assert body == text and citations == []
 
+    def test_an_unranged_citation_after_silent_content_stays_silent(self):
+        text = '<silent>internal</silent>\n<envelope closes="Ask"/>'
+        registered, bundle = register_text_citations(
+            [("", text, [self.cite(self.WINDOWS, "The Codex app is now on Windows")])],
+            unresolved_label=UNRESOLVED,
+            transform=strip_silent_blocks,
+        )
+        body, citations = finalize_citations(registered, bundle)
+        assert body == '<envelope closes="Ask"/>' and citations == []
+
+    def test_a_citation_the_display_rules_removed_leaves_no_marker_behind(self):
         """A citation in a silent block or in code cannot be shown, so nothing of it may be."""
         silent = "Visible.<silent>internal note</silent>"
         code = "Run `vibe status` now."
@@ -1603,7 +1614,6 @@ class TestTextBlockCitations:
 
         assert body == "Visible.\n\nRun `vibe status` now."
         assert citations == []
-
 
     def test_a_literal_marker_in_code_survives_beside_a_provider_citation(self):
         """A code example quoting the marker grammar is the reply's own text: only the markers inserted for
