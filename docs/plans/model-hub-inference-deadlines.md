@@ -435,11 +435,17 @@ headers to the first nonempty body chunk. A ping counts; only the existing
 protocol observer decides when model output starts. After the first byte
 all inter-byte limits are unchanged. This is not a Turn or generation limit.
 
-After a first-byte cut, the rest of that POST has the original 600 s patience
-per attempt. If an earlier error opened a recovery window that expired during
-this attempt, the short cut opens a fresh window once. No other failure renews
-it. Pinned requests, single-use handbacks and the final exact replay keep full
-patience because they cannot take ordinary recovery. No change to native
+After a short cut, the same Source/model gets the original 600 s patience on
+re-entry. A fresh backup still gets 300 s. If the ordinary walk runs out of
+hops, only pairs still owed a patient attempt can be retried in the next walk.
+A sibling's hard refusal does not suppress that retry and is not retried with
+it. Admission consumes the obligation. A fallback that outlived the admission
+window renews it only while a short-cut pair is still owed; eligibility and
+half-open ownership still apply. The short cut enters shared network recovery
+at 300 s, so concurrent callers can exhaust their own 120 s admission windows
+while a patient attempt owns the hop. Pinned requests, single-use handbacks and
+the final exact replay keep full patience because they cannot take ordinary
+recovery. No change to native
 clients, direct providers, non-streaming calls or replay permissions.
 
 For settled requests, `cache.stream_requests` records each instrumented gateway
@@ -451,6 +457,8 @@ new rows or retention policy. Interrupted requests without a returned report,
 invalid or oversized chains and older builds lack these observations.
 
 After 24 hours run `vibe data query --sql-file docs/plans/model-hub-first-byte.sql --limit 100`.
-The route is the first cut Source, otherwise the last Source. `slow_same_source`
+The query counts a POST once per cut Source and also counts its last Source
+if uncut; don't sum across routes for a POST total. A repeated cut on the same
+Source is `cut_again` even if a sibling later answered. `slow_same_source`
 flags an answer whose retry also took at least the short limit to send a byte;
 investigate before release. Missing coverage is not a clean sample.

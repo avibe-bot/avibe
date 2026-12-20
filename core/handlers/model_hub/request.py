@@ -44,6 +44,8 @@ class VibeyStream:
 
     patient: bool = False
     early_cut: bool = False
+    # Only a previously cut (Source, model) gets full patience on re-entry.
+    cut_hops: set[tuple[str, str]] = field(default_factory=set)
     hops: list[dict[str, Any]] = field(default_factory=list)
 
     def headers(self) -> dict[str, str]:

@@ -6065,6 +6065,8 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     ('hang', [300], 'answered'), ('always_400', [300], 'answered'), ('admitted', [300], 'answered'),
     ('headers_only', [300], 'answered'), ('always_silent', [300, 600], 'cut_again'),
     ('retry_error', [300], 'failed'), ('slow', [], 'answered'), ('ping', [], 'answered'),
+    ('refused_403', [300], 'answered'), ('slow_then_403', [300], 'answered'),
+    ('slow_then_dead', [300, 300], 'answered'), ('dead_then_slow', [300, 300, 600], 'answered'),
 ])
 async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, continuation_policy, monkeypatch,
                                          shape, stops, ending):
@@ -6085,7 +6087,13 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
 
     source = _source('src_gemini01', 'Gemini', vendor='gemini', protocol='openai_chat')
     source.base_url = 'https://example.invalid/v1'
-    service = _vibey_service(tmp_path, [source])
+    other = _source('src_second01', 'Second', vendor='gemini', protocol='openai_chat')
+    other.base_url = 'https://other.example.invalid/v1'
+    routes = {
+        'refused_403': [other, source], 'slow_then_403': [source, other],
+        'slow_then_dead': [source, other], 'dead_then_slow': [other, source],
+    }
+    service = _vibey_service(tmp_path, routes.get(shape, [source]))
     gateway = ModelHubTurnGateway(service)
     monkeypatch.setattr('vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled', lambda: False)
     continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
@@ -6115,7 +6123,13 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
     monkeypatch.setattr(transport, '_read_content_chunk', observe_read)
 
     async def respond(incoming):
-        calls.append(await incoming.json())
+        if len(calls) >= 4:
+            run.cancel('unexpected retry storm')
+            return web.Response(status=400)
+        prefix = (await incoming.json())['model'].split('/')[0]
+        calls.append(prefix)
+        if prefix != thinker and shape.endswith('403'):
+            return web.json_response({'error': {'message': 'forbidden'}}, status=403)
         index = len(calls) - int(shape == 'admitted')
         if index == 0:
             return web.Response(status=503)  # opens the 120 s recovery window before the first stall
@@ -6135,10 +6149,10 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
                     clock.advance(200)
             if shape == 'slow':
                 clock.advance(290)
-            elif (index == 1 and shape != 'ping') or shape in ('always_silent', 'always_400'):
+            elif (index == 1 and shape != 'ping') or shape in ('always_silent', 'always_400') or shape in routes:
                 clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
                 await asyncio.sleep(0.02)  # dispatch due timers and the peer close
-                if shape == 'always_400':
+                if shape == 'always_400' or (shape in routes and prefix == thinker):
                     clock.advance(100)
                 else:
                     clock.advance(300)
@@ -6151,23 +6165,35 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
             raise
 
     try:
-        async with loopback_engine(tmp_path, service, respond):
-            await harness.agent.handle_message(request)
+        async with loopback_engine(tmp_path, service, respond) as (adapter, _):
+            thinker = adapter.state_store.get_source(source.id).prefix
+            run = asyncio.create_task(harness.agent.handle_message(request))
+            await run
     finally:
         await gateway.close()
-    assert len(calls) == 1 + int(bool(stops)) + int(shape == 'admitted')
+    if shape in routes:
+        assert calls.count(thinker) == 2 and calls[-1] == thinker
+        assert len(calls) == (4 if shape == 'dead_then_slow' else 3)
+    else:
+        assert len(calls) == 1 + int(bool(stops)) + int(shape == 'admitted')
     assert cancelled == stops
     assert (harness.controller.im_client.sent == ['answer']) == (ending == 'answered')
     sql = (Path(__file__).resolve().parents[1] / 'docs/plans/model-hub-first-byte.sql').read_text()
     rows = run_read_only_query(sql, db_path=Path(engine.url.database), page_request=None,
                                user_context=instance_owner_context()).rows
-    assert len(rows) == 1 and rows[0]['measured'] == 1
-    assert rows[0]['source'] == source.id and rows[0]['protocol'] == 'openai_chat'
-    assert rows[0]['slow_same_source'] == int(shape == 'always_400')
-    if stops:
-        assert rows[0]['cuts'] == rows[0][ending] == 1
+    metrics = {row['source']: row for row in rows}
+    if shape in ('dead_then_slow', 'slow_then_dead'):
+        assert metrics[other.id]['cuts'] == 1
+        assert metrics[other.id]['cut_again'] == int(shape == 'dead_then_slow')
     else:
-        assert rows[0]['cuts'] == 0
+        assert len(rows) == 1
+    row = metrics[source.id]
+    assert row['measured'] == 1 and row['protocol'] == 'openai_chat'
+    assert row['slow_same_source'] == int(shape == 'always_400' or shape in routes)
+    if stops:
+        assert row['cuts'] == row[ending] == 1
+    else:
+        assert row['cuts'] == 0
         record, = (await harness.context_rows())[-1].payload['cache']['stream_requests']
         hop, = record['hops']
         assert hop['first_byte_ms'] == (200000 if shape == 'ping' else 290000)

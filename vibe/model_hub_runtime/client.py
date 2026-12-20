@@ -116,8 +116,8 @@ _LOCAL_PROJECTION_TIMEOUT_SECONDS = ENGINE_TRANSPORT_TIMEOUT_SECONDS
 # (docs/plans/model-hub-inference-deadlines.md, "Stream idle bound").
 _STREAM_IDLE_TIMEOUT_SECONDS = 120.0
 _STREAM_IDLE_BOUNDED_SOURCES = frozenset({("anthropic", "anthropic"), ("openai", "openai_responses")})
-# One provisional pre-body deadline across Vibey routes. A retry after
-# this cut uses the full caller bound, even on a different Source.
+# One provisional pre-body deadline across Vibey routes. Only a previously
+# cut Source/model gets the full caller bound on ordinary re-entry.
 _VIBEY_FIRST_BYTE_SECONDS = 300.0
 # Across 1,737 successful Vibey Gemini streams (2026-12-15 19:53 to 12-16 10:20 UTC+8),
 # even the longest whole request was ~240 s, an upper bound on silence. Leave
@@ -737,6 +737,7 @@ class EngineClient:
         first_response_bound: float | None = None
         manual_read_bound: float | None = None
         wait = getattr(request, "vibey_stream", None) if stream and silence_bound_s is not None else None
+        short_wait = wait is not None and not wait.patient and (source.source_id, model_id) not in wait.cut_hops
         if stream:
             measured = (
                 request_protocol == source.protocol
@@ -749,7 +750,7 @@ class EngineClient:
             first_response_bound = idle_bound
             if silence_bound_s is not None:
                 first_response_bound = silence_bound_s
-                if wait is not None and not wait.patient:
+                if short_wait:
                     first_response_bound = min(silence_bound_s, _VIBEY_FIRST_BYTE_SECONDS)
             if measured:
                 manual_read_bound = idle_bound
@@ -1140,7 +1141,7 @@ class EngineClient:
                     and prelude_deadline is not None and first_response_bound is not None
                     and (isinstance(exc, _ReadDeadline) or time.monotonic() >= prelude_deadline)):
                 hop['cut_ms'] = round(first_response_bound * 1000)
-                wait.early_cut = not wait.patient
+                wait.early_cut = short_wait
             logger.warning("Model Hub engine request for source %s timed out: %s", source.source_id, exc)
             if response is not None:
                 response.close()

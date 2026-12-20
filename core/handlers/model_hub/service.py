@@ -9296,6 +9296,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 turn_outcome=turn_outcome,
             )
 
+        # Finish the ordinary walk first (a healthy backup may answer at once).
+        # A later make-up walk can only re-admit the exact short-cut pairs;
+        # never retry an unrelated hard failure along with them.
+        patient_walk = bool(recovery_request and recovery_request.owed_hops and exact_replay is None)
         failed_source: Optional[ModelHubSourceConfig] = None
         failed_reason: Optional[EventReason] = None
         last_upstream_failure = (
@@ -9324,6 +9328,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     (
                         hop for hop in resolution.candidate_hops
                         if not hop.excluded_by(globally_blocked_source_ids, unsupported_hops | failed_hops)
+                        and (not patient_walk or (hop.source_id, hop.model_id) in recovery_request.owed_hops)
                         and (exact_replay is None or (hop.source_id, hop.model_id)
                              == (exact_replay.source_id, exact_replay.model_id))
                         and (pinned_hop is None or (hop.source_id, hop.model_id) == pinned_hop)
@@ -9374,6 +9379,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 settlement_generation = generation
                 inventory_member = listed
                 if recovery_request is not None:
+                    recovery_request.owed_hops.discard((source.id, target_model))
                     recovery_request.attempt_count += 1
                     recovery_request.source_id = source.id
                     recovery_request.publish("attempting")
@@ -9415,7 +9421,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     excluded_source_ids=globally_blocked_source_ids,
                     excluded_hops=unsupported_hops | failed_hops,
                     supply_channel=supply_channel,
-                    exact_retry=exact_replay is not None,
+                    exact_retry=exact_replay is not None or patient_walk,
                     on_admitted=admitted,
                     recovery_request=recovery_request,
                     hosted=hosted,
@@ -9689,16 +9695,18 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise _pin_unavailable()
             if decision.action == "fallback":
                 non_retryable_failure |= decision.reason not in RETRY_DELAYS
-                if recovery_request is not None and decision.reason in RETRY_DELAYS:
-                    stream_wait = getattr(request, "vibey_stream", None)
-                    early_cut = stream_wait is not None and stream_wait.early_cut
-                    if early_cut:
-                        stream_wait.patient = True
-                        stream_wait.early_cut = False
-                    recovery_request.start(after_first_byte_cut=early_cut)
-                    recovery_request.reason = decision.reason
-                elif recovery_request is not None:
-                    recovery_request.non_retryable_failure = True
+                stream_wait = getattr(request, "vibey_stream", None)
+                if recovery_request is not None and stream_wait is not None and stream_wait.early_cut:
+                    stream_wait.early_cut = False
+                    stream_wait.cut_hops.add((source.id, target_model))
+                    recovery_request.owed_hops.add((source.id, target_model))
+                if recovery_request is not None:
+                    if decision.reason in RETRY_DELAYS or recovery_request.owed_hops:
+                        recovery_request.start(after_first_byte_cut=bool(recovery_request.owed_hops))
+                    if decision.reason in RETRY_DELAYS:
+                        recovery_request.reason = decision.reason
+                    else:
+                        recovery_request.non_retryable_failure = True
                 # The newest refusal wins even without text: an older message
                 # would name a response that did not end this request.
                 last_upstream_failure = self._upstream_failure(
@@ -9869,7 +9877,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if (
                         projection is None or projection.outcome not in {"no_candidate", "exhausted"}
                         or projection.supply_facts is None
-                        or pending.non_retryable_failure
+                        or (pending.non_retryable_failure and not pending.owed_hops)
                     ):
                         raise
                     pending.start()
@@ -9883,6 +9891,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     if any(
                         hop.source is not None
                         and hop.model_id is not None
+                        and (not pending.owed_hops or (hop.source_id, hop.model_id) in pending.owed_hops)
                         and not self._effort_refused(hop.source, hop.model_id, request)
                         for hop in resolution.candidate_hops
                     ):
@@ -9893,6 +9902,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     # `interrupted` for display, but must not end this request
                     # while another hop may still heal.
                     waitable = resolution.self_healing_hops(supply_channel)
+                    if pending.owed_hops:
+                        waitable = tuple(h for h in waitable if (h.source_id, h.model_id) in pending.owed_hops)
                     if not waitable:
                         raise
                     annotations = self.recovery.annotations(config)
