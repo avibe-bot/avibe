@@ -456,15 +456,15 @@ class OpenCodePollLoop:
         A steer injected while the model is finishing a text reply moves the
         settlement to the reply that answers the steer. Every completed reply
         that is not a tool-calls step is a reply all the same
-        (docs/plans/reply-and-turn-end.md). A plain silent settlement falls
-        back to the last visible reply. An envelope-only settlement stays
-        last so its close runs after the replies that may open the subject.
+        (docs/plans/reply-and-turn-end.md). A plain silent settlement can
+        take the last emittable reply only if it is visible. Deferring an
+        earlier reply past a later envelope can reverse an open and close.
         A visible reply needs delivery evidence before a restored poll can
         skip it. Envelope-only replies have no visible receipt.
         """
 
         settlement_id = _message_info(settlement_message).get("id")
-        replies: list[tuple[str, str]] = []
+        emittable = []
         for message in messages:
             info = _message_info(message)
             message_id = info.get("id")
@@ -483,36 +483,22 @@ class OpenCodePollLoop:
                 continue
             text = self._agent._extract_response_text(message)
             if text:
-                replies.append((message_id, text))
+                parsed = process_reply(text, include_quick_replies=False, keep_file_links=True)
+                if parsed.visible_text.strip() or parsed.envelope is not None:
+                    emittable.append((message_id, text, parsed))
 
         final_text = self._agent._extract_response_text(settlement_message)
         parsed_final = process_reply(
             final_text or "", include_quick_replies=False, keep_file_links=True,
         )
-        parsed_replies = [
-            (
-                message_id,
-                text,
-                process_reply(text, include_quick_replies=False, keep_file_links=True),
-            )
-            for message_id, text in replies
-        ]
-        visible = [
-            (message_id, text)
-            for message_id, text, parsed in parsed_replies
-            if parsed.visible_text.strip()
-        ]
-        emittable = [
-            (message_id, text, parsed)
-            for message_id, text, parsed in parsed_replies
-            if parsed.visible_text.strip() or parsed.envelope is not None
-        ]
-        settlement_reply_id = None
-        if not parsed_final.visible_text.strip() and parsed_final.envelope is None and visible:
-            settlement_reply_id, final_text = visible.pop()
+        if (
+            not parsed_final.visible_text.strip()
+            and parsed_final.envelope is None
+            and emittable
+            and emittable[-1][2].visible_text.strip()
+        ):
+            _, final_text, _ = emittable.pop()
         for message_id, text, parsed in emittable:
-            if message_id == settlement_reply_id:
-                continue
             logger.info(
                 "Emitting superseded OpenCode reply %s before settling on %s",
                 message_id,

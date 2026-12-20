@@ -245,6 +245,38 @@ async def test_earlier_reply_opens_subject_before_envelope_only_settlement_close
     assert "reply-a" in persisted["emitted_assistant_messages"]
 
 
+@pytest.mark.parametrize("path", ["live", "restored"])
+async def test_silent_settlement_does_not_defer_an_ask_past_its_close(monkeypatch, path):
+    monkeypatch.setattr("modules.agents.opencode.poll_loop._POLL_INTERVAL_SECONDS", 0)
+    opening = 'Proceed?\n<envelope subject="Old"/>'
+    closing = '<envelope closes="Old"/>'
+    messages = [*_turn(opening, closing), _user("steer-3", "noted"), _assistant("reply-c", SILENT)]
+    persisted: dict = {}
+    results: list[str] = []
+    agent = _agent(results, persisted)
+    agent.controller.emit_agent_message = AsyncMock(
+        side_effect=lambda _ctx, kind, text, **kwargs: "delivered-a" if kind == "result" and text == opening else None
+    )
+
+    if path == "live":
+        final_text = await _live_poll(messages, agent)
+    else:
+        final_text = await _restored_poll(messages, agent, results)
+
+    calls = [call for call in agent.controller.emit_agent_message.await_args_list if call.args[1] == "result"]
+    assert [(call.kwargs["output"].idempotency_key, call.args[2]) for call in calls] == [
+        ("reply-a", opening), ("reply-b", closing),
+    ]
+    assert final_text == SILENT
+    emitted = persisted["emitted_assistant_messages"]
+    assert set(emitted) == {"reply-a", "reply-b"}
+
+    replay_results: list[str] = []
+    replay = _agent(replay_results)
+    assert await _restored_poll(messages, replay, replay_results, emitted=emitted) == SILENT
+    assert _reply_emits(replay) == []
+
+
 async def test_an_undelivered_reply_is_not_recorded_as_emitted(monkeypatch):
     """MESSAGE-DELIVERY-335: a reply the dispatcher could not deliver (no message id) is not
     recorded as emitted, so a restored poll still owes it; the Turn still settles on the
