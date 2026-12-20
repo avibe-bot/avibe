@@ -14599,7 +14599,8 @@ async def sessions_messages_create(session_id: str):
             answered = messages_service.get_message(
                 conn, reserved_answer.request_id, session_id=session_id, include_local_error_detail=True,
             )
-        if answered is not None:
+        # A board answer can target a private reply-tool mirror, never a chat update.
+        if answered is not None and answered.get('type') in messages_service.TRANSCRIPT_TYPES:
             from vibe.sse_broker import broker
 
             broker.publish("message.updated", answered)

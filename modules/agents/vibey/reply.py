@@ -18,7 +18,7 @@ from core.im_input import _NATIVE_ID
 from core.im_reply import Refused, claim, destination, parse_room
 from core.message_mirror import persist_agent_message
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
-from core.reply_enhancer import process_reply
+from core.reply_enhancer import process_reply, strip_silent_blocks
 from modules.im.base import MessageContext, RoomNotBound, SendRejected
 
 logger = logging.getLogger(__name__)
@@ -118,6 +118,7 @@ class ReplyTool:
                 "assistant",
                 body,
                 envelope=envelope,
+                metadata={'reply_tool_envelope': True},
                 native_message_id=native_message_id,
             )
         except Exception:
@@ -131,11 +132,15 @@ class ReplyTool:
         reply_to = arguments.get("reply_to")
         if "reply_to" in arguments and (not isinstance(reply_to, str) or not _NATIVE_ID.fullmatch(reply_to)):
             raise Refused("unknown_reply_to")
+        if not body or strip_silent_blocks(body) != body:
+            raise Refused("unsupported")
         parsed = process_reply("\n" + body)
-        if not body or parsed.files or parsed.buttons or parsed.secret_requests:
+        if parsed.files or parsed.buttons or parsed.secret_requests:
             raise Refused("unsupported")
         if parsed.envelope:
             body = parsed.text.strip()
+            if not body and (parsed.envelope.get('subject') or not parsed.envelope.get('closes')):
+                raise Refused("unsupported")
         elif parsed.visible_text.strip() != body:
             raise Refused("unsupported")
         platform = room.platform
@@ -146,7 +151,7 @@ class ReplyTool:
                 raise Refused("failed")
             if ctx.cancel.cancelled or not self.live():
                 raise Refused("bot_unavailable")
-            receipt = {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to)}
+            receipt = {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to and body)}
             if parsed.envelope:
                 receipt['_envelope'] = (body, parsed.envelope)
             return receipt

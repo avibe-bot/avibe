@@ -637,6 +637,31 @@ def test_only_admitted_answers_have_one_frozen_execution_reference(answer_route,
     assert lines[-1] == 'yes'
 
 
+def test_bound_reply_tool_answer_does_not_publish_hidden_room_text(answer_route, monkeypatch):
+    """Board admission must not turn a non-transcript room receipt into a Web message.updated payload."""
+    from storage import session_digest, session_envelopes
+    from storage.models import messages
+    from vibe.sse_broker import broker
+
+    r = answer_route
+    mid = r['question']['id']
+    with r['engine'].begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        conn.execute(messages.update().where(messages.c.id == mid).values(
+            type='assistant', native_message_id='native', metadata_json='{"reply_tool_envelope":true}',
+            content_text='room body', content_json='{"envelope":{"subject":"Q"}}',
+        ))
+        session_envelopes.record(conn, message_id=mid, session_id=r['session'],
+                                 envelope={'subject': 'Q'}, created_at=r['question']['created_at'])
+    updates = []
+    monkeypatch.setattr(broker, 'publish', lambda event, data, *args, **kwargs: updates.append((event, data)))
+    response = r['post'](free=True, revision=revision([]))
+    assert response.status_code in (201, 202)
+    with r['engine'].connect() as conn:
+        assert conn.exec_driver_sql('SELECT answered_at FROM session_envelopes WHERE message_id=?', (mid,)).scalar_one()
+    assert not any(event == 'message.updated' and data.get('id') == mid for event, data in updates)
+
+
 def test_queued_answer_keeps_its_time_only_reference():
     """A delivery frozen before dates were added must not lose its answer line on upgrade."""
     from core.agent_input import input_answer

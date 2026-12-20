@@ -73,8 +73,18 @@ def record_answer(conn: Connection, sid: str, mid: str) -> None:
     ''', (stamp, mid, sid, stamp))
 
 
-def visible_target(mask, sid, mid, author, kind, seq):
-    return author == 'agent' and kind in TRANSCRIPT_TYPES and (not mask or mask.message(sid, mid, seq))
+def visible_target(conn, mask, sid, mid, author, kind, seq):
+    if author != 'agent' or (mask and not mask.message(sid, mid, seq)):
+        return False
+    if kind in TRANSCRIPT_TYPES:
+        return True
+    # A tool send is not a Web transcript entry. Only its dedicated mirror,
+    # with an actual envelope in this Session, can be a board target.
+    return kind == 'assistant' and seq is None and bool(conn.exec_driver_sql('''
+        SELECT 1 FROM messages m JOIN session_envelopes e ON e.message_id=m.id AND e.session_id=m.session_id
+        WHERE m.id=? AND m.session_id=? AND m.native_message_id IS NOT NULL
+          AND json_valid(m.metadata_json) AND json_type(m.metadata_json, '$.reply_tool_envelope')='true'
+    ''', (mid, sid)).first())
 
 
 def answer_target(conn: Connection, sid: str, mid: str) -> tuple[str | None, bool]:
@@ -110,7 +120,7 @@ def _rows(conn, mask, chat, limit, sid=None):
                 CASE WHEN json_valid(content_json) THEN json_extract(content_json,'$.quick_reply_chosen') END AS chosen
             FROM messages WHERE id=? AND session_id=?
         ''', (mid, sid)).first()
-        if not message or not visible_target(mask, sid, mid, message.author, message.type, message.context_seq):
+        if not message or not visible_target(conn, mask, sid, mid, message.author, message.type, message.context_seq):
             continue
         if len(rows) == limit:
             return rows, True
@@ -144,7 +154,7 @@ def _reply_totals(conn, mask, sid):
         WHERE e.expects='reply' AND e.answered_at IS NULL
           AND m.id=e.message_id AND m.session_id=e.session_id
     ''', (sid, _OPEN_WINDOW)):
-        if visible_target(mask, sid, mid, author, kind, seq):
+        if visible_target(conn, mask, sid, mid, author, kind, seq):
             count += 1
             blocked |= when == 'blocked'
     return count, blocked
@@ -197,7 +207,7 @@ def change(conn: Connection, context: AuthorizationContext, mid: str, *, reopen:
         sid = row.session_id
         chat = inbox_questions._chat(conn, context, sid)
         if (not chat or session_is_runtime_owned(session_id=sid, visibility=chat.visibility)
-                or not visible_target(mask, sid, mid, row.author, row.type, row.context_seq)
+                or not visible_target(conn, mask, sid, mid, row.author, row.type, row.context_seq)
                 or not project_access_service.can_chat_session(conn, context, sid, bot_conversation=True)):
             return 'not_found'
         check_target(conn, sid)

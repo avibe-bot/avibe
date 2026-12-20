@@ -157,8 +157,17 @@ async def test_reply_tool_mirrors_valid_envelope_and_strips_it_before_native_sen
     receipt = await invoke(room, "Please answer.\n<envelope subject=\"Need a decision\" expects=\"reply\" when=\"today\"/>")
     assert receipt["ok"]
     assert client.send_message.await_args.args[1] == "Please answer."
-    with engine.connect() as conn:
+    from storage import envelopes, session_digest, messages_service
+    from vibe.authorization import instance_owner_context
+
+    with engine.begin() as conn:
         row = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == bot[0].session_id)).mappings().one()
+        sid = bot[0].session_id
+        session_digest.update_settings(conn, {'enabled': True})
+        # A storage-only assertion misses the board's filter; publishing as output would leak into chat.
+        page = envelopes.open_for_sessions(conn, [sid], context=instance_owner_context())
+        assert [item['message_id'] for item in page[sid]] == [row['message_id']]
+        assert messages_service.get_message(conn, row['message_id'])['type'] not in messages_service.TRANSCRIPT_TYPES
     assert row["subject"] == "Need a decision" and row["expects"] == "reply" and row["when_"] == "today"
 
 
@@ -362,6 +371,9 @@ async def test_one_call_even_on_timeout_or_concurrent_retry(send, engine, error,
     ("lark::channel::C", {"reply_to": "other"}, "unknown_reply_to"),
     ("lark::channel::C", {"body": "[private](file:///missing)"}, "unsupported"),
     ("lark::channel::C", {"body": "hi\n---\n[OK] | [Cancel]"}, "unsupported"),
+    ('lark::channel::C', {'body': '<envelope subject="Unsent"/>'}, 'unsupported'),
+    ('lark::channel::C', {'body': '<envelope subject="Unsent" closes="Old"/>'}, 'unsupported'),
+    ('lark::channel::C', {'body': 'Hi<silent>private</silent>\n<envelope subject="Unsent"/>'}, 'unsupported'),
     ("lark::channel::C", {}, "platform_unavailable"),
 ])
 async def test_no_fallback(send, engine, room, kwargs, code):

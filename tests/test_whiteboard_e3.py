@@ -264,12 +264,25 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
             {'terminal_source': {'type': 'unknown'}},
         ])
     ])
+    # Questions and responses cross reporting windows. The answer and dismissal are not baseline events.
+    conn.execute("INSERT INTO session_envelopes VALUES (?,?,?,?,?,?,?,?,?,?,NULL)", (
+        'older', 'after', 'Old', 'old', 'read', 'today', before.isoformat(), day.isoformat(), 'owner', None,
+    ))
+    conn.execute("INSERT INTO messages VALUES (?,?,?,?,'{}','user')", (
+        'answer', 'after', day.isoformat(), json.dumps({'answers_message': 'older', 'input_surface': 'board'}),
+    ))
+    conn.execute("INSERT INTO messages VALUES (?,?,?,?,'{}','user')", (
+        'later', 'after', (day + timedelta(days=1)).isoformat(), json.dumps({'quick_reply_for': 'm1'}),
+    ))
+    conn.execute("UPDATE session_envelopes SET subject=? WHERE message_id='m1'", ('中' + 'a' * 59,))
     conn.commit()
     report = REPORT.report_window(conn, datetime(2026, 12, 12).date(), datetime(2026, 12, 12).date(),
                                  "2026-12-10T00:00:00Z")
     baseline = REPORT.report_window(conn, datetime(2026, 12, 3).date(), datetime(2026, 12, 9).date(), "baseline")
     conn.close()
-    assert report["envelopes"]["count"] == 1
+    assert report["envelopes"]["count"] == 3  # opening declaration + two closes-only declarations
+    assert report['envelopes']['closes_characters'] == 9
+    assert report['envelopes']['long_subjects'] == 1
     assert report["parts"]["envelopes"] == report["envelopes"]["by_day"]["2026-12-12"]["estimated_tokens"]
     assert report["envelopes"]["closes_matched_false"] == 2
     assert report["envelopes"]["closes_matched_false_by_day"] == {"2026-12-12": 2}
@@ -281,13 +294,15 @@ def test_whiteboard_report_arithmetic_has_after_baseline_and_shares(tmp_path):
          "closed_at": (answered + timedelta(minutes=i)).isoformat()} for i in range(21, 1, -1)
     ]
     assert report["digest_runs"]["runs"] == 1
-    assert report['envelopes']['input_surface'] == {'board': 1, 'chat': 4, 'unknown': 1}
-    assert report["envelopes"]["rows"]["answered"] == 0  # Refusals are not accepted answers.
+    # Both owner closures (the read above and row 22) fall in the interaction window.
+    assert report['envelopes']['input_surface'] == {'board': 4, 'chat': 4, 'unknown': 1}
+    assert report['envelopes']['rows'] == {'opened': 1, 'dismissed': 2, 'answered': 1, 'tapped': 6}
+    assert not any(baseline['envelopes']['rows'].values())
     assert report["answers"]["stale_bound_replies"] == 2
     assert report["answers"]["stale_by_day"] == {"2026-12-12": 2}
     assert report["answers"]["stale_by_session"] == {"after": 2}
     assert baseline["answers"]["stale_by_day"] == {"2026-12-08": 1}
-    assert report["parts"]["answers"] == 0
+    assert report['parts']['answers'] == REPORT.token_count('[Answers: your message of MM-DD HH:MM, "..."]')
     assert report["answers"]["stale_day_basis"] == "request_message_created_at"
     assert report["prompt"]["cached_tokens"] > 0
     assert baseline["prompt"]["requests"] == 1

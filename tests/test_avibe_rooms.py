@@ -264,6 +264,22 @@ async def test_room_envelope_claim_is_atomic_and_replays_only_the_sent_text(app,
     sent = await send('Please decide.\n<envelope subject="Decision"/>', blob=True)
     assert sent['ok'] and 'display_text' not in sent
     assert envelopes() == [('Decision', None)]
+    from storage import envelopes as board, messages_service, session_digest
+
+    with db.begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        row, = board.open_rows(conn, OWNER)['rows']
+        assert row['subject'] == 'Decision'
+        mid = row['message_id']
+        assert messages_service.get_message(conn, mid)['type'] not in messages_service.TRANSCRIPT_TYPES
+        for reopen in (False, True):
+            assert board.change(conn, OWNER, mid, reopen=reopen, check_target=lambda *_: None) == 'ok'
+        # An unstamped assistant row is not a board target, even if its envelope still exists.
+        conn.exec_driver_sql('SAVEPOINT unstamp')
+        conn.execute(messages.update().where(messages.c.id == mid).values(metadata_json='{}'))
+        assert board.open_rows(conn, OWNER)['rows'] == []
+        conn.exec_driver_sql('ROLLBACK TO unstamp')
+        conn.exec_driver_sql('RELEASE unstamp')
     replacement = 'Never delivered.\n<envelope subject="Replacement" closes="Decision"/>'
     assert (await send(replacement, reply_to='missing'))['code'] == 'unknown_reply_to'
     assert (await reply(db, room + 'z', replacement))['code'] == 'not_bound'
@@ -273,7 +289,8 @@ async def test_room_envelope_claim_is_atomic_and_replays_only_the_sent_text(app,
     assert envelopes() == [('Decision', None)]
     with db.connect() as conn:
         assert not conn.scalar(select(messages.c.id).where(messages.c.content_text == 'Never delivered.'))
-    closed = await send('<envelope closes="Decision"/>')
+    closed = await send('<envelope closes="Decision"/>', reply_to=sent['message_id'])
+    assert closed['reply_to_applied'] is False
     assert closed['ok'] and 'message_id' not in closed and 'silent_envelope' not in closed
     assert envelopes() == [('Decision', 'author')]
     assert (await send('<envelope closes="Never opened"/>'))['ok']

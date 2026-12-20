@@ -15,8 +15,10 @@ from typing import Any
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.agent_input import ANSWER_INPUT_LINE  # noqa: E402
+
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "core/prompts/message-envelope.md"
-ANSWER_LINE = "[Answers: ...]"
+ANSWER_LINE = ANSWER_INPUT_LINE.format(time='MM-DD HH:MM', separator=',', quote='...')
 
 
 def token_count(text: str) -> int:
@@ -97,8 +99,12 @@ def day_in(value: str | None, start: date, end: date) -> bool:
     return day is not None and start <= day <= end
 
 
-def blank_part() -> dict[str, Any]:
-    return {"count": 0, "estimated_tokens": 0}
+def _bounds(start: date, end: date) -> tuple[str, str]:
+    # Coarse ISO range admits UTC and offset timestamps across local midnight;
+    # day_in applies the exact instance-local calendar (including DST).
+    lo = date.fromordinal(max(1, start.toordinal() - 1))
+    hi = date.fromordinal(min(date.max.toordinal(), end.toordinal() + 2))
+    return lo.isoformat(), hi.isoformat() if hi != date.max else '9999-12-32'
 
 
 def prompt_part(conn: sqlite3.Connection, start: date, end: date, enabled_at: str | None) -> dict[str, Any]:
@@ -117,11 +123,17 @@ def prompt_part(conn: sqlite3.Connection, start: date, end: date, enabled_at: st
     enabled = datetime.min.replace(tzinfo=timezone.utc) if enabled_at == "baseline" else parse_instant(enabled_at)
     if enabled is None:
         return out
-    sql = 'SELECT session_id, started_at, at, cache_read_tokens FROM cache_requests'
+    # The diagnostic view uses Unix seconds. Legacy rows can carry ISO text.
+    lo, hi = _bounds(start, end)
+    epoch = date(1970, 1, 1).toordinal()
+    seconds = (max(1, start.toordinal() - 1) - epoch) * 86400, (end.toordinal() + 2 - epoch) * 86400
+    sql = '''SELECT session_id, started_at, at, cache_read_tokens FROM cache_requests
+             WHERE CASE WHEN typeof(started_at) IN ('integer','real')
+                        THEN started_at >= ? AND started_at < ?
+                        ELSE coalesce(nullif(started_at,''), at) >= ? AND coalesce(nullif(started_at,''), at) < ? END'''
     if 'purpose' in columns(conn, 'cache_requests'):
-        sql += " WHERE purpose='conversation'"
-    conn.row_factory = sqlite3.Row
-    for row in conn.execute(sql):
+        sql += " AND purpose='conversation'"
+    for row in conn.execute(sql, (*seconds, lo, hi)):
         if not row['session_id']:
             continue
         at = row['started_at'] or row['at']
@@ -145,10 +157,13 @@ def prompt_part(conn: sqlite3.Connection, start: date, end: date, enabled_at: st
     return out
 
 
-def envelope_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
-    if not has_table(conn, "session_envelopes"):
-        return []
-    return rows(conn, "SELECT * FROM session_envelopes ORDER BY created_at, message_id")
+def envelope_rows(conn: sqlite3.Connection, start: date, end: date):
+    if not has_table(conn, 'session_envelopes'):
+        return ()
+    bounds = _bounds(start, end)
+    return conn.execute('''SELECT * FROM session_envelopes
+                           WHERE (created_at >= ? AND created_at < ?) OR (closed_at >= ? AND closed_at < ?)''',
+                        bounds + bounds)
 
 
 def _silent_closes(metadata_json: str | None):
@@ -192,7 +207,7 @@ def message_envelope(conn: sqlite3.Connection, message_id: str | None, *, closed
 
 
 def closure_kind(conn: sqlite3.Connection, row: sqlite3.Row, end: date) -> str:
-    if not row["closed_at"]:
+    if not row["closed_at"] or (local_day(row['closed_at']) or end) > end:
         created = local_day(row["created_at"])
         return "still_open_after_7_days" if created and end - created >= timedelta(days=7) else "still_open"
     if row["closed_by"] == "owner":
@@ -219,59 +234,77 @@ def _surface(metadata: Any) -> str:
     return "unknown"
 
 
-def envelope_interactions(conn: sqlite3.Connection, targets: set[tuple[str, str]], out: dict[str, Any]) -> None:
-    # Only accepted messages carry these links. Refused operations and queued
-    # deliveries are not interactions; a tap can carry both links.
-    if not targets or not has_table(conn, 'messages'):
+def envelope_interactions(conn: sqlite3.Connection, start: date, end: date, out: dict[str, Any]) -> None:
+    # A tap can carry both links. Attribute it once, on the input day, even if
+    # the target was opened before this window.
+    if not has_table(conn, 'messages') or not has_table(conn, 'session_envelopes'):
         return
-    for row in rows(conn, """
-        SELECT session_id, metadata_json FROM messages
-        WHERE author='user' AND json_valid(metadata_json)
-          AND (json_type(metadata_json, '$.quick_reply_for')='text'
-               OR json_type(metadata_json, '$.answers_message')='text')
-    """):
-        metadata = json.loads(row['metadata_json'])
-        tap = metadata.get('quick_reply_for')
-        target = tap or metadata.get('answers_message')
-        if isinstance(target, str) and (row['session_id'], target) in targets:
-            out['rows']['tapped' if tap else 'answered'] += 1
+    for row in conn.execute('''
+        SELECT m.created_at, m.metadata_json FROM messages m
+        WHERE m.author='user' AND m.created_at >= ? AND m.created_at < ? AND json_valid(m.metadata_json)
+          AND (json_type(m.metadata_json, '$.quick_reply_for')='text'
+               OR json_type(m.metadata_json, '$.answers_message')='text')
+          AND EXISTS (SELECT 1 FROM session_envelopes e WHERE e.session_id=m.session_id
+                      AND e.message_id=coalesce(nullif(json_extract(m.metadata_json,'$.quick_reply_for'),''),
+                                               json_extract(m.metadata_json,'$.answers_message')))
+    ''', _bounds(start, end)):
+        if day_in(row['created_at'], start, end):
+            metadata = json.loads(row['metadata_json'])
+            out['rows']['tapped' if metadata.get('quick_reply_for') else 'answered'] += 1
             out['input_surface'][_surface(metadata)] += 1
 
 
-def unmatched_closes(conn: sqlite3.Connection, start: date, end: date) -> dict[str, int]:
-    # A closes-only message has no session_envelopes row of its own.
-    counts: Counter[str] = Counter()
-    if has_table(conn, "messages"):
-        for row in rows(conn, """
-            SELECT created_at FROM messages
-            WHERE author='agent' AND json_valid(content_json)
-              AND json_type(content_json, '$.envelope.closes_matched')='false'
-        """):
-            day = local_day(row["created_at"])
-            if day is not None and start <= day <= end:
-                counts[day.isoformat()] += 1
-        for row in rows(conn, """
-            SELECT metadata_json FROM messages WHERE author='agent' AND instr(metadata_json, 'silent_envelope') > 0
-        """):
-            for observation in _silent_closes(row['metadata_json']):
-                day = local_day(observation.get('created_at'))
-                if observation.get('closes_matched') is False and day is not None and start <= day <= end:
-                    counts[day.isoformat()] += 1
-    return dict(counts)
+def _close_observations(conn: sqlite3.Connection, start: date, end: date):
+    if not has_table(conn, 'messages'):
+        return
+    for row in conn.execute('''
+        SELECT session_id, created_at, json_extract(content_json,'$.envelope') AS declaration
+        FROM messages WHERE author='agent' AND created_at >= ? AND created_at < ?
+          AND json_valid(content_json) AND json_type(content_json,'$.envelope.closes')='text'
+    ''', _bounds(start, end)):
+        if day_in(row['created_at'], start, end):
+            yield row['session_id'], row['created_at'], json.loads(row['declaration'])
+    for row in conn.execute('''
+        SELECT session_id, metadata_json FROM messages WHERE author='agent' AND created_at >= ? AND created_at < ?
+          AND instr(metadata_json, 'silent_envelope') > 0
+    ''', _bounds(start, end)):
+        for observation in _silent_closes(row['metadata_json']):
+            if day_in(observation.get('created_at'), start, end):
+                yield row['session_id'], observation['created_at'], observation
 
 
 def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, Any]:
-    unmatched = unmatched_closes(conn, start, end)
+    unmatched: Counter[str] = Counter()
     out: dict[str, Any] = {
         "count": 0, "subject_characters": 0, "closes_characters": 0, "estimated_tokens": 0,
-        "closes_matched_false": sum(unmatched.values()), "closes_matched_false_by_day": unmatched,
+        "closes_matched_false": 0, "closes_matched_false_by_day": unmatched,
         "long_subjects": 0, "by_expects": {}, "by_when": {}, "closed_by": {},
         "by_day": {}, "by_session": {}, "rows": {"opened": 0, "tapped": 0, "answered": 0, "dismissed": 0},
         "input_surface": {"board": 0, "chat": 0, "unknown": 0},
     }
-    targets = set()
+    def declaration(session, stamp, subject, closes):
+        estimated = token_count(subject + closes)
+        day = local_day(stamp).isoformat()
+        for bucket in (out, out['by_day'].setdefault(day, {'count': 0, 'estimated_tokens': 0}),
+                       out['by_session'].setdefault(session or 'unknown', {'count': 0, 'estimated_tokens': 0})):
+            bucket['count'] += 1
+            bucket['estimated_tokens'] += estimated
+        out['subject_characters'] += len(subject)
+        out['closes_characters'] += len(closes)
+
+    for session, stamp, env in _close_observations(conn, start, end):
+        if env.get('closes_matched') is False:
+            unmatched[local_day(stamp).isoformat()] += 1
+        if not env.get('subject'):
+            declaration(session, stamp, '', str(env.get('closes') or ''))
+    out['closes_matched_false'] = sum(unmatched.values())
     after_answer = []
-    for row in envelope_rows(conn):
+    for row in envelope_rows(conn, start, end):
+        if row['closed_by'] == 'owner' and day_in(row['closed_at'], start, end):
+            out['rows']['dismissed'] += 1
+            if row['expects'] == 'read':
+                out['rows']['opened'] += 1
+            out['input_surface']['board'] += 1
         # The close, not the original question or its answer, belongs to this window.
         if row["closed_by"] == "author" and "answered_at" in row.keys() and day_in(row["closed_at"], start, end):
             answered = parse_instant(row["answered_at"])
@@ -283,29 +316,15 @@ def envelope_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str,
         env = message_envelope(conn, row["message_id"])
         subject = str(row["subject"] or env.get("subject") or "")
         closes = str(env.get("closes") or "")
-        estimated = token_count(subject + closes)
-        day = local_day(row["created_at"]).isoformat()
-        session = str(row["session_id"] or "unknown")
-        for bucket in (out, out["by_day"].setdefault(day, {"count": 0, "estimated_tokens": 0}),
-                       out["by_session"].setdefault(session, {"count": 0, "estimated_tokens": 0})):
-            bucket["count"] += 1
-            bucket["estimated_tokens"] += estimated
-        out["subject_characters"] += len(subject)
-        out["closes_characters"] += len(closes)
+        declaration(row['session_id'], row['created_at'], subject, closes)
         out["by_expects"][row["expects"]] = out["by_expects"].get(row["expects"], 0) + 1
         out["by_when"][row["when_"]] = out["by_when"].get(row["when_"], 0) + 1
         kind = closure_kind(conn, row, end)
         out["closed_by"][kind] = out["closed_by"].get(kind, 0) + 1
         cjk = sum("\u3400" <= char <= "\u9fff" for char in subject)
-        if cjk > 30 or (not cjk and len(subject) > 60):
+        if cjk > 30 or len(subject) + cjk > 60:
             out["long_subjects"] += 1
-        targets.add((row['session_id'], row['message_id']))
-        if row["closed_by"] == "owner":
-            out["rows"]["dismissed"] += 1
-            if row["expects"] == "read":
-                out["rows"]["opened"] += 1
-            out["input_surface"]["board"] += 1
-    envelope_interactions(conn, targets, out)
+    envelope_interactions(conn, start, end, out)
     out["author_closes_after_answer"] = len(after_answer)
     after_answer.sort(key=lambda item: item[0], reverse=True)
     out["recent_author_closes_after_answer"] = [
@@ -322,33 +341,27 @@ def answer_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, A
     }
     if not has_table(conn, "messages"):
         return out
-    for row in rows(conn, "SELECT id, session_id, created_at, metadata_json, content_json FROM messages"):
-        if not day_in(row["created_at"], start, end):
-            continue
-        try:
-            metadata = json.loads(row["metadata_json"] or "{}")
-        except (TypeError, ValueError):
-            metadata = {}
-        content = {}
-        try:
-            content = json.loads(row["content_json"] or "{}")
-        except (TypeError, ValueError):
-            pass
-        has_answer = bool((metadata or {}).get("answers_message")) or bool((content or {}).get("answers_message"))
-        if not has_answer:
+    answer_tokens = token_count(ANSWER_LINE)
+    for row in conn.execute('''
+        SELECT session_id, created_at FROM messages
+        WHERE author='user' AND created_at >= ? AND created_at < ?
+          AND json_valid(metadata_json) AND json_type(metadata_json,'$.answers_message')='text'
+          AND json_extract(metadata_json,'$.answers_message') != ''
+    ''', _bounds(start, end)):
+        if not day_in(row['created_at'], start, end):
             continue
         day = local_day(row["created_at"]).isoformat()
         session = str(row["session_id"] or "unknown")
         out["count"] += 1
-        out["estimated_tokens"] += token_count(ANSWER_LINE)
+        out["estimated_tokens"] += answer_tokens
         for key, value in ((day, out["by_day"]), (session, out["by_session"])):
             item = value.setdefault(key, {"count": 0, "estimated_tokens": 0})
             item["count"] += 1
-            item["estimated_tokens"] += token_count(ANSWER_LINE)
+            item["estimated_tokens"] += answer_tokens
     if has_table(conn, "message_answer_operations"):
         # Refusal receipts have no timestamp. Attribute each operation to its
         # question's local creation day, not a guessed refusal time.
-        for row in rows(conn, """
+        for row in conn.execute("""
             SELECT o.session_id, m.created_at
             FROM message_answer_operations o
             JOIN messages m ON m.id=o.request_id AND m.session_id=o.session_id
@@ -356,7 +369,8 @@ def answer_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, A
               AND json_valid(o.receipt_json)
               AND json_extract(o.receipt_json, '$.outcome')='stale'
               AND json_extract(o.receipt_json, '$.answer_kind')='text'
-        """):
+              AND m.created_at >= ? AND m.created_at < ?
+        """, _bounds(start, end)):
             request_day = local_day(row["created_at"])
             if request_day is None or not start <= request_day <= end:
                 continue
@@ -373,7 +387,8 @@ def digest_part(conn: sqlite3.Connection, start: date, end: date) -> dict[str, A
     out: dict[str, Any] = {"runs": 0, **{key: 0 for key in keys}, "by_day": {}, "by_session": {}}
     if not has_table(conn, "session_digest_runs"):
         return out
-    for row in rows(conn, "SELECT * FROM session_digest_runs"):
+    for row in conn.execute('SELECT * FROM session_digest_runs WHERE started_at >= ? AND started_at < ?',
+                            _bounds(start, end)):
         if not day_in(row["started_at"], start, end):
             continue
         day = local_day(row["started_at"]).isoformat()

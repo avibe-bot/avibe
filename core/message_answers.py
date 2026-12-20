@@ -164,7 +164,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
 
         with context_visibility.scope(conn, session_id) as mask:
             visible = envelopes.visible_target(
-                mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
+                conn, mask, session_id, answer.request_id, target['author'], target['type'], target['context_seq'],
             ) and inbox_questions._chat(conn, context, session_id) is not None
         if not visible:
             if answer.legacy:

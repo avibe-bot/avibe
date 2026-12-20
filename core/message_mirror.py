@@ -584,6 +584,7 @@ def persist_room_envelope(conn, call, body: str, envelope: dict[str, str],
         conn, scope_id=session['scope_id'], session_id=session_id, platform='avibe', author='agent',
         source='agent', author_id=author_id, author_name=author_name, message_type='assistant',
         text=body, content={'kind': 'assistant', 'envelope': envelope}, native_message_id=native_message_id,
+        metadata={'reply_tool_envelope': True},
     )
     envelope_store.record(conn, message_id=row['id'], session_id=session_id,
                           envelope=envelope, created_at=row['created_at'])
