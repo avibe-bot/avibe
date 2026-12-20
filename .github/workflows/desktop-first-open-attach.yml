@@ -2,10 +2,11 @@ name: Desktop first-open attach
 
 # Dispatch-only check that Desktop's first open over a script-installed service
 # adopts the running service on the fast path without replacing it or altering
-# ~/.avibe or LaunchAgents. Includes a plain-HTTP (no JS / no WebView) control
-# phase that fetches the same first page (`/` = runtime.start.navigation target)
-# and read-only probes so the service's own lazy UI materialization and ambient
-# state writes are separated from Desktop-specific changes.
+# ~/.avibe or LaunchAgents, plus Case D restart/upgrade/long-gap rehearsal
+# proving whether Desktop spawns its private Runtime tree during CLI restarts.
+#
+# Includes a plain-HTTP (no JS / no WebView) control phase for first-open attach
+# that fetches `/` (runtime.start.navigation target) and read-only probes.
 #
 # Isolation boundary: runs on an ephemeral GitHub-hosted macos-26 VM with no
 # secrets and contents: read. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
@@ -22,6 +23,26 @@ on:
         description: Published release tag (e.g. gh-v3.2.15rc4 or v3.2.15)
         required: true
         type: string
+      mode:
+        description: Rehearsal mode (auto, first_open, case_d, or all)
+        required: false
+        default: auto
+        type: string
+      upgrade_release_tag:
+        description: Target release tag for Case D upgrade variant (e.g. gh-v3.2.15rc5)
+        required: false
+        default: ''
+        type: string
+      long_gap_seconds:
+        description: Service stop duration in seconds for Case D long-gap variant (15-300)
+        required: false
+        default: '90'
+        type: string
+      post_gap_poll_seconds:
+        description: Process polling duration in seconds after each Case D restart/upgrade/start (10-180)
+        required: false
+        default: '60'
+        type: string
 
 permissions:
   contents: read
@@ -34,15 +55,19 @@ jobs:
   attach:
     if: github.repository == 'avibe-bot/avibe'
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify Desktop first-open attach over script-installed service
+      - name: Verify Desktop first-open attach and Case D restart/upgrade rehearsal
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
+          ATTACH_MODE: ${{ inputs.mode }}
+          UPGRADE_RELEASE_TAG: ${{ inputs.upgrade_release_tag }}
+          LONG_GAP_SECONDS: ${{ inputs.long_gap_seconds }}
+          POST_GAP_POLL_SECONDS: ${{ inputs.post_gap_poll_seconds }}
         run: python3 scripts/smoke_desktop_first_open_attach.py
       - name: Upload only the closed-field attach verdict
         if: always()

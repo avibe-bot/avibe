@@ -70,9 +70,21 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
     triggers = wf.get("on", wf.get(True))
     assert set(triggers) == {"workflow_dispatch"}
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"release_tag"}
+    assert set(inputs) == {
+        "release_tag",
+        "mode",
+        "upgrade_release_tag",
+        "long_gap_seconds",
+        "post_gap_poll_seconds",
+    }
     assert inputs["release_tag"]["required"] is True
     assert inputs["release_tag"]["type"] == "string"
+    assert inputs["mode"]["required"] is False
+    assert inputs["mode"]["default"] == "auto"
+    assert inputs["upgrade_release_tag"]["required"] is False
+    assert inputs["upgrade_release_tag"]["default"] == ""
+    assert inputs["long_gap_seconds"]["default"] == "90"
+    assert inputs["post_gap_poll_seconds"]["default"] == "60"
 
     assert wf["permissions"] == {"contents": "read"}
     assert "secrets." not in raw
@@ -104,7 +116,13 @@ def test_workflow_is_dispatch_only_pinned_minimal_and_actionlint_guarded():
     assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
 
     run_step = next(step for step in job["steps"] if "smoke_desktop_first_open_attach.py" in step.get("run", ""))
-    assert run_step["env"] == {"RELEASE_TAG": "${{ inputs.release_tag }}"}
+    assert run_step["env"] == {
+        "RELEASE_TAG": "${{ inputs.release_tag }}",
+        "ATTACH_MODE": "${{ inputs.mode }}",
+        "UPGRADE_RELEASE_TAG": "${{ inputs.upgrade_release_tag }}",
+        "LONG_GAP_SECONDS": "${{ inputs.long_gap_seconds }}",
+        "POST_GAP_POLL_SECONDS": "${{ inputs.post_gap_poll_seconds }}",
+    }
 
     upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert upload["if"] == "always()"

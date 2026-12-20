@@ -1,0 +1,1047 @@
+"""Case D rehearsal: CLI restart, upgrade, and 90s service gap with Desktop open."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import threading
+import time
+from typing import Any
+
+try:
+    from scripts import smoke_desktop_first_open_attach as base
+    from scripts import smoke_published_intel_desktop as intel_smoke
+except ImportError:  # pragma: no cover - direct invocation from scripts/
+    import smoke_desktop_first_open_attach as base  # type: ignore[no-redef]
+    import smoke_published_intel_desktop as intel_smoke  # type: ignore[no-redef]
+
+APP_SUPPORT_REL = Path("Library/Application Support/bot.avibe.desktop")
+PRIVATE_RUNTIME_REL = APP_SUPPORT_REL / "runtime/trees.noindex"
+AUTO_UPDATE_REL = APP_SUPPORT_REL / "update-auto.json"
+UPDATE_STATUS_REL = APP_SUPPORT_REL / "update-status.json"
+UPDATER_ACTIVE_PHASES = frozenset({"downloading", "installing", "installed"})
+SAFE_BOOTSTRAP_FIELD_KEYS = frozenset({"outcome", "ms", "attempt"})
+SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+@dataclass(frozen=True)
+class ProcessSample:
+    pid: int
+    ppid: int
+    origin: str  # "desktop_private_tree" | "script_install_generation"
+    role: str  # "service" | "ui" | "cli_helper" | "other"
+    rel_exe: str
+    args_summary: str
+
+
+def resolve_mode(raw_mode: str, upgrade_tag: str) -> str:
+    """Resolve workflow_dispatch `mode` fail-closed against `upgrade_release_tag`."""
+    value = (raw_mode or "").strip().lower()
+    has_upgrade = bool((upgrade_tag or "").strip())
+    if not value or value == "auto":
+        return "case_d" if has_upgrade else "first_open"
+    if value not in {"first_open", "case_d", "all"}:
+        raise ValueError(f"Unsupported mode: {value!r}")
+    if value in {"case_d", "all"} and not has_upgrade:
+        raise ValueError(f"mode={value} requires upgrade_release_tag")
+    return value
+
+
+def parse_bounded_int(raw: str, *, default: int, minimum: int, maximum: int, name: str) -> int:
+    text = (raw or "").strip()
+    if not text:
+        return default
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError(f"Invalid integer for {name}: {raw!r}")
+    value = int(text)
+    if not (minimum <= value <= maximum):
+        raise ValueError(f"{name} must be between {minimum} and {maximum}, got {value}")
+    return value
+
+
+def _prefixes(path: Path) -> tuple[str, ...]:
+    logical = str(path)
+    resolved = str(path.resolve())
+    return (logical,) if logical == resolved else (logical, resolved)
+
+
+def _extract_rel_path(text: str, prefixes: tuple[str, ...], label: str) -> str:
+    for prefix in prefixes:
+        marker = prefix + "/"
+        idx = text.find(marker)
+        if idx >= 0:
+            tail = text[idx + len(marker) :].split(None, 1)[0]
+            if tail and ".." not in Path(tail).parts and SAFE_TOKEN_RE.fullmatch(tail):
+                return f"{label}/{tail}"
+            return f"{label}/<redacted>"
+        if prefix in text:
+            return label
+    return "<other>"
+
+
+def _classify_role(cmd: str) -> str:
+    if "vibe.ui_server" in cmd and "run_ui_server" in cmd:
+        return "ui"
+    if "service_main.py" in cmd or re.search(r"(?:^|\s|/)main\.py(?:\s|$)", cmd):
+        return "service"
+    if (
+        " -m vibe" in cmd
+        or "/bin/vibe" in cmd
+        or "__restart-supervisor" in cmd
+        or "__desktop-claim-pipe" in cmd
+    ):
+        return "cli_helper"
+    return "other"
+
+
+def _summarize_args(cmd: str, role: str) -> str:
+    if role == "ui":
+        return "vibe.ui_server"
+    if role == "service":
+        return "service_main"
+    for marker in (
+        "desktop endpoint",
+        "__desktop-claim-pipe",
+        "__restart-supervisor",
+        "start --desktop-receipt",
+        "start --no-open-browser",
+        "vibe start",
+        "vibe stop",
+        "vibe restart",
+        "vibe upgrade",
+    ):
+        if marker in cmd:
+            return marker
+    return role
+
+
+def parse_home_processes(ps_output: str, home: Path, avibe_home: Path) -> list[ProcessSample]:
+    """Parse `/bin/ps -axo pid=,ppid=,command=` for processes under this isolated home."""
+    private_prefixes = _prefixes(home / PRIVATE_RUNTIME_REL)
+    script_prefixes = _prefixes(avibe_home / "runtime/install-generations")
+    samples: list[ProcessSample] = []
+    for line in ps_output.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) != 3:
+            continue
+        pid_str, ppid_str, cmd = parts
+        if not (re.fullmatch(r"[1-9][0-9]*", pid_str) and re.fullmatch(r"[0-9]+", ppid_str)):
+            continue
+        origin: str | None = None
+        matched_prefixes: tuple[str, ...] = ()
+        label = ""
+        if any(p in cmd for p in private_prefixes):
+            origin = "desktop_private_tree"
+            matched_prefixes = private_prefixes
+            label = "trees.noindex"
+        elif any(p in cmd for p in script_prefixes):
+            origin = "script_install_generation"
+            matched_prefixes = script_prefixes
+            label = "install-generations"
+        if origin is None:
+            continue
+        rel_exe = _extract_rel_path(cmd, matched_prefixes, label)
+        role = _classify_role(cmd)
+        samples.append(
+            ProcessSample(
+                pid=int(pid_str),
+                ppid=int(ppid_str),
+                origin=origin,
+                role=role,
+                rel_exe=rel_exe,
+                args_summary=_summarize_args(cmd, role),
+            )
+        )
+    return samples
+
+
+def scan_home_processes(home: Path, avibe_home: Path) -> list[ProcessSample]:
+    result = subprocess.run(
+        ["/bin/ps", "-axo", "pid=,ppid=,command="],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    return parse_home_processes(result.stdout.decode("utf-8", errors="replace"), home, avibe_home)
+
+
+def parse_lsof_listener_pids(lsof_output: str) -> tuple[int, ...]:
+    pids: set[int] = set()
+    for line in lsof_output.splitlines():
+        if line.startswith("p") and re.fullmatch(r"[1-9][0-9]*", line[1:]):
+            pids.add(int(line[1:]))
+    return tuple(sorted(pids))
+
+
+def port_listener_pids(port: int = base.PORT) -> tuple[int, ...]:
+    result = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    return parse_lsof_listener_pids(result.stdout.decode("utf-8", errors="replace"))
+
+
+def parse_lsof_cwd_and_txt(lsof_output: str) -> tuple[str, tuple[str, ...]]:
+    cwd = ""
+    txts: list[str] = []
+    current_fd = ""
+    for line in lsof_output.splitlines():
+        if line.startswith("f"):
+            current_fd = line[1:]
+        elif line.startswith("n"):
+            path = line[1:]
+            if current_fd == "cwd":
+                cwd = path
+            elif current_fd == "txt":
+                txts.append(path)
+    return cwd, tuple(txts)
+
+
+def inspect_pid_origin(pid: int, home: Path, avibe_home: Path) -> dict[str, str]:
+    """Verify a PID's origin from `/bin/ps` command AND `/usr/sbin/lsof` cwd/txt paths."""
+    if type(pid) is not int or pid <= 0:
+        return {"origin": "invalid", "rel_exe": "<invalid>", "cwd_scope": "invalid"}
+    ps_res = subprocess.run(
+        ["/bin/ps", "-p", str(pid), "-o", "command="],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    cmd = ps_res.stdout.decode("utf-8", errors="replace").strip()
+    lsof_res = subprocess.run(
+        ["/usr/sbin/lsof", "-nP", "-p", str(pid), "-a", "-d", "cwd,txt", "-Fn"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    cwd, txts = parse_lsof_cwd_and_txt(lsof_res.stdout.decode("utf-8", errors="replace"))
+    return classify_pid_paths(cmd, cwd, txts, home, avibe_home)
+
+
+def classify_pid_paths(
+    cmd: str,
+    cwd: str,
+    txts: tuple[str, ...],
+    home: Path,
+    avibe_home: Path,
+) -> dict[str, str]:
+    private_prefixes = _prefixes(home / PRIVATE_RUNTIME_REL)
+    script_prefixes = _prefixes(avibe_home / "runtime/install-generations")
+    home_prefixes = _prefixes(home)
+    avibe_prefixes = _prefixes(avibe_home)
+
+    all_text = "\n".join([cmd, cwd, *txts])
+    if any(p in all_text for p in private_prefixes):
+        origin = "desktop_private_tree"
+        rel_exe = _extract_rel_path(cmd, private_prefixes, "trees.noindex")
+        if rel_exe == "<other>":
+            for path in txts:
+                cand = _extract_rel_path(path, private_prefixes, "trees.noindex")
+                if cand != "<other>":
+                    rel_exe = cand
+                    break
+    elif any(p in cmd for p in script_prefixes) or any(any(p in t for p in script_prefixes) for t in txts):
+        origin = "script_install_generation"
+        rel_exe = _extract_rel_path(cmd, script_prefixes, "install-generations")
+        if rel_exe == "<other>":
+            for path in txts:
+                cand = _extract_rel_path(path, script_prefixes, "install-generations")
+                if cand != "<other>":
+                    rel_exe = cand
+                    break
+    else:
+        origin = "other"
+        rel_exe = "<other>"
+
+    if any(cwd.startswith(p) for p in private_prefixes):
+        cwd_scope = "desktop_private_tree"
+    elif any(cwd.startswith(p) for p in script_prefixes):
+        cwd_scope = "script_install_generation"
+    elif any(cwd.startswith(p) for p in avibe_prefixes):
+        cwd_scope = "avibe_home"
+    elif any(cwd.startswith(p) for p in home_prefixes):
+        cwd_scope = "isolated_home"
+    elif cwd:
+        cwd_scope = "other"
+    else:
+        cwd_scope = "unknown"
+    return {"origin": origin, "rel_exe": rel_exe, "cwd_scope": cwd_scope}
+
+
+class ProcessPollRecorder:
+    """1-second background observer tracking home processes and `/ready` throughout a variant."""
+
+    def __init__(
+        self,
+        home: Path,
+        avibe_home: Path,
+        *,
+        interval_seconds: float = 1.0,
+        scanner=None,
+        ready_probe=None,
+        app_alive_probe=None,
+    ) -> None:
+        self._home = home
+        self._avibe_home = avibe_home
+        self._interval = interval_seconds
+        self._scanner = scanner or (lambda: scan_home_processes(home, avibe_home))
+        self._ready_probe = ready_probe or (lambda: intel_smoke.local_json("/ready"))
+        self._app_alive_probe = app_alive_probe or (lambda: True)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started_at = 0.0
+        self._lock = threading.Lock()
+
+        self.ticks = 0
+        self.max_desktop_private_count = 0
+        self.desktop_private_ticks = 0
+        self.first_desktop_private_sec: float | None = None
+        self._desktop_private_seen: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self.max_total_services = 0
+        self.max_total_uis = 0
+        self.ready_down_ticks = 0
+        self.ready_ever_had_desktop_runtime_id = False
+        self.first_desktop_runtime_id_sec: float | None = None
+        self.app_died_during_poll = False
+
+    def poll_once(self, elapsed: float | None = None) -> None:
+        sec = round(time.monotonic() - self._started_at, 1) if elapsed is None else round(elapsed, 1)
+        samples = self._scanner()
+        ready = self._ready_probe()
+        app_alive = bool(self._app_alive_probe())
+
+        desktop_procs = [s for s in samples if s.origin == "desktop_private_tree"]
+        services = [s for s in samples if s.role == "service"]
+        uis = [s for s in samples if s.role == "ui"]
+
+        with self._lock:
+            self.ticks += 1
+            if not app_alive:
+                self.app_died_during_poll = True
+            if len(services) > self.max_total_services:
+                self.max_total_services = len(services)
+            if len(uis) > self.max_total_uis:
+                self.max_total_uis = len(uis)
+
+            if desktop_procs:
+                self.desktop_private_ticks += 1
+                if len(desktop_procs) > self.max_desktop_private_count:
+                    self.max_desktop_private_count = len(desktop_procs)
+                if self.first_desktop_private_sec is None:
+                    self.first_desktop_private_sec = sec
+                for proc in desktop_procs:
+                    key = (proc.role, proc.rel_exe, proc.args_summary)
+                    entry = self._desktop_private_seen.get(key)
+                    if entry is None:
+                        self._desktop_private_seen[key] = {
+                            "role": proc.role,
+                            "rel_exe": proc.rel_exe,
+                            "args_summary": proc.args_summary,
+                            "first_seen_sec": sec,
+                            "pids": {proc.pid},
+                        }
+                    else:
+                        entry["pids"].add(proc.pid)
+
+            if not (isinstance(ready, dict) and ready.get("ready") is True):
+                self.ready_down_ticks += 1
+            elif "desktop_runtime_id" in ready or "desktop_ui_runtime_id" in ready:
+                self.ready_ever_had_desktop_runtime_id = True
+                if self.first_desktop_runtime_id_sec is None:
+                    self.first_desktop_runtime_id_sec = sec
+
+    def start(self) -> None:
+        self._started_at = time.monotonic()
+        self.poll_once(0.0)
+
+        def _loop() -> None:
+            while not self._stop.wait(self._interval):
+                try:
+                    self.poll_once()
+                except Exception:
+                    pass
+
+        self._thread = threading.Thread(target=_loop, name="case-d-poller", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> dict[str, Any]:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        return self.snapshot()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            seen = [
+                {
+                    "role": item["role"],
+                    "rel_exe": item["rel_exe"],
+                    "args_summary": item["args_summary"],
+                    "first_seen_sec": item["first_seen_sec"],
+                    "pid_count": len(item["pids"]),
+                }
+                for item in sorted(self._desktop_private_seen.values(), key=lambda x: (x["first_seen_sec"], x["role"]))
+            ]
+            return {
+                "ticks": self.ticks,
+                "desktop_private_ever_appeared": bool(seen),
+                "desktop_private_ticks": self.desktop_private_ticks,
+                "max_desktop_private_count": self.max_desktop_private_count,
+                "first_desktop_private_sec": self.first_desktop_private_sec,
+                "desktop_private_processes_seen": seen,
+                "max_total_services_seen": self.max_total_services,
+                "max_total_uis_seen": self.max_total_uis,
+                "ready_down_ticks": self.ready_down_ticks,
+                "ready_ever_had_desktop_runtime_id": self.ready_ever_had_desktop_runtime_id,
+                "first_desktop_runtime_id_sec": self.first_desktop_runtime_id_sec,
+                "app_died_during_poll": self.app_died_during_poll,
+            }
+
+
+def format_bootstrap_lines(text: str, *, skip_lines: int = 0, limit: int = 40) -> list[str]:
+    lines: list[str] = []
+    for raw in text.splitlines()[skip_lines:]:
+        match = base.BOOTSTRAP_RECORD_RE.fullmatch(raw)
+        if not match:
+            continue
+        event = match.group("event")
+        app_ver = match.group("app")
+        app_token = app_ver if SAFE_TOKEN_RE.fullmatch(app_ver) else "<redacted>"
+        parts = [event, f"app={app_token}"]
+        for key, value in base.BOOTSTRAP_FIELD_RE.findall(match.group("fields")):
+            if key in SAFE_BOOTSTRAP_FIELD_KEYS and SAFE_TOKEN_RE.fullmatch(value):
+                parts.append(f"{key}={value}")
+        lines.append(" ".join(parts))
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def evaluate_variant(
+    *,
+    variant_id: str,
+    expected_version: str,
+    initial_service_pid: int,
+    action_exit_code: int,
+    poll_summary: dict[str, Any],
+    final_service_pid: int | None,
+    final_ui_pid: int | None,
+    final_service_alive: bool,
+    final_ui_alive: bool,
+    final_service_origin: dict[str, str],
+    final_ui_origin: dict[str, str],
+    final_service_count: int,
+    final_ui_count: int,
+    final_port_listeners: tuple[int, ...],
+    final_ready: dict[str, Any],
+    final_health: dict[str, Any],
+    final_version: dict[str, Any],
+    desktop_alive: bool,
+    bootstrap_lines_during_variant: list[str],
+    upgrade_checks: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate one Case D variant; returns a structured PASS/FAIL verdict with exact failure reasons."""
+    failures: list[str] = []
+
+    if action_exit_code != 0:
+        failures.append(f"action_exit_{action_exit_code}")
+    if poll_summary["desktop_private_ever_appeared"]:
+        failures.append("desktop_private_runtime_appeared")
+    if poll_summary["ready_ever_had_desktop_runtime_id"]:
+        failures.append("ready_had_desktop_runtime_id")
+    if not desktop_alive or poll_summary["app_died_during_poll"]:
+        failures.append("desktop_app_exited")
+    if final_service_pid is None or not final_service_alive:
+        failures.append("final_service_not_alive")
+    elif final_service_pid == initial_service_pid:
+        failures.append("service_did_not_restart")
+    if final_ui_pid is None or not final_ui_alive:
+        failures.append("final_ui_not_alive")
+    if final_service_count != 1:
+        failures.append(f"final_service_count_{final_service_count}")
+    if final_ui_count != 1:
+        failures.append(f"final_ui_count_{final_ui_count}")
+    if len(final_port_listeners) != 1 or (final_ui_pid is not None and final_port_listeners != (final_ui_pid,)):
+        failures.append(f"port_listener_count_{len(final_port_listeners)}")
+    if final_service_origin.get("origin") != "script_install_generation":
+        failures.append(f"service_origin_{final_service_origin.get('origin', 'unknown')}")
+    if final_ui_origin.get("origin") != "script_install_generation":
+        failures.append(f"ui_origin_{final_ui_origin.get('origin', 'unknown')}")
+    if not base.is_unmanaged_ready(final_ready):
+        if isinstance(final_ready, dict) and ("desktop_runtime_id" in final_ready or "desktop_ui_runtime_id" in final_ready):
+            failures.append("final_ready_desktop_managed")
+        else:
+            failures.append("final_ready_not_ready")
+    if not (isinstance(final_health, dict) and final_health.get("status") == "ok"):
+        failures.append("final_health_not_ok")
+    if not isinstance(final_version, dict) or final_version.get("current") != expected_version:
+        failures.append("final_version_mismatch")
+    if isinstance(final_version, dict) and final_version.get("managed_by") is not None:
+        failures.append("final_managed_by_desktop")
+
+    if upgrade_checks is not None:
+        if not upgrade_checks.get("vibe_version_ok"):
+            failures.append("cli_vibe_version_mismatch")
+        if not upgrade_checks.get("launcher_switched"):
+            failures.append("cli_launcher_not_switched")
+        if not upgrade_checks.get("updater_cli_untouched"):
+            failures.append("desktop_updater_touched_cli")
+        if not upgrade_checks.get("updater_idle"):
+            failures.append("desktop_updater_active")
+
+    status = "pass" if not failures else "fail"
+    desktop_seen = poll_summary["desktop_private_processes_seen"]
+    if desktop_seen:
+        proc_desc = ", ".join(
+            f"{p['role']}({p['args_summary']} @ {p['rel_exe']} t={p['first_seen_sec']}s)"
+            for p in desktop_seen[:6]
+        )
+        what_desktop_did = (
+            f"Desktop spawned {poll_summary['max_desktop_private_count']} private-runtime process(es): {proc_desc}; "
+            f"final service origin={final_service_origin.get('origin')}, managed_by={final_version.get('managed_by')}, "
+            f"version={final_version.get('current')}, app_alive={desktop_alive}."
+        )
+    elif status == "pass":
+        what_desktop_did = (
+            f"Desktop stayed alive and attached; 0 trees.noindex processes over {poll_summary['ticks']}s poll; "
+            f"1 script service + 1 UI ({expected_version}) on port {base.PORT}, unmanaged /ready."
+        )
+    else:
+        what_desktop_did = (
+            f"0 trees.noindex processes seen, but invariant failed ({', '.join(failures)}); "
+            f"final service origin={final_service_origin.get('origin')}, version={final_version.get('current')}, "
+            f"app_alive={desktop_alive}."
+        )
+
+    return {
+        "variant": variant_id,
+        "status": status,
+        "failures": failures,
+        "what_desktop_did": what_desktop_did,
+        "action_exit_code": action_exit_code,
+        "expected_version": expected_version,
+        "final_version": final_version.get("current") if isinstance(final_version, dict) else None,
+        "final_managed_by": final_version.get("managed_by") if isinstance(final_version, dict) else None,
+        "final_service_pid_changed": final_service_pid is not None and final_service_pid != initial_service_pid,
+        "final_service_origin": final_service_origin,
+        "final_ui_origin": final_ui_origin,
+        "final_service_count": final_service_count,
+        "final_ui_count": final_ui_count,
+        "final_port_listener_count": len(final_port_listeners),
+        "final_ready_unmanaged": base.is_unmanaged_ready(final_ready),
+        "desktop_alive": desktop_alive,
+        "poll": poll_summary,
+        "bootstrap_events_during_variant": bootstrap_lines_during_variant,
+        "upgrade_checks": upgrade_checks,
+    }
+
+
+def render_case_d_markdown(
+    tag: str,
+    upgrade_tag: str,
+    variants: list[dict[str, Any]],
+) -> str:
+    lines = [
+        f"## Case D: CLI restart / upgrade / long-gap with Desktop open ({tag} -> {upgrade_tag})",
+        "",
+        "| Variant | Status | Max Desktop-tree procs | Final origin | Final version | What Desktop did |",
+        "| --- | --- | ---: | --- | --- | --- |",
+    ]
+    for v in variants:
+        poll = v.get("poll") or {}
+        origin = (v.get("final_service_origin") or {}).get("origin", "unknown")
+        what = str(v.get("what_desktop_did", "")).replace("|", "/").replace("\n", " ")
+        lines.append(
+            f"| {v['variant']} | {str(v['status']).upper()} | {poll.get('max_desktop_private_count', 0)} "
+            f"| {origin} | {v.get('final_version') or 'none'} | {what} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _seed_disable_auto_update(home: Path) -> Path:
+    pref_path = home / AUTO_UPDATE_REL
+    pref_path.parent.mkdir(parents=True, exist_ok=True)
+    pref_path.write_text('{"enabled":false}\n', encoding="utf-8")
+    return pref_path
+
+
+def _install_generations(avibe_home: Path) -> tuple[str, ...]:
+    gen_dir = avibe_home / "runtime/install-generations"
+    if not gen_dir.is_dir():
+        return ()
+    return tuple(sorted(p.name for p in gen_dir.iterdir()))
+
+
+def _install_cli_wheel(wheel: Path, case_root: Path, avibe_home: Path, bin_dir: Path, service_env: dict[str, str]) -> Path:
+    intel_smoke.require(base.INSTALL_SCRIPT.is_file())
+    install_env = {**service_env, "AVIBE_INSTALL_PACKAGE_SPEC": str(wheel)}
+    result = subprocess.run(
+        ["/bin/bash", str(base.INSTALL_SCRIPT)],
+        cwd=case_root,
+        env=install_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=300,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise base.AttachAssertionError(f"install_exit_{result.returncode}")
+    vibe_bin = bin_dir / "vibe"
+    intel_smoke.require(
+        vibe_bin.is_file()
+        and os.access(vibe_bin, os.X_OK)
+        and vibe_bin.resolve().is_relative_to(avibe_home.resolve())
+    )
+    return vibe_bin
+
+
+def _start_cli_service(vibe_bin: Path, case_root: Path, service_env: dict[str, str]) -> None:
+    res = subprocess.run(
+        [str(vibe_bin), "start", "--no-open-browser"],
+        cwd=case_root,
+        env=service_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=120,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise base.AttachAssertionError(f"script_start_exit_{res.returncode}")
+    intel_smoke.wait_for(
+        lambda: base.is_unmanaged_ready(intel_smoke.local_json("/ready"))
+        and intel_smoke.local_json("/health").get("status") == "ok",
+        90,
+    )
+
+
+def _safe_read_pid(path: Path) -> int | None:
+    try:
+        return base.read_pid_file(path)
+    except ValueError:
+        return None
+
+
+def _teardown_variant(
+    *,
+    home: Path,
+    avibe_home: Path,
+    case_root: Path,
+    vibe_bin: Path,
+    service_env: dict[str, str],
+    desktop_env: dict[str, str],
+    manifest: dict[str, Any],
+    app_proc: subprocess.Popen[bytes] | None,
+    app_pgid: int | None,
+    app_known_members: dict[int, str],
+) -> None:
+    cleanup_error: BaseException | None = None
+    try:
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known_members)
+    except BaseException as exc:
+        cleanup_error = exc
+    # Stop any Desktop private runtime that recovery may have spawned.
+    try:
+        intel_smoke.stop_bundled_runtime(home, manifest, desktop_env)
+    except Exception:
+        pass
+    if vibe_bin.is_file():
+        subprocess.run(
+            [str(vibe_bin), "stop"],
+            cwd=case_root,
+            env=service_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    # Wait for port 5123 to clear before the next variant starts.
+    try:
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 20)
+    except TimeoutError:
+        pass
+    if cleanup_error is not None:
+        raise cleanup_error
+
+
+def _run_one_variant(
+    *,
+    variant_id: str,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+    initial_wheel: Path,
+    initial_version: str,
+    target_wheel: Path | None,
+    expected_version: str,
+    app: Path,
+    binary: Path,
+    desktop_version: str,
+    manifest: dict[str, Any],
+    long_gap_seconds: int,
+    post_gap_poll_seconds: int,
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    case_root.mkdir(parents=True, exist_ok=True)
+    home, avibe_home, bin_dir, _launch_agents, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    auto_pref_path = _seed_disable_auto_update(home)
+    vibe_bin = _install_cli_wheel(initial_wheel, case_root, avibe_home, bin_dir, service_env)
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known_members: dict[int, str] = {}
+    poller: ProcessPollRecorder | None = None
+
+    try:
+        _start_cli_service(vibe_bin, case_root, service_env)
+        initial_service_pid = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        initial_ui_pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        launcher_before_desktop = os.readlink(vibe_bin)
+        generations_before_desktop = _install_generations(avibe_home)
+
+        app_proc = subprocess.Popen(
+            [binary],
+            env=desktop_env,
+            cwd=case_root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        app_pgid = app_proc.pid
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+
+        bootstrap_log = home / base.BOOTSTRAP_LOG_REL
+
+        def attached() -> bool:
+            assert app_proc is not None
+            if app_proc.poll() is not None:
+                raise base.AttachAssertionError(f"{variant_id}_app_exited_before_attach")
+            if not bootstrap_log.is_file() or bootstrap_log.is_symlink():
+                return False
+            complete, _ = base.bootstrap_attach_complete(bootstrap_log.read_text(encoding="utf-8", errors="replace"))
+            return complete
+
+        intel_smoke.wait_for(attached, 180)
+        time.sleep(2)
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+        initial_log_line_count = len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines())
+
+        launcher_after_desktop_open = os.readlink(vibe_bin)
+        generations_after_desktop_open = _install_generations(avibe_home)
+
+        poller = ProcessPollRecorder(
+            home,
+            avibe_home,
+            interval_seconds=1.0,
+            app_alive_probe=lambda: app_proc is not None and app_proc.poll() is None,
+        )
+        poller.start()
+
+        action_exit = 0
+        upgrade_checks: dict[str, Any] | None = None
+
+        if variant_id == "restart":
+            res = subprocess.run(
+                [str(vibe_bin), "restart"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            action_exit = res.returncode
+            # Wait for the old service PID to be replaced and /ready to answer again (up to 60s).
+            try:
+                intel_smoke.wait_for(
+                    lambda: (
+                        (_safe_read_pid(avibe_home / "runtime/vibe.pid") not in (None, initial_service_pid))
+                        and intel_smoke.local_json("/ready").get("ready") is True
+                    ),
+                    60,
+                )
+            except TimeoutError:
+                pass
+            time.sleep(post_gap_poll_seconds)
+
+        elif variant_id == "upgrade":
+            assert target_wheel is not None
+            advertised = case_root / "latest.json"
+            advertised.write_text('{"info":{"version":"9999.0.0"}}\n', encoding="utf-8")
+            upgrade_env = {
+                **service_env,
+                "AVIBE_UPDATE_METADATA_URL": advertised.as_uri(),
+                "AVIBE_UPGRADE_PACKAGE_SPEC": str(target_wheel),
+            }
+            res = subprocess.run(
+                [str(vibe_bin), "upgrade"],
+                cwd=case_root,
+                env=upgrade_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=300,
+                check=False,
+            )
+            action_exit = res.returncode
+            try:
+                intel_smoke.wait_for(
+                    lambda: (
+                        (_safe_read_pid(avibe_home / "runtime/vibe.pid") not in (None, initial_service_pid))
+                        and intel_smoke.local_json("/ready").get("ready") is True
+                    ),
+                    60,
+                )
+            except TimeoutError:
+                pass
+            launcher_after_upgrade = os.readlink(vibe_bin)
+            generations_after_upgrade = _install_generations(avibe_home)
+            time.sleep(post_gap_poll_seconds)
+            launcher_after_settle = os.readlink(vibe_bin)
+            generations_after_settle = _install_generations(avibe_home)
+
+            ver_cmd = subprocess.run(
+                [str(vibe_bin), "version"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                check=False,
+            )
+            ver_out = ver_cmd.stdout.decode("utf-8", errors="replace")
+            auto_pref = json.loads(auto_pref_path.read_text(encoding="utf-8"))
+            staging_dirs = tuple(sorted(p.name for p in app.parent.glob(".avibe-update-*")))
+            status_path = home / UPDATE_STATUS_REL
+            updater_phase: str | None = None
+            if status_path.is_file() and not status_path.is_symlink():
+                raw_status = json.loads(status_path.read_text(encoding="utf-8"))
+                if isinstance(raw_status, dict):
+                    inst = raw_status.get("install")
+                    updater_phase = inst.get("phase") if isinstance(inst, dict) else raw_status.get("phase")
+            app_info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            upgrade_checks = {
+                "method": "vibe_upgrade_pinned_local_wheel",
+                "vibe_version_ok": ver_cmd.returncode == 0 and expected_version in ver_out,
+                "launcher_switched": launcher_after_upgrade != launcher_before_desktop,
+                "updater_cli_untouched": (
+                    launcher_after_desktop_open == launcher_before_desktop
+                    and generations_after_desktop_open == generations_before_desktop
+                    and launcher_after_settle == launcher_after_upgrade
+                    and generations_after_settle == generations_after_upgrade
+                ),
+                "updater_idle": (
+                    not bool(auto_pref.get("enabled"))
+                    and not staging_dirs
+                    and updater_phase not in UPDATER_ACTIVE_PHASES
+                    and app_info.get("CFBundleShortVersionString") == desktop_version
+                ),
+                "updater_phase": updater_phase,
+            }
+
+        elif variant_id == "long_gap":
+            stop_res = subprocess.run(
+                [str(vibe_bin), "stop"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            # Wait for the original script service & UI PIDs to exit (do NOT wait on
+            # port 5123 empty because Desktop recovery may grab port 5123 during the gap).
+            try:
+                intel_smoke.wait_for(
+                    lambda: not base.pid_alive(initial_service_pid) and not base.pid_alive(initial_ui_pid),
+                    30,
+                )
+            except TimeoutError:
+                pass
+            time.sleep(long_gap_seconds)
+            start_res = subprocess.run(
+                [str(vibe_bin), "start", "--no-open-browser"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+            action_exit = stop_res.returncode if stop_res.returncode != 0 else start_res.returncode
+            time.sleep(post_gap_poll_seconds)
+        else:
+            raise ValueError(f"Unknown Case D variant: {variant_id}")
+
+        poll_summary = poller.stop()
+        poller = None
+
+        final_samples = scan_home_processes(home, avibe_home)
+        final_service_count = sum(1 for s in final_samples if s.role == "service")
+        final_ui_count = sum(1 for s in final_samples if s.role == "ui")
+        final_service_pid = _safe_read_pid(avibe_home / "runtime/vibe.pid")
+        final_ui_pid = _safe_read_pid(avibe_home / "runtime/vibe-ui.pid")
+        final_service_origin = (
+            inspect_pid_origin(final_service_pid, home, avibe_home)
+            if final_service_pid is not None
+            else {"origin": "missing", "rel_exe": "<missing>", "cwd_scope": "missing"}
+        )
+        final_ui_origin = (
+            inspect_pid_origin(final_ui_pid, home, avibe_home)
+            if final_ui_pid is not None
+            else {"origin": "missing", "rel_exe": "<missing>", "cwd_scope": "missing"}
+        )
+        final_listeners = port_listener_pids(base.PORT)
+        final_ready = intel_smoke.local_json("/ready")
+        final_health = intel_smoke.local_json("/health")
+        final_version = intel_smoke.local_json("/api/version")
+        desktop_alive = app_proc.poll() is None
+        bootstrap_text = bootstrap_log.read_text(encoding="utf-8", errors="replace") if bootstrap_log.is_file() else ""
+        variant_bootstrap_lines = format_bootstrap_lines(bootstrap_text, skip_lines=initial_log_line_count)
+
+        app_known_members.update(base.pgid_member_entries(app_pgid))
+        return evaluate_variant(
+            variant_id=variant_id,
+            expected_version=expected_version,
+            initial_service_pid=initial_service_pid,
+            action_exit_code=action_exit,
+            poll_summary=poll_summary,
+            final_service_pid=final_service_pid,
+            final_ui_pid=final_ui_pid,
+            final_service_alive=final_service_pid is not None and base.pid_alive(final_service_pid),
+            final_ui_alive=final_ui_pid is not None and base.pid_alive(final_ui_pid),
+            final_service_origin=final_service_origin,
+            final_ui_origin=final_ui_origin,
+            final_service_count=final_service_count,
+            final_ui_count=final_ui_count,
+            final_port_listeners=final_listeners,
+            final_ready=final_ready,
+            final_health=final_health,
+            final_version=final_version,
+            desktop_alive=desktop_alive,
+            bootstrap_lines_during_variant=variant_bootstrap_lines,
+            upgrade_checks=upgrade_checks,
+        )
+    finally:
+        if poller is not None:
+            poller.stop()
+        _teardown_variant(
+            home=home,
+            avibe_home=avibe_home,
+            case_root=case_root,
+            vibe_bin=vibe_bin,
+            service_env=service_env,
+            desktop_env=desktop_env,
+            manifest=manifest,
+            app_proc=app_proc,
+            app_pgid=app_pgid,
+            app_known_members=app_known_members,
+        )
+
+
+def run_case_d(
+    *,
+    evidence: base.Evidence,
+    root: Path,
+    tag: str,
+    desktop_version: str,
+    package_version: str,
+    upgrade_tag: str,
+    upgrade_package_version: str,
+    initial_wheel: Path,
+    upgrade_wheel: Path,
+    app: Path,
+    binary: Path,
+    manifest: dict[str, Any],
+    long_gap_seconds: int,
+    post_gap_poll_seconds: int,
+) -> list[dict[str, Any]]:
+    uv_cache = root / "d-uv-cache"
+    uv_python = root / "d-uv-python"
+    uv_cache.mkdir(parents=True, exist_ok=True)
+    uv_python.mkdir(parents=True, exist_ok=True)
+
+    specs = (
+        ("restart", "case_d_restart", None, package_version),
+        ("upgrade", "case_d_upgrade", upgrade_wheel, upgrade_package_version),
+        ("long_gap", "case_d_long_gap", None, package_version),
+    )
+    results: list[dict[str, Any]] = []
+    any_failed = False
+
+    for variant_id, stage_name, target_wheel, expected_version in specs:
+        started = time.monotonic()
+        evidence.data["verdicts"][stage_name] = "fail"
+        try:
+            verdict = _run_one_variant(
+                variant_id=variant_id,
+                case_root=root / f"d-{variant_id}",
+                uv_cache=uv_cache,
+                uv_python=uv_python,
+                initial_wheel=initial_wheel,
+                initial_version=package_version,
+                target_wheel=target_wheel,
+                expected_version=expected_version,
+                app=app,
+                binary=binary,
+                desktop_version=desktop_version,
+                manifest=manifest,
+                long_gap_seconds=long_gap_seconds,
+                post_gap_poll_seconds=post_gap_poll_seconds,
+            )
+            if verdict["status"] == "pass":
+                evidence.data["verdicts"][stage_name] = "pass"
+            else:
+                any_failed = True
+                if not evidence.data["failure_reason"]:
+                    evidence.data["failure_reason"] = f"case_d_{variant_id}_{verdict['failures'][0]}"
+        except Exception as exc:
+            any_failed = True
+            reason = exc.reason if isinstance(exc, base.AttachAssertionError) else type(exc).__name__
+            if not evidence.data["failure_reason"]:
+                evidence.data["failure_reason"] = f"case_d_{variant_id}_{reason}"
+            verdict = {
+                "variant": variant_id,
+                "status": "fail",
+                "failures": [reason],
+                "what_desktop_did": f"Variant {variant_id} aborted with {reason}.",
+                "poll": {"max_desktop_private_count": 0},
+                "final_service_origin": {"origin": "unknown"},
+                "final_version": None,
+            }
+        finally:
+            evidence.data["ms"][stage_name] = round((time.monotonic() - started) * 1000)
+        results.append(verdict)
+
+    evidence.data["case_d"] = {
+        "upgrade_tag": upgrade_tag,
+        "long_gap_seconds": long_gap_seconds,
+        "post_gap_poll_seconds": post_gap_poll_seconds,
+        "variants": results,
+    }
+    evidence.data["case_d_markdown"] = render_case_d_markdown(tag, upgrade_tag, results)
+    if any_failed:
+        raise base.AttachAssertionError(evidence.data["failure_reason"] or "case_d_failed")
+    return results

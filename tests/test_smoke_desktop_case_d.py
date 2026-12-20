@@ -1,0 +1,257 @@
+"""Unit checks for Case D (CLI restart, upgrade, and 90s service gap with Desktop open)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from scripts import smoke_desktop_case_d as case_d
+
+
+@pytest.mark.parametrize(
+    ("raw_mode", "upgrade_tag", "expected"),
+    [
+        ("auto", "", "first_open"),
+        ("auto", "gh-v3.2.15rc5", "case_d"),
+        ("first_open", "", "first_open"),
+        ("case_d", "gh-v3.2.15rc5", "case_d"),
+        ("all", "gh-v3.2.15rc5", "all"),
+    ],
+)
+def test_resolve_mode_valid(raw_mode: str, upgrade_tag: str, expected: str):
+    assert case_d.resolve_mode(raw_mode, upgrade_tag) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_mode", "upgrade_tag"),
+    [
+        ("case_d", ""),
+        ("all", ""),
+        ("bogus", "gh-v3.2.15rc5"),
+    ],
+)
+def test_resolve_mode_rejects_invalid_or_missing_upgrade_tag(raw_mode: str, upgrade_tag: str):
+    with pytest.raises(ValueError):
+        case_d.resolve_mode(raw_mode, upgrade_tag)
+
+
+def test_parse_bounded_int_validates_bounds():
+    assert case_d.parse_bounded_int("", default=90, minimum=15, maximum=300, name="long_gap") == 90
+    assert case_d.parse_bounded_int("90", default=90, minimum=15, maximum=300, name="long_gap") == 90
+    for bad in ("0", "14", "301", "-5", "90s"):
+        with pytest.raises(ValueError):
+            case_d.parse_bounded_int(bad, default=90, minimum=15, maximum=300, name="long_gap")
+
+
+def test_parse_home_processes_distinguishes_script_generation_and_desktop_private_tree(tmp_path: Path):
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    private_root = home / case_d.PRIVATE_RUNTIME_REL
+    gen_root = avibe_home / "runtime/install-generations"
+    private_root.mkdir(parents=True)
+    gen_root.mkdir(parents=True)
+
+    ps_out = "\n".join(
+        [
+            f" 1001 1 {gen_root}/g1/uv/tools/avibe-os/bin/python {gen_root}/g1/uv/tools/avibe-os/lib/python3.15/site-packages/service_main.py",
+            f" 1002 1 {gen_root}/g1/uv/tools/avibe-os/bin/python -c from vibe.ui_server import run_ui_server; run_ui_server()",
+            f" 2001 1 {private_root}/3.2.15rc4/abcd1234/bin/python -I -B -m vibe start --desktop-receipt",
+            f" 2002 1 {private_root}/3.2.15rc4/abcd1234/bin/python {private_root}/3.2.15rc4/abcd1234/lib/service_main.py",
+            " 9999 1 /usr/bin/python3 /unrelated/script.py",
+        ]
+    )
+    samples = case_d.parse_home_processes(ps_out, home, avibe_home)
+    assert [(s.pid, s.origin, s.role, s.args_summary) for s in samples] == [
+        (1001, "script_install_generation", "service", "service_main"),
+        (1002, "script_install_generation", "ui", "vibe.ui_server"),
+        (2001, "desktop_private_tree", "cli_helper", "start --desktop-receipt"),
+        (2002, "desktop_private_tree", "service", "service_main"),
+    ]
+    assert samples[2].rel_exe == "trees.noindex/3.2.15rc4/abcd1234/bin/python"
+    assert samples[0].rel_exe == "install-generations/g1/uv/tools/avibe-os/bin/python"
+
+
+def test_classify_pid_paths_and_lsof_parsers(tmp_path: Path):
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    (home / case_d.PRIVATE_RUNTIME_REL).mkdir(parents=True)
+    (avibe_home / "runtime/install-generations").mkdir(parents=True)
+
+    assert case_d.parse_lsof_listener_pids("p1234\nf10\np1234\np5678\n") == (1234, 5678)
+    cwd, txts = case_d.parse_lsof_cwd_and_txt(
+        f"p1001\nfcwd\nn{avibe_home}\nftxt\nn{avibe_home}/runtime/install-generations/g1/bin/python\n"
+    )
+    assert cwd == str(avibe_home)
+    assert txts == (f"{avibe_home}/runtime/install-generations/g1/bin/python",)
+
+    script_info = case_d.classify_pid_paths(
+        f"{avibe_home}/runtime/install-generations/g1/bin/python service_main.py",
+        cwd,
+        txts,
+        home,
+        avibe_home,
+    )
+    assert script_info["origin"] == "script_install_generation"
+    assert script_info["cwd_scope"] == "avibe_home"
+
+    private_info = case_d.classify_pid_paths(
+        f"{home / case_d.PRIVATE_RUNTIME_REL}/3.2.15rc4/slot1/bin/python service_main.py",
+        str(home / case_d.PRIVATE_RUNTIME_REL),
+        (),
+        home,
+        avibe_home,
+    )
+    assert private_info["origin"] == "desktop_private_tree"
+    assert private_info["cwd_scope"] == "desktop_private_tree"
+
+
+def test_poller_captures_desktop_private_runtime_appearance_and_ready_hijack(tmp_path: Path):
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    ticks = iter(
+        [
+            (
+                [case_d.ProcessSample(1001, 1, "script_install_generation", "service", "install-generations/g1/bin/python", "service_main")],
+                {"product": "avibe", "ready": True},
+                True,
+            ),
+            (
+                [],
+                {},
+                True,
+            ),
+            (
+                [
+                    case_d.ProcessSample(2001, 1, "desktop_private_tree", "service", "trees.noindex/3.2.15rc4/slot/bin/python", "service_main"),
+                    case_d.ProcessSample(2002, 1, "desktop_private_tree", "ui", "trees.noindex/3.2.15rc4/slot/bin/python", "vibe.ui_server"),
+                ],
+                {"product": "avibe", "ready": True, "desktop_runtime_id": "a" * 64},
+                True,
+            ),
+        ]
+    )
+    current = [None]
+
+    def next_tick():
+        return current[0]
+
+    poller = case_d.ProcessPollRecorder(
+        home,
+        avibe_home,
+        scanner=lambda: next_tick()[0],
+        ready_probe=lambda: next_tick()[1],
+        app_alive_probe=lambda: next_tick()[2],
+    )
+    for idx, step in enumerate(ticks):
+        current[0] = step
+        poller.poll_once(float(idx * 3))
+
+    snap = poller.snapshot()
+    assert snap["ticks"] == 3
+    assert snap["desktop_private_ever_appeared"] is True
+    assert snap["max_desktop_private_count"] == 2
+    assert snap["first_desktop_private_sec"] == 6.0
+    assert snap["ready_down_ticks"] == 1
+    assert snap["ready_ever_had_desktop_runtime_id"] is True
+    assert snap["first_desktop_runtime_id_sec"] == 6.0
+    assert [p["role"] for p in snap["desktop_private_processes_seen"]] == ["service", "ui"]
+
+
+def _clean_variant_kwargs() -> dict:
+    return dict(
+        variant_id="restart",
+        expected_version="3.2.15rc4",
+        initial_service_pid=1001,
+        action_exit_code=0,
+        poll_summary={
+            "ticks": 70,
+            "desktop_private_ever_appeared": False,
+            "desktop_private_ticks": 0,
+            "max_desktop_private_count": 0,
+            "first_desktop_private_sec": None,
+            "desktop_private_processes_seen": [],
+            "max_total_services_seen": 1,
+            "max_total_uis_seen": 1,
+            "ready_down_ticks": 4,
+            "ready_ever_had_desktop_runtime_id": False,
+            "first_desktop_runtime_id_sec": None,
+            "app_died_during_poll": False,
+        },
+        final_service_pid=1101,
+        final_ui_pid=1102,
+        final_service_alive=True,
+        final_ui_alive=True,
+        final_service_origin={"origin": "script_install_generation", "rel_exe": "install-generations/g1/bin/python", "cwd_scope": "avibe_home"},
+        final_ui_origin={"origin": "script_install_generation", "rel_exe": "install-generations/g1/bin/python", "cwd_scope": "avibe_home"},
+        final_service_count=1,
+        final_ui_count=1,
+        final_port_listeners=(1102,),
+        final_ready={"schema_version": 1, "product": "avibe", "ready": True},
+        final_health={"status": "ok"},
+        final_version={"current": "3.2.15rc4", "managed_by": None},
+        desktop_alive=True,
+        bootstrap_lines_during_variant=[],
+        upgrade_checks=None,
+    )
+
+
+def test_evaluate_variant_passes_clean_restart_and_fails_on_product_regressions():
+    ok = case_d.evaluate_variant(**_clean_variant_kwargs())
+    assert ok["status"] == "pass"
+    assert ok["failures"] == []
+
+    # Product finding: Desktop spawned its private runtime during the gap!
+    hijacked_kwargs = _clean_variant_kwargs()
+    hijacked_kwargs["poll_summary"] = {
+        **hijacked_kwargs["poll_summary"],
+        "desktop_private_ever_appeared": True,
+        "max_desktop_private_count": 2,
+        "first_desktop_private_sec": 7.0,
+        "desktop_private_processes_seen": [
+            {
+                "role": "service",
+                "rel_exe": "trees.noindex/3.2.15rc4/slot/bin/python",
+                "args_summary": "service_main",
+                "first_seen_sec": 7.0,
+                "pid_count": 1,
+            }
+        ],
+        "ready_ever_had_desktop_runtime_id": True,
+    }
+    hijacked_kwargs["final_service_origin"] = {"origin": "desktop_private_tree", "rel_exe": "trees.noindex/3.2.15rc4/slot/bin/python", "cwd_scope": "avibe_home"}
+    hijacked_kwargs["final_ready"] = {"product": "avibe", "ready": True, "desktop_runtime_id": "a" * 64}
+    hijacked_kwargs["final_version"] = {"current": "3.2.15rc4", "managed_by": "desktop"}
+
+    failed = case_d.evaluate_variant(**hijacked_kwargs)
+    assert failed["status"] == "fail"
+    assert "desktop_private_runtime_appeared" in failed["failures"]
+    assert "ready_had_desktop_runtime_id" in failed["failures"]
+    assert "service_origin_desktop_private_tree" in failed["failures"]
+    assert "final_managed_by_desktop" in failed["failures"]
+    assert "trees.noindex/3.2.15rc4/slot/bin/python" in failed["what_desktop_did"]
+
+    # Negative: two listeners on port 5123 -> fail.
+    dup = _clean_variant_kwargs()
+    dup["final_port_listeners"] = (1102, 2202)
+    dup_res = case_d.evaluate_variant(**dup)
+    assert dup_res["status"] == "fail"
+    assert "port_listener_count_2" in dup_res["failures"]
+
+    # Negative: Desktop updater touched CLI during upgrade variant -> fail.
+    upg = _clean_variant_kwargs()
+    upg["variant_id"] = "upgrade"
+    upg["expected_version"] = "3.2.15rc5"
+    upg["final_version"] = {"current": "3.2.15rc5", "managed_by": None}
+    upg["upgrade_checks"] = {
+        "vibe_version_ok": True,
+        "launcher_switched": True,
+        "updater_cli_untouched": False,
+        "updater_idle": True,
+    }
+    upg_res = case_d.evaluate_variant(**upg)
+    assert upg_res["status"] == "fail"
+    assert "desktop_updater_touched_cli" in upg_res["failures"]
+
+    md = case_d.render_case_d_markdown("gh-v3.2.15rc4", "gh-v3.2.15rc5", [ok, failed])
+    assert "| restart | PASS | 0 | script_install_generation | 3.2.15rc4 |" in md
+    assert "| restart | FAIL | 2 | desktop_private_tree | 3.2.15rc4 |" in md
