@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 
@@ -326,10 +327,12 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
         raise ValueError("unverified registered connector")
     entry = runtime._service_entry_arg_from_argv(argv)
     modules = {module for arg, module in zip(argv, argv[1:]) if arg == "-m"}
+    script = ntpath.basename(entry).casefold() if entry else None
     runtime_entry = (
         runtime._is_ui_server_argv(argv)
-        or (entry and ntpath.basename(entry).casefold() in {"service_main.py", "main.py"})
-        or modules.intersection({"main", "vibe.service_main", "vibe.ui_server"})
+        or script == "service_main.py"
+        or modules.intersection({"vibe.service_main", "vibe.ui_server"})
+        or (registered and (script == "main.py" or "main" in modules))
     )
     if registered and not runtime_entry:
         raise ValueError("unverified registered service or UI")
@@ -339,7 +342,9 @@ def _inspect_process(process: psutil.Process, *, registered: bool, connector: bo
     return cwd or "", exe or "", argv, files or []
 
 
-def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
+def _live_generations(
+    root: Path, candidates: set[Path], cancel_event: threading.Event | None = None,
+) -> set[Path]:
     """Snapshot references, not names or ancestry: detached helpers outlive parents.
 
     Match logical as well as physical installation paths. Never resolve arbitrary
@@ -360,7 +365,9 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
             by_path.setdefault(_path_key(str(base / generation.name)), set()).add(generation)
     # Match a whole component (generation names may contain spaces), including
     # paths embedded in --option=, quoted commands and -c arguments.
-    pattern = re.compile(r"(?:" + "|".join(map(re.escape, by_path)) + r''')(?=$|[/\s"'=:;,)])''')
+    # A delimiter can itself be part of another generation's name.
+    keys = sorted(by_path, key=len, reverse=True)
+    pattern = re.compile(r"(?:" + "|".join(map(re.escape, keys)) + r''')(?=\Z|[/\s"'=:;,)])''')
     kept: set[Path] = set()
 
     def inspect(value: str) -> None:
@@ -384,6 +391,8 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
             witnesses.update(parent.pid for parent in psutil.Process().parents())
     anchors = official | connectors
     for pid in (*anchors, *(pids - anchors)):
+        if cancel_event is not None and cancel_event.is_set():
+            return candidates  # Never authorize deletion from a partial scan.
         if time.monotonic() >= deadline:
             raise TimeoutError("process scan budget exhausted")
         try:
@@ -499,11 +508,15 @@ def _settled_generations(root: Path, selected: Path | None) -> list[Path]:
     return generations
 
 
-def collect_install_generations(launcher: str | Path | None = None) -> list[Path]:
+def collect_install_generations(
+    launcher: str | Path | None = None, *, cancel_event: threading.Event | None = None,
+) -> list[Path]:
     """Best-effort retirement at activation, successful startup and idle sweeps."""
     from vibe import upgrade
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         root = upgrade.atomic_uv_install_root().expanduser().resolve()
         if not root.is_dir():
             return []
@@ -554,7 +567,7 @@ def collect_install_generations(launcher: str | Path | None = None) -> list[Path
             if not candidates:
                 return []
             try:
-                kept.update(_live_generations(root, candidates))
+                kept.update(_live_generations(root, candidates, cancel_event))
             except Exception as exc:
                 logger.warning("Install generation collection deferred: process scan (%s)", type(exc).__name__)
                 return []
@@ -563,7 +576,12 @@ def collect_install_generations(launcher: str | Path | None = None) -> list[Path
             if not idle or set(_settled_generations(root, selected_generation)) != set(generations):
                 return []
             removed = []
-            for generation in sorted(idle)[:_MAX_RETIREMENTS]:
+            # Finish any deletion already in progress, but don't start another
+            # on shutdown. Background passes hold the install lock for less work.
+            limit = 2 if cancel_event is not None else _MAX_RETIREMENTS
+            for generation in sorted(idle)[:limit]:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 try:
                     _retire_installation(generation, managed[generation][0])
                     removed.append(generation)

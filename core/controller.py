@@ -2553,6 +2553,8 @@ class Controller:
         if getattr(self, "_shutdown_requested", False):
             return
         self._shutdown_requested = True
+        if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
+            cancel.set()
         self._service_lock_safe_to_release = False
         loop = getattr(self, "_loop", None)
         if loop is None or loop.is_closed() or not loop.is_running():
@@ -3210,6 +3212,7 @@ class Controller:
         on them, so a saved change applies within one interval without a
         backend restart.
         """
+        self._install_sweep_cancel = cancel = threading.Event()
         try:
             # Recover committed conversions before the first idle interval.
             await self._maybe_cleanup_vault_wal()
@@ -3312,15 +3315,20 @@ class Controller:
                     try:
                         from vibe.install_generations import collect_install_generations
 
-                        await asyncio.to_thread(collect_install_generations)
+                        await asyncio.to_thread(collect_install_generations, cancel_event=cancel)
                     except Exception:
                         logger.warning("Install generation sweep deferred", exc_info=True)
         except asyncio.CancelledError:
             logger.info("Idle cleanup loop stopped.")
             raise
+        finally:
+            # Cancelling the asyncio task alone doesn't stop a running thread.
+            cancel.set()
 
     def cleanup_sync(self):
         """Best-effort synchronous cleanup without cross-loop awaits"""
+        if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
+            cancel.set()
         if (cancel := getattr(self, "_bot_session_cancel", None)) is not None:
             cancel.set()  # Never join optional Bot maintenance, even when its reader is stalled.
         self._cleanup_owns_loop = True

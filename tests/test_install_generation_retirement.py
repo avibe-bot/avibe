@@ -453,6 +453,119 @@ def test_stale_registered_runtime_pid_is_not_an_unrelated_process(installation, 
     assert collect(launcher) == [idle.parent.parent]
 
 
+@pytest.mark.parametrize("argv", [["main.py"], ["-m", "main"]])
+def test_unregistered_main_is_not_an_avibe_anchor(installation, monkeypatch, argv):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    proc = Mock(wraps=psutil.Process())
+    proc.cmdline.return_value = ["python", *argv]
+    proc.cwd.side_effect = proc.exe.side_effect = proc.open_files.side_effect = psutil.AccessDenied()
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    assert collect(launcher) == [idle.parent.parent]
+    candidate(root, "retry")
+    path = paths.get_runtime_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(os.getpid()))
+    assert collect(launcher) == []
+
+
+def test_overlapping_generation_names_keep_the_longest_match(installation, monkeypatch):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    short = candidate(root, "gen")
+    long = candidate(root, "gen old")
+    proc = Mock(wraps=psutil.Process())
+    proc.cwd.return_value = str(long.parent)
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    # Force shorter-first iteration rather than depend on randomized set order.
+    ordered = dict.fromkeys([short.parent.parent, long.parent.parent]).keys()
+    assert retention._live_generations(root, ordered) == {long.parent.parent}
+    assert collect(launcher) == [short.parent.parent]
+    assert long.exists()
+
+
+@pytest.mark.parametrize("case", ["relative", "custom", "legacy", "darwin"])
+def test_path_variants_protect_a_live_reference(installation, monkeypatch, tmp_path, case):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    live = candidate(root, "Café")
+    proc = Mock(wraps=psutil.Process())
+    proc.cwd.return_value = str(root.parent)
+    if case == "relative":
+        arg = str(Path("other") / ".." / live.relative_to(root.parent))
+    elif case == "darwin":
+        monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="darwin", argv=[]))
+        arg = str(live).upper().replace("É", "E\u0301")
+    else:
+        alias = tmp_path / (".vibe_remote" if case == "legacy" else "custom-home")
+        alias.symlink_to(root.parent.parent, target_is_directory=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        if case == "custom":
+            monkeypatch.setenv("AVIBE_HOME", str(alias))
+        arg = str(alias / live.relative_to(root.parent.parent))
+    proc.cmdline.return_value = [sys.executable, arg]
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    assert collect(launcher) == [idle.parent.parent]
+    assert live.exists()
+
+
+@pytest.mark.parametrize("case", ["incomplete", "changed", "process", "status"])
+def test_scan_safeguards_defer_before_any_deletion(installation, monkeypatch, case):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    pid = os.getpid()
+    path = paths.get_runtime_remote_access_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    proc = Mock(wraps=psutil.Process(), pid=pid)
+    proc.is_running.return_value = True
+    proc.cmdline.return_value = ["cloudflared", "tunnel", "run"]
+    lookup = Mock(return_value=proc)
+    monkeypatch.setattr(psutil, "Process", lookup)
+    if case == "incomplete":
+        monkeypatch.setattr(psutil, "pids", lambda: [])
+    elif case == "changed":
+        def files():
+            path.write_text(str(pid))
+            return []
+        proc.open_files.side_effect = files
+    else:
+        path.write_text(str(pid))
+        (lookup if case == "process" else proc.status).side_effect = psutil.AccessDenied(pid)
+    assert collect(launcher) == [] and idle.exists()
+
+
+@pytest.mark.parametrize("phase", ["scan", "retire"])
+def test_cancel_install_collection_stops_before_next_unit(installation, monkeypatch, phase):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    first, second = candidate(root, "first"), candidate(root, "second")
+    cancel = threading.Event()
+    if phase == "scan":
+        def enumerate_pids():
+            cancel.set()
+            return [os.getpid()]
+        monkeypatch.setattr(psutil, "pids", enumerate_pids)
+        lookup = Mock(wraps=psutil.Process)
+        monkeypatch.setattr(psutil, "Process", lookup)
+    else:
+        retire = retention._retire_installation
+
+        def retire_first(*args):
+            retire(*args)
+            cancel.set()
+        monkeypatch.setattr(retention, "_retire_installation", retire_first)
+    removed = retention.collect_install_generations(launcher, cancel_event=cancel)
+    if phase == "scan":
+        lookup.assert_not_called()
+        assert not removed and first.exists()
+    else:
+        assert removed == [first.parent.parent]
+    assert second.exists()
+
+
 def test_windows_process_paths_ignore_case_and_separator(installation, monkeypatch):
     root, launcher = installation
     activate(root, launcher, "selected")
@@ -466,15 +579,10 @@ def test_windows_process_paths_ignore_case_and_separator(installation, monkeypat
     assert old.exists()
 
 
-def test_controller_retries_after_live_selected_marker_off_loop(installation, monkeypatch):
+@pytest.fixture
+def idle_controller():
     from core import controller
 
-    root, launcher = installation
-    selected = activate(root, launcher, "selected")
-    old = candidate(root, "idle")
-    retention.mark_install_generation(selected, os.getpid())
-    monkeypatch.setattr(retention, "_installer_is_live", INSTALLER_IS_LIVE)
-    monkeypatch.setattr(upgrade, "get_running_vibe_path", lambda: str(launcher))
     owner = object.__new__(controller.Controller)
     owner.agent_service = SimpleNamespace(agents={}, retry_pending=AsyncMock())
     owner.session_handler = SimpleNamespace(evict_idle_sessions=AsyncMock())
@@ -484,14 +592,59 @@ def test_controller_retries_after_live_selected_marker_off_loop(installation, mo
     owner._maybe_cleanup_vault_wal = AsyncMock()
     owner._maybe_checkpoint_sqlite_wal = AsyncMock()
     owner._maybe_prune_agent_core_disk = AsyncMock()
-    clock = iter([60, 120, 21660])
+    return owner
+
+
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_cancel_install_worker_on_shutdown_or_task_cancellation(idle_controller, monkeypatch, shutdown):
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        signals = []
+        observed = []
+
+        def sweep(*, cancel_event=None):
+            signals.append(cancel_event)
+            loop.call_soon_threadsafe(entered.set)
+            observed.append(cancel_event is not None and cancel_event.wait(3))
+
+        async def first_tick(_seconds):
+            if signals:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(retention, "collect_install_generations", sweep)
+        monkeypatch.setattr(asyncio, "sleep", first_tick)
+        task = asyncio.create_task(idle_controller.periodic_cleanup())
+        await asyncio.wait_for(entered.wait(), 3)
+        if shutdown:
+            idle_controller.request_shutdown()
+            assert signals[0] is not None and signals[0].is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return observed
+
+    assert asyncio.run(exercise()) == [True]
+
+
+def test_controller_retries_after_live_selected_marker_off_loop(installation, monkeypatch, idle_controller):
+    from core import controller
+
+    root, launcher = installation
+    selected = activate(root, launcher, "selected")
+    old = candidate(root, "idle")
+    retention.mark_install_generation(selected, os.getpid())
+    monkeypatch.setattr(retention, "_installer_is_live", INSTALLER_IS_LIVE)
+    monkeypatch.setattr(upgrade, "get_running_vibe_path", lambda: str(launcher))
+    owner = idle_controller
+    clock = iter([60, 120, 21660, 43260])
     now = 0
     calls = []
     original = retention.collect_install_generations
 
-    def sweep():
+    def sweep(**kwargs):
         calls.append((now, threading.get_ident()))
-        return original()
+        return original(**kwargs)
 
     async def sleep(seconds):
         nonlocal now
@@ -500,6 +653,8 @@ def test_controller_retries_after_live_selected_marker_off_loop(installation, mo
             assert old.exists()
             retention.finish_install_generation(selected)
         now = next(clock, None)
+        if now == 43260:
+            owner.request_shutdown()
         if now is None:
             raise asyncio.CancelledError
 

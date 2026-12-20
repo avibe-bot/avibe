@@ -72,8 +72,12 @@ The activating process and its Windows launchers' consumed, matching
 `--source-generation` snapshot is metadata, not a dependency. A different
 process with those arguments still pins the generation. Never log arguments,
 persist the snapshot or signal processes.
-Recheck handoffs before retiring at most 16 installations. The controller retries
-off-loop after the first idle interval (60 seconds), then every six hours.
+Recheck handoffs before retiring at most 16 installations on activation or
+startup, two per controller pass. The controller retries off-loop after the first
+idle interval (60 seconds), then every six hours. Shutdown and task cancellation
+signal the worker to stop between PIDs and before each deletion. A system call
+or a deletion already underway can finish. Generic main scripts are runtime
+anchors only with a matching registration.
 
 Full restart success and successful normal CLI startup retry retirement after
 readiness has been established. Failure to start does not run final collection.
