@@ -114,6 +114,40 @@ def test_background_index_upgrade_and_round_trip(tmp_path: Path, legacy: bool) -
             assert definitions == [("d", "s"), ("old", "s")]
 
 
+def test_only_fresh_bootstrap_reclaims_retired_index_pages(tmp_path: Path, monkeypatch) -> None:
+    existing = tmp_path / "existing.sqlite"
+    migrations.run_migrations(existing, revision=_PARENT)
+    with closing(sqlite3.connect(existing)) as db, db:
+        db.execute(_INSERT_RUN, ("r", "d", "s", "running", "a", "1", "1"))
+
+    # The API checks the fresh result, but cannot detect vacuum work added to
+    # existing upgrades. Observe real SQLite statements on both paths.
+    vacuums = []
+    connect = sqlite3.connect
+
+    def traced_connect(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: vacuums.append(sql) if "incremental_vacuum" in sql.lower() else None)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connect)
+    monkeypatch.setattr(sqlite3.dbapi2, "connect", traced_connect)
+    fresh = tmp_path / "fresh.sqlite"
+    migrations.run_migrations(fresh, revision=_REVISION)
+    with closing(sqlite3.connect(fresh)) as db:
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert db.execute("PRAGMA freelist_count").fetchone() == (0,)
+    assert vacuums
+
+    vacuums.clear()
+    migrations.run_migrations(existing, revision=_REVISION)
+    with closing(sqlite3.connect(existing)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (_REVISION,)
+        assert db.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] > 0
+    assert not vacuums
+
+
 def test_model_created_background_indexes_match_upgrade(tmp_path: Path) -> None:
     path = tmp_path / "models.sqlite"
     engine = create_engine(f"sqlite:///{path}")

@@ -713,7 +713,7 @@ def _run_migrations_locked(
     binding = _migration_binding(target_db, cfg)
     if binding is not None:
         cfg.attributes['empty_move_binding'] = binding
-    _configure_fresh_empty_database(target_db, binding=binding)
+    fresh_empty = _configure_fresh_empty_database(target_db, binding=binding)
     try:
         from vibe.runtime import publish_database_step
 
@@ -759,6 +759,18 @@ def _run_migrations_locked(
     if decision.move_after_parent:
         final = _run_migrations_locked(target_db, revision=revision, cfg=cfg,
                                        prune_backups_after_upgrade=prune_backups_after_upgrade)
+    if fresh_empty:
+        # Only the frame that initialized an empty file owns bootstrap cleanup.
+        # Wait for the full chain: 0126 frees index roots created by earlier
+        # revisions. Existing homes keep their freelist for ordinary reuse.
+        with closing(_open_existing_for_write(target_db, binding)) as conn:
+            conn.isolation_level = None
+            if (
+                conn.execute("PRAGMA auto_vacuum").fetchone() == (2,)
+                and conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+            ):
+                # SQLite yields between pages; step the statement to completion.
+                conn.execute("PRAGMA incremental_vacuum").fetchall()
     if decision.backup_omitted and binding is not None:
         from storage.device_migration_target import device_boundary
         from vibe.runtime import service_preparation_owns
@@ -883,8 +895,8 @@ def _open_existing_for_write(
 
 def _configure_fresh_empty_database(
     target_db: Path, *, binding: RegistryBinding | None
-) -> None:
-    """Default brand-new empty SQLite databases to ``auto_vacuum = INCREMENTAL``.
+) -> bool:
+    """Return whether we initialized an empty database for incremental vacuum.
 
     SQLite only accepts ``PRAGMA auto_vacuum = INCREMENTAL`` without a full
     ``VACUUM`` before page 1 is written (``page_count == 0``), and persists the
@@ -896,12 +908,14 @@ def _configure_fresh_empty_database(
     except FileNotFoundError:
         size = 0
     if size != 0:
-        return
+        return False
     with closing(_open_existing_for_write(target_db, binding, allow_create=True)) as conn:
         page_count_row = conn.execute("PRAGMA page_count").fetchone()
-        if page_count_row is not None and int(page_count_row[0] or 0) == 0:
-            conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
-            conn.execute("PRAGMA journal_mode = WAL")
+        if page_count_row != (0,):
+            return False
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+        conn.execute("PRAGMA journal_mode = WAL")
+        return True
 
 
 def preflight_database(
