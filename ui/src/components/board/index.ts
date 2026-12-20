@@ -25,6 +25,10 @@ export {
   type SessionCardProps,
   type StripProps,
 } from './Board';
+export {
+  BoardPhaseTravel,
+  type BoardPhaseTravelProps,
+} from './BoardPhaseTravel';
 export { Glance, HandleWords, type GlanceProps } from './Glance';
 export {
   formatAskTail,

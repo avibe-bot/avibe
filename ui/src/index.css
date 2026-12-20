@@ -303,6 +303,45 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   }
 }
 
+/* Flying card backing during live column-change travel (C3):
+   the moved Session card paints above shifting neighbours on an opaque `live-raised` face
+   at the card's own radius, then fades that backing out on `--motion-duration-base` after
+   landing so zero trace stays at rest and no shadow is added. */
+@keyframes live-fly-backing-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+[data-live-card][data-live-flying] {
+  position: relative;
+  z-index: 5;
+  isolation: isolate;
+}
+
+[data-live-card][data-live-flying]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--color-live-raised);
+  pointer-events: none;
+}
+
+[data-live-card][data-live-flying='settling']::after {
+  animation: live-fly-backing-out var(--motion-duration-base) var(--motion-ease-exit) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-live-card][data-live-flying]::after {
+    display: none;
+  }
+}
+
 /* 现场 pull-open morph (docs/plans/2026-12-20-live-board.md §6, §7):
    active only while `data-state="morph"`; at rest (`closed` / `open`) zero rules apply and
    the phone's horizontal scroll-snap stays completely untouched. */
@@ -434,6 +473,9 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --motion-spring-smooth-duration: 440ms;
   --motion-spring-sheet: cubic-bezier(0.32, 0.72, 0, 1);
   --motion-spring-sheet-duration: 440ms;
+  /* 现场 live column-change travel (plan §3.1, §8): spring 190 / 26, mass 0.95. */
+  --motion-spring-live-move: cubic-bezier(0.32, 0.72, 0, 1);
+  --motion-spring-live-move-duration: 500ms;
 
   /* A page pushed over another on a phone, and popped off it: a native
      navigation's pace, one decelerating curve with no settle; the pop is a
@@ -477,6 +519,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --motion-spring-snappy: linear(0, 0.016 2.5%, 0.079 6%, 0.178 10%, 0.439 19.5%, 0.558 24.5%, 0.61 27%, 0.692 31.5%, 0.738 34.5%, 0.828 42%, 0.872 47%, 0.905 52%, 0.93 57%, 0.954 64%, 0.98 77%, 0.995 99.5%, 1);
     --motion-spring-smooth: linear(0, 0.017 2.5%, 0.08 6%, 0.181 10%, 0.444 19.5%, 0.552 24%, 0.615 27%, 0.688 31%, 0.743 34.5%, 0.833 42%, 0.876 47%, 0.908 52%, 0.952 62.5%, 0.981 77%, 1);
     --motion-spring-sheet: linear(0, 0.004 1.5%, 0.02 3.5%, 0.046 5.5%, 0.089 8%, 0.183 12.5%, 0.46 24.5%, 0.609 32%, 0.727 39.5%, 0.816 47%, 0.861 52%, 0.896 57%, 0.947 67.5%, 0.978 80%, 1);
+    --motion-spring-live-move: linear(0, 0.005 1.5%, 0.026 3.5%, 0.059 5.5%, 0.112 8%, 0.225 12.5%, 0.37 18%, 0.527 24.5%, 0.674 32%, 0.788 40%, 0.867 48%, 0.923 57%, 0.96 67%, 0.981 78%, 0.992 90%, 1);
   }
 }
 

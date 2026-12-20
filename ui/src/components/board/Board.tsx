@@ -13,6 +13,8 @@ import { BotFace } from '@/components/workbench/bots/BotFace';
 import type { TranslationKey } from '@/i18n/types';
 import {
   BOARD_PHASES,
+  boardPhaseSignature,
+  buildBoardPhaseMap,
   foldBoardColumn,
   isQuietPhase,
   useArrivalCue,
@@ -23,6 +25,7 @@ import {
 import { useMotionPreference } from '@/lib/motion';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
+import { BoardPhaseTravel } from './BoardPhaseTravel';
 import { HandleWords } from './Glance';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
@@ -202,6 +205,7 @@ export function SessionCard({
     'data-live-session': session.id,
     'data-live-card': session.id,
     'data-live-m': `card:${session.id}`,
+    'data-live-travel-id': `card:${session.id}`,
     'data-phase': session.hold ? 'blocked' : session.phase,
     onClick: handleClick,
     className: cardClassName,
@@ -430,6 +434,8 @@ export function Board({
   const { reduced } = useMotionPreference();
   useArrivalCue(boardRef, lanes, { active, still, reduced });
   const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
+  const travelSignature = React.useMemo(() => boardPhaseSignature(lanes), [lanes]);
+  const travelPhases = React.useMemo(() => buildBoardPhaseMap(lanes), [lanes]);
 
   const toggleUnfold = React.useCallback((key: string) => {
     setUnfolded((prev) => {
@@ -441,7 +447,14 @@ export function Board({
   }, []);
 
   return (
-    <div ref={boardRef} data-live-board="desktop" className={clsx('flex flex-col gap-3', className)}>
+    <BoardPhaseTravel
+      signature={travelSignature}
+      phases={travelPhases}
+      active={active}
+      still={still}
+      className={className}
+    >
+      <div ref={boardRef} data-live-board="desktop" className="flex flex-col gap-3">
       <div
         data-live-head=""
         data-live-plate="head"
@@ -514,6 +527,7 @@ export function Board({
                           data-board-more={foldKey}
                           data-live-more={foldKey}
                           data-live-m={`more:${lane.key}:${phase}`}
+                          data-live-travel-id={`more:${lane.key}:${phase}`}
                           onClick={() => toggleUnfold(foldKey)}
                           className="press press-surface self-start rounded-md px-3.25 pt-px text-left text-scope-meta text-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
@@ -528,7 +542,8 @@ export function Board({
           </section>
         );
       })}
-    </div>
+      </div>
+    </BoardPhaseTravel>
   );
 }
 
@@ -678,6 +693,7 @@ export function Strip({
                       <i
                         key={session.id}
                         data-live-m={`dot:${session.id}`}
+                        data-live-travel-id={`dot:${session.id}`}
                         className="inline-flex shrink-0 not-italic"
                       >
                         <PhaseDot
@@ -701,6 +717,7 @@ export function Strip({
                     <i
                       key={session.id}
                       data-live-m={`dot:${session.id}`}
+                      data-live-travel-id={`dot:${session.id}`}
                       className="inline-flex shrink-0 not-italic"
                     >
                       <PhaseDot
@@ -780,6 +797,8 @@ export function BoardPhone({
   const scrollerRef = React.useRef<HTMLDivElement>(null);
   const { reduced } = useMotionPreference();
   useArrivalCue(phoneBoardRef, lanes, { active: open, still, reduced });
+  const travelSignature = React.useMemo(() => boardPhaseSignature(lanes), [lanes]);
+  const travelPhases = React.useMemo(() => buildBoardPhaseMap(lanes), [lanes]);
   const [prevOpen, setPrevOpen] = React.useState(open);
   const [activePhase, setActivePhase] = React.useState<BoardPhase | null>(() =>
     open ? (pickedOverride ?? firstNonEmptyPhase) : null,
@@ -894,7 +913,10 @@ export function BoardPhone({
                   data-live-asks-only={askOnly ? 'true' : undefined}
                   className="flex flex-col gap-2"
                 >
-                  <div className="px-0.5 pb-0.5">
+                  <div
+                    data-live-travel-id={`grouphead:${phase}:${lane.key}`}
+                    className="px-0.5 pb-0.5"
+                  >
                     <LaneHead
                       lane={lane}
                       compact
@@ -935,45 +957,61 @@ export function BoardPhone({
 
   if (embedded) {
     return (
-      <div ref={phoneBoardRef} data-live-board="phone" className={clsx('relative flex flex-col', className)}>
-        <Strip
-          lanes={lanes}
-          counts={counts}
-          picked={picked}
-          showCounts={showCounts}
-          still={still}
-          onPick={handlePick}
-          className="sticky top-2 mx-2.5"
-        />
-        {columnsStrip}
-        {asksSheets}
-      </div>
+      <BoardPhaseTravel
+        signature={travelSignature}
+        phases={travelPhases}
+        active={open}
+        still={still}
+        className={clsx('relative flex flex-col', className)}
+      >
+        <div ref={phoneBoardRef} data-live-board="phone" className="relative flex flex-col">
+          <Strip
+            lanes={lanes}
+            counts={counts}
+            picked={picked}
+            showCounts={showCounts}
+            still={still}
+            onPick={handlePick}
+            className="sticky top-2 mx-2.5"
+          />
+          {columnsStrip}
+          {asksSheets}
+        </div>
+      </BoardPhaseTravel>
     );
   }
 
   return (
-    <div ref={phoneBoardRef} data-live-board="phone" className={clsx('relative flex h-full flex-col', className)}>
-      <div
-        ref={verticalRef}
-        className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pt-[env(safe-area-inset-top)]"
-      >
-        <PageTitle bots={botCount} sessions={totalSessions} phone />
-        <Strip
-          lanes={lanes}
-          counts={counts}
-          picked={picked}
-          showCounts={showCounts}
-          still={still}
-          onPick={handlePick}
-          className="sticky top-2 mx-2.5"
+    <BoardPhaseTravel
+      signature={travelSignature}
+      phases={travelPhases}
+      active={open}
+      still={still}
+      className={clsx('relative flex h-full flex-col', className)}
+    >
+      <div ref={phoneBoardRef} data-live-board="phone" className="relative flex h-full flex-col">
+        <div
+          ref={verticalRef}
+          className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pt-[env(safe-area-inset-top)]"
+        >
+          <PageTitle bots={botCount} sessions={totalSessions} phone />
+          <Strip
+            lanes={lanes}
+            counts={counts}
+            picked={picked}
+            showCounts={showCounts}
+            still={still}
+            onPick={handlePick}
+            className="sticky top-2 mx-2.5"
+          />
+          {columnsStrip}
+        </div>
+        <HandlePill
+          onClick={onCollapse}
+          className="absolute bottom-[calc(0.875rem+env(safe-area-inset-bottom))] left-1/2 z-20 -translate-x-1/2"
         />
-        {columnsStrip}
+        {asksSheets}
       </div>
-      <HandlePill
-        onClick={onCollapse}
-        className="absolute bottom-[calc(0.875rem+env(safe-area-inset-bottom))] left-1/2 z-20 -translate-x-1/2"
-      />
-      {asksSheets}
-    </div>
+    </BoardPhaseTravel>
   );
 }
