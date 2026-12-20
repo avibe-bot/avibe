@@ -551,7 +551,7 @@ Everything else uses the existing scales.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
-| `board/glance` | `desktop`, `phone`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `phone-quiet` (2026-12-20) | `desktop-en`, `phone-en` |
+| `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `desktop-quiet`, `phone-normal`, `desktop-en`, `phone-en` |
 | `board/board` | `desktop`, `desktop-open`, `phone`, `phone-wait`, `phone-open` | `desktop-en`, `phone-en` |
 | `board/decision` | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` | `list-desktop`, `list-phone`, `desktop-4-settled`, `phone-4-settled` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `desktop-approved`, `phone-approve-brief`, `phone-approve` |
@@ -561,13 +561,14 @@ Everything else uses the existing scales.
 On 2026-12-19 he approved the summary, the handle, the expansion, the warm dot
 and the glass on a prototype on his phone, and the board and the full decision
 card on earlier stills. On 2026-12-20 he asked for fewer numbers on the summary
-and picked the form without column counts, on the same prototype with three
-days to switch between (heavy, normal, nothing for him); the six Chinese
-`board/glance` frames draw that form. The list as a popover or sheet under
+and picked the form without column counts, on phone stills of a heavy day and
+of a day with nothing for him: `board/glance/phone` and `phone-quiet` draw
+that. The same form on a desktop and on a normal day waits for his look, so
+its desktop frame is `proposed` again. The list as a popover or sheet under
 「N 件找你」, the other question types, the entry above the composer and the
-English frames are drawn to the same rules and wait for his look. So does the
-page of one matter, whose column heads lost their counts the same day (section
-4.8).
+English frames are drawn to the same rules and wait for his look too. So does
+the page of one matter, whose column heads lost their counts the same day
+(section 4.8).
 
 Frames that show the summary behind something else (the decision card, the
 list) draw it in its current form.
