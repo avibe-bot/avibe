@@ -56,7 +56,8 @@ English, and it looks right standing still. Motion is extra.
   the reader to file anything.
 - **One concept, 找你** (the owner, 2026-12-20). There is no column for "waiting
   on the reader" and no second word for it. A Session that has stopped for the
-  reader is a waiting Session that wrote an ask whose `when` is `blocked`. The
+  reader is one that wrote an ask whose `when` is `blocked`, has no answer to it
+  yet and is not running; it is drawn among the waiting ones (section 4.2). The
   warm dot marks that ask and that Session (section 3).
 - **An ask belongs to a Bot**: the Bot's own asks and those of the Sessions it
   dispatched are listed under it.
@@ -247,11 +248,19 @@ The board shows work, not asks.
 - **A Session that has stopped for the reader** is first in 等待中. Its card is
   solid (the face of a full card, not the quiet one), its title semibold, its
   mark the warm dot, and it says 「找你」. Nothing else sets it apart.
+- **What places a card** (Product, 2026-12-21). An unanswered ask that stops
+  its Session (`when` is `blocked`) decides: the card is first in 等待中 as
+  above, whatever the Session's state says, also when its last Turn failed. So
+  卡住 means one thing: stuck, and the reader has not been asked. Once he has
+  answered (the row reads 「你回过」) the ask no longer places the card and the
+  state decides again: answered, and the Turn that followed failed, is 卡住. A
+  Session whose Turn is running is in 推进中 whatever asks are open, with the
+  working dot and 「找你」; the warm dot is only on a card its ask has placed.
+  The place is computed once, in the board feed (`state`, and `blocked` for
+  stopped), so the summary's dots, the strip's counts and the board cannot
+  disagree; the interface draws a card in the column its `state` names.
 - In a column, stopped Sessions come first, then those with an ask, then the
   rest.
-- The column is always the Session's own state of work. If a Session wrote an
-  ask marked as stopping it and is in another column, its card stays in that
-  column and carries the warm dot and 「找你」 (not drawn).
 - Selected card: mint outline. Nothing else changes.
 - **「还有 N」 is a control.** It unfolds that column of that lane in place; at
   the end of the unfolded column the same line reads 「收起」 and folds it back.
@@ -932,8 +941,6 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
   and of the list.
 - The list's motion: a tapped row holding its place before it moves to 你回过,
   a cleared row leaving. And a list long enough to scroll inside its popover.
-- A Session that wrote an ask marked as stopping it and is not in 等待中
-  (section 4.2).
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.
