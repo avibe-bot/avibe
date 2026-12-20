@@ -497,11 +497,9 @@ see that it is.
   cleared, one of its buttons was tapped).
 - A row that is only worth a look, a replied row and a request to the Vault arm
   no sign: there is nothing to answer in words.
-- A bound reply carries no files. While the sign is armed and a file is staged,
-  Send is unavailable and the chip row ends in the reason, in muted ink:
-  「回复不能带附件」. Either × beside it (on the file, on the sign) clears the
-  line and makes Send available. Nothing is refused after the fact and nothing
-  is lost.
+- A reply may carry files. The sign is then the first piece of the row of staged
+  files, as tall as they are, and sending sends words and files together, bound
+  to the ask.
 
 ## 5. Copy
 
@@ -543,7 +541,6 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.toBoard` | 现场 | Board |
 | `live.reply.to` | 回复 | Reply to |
 | `live.reply.remove` | 不作为回复 | Send as an ordinary message |
-| `live.reply.noFiles` | 回复不能带附件 | A reply can’t carry files |
 | `live.asks.others` | 其他会话 | Other Sessions |
 | `live.asks.expires` | {left}后过期 | expires in {left} |
 | `live.expand` | 展开 | Open |

@@ -33,7 +33,6 @@ const zh = {
   'live.asks.toBoard': '现场',
   'live.reply.to': '回复',
   'live.reply.remove': '不作为回复',
-  'live.reply.noFiles': '回复不能带附件',
   'live.asks.others': '其他会话',
   'live.asks.expires': '{left}后过期',
   // A request to the Vault as a row. The type words and the button are the shipped ones (`vaults.requests.*`).
@@ -92,7 +91,6 @@ const en: Record<CopyKey, string> = {
   'live.asks.toBoard': 'Board',
   'live.reply.to': 'Reply to',
   'live.reply.remove': 'Send as an ordinary message',
-  'live.reply.noFiles': 'A reply can’t carry files',
   'live.asks.others': 'Other Sessions',
   'live.asks.expires': 'expires in {left}',
   'live.vault.access': 'Use secret',

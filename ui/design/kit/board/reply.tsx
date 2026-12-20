@@ -1,18 +1,13 @@
 // What the reader's words answer: one small removable piece above the composer's box, where staged files sit
 // and drawn as they are (the shipped chip). It is there only when the conversation was opened from a row of
 // 找你. Sending binds the reply to that message, so its row moves to 你回过; removing the piece makes the
-// message an ordinary one. Nothing is guessed: no sign, no binding. Props only.
+// message an ordinary one. Nothing is guessed: no sign, no binding. With staged files it is the first piece
+// of their row and as tall as they are; the reply carries them. Props only.
 import { X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 
 import { type Lang, t } from './copy';
-
-/** Why Send is unavailable while the sign is armed and a file is staged: a bound reply carries no files. It
- *  ends the chip row; either × beside it (on the file, on the sign) takes it away. */
-export function ReplyNoFiles({ lang = 'zh' }: { lang?: Lang }) {
-  return <span className="self-center text-xs text-muted">{t(lang, 'live.reply.noFiles')}</span>;
-}
 
 export function ReplySign({ subject, lang = 'zh' }: { subject: string; lang?: Lang }) {
   return (
