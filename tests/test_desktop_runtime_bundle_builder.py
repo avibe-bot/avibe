@@ -122,6 +122,10 @@ def test_private_probe_environment_does_not_inherit_credentials(monkeypatch, tmp
     assert environment["ZDOTDIR"] == str(probe_home)
     assert environment["AVIBE_DESKTOP_NPM_CLI"] == str(npm_cli)
     assert environment["AVIBE_DESKTOP_BACKENDS_ROOT"] == str(probe_home / "backends")
+    runtime_id = environment["AVIBE_DESKTOP_RUNTIME_ID"]
+    assert len(runtime_id) == 64 and all(c in "0123456789abcdef" for c in runtime_id)
+    other_env = builder.private_probe_environment(tmp_path / "probe-2", node, npm_cli, payload)
+    assert other_env["AVIBE_DESKTOP_RUNTIME_ID"] != runtime_id
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shells")
@@ -643,3 +647,76 @@ def test_acceptance_signing_layout_admits_the_shipped_voice_codec():
     layout = json.loads((SCRIPT.parent / "acceptance-runtime-layout.json").read_text(encoding="utf-8"))
     assert layout["macho_types"][str(builder.VOICE_CODEC_DIR / "libopus.dylib")] == 6  # MH_DYLIB
     assert str(builder.VOICE_CODEC_DIR) == "python/lib/avibe-voice-codec"
+
+
+def test_stop_private_runtime_stops_live_probe_service_via_real_vibe_cli(tmp_path):
+    """End-to-end regression guard for #5924 vs desktop-package.yml:
+    `private_probe_environment()` sets `AVIBE_DESKTOP_MANAGED_RUNTIME=1` and a
+    per-probe `AVIBE_DESKTOP_RUNTIME_ID`, so bare `vibe stop` refuses (exit 3)
+    while `stop_private_runtime()` passes `stop --expect-runtime-id <id>` and
+    stops the live probe service cleanly (exit 0)."""
+    from tests.fixtures.device_test_helpers import register_owned_process
+
+    repo_root = SCRIPT.parents[2]
+    probe_home = tmp_path / "probe"
+    payload = tmp_path / "payload"
+    (payload / "vibe").mkdir(parents=True)
+    (payload / "vibe" / "__init__.py").write_text("", encoding="utf-8")
+    (payload / "vibe" / "runtime.py").write_text("", encoding="utf-8")
+    service_script = payload / "vibe" / "service_main.py"
+    service_script.write_text(
+        "import sys, time\n"
+        "sys.stdout.write('R')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    node = payload / "tools" / "bin" / "node"
+    npm_cli = payload / "tools" / "npm" / "bin" / "npm-cli.js"
+    probe_home.mkdir(parents=True)
+    env = builder.private_probe_environment(probe_home, node, npm_cli, payload)
+    # Expose the repository's `vibe` package to the real `python -m vibe` CLI
+    # without altering any `AVIBE_DESKTOP_*` variable produced by the builder.
+    cli_env = {**env, "PYTHONPATH": str(repo_root)}
+    posix = os.name != "nt"
+
+    service = subprocess.Popen(
+        [sys.executable, str(service_script)],
+        cwd=payload,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=posix,
+    )
+    register_owned_process(service, founded_group=posix)
+    try:
+        assert service.stdout is not None and service.stdout.read(1) == "R"
+        # Record the live service pid so bare `vibe stop` sees the managed target.
+        runtime_dir = probe_home / "runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        (runtime_dir / "vibe.pid").write_text(str(service.pid), encoding="utf-8")
+
+        # 1. Bare `vibe stop` against the probe environment must refuse (exit 3)
+        #    and leave the live probe service running (what broke desktop-package.yml).
+        bare = subprocess.run(
+            [sys.executable, "-m", "vibe", "stop"],
+            cwd=tmp_path,
+            env=cli_env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert bare.returncode == 3, f"expected bare stop refusal, got rc={bare.returncode} stderr={bare.stderr!r}"
+        assert service.poll() is None, "bare `vibe stop` must leave Desktop-managed probe service alive"
+
+        # 2. `stop_private_runtime()` passes `--expect-runtime-id <id>` and stops cleanly!
+        stopped, report = builder.stop_private_runtime([sys.executable, "-m", "vibe"], tmp_path, cli_env)
+        assert stopped is True, f"stop_private_runtime failed:\n{report}"
+        assert "exit 0" in report
+        service.wait(timeout=10)
+    finally:
+        if service.poll() is None:
+            service.kill()
+            service.wait(timeout=10)
