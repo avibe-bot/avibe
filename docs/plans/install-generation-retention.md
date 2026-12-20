@@ -59,11 +59,15 @@ generation is unrecognized, collection defers: it can be a wrapper depending
 on another generation. This is not the unrelated outside-PATH veto.
 
 Keep the stricter checks for official processes. If candidates remain, take a
-fresh psutil snapshot, ignoring exited processes and zombies. Only a confirmed
-other account can excuse an inaccessible field; still honor its visible paths.
-An incomplete scan, including exceeding the cooperative budget (5 seconds,
-45 on Windows for psutil's serialized system handle walks), defers deletion.
-Linux kernel threads need positive PF_KTHREAD evidence, not just empty fields.
+fresh psutil snapshot, ignoring exited processes and zombies. Inspect the
+registered service, UI and active/candidate/draining connector PIDs first.
+Require complete evidence for these and recognizable helper commands, including
+log sinks (no independent PID file). Preserve every visible path on other
+processes; individual access denials there do not veto the whole sweep. Thus an
+unregistered process whose only reference is unreadable may lose that install
+immediately: there is no age grace. Enumeration, anchor or registry failures
+and exceeding the cooperative budget (5 seconds, 45 on Windows for psutil's
+serialized system handle walks) defer deletion.
 The activating process and its Windows launchers' consumed, matching
 `--source-generation` snapshot is metadata, not a dependency. A different
 process with those arguments still pins the generation. Never log arguments,

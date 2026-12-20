@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -194,12 +195,9 @@ def _invocation_paths() -> set[Path]:
     return {Path(sys.executable).absolute(), Path(sys.prefix).absolute(), Path(__file__).absolute()}
 
 
-def _runtime_paths() -> set[Path]:
-    """Keep the stricter identity checks for the official service/UI records."""
-    from vibe import runtime, upgrade
+def _runtime_pids() -> set[int]:
+    from vibe import runtime
 
-    root = upgrade.atomic_uv_install_root().expanduser().resolve()
-    result: set[Path] = set()
     pids: set[int] = set()
     for pid_path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()):
         try:
@@ -226,7 +224,16 @@ def _runtime_paths() -> set[Path]:
         if not owner:
             raise ValueError("official service lock owner could not be identified")
         pids.add(owner)
-    for pid in pids:
+    return pids
+
+
+def _runtime_paths() -> set[Path]:
+    """Keep the stricter identity checks for the official service/UI records."""
+    from vibe import upgrade
+
+    root = upgrade.atomic_uv_install_root().expanduser().resolve()
+    result: set[Path] = set()
+    for pid in _runtime_pids():
         try:
             process = psutil.Process(pid)
             if process.status() == psutil.STATUS_ZOMBIE:
@@ -270,39 +277,66 @@ def _path_key(value: str) -> str:
     return value
 
 
-def _inspect_process(process: psutil.Process) -> tuple[str, str, list[str], list]:
-    """Keep every visible reference, including those of another account.
+def _connector_pids() -> set[int]:
+    """Read the active, staging and draining records without importing the UI/API."""
+    path = paths.get_runtime_remote_access_pid_path()
+    pids: set[int] = set()
+    for record in (path, path.with_name("remote-access-cloudflared-candidate.pid")):
+        try:
+            pids.add(int(read_snapshot(record, encoding="utf-8")))
+        except FileNotFoundError:
+            pass
+    try:
+        state = json.loads(read_snapshot(path.with_suffix(".json"), encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    if not isinstance(state, dict):
+        raise ValueError("invalid connector state")
+    if state.get("pid") is not None:
+        pids.add(state["pid"])
+    for key in ("active", "candidate", "draining"):
+        if state.get(key) is not None:
+            pids.add(state[key]["pid"])
+    if any(type(pid) is not int or pid <= 0 for pid in pids):
+        raise ValueError("invalid connector PID")
+    return pids
 
-    Only a positively foreign owner can excuse an inaccessible field. The
-    collector cannot require privileges to inspect other users' services.
-    """
+
+def _inspect_process(process: psutil.Process, *, registered: bool, connector: bool) -> tuple[str, str, list[str], list]:
+    """Require complete evidence for our helpers, retain all visible paths otherwise."""
+    from vibe import runtime
+
     def read(field):
         try:
             return field()
         except (psutil.AccessDenied, PermissionError):
+            logger.debug("Process path field inaccessible during install collection")
             return None
 
     cwd = read(process.cwd)
     exe = read(process.exe)
-    argv = read(process.cmdline)
+    argv = read(process.cmdline) or []
     files = read(process.open_files)
-    if not cwd or not exe or not argv or files is None:
-        if hasattr(os, "getuid"):
-            ids = process.uids()
-            owned = os.getuid() in (ids.real, ids.effective)
-        else:
-            owned = process.username().casefold() == psutil.Process().username().casefold()
-        if owned and sys.platform == "linux" and exe == "" and argv == [] and files is not None:
-            # Kernel workers can share the install UID. Empty paths alone
-            # prove nothing; require Linux PF_KTHREAD (stat field 9 after
-            # the PID and parenthesized comm, which can itself contain ')').
-            stat = (Path(psutil.PROCFS_PATH) / str(process.pid) / "stat").read_bytes()
-            flags = int(stat.rsplit(b")", 1)[1].split()[6])
-            if flags & 0x00200000:
-                return cwd or "", exe, argv, files
-        if owned:
-            raise PermissionError("incomplete process paths")
-    return cwd or "", exe or "", argv or [], files or []
+    # log_sink has no PID file: the pipe outlives its launching process.
+    tunnel = any(
+        ntpath.basename(value.strip("\"'")).casefold() in {"cloudflared", "cloudflared.exe"}
+        for value in (exe or "", *argv[:1])
+    )
+    if connector and not tunnel and argv[1:3] != ["tunnel", "--metrics"]:
+        raise ValueError("unverified registered connector")
+    entry = runtime._service_entry_arg_from_argv(argv)
+    modules = {module for arg, module in zip(argv, argv[1:]) if arg == "-m"}
+    runtime_entry = (
+        runtime._is_ui_server_argv(argv)
+        or (entry and ntpath.basename(entry).casefold() in {"service_main.py", "main.py"})
+        or modules.intersection({"main", "vibe.service_main", "vibe.ui_server"})
+    )
+    if registered and not runtime_entry:
+        raise ValueError("unverified registered service or UI")
+    if connector or tunnel or runtime_entry or "vibe.log_sink" in modules:
+        if not cwd or not exe or not argv or files is None or not process.is_running():
+            raise PermissionError("incomplete Avibe process evidence")
+    return cwd or "", exe or "", argv, files or []
 
 
 def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
@@ -335,7 +369,8 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
 
     # process_iter caches Process.exe across exec and PID reuse. Use fresh
     # objects without invalidating other controller users' psutil caches.
-    pids = psutil.pids()
+    official, connectors = _runtime_pids(), _connector_pids()
+    pids = set(psutil.pids())
     if os.getpid() not in pids:
         raise RuntimeError("incomplete process list")
     # The activating CLI has already checked and consumed --source-generation.
@@ -347,14 +382,25 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
         witnesses.add(os.getpid())
         if os.name == "nt":
             witnesses.update(parent.pid for parent in psutil.Process().parents())
-    for pid in pids:
+    anchors = official | connectors
+    for pid in (*anchors, *(pids - anchors)):
         if time.monotonic() >= deadline:
             raise TimeoutError("process scan budget exhausted")
         try:
-            process = psutil.Process(pid)
-            if process.status() == psutil.STATUS_ZOMBIE:
+            try:
+                process = psutil.Process(pid)
+            except (psutil.AccessDenied, PermissionError):
+                if pid in anchors:
+                    raise
+                logger.debug("Unregistered process inaccessible during install collection")
                 continue
-            cwd, exe, argv, files = _inspect_process(process)
+            try:
+                if process.status() == psutil.STATUS_ZOMBIE:
+                    continue
+            except (psutil.AccessDenied, PermissionError):
+                if pid in anchors:
+                    raise
+            cwd, exe, argv, files = _inspect_process(process, registered=pid in official, connector=pid in connectors)
             inspect(cwd)
             inspect(exe)
             if pid in witnesses and argv[-6:] == activation:
@@ -367,6 +413,8 @@ def _live_generations(root: Path, candidates: set[Path]) -> set[Path]:
                 inspect(opened.path)
         except (psutil.NoSuchProcess, ProcessLookupError):
             continue
+    if (official, connectors) != (_runtime_pids(), _connector_pids()):
+        raise RuntimeError("runtime ownership changed during process scan")
     if time.monotonic() >= deadline:
         raise TimeoutError("process scan budget exhausted")
     return kept

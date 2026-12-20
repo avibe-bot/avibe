@@ -335,11 +335,6 @@ def test_process_references_pin_only_their_generations(installation, monkeypatch
 
     processes[103].open_files.side_effect = psutil.AccessDenied(103)
     retry = candidate(root, "retry")
-    assert collect(launcher) == []
-    assert retry.exists()
-
-    processes[103].uids.return_value = SimpleNamespace(real=-1, effective=-1)
-    processes[103].username.return_value = "different-account"
     assert collect(launcher) == [retry.parent.parent]
     # A shell installer can stage outside the lock during a process scan.
     def stage():
@@ -376,29 +371,86 @@ def test_consumed_source_snapshot_is_not_a_live_dependency(installation, monkeyp
     assert current.exists()
 
 
-@pytest.mark.parametrize("flags,retire", [(0x200040, True), (0x400040, False), (None, False)])
-def test_empty_linux_process_paths_need_kernel_thread_proof(installation, monkeypatch, tmp_path, flags, retire):
-    """A same-owner kernel worker must not veto every sweep on a root installation."""
+@pytest.mark.parametrize("role", ["unrelated", "kernel", "cloudflared", "sink", "service", "ui"])
+@pytest.mark.parametrize("denied", [psutil.AccessDenied, PermissionError])
+def test_only_anchor_inspection_denial_defers(installation, monkeypatch, role, denied):
     root, launcher = installation
     activate(root, launcher, "selected")
-    old = candidate(root, "old")
-    pid = os.getpid()
-    proc = tmp_path / "proc"
-    (proc / str(pid)).mkdir(parents=True)
-    if flags is not None:
-        (proc / str(pid) / "stat").write_text(f"{pid} (name ) with spaces) S 2 0 0 0 -1 {flags} 0 0\n")
-    worker = SimpleNamespace(
-        pid=pid, status=lambda: psutil.STATUS_SLEEPING, exe=lambda: "", cwd=lambda: "",
-        cmdline=lambda: [], open_files=lambda: [], uids=lambda: SimpleNamespace(real=0, effective=0),
-    )
-    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="linux", argv=[]))
-    monkeypatch.setattr(retention, "os", SimpleNamespace(getuid=lambda: 0, getpid=lambda: pid, environ=os.environ))
-    table = Mock(wraps=psutil, PROCFS_PATH=str(proc), STATUS_ZOMBIE=psutil.STATUS_ZOMBIE,
-                 NoSuchProcess=psutil.NoSuchProcess, AccessDenied=psutil.AccessDenied)
-    table.Process.return_value = worker
-    monkeypatch.setattr(retention, "psutil", table)
+    idle = candidate(root, "idle")
+    referenced = candidate(root, "referenced")
+    # No PID records. A Windows-style denial must not hide other readable
+    # fields, nor may a same-owner system task pin every installation.
+    process = Mock(wraps=psutil.Process(), pid=os.getpid())
+    process.exe.return_value = sys.executable
+    process.cmdline.return_value = [sys.executable, str(referenced)]
+    process.open_files.side_effect = denied(process.pid)
+    if role == "cloudflared":
+        process.exe.return_value = r"C:\Apps\CLOUDFLARED.EXE"
+        process.cmdline.side_effect = denied(process.pid)
+    elif role == "sink":
+        process.cmdline.return_value = [sys.executable, "-m", "vibe.log_sink", "stdout.log"]
+    elif role == "service":
+        process.cmdline.return_value = [sys.executable, "-m", "vibe.service_main"]
+    elif role == "ui":
+        process.cmdline.return_value = runtime.ui_server_argv(sys.executable, "localhost", 1234)
+    elif role == "kernel":
+        process.exe.return_value = process.cwd.return_value = ""
+        process.cmdline.return_value = []
+        process.open_files.side_effect = None
+        process.open_files.return_value = []
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
     collect(launcher)
-    assert old.exists() is not retire
+    assert idle.exists() is (role not in {"unrelated", "kernel"})
+    assert referenced.exists() is (role != "kernel")
+
+
+@pytest.mark.parametrize("record", ["pid-file", "candidate-file", "pid", "active", "candidate", "draining"])
+def test_unverifiable_tunnel_record_defers_even_without_visible_identity(installation, monkeypatch, record):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    pid = os.getpid()
+    path = paths.get_runtime_remote_access_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    if record == "pid-file":
+        path.write_text(str(pid))
+    elif record == "candidate-file":
+        path.with_name("remote-access-cloudflared-candidate.pid").write_text(str(pid))
+    else:
+        path.with_suffix(".json").write_text(json.dumps({record: pid if record == "pid" else {"pid": pid}}))
+    process = Mock(wraps=psutil.Process(), pid=pid)
+    process.is_running.return_value = True
+    process.exe.side_effect = PermissionError()
+    process.cmdline.side_effect = psutil.AccessDenied(pid)
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [] and idle.exists()
+    process.exe.side_effect = process.cmdline.side_effect = None
+    process.exe.return_value = "/bin/unrelated"
+    process.cmdline.return_value = ["/bin/unrelated"]
+    assert collect(launcher) == [] and idle.exists()  # PID reuse, not verified
+    process.exe.return_value = "/bin/cloudflared"
+    process.cmdline.return_value = ["/bin/cloudflared", "tunnel", "run"]
+    assert collect(launcher) == [idle.parent.parent]
+
+
+@pytest.mark.parametrize("record", ["service", "ui"])
+def test_stale_registered_runtime_pid_is_not_an_unrelated_process(installation, monkeypatch, record):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    path = paths.get_runtime_pid_path() if record == "service" else paths.get_runtime_ui_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(str(os.getpid()))
+    process = Mock(wraps=psutil.Process(), pid=os.getpid())
+    process.is_running.return_value = True
+    process.cmdline.return_value = [sys.executable, "-m", "something_else"]
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [] and idle.exists()
+    process.cmdline.return_value = (
+        [sys.executable, "/app/vibe/service_main.py"] if record == "service"
+        else runtime.ui_server_argv(sys.executable, "localhost", 1234)
+    )
+    assert collect(launcher) == [idle.parent.parent]
 
 
 def test_windows_process_paths_ignore_case_and_separator(installation, monkeypatch):
@@ -694,7 +746,14 @@ def test_windows_redirector_loss_is_not_the_official_child_exiting(
         is_running=lambda: child_state != "exited",
     )
     real = psutil.Process
-    monkeypatch.setattr(retention.psutil, "Process", lambda pid=None: child if pid == 123 else real(pid))
+    def lookup(pid=None):
+        if pid != 123:
+            return real(pid)
+        if child_state == "exited" and inspections:
+            raise psutil.NoSuchProcess(pid)
+        return child
+
+    monkeypatch.setattr(retention.psutil, "Process", lookup)
     current = activate(root, launcher, "selected")
     must_keep = child_state in {"live", "in-root"} or (
         child_state == "exited" and parent_state == "denied"
