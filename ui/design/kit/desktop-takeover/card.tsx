@@ -12,9 +12,14 @@ import type { BootstrapCardView, BootstrapCatalog, BootstrapMessagePart } from '
 import enJson from '@/i18n/en.json';
 import zhJson from '@/i18n/zh.json';
 
-import { takeoverCopy, type TakeoverCopy } from './copy';
+import { INSTALL_COMMAND, takeoverCopy, type TakeoverCopy } from './copy';
 
-export type TakeoverCardState = 'stopping' | 'starting' | 'updatingCli' | 'rollingBack' | 'recovering' | 'unrecovered';
+/** Three ways a switch can end unrecovered, each with the one instruction that is true for it.
+ *  unrecovered: the command-line launcher is still in place, so a terminal can start it.
+ *  unrecoveredDesktop: Desktop's own Avibe or its vibe command is in place, so only reopening Desktop helps.
+ *  unrecoveredReinstall: Desktop's vibe command is in place and points at nothing, so the installer has to
+ *  run again; its line is on the card, in the card's own mono row, which the shell lets a person select. */
+export type TakeoverCardState = 'stopping' | 'starting' | 'updatingCli' | 'rollingBack' | 'recovering' | 'unrecovered' | 'unrecoveredDesktop' | 'unrecoveredReinstall';
 
 const text = (value: string): BootstrapMessagePart[] => [{ kind: 'text', text: value }];
 
@@ -35,21 +40,24 @@ function viewOf(state: TakeoverCardState, copy: TakeoverCopy): BootstrapCardView
   });
   // No duration: the usual case is seconds and the worst is minutes, so neither can be promised.
   if (state === 'recovering') return running(copy.offered.recovering, copy.offered.keepOpen);
-  if (state === 'unrecovered') {
+  if (state === 'unrecovered' || state === 'unrecoveredDesktop' || state === 'unrecoveredReinstall') {
     const [before, command, after] = copy.offered.unrecoveredDo;
+    const message = state === 'unrecovered' ? `${before}${command}${after}` : state === 'unrecoveredDesktop' ? copy.offered.unrecoveredDesktopDo : copy.offered.unrecoveredReinstallDo;
+    // Try again only where it can work: with Desktop's own Avibe serving, it cannot adopt anything.
+    const retry = state !== 'unrecoveredDesktop';
     return {
       phase: 'failed',
-      message: `${before}${command}${after}`,
-      messageParts: [{ kind: 'text', text: before }, { kind: 'command', text: command }, { kind: 'text', text: after }],
+      message,
+      messageParts: state === 'unrecovered' ? [{ kind: 'text', text: before }, { kind: 'command', text: command }, { kind: 'text', text: after }] : text(message),
       hint: copy.offered.unrecoveredWhy.join(''),
       // Each sentence keeps to its own row, as the shipped card keeps a command whole.
       hintParts: copy.offered.unrecoveredWhy.length > 1 ? copy.offered.unrecoveredWhy.map((sentence) => ({ kind: 'nowrap', text: sentence })) : text(copy.offered.unrecoveredWhy[0]),
       showHint: true,
       showTrack: false,
-      origin: null,
-      showRetry: true,
+      origin: state === 'unrecoveredReinstall' ? INSTALL_COMMAND : null,
+      showRetry: retry,
       showHelp: false,
-      showActions: true,
+      showActions: retry,
       documentTitle: 'Avibe',
     };
   }

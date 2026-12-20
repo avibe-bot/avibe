@@ -1,10 +1,10 @@
 // Words for the Desktop take-over frames (ui/design: desktop/takeover/*). Chinese: the dialog (title,
 // body, small line, buttons), the refusals, the restored failure and the Settings row are Product's
 // text as the owner read it (2026-12-20), with the section named as the product names it (常规);
-// `progress` is the engine writer's proposal; the `offered` lines were new with these frames and the
-// owner approved them on the card and the toast (2026-12-21), while the two for the managed row are
-// still to pass by him. English is a working translation and needs a copy read. The builder moves all
-// of it into the product's catalogs.
+// `progress` is the engine writer's proposal; the `offered` lines were new with these frames: the owner
+// approved those on the card and the toast (2026-12-21), and Product, to whom he left details of this
+// size, approved the managed row and wrote the second instruction of the unrecovered card. English is a
+// working translation and needs a copy read. The builder moves all of it into the product's catalogs.
 export interface TakeoverCopy {
   title: string;
   body: [string, string];
@@ -20,6 +20,10 @@ export interface TakeoverCopy {
     finished: string;
     recovering: string;
     unrecoveredDo: [string, string, string];
+    /** When Desktop's own Avibe, or its vibe command, is already in place: a terminal cannot help. */
+    unrecoveredDesktopDo: string;
+    /** When Desktop's vibe command is in place and no longer points at anything: only the installer helps. */
+    unrecoveredReinstallDo: string;
     /** Chinese gives each sentence its own row; English is one string and wraps at its spaces. */
     unrecoveredWhy: string[];
     managed: string;
@@ -52,6 +56,8 @@ export const takeoverZh: TakeoverCopy = {
     finished: '已切换到桌面端管理',
     recovering: '上次切换没有完成，正在恢复…',
     unrecoveredDo: ['在终端里运行 ', 'vibe start', '，然后点「重试」。'],
+    unrecoveredDesktopDo: '退出 Avibe 桌面端，再重新打开。',
+    unrecoveredReinstallDo: '重新运行 Avibe 安装脚本，然后点「重试」。',
     unrecoveredWhy: ['上次切换没有完成，也没能自动恢复。', '数据和会话都还在。'],
     managed: '已启用',
     managedDescription: '启停和更新由桌面端管理，终端里的 vibe 命令照常可用。',
@@ -88,6 +94,8 @@ export const takeoverEn: TakeoverCopy = {
     finished: 'Avibe Desktop now manages Avibe',
     recovering: 'The last switch did not finish. Restoring…',
     unrecoveredDo: ['Run ', 'vibe start', ' in a terminal, then press Try again.'],
+    unrecoveredDesktopDo: 'Quit Avibe Desktop, then open it again.',
+    unrecoveredReinstallDo: 'Run the Avibe install script again, then press Try again.',
     unrecoveredWhy: ['The last switch did not finish and could not be undone by itself. Your data and Sessions are still here.'],
     managed: 'On',
     managedDescription: 'Avibe Desktop starts, stops and updates Avibe; the vibe command in your terminal keeps working.',
@@ -99,5 +107,9 @@ export const takeoverEn: TakeoverCopy = {
     updateFirst: 'Update Avibe Desktop before switching',
   },
 };
+
+/** The install line as the public install page gives it, word for word. The build reads it from one
+ *  constant that the docs check reads too, so the card and the docs cannot drift. */
+export const INSTALL_COMMAND = 'curl -fsSL https://avibe.bot/install.sh | bash';
 
 export const takeoverCopy = (language: string): TakeoverCopy => (language.toLowerCase().startsWith('en') ? takeoverEn : takeoverZh);

@@ -172,9 +172,13 @@ export function DesignShell({
   theme?: DesignTheme;
   children: ReactNode;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const inbox = useMemo(() => inboxValue(fixtures), [fixtures]);
-  const initialToasts = useMemo(() => fixtures.toasts?.map((each) => ({ message: t(each.key, each.values), type: each.type })), [fixtures, t]);
+  const english = i18n.language.toLowerCase().startsWith('en');
+  const initialToasts = useMemo(
+    () => fixtures.toasts?.map((each) => ({ message: 'draft' in each ? each.draft[english ? 'en' : 'zh'] : t(each.key, each.values), type: each.type })),
+    [english, fixtures, t],
+  );
   const pendingVaultRequests = useMemo(() => pendingVaultRequestsValue(fixtures), [fixtures]);
   const pendingDeviceRequests = useMemo(() => pendingDeviceRequestsValue(fixtures), [fixtures]);
   const projects = useMemo(() => projectsValue(fixtures), [fixtures]);
