@@ -1349,6 +1349,15 @@ def _run_one_variant(
                     in_web_area=True,
                     dom_ids=frozenset({"retry"}),
                     label_substrings=("try again", "重试"),
+                    require_frame=True,
+                    verify_after=lambda nodes: not ax_helper.match_nodes(
+                        nodes,
+                        roles=frozenset({"AXButton"}),
+                        in_web_area=True,
+                        dom_ids=frozenset({"retry"}),
+                        label_substrings=("try again", "重试"),
+                        require_frame=True,
+                    ),
                     settle_seconds=1.0,
                 )
                 if retry_click.get("clicked"):

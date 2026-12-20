@@ -169,3 +169,92 @@ def test_m2b_journal_completed_evaluator_and_markdown_rendering():
     assert "Desktop take-over migration smoke (gh-v3.2.15rc6" in md
     assert "| M1 | PASS | Offer only. |" in md
     assert json.loads(json.dumps(ok))["completed_logged"] is True
+
+
+def test_m2a_stops_restored_script_service_in_finally_when_post_recovery_fails(monkeypatch, tmp_path: Path):
+    from scripts import smoke_desktop_migration_matrix as matrix
+
+    bundle = matrix.VerifiedReleaseBundle(
+        tag="gh-v3.2.15rc6",
+        desktop_version="3.2.15-rc.6",
+        package_version="3.2.15rc6",
+        wheel=tmp_path / "avibe.whl",
+        app=tmp_path / "Avibe.app",
+        binary=tmp_path / "Avibe.app/Contents/MacOS/Avibe",
+        manifest={"archive_sha256": "a" * 64},
+    )
+    vibe_bin = tmp_path / "m2a/h/.local/bin/vibe"
+
+    def fake_install(_wheel, _case_root, _avibe_home, _bin_dir, _env):
+        vibe_bin.parent.mkdir(parents=True, exist_ok=True)
+        vibe_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        return vibe_bin
+
+    stopped_cmds: list[list[str]] = []
+    monkeypatch.setattr(mig.intel_smoke, "occupied", lambda: False)
+    monkeypatch.setattr(case_d, "_install_cli_wheel", fake_install)
+    monkeypatch.setattr(case_d, "_start_cli_service", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attach, "read_pid_file", lambda _p: 1001)
+    monkeypatch.setattr(matrix, "_stop_cli_service", lambda *_a, **_kw: None)
+    monkeypatch.setattr(matrix, "_launch_desktop", lambda *_a, **_kw: (None, None, {}))
+    monkeypatch.setattr(matrix, "_wait_desktop_attach", lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("attach failed")))
+    monkeypatch.setattr(attach, "cleanup_app_process_group", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mig.intel_smoke, "stop_bundled_runtime", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        mig.subprocess,
+        "run",
+        lambda cmd, **_kw: stopped_cmds.append(list(cmd)) or type("R", (), {"returncode": 0})(),
+    )
+
+    with pytest.raises(TimeoutError, match="attach failed"):
+        mig._run_m2a(
+            main_bundle=bundle,
+            case_root=tmp_path / "m2a",
+            uv_cache=tmp_path / "uv-cache",
+            uv_python=tmp_path / "uv-python",
+        )
+    assert stopped_cmds == [[str(vibe_bin), "stop"]]
+
+
+def test_m5_trampoline_stop_refusal_checks_plain_and_agent_shells_and_records_restart_start():
+    rid = "b" * 64
+    msg = mig.MIGRATION_CONTRACT["managed_stop_refusal_en"]
+    base_kw = dict(
+        expected_runtime_id=rid,
+        before_service_pid=3001,
+        before_ui_pid=3002,
+        before_service_lstart="Sun Dec 20 18:00:00 2026",
+        before_ui_lstart="Sun Dec 20 18:00:01 2026",
+        plain_stop={"args": ["stop"], "exit_code": 3, "output_tail": msg},
+        agent_stop={"args": ["stop"], "exit_code": 3, "output_tail": msg},
+        after_service_pid=3001,
+        after_ui_pid=3002,
+        after_service_lstart="Sun Dec 20 18:00:00 2026",
+        after_ui_lstart="Sun Dec 20 18:00:01 2026",
+        after_service_alive=True,
+        after_ui_alive=True,
+        after_ready={"product": "avibe", "ready": True, "desktop_runtime_id": rid},
+        observed_restart={"args": ["restart"], "exit_code": 3, "output_tail": "refused", "pids_before": [3001, 3002], "pids_after": [3001, 3002]},
+        observed_start={"args": ["start", "--no-open-browser"], "exit_code": 0, "output_tail": "Web UI", "pids_before": [3001, 3002], "pids_after": [3001, 3002]},
+    )
+    ok = mig.evaluate_m5_trampoline_stop_refusal(**base_kw)
+    assert ok["plain_refused_code"] is True
+    assert ok["agent_refused_code"] is True
+    assert ok["pids_and_starts_unchanged"] is True
+    assert ok["observed_restart"]["exit_code"] == 3
+    assert ok["observed_start"]["exit_code"] == 0
+
+    # Zero exit on vibe stop -> FAIL.
+    with pytest.raises(attach.AttachAssertionError) as zero_exc:
+        mig.evaluate_m5_trampoline_stop_refusal(**{**base_kw, "plain_stop": {"exit_code": 0, "output_tail": ""}})
+    assert zero_exc.value.reason == "m5_vibe_stop_did_not_refuse"
+
+    # Nonzero exit without the expected refusal message -> FAIL.
+    with pytest.raises(attach.AttachAssertionError) as msg_exc:
+        mig.evaluate_m5_trampoline_stop_refusal(**{**base_kw, "agent_stop": {"exit_code": 1, "output_tail": "other error"}})
+    assert msg_exc.value.reason == "m5_vibe_stop_refusal_message_missing"
+
+    # Changed lstart (restarted service) -> FAIL.
+    with pytest.raises(attach.AttachAssertionError) as mut_exc:
+        mig.evaluate_m5_trampoline_stop_refusal(**{**base_kw, "after_service_lstart": "Sun Dec 20 18:05:00 2026"})
+    assert mut_exc.value.reason == "m5_service_mutated_after_refused_stop"

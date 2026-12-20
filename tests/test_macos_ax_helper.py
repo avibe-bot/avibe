@@ -123,3 +123,23 @@ def test_dispatch_click_strategy_prefers_ax_press_and_falls_back_to_cgevent_at_a
     assert res_cg["ax_press_attempted"] is False
     assert res_cg["method"] == "cgevent_ax_center"
     assert cg_calls == [(240.0, 315.0)]
+
+    # Case 4: AXPress fails AND node has no usable frame -> clicked MUST be False, method="none".
+    no_frame = ax.AXNode("AXButton", "", 5, True, "retry", "", ("Try again",), None, ("AXPress",))
+    res_fail = ax.dispatch_click_strategy(
+        node=no_frame,
+        perform_ax_press=lambda: -25204,
+        perform_cgevent_click=lambda x, y: cg_calls.append((x, y)),
+    )
+    assert res_fail["clicked"] is False
+    assert res_fail["method"] == "none"
+
+    # Case 5: AXPress returns 0 but verify_effect returns False and no frame -> clicked MUST be False.
+    res_unverified = ax.dispatch_click_strategy(
+        node=no_frame,
+        perform_ax_press=lambda: 0,
+        perform_cgevent_click=lambda x, y: cg_calls.append((x, y)),
+        verify_effect=lambda: False,
+    )
+    assert res_unverified["clicked"] is False
+    assert res_unverified["effect_verified"] is False

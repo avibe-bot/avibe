@@ -63,6 +63,10 @@ MIGRATION_CONTRACT: dict[str, Any] = {
     "outcome_completed_already_running": "completed_already_running",
     "outcome_incomplete": "incomplete",
     "destructive_events": frozenset({"migration.step", "migration.completed", "migration.rollback"}),
+    "managed_stop_refusal_en": (
+        "This Avibe is managed by the Avibe desktop app. "
+        "Stop it from the Avibe menu bar icon. Nothing was changed."
+    ),
 }
 
 
@@ -381,6 +385,9 @@ def _run_m2a(
         state_path = write_preseeded_in_progress_journal(
             home=home, avibe_home=avibe_home, launcher=vibe_bin, autostart_was_on=False
         )
+        # Mark CLI service as potentially live BEFORE launching journal recovery so any
+        # failure after recovery restarts the script service still stops it in `finally`.
+        cli_stopped = False
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         bootstrap_text = matrix._wait_desktop_attach(app_proc, home / base.BOOTSTRAP_LOG_REL)
         app_known.update(base.pgid_member_entries(app_pgid))
@@ -400,7 +407,6 @@ def _run_m2a(
         app_proc = None
         app_pgid = None
         app_known = {}
-        cli_stopped = False
         matrix._stop_cli_service(vibe_bin, case_root, service_env)
         cli_stopped = True
         return {
@@ -507,6 +513,240 @@ def _run_m2b(
             raise cleanup_error
 
 
+def evaluate_m5_trampoline_stop_refusal(
+    *,
+    expected_runtime_id: str,
+    before_service_pid: int,
+    before_ui_pid: int,
+    before_service_lstart: str,
+    before_ui_lstart: str,
+    plain_stop: dict[str, Any],
+    agent_stop: dict[str, Any],
+    after_service_pid: int,
+    after_ui_pid: int,
+    after_service_lstart: str,
+    after_ui_lstart: str,
+    after_service_alive: bool,
+    after_ui_alive: bool,
+    after_ready: dict[str, Any],
+    observed_restart: dict[str, Any] | None = None,
+    observed_start: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """M5: On a Desktop-managed kernel, `vibe stop` refuses from both plain and Agent shells without mutating PIDs.
+
+    Records `vibe restart` and `vibe start` outcomes as plain facts without asserting them.
+    """
+    expected_msg = str(MIGRATION_CONTRACT["managed_stop_refusal_en"])
+    pids_and_starts_unchanged = (
+        after_service_pid == before_service_pid
+        and after_ui_pid == before_ui_pid
+        and bool(before_service_lstart)
+        and after_service_lstart == before_service_lstart
+        and bool(before_ui_lstart)
+        and after_ui_lstart == before_ui_lstart
+    )
+    plain_refused_code = int(plain_stop.get("exit_code", 0)) != 0
+    agent_refused_code = int(agent_stop.get("exit_code", 0)) != 0
+    plain_refusal_text_ok = expected_msg in str(plain_stop.get("output_tail", ""))
+    agent_refusal_text_ok = expected_msg in str(agent_stop.get("output_tail", ""))
+    ready_ok = (
+        isinstance(after_ready, dict)
+        and after_ready.get("ready") is True
+        and after_ready.get("desktop_runtime_id") == expected_runtime_id
+    )
+    summary = {
+        "plain_stop": plain_stop,
+        "agent_stop": agent_stop,
+        "plain_refused_code": plain_refused_code,
+        "agent_refused_code": agent_refused_code,
+        "plain_refusal_text_ok": plain_refusal_text_ok,
+        "agent_refusal_text_ok": agent_refusal_text_ok,
+        "pids_and_starts_unchanged": pids_and_starts_unchanged,
+        "after_service_alive": after_service_alive,
+        "after_ui_alive": after_ui_alive,
+        "after_ready_desktop_managed": ready_ok,
+        "observed_restart": observed_restart,
+        "observed_start": observed_start,
+    }
+    if not plain_refused_code or not agent_refused_code:
+        raise base.AttachAssertionError("m5_vibe_stop_did_not_refuse", summary)
+    if not plain_refusal_text_ok or not agent_refusal_text_ok:
+        raise base.AttachAssertionError("m5_vibe_stop_refusal_message_missing", summary)
+    if not pids_and_starts_unchanged or not after_service_alive or not after_ui_alive or not ready_ok:
+        raise base.AttachAssertionError("m5_service_mutated_after_refused_stop", summary)
+    return summary
+
+
+def _pid_lstart(pid: int) -> str:
+    if type(pid) is not int or pid <= 0:
+        return ""
+    res = subprocess.run(
+        ["/bin/ps", "-p", str(pid), "-o", "lstart="],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=10,
+        check=False,
+    )
+    return " ".join(res.stdout.decode("utf-8", errors="replace").split())
+
+
+def _run_trampoline_cmd(
+    vibe_bin: Path,
+    args: tuple[str, ...],
+    *,
+    env: dict[str, str],
+    cwd: Path,
+    redact_paths: tuple[Path, ...],
+) -> dict[str, Any]:
+    res = subprocess.run(
+        [str(vibe_bin), *args],
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=60,
+        check=False,
+    )
+    return {
+        "args": list(args),
+        "exit_code": res.returncode,
+        "output_tail": matrix.sanitize_cli_output_tail(res.stdout, res.stderr, redact_paths=redact_paths, max_chars=360),
+    }
+
+
+def _run_m5(
+    *,
+    main_bundle: matrix.VerifiedReleaseBundle,
+    case_root: Path,
+    uv_cache: Path,
+    uv_python: Path,
+) -> dict[str, Any]:
+    intel_smoke.require(not intel_smoke.occupied())
+    home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
+        case_root, uv_cache=uv_cache, uv_python=uv_python
+    )
+    case_d._seed_disable_auto_update(home)
+    vibe_bin = case_d._install_cli_wheel(main_bundle.wheel, case_root, avibe_home, bin_dir, service_env)
+    runtime_id = str(main_bundle.manifest["archive_sha256"])
+    app_proc: subprocess.Popen[bytes] | None = None
+    app_pgid: int | None = None
+    app_known: dict[int, str] = {}
+    bundled_started = False
+    bundled_stopped = False
+    try:
+        app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
+        bundled_started = True
+        intel_smoke.wait_for(
+            lambda: intel_smoke.local_json("/ready").get("desktop_runtime_id") == runtime_id
+            and intel_smoke.local_json("/health").get("status") == "ok",
+            180,
+        )
+        app_known.update(base.pgid_member_entries(app_pgid))
+
+        before_svc = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        before_ui = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        before_svc_lstart = _pid_lstart(before_svc)
+        before_ui_lstart = _pid_lstart(before_ui)
+
+        plain_env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(home),
+            "AVIBE_HOME": str(avibe_home),
+            "TMPDIR": str(case_root / "t"),
+        }
+        agent_env = {
+            **plain_env,
+            "AVIBE_SESSION_ID": "ses_m5_agent_probe",
+            "VIBE_AGENT_SHELL": "1",
+        }
+        plain_stop = _run_trampoline_cmd(vibe_bin, ("stop",), env=plain_env, cwd=case_root, redact_paths=(home, case_root))
+        agent_stop = _run_trampoline_cmd(vibe_bin, ("stop",), env=agent_env, cwd=case_root, redact_paths=(home, case_root))
+        time.sleep(1)
+
+        after_svc = base.read_pid_file(avibe_home / "runtime/vibe.pid")
+        after_ui = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
+        after_svc_lstart = _pid_lstart(after_svc)
+        after_ui_lstart = _pid_lstart(after_ui)
+        after_ready = intel_smoke.local_json("/ready")
+        after_svc_alive = base.pid_alive(after_svc)
+        after_ui_alive = base.pid_alive(after_ui)
+
+        # Plain-fact observations (not asserted) for `vibe restart` and `vibe start` in managed mode.
+        pre_restart_pids = [after_svc, after_ui]
+        obs_restart = _run_trampoline_cmd(
+            vibe_bin, ("restart",), env=plain_env, cwd=case_root, redact_paths=(home, case_root)
+        )
+        time.sleep(1)
+        post_restart_pids = [
+            case_d._safe_read_pid(avibe_home / "runtime/vibe.pid"),
+            case_d._safe_read_pid(avibe_home / "runtime/vibe-ui.pid"),
+        ]
+        obs_restart["pids_before"] = pre_restart_pids
+        obs_restart["pids_after"] = post_restart_pids
+
+        obs_start = _run_trampoline_cmd(
+            vibe_bin, ("start", "--no-open-browser"), env=plain_env, cwd=case_root, redact_paths=(home, case_root)
+        )
+        time.sleep(1)
+        post_start_pids = [
+            case_d._safe_read_pid(avibe_home / "runtime/vibe.pid"),
+            case_d._safe_read_pid(avibe_home / "runtime/vibe-ui.pid"),
+        ]
+        obs_start["pids_before"] = post_restart_pids
+        obs_start["pids_after"] = post_start_pids
+
+        details = evaluate_m5_trampoline_stop_refusal(
+            expected_runtime_id=runtime_id,
+            before_service_pid=before_svc,
+            before_ui_pid=before_ui,
+            before_service_lstart=before_svc_lstart,
+            before_ui_lstart=before_ui_lstart,
+            plain_stop=plain_stop,
+            agent_stop=agent_stop,
+            after_service_pid=after_svc,
+            after_ui_pid=after_ui,
+            after_service_lstart=after_svc_lstart,
+            after_ui_lstart=after_ui_lstart,
+            after_service_alive=after_svc_alive,
+            after_ui_alive=after_ui_alive,
+            after_ready=after_ready,
+            observed_restart=obs_restart,
+            observed_start=obs_start,
+        )
+        base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        app_proc = None
+        app_pgid = None
+        app_known = {}
+        intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+        intel_smoke.wait_for(lambda: not intel_smoke.occupied(), 30)
+        bundled_stopped = True
+        return {
+            "id": "M5",
+            "status": "pass",
+            "what_a_user_gets": (
+                f"`vibe stop` refused on Desktop-managed runtime (plain exit={plain_stop['exit_code']}, "
+                f"agent exit={agent_stop['exit_code']}), leaving PIDs/start times unchanged; "
+                f"observed restart exit={obs_restart['exit_code']}, start exit={obs_start['exit_code']}."
+            ),
+            "details": details,
+        }
+    finally:
+        cleanup_error: BaseException | None = None
+        try:
+            base.cleanup_app_process_group(app_proc, app_pgid, app_known)
+        except BaseException as exc:
+            cleanup_error = exc
+        if bundled_started and not bundled_stopped:
+            try:
+                intel_smoke.stop_bundled_runtime(home, main_bundle.manifest, desktop_env)
+            except Exception:
+                pass
+        if cleanup_error is not None:
+            raise cleanup_error
+
+
 def render_migration_smoke_markdown(tag: str, records: list[dict[str, Any]]) -> str:
     lines = [
         f"## Desktop take-over migration smoke ({tag}, contract {MIGRATION_CONTRACT['source_pr']})",
@@ -539,6 +779,7 @@ def run_migration_smoke(
         ("m2a_journal_rollback", "M2a", lambda: _run_m2a(main_bundle=main_bundle, case_root=root / "ms-m2a", uv_cache=uv_cache, uv_python=uv_python)),
         ("m2b_journal_completed", "M2b", lambda: _run_m2b(main_bundle=main_bundle, case_root=root / "ms-m2b", uv_cache=uv_cache, uv_python=uv_python)),
         ("m3_stopped_home", "M3", lambda: {**matrix._run_case_b(main_bundle=main_bundle, case_root=root / "ms-m3", uv_cache=uv_cache, uv_python=uv_python), "id": "M3"}),
+        ("m5_trampoline_stop_refusal", "M5", lambda: _run_m5(main_bundle=main_bundle, case_root=root / "ms-m5", uv_cache=uv_cache, uv_python=uv_python)),
     )
     records: list[dict[str, Any]] = []
     any_failed = False

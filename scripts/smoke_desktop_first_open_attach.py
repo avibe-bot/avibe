@@ -226,6 +226,7 @@ STAGES = (
     "m2a_journal_rollback",
     "m2b_journal_completed",
     "m3_stopped_home",
+    "m5_trampoline_stop_refusal",
 )
 
 

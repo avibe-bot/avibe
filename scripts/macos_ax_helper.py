@@ -145,8 +145,9 @@ def dispatch_click_strategy(
         method = "cgevent_ax_center"
         effect_verified = True if verify_effect is None else bool(verify_effect())
 
+    succeeded = method != "none" and effect_verified
     return {
-        "clicked": ax_press_attempted or cgevent_attempted,
+        "clicked": succeeded,
         "method": method,
         "ax_press_attempted": ax_press_attempted,
         "ax_press_err": ax_press_err,
@@ -465,6 +466,7 @@ def click_matching_element(
     in_web_area: bool | None = True,
     dom_ids: frozenset[str] | None = None,
     label_substrings: tuple[str, ...] = (),
+    require_frame: bool = False,
     verify_after: Callable[[list[AXNode]], bool] | None = None,
     settle_seconds: float = 1.5,
     allow_cgevent_fallback: bool = True,
@@ -487,6 +489,7 @@ def click_matching_element(
             in_web_area=in_web_area,
             dom_ids=dom_ids,
             label_substrings=label_substrings,
+            require_frame=require_frame,
         )
         if not matched:
             return {"found": False, "clicked": False, "reason": "ax_target_not_found", "nodes_visited": len(nodes)}

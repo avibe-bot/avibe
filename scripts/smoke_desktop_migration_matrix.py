@@ -548,6 +548,8 @@ def evaluate_version_badge_popover_click(
     summary = {
         "clicked": bool(click_result.get("clicked")),
         "method": str(click_result.get("method") or "none"),
+        "click_reason": click_result.get("reason"),
+        "nodes_visited": click_result.get("nodes_visited"),
         "popover_opened": len(popover_matches) > 0,
         "popover_element_count": len(popover_matches),
         "skip_this_version_absent": len(skip_matches) == 0,
@@ -1076,12 +1078,37 @@ def _run_attach_and_cu_case(
         )
 
         # Phase 3 (Case A only, strictly after Phase 1+2 zero-mutation invariants passed):
-        # set setup_completed=true in isolated config so the Workbench sidebar renders
+        # set setup_completed=true in isolated config and restart the script service so
+        # the running service reloads it and renders the Workbench sidebar with
         # [data-version-chip], click it via AXPress -> CGEvent fallback, and assert the
         # update popover opens with 'Skip this version' absent.
         badge_click_summary: dict[str, Any] | None = None
         if check_version_badge and badge_summary is not None:
             _set_setup_completed_for_badge_click(avibe_home)
+            restart_res = subprocess.run(
+                [str(vibe_bin), "restart"],
+                cwd=case_root,
+                env=service_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=60,
+                check=False,
+            )
+            if restart_res.returncode != 0:
+                raise base.AttachAssertionError(f"phase3_restart_exit_{restart_res.returncode}")
+            intel_smoke.wait_for(
+                lambda: base.is_unmanaged_ready(intel_smoke.local_json("/ready"))
+                and intel_smoke.local_json("/health").get("status") == "ok"
+                and intel_smoke.local_json("/api/config").get("setup_completed") is True,
+                60,
+            )
+            phase3_before = base.take_snapshot(
+                avibe_home,
+                launch_agents,
+                real_launch_agents_dir=real_launch_agents,
+                launchctl_labels=base.current_launchctl_labels(),
+            )
             lines_before_phase3 = (
                 len(bootstrap_log.read_text(encoding="utf-8", errors="replace").splitlines())
                 if bootstrap_log.is_file()
@@ -1096,6 +1123,7 @@ def _run_attach_and_cu_case(
                 roles=frozenset({"AXButton", "AXPopUpButton"}),
                 in_web_area=True,
                 label_substrings=(cli_bundle.package_version, desktop_bundle.desktop_version, "v3."),
+                require_frame=True,
                 verify_after=lambda nodes: bool(
                     ax_helper.match_nodes(nodes, in_web_area=True, label_substrings=UPDATE_POPOVER_AX_LABELS)
                 ),
@@ -1114,16 +1142,19 @@ def _run_attach_and_cu_case(
             app_known_members = {}
             time.sleep(2)
             base.assert_post_quit_alive(
-                before,
+                phase3_before,
                 base.read_pid_file(avibe_home / "runtime/vibe.pid"),
                 base.read_pid_file(avibe_home / "runtime/vibe-ui.pid"),
-                service_alive=base.pid_alive(before.service_pid),
-                ui_alive=base.pid_alive(before.ui_pid),
+                service_alive=base.pid_alive(phase3_before.service_pid),
+                ui_alive=base.pid_alive(phase3_before.ui_pid),
                 ready_payload=intel_smoke.local_json("/ready"),
                 health_payload=intel_smoke.local_json("/health"),
             )
+            stop_pids = (phase3_before.service_pid, phase3_before.ui_pid)
+        else:
+            stop_pids = (before.service_pid, before.ui_pid)
 
-        _stop_cli_service(vibe_bin, case_root, service_env, (before.service_pid, before.ui_pid))
+        _stop_cli_service(vibe_bin, case_root, service_env, stop_pids)
         service_stopped = True
 
         bootstrap_lines = case_d.format_bootstrap_lines(bootstrap_text)
