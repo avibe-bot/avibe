@@ -630,6 +630,8 @@ pub enum TakeoverOutcome {
         failed_step: TakeoverStep,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<TakeoverFailureReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unrecovered_kind: Option<UnrecoveredStateKind>,
     },
 }
 
@@ -639,12 +641,16 @@ pub struct TakeoverOfferStatus {
     pub eligible: bool,
     pub should_prompt: bool,
     pub in_progress: bool,
+    #[serde(default)]
+    pub managed_by_desktop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_outcome_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_outcome: Option<TakeoverOutcome>,
 }
@@ -656,6 +662,61 @@ pub enum JournalRecoveryOutcome {
     CompletedAlreadyRunning,
     RolledBack,
     RollbackIncomplete,
+}
+
+/// Engine-derived classification of an unrecovered take-over state, matching
+/// `docs/plans/desktop-migration-unrecovered-state-table.md` so the shell
+/// picks the exact recovery card from engine facts rather than guessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrecoveredStateKind {
+    /// Stages 1–2: script launcher is intact and bundled Runtime is not serving under the fence.
+    CliLauncherIntact,
+    /// Stages 3b & 4a-i/ii: bundled Runtime is serving (`Presence::Mine`) under the fence,
+    /// so quitting and reopening Avibe Desktop enters case (a) to finish adoption.
+    DesktopReopen,
+    /// Stages 4a-iii & 4b: terminal trampoline is installed while `Presence::Mine` is NOT
+    /// serving (service `Absent` and backup unrestorable), so relaunch alone loops on
+    /// case (c) and only reinstalling the CLI restores a working script launcher.
+    ReinstallCli,
+}
+
+/// Pure discriminator mapping verified engine facts (`Presence`, launcher kind,
+/// and runtime pointer validity) to the three unrecovered card states:
+/// - `DesktopReopen` ONLY when `Presence::Mine { ready: true }` is actively serving
+///   (and if a trampoline is installed, its pointer is also usable).
+/// - Every other state with a trampoline (`Absent`, `Unknown`, `Mine { ready: false }`,
+///   or unusable pointer — including 4a-iii and 4b) yields `ReinstallCli`.
+/// - Script-launcher states without `Mine { ready: true }` yield `CliLauncherIntact`.
+pub fn classify_unrecovered_state(
+    presence: &Presence,
+    launcher_is_trampoline: bool,
+    pointer_valid: bool,
+) -> UnrecoveredStateKind {
+    if launcher_is_trampoline {
+        return if matches!(presence, Presence::Mine { ready: true }) && pointer_valid {
+            UnrecoveredStateKind::DesktopReopen
+        } else {
+            UnrecoveredStateKind::ReinstallCli
+        };
+    }
+    if matches!(presence, Presence::Mine { ready: true }) {
+        return UnrecoveredStateKind::DesktopReopen;
+    }
+    UnrecoveredStateKind::CliLauncherIntact
+}
+
+/// Inspects live engine facts (presence, launcher kind, and runtime pointer
+/// validity) to classify an unrecovered take-over state.
+pub async fn inspect_unrecovered_state<O: TakeoverOps>(ops: &O, launcher: &Path) -> UnrecoveredStateKind {
+    let presence = ops.probe_bundled_presence().await;
+    let launcher_is_trampoline = ops.is_trampoline_launcher(launcher).await;
+    let pointer_valid = if launcher_is_trampoline {
+        ops.has_valid_trampoline_pointer().await
+    } else {
+        false
+    };
+    classify_unrecovered_state(&presence, launcher_is_trampoline, pointer_valid)
 }
 
 /// Result of running one clean-env external script CLI verb.
@@ -800,6 +861,20 @@ pub trait TakeoverOps: Send + Sync {
     /// `launcher` was not yet replaced). Returns `true` iff the original script
     /// launcher is in place.
     async fn restore_trampoline_backup(&self, launcher: &Path, backup_dir: &Path) -> bool;
+
+    /// Returns `true` iff `launcher` is currently Desktop's terminal `vibe` trampoline.
+    async fn is_trampoline_launcher(&self, launcher: &Path) -> bool {
+        let path = launcher.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::trampoline::is_desktop_trampoline(&path))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` iff `current-runtime.json` is readable, valid, and points
+    /// at an existing bundled runtime root with its marker and Python interpreter.
+    async fn has_valid_trampoline_pointer(&self) -> bool {
+        false
+    }
 }
 
 /// Executes the take-over state machine once, with affirmative pre-checks
@@ -1033,6 +1108,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                     TakeoverOutcome::FailedRestoreIncomplete {
                         failed_step: TakeoverStep::AutostartOff,
                         reason,
+                        unrecovered_kind: None,
                     },
                     None,
                 )
@@ -1081,6 +1157,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 TakeoverOutcome::FailedRestoreIncomplete {
                     failed_step: TakeoverStep::StopScript,
                     reason: Some(TakeoverFailureReason::TargetChanged),
+                    unrecovered_kind: None,
                 },
                 None,
             )
@@ -1121,6 +1198,7 @@ pub async fn run_takeover<O: TakeoverOps>(
                 TakeoverOutcome::FailedRestoreIncomplete {
                     failed_step: TakeoverStep::JournalWrite,
                     reason: Some(TakeoverFailureReason::StoreWriteFailed),
+                    unrecovered_kind: None,
                 },
                 None,
             )
@@ -1774,6 +1852,7 @@ async fn rollback<O: TakeoverOps>(
                 } else {
                     TakeoverFailureReason::TargetChanged
                 })),
+                unrecovered_kind: None,
             },
             bundled_ready,
         );
@@ -1808,6 +1887,7 @@ async fn rollback<O: TakeoverOps>(
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step,
                 reason: Some(TakeoverFailureReason::BundledRollbackFailed),
+                unrecovered_kind: None,
             },
             None,
         );
@@ -1838,6 +1918,7 @@ async fn rollback<O: TakeoverOps>(
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step,
                 reason: reason.or(Some(TakeoverFailureReason::ReleaseTimedOut)),
+                unrecovered_kind: None,
             },
             None,
         );
@@ -1886,7 +1967,11 @@ async fn rollback<O: TakeoverOps>(
     let outcome = if restored {
         TakeoverOutcome::FailedRestored { failed_step, reason }
     } else {
-        TakeoverOutcome::FailedRestoreIncomplete { failed_step, reason }
+        TakeoverOutcome::FailedRestoreIncomplete {
+            failed_step,
+            reason,
+            unrecovered_kind: None,
+        }
     };
     (outcome, None)
 }
@@ -2288,6 +2373,20 @@ impl TakeoverOps for HostTakeoverOps {
         .await
         .unwrap_or(false)
     }
+
+    async fn has_valid_trampoline_pointer(&self) -> bool {
+        let Some(install_root) = self.host.private_install_root() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            let Some(pointer_path) = crate::trampoline::pointer_path_for_install_root(&install_root) else {
+                return false;
+            };
+            crate::trampoline::is_current_runtime_pointer_usable(&pointer_path)
+        })
+        .await
+        .unwrap_or(false)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2469,10 +2568,21 @@ fn run_bounded_process(mut command: Command, timeout: Duration, max_stdout_bytes
     }
 }
 
+/// Cached results of the read-only heavy pre-checks (database revision and
+/// verified script launcher) so passive status polls and Settings opens do not
+/// respawn Python or a login shell once computed for `(home, app_version, runtime_version)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedHeavyPrecheck {
+    pub home: PathBuf,
+    pub app_version: String,
+    pub runtime_version: String,
+    pub db_check: DatabaseRevisionCheck,
+    pub launcher_ok: bool,
+}
+
 /// Evaluates whether the current external adoption is eligible for take-over
 /// without modifying any state. Surfaces typed refusal codes upfront when the
-/// build has no bundle, the adoption is unbound, or the script version check
-/// is newer or unavailable.
+/// build has no bundle, the adoption is unbound, or any pre-check refuses.
 pub async fn inspect_offer_status<O: TakeoverOps>(
     ops: &O,
     store: &MigrationStore,
@@ -2480,41 +2590,72 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
     in_progress: bool,
     last_outcome: Option<TakeoverOutcome>,
 ) -> TakeoverOfferStatus {
+    let (status, _) =
+        inspect_offer_status_cached(ops, store, has_external_adoption, in_progress, last_outcome, None).await;
+    status
+}
+
+/// Like [`inspect_offer_status`], reusing `cached` when `(home, app_version,
+/// runtime_version)` matches so passive Settings opens and status polls spawn
+/// zero subprocesses, and returning any freshly computed cache entry.
+pub async fn inspect_offer_status_cached<O: TakeoverOps>(
+    ops: &O,
+    store: &MigrationStore,
+    has_external_adoption: bool,
+    in_progress: bool,
+    last_outcome: Option<TakeoverOutcome>,
+    cached: Option<&CachedHeavyPrecheck>,
+) -> (TakeoverOfferStatus, Option<CachedHeavyPrecheck>) {
     if !ops.is_supported_platform() {
-        return TakeoverOfferStatus {
-            eligible: false,
-            should_prompt: false,
-            in_progress: false,
-            app_version: None,
-            runtime_version: None,
-            refusal_code: Some("unsupported_platform".to_owned()),
-            last_outcome,
-        };
+        return (
+            TakeoverOfferStatus {
+                eligible: false,
+                should_prompt: false,
+                in_progress: false,
+                managed_by_desktop: false,
+                app_version: None,
+                runtime_version: None,
+                refusal_code: Some("unsupported_platform".to_owned()),
+                last_outcome_id: None,
+                last_outcome,
+            },
+            None,
+        );
     }
     let app_version = ops.bundled_runtime_version();
     if !has_external_adoption || !ops.has_bundled_runtime() {
-        return TakeoverOfferStatus {
-            eligible: false,
-            should_prompt: false,
-            in_progress,
-            app_version,
-            runtime_version: None,
-            refusal_code: (!ops.has_bundled_runtime() && has_external_adoption)
-                .then(|| "bundled_unavailable".to_owned()),
-            last_outcome,
-        };
+        return (
+            TakeoverOfferStatus {
+                eligible: false,
+                should_prompt: false,
+                in_progress,
+                managed_by_desktop: false,
+                app_version,
+                runtime_version: None,
+                refusal_code: (!ops.has_bundled_runtime() && has_external_adoption)
+                    .then(|| "bundled_unavailable".to_owned()),
+                last_outcome_id: None,
+                last_outcome,
+            },
+            None,
+        );
     }
 
     let Some(avibe_home) = ops.bound_avibe_home().and_then(|h| normalize_home_path(&h)) else {
-        return TakeoverOfferStatus {
-            eligible: false,
-            should_prompt: false,
-            in_progress,
-            app_version,
-            runtime_version: None,
-            refusal_code: Some("target_changed".to_owned()),
-            last_outcome,
-        };
+        return (
+            TakeoverOfferStatus {
+                eligible: false,
+                should_prompt: false,
+                in_progress,
+                managed_by_desktop: false,
+                app_version,
+                runtime_version: None,
+                refusal_code: Some("target_changed".to_owned()),
+                last_outcome_id: None,
+                last_outcome,
+            },
+            None,
+        );
     };
 
     let has_pending = store.has_pending_journal(&avibe_home);
@@ -2523,28 +2664,83 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
     let valid_app_version = app_version.filter(|v| normalize_to_pep440(v).is_some());
     let valid_runtime_version = raw_runtime_version.filter(|v| normalize_to_pep440(v).is_some());
 
+    let mut fresh_cache: Option<CachedHeavyPrecheck> = None;
     let refusal_code = if has_pending {
         Some("pending_recovery".to_owned())
     } else {
-        match (valid_runtime_version.as_deref(), valid_app_version.as_deref()) {
+        let version_refusal = match (valid_runtime_version.as_deref(), valid_app_version.as_deref()) {
             (Some(script_ver), Some(bundled_ver)) => match compare_script_vs_bundled_version(script_ver, bundled_ver) {
                 VersionCompatibility::Compatible => None,
                 VersionCompatibility::ScriptNewer { .. } => Some("newer_runtime".to_owned()),
                 VersionCompatibility::Unparseable => Some("version_check_unavailable".to_owned()),
             },
             _ => Some("version_check_unavailable".to_owned()),
+        };
+        if version_refusal.is_some() {
+            version_refusal
+        } else {
+            let (app_ver, script_ver) = (
+                valid_app_version.as_deref().unwrap_or_default(),
+                valid_runtime_version.as_deref().unwrap_or_default(),
+            );
+            let cache_hit = cached.filter(|entry| {
+                entry.home == avibe_home && entry.app_version == app_ver && entry.runtime_version == script_ver
+            });
+            let (db_check, launcher_ok) = if let Some(hit) = cache_hit {
+                (hit.db_check, hit.launcher_ok)
+            } else {
+                let db_check = ops.check_database_revision(&avibe_home).await;
+                let launcher_ok = if db_check == DatabaseRevisionCheck::Compatible {
+                    ops.resolve_verified_script_launcher(&avibe_home).await.is_ok()
+                } else {
+                    false
+                };
+                // Cache only stable results (all checks passed, or database ahead of
+                // this app version — which invalidates automatically when app_version
+                // changes). Never cache transient `Unavailable` or `unverified_launcher`
+                // failures so re-running the install script or clearing a transient
+                // timeout recovers immediately when Settings › General reopens.
+                let cacheable = db_check == DatabaseRevisionCheck::Ahead
+                    || (db_check == DatabaseRevisionCheck::Compatible && launcher_ok);
+                if cacheable {
+                    fresh_cache = Some(CachedHeavyPrecheck {
+                        home: avibe_home.clone(),
+                        app_version: app_ver.to_owned(),
+                        runtime_version: script_ver.to_owned(),
+                        db_check,
+                        launcher_ok,
+                    });
+                }
+                (db_check, launcher_ok)
+            };
+            match db_check {
+                DatabaseRevisionCheck::Ahead => Some("database_ahead".to_owned()),
+                DatabaseRevisionCheck::Unavailable => Some("database_check_unavailable".to_owned()),
+                DatabaseRevisionCheck::Compatible => {
+                    if launcher_ok {
+                        None
+                    } else {
+                        Some("unverified_launcher".to_owned())
+                    }
+                }
+            }
         }
     };
 
-    TakeoverOfferStatus {
-        eligible: true,
-        should_prompt: should_prompt && refusal_code.is_none(),
-        in_progress,
-        app_version: valid_app_version,
-        runtime_version: valid_runtime_version,
-        refusal_code,
-        last_outcome,
-    }
+    (
+        TakeoverOfferStatus {
+            eligible: true,
+            should_prompt: should_prompt && refusal_code.is_none(),
+            in_progress,
+            managed_by_desktop: false,
+            app_version: valid_app_version,
+            runtime_version: valid_runtime_version,
+            refusal_code,
+            last_outcome_id: None,
+            last_outcome,
+        },
+        fresh_cache,
+    )
 }
 
 /// Inputs for verifying the stable script launcher on an Avibe home.
@@ -4143,6 +4339,7 @@ mod tests {
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::AutostartOff,
                 reason: Some(TakeoverFailureReason::AutostartDisableFailed),
+                unrecovered_kind: None,
             }
         );
         assert!(!store.load_pending_journals().is_empty());
@@ -4164,6 +4361,7 @@ mod tests {
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::WaitRelease,
                 reason: Some(TakeoverFailureReason::ReleaseTimedOut),
+                unrecovered_kind: None,
             }
         );
         assert!(
@@ -4257,6 +4455,7 @@ mod tests {
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::InstallTrampoline,
                 reason: Some(TakeoverFailureReason::StoreWriteFailed),
+                unrecovered_kind: None,
             }
         );
         assert!(ops.events().contains(&"stop_bundled_for_rollback".to_owned()));
@@ -4289,6 +4488,7 @@ mod tests {
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::BundledReady,
                 reason: Some(TakeoverFailureReason::BundledNotReady),
+                unrecovered_kind: None,
             }
         );
         assert!(
@@ -5105,6 +5305,7 @@ mod tests {
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::InstallTrampoline,
                 reason: Some(TakeoverFailureReason::TrampolineInstallFailed),
+                unrecovered_kind: None,
             }
         );
         assert!(
@@ -5372,6 +5573,7 @@ mod tests {
             TakeoverOutcome::FailedRestoreIncomplete {
                 failed_step: TakeoverStep::RecordCompleted,
                 reason: Some(TakeoverFailureReason::StoreWriteFailed),
+                unrecovered_kind: None,
             }
         );
         assert!(

@@ -9,6 +9,7 @@ import { SUPPORT_EMAIL } from '../lib/support';
 import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
   DEFAULT_SUPPORT_EMAIL,
+  INSTALL_SCRIPT_COMMAND,
   projectBootstrapCard,
   selectLocale,
   type BootstrapCatalog,
@@ -760,5 +761,97 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       expect(card.helpEl.hidden).toBe(true);
       expect(card.originEl.textContent).toBe(LOOPBACK_ORIGIN);
     }
+  });
+
+  it('renders takeover progress and unrecovered cards with locked zh copy and immediate keepOpen hint', () => {
+    const locked = loadLockedCopy();
+
+    const runningCodes = [
+      'takeover_stopping',
+      'takeover_starting',
+      'takeover_updating_cli',
+      'takeover_rolling_back',
+      'takeover_recovering',
+    ] as const;
+
+    for (const code of runningCodes) {
+      const zhView = projectBootstrapCard(
+        status({ phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false }),
+        zhCatalog,
+        { slow: false },
+      );
+      expect(zhView.message).toBe(locked.get(`bootstrap.${code}.zh`));
+      expect(zhView.hint).toBe(locked.get('bootstrap.takeoverKeepOpen.zh'));
+      expect(zhView.showHint).toBe(true);
+      expect(zhView.showTrack).toBe(true);
+      expect(zhView.origin).toBeNull();
+      expect(zhView.showActions).toBe(false);
+
+      const enView = projectBootstrapCard(
+        status({ phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false }),
+        enCatalog,
+        { slow: false },
+      );
+      expect(enView.message).toBe(enCatalog.notices[code]);
+      expect(enView.hint).toBe(enCatalog.takeoverKeepOpen);
+      expect(enView.showHint).toBe(true);
+      expect(enView.showTrack).toBe(true);
+      expect(enView.origin).toBeNull();
+    }
+
+    const zhCli = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered_cli' }, retryable: true }),
+      zhCatalog,
+    );
+    expect(zhCli.message).toBe(locked.get('bootstrap.takeover_unrecovered_cli.do.zh'));
+    expect(zhCli.hint).toBe(locked.get('bootstrap.takeover_unrecovered_cli.why.zh'));
+    expect(zhCli.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
+    expect(zhCli.hintParts).toEqual([
+      { kind: 'nowrap', text: '上次切换没有完成，也没能自动恢复。' },
+      { kind: 'nowrap', text: '数据和会话都还在。' },
+    ]);
+    expect(zhCli.showTrack).toBe(false);
+    expect(zhCli.showRetry).toBe(true);
+    expect(zhCli.showHelp).toBe(false);
+    expect(zhCli.origin).toBeNull();
+
+    const zhDesktop = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered_desktop' }, retryable: false }),
+      zhCatalog,
+    );
+    expect(zhDesktop.message).toBe(locked.get('bootstrap.takeover_unrecovered_desktop.do.zh'));
+    expect(zhDesktop.hint).toBe(locked.get('bootstrap.takeover_unrecovered_desktop.why.zh'));
+    expect(zhDesktop.showTrack).toBe(false);
+    expect(zhDesktop.showRetry).toBe(false);
+    expect(zhDesktop.showActions).toBe(false);
+    expect(zhDesktop.origin).toBeNull();
+
+    const zhReinstall = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered_reinstall' }, retryable: true }),
+      zhCatalog,
+    );
+    expect(zhReinstall.message).toBe(locked.get('bootstrap.takeover_unrecovered_reinstall.do.zh'));
+    expect(zhReinstall.hint).toBe(locked.get('bootstrap.takeover_unrecovered_reinstall.why.zh'));
+    expect(zhReinstall.showTrack).toBe(false);
+    expect(zhReinstall.showRetry).toBe(true);
+    expect(zhReinstall.origin).toBe(INSTALL_SCRIPT_COMMAND);
+
+    const container = document.createElement('div');
+    const card = mountBootstrapCard(container, '/logo.png');
+    applyBootstrapCardView(card, zhCli, zhCatalog);
+    expect(card.messageEl.querySelector('.desktop-bootstrap__command')?.textContent).toBe('vibe start');
+    expect(card.hintEl.querySelectorAll('.desktop-bootstrap__nowrap')).toHaveLength(2);
+    expect(card.retryEl.hidden).toBe(false);
+    expect(card.originRowEl.hidden).toBe(true);
+
+    applyBootstrapCardView(card, zhReinstall, zhCatalog);
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(INSTALL_SCRIPT_COMMAND);
+    expect(card.retryEl.hidden).toBe(false);
+
+    applyBootstrapCardView(card, zhDesktop, zhCatalog);
+    expect(card.retryEl.hidden).toBe(true);
+    expect(card.actionsEl.hidden).toBe(true);
+    expect(card.originRowEl.hidden).toBe(true);
   });
 });

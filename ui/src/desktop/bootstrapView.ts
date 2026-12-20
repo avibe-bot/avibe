@@ -29,7 +29,12 @@ export type PlainNoticeCode =
   | 'database_migration_timeout'
   | 'workbench_navigation_failed'
   | 'database_disk_full'
-  | 'database_disk_full_unconfirmed';
+  | 'database_disk_full_unconfirmed'
+  | 'takeover_stopping'
+  | 'takeover_starting'
+  | 'takeover_updating_cli'
+  | 'takeover_rolling_back'
+  | 'takeover_recovering';
 
 export type StructuredNoticeCode =
   | 'registry_link_target_missing'
@@ -41,7 +46,10 @@ export type StructuredNoticeCode =
   | 'partial_cut_waiting_for_process'
   | 'partial_cut_record_conflict'
   | 'device_recovery_failed'
-  | 'device_recovery_busy';
+  | 'device_recovery_busy'
+  | 'takeover_unrecovered_cli'
+  | 'takeover_unrecovered_desktop'
+  | 'takeover_unrecovered_reinstall';
 
 export type DiskSpaceNoticeCode = 'insufficient_disk_space';
 
@@ -83,6 +91,7 @@ export interface BootstrapCatalog {
   notRunningTitle: string;
   shellUnavailable: string;
   slowStart: string;
+  takeoverKeepOpen: string;
   genericFailure: string;
   notices: Record<PlainNoticeCode, string>
     & Record<StructuredNoticeCode, StructuredNoticeEntry>
@@ -119,6 +128,12 @@ export interface BootstrapCardView {
 }
 
 export const DEFAULT_SUPPORT_EMAIL = 'support@avibe.bot';
+
+/**
+ * Canonical public command-line install command from `avibe-docs/get-started/install.mdx`,
+ * `docs/INSTALL_FOR_AI.md`, and `.github/workflows/installer-guard.yml`.
+ */
+export const INSTALL_SCRIPT_COMMAND = 'curl -fsSL https://avibe.bot/install.sh | bash';
 
 const MAIL_SUPPORT_TOKEN = '<mail>{{support}}</mail>';
 const INLINE_UNBROKEN_PATTERN = /\b(vibe (?:status|start|stop|restart|upgrade))|\b(\d+(?:\.\d+)? GB)\b/g;
@@ -170,6 +185,22 @@ export const NOTICE_CODES: ReadonlySet<string> = new Set<NoticeCode>([
   'device_recovery_failed',
   'device_recovery_busy',
   'insufficient_disk_space',
+  'takeover_stopping',
+  'takeover_starting',
+  'takeover_updating_cli',
+  'takeover_rolling_back',
+  'takeover_recovering',
+  'takeover_unrecovered_cli',
+  'takeover_unrecovered_desktop',
+  'takeover_unrecovered_reinstall',
+]);
+
+const TAKEOVER_RUNNING_NOTICE_CODES: ReadonlySet<string> = new Set([
+  'takeover_stopping',
+  'takeover_starting',
+  'takeover_updating_cli',
+  'takeover_rolling_back',
+  'takeover_recovering',
 ]);
 
 const TENTH_GB_BYTES = 100_000_000;
@@ -351,6 +382,21 @@ function resolveNotice(
     }
     return renderNoticeEntry(entry, {}, supportEmail, notice.path);
   }
+  if (
+    code === 'takeover_unrecovered_cli'
+    || code === 'takeover_unrecovered_desktop'
+    || code === 'takeover_unrecovered_reinstall'
+  ) {
+    const structured = catalog.notices[code];
+    const messageParts = renderTemplateParts(structured.do, {}, supportEmail);
+    // Keep each Chinese sentence on its own line, matching `ui/design: desktop/takeover/unrecovered`.
+    const cjkSentences = structured.why.split(/(?<=。)/).filter((part) => part.length > 0);
+    const hintParts = cjkSentences.length > 1
+      ? cjkSentences.map((sentence): BootstrapMessagePart => ({ kind: 'nowrap', text: sentence }))
+      : renderTemplateParts(structured.why, {}, supportEmail);
+    const detail = code === 'takeover_unrecovered_reinstall' ? INSTALL_SCRIPT_COMMAND : null;
+    return { messageParts, hintParts, detail };
+  }
   return renderNoticeEntry(entry, {}, supportEmail);
 }
 
@@ -425,6 +471,7 @@ export function projectBootstrapCard(
   // Still starting while the service updates its database: the same first
   // line, and the second line, once the wait is long, says why and what to do.
   const migrating = status.notice.code === 'database_migrating';
+  const takeoverRunning = TAKEOVER_RUNNING_NOTICE_CODES.has(status.notice.code);
   const externalReconnect = status.notice.external_reconnect === true;
   const resolved = migrating
     ? renderNoticeEntry(catalog.notices.starting, {}, supportEmail)
@@ -432,9 +479,11 @@ export function projectBootstrapCard(
   const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready' && (!externalReconnect || migrating);
   const hintParts = resolved.hintParts.length > 0
     ? resolved.hintParts
-    : showSlow
-      ? plainParts(migrating ? catalog.notices.database_migrating : catalog.slowStart)
-      : [];
+    : takeoverRunning
+      ? plainParts(catalog.takeoverKeepOpen)
+      : showSlow
+        ? plainParts(migrating ? catalog.notices.database_migrating : catalog.slowStart)
+        : [];
   const hint = hintParts.length > 0 ? joinParts(hintParts) : null;
   const origin = isFailed ? (resolved.detail ?? fallbackOrigin) : null;
 

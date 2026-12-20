@@ -732,3 +732,24 @@ describe('General settings — tips on the home', () => {
     }
   });
 });
+
+describe('General settings — desktop take-over row placement', () => {
+  it('places the take-over row immediately after the remote-update row when eligible', async () => {
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { configurable: true, value: true });
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'desktop_remote_install_allowed') return false;
+      if (command === 'desktop_migration_status') {
+        return { eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false };
+      }
+      throw new Error(`unexpected ${command}`);
+    });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: { invoke } });
+
+    renderPage();
+
+    const remoteTitle = await screen.findByText(en.settings.general.remoteInstallTitle);
+    const takeoverTitle = await screen.findByText(en.desktopTakeover.settings.title);
+    const order = remoteTitle.compareDocumentPosition(takeoverTitle);
+    expect(Boolean(order & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+  });
+});

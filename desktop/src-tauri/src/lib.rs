@@ -1533,17 +1533,28 @@ struct WindowSink {
 
 impl StatusSink for WindowSink {
     fn publish(&self, status: BootstrapStatus) {
-        if let Ok(mut links) = self.app.state::<Mutex<DeepLinks>>().lock() {
-            links.observe_bootstrap(&status);
-        }
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some(status.clone());
-        }
-        refresh_runtime_tray(&self.app, TrayRuntimeState::from_status(&status));
-        // Addressed to the shell's window specifically: a broadcast would also
-        // reach the Workbench after navigation.
-        let _ = self.app.emit_to(MAIN_WINDOW, STATUS_EVENT, status);
+        publish_bootstrap_status_into(&self.app, &self.latest, status);
     }
+}
+
+/// Publishes one [`BootstrapStatus`] to `DeepLinks`, `Shell.latest`, the tray,
+/// and the main window's `bootstrap-status` event stream.
+pub(crate) fn publish_bootstrap_status(app: &AppHandle, status: BootstrapStatus) {
+    let latest = app.state::<Shell>().latest.clone();
+    publish_bootstrap_status_into(app, &latest, status);
+}
+
+fn publish_bootstrap_status_into(app: &AppHandle, latest: &Mutex<Option<BootstrapStatus>>, status: BootstrapStatus) {
+    if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
+        links.observe_bootstrap(&status);
+    }
+    if let Ok(mut guard) = latest.lock() {
+        *guard = Some(status.clone());
+    }
+    refresh_runtime_tray(app, TrayRuntimeState::from_status(&status));
+    // Addressed to the shell's window specifically: a broadcast would also
+    // reach the Workbench after navigation.
+    let _ = app.emit_to(MAIN_WINDOW, STATUS_EVENT, status);
 }
 
 /// Rejects any caller that is not the shell's own bootstrap page.
@@ -1692,10 +1703,69 @@ fn bootstrap_status(window: Webview, app: AppHandle) -> Result<Option<BootstrapS
 
 /// Starts another bootstrap run after a failure. Returns as soon as the run is
 /// scheduled; progress arrives through [`STATUS_EVENT`].
+///
+/// When no pending take-over journal exists for the CURRENT `AVIBE_HOME` (fresh
+/// install, upgraded home, or ordinary recovery — even if another home has a
+/// stale journal), executes the exact `spawn_bootstrap(..., Retry)` path
+/// without touching `desktop-migration.json`. When THIS home has an unrecovered
+/// take-over journal, reconciles that journal first (`takeover_recovering`)
+/// before handing off to bootstrap or re-showing `takeover_unrecovered`.
 #[tauri::command]
 fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
     ensure_shell_ui(&window)?;
+    dispatch_bootstrap_retry(app, true)
+}
+
+fn dispatch_bootstrap_retry(app: AppHandle, allow_recovery: bool) -> Result<bool, String> {
+    if allow_recovery && migration::has_pending_journal_for_current_home(&app) {
+        return Ok(spawn_retry_journal_recovery_and_bootstrap(app));
+    }
     Ok(spawn_bootstrap(app, BootstrapTrigger::Retry))
+}
+
+fn spawn_retry_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
+    if !app.state::<Shell>().is_bootstrap_ready() {
+        return false;
+    }
+    let activity = app.state::<Shell>().activity.clone();
+    if activity
+        .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    tauri::async_runtime::spawn(async move {
+        match migration::recover_pending_journal_for_current_home(&app).await {
+            migration::StartupRecoveryResult::Unrecovered(code) => {
+                publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(code));
+                let _ = app.state::<Shell>().activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_IDLE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                refresh_latest_tray(&app);
+            }
+            // Positive reconciliation cleared the temporary startup-recovery fence
+            // and proved a live service is running; Recovery adopts either `Mine`
+            // or `Unmanaged` without forcing a handover.
+            migration::StartupRecoveryResult::Recovered => {
+                spawn_owned_bootstrap(app, BootstrapTrigger::Recovery);
+            }
+            // If the current home's journal vanished between the fast check and
+            // recovery, release activity and preserve the exact original Retry trigger.
+            migration::StartupRecoveryResult::NonePending => {
+                let _ = app.state::<Shell>().activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_IDLE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                let _ = dispatch_bootstrap_retry(app, false);
+            }
+        }
+    });
+    true
 }
 
 /// Opens installation guidance in the system browser.
@@ -2136,6 +2206,42 @@ fn return_to_bootstrap(app: &AppHandle) -> bool {
     true
 }
 
+/// Navigates the main window to the shell's bootstrap page for live take-over
+/// progress, returning `true` ONLY when `window.navigate(bootstrap_url)`
+/// actually ran and succeeded (unlike `restore_bootstrap_view`, never returns
+/// `true` without navigating when `instance_client` withholds window ownership).
+pub(crate) fn return_to_bootstrap_page(app: &AppHandle) -> bool {
+    let client_enabled = instance_client::enabled(app);
+    let _client_navigation = instance_client::bootstrap_navigation(app);
+    if client_enabled && _client_navigation.is_none() {
+        return false;
+    }
+    let (Some(bootstrap_url), latest) = ({
+        let shell = app.state::<Shell>();
+        (
+            shell.bootstrap_url.lock().ok().and_then(|url| url.clone()),
+            shell.latest.clone(),
+        )
+    }) else {
+        return false;
+    };
+    if !is_shell_ui_url(&bootstrap_url) {
+        return false;
+    }
+    let Some(window) = instance_client::active_webview(app) else {
+        return false;
+    };
+    if let Ok(mut latest) = latest.lock() {
+        *latest = None;
+    }
+    if window.navigate(bootstrap_url).is_err() {
+        return false;
+    }
+    let _ = set_active_origin(app, None);
+    notifications::stop(app);
+    true
+}
+
 /// Restores the exact bootstrap URL captured before the first navigation. It is
 /// a bundled Tauri page in production and the fixed Vite dev URL in development.
 fn restore_bootstrap_view(app: &AppHandle) -> bool {
@@ -2483,12 +2589,23 @@ fn start_bootstrap_when_shell_url_ready(
                     .is_ok()
                 {
                     tauri::async_runtime::spawn(async move {
-                        let trigger = if migration::recover_pending_journals_on_startup(&app).await {
-                            BootstrapTrigger::Recovery
-                        } else {
-                            BootstrapTrigger::Launch
-                        };
-                        spawn_owned_bootstrap(app, trigger);
+                        match migration::recover_pending_journals_on_startup(&app).await {
+                            migration::StartupRecoveryResult::Unrecovered(code) => {
+                                publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(code));
+                                let _ = app.state::<Shell>().activity.compare_exchange(
+                                    ACTIVITY_BOOTSTRAP,
+                                    ACTIVITY_IDLE,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                                refresh_latest_tray(&app);
+                            }
+                            migration::StartupRecoveryResult::NonePending
+                            | migration::StartupRecoveryResult::Recovered => {
+                                let trigger = BootstrapTrigger::Launch;
+                                spawn_owned_bootstrap(app, trigger);
+                            }
+                        }
                     });
                 }
             }
@@ -3480,7 +3597,8 @@ pub fn run() {
             desktop_voice::desktop_voice_list_devices,
             migration::desktop_migration_status,
             migration::desktop_migration_dismiss,
-            migration::desktop_migration_start
+            migration::desktop_migration_start,
+            migration::desktop_migration_ack_outcome
         ])
         .setup(|app| {
             show_entry::refresh_installed(app.handle());

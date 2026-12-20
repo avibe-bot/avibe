@@ -89,6 +89,9 @@ ALLOWED: dict[str, str] = {
     "vibe/i18n/zh.json:info.genericFooter": _DEFERRED,
     "vibe/i18n/en.json:command.setup.unsupportedBackend": _DEFERRED,
     "vibe/i18n/zh.json:command.setup.unsupportedBackend": _DEFERRED,
+    "ui/src/i18n/en.json:desktopTakeover.dialog.bodySecond": (
+        "refers to user work interrupted by service restart, not unfinished product state (Product 2026-12-21)"
+    ),
 }
 
 

@@ -84,6 +84,8 @@ export interface WorkbenchFixtures {
   /** The desktop shell answers Computer Use's native actions: turning it on, or on and off
    *  (`computerUseShellActions()`). Its calls never settle, so a frame shows a change in flight. */
   desktopComputerUse?: 'on' | 'on-off';
+  /** The desktop shell's `desktop_migration_status` reply for CLI-to-Desktop take-over frames. */
+  desktopTakeoverStatus?: import('@/lib/desktopShell').DesktopTakeoverStatus;
   /** The desktop app shares the Show this window displays (`__AVIBE_DESKTOP_SHOW_SHARE__`); with `desktopShell`.
    *  The design browser has no Tauri command channel, so a share does not start. */
   desktopShowShare?: boolean;

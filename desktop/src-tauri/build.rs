@@ -168,6 +168,7 @@ fn main() {
         "desktop_migration_status",
         "desktop_migration_dismiss",
         "desktop_migration_start",
+        "desktop_migration_ack_outcome",
     ]);
     let mut attributes = tauri_build::Attributes::new().app_manifest(manifest);
     // tauri-build embeds its Windows application manifest, which binds Common
