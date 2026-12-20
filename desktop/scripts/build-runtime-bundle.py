@@ -903,6 +903,9 @@ def private_probe_environment(probe_home: Path, node: Path, npm_cli: Path, paylo
         "AVIBE_DESKTOP_BACKENDS_ROOT": str(probe_home / "backends"),
         "AVIBE_DESKTOP_MANAGED_RUNTIME": "1",
         "AVIBE_DESKTOP_RUNTIME_ROOT": str(payload),
+        "AVIBE_DESKTOP_RUNTIME_ID": hashlib.sha256(
+            f"avibe-probe:{probe_home}:{payload}".encode("utf-8")
+        ).hexdigest(),
         "VIBE_INSTALL_SKIP_SHOW_RUNTIME": "1",
         "VIBE_INSTALL_SKIP_ASKILL": "1",
         "VIBE_ASKILL_AUTO_UPDATE": "0",
@@ -945,9 +948,11 @@ def stop_private_runtime(command: list[str], work_dir: Path, env: dict[str, str]
     DEVNULL would discard the stop's own account of what it found, which is the
     other half of the same problem. Both are captured and handed back.
     """
+    runtime_id = env.get("AVIBE_DESKTOP_RUNTIME_ID", "").strip()
+    stop_args = ["stop", "--expect-runtime-id", runtime_id] if runtime_id else ["stop"]
     try:
         result = subprocess.run(
-            [*command, "stop"],
+            [*command, *stop_args],
             cwd=work_dir,
             env=env,
             check=False,
