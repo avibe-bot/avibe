@@ -403,6 +403,89 @@ describe('BoardPhone', () => {
     ).toBe('true');
     expect(screen.queryByText('这一列现在没有会话')).toBeNull();
   });
+
+  it('preserves the user-selected phone column and scroll position during live feed updates while open', () => {
+    const initialVm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5')],
+      sessions: [
+        makeSession('g1', 'pm', 'go', { title: '进行一', line: '在做' }),
+        makeSession('w1', 'pm', 'wait', { title: '等待一', waits_on: 'CI' }),
+      ],
+      asks: [],
+    });
+
+    const { container, rerender } = render(
+      <BoardPhone
+        lanes={initialVm.lanes}
+        counts={initialVm.counts}
+        botCount={initialVm.botCount}
+        totalSessions={initialVm.totalSessions}
+        firstNonEmptyPhase={initialVm.firstNonEmptyPhase}
+        open
+        now={NOW}
+      />,
+    );
+
+    const scroller = container.querySelector('[data-live-scroller]') as HTMLElement;
+    const cols = Array.from(scroller.children) as HTMLElement[];
+    cols.forEach((col, index) => {
+      Object.defineProperty(col, 'offsetLeft', { configurable: true, value: 16 + index * 340 });
+    });
+
+    // User switches to Waiting while board is open.
+    fireEvent.click(container.querySelector('[data-live-count="wait"]')!);
+    scroller.scrollLeft = 680;
+    expect(
+      container.querySelector('[data-live-count="wait"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
+
+    // Live feed update introduces a stuck Session, shifting firstNonEmptyPhase from `go` to `stuck`.
+    const updatedVm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '在带 2.5')],
+      sessions: [
+        makeSession('st1', 'pm', 'stuck', { title: '新卡住', line: '被拦下' }),
+        makeSession('g1', 'pm', 'go', { title: '进行一', line: '在做' }),
+        makeSession('w1', 'pm', 'wait', { title: '等待一', waits_on: 'CI' }),
+      ],
+      asks: [],
+    });
+    expect(updatedVm.firstNonEmptyPhase).toBe('stuck');
+
+    rerender(
+      <BoardPhone
+        lanes={updatedVm.lanes}
+        counts={updatedVm.counts}
+        botCount={updatedVm.botCount}
+        totalSessions={updatedVm.totalSessions}
+        firstNonEmptyPhase={updatedVm.firstNonEmptyPhase}
+        open
+        now={NOW}
+      />,
+    );
+
+    // Strip selection and scrollLeft stay on Waiting instead of jumping to Stuck.
+    expect(
+      container.querySelector('[data-live-count="wait"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(scroller.scrollLeft).toBe(680);
+
+    // Closing resets back to the latest firstNonEmptyPhase (`stuck`).
+    rerender(
+      <BoardPhone
+        lanes={updatedVm.lanes}
+        counts={updatedVm.counts}
+        botCount={updatedVm.botCount}
+        totalSessions={updatedVm.totalSessions}
+        firstNonEmptyPhase={updatedVm.firstNonEmptyPhase}
+        open={false}
+        now={NOW}
+      />,
+    );
+    expect(
+      container.querySelector('[data-live-count="stuck"]')?.getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(scroller.scrollLeft).toBe(0);
+  });
 });
 
 describe('LivePage dual-layout mount & toggle', () => {

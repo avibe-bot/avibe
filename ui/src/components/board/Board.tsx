@@ -647,12 +647,20 @@ export function BoardPhone({
   const verticalRef = React.useRef<HTMLDivElement>(null);
   const scrollerRef = React.useRef<HTMLDivElement>(null);
   const [prevOpen, setPrevOpen] = React.useState(open);
-  const [userPicked, setUserPicked] = React.useState<BoardPhase | null>(null);
+  const [activePhase, setActivePhase] = React.useState<BoardPhase | null>(() =>
+    open ? (pickedOverride ?? firstNonEmptyPhase) : null,
+  );
+  const [snapPhase, setSnapPhase] = React.useState<BoardPhase>(
+    pickedOverride ?? firstNonEmptyPhase,
+  );
   if (prevOpen !== open) {
+    const landing = pickedOverride ?? firstNonEmptyPhase;
     setPrevOpen(open);
-    if (userPicked !== null) setUserPicked(null);
+    setActivePhase(open ? landing : null);
+    setSnapPhase(landing);
   }
-  const picked = pickedOverride ?? (open ? (userPicked ?? firstNonEmptyPhase) : firstNonEmptyPhase);
+  const picked = pickedOverride ?? (open ? (activePhase ?? firstNonEmptyPhase) : firstNonEmptyPhase);
+  const syncTarget = pickedOverride ?? (open ? snapPhase : firstNonEmptyPhase);
 
   const placeAtPhase = React.useCallback((phase: BoardPhase, smooth: boolean) => {
     const el = scrollerRef.current;
@@ -672,18 +680,19 @@ export function BoardPhone({
     }
   }, []);
 
-  // Place synchronously before paint on open (and reset back to the first non-empty column on close).
+  // Place synchronously before paint on open, close, explicit `picked` override, or while closed
+  // when `firstNonEmptyPhase` shifts. While already open, live feed updates preserve the user's
+  // current column and horizontal scroll position.
   React.useLayoutEffect(() => {
-    const target = pickedOverride ?? firstNonEmptyPhase;
-    placeAtPhase(target, false);
+    placeAtPhase(syncTarget, false);
     if (!open && verticalRef.current) {
       verticalRef.current.scrollTop = 0;
     }
-  }, [open, pickedOverride, firstNonEmptyPhase, placeAtPhase]);
+  }, [open, syncTarget, placeAtPhase]);
 
   const handlePick = React.useCallback(
     (phase: BoardPhase) => {
-      setUserPicked(phase);
+      setActivePhase(phase);
       placeAtPhase(phase, true);
     },
     [placeAtPhase],
@@ -705,7 +714,7 @@ export function BoardPhone({
       }
     }
     const nextPhase = BOARD_PHASES[best];
-    if (nextPhase) setUserPicked(nextPhase);
+    if (nextPhase) setActivePhase(nextPhase);
   }, [open]);
 
   const columnsStrip = (
