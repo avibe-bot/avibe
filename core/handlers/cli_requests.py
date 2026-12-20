@@ -124,6 +124,9 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
         if isinstance(action, argparse._AppendAction) and action.type is int:
             if value is None or (isinstance(value, list) and all(type(item) is int for item in value)):
                 return value
+        elif isinstance(action, argparse._StoreAction) and action.nargs == argparse.ZERO_OR_MORE:
+            if action.type is None and _is_strings(value):
+                return value
         elif isinstance(action, argparse._StoreAction) and action.nargs == argparse.REMAINDER:
             if value is None or _is_strings(value):
                 return value

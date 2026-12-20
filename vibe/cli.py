@@ -1341,6 +1341,10 @@ def _control_arguments(operation: str, args) -> dict[str, Any]:
         key: (repr(value) if isinstance(value, float) and not math.isfinite(value) else value)
         for key, value in vars(args).items()
     }
+    if operation in {"mail.send", "mail.reply"}:
+        from vibe.mail_cli import read_body
+
+        arguments.update(body=read_body(args), body_file=None, body_stdin=False)
     if "message_file" in arguments:
         materialized = _materialize_message_file(args)
         if materialized is not None:
@@ -1389,6 +1393,11 @@ def _control_command(operation: str, args) -> int:
             "execution_unknown", f"`{command}` may have been applied; its result could not be confirmed",
             execution="execution_unknown",
         )
+    if operation.startswith("mail."):
+        from vibe.mail_cli import render_response
+
+        if render_response(args, response["payload"]):
+            return response["exit_code"]
     stream = sys.stdout if response["exit_code"] == 0 else sys.stderr
     print(_json_text(response["payload"], stream=stream), file=stream)
     return response["exit_code"]
@@ -16012,8 +16021,10 @@ def build_parser():
     parser = VibeArgumentParser(prog="vibe")
     subparsers = parser.add_subparsers(dest="command")
     from vibe.cli_device_channel import add_device_parser
+    from vibe.mail_cli import add_mail_parser
 
     add_device_parser(subparsers)
+    add_mail_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
     # are dynamic); this entry only lists it in ``vibe --help``.
     subparsers.add_parser("mcp", help="Discover and call generated MCP server tools (vibe mcp --help)", add_help=False)
@@ -18889,6 +18900,12 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("agent", "import"): "member",
     ("agent", "default"): "member",
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``agent run --bot`` asks the same in the Bot service.
+    ("mail", "send"): "owner",
+    ("mail", "read"): "owner",
+    ("mail", "list"): "owner",
+    ("mail", "reply"): "owner",
+    ("mail", "log"): "owner",
+    ("mail", "purge"): "owner",
     ("bot", "list"): "owner",
     ("bot", "show"): "owner",
     ("bot", "create"): "owner",
@@ -19099,10 +19116,23 @@ def _require_internal_activation_admission(command: str) -> None:
         sys.exit(1)
 
 
+def _mail_operation(args, invocation: _ServiceInvocation) -> dict:
+    from core.handlers.mail import execute_mail
+
+    caller = caller_context_from_env(invocation.caller_env)
+    return execute_mail(invocation.stores.session_engine, _default_session_id_from_caller(caller) or "", args)
+
+
 #: Each named mutation's existing semantics, run by the warm service for one
 #: invocation. A result is the payload, or a coroutine function to await when the
 #: command must still wait on other work; failures raise the command's error.
 _SERVICE_COMMANDS: dict[str, Callable[[Any, _ServiceInvocation], Any]] = {
+    "mail.send": _mail_operation,
+    "mail.list": _mail_operation,
+    "mail.read": _mail_operation,
+    "mail.reply": _mail_operation,
+    "mail.log": _mail_operation,
+    "mail.purge": _mail_operation,
     "task.add": lambda args, invocation: _task_add(args, invocation),
     "task.update": lambda args, invocation: _task_update(args, invocation),
     "task.pause": lambda args, invocation: _task_set_enabled(args.task_id, False, invocation),
@@ -19274,6 +19304,8 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
+    if args.command == "mail":
+        sys.exit(_control_command(f"mail.{args.mail_command}", args))
     if args.command == "computer":
         try:
             sys.exit(cmd_computer(args))
