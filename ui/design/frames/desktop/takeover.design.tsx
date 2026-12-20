@@ -1,0 +1,80 @@
+// Avibe Desktop over a command-line install: the one-time ask to take over, and every state a person
+// can meet after it (proposed, 2026-12-21). Someone who installed Avibe by the script opens Avibe
+// Desktop; the Workbench attaches as a window onto his service, and Desktop asks once whether it should
+// manage Avibe from now on. The ask and what it can answer without touching anything are the Workbench's
+// own dialog. From the moment the service is stopped until the built-in one serves the Workbench, the
+// window shows the shell's start-up card, because the Workbench has no server then. Declined: the window
+// stays a window, nothing is asked again, and the row in Settings › General is the way back in.
+import { InboxPage } from '@/components/workbench/InboxPage';
+import { SettingsGeneralPage } from '@/components/settings/SettingsGeneralPage';
+
+import { frames, type FrameSpec } from '../../frame';
+import { TakeoverCard, type TakeoverCardState } from '../../kit/desktop-takeover/card';
+import { TakeoverDialog, type TakeoverDialogState } from '../../kit/desktop-takeover/dialog';
+import { TakeoverSettingRow, type TakeoverRowState } from '../../kit/desktop-takeover/row';
+import { TakeoverFinishedToast } from '../../kit/desktop-takeover/toast';
+import { DesktopScreen } from '../../shell/DesktopScreen';
+import { inboxRow } from '../../shell/fixtures';
+import { PatchedScreen } from '../../shell/PatchedScreen';
+import { settingsFixtures, settingsPage } from '../settings/fixtures';
+import { workbenchFixtures } from '../workbench/fixtures';
+
+const rows = [
+  inboxRow('ses_cso', null, '首席安全官', 'avault 依赖里发现 2 个高危漏洞，**升级到 0.7.0** 可以修复，要我开 PR 吗？', 6, 2),
+  inboxRow('ses_demo_cache', 'avibe', '修复中途断缓存', '定位到清理旧工具结果时前缀断开，PR #3141 已开，等你 review。', 12, 3),
+  inboxRow('ses_pm', null, '产品经理', '需求池按优先级排好了，前三项需要你拍板。', 25, 1),
+  inboxRow('ses_demo_pr', 'avibe', 'PR #3073 交付', 'CI 失败：`unit-tests (2/8)`，是 flaky 的 SQLite 锁超时，已经重跑。', 40, 2),
+];
+const workbench = workbenchFixtures({}, { inboxSessions: rows, unreadBySession: { ses_cso: 2, ses_demo_cache: 3, ses_pm: 1, ses_demo_pr: 2 } });
+const inbox = <InboxPage onOpenSearch={() => {}} />;
+
+/** The Workbench as the window shows it, with what stands over it. */
+const over = (overlay?: React.ReactNode) => () => (
+  <>
+    <DesktopScreen page={inbox} />
+    {overlay}
+  </>
+);
+const dialog = (state: TakeoverDialogState) => over(<TakeoverDialog state={state} />);
+const card = (state: TakeoverCardState) => () => <TakeoverCard state={state} />;
+
+const general = settingsPage('general', <SettingsGeneralPage />);
+/** Settings › General with the row where the remote-update row sits: after the last preference panel. */
+const settings = (state: TakeoverRowState) => () => (
+  <PatchedScreen
+    patches={[
+      {
+        key: 'takeover-row',
+        find: (root) => [...root.querySelectorAll('section.rounded-lg')].at(-1) ?? null,
+        place: 'after',
+        node: <TakeoverSettingRow state={state} />,
+      },
+    ]}
+  >
+    {general()}
+  </PatchedScreen>
+);
+
+const W = { width: 1200, height: 760, status: 'proposed' as const, route: '/inbox', fixtures: workbench };
+const C = { width: 880, height: 600, status: 'proposed' as const };
+const S = { width: 1440, height: 1140, status: 'proposed' as const, route: '/settings/general', fixtures: settingsFixtures() };
+
+const designFrames: FrameSpec[] = frames([
+  { ...W, name: 'ask', title: '接管 · 第一次打开：工作台已经连上（窗口模式），问一次。两段正文，一行小字说明「暂不切换」，两个按钮', render: dialog('ask') },
+  { ...W, name: 'ask-checking', title: '接管 · 按下「切换到桌面端管理」：还没动任何东西，正在检查。按钮自己转圈，两个都不可按，弹窗不可关，什么都不挪动', render: dialog('checking') },
+  { ...W, name: 'ask-refused', title: '接管 · 检查后不能切换（数据版本更高）：没有改动任何内容，一句话，一个「关闭」', render: dialog('refused') },
+  { ...C, name: 'running-stopping', title: '接管 · 进行中 · 壳自己的卡片：正在停止命令行版 Avibe（工作台此时没有服务，画不了）', render: card('stopping') },
+  { ...C, name: 'running-starting', title: '接管 · 进行中：正在启动 Avibe', render: card('starting') },
+  { ...C, name: 'running-cli', title: '接管 · 进行中：正在更新终端里的 vibe 命令', render: card('updatingCli') },
+  { ...C, name: 'rolling-back', title: '接管 · 没能完成，引擎自己在恢复：正在恢复命令行版 Avibe', render: card('rollingBack') },
+  { ...W, name: 'finished', title: '接管 · 完成：壳自己打开工作台（现在由内置的 Avibe 提供），一条提示，不用再点什么', render: over(<TakeoverFinishedToast />) },
+  { ...W, name: 'failed-restored', title: '接管 · 没能完成、已恢复：工作台回来了（还是命令行版），一句话，一个「关闭」；以后从设置再试', render: dialog('failed') },
+  { ...C, name: 'unrecovered', title: '接管 · 没能完成、也没能恢复（少见）：壳的卡片，先说要做什么，再说发生了什么；「重试」', render: card('unrecovered') },
+  { ...C, name: 'recovering', title: '启动 · 上次切换没做完：壳先检查并恢复，可能两三分钟，说实话，不用泛泛的「正在准备」', render: card('recovering') },
+  { ...W, name: 'declined', title: '接管 · 暂不切换之后：就是工作台，窗口模式，不再问，哪里都不留提示', render: over() },
+  { ...S, name: 'settings-offer', title: '设置 › 常规 · 连着命令行版 Avibe：这一行是以后再切换的入口，按下打开同一个弹窗', render: settings('offer') },
+  { ...S, name: 'settings-refused', title: '设置 › 常规 · 现在不能切换（桌面应用比命令行版旧）：按钮不可按，旁边一句为什么', render: settings('refused') },
+  { ...S, name: 'settings-managed', title: '设置 › 常规 · 已由桌面端管理：同一行变成状态，没有按钮，也没有回去的开关', render: settings('managed') },
+]);
+
+export default designFrames;
