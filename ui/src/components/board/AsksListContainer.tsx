@@ -31,6 +31,8 @@ export interface AsksListContainerProps {
   asksState?: UseAsksResult;
   /** Called right before navigating to a row's chat message (e.g. to close the popover/sheet). */
   onAfterOpen?: () => void;
+  /** Replace the current history entry when opening an ask (used while an open board owns an extra Inbox entry). */
+  replaceNavigation?: boolean;
   className?: string;
 }
 
@@ -69,6 +71,7 @@ export function AsksListContainer({
   phone: phoneOverride,
   asksState,
   onAfterOpen,
+  replaceNavigation = false,
   className,
 }: AsksListContainerProps) {
   const whiteboardEnabled = useWhiteboardEnabled();
@@ -87,9 +90,9 @@ export function AsksListContainer({
     (row: EnvelopeRow) => {
       const target = asks.openRow(row);
       onAfterOpen?.();
-      navigate(target);
+      navigate(target, replaceNavigation ? { replace: true } : undefined);
     },
-    [asks, navigate, onAfterOpen],
+    [asks, navigate, onAfterOpen, replaceNavigation],
   );
 
   if (!active || !asks.enabled) return null;
@@ -133,6 +136,8 @@ export interface AsksListPopoverProps {
   sideOffset?: number;
   /** Optional focus-restoration hook when the popover/sheet closes. */
   onCloseAutoFocus?: (event: Event) => void;
+  /** Replace the current history entry when opening an ask row. */
+  replaceNavigation?: boolean;
   className?: string;
 }
 
@@ -153,6 +158,7 @@ export function AsksListPopover({
   align = 'end',
   sideOffset = 6,
   onCloseAutoFocus,
+  replaceNavigation = false,
   className,
 }: AsksListPopoverProps) {
   const { t } = useTranslation();
@@ -195,6 +201,7 @@ export function AsksListPopover({
       phone={isMobile}
       asksState={asks}
       onAfterOpen={closeSheet}
+      replaceNavigation={replaceNavigation}
     />
   );
 

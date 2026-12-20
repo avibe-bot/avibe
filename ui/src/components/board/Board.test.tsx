@@ -1018,6 +1018,84 @@ describe('LivePage dual-layout mount & toggle', () => {
     await waitFor(() => expect(screen.getByTestId('home-screen')).toBeTruthy());
     mockConnectWorkbenchEvents.mockImplementation(() => () => {});
   });
+
+  it('replaces the board history entry when opening a Session card so Back from Chat returns to Inbox and a second Back leaves Inbox', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [makeSession('ses_search', 'pm', 'go', { title: '搜索改造', line: '在做' })],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    function BackButton() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" data-testid="go-back" onClick={() => navigate(-1)}>
+          Back
+        </button>
+      );
+    }
+
+    function InboxHarness() {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <>
+          <BackButton />
+          <LiveBoardMount open={open} onOpenChange={setOpen} />
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/', '/inbox']} initialIndex={1}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <Routes>
+            <Route path="/" element={<div data-testid="home-screen">Home</div>} />
+            <Route path="/inbox" element={<InboxHarness />} />
+            <Route
+              path="/chat/:sessionId"
+              element={
+                <>
+                  <BackButton />
+                  <RouteProbe />
+                </>
+              }
+            />
+          </Routes>
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '展开' }));
+    const card = await screen.findByRole('link', { name: /搜索改造/ });
+    fireEvent.click(card);
+    await waitFor(() =>
+      expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_search'),
+    );
+
+    // First Back from Chat returns to closed Inbox.
+    fireEvent.click(screen.getByTestId('go-back'));
+    await waitFor(() => expect(screen.getByRole('button', { name: '展开' })).toBeTruthy());
+
+    // Second Back leaves Inbox cleanly to `/` (no duplicate Inbox entry left behind).
+    fireEvent.click(screen.getByTestId('go-back'));
+    await waitFor(() => expect(screen.getByTestId('home-screen')).toBeTruthy());
+  });
 });
 
 describe('InboxPage integration with LiveBoardMount', () => {

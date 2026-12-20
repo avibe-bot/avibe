@@ -52,13 +52,16 @@ function readBoardToken(state: unknown): string | null {
 function LivePageHistorySync({
   open,
   onOpenChange,
+  token: tokenProp,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  token?: string;
 }) {
   const location = useLocation();
   const navigate = useNavigate();
-  const [token] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
+  const [generatedToken] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
+  const token = tokenProp ?? generatedToken;
   const prevOpenRef = React.useRef(open);
   const hasEntryRef = React.useRef(false);
   const poppingOwnRef = React.useRef(false);
@@ -457,7 +460,10 @@ function LiveBoardMountActive({
 }: Omit<LiveBoardMountProps, 'enabled'>) {
   const isMobile = useIsMobile();
   const phone = phoneOverride ?? isMobile;
+  const location = useLocation();
   const navigate = useNavigate();
+  const [historyToken] = React.useState(() => `${LIVE_BOARD_BOOT_ID}:${++liveBoardTokenSeq}`);
+  const onBoardHistoryEntry = readBoardToken(location.state) === historyToken;
   const unsavedChanges = React.useContext(UnsavedChangesContext);
   const { botForHandle, displayName } = useBots();
   const board = useBoard({ enabled: true });
@@ -539,9 +545,13 @@ function LiveBoardMountActive({
       if (!authorization) return;
       setOpenBotHandle(null);
       lastAsksTriggerRef.current = null;
-      authorization.runNavigation(() => navigate(target));
+      // Consume the board's extra Inbox history entry when navigating away to a chat so
+      // pressing Back from that chat returns directly to closed Inbox with no duplicate entry.
+      authorization.runNavigation(() =>
+        navigate(target, onBoardHistoryEntry ? { replace: true } : undefined),
+      );
     },
-    [navigate, unsavedChanges],
+    [navigate, onBoardHistoryEntry, unsavedChanges],
   );
 
   const handleOpenAsk = React.useCallback(
@@ -595,6 +605,7 @@ function LiveBoardMountActive({
           onCloseAutoFocus={
             useSheet ? (event) => restoreSheetTriggerFocus(botHandle, event) : undefined
           }
+          replaceNavigation={onBoardHistoryEntry}
           trigger={trigger}
         />
       );
@@ -604,7 +615,11 @@ function LiveBoardMountActive({
 
   return (
     <>
-      <LivePageHistorySync open={open && visible} onOpenChange={handleOpenChange} />
+      <LivePageHistorySync
+        open={open && visible}
+        onOpenChange={handleOpenChange}
+        token={historyToken}
+      />
       {visible && (
         <LivePage
           glance={glanceVm}
