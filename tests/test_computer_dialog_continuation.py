@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections import deque
-from io import BytesIO
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
-from PIL import Image
 import pytest
 
 from core import computer_script_interactions as interactions, computer_server
@@ -30,7 +26,9 @@ await win.element({ label: "Open folder" }).click();
 const blocked = await win.observe();
 await win.observe();
 if (!blocked.blocked_by_dialog) throw new Error("missing evidence");
-const readback = await win.waitForDialog(({ elements }) => {
+const readback = await win.waitForDialog(async ({ elements }) => {
+  await Promise.resolve();
+  if (elements.some((row) => Object.hasOwn(row, "element_token"))) throw new Error("premature token");
   if (elements.some((row) => row.label === "Access denied")) return "denied";
   return elements.some((row) => row.label === "文件夹" ) ? "ready" : "unknown";
 });
@@ -51,6 +49,19 @@ class _DialogDriver(_WindowHandleUpstream):
         self.legacy = legacy
         self.crop = crop
 
+    def blocker(self):
+        evidence = {
+            "owner": "Mail" if self.kind == "app_dialog" else self.kind,
+            "kind": self.kind,
+            "title": None,
+            "buttons": None,
+            "screenshot": self.crop,
+            "next_action": "human_action_required",
+        }
+        if not self.legacy:
+            evidence["identity"] = _BLOCKER
+        return evidence
+
     async def request(self, method, payload):
         args = payload["arguments"]
         name = payload["name"]
@@ -60,6 +71,11 @@ class _DialogDriver(_WindowHandleUpstream):
         self.calls.append((method, payload))
         assert all(args[key] == value for key, value in _TARGET.items())
         if name == "click":
+            if self.dialog_open:
+                return {"result": {"isError": True, "structuredContent": {
+                    "code": "app_dialog_unresolved", "dispatched": False,
+                    "blocked_by_dialog": self.blocker(),
+                }}}
             element = args["element_token"]
             assert element == ("fresh-2" if self.finished else "before-1")
             if not self.finished:
@@ -90,17 +106,8 @@ class _DialogDriver(_WindowHandleUpstream):
                 **_TARGET,
                 "elements": [],
                 "observation_only": True,
-                "blocked_by_dialog": {
-                    "owner": "Mail" if self.kind == "app_dialog" else self.kind,
-                    "kind": self.kind,
-                    "title": None,
-                    "buttons": None,
-                    "screenshot": self.crop,
-                    "next_action": "human_action_required",
-                },
+                "blocked_by_dialog": self.blocker(),
             }
-            if not self.legacy:
-                structured["blocked_by_dialog"]["identity"] = _BLOCKER
         else:
             if self.probe_started.is_set():
                 self.finished = True
@@ -178,6 +185,9 @@ def test_waits_for_manual_dialog_dismissal_and_never_replays_input(
                         await asyncio.sleep(0.001)
                     harness.controller.session_turns.in_flight[SESSION].task.cancel()
                 result = await pending
+                if mode == "dismissed" and error is not None:
+                    assert (41, 9) not in server._sessions[SESSION].observed_windows
+                    assert "fresh-2" not in server._sessions[SESSION].element_token_windows
         finally:
             await server.close()
 
@@ -188,13 +198,14 @@ def test_waits_for_manual_dialog_dismissal_and_never_replays_input(
         )
         for args in input_calls:
             assert {key: args[key] for key in _TARGET} == _TARGET
-        assert deliver.await_count == (2 if mode == "dismissed" else 1)
+        assert deliver.await_count == (2 if error is None else 1)
         first_context = deliver.await_args_list[0].args[0]
         assert first_context.platform_specific["agent_session_id"] == SESSION
         assert first_context.channel_id == "channel"
         assert deliver.await_args_list[0].args[1] == "notify"
         if mode == "dismissed":
-            assert deliver.await_args_list[1].args[0] is first_context
+            if error is None:
+                assert deliver.await_args_list[1].args[0] is first_context
             assert interval == [1] * 6
         elif mode == "timeout":
             assert interval == [1] * 90
@@ -214,20 +225,34 @@ def test_waits_for_manual_dialog_dismissal_and_never_replays_input(
 
 
 @pytest.mark.parametrize("kind", ["app_dialog", "system_privacy", "credential", "unknown"])
-def test_only_a_safe_app_crop_can_be_attached_to_the_initial_notice(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("cli_tool", ["get_window_state", "click"])
+def test_cli_and_sdk_share_one_text_notice_without_exposing_dialog_content(tmp_path, kind, cli_tool):
     async def scenario():
-        encoded = BytesIO()
-        Image.new("RGB", (10, 10), color="white").save(encoded, format="PNG")
-        crop = "data:image/png;base64," + base64.b64encode(encoded.getvalue()).decode()
-        artifact = tmp_path / "avibe-computer-dialog-test"
-        artifact.mkdir()
-        monkeypatch.setattr(interactions, "tempfile", SimpleNamespace(mkdtemp=lambda **_: str(artifact)))
+        crop = "data:image/png;base64,ZmFrZSBkaWFsb2cgY3JvcA=="
         driver = _DialogDriver(kind, "", [], crop=crop)
-        driver.dialog_open = True
         server = _server(tmp_path, driver)
         deliver = AsyncMock(return_value="notice")
         try:
             async with _harness(driver=server, emit_agent_message=deliver) as harness:
+                async def cli(tool, arguments):
+                    response = await harness.client.post("/internal/computer-use", json={
+                        "caller_session_id": SESSION, "tool": tool, "arguments": arguments,
+                    })
+                    return response.json()
+
+                if cli_tool == "click":
+                    assert (await cli("get_window_state", _TARGET))["ok"]
+                driver.dialog_open = True
+                cli_args = {**_TARGET, "element_token": "before-1"} if cli_tool == "click" else _TARGET
+                blocked = await cli(cli_tool, cli_args)
+                assert blocked["ok"] is (cli_tool != "click")
+                cli_payload = blocked["result"]["structuredContent"]
+                if cli_tool == "click":
+                    assert cli_payload["code"] == "app_dialog_unresolved"
+                    assert cli_payload["dispatched"] is False
+                    cli_payload = cli_payload["params"]
+                assert cli_payload["blocked_by_dialog"]["screenshot"] is None
+                deliver.assert_awaited_once()
                 result = await harness.js("""
 const app = await computer.app({ bundleId: "com.apple.mail" });
 const win = await app.window({ windowId: 9 });
@@ -239,17 +264,10 @@ await win.observe()
         deliver.assert_awaited_once()
         context, kind_of_message, text = deliver.await_args.args
         assert context.channel_id == "channel"
-        outputs = list(artifact.iterdir())
-        if kind == "app_dialog":
-            assert kind_of_message == "output"
-            assert len(outputs) == 1 and outputs[0].as_uri() in text
-            assert not deliver.await_args.kwargs["output"].completes_turn
-            assert outputs[0].is_file()
-        else:
-            assert kind_of_message == "notify"
-            assert "file://" not in text
-            assert outputs == []
-            assert result["result"]["blocked_by_dialog"]["screenshot"] is None
-            assert result["result"]["elements"] == []
+        assert kind_of_message == "notify"
+        assert "file://" not in text
+        assert result["result"]["blocked_by_dialog"]["screenshot"] is None
+        assert result["result"]["elements"] == []
+        assert list(tmp_path.glob("**/*.png")) == []
 
     asyncio.run(scenario())

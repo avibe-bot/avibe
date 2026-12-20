@@ -118,18 +118,18 @@ the grant, use the Quit & Reopen recovery above without rebuilding it.
 
 ## Dialogs that need manual handling
 
-If a Mac dialog blocks the agent, Avibe asks you once in the same conversation
-to handle it on your Mac. You make the choice directly in the dialog. The
-notice uses only safe evidence and may include an app dialog crop when one is
-available. System privacy, credential, and unclassified prompts have no
-images or action tokens.
+If a Mac dialog blocks a window operation, the CLI and SDK ask once in the
+same conversation for someone at the Mac to handle it. The notice is text
+only. The person at the Mac makes the choice directly in the dialog.
 
-When the agent already has the original window, it can wait up to 90 seconds
-and check that window again after confirming the dialog has closed. If the app
-confirms the previous step succeeded, the agent continues with the next step
-in the same window. If the app shows a denial, the result is unclear, or the
-wait expires, the agent stops at the current step. You can handle the dialog
-and reply in the same conversation when you are ready.
+With an original window handle in the SDK, the agent can wait up to 90 seconds
+and read the same window again after confirming the dialog has closed. The
+agent writes a check for what success looks like in that app, then uses the
+fresh observation to decide whether to continue. Avibe posts a continuation
+notice and admits the new observation for input only if that check reports
+success. A denial, unclear result, or timeout leaves the task at the same
+step. If the agent is using the plain CLI, handle the dialog and reply in the
+same conversation when you are ready.
 
 The CLI and SDK report `blocked_by_dialog` only when native evidence links
 the dialog to the requested app or window. If that evidence is unavailable,

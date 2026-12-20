@@ -941,20 +941,19 @@ class WindowHandle {
       const state = windowState.get(this);
       state.snapshot = undefined;
       state.snapshotHasScreenshot = false;
-      const result = await callHandleTool(
-        this, "wait_for_dialog", windowArguments(this),
-        performance.now() + DIALOG_REQUEST_BUDGET_MS,
-      );
-      const observation = publicObservation(result);
-      const outcome = readBack(observation);
-      if (outcome !== "ready") {
-        throw new ControllerError(
-          outcome === "denied"
-            ? "The original window shows that the request was denied. Stop at the previous step."
-            : "The original window does not confirm the previous step. Stop and report what you see.",
-          { code: outcome === "denied" ? "dialog_readback_denied" : "dialog_readback_unavailable" },
-        );
+      const deadline = performance.now() + DIALOG_REQUEST_BUDGET_MS;
+      const readback = await callHandleTool(this, "wait_for_dialog", windowArguments(this), deadline);
+      const observation = publicObservation(readback);
+      let outcome = "unknown";
+      try {
+        const prediction = await readBack(observation);
+        if (prediction === "ready" || prediction === "denied") outcome = prediction;
+      } catch {
+        // A failed app-specific check cannot confirm continuation.
       }
+      const result = await callHandleTool(
+        this, "wait_for_dialog", windowArguments(this, { outcome }), deadline,
+      );
       cacheWindowObservation(this, result);
       return observation;
     });

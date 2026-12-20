@@ -124,12 +124,14 @@ export interface WindowHandle {
   ): Promise<ElementHandle>;
   observe(options?: ActionOptions): Promise<Record<string, unknown>>;
   /**
-   * Wait for the known blocker of this window to close. The readback must prove
-   * the previous step from the fresh original-window observation before returning
-   * "ready". The SDK never repeats an action.
+   * Wait for the known blocker of this window to close. Use your app-specific
+   * readback to decide whether the previous step succeeded. Return "ready"
+   * only when the fresh original-window observation supports continuing.
+   * The SDK never repeats an action.
    */
   waitForDialog(
-    readBack: (observation: Record<string, unknown>) => "ready" | "denied" | "unknown",
+    readBack: (observation: Record<string, unknown>) =>
+      "ready" | "denied" | "unknown" | Promise<"ready" | "denied" | "unknown">,
   ): Promise<Record<string, unknown>>;
   /** Bring this exact window to the front and leave it there. */
   activate(): Promise<Effect>;

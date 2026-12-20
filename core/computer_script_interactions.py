@@ -3,24 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 from collections import OrderedDict
 from dataclasses import dataclass
-from io import BytesIO
 import logging
-from pathlib import Path
-import tempfile
-from typing import Any
+from typing import Any, Callable
 from weakref import ReferenceType, ref
 
-from core.computer_cli import DIALOG_CROP_PREFIX, MAX_DIALOG_CROP_ENCODED_BYTES, dialog_identity
-from core.computer_script_handles import WindowHandleDescriptor, parse_handle_descriptor
+from core.computer_cli import dialog_identity
+from core.computer_script_handles import AppHandleDescriptor, WindowHandleDescriptor, parse_handle_descriptor
 from core.computer_script_sessions import (
     ComputerScriptSessionError,
     ComputerScriptSessionManager,
 )
 from core.delivery_target import routed_delivery_context
 from core.message_output import MessageOutput, plain_untrusted_text
+from core.session_turns import ComputerUseAdmission
 from modules.im import MessageContext
 from vibe.i18n import t
 
@@ -37,6 +34,7 @@ MAX_INTERACTION_REQUEST_BYTES = 6 * MAX_MESSAGE_BYTES + 4 * 1024
 NOTIFY_EVENT = "computer_script_notify"
 _DIALOG_WAIT_SECONDS = 90
 _DIALOG_PROBE_SECONDS = 1
+_DIALOG_READBACK_SECONDS = 10
 _DIALOG_KINDS = frozenset({"app_dialog", "system_privacy", "credential", "unknown"})
 _sleep_before_probe = asyncio.sleep
 
@@ -60,33 +58,12 @@ def _dialog_evidence(result: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _materialize_dialog_crop(value: Any) -> Path | None:
-    """Save only a bounded driver crop, without retaining its embedded metadata."""
-
-    from PIL import Image
-    from vibe.computer_script_runner import _prune_retained_artifact_runs
-
-    if (
-        not isinstance(value, str)
-        or not value.startswith(DIALOG_CROP_PREFIX)
-        or len(value) > MAX_DIALOG_CROP_ENCODED_BYTES
-    ):
-        return None
-    try:
-        with Image.open(BytesIO(base64.b64decode(value[len(DIALOG_CROP_PREFIX):], validate=True))) as image:
-            if image.format != "PNG" or max(image.size) > 1024 or image.n_frames != 1:
-                return None
-            output = BytesIO()
-            crop = Image.new("RGB", image.size)
-            crop.paste(image)
-            crop.save(output, format="PNG")
-        directory = Path(tempfile.mkdtemp(prefix="avibe-computer-dialog-")).resolve()
-        path = directory / "dialog.png"
-        path.write_bytes(output.getvalue())
-        _prune_retained_artifact_runs(directory.parent, prefix="avibe-computer-dialog-")
-        return path
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return None
+def _without_element_tokens(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _without_element_tokens(item) for key, item in value.items() if key != "element_token"}
+    if isinstance(value, list):
+        return [_without_element_tokens(item) for item in value]
+    return value
 
 
 @dataclass
@@ -96,6 +73,15 @@ class _Dialog:
     identity: tuple[int, int, int | None] | None
     notice_key: tuple[Any, ...]
     waiting: bool = False
+
+
+@dataclass
+class _DialogReadback:
+    target: WindowHandleDescriptor
+    generation: int
+    observation: dict[str, Any]
+    notice_key: tuple[Any, ...]
+    expires_at: float
 
 
 class ComputerScriptInteractionError(RuntimeError):
@@ -127,6 +113,7 @@ class ComputerScriptInteractionManager:
         self._dialogs: OrderedDict[tuple[str, int, int], _Dialog] = OrderedDict()
         self._noticed: OrderedDict[tuple[Any, ...], asyncio.Future[bool]] = OrderedDict()
         self._waiting: dict[str, asyncio.Task[Any]] = {}
+        self._readbacks: dict[str, _DialogReadback] = {}
 
     async def notify(self, token: str, message: str) -> dict[str, Any]:
         binding = self._admit_message(token, message)
@@ -149,6 +136,7 @@ class ComputerScriptInteractionManager:
         }
 
     def on_token_invalidated(self, token: str, code: str) -> None:
+        self._readbacks.pop(token, None)
         if (task := self._waiting.get(token)) is not None:
             task.cancel(code)
 
@@ -166,12 +154,59 @@ class ComputerScriptInteractionManager:
         target = parse_handle_descriptor(descriptor)
         if target is None:
             return
-        identity = dialog_identity(evidence)
-        generation = server.dialog_generation(binding.session_id) if identity else None
+        app = target.app if isinstance(target, WindowHandleDescriptor) else target
+        if not isinstance(app, AppHandleDescriptor):
+            return
         window_id = target.window_id if isinstance(target, WindowHandleDescriptor) else 0
-        key = (binding.session_id, target.pid, window_id)
+        await self._notice_dialog(
+            binding.session_id, binding.turn, server, evidence,
+            pid=target.pid or 0, window_id=window_id, app_name=app.name or app.bundle_id,
+            ensure_live=lambda: self._script_sessions.admit(token), can_wait=window_id > 0,
+        )
+
+    async def notice_cli_dialog(
+        self, admission: ComputerUseAdmission, server: Any, result: dict[str, Any], arguments: dict[str, Any]
+    ) -> None:
+        evidence = _dialog_evidence(result)
+        if evidence is None:
+            return
+
+        def ensure_live() -> None:
+            current, _ = self._controller.session_turns.begin_computer_use_request(admission.session_id)
+            if (
+                current is None
+                or current.turn is not admission.turn
+                or current.logical_turn_id != admission.logical_turn_id
+            ):
+                raise ComputerScriptSessionError("script_turn_ended")
+
+        ensure_live()
+        pid, window_id = arguments.get("pid"), arguments.get("window_id")
+        await self._notice_dialog(
+            admission.session_id, admission.turn, server, evidence,
+            pid=pid if type(pid) is int else 0,
+            window_id=window_id if type(window_id) is int else 0,
+            app_name=None, ensure_live=ensure_live, can_wait=False,
+        )
+
+    async def _notice_dialog(
+        self,
+        session: str,
+        turn: Any,
+        server: Any,
+        evidence: dict[str, Any],
+        *,
+        pid: int,
+        window_id: int,
+        app_name: str | None,
+        ensure_live: Callable[[], Any],
+        can_wait: bool,
+    ) -> None:
+        identity = dialog_identity(evidence)
+        generation = server.dialog_generation(session) if identity and can_wait else None
+        key = (session, pid, window_id)
         kind = evidence["kind"]
-        notice_key = (binding.session_id, *identity[:2]) if identity else (*key, kind)
+        notice_key = (session, *identity[:2]) if identity else (*key, kind)
         current = self._dialogs.get(key)
         if current is not None and current.waiting:
             return
@@ -182,50 +217,50 @@ class ComputerScriptInteractionManager:
             delivered = False
             try:
                 async with asyncio.timeout(5):
-                    await self._send_dialog_notice(token, binding.turn.context, target, evidence)
+                    owner = evidence.get("owner")
+                    if kind == "app_dialog" and isinstance(owner, str) and owner.strip():
+                        app_name = owner
+                    app_name = app_name or self._t("computer.dialog.targetApp")
+                    subject = plain_untrusted_text(" ".join(app_name.split())[:160])
+                    ensure_live()
+                    await self._deliver(
+                        routed_delivery_context(turn.context),
+                        self._t(f"computer.dialog.{kind}", app=subject),
+                        event=NOTIFY_EVENT,
+                        failure_code="computer_script_notify_failed",
+                    )
                 delivered = True
             except TimeoutError as exc:
                 raise ComputerScriptInteractionError("computer_script_notify_failed") from exc
             finally:
                 # A failed receipt may follow an uncertain send. Avoid a second
-                # notice and never continue a wait the owner did not see.
+                # notice and never continue a wait the conversation did not see.
                 receipt.set_result(delivered)
-        if window_id > 0 and await asyncio.shield(receipt):
-            self._script_sessions.admit(token)
-            self._remember(self._dialogs, key, _Dialog(ref(binding.turn), generation, identity, notice_key))
-
-    async def _send_dialog_notice(self, token: str, context: MessageContext, target: Any, evidence: dict) -> None:
-        kind = evidence["kind"]
-        app = target.app if isinstance(target, WindowHandleDescriptor) else target
-        name = getattr(app, "name", None) or getattr(app, "bundle_id", None)
-        owner = evidence.get("owner")
-        if kind == "app_dialog" and isinstance(owner, str) and owner.strip():
-            name = owner
-        subject = plain_untrusted_text(" ".join((name or "Mac").split())[:160])
-        message = self._t(f"computer.dialog.{kind}", app=subject)
-        crop = None
-        if kind == "app_dialog" and evidence.get("screenshot"):
-            crop = await asyncio.to_thread(_materialize_dialog_crop, evidence["screenshot"])
-        self._script_sessions.admit(token)
-        await self._deliver(
-            routed_delivery_context(context),
-            message,
-            event=NOTIFY_EVENT,
-            failure_code="computer_script_notify_failed",
-            crop=crop,
-        )
+        if can_wait and await asyncio.shield(receipt):
+            ensure_live()
+            self._remember(self._dialogs, key, _Dialog(ref(turn), generation, identity, notice_key))
 
     async def wait_for_dialog(
         self, token: str, server: Any, arguments: dict[str, Any], descriptor: Any
     ) -> dict[str, Any]:
         binding = self._script_sessions.admit(token)
         target = parse_handle_descriptor(descriptor)
-        if not isinstance(target, WindowHandleDescriptor) or arguments != {
+        target_arguments = {key: value for key, value in arguments.items() if key != "outcome"}
+        if not isinstance(target, WindowHandleDescriptor) or target_arguments != {
             "session": binding.session_id,
             "pid": target.pid,
             "window_id": target.window_id,
         }:
             raise ComputerScriptInteractionError("dialog_target_required", status_code=400)
+        if "outcome" in arguments:
+            return await self._finish_dialog_readback(token, server, target, target_arguments, arguments["outcome"])
+        if (pending := self._readbacks.get(token)) is not None:
+            if asyncio.get_running_loop().time() >= pending.expires_at:
+                del self._readbacks[token]
+            else:
+                raise ComputerScriptInteractionError("dialog_wait_active")
+        if token in self._waiting:
+            raise ComputerScriptInteractionError("dialog_wait_active")
         key = (binding.session_id, target.pid, target.window_id)
         dialog = self._dialogs.get(key)
         if (
@@ -242,20 +277,17 @@ class ComputerScriptInteractionManager:
         # blocker even if a different prompt appears on this window.
         dialog.waiting = True
         self._waiting[token] = asyncio.current_task()
-        context = routed_delivery_context(binding.turn.context)
         try:
             async with asyncio.timeout(_DIALOG_WAIT_SECONDS):
                 observation = await self._poll_dialog(token, server, arguments, descriptor, dialog)
                 self._script_sessions.admit(token)
-                await self._deliver(
-                    context, self._t("computer.dialog.cleared"),
-                    event=NOTIFY_EVENT, failure_code="computer_script_notify_failed",
-                )
-                self._script_sessions.admit(token)
                 if server.dialog_generation(binding.session_id) != dialog.generation:
                     raise ComputerScriptInteractionError("dialog_runtime_changed")
-            self._noticed.pop(dialog.notice_key, None)
-            return observation
+            self._readbacks[token] = _DialogReadback(
+                target, dialog.generation, observation, dialog.notice_key,
+                asyncio.get_running_loop().time() + _DIALOG_READBACK_SECONDS,
+            )
+            return {"structuredContent": _without_element_tokens(observation["structuredContent"])}
         except TimeoutError as exc:
             raise ComputerScriptInteractionError("dialog_wait_timeout") from exc
         except asyncio.CancelledError:
@@ -264,6 +296,45 @@ class ComputerScriptInteractionManager:
         finally:
             if self._dialogs.get(key) is dialog:
                 self._dialogs.pop(key)
+            self._waiting.pop(token, None)
+
+    async def _finish_dialog_readback(
+        self, token: str, server: Any, target: WindowHandleDescriptor, arguments: dict[str, Any], outcome: Any
+    ) -> dict[str, Any]:
+        binding = self._script_sessions.admit(token)
+        readback = self._readbacks.get(token)
+        if readback is None or readback.target != target:
+            raise ComputerScriptInteractionError("dialog_readback_unavailable")
+        if outcome not in ("ready", "denied", "unknown"):
+            raise ComputerScriptInteractionError("invalid_arguments", status_code=400)
+        del self._readbacks[token]
+        if outcome != "ready" or asyncio.get_running_loop().time() >= readback.expires_at:
+            raise ComputerScriptInteractionError(
+                "dialog_readback_denied" if outcome == "denied" else "dialog_readback_unavailable",
+            )
+        self._waiting[token] = asyncio.current_task()
+        try:
+            async with asyncio.timeout_at(readback.expires_at):
+                if not await server.admit_dialog_observation(
+                    arguments, readback.observation, readback.generation,
+                    lambda: self._script_sessions.admit(token),
+                ):
+                    raise ComputerScriptInteractionError("dialog_runtime_changed")
+                await self._deliver(
+                    routed_delivery_context(binding.turn.context), self._t("computer.dialog.cleared"),
+                    event=NOTIFY_EVENT, failure_code="computer_script_notify_failed",
+                )
+                self._script_sessions.admit(token)
+                if server.dialog_generation(binding.session_id) != readback.generation:
+                    raise ComputerScriptInteractionError("dialog_runtime_changed")
+            self._noticed.pop(readback.notice_key, None)
+            return readback.observation
+        except TimeoutError as exc:
+            raise ComputerScriptInteractionError("dialog_readback_unavailable") from exc
+        except asyncio.CancelledError:
+            self._script_sessions.admit(token)
+            raise
+        finally:
             self._waiting.pop(token, None)
 
     async def _poll_dialog(
@@ -345,16 +416,13 @@ class ComputerScriptInteractionManager:
         *,
         event: str,
         failure_code: str,
-        crop: Path | None = None,
     ) -> str:
         """Send one notify and return its id; a missing id means not delivered."""
 
         try:
-            if crop is not None:
-                message += f"\n\n![{self._t('computer.dialog.crop')}]({crop.as_uri()})"
             message_id = await self._controller.emit_agent_message(
                 context,
-                "output" if crop is not None else "notify",
+                "notify",
                 message,
                 output=MessageOutput(metadata={"event": event}),
             )

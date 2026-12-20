@@ -1213,17 +1213,17 @@
   },
   "computer": {
     "dialog": {
-      "app_dialog": "{app} has opened a dialog. Please respond to it on your Mac.",
-      "system_privacy": "macOS is asking for a privacy decision while I’m working in {app}. Please respond on your Mac.",
-      "credential": "A credential prompt is blocking {app}. Please handle it on your Mac.",
-      "unknown": "A dialog is blocking {app}. Please handle it on your Mac.",
-      "crop": "App dialog",
-      "cleared": "The dialog has closed. I’ll check where I left off and stop if the app shows a denial or anything unexpected.",
-      "waitTimeout": "The dialog could not be confirmed closed within 90 seconds. I stopped at the same step. Reply after handling it on your Mac.",
-      "probeUnavailable": "This driver cannot safely confirm that the dialog closed. Please handle it on your Mac and reply.",
-      "runtimeChanged": "Computer Use changed during the wait. The task stopped at the same step.",
-      "readbackUnavailable": "I could not verify the previous step from the original window. The task stopped at the same step.",
-      "readbackDenied": "The original window shows that the request was denied. The task stopped at the same step."
+      "app_dialog": "{app} has opened a dialog. Please respond to it on the Mac.",
+      "system_privacy": "macOS is asking for a privacy decision while I’m working in {app}. Please respond on the Mac.",
+      "credential": "A credential prompt is blocking {app}. Please handle it on the Mac.",
+      "unknown": "A dialog is blocking {app}. Please handle it on the Mac.",
+      "targetApp": "the app",
+      "cleared": "The dialog has closed. I checked the original window and will continue with the next step. I’ll stop if I see anything unexpected.",
+      "waitTimeout": "The dialog was not confirmed closed within 90 seconds. Stop at the current step and ask for a reply after someone handles the dialog on the Mac.",
+      "probeUnavailable": "The driver cannot confirm the dialog closed. Stop at the current step and ask for manual handling on the Mac.",
+      "runtimeChanged": "Computer Use changed during the wait. Stop at the current step.",
+      "readbackUnavailable": "The readback did not confirm the previous step. Stop and report what the original window shows.",
+      "readbackDenied": "The readback reports that the request was denied. Stop at the current step and report the denial."
     },
     "cli": {
       "error": {

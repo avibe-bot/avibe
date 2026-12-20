@@ -32,8 +32,6 @@ if __package__ in {None, ""}:
 
 from core.agent_core.ai.errors import redact_provider_text
 from core.computer_cli import (
-    DIALOG_CROP_PREFIX,
-    MAX_DIALOG_CROP_ENCODED_BYTES,
     dialog_identity,
     session_cli_arguments_allowed,
     translate_computer_error,
@@ -725,14 +723,6 @@ def _passive_dialog_evidence(value: Any) -> dict[str, Any] | None:
     if (identity := dialog_identity(value)) is not None:
         pid, window_id, space_id = identity
         evidence["identity"] = {"pid": pid, "window_id": window_id, "space_id": space_id}
-    image = value.get("screenshot")
-    if (
-        kind == "app_dialog"
-        and isinstance(image, str)
-        and image.startswith(DIALOG_CROP_PREFIX)
-        and len(image) <= MAX_DIALOG_CROP_ENCODED_BYTES
-    ):
-        evidence["screenshot"] = image
     return evidence
 
 
@@ -1722,7 +1712,12 @@ class ComputerUseServer:
                         ):
                             return refusal
                     blocked = self._retire_blocked_observation(arguments, result, session_state)
-                    if name in _OBSERVE_TOOLS and not result.get("isError") and not blocked:
+                    if (
+                        name in _OBSERVE_TOOLS
+                        and dialog_generation is None
+                        and not result.get("isError")
+                        and not blocked
+                    ):
                         self._record_observation(arguments, result, session_state)
                     if name == "start_session":
                         if not result.get("isError"):
@@ -1809,6 +1804,33 @@ class ComputerUseServer:
             if state.active_proxy_serial == upstream.serial:
                 return upstream.serial
         return None
+
+    async def admit_dialog_observation(
+        self,
+        arguments: Mapping[str, Any],
+        result: Mapping[str, Any],
+        generation: int,
+        ensure_live: Callable[[], Any],
+    ) -> bool:
+        """Publish an observation held by the Controller until SDK readback."""
+
+        session = arguments["session"]
+        lock = self._session_locks.get(session)
+        if lock is None:
+            return False
+        async with lock:
+            surface = self._upstream_key
+            if surface is None or self.dialog_generation(session) != generation:
+                return False
+            try:
+                await asyncio.to_thread(self._revalidate_daemon_key, surface)
+            except _DaemonGenerationChanged:
+                return False
+            ensure_live()
+            if self._upstream_key != surface or self.dialog_generation(session) != generation:
+                return False
+            self._record_observation(arguments, result, self._sessions[session])
+            return True
 
     async def end_session_if_active(self, session: str) -> dict[str, Any]:
         """Retire a session created by an earlier call without creating one."""

@@ -78,8 +78,6 @@ SCREENSHOT_TOOLS = frozenset({"get_window_state", "zoom", "get_avibe_desktop_sta
 COMPUTER_JS_CONNECTION_LEASE_SECONDS = 3600.0
 COMPUTER_JS_CLIENT_MARGIN_SECONDS = 60.0
 DIALOG_WAIT_TOOL = "wait_for_dialog"
-MAX_DIALOG_CROP_ENCODED_BYTES = 700_000
-DIALOG_CROP_PREFIX = "data:image/png;base64,"
 
 
 def dialog_identity(evidence: Mapping[str, Any]) -> tuple[int, int, int | None] | None:

@@ -1137,6 +1137,13 @@ def create_app(
                 "session": admission.session_id,
             },
         )
+        try:
+            await computer_script_interactions.notice_cli_dialog(
+                admission, computer_server, result, arguments,
+            )
+        except (ComputerScriptSessionError, ComputerScriptInteractionError):
+            # A notification failure cannot change the original tool outcome.
+            logger.debug("Could not deliver the Computer Use dialog notice")
         return {
             "ok": result.get("isError") is not True,
             "tool": tool,

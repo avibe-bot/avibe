@@ -80,11 +80,13 @@ once it stops changing or the timeout ends.
 ## Unresolved dialogs and Dock targets
 
 On macOS, `blocked_by_dialog` in an observation or in an error's `params`
-lets the Controller ask the owner in this conversation to handle the dialog.
+lets the Controller ask in this conversation for someone at the Mac to handle
+the dialog.
 Use only the reported evidence. If you have the original window handle, call
 `win.waitForDialog` with a readback check using
 `vibe computer js --code @/tmp/readback.js --timeout-ms 105000`.
-The check receives a fresh observation of that window after the dialog closes.
+Write the check for the app state you expect after the previous step. It
+receives a fresh observation of that window after the dialog closes.
 Return `"ready"` only if the app shows that the previous step took effect and
 you can proceed, `"denied"` if the app shows a refusal, or `"unknown"` otherwise.
 For example, after allowing access to a folder, look for the newly populated
@@ -94,8 +96,10 @@ nothing about the owner's decision.
 After `"ready"`, perform only your next step on this same window. Never replay
 the action that preceded the dialog. If there is no exact window, the driver
 cannot confirm closure, the wait ends, or readback fails, stop and report where
-you left off. Ask the owner to reply when they are ready to continue. Do not
-send input to the reported blocker through another tool or delivery mode.
+you left off. Ask for a reply once someone handles the dialog on the Mac.
+Window tools must not switch targets or delivery modes to interact with a
+reported blocker. Leave permission prompts, credential and password fields,
+and Vault approvals to the person at the Mac in every mode.
 
 An observation with `observation_only: true` has no action tokens or screenshot
 capture binding. The legacy `app_dialog_unresolved` code alone means the window

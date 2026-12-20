@@ -87,7 +87,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  pub(super) async fn diagnose(pid: i32, window_id: Option<u32>, degraded: bool) -> Option<Blocker> {
-@@ -290,6 +315,177 @@
+@@ -290,6 +315,180 @@
      .ok()
      .and_then(Result::ok)
      .flatten()
@@ -142,6 +142,9 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 +        dictionary
 +            .find(key.as_concrete_TypeRef() as *const c_void)
 +            .map(|value| unsafe {
++                if value.is_null() {
++                    return None;
++                }
 +                if CFGetTypeID(*value) == CFBoolean::type_id() {
 +                    Some(bool::from(CFBoolean::wrap_under_get_rule(*value as _)))
 +                } else {
@@ -265,7 +268,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
  }
 
  #[cfg(test)]
-@@ -326,6 +522,42 @@
+@@ -326,6 +525,42 @@
              parent_pid: None,
              parent_window: None,
          }
@@ -311,7 +314,7 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/dialog_evidenc
 diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
 --- a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
 +++ b/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_state.rs
-@@ -189,6 +189,25 @@
+@@ -189,6 +189,30 @@
              Ok(v) => v,
              Err(e) => return e,
          };
@@ -329,7 +332,12 @@ diff --git a/libs/cua-driver/rust/crates/platform-macos/src/tools/get_window_sta
 +            {
 +                let probe = match serde_json::from_str(probe) {
 +                    Ok(probe) => probe,
-+                    Err(_) => return ToolResult::error("Invalid dialog probe."),
++                    Err(_) => {
++                        return ToolResult::error("Invalid dialog probe.").with_structured(serde_json::json!({
++                            "code": "invalid_arguments",
++                            "dispatched": false,
++                        }));
++                    }
 +                };
 +                return super::dialog_evidence::probe(pid, window_id, probe).await;
 +            }
