@@ -203,31 +203,50 @@ def assert_cold_computer_use_handshake(
     cu_status: dict[str, Any],
     capabilities_status: int,
     capabilities_payload: dict[str, Any],
+    require_desktop_control_profile: bool = True,
 ) -> dict[str, Any]:
-    """Assert cold first-open Computer Use handshake (`supported: true`, `off`, `never_enabled`)."""
+    """Assert cold Computer Use lock-held state and supported `/api/desktop/capabilities` schema.
+
+    Note: cold `status=off, reason=never_enabled` proves `computer-use.lock` is held with an
+    absent state file; full capability negotiation is verified in Phase 2 via pre-seeded
+    `computer-use.json` -> `needs_permission` + `shell_pid` + `tool_snapshot.sha256`.
+    """
+    schema = capabilities_payload.get("computer_use_schema") if isinstance(capabilities_payload, dict) else None
+    controller_id = capabilities_payload.get("controller_id") if isinstance(capabilities_payload, dict) else None
+    tool_profile = capabilities_payload.get("computer_use_tool_profile") if isinstance(capabilities_payload, dict) else None
+    desktop_profile = (
+        capabilities_payload.get("computer_use_desktop_profile") if isinstance(capabilities_payload, dict) else None
+    )
     summary = {
         "page_status": page_status,
         "page_is_html": "text/html" in page_content_type.lower() and b"<html" in page_body.lower(),
+        "cold_state_basis": "lock_held_absent_state_file",
         "supported": cu_status.get("supported") if isinstance(cu_status, dict) else None,
         "status": cu_status.get("status") if isinstance(cu_status, dict) else None,
         "reason": cu_status.get("reason") if isinstance(cu_status, dict) else None,
         "enabled": cu_status.get("enabled") if isinstance(cu_status, dict) else None,
         "host_platform": cu_status.get("host_platform") if isinstance(cu_status, dict) else None,
         "capabilities_status": capabilities_status,
-        "capabilities_computer_use_schema": (
-            capabilities_payload.get("computer_use_schema") if isinstance(capabilities_payload, dict) else None
-        ),
-        "capabilities_tool_profile": (
-            capabilities_payload.get("computer_use_tool_profile") if isinstance(capabilities_payload, dict) else None
-        ),
-        "capabilities_desktop_profile": (
-            capabilities_payload.get("computer_use_desktop_profile") if isinstance(capabilities_payload, dict) else None
-        ),
+        "capabilities_controller_id_present": isinstance(controller_id, str) and bool(controller_id.strip()),
+        "capabilities_computer_use_schema": schema,
+        "capabilities_tool_profile": tool_profile,
+        "capabilities_desktop_profile": desktop_profile,
     }
     if page_status != 200 or not summary["page_is_html"]:
         raise base.AttachAssertionError("cu_settings_page_unreachable", summary)
     if capabilities_status != 200 or not isinstance(capabilities_payload, dict) or not capabilities_payload:
         raise base.AttachAssertionError("desktop_capabilities_unavailable", summary)
+    if (
+        isinstance(schema, bool)
+        or not isinstance(schema, int)
+        or schema < 1
+        or not summary["capabilities_controller_id_present"]
+    ):
+        raise base.AttachAssertionError("desktop_capabilities_schema_unsupported", summary)
+    if tool_profile != "session-display-v1":
+        raise base.AttachAssertionError("desktop_capabilities_profile_missing", summary)
+    if require_desktop_control_profile and desktop_profile != "mac-desktop-control-v1":
+        raise base.AttachAssertionError("desktop_capabilities_desktop_profile_missing", summary)
     if not isinstance(cu_status, dict) or cu_status.get("supported") is not True:
         raise base.AttachAssertionError("cu_cold_handshake_not_supported", summary)
     if cu_status.get("status") != "off" or cu_status.get("reason") != "never_enabled":
@@ -358,15 +377,40 @@ def inspect_served_ui_badge_bundle(
         "chunks_inspected": fetched_count,
         "markers_found": sorted(found_markers),
         "markers_missing": missing_markers,
-        "pr5885_badge_fix_present": pr5885_present,
+        "desktop_managed_property_marker_seen_in_sampled_chunks": pr5885_present,
         "ui_click_coverage": (
-            "not_automatable_on_hosted_runner_no_accessibility_service_version_and_bundle_verified_"
+            "not_automatable_on_hosted_runner_no_accessibility_service_version_and_sampled_bundle_markers_only_"
             "click_covered_by_rc_walk_and_pr5885_tests"
         ),
     }
     if missing_markers:
         raise base.AttachAssertionError("version_badge_bundle_markers_missing", summary)
     return summary
+
+
+def sanitize_cli_output_tail(
+    stdout: bytes | str,
+    stderr: bytes | str,
+    *,
+    redact_paths: tuple[Path, ...] = (),
+    max_chars: int = 240,
+) -> str:
+    """Return a path-redacted, printable-ASCII tail of CLI stdout/stderr for closed-field evidence."""
+    parts: list[str] = []
+    for raw in (stderr, stdout):
+        text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+        if text.strip():
+            parts.append(text.strip())
+    combined = " | ".join(parts)
+    for path in redact_paths:
+        for candidate in {str(path), str(path.resolve())}:
+            if candidate:
+                combined = combined.replace(candidate, "<path>")
+    cleaned = "".join(ch if 32 <= ord(ch) <= 126 else " " for ch in combined)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[-max_chars:]
+    return cleaned
 
 
 def evaluate_case_b_cli_start(
@@ -381,15 +425,23 @@ def evaluate_case_b_cli_start(
     desktop_version_payload: dict[str, Any],
     desktop_listeners: tuple[int, ...],
     cli_start_exit: int,
+    cli_start_output_tail: str,
     after_service_pid: int,
     after_ui_pid: int,
     after_service_alive: bool,
     after_ui_alive: bool,
     after_ready: dict[str, Any],
+    after_version_payload: dict[str, Any],
     after_listeners: tuple[int, ...],
-    extra_cli_samples: list[case_d.ProcessSample],
+    after_samples: list[case_d.ProcessSample] | None,
 ) -> dict[str, Any]:
     """Verify Case B: Desktop starts its private runtime on ~/.avibe, then `vibe start` leaves ONE service."""
+    service_samples = [s for s in (after_samples or []) if s.role == "service"]
+    ui_samples = [s for s in (after_samples or []) if s.role == "ui"]
+    helper_samples = [s for s in (after_samples or []) if s.role not in {"service", "ui"}]
+    observed_service_pids = sorted({s.pid for s in service_samples})
+    observed_ui_pids = sorted({s.pid for s in ui_samples})
+
     summary = {
         "desktop_service_origin": desktop_service_origin,
         "desktop_ui_origin": desktop_ui_origin,
@@ -397,15 +449,21 @@ def evaluate_case_b_cli_start(
         "desktop_managed_by": (
             desktop_version_payload.get("managed_by") if isinstance(desktop_version_payload, dict) else None
         ),
+        "after_version": after_version_payload.get("current") if isinstance(after_version_payload, dict) else None,
+        "after_managed_by": (
+            after_version_payload.get("managed_by") if isinstance(after_version_payload, dict) else None
+        ),
         "desktop_listener_count": len(desktop_listeners),
         "cli_start_exit": cli_start_exit,
+        "cli_start_output_tail": cli_start_output_tail,
         "after_listener_count": len(after_listeners),
-        "extra_cli_process_count": len(extra_cli_samples),
-        "service_count": (
-            1
-            if (not extra_cli_samples and after_service_pid == desktop_service_pid and after_ui_pid == desktop_ui_pid)
-            else 2
-        ),
+        "process_scan_observed": after_samples is not None,
+        "service_count": len(observed_service_pids) if after_samples is not None else None,
+        "ui_count": len(observed_ui_pids) if after_samples is not None else None,
+        "after_service_origins": sorted({s.origin for s in service_samples}),
+        "after_ui_origins": sorted({s.origin for s in ui_samples}),
+        "after_helper_count": len(helper_samples),
+        "after_helper_roles": sorted({f"{s.origin}:{s.role}" for s in helper_samples}),
         "cli_start_behavior": "unknown",
     }
     if (
@@ -428,14 +486,25 @@ def evaluate_case_b_cli_start(
         raise base.AttachAssertionError("case_b_desktop_version_mismatch", summary)
     if desktop_listeners != (desktop_ui_pid,):
         raise base.AttachAssertionError("case_b_port_5123_listener_mismatch", summary)
+    if after_samples is None:
+        raise base.AttachAssertionError("case_b_process_scan_unavailable", summary)
     if not after_service_alive or not after_ui_alive:
         raise base.AttachAssertionError("case_b_service_died_after_cli_start", summary)
-    if extra_cli_samples:
-        summary["cli_start_behavior"] = "started_second_service"
-        raise base.AttachAssertionError("case_b_duplicate_service_started", summary)
     if after_service_pid != desktop_service_pid or after_ui_pid != desktop_ui_pid:
         summary["cli_start_behavior"] = "replaced_service"
         raise base.AttachAssertionError("case_b_service_replaced_by_cli_start", summary)
+    if len(observed_service_pids) > 1:
+        summary["cli_start_behavior"] = "started_second_service"
+        raise base.AttachAssertionError("case_b_duplicate_service_started", summary)
+    if observed_service_pids != [desktop_service_pid] or any(
+        s.origin != "desktop_private_tree" for s in service_samples
+    ):
+        raise base.AttachAssertionError("case_b_service_pid_set_mismatch", summary)
+    if len(observed_ui_pids) > 1:
+        summary["cli_start_behavior"] = "started_second_ui"
+        raise base.AttachAssertionError("case_b_duplicate_ui_started", summary)
+    if observed_ui_pids != [desktop_ui_pid] or any(s.origin != "desktop_private_tree" for s in ui_samples):
+        raise base.AttachAssertionError("case_b_ui_pid_set_mismatch", summary)
     if after_listeners != desktop_listeners:
         summary["cli_start_behavior"] = "listeners_changed"
         raise base.AttachAssertionError("case_b_listeners_changed_after_cli_start", summary)
@@ -445,9 +514,22 @@ def evaluate_case_b_cli_start(
         or after_ready.get("desktop_runtime_id") != expected_runtime_id
     ):
         raise base.AttachAssertionError("case_b_ready_lost_after_cli_start", summary)
-    summary["cli_start_behavior"] = (
-        "adopted_existing_single_service" if cli_start_exit == 0 else "refused_leaving_single_service"
-    )
+    if (
+        not isinstance(after_version_payload, dict)
+        or after_version_payload.get("managed_by") != "desktop"
+        or after_version_payload.get("current") != expected_version
+    ):
+        raise base.AttachAssertionError("case_b_version_changed_after_cli_start", summary)
+
+    # Accept ONLY exit 0 (successful reuse) or exit 3 (documented runtime-claim refusal,
+    # vibe/cli.py:13119-13124). Any other nonzero exit or signal fails closed.
+    if cli_start_exit == 0:
+        summary["cli_start_behavior"] = "adopted_existing_single_service"
+    elif cli_start_exit == 3:
+        summary["cli_start_behavior"] = "runtime_claim_refused_leaving_single_service"
+    else:
+        summary["cli_start_behavior"] = "unknown_cli_failure"
+        raise base.AttachAssertionError(f"case_b_cli_start_unexpected_exit_{cli_start_exit}", summary)
     return summary
 
 
@@ -464,6 +546,7 @@ def assert_case_e_after_desktop_removal(
     ready_payload: dict[str, Any],
     health_payload: dict[str, Any],
     version_payload: dict[str, Any],
+    attached_cu_status: dict[str, Any],
     cu_status: dict[str, Any],
     vibe_version_exit: int,
     vibe_version_output: str,
@@ -486,8 +569,10 @@ def assert_case_e_after_desktop_removal(
         control_after.update_state_protected if control_after is not None else before.update_state_protected
     )
     update_state_unchanged = update_baseline == after.update_state_protected
+    cu_baseline_supported = isinstance(attached_cu_status, dict) and attached_cu_status.get("supported") is True
     cu_degraded = (
-        isinstance(cu_status, dict)
+        cu_baseline_supported
+        and isinstance(cu_status, dict)
         and cu_status.get("supported") is False
         and cu_status.get("status") == "unavailable"
     )
@@ -505,6 +590,17 @@ def assert_case_e_after_desktop_removal(
         "vibe_launcher_intact": vibe_launcher_intact,
         "sqlite_core_tables_changed": changed_sqlite_tables,
         "update_state_protected_unchanged": update_state_unchanged,
+        "cu_baseline_supported": cu_baseline_supported,
+        "attached_cu_status": {
+            "supported": attached_cu_status.get("supported") if isinstance(attached_cu_status, dict) else None,
+            "status": attached_cu_status.get("status") if isinstance(attached_cu_status, dict) else None,
+            "reason": attached_cu_status.get("reason") if isinstance(attached_cu_status, dict) else None,
+        },
+        "post_removal_cu_status": {
+            "supported": cu_status.get("supported") if isinstance(cu_status, dict) else None,
+            "status": cu_status.get("status") if isinstance(cu_status, dict) else None,
+            "reason": cu_status.get("reason") if isinstance(cu_status, dict) else None,
+        },
         "cu_degraded_cleanly": cu_degraded,
         "added_avibe_files": classified["unexplained_added"],
         "removed_avibe_files": classified["unexplained_removed"],
@@ -541,6 +637,8 @@ def assert_case_e_after_desktop_removal(
         raise base.AttachAssertionError("case_e_sqlite_core_state_changed", summary)
     if not update_state_unchanged:
         raise base.AttachAssertionError("case_e_update_state_protected_changed", summary)
+    if not cu_baseline_supported:
+        raise base.AttachAssertionError("case_e_cu_baseline_not_supported", summary)
     if not cu_degraded:
         raise base.AttachAssertionError("case_e_computer_use_did_not_degrade", summary)
     return summary
@@ -708,6 +806,7 @@ def _run_attach_and_cu_case(
             cu_status=intel_smoke.local_json("/api/desktop/computer-use/status"),
             capabilities_status=cap_status,
             capabilities_payload=cap_payload,
+            require_desktop_control_profile=require_desktop_control_snapshot,
         )
         cold_fd_status, cold_fd_payload = local_http_json("/api/settings/computer-use/full-desktop")
         cold_full_desktop = summarize_full_desktop_switch(cold_fd_status, cold_fd_payload)
@@ -795,13 +894,15 @@ def _run_attach_and_cu_case(
         )
         badge_note = ""
         if badge_summary is not None:
+            marker_seen = badge_summary["desktop_managed_property_marker_seen_in_sampled_chunks"]
             badge_note = (
-                f"; version badge standalone (managed_by=null, pr5885_fix={badge_summary['pr5885_badge_fix_present']}, "
+                f"; version badge standalone (managed_by=null, sampled_chunks_property_marker={marker_seen}, "
                 "UI click not automatable on hosted runner)"
             )
         verdict = (
             f"Desktop ({desktop_bundle.tag}) fast-attached to CLI ({cli_bundle.tag}) with PIDs/home/LaunchAgents intact; "
-            f"cold CU=off/never_enabled; pre-seeded CU=needs_permission/{preseeded_cu['reason']} "
+            f"cold CU lock-held=off/never_enabled (schema={cold_cu['capabilities_computer_use_schema']}); "
+            f"pre-seeded CU handshake=needs_permission/{preseeded_cu['reason']} "
             f"(profile={preseeded_cu['negotiated_profile']}, shell_pid matched); {fd_note}{badge_note}."
         )
         return {
@@ -901,20 +1002,27 @@ def _run_case_b(
             cwd=case_root,
             env=service_env,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             timeout=120,
             check=False,
+        )
+        cli_output_tail = sanitize_cli_output_tail(
+            cli_start.stdout,
+            cli_start.stderr,
+            redact_paths=(home, case_root),
         )
         time.sleep(2)
         after_service_pid = base.read_pid_file(avibe_home / "runtime/vibe.pid")
         after_ui_pid = base.read_pid_file(avibe_home / "runtime/vibe-ui.pid")
-        extra_cli = [
-            s
-            for s in case_d.scan_home_processes(home, avibe_home, uv_python=uv_python)
-            if s.origin == "script_install_generation"
-        ]
+        try:
+            after_samples: list[case_d.ProcessSample] | None = case_d.scan_home_processes(
+                home, avibe_home, uv_python=uv_python, strict=True
+            )
+        except base.AttachAssertionError:
+            after_samples = None
         after_listeners = case_d.port_listener_pids(base.PORT)
+        after_version_payload = intel_smoke.local_json("/api/version")
         details = evaluate_case_b_cli_start(
             expected_runtime_id=runtime_id,
             expected_version=main_bundle.package_version,
@@ -926,13 +1034,15 @@ def _run_case_b(
             desktop_version_payload=desktop_ver,
             desktop_listeners=desktop_listeners,
             cli_start_exit=cli_start.returncode,
+            cli_start_output_tail=cli_output_tail,
             after_service_pid=after_service_pid,
             after_ui_pid=after_ui_pid,
             after_service_alive=base.pid_alive(after_service_pid),
             after_ui_alive=base.pid_alive(after_ui_pid),
             after_ready=intel_smoke.local_json("/ready"),
+            after_version_payload=after_version_payload,
             after_listeners=after_listeners,
-            extra_cli_samples=extra_cli,
+            after_samples=after_samples,
         )
         base.cleanup_app_process_group(app_proc, app_pgid, app_known_members)
         app_proc = None
@@ -1035,6 +1145,19 @@ def _run_case_e(
         app_proc, app_pgid, app_known_members = _launch_desktop(case_binary, desktop_env, case_root)
         _wait_desktop_attach(app_proc, home / base.BOOTSTRAP_LOG_REL)
         app_known_members.update(base.pgid_member_entries(app_pgid))
+        # Capture positive Computer Use baseline while Desktop is attached so post-removal
+        # degradation is measured relative to an observed supported=true state.
+        try:
+            intel_smoke.wait_for(
+                lambda: (
+                    (app_proc.poll() is not None)
+                    or intel_smoke.local_json("/api/desktop/computer-use/status").get("supported") is True
+                ),
+                20,
+            )
+        except TimeoutError:
+            pass
+        attached_cu_status = intel_smoke.local_json("/api/desktop/computer-use/status")
         base.quit_app_gracefully(app_proc, app_pgid, app_known_members)
         app_proc = None
         app_pgid = None
@@ -1074,6 +1197,7 @@ def _run_case_e(
             ready_payload=intel_smoke.local_json("/ready"),
             health_payload=intel_smoke.local_json("/health"),
             version_payload=intel_smoke.local_json("/api/version"),
+            attached_cu_status=attached_cu_status,
             cu_status=intel_smoke.local_json("/api/desktop/computer-use/status"),
             vibe_version_exit=ver_cmd.returncode,
             vibe_version_output=ver_cmd.stdout.decode("utf-8", errors="replace"),

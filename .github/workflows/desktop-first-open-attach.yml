@@ -9,7 +9,10 @@ name: Desktop first-open attach
 # that fetches `/` (runtime.start.navigation target) and read-only probes.
 #
 # Isolation boundary: runs on an ephemeral GitHub-hosted macos-26 VM with no
-# secrets and contents: read. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
+# secrets and contents: read. Read-only GITHUB_TOKEN is popped from os.environ
+# at script start and sent only to api.github.com metadata reads via an
+# unredirected header; no subprocesses (curl, codesign, ditto, install.sh,
+# vibe, Avibe.app) inherit it. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated
 # under $RUNNER_TEMP; the runner's ephemeral login keychain and gui/<uid>
 # launchd domain are not separately sandboxed. The real runner user's
 # ~/Library/LaunchAgents directory and all gui/<uid> launchctl service labels

@@ -1183,6 +1183,8 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
     monkeypatch.setenv("GITHUB_REPOSITORY", attach.REPO)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("RELEASE_TAG", "gh-v3.2.15rc4")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_must_be_popped_from_os_environ")
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_be_popped_from_os_environ")
     orig_stat = Path.stat
 
     def fake_stat(self: Path, *args, **kwargs):
@@ -1190,17 +1192,25 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
             return type("St", (), {"st_uid": 501})()
         return orig_stat(self, *args, **kwargs)
 
+    seen_cmd_envs: list[tuple[bool, bool]] = []
+
+    def fake_command(*_argv, **_kw):
+        seen_cmd_envs.append(("GITHUB_TOKEN" in attach.os.environ, "GH_TOKEN" in attach.os.environ))
+        return b"ok"
+
     monkeypatch.setattr(attach.os, "getuid", lambda: 501)
     monkeypatch.setattr(attach, "real_user_launch_agents_dir", lambda: tmp_path / "real-la")
     monkeypatch.setattr(Path, "stat", fake_stat)
-    monkeypatch.setattr(intel_smoke, "command", lambda *argv, timeout=30: b"ok")
+    monkeypatch.setattr(intel_smoke, "command", fake_command)
     monkeypatch.setattr(intel_smoke, "occupied", lambda: False)
-    monkeypatch.setattr(attach, "github_tag_commit", lambda _tag, _root: "1" * 40)
-    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: release_doc)
+    monkeypatch.setattr(attach, "github_tag_commit", lambda _tag, _root, **_kw: "1" * 40)
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root, **_kw: release_doc)
 
     downloaded: list[str] = []
 
     def fake_download(_url: str, dest: Path, _limit: int) -> None:
+        assert "GITHUB_TOKEN" not in attach.os.environ
+        assert "GH_TOKEN" not in attach.os.environ
         downloaded.append(dest.name)
         if dest.name.endswith(".SHA256SUMS.sig"):
             raise intel_smoke.MissingAsset(dest.name)
@@ -1210,6 +1220,10 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
     evidence = attach.Evidence()
     with pytest.raises(intel_smoke.MissingAsset):
         attach.run(evidence, tmp_path)
+
+    assert "GITHUB_TOKEN" not in attach.os.environ
+    assert "GH_TOKEN" not in attach.os.environ
+    assert all(entry == (False, False) for entry in seen_cmd_envs)
 
     assert evidence.data["verdicts"]["wheel_verify"] == "pass"
     assert evidence.data["verdicts"]["signed_checksums"] == "missing_asset"

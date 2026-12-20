@@ -337,7 +337,7 @@ def _https_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
-def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
+def github_api_json(api_path: str, _root: Path, *, token: str | None = None) -> dict[str, Any]:
     """Read GitHub REST API JSON for this repo, authenticating with GITHUB_TOKEN when set.
 
     Never sends Authorization off `api.github.com` (unredirected header + stripped
@@ -354,9 +354,9 @@ def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    token = (os.environ.get("GITHUB_TOKEN") or "").strip()
-    if token:
-        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    resolved_token = (os.environ.get("GITHUB_TOKEN") or "").strip() if token is None else token.strip()
+    if resolved_token:
+        request.add_unredirected_header("Authorization", f"Bearer {resolved_token}")
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=_https_context()),
         _HttpsOnlyApiRedirectHandler(),
@@ -386,16 +386,17 @@ def github_api_json(api_path: str, _root: Path) -> dict[str, Any]:
     return parsed
 
 
-def github_tag_commit(tag: str, root: Path) -> str:
-    obj = github_api_json(f"git/ref/tags/{tag}", root)["object"]
+def github_tag_commit(tag: str, root: Path, *, token: str | None = None) -> str:
+    kwargs = {"token": token} if token is not None else {}
+    obj = github_api_json(f"git/ref/tags/{tag}", root, **kwargs)["object"]
     if obj["type"] == "tag":
         intel_smoke.require(re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is not None)
-        obj = github_api_json(f"git/tags/{obj['sha']}", root)["object"]
+        obj = github_api_json(f"git/tags/{obj['sha']}", root, **kwargs)["object"]
     intel_smoke.require(obj["type"] == "commit" and re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is not None)
     return obj["sha"]
 
 
-def signed_digest_for_tag(tag: str, target: str, root: Path) -> str:
+def signed_digest_for_tag(tag: str, target: str, root: Path, *, token: str | None = None) -> str:
     """Verify signed DMG checksums using authenticated GitHub API tag lookup + intel_smoke verifier."""
     version = intel_smoke._producer["desktop_version_from_tag"](tag)
     dmg_name, *_, sums_name = intel_smoke._producer["asset_names"](version, target)
@@ -407,7 +408,7 @@ def signed_digest_for_tag(tag: str, target: str, root: Path) -> str:
 
     return intel_smoke._verified_digests(
         tag,
-        github_tag_commit(tag, root),
+        github_tag_commit(tag, root, token=token),
         version,
         target,
         intel_smoke._updater["checksum_entries"](version, target),
@@ -430,9 +431,16 @@ def validate_release_tag(tag: str, event: str) -> tuple[str, str]:
     return desktop_version, package_version
 
 
-def published_wheel_asset(tag: str, package_version: str, root: Path) -> tuple[str, str, int | None]:
+def published_wheel_asset(
+    tag: str,
+    package_version: str,
+    root: Path,
+    *,
+    token: str | None = None,
+) -> tuple[str, str, int | None]:
     """Read the wheel asset's published SHA-256 digest from the GitHub Release API."""
-    release = github_api_json(f"releases/tags/{tag}", root)
+    kwargs = {"token": token} if token is not None else {}
+    release = github_api_json(f"releases/tags/{tag}", root, **kwargs)
     intel_smoke.require(isinstance(release, dict) and release.get("tag_name") == tag and release.get("draft") is False)
     assets = release.get("assets")
     intel_smoke.require(isinstance(assets, list))
@@ -451,8 +459,8 @@ def published_wheel_asset(tag: str, package_version: str, root: Path) -> tuple[s
     return wheel_name, digest, size
 
 
-def verified_wheel(tag: str, package_version: str, root: Path) -> Path:
-    wheel_name, expected_digest, expected_size = published_wheel_asset(tag, package_version, root)
+def verified_wheel(tag: str, package_version: str, root: Path, *, token: str | None = None) -> Path:
+    wheel_name, expected_digest, expected_size = published_wheel_asset(tag, package_version, root, token=token)
     path = root / wheel_name
     intel_smoke.download(f"{intel_smoke.GH_DOWNLOAD}/{tag}/{wheel_name}", path, MAX_WHEEL_BYTES)
     if expected_size is not None:
@@ -1495,6 +1503,11 @@ def _matrix_cases_for_mode(mode: str) -> tuple[str, ...]:
 
 
 def run(evidence: Evidence, root: Path) -> None:
+    # Pop GitHub tokens out of os.environ immediately so NO child subprocess
+    # (curl, codesign, spctl, hdiutil, ditto, ps, lsof, install.sh, vibe, Avibe.app)
+    # ever inherits them; pass `api_token` only to `github_api_json`.
+    api_token = (os.environ.pop("GITHUB_TOKEN", "") or "").strip()
+    os.environ.pop("GH_TOKEN", None)
     case_d = _load_case_d()
     tag = os.environ.get("RELEASE_TAG", "")
     raw_mode = os.environ.get("ATTACH_MODE", "auto")
@@ -1542,13 +1555,13 @@ def run(evidence: Evidence, root: Path) -> None:
     downloads = root / "dl"
     downloads.mkdir()
     with evidence.stage("wheel_verify"):
-        wheel = verified_wheel(tag, package_version, downloads)
+        wheel = verified_wheel(tag, package_version, downloads, token=api_token)
     upgrade_wheel: Path | None = None
     if needs_second_tag:
         with evidence.stage("upgrade_wheel_verify"):
-            upgrade_wheel = verified_wheel(upgrade_tag, upgrade_package_version, downloads)
+            upgrade_wheel = verified_wheel(upgrade_tag, upgrade_package_version, downloads, token=api_token)
     with evidence.stage("signed_checksums"):
-        dmg_digest = signed_digest_for_tag(tag, ARM, downloads)
+        dmg_digest = signed_digest_for_tag(tag, ARM, downloads, token=api_token)
     with evidence.stage("dmg_checksum"):
         dmg = intel_smoke.verified_dmg(tag, ARM, dmg_digest, downloads)
 
@@ -1570,7 +1583,7 @@ def run(evidence: Evidence, root: Path) -> None:
         peer_extract = root / "peer-app"
         peer_extract.mkdir()
         with evidence.stage("peer_dmg_verify"):
-            peer_digest = signed_digest_for_tag(upgrade_tag, ARM, peer_dl)
+            peer_digest = signed_digest_for_tag(upgrade_tag, ARM, peer_dl, token=api_token)
             peer_dmg = intel_smoke.verified_dmg(upgrade_tag, ARM, peer_digest, peer_dl)
             intel_smoke.quarantine(peer_dmg, attribute)
             intel_smoke.command("/usr/bin/codesign", "--verify", "--strict", peer_dmg)

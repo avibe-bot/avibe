@@ -43,6 +43,7 @@ def test_cold_computer_use_handshake_positive_and_negative_cases():
         "host_platform": "macos",
     }
     valid_caps = {
+        "controller_id": "ctrl-case-a",
         "computer_use_schema": 1,
         "computer_use_tool_profile": "session-display-v1",
         "computer_use_desktop_profile": "mac-desktop-control-v1",
@@ -83,6 +84,60 @@ def test_cold_computer_use_handshake_positive_and_negative_cases():
             capabilities_payload={},
         )
     assert bad_caps.value.reason == "desktop_capabilities_unavailable"
+
+    # Legacy schema-0 response (vibe/internal_client.py:1467-1471) must fail closed [P2-3].
+    with pytest.raises(attach.AttachAssertionError) as legacy_caps:
+        matrix.assert_cold_computer_use_handshake(
+            page_status=200,
+            page_content_type="text/html",
+            page_body=b"<html></html>",
+            cu_status=valid_cu,
+            capabilities_status=200,
+            capabilities_payload={"computer_use_schema": 0, "controller_id": "legacy"},
+        )
+    assert legacy_caps.value.reason == "desktop_capabilities_schema_unsupported"
+
+    # Schema >= 1 missing required tool profile marker must fail closed [P2-3].
+    with pytest.raises(attach.AttachAssertionError) as missing_profile:
+        matrix.assert_cold_computer_use_handshake(
+            page_status=200,
+            page_content_type="text/html",
+            page_body=b"<html></html>",
+            cu_status=valid_cu,
+            capabilities_status=200,
+            capabilities_payload={"computer_use_schema": 1, "controller_id": "ctrl-1"},
+        )
+    assert missing_profile.value.reason == "desktop_capabilities_profile_missing"
+
+    # Case A requires mac-desktop-control-v1; Case C accepts schema>=1 + session-display-v1 without desktop profile.
+    caps_without_desktop_profile = {
+        "computer_use_schema": 1,
+        "controller_id": "ctrl-1",
+        "computer_use_tool_profile": "session-display-v1",
+    }
+    with pytest.raises(attach.AttachAssertionError) as missing_desk_prof:
+        matrix.assert_cold_computer_use_handshake(
+            page_status=200,
+            page_content_type="text/html",
+            page_body=b"<html></html>",
+            cu_status=valid_cu,
+            capabilities_status=200,
+            capabilities_payload=caps_without_desktop_profile,
+            require_desktop_control_profile=True,
+        )
+    assert missing_desk_prof.value.reason == "desktop_capabilities_desktop_profile_missing"
+
+    ok_c = matrix.assert_cold_computer_use_handshake(
+        page_status=200,
+        page_content_type="text/html",
+        page_body=b"<html></html>",
+        cu_status=valid_cu,
+        capabilities_status=200,
+        capabilities_payload=caps_without_desktop_profile,
+        require_desktop_control_profile=False,
+    )
+    assert ok_c["capabilities_computer_use_schema"] == 1
+    assert ok_c["capabilities_tool_profile"] == "session-display-v1"
 
 
 def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
@@ -249,10 +304,10 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
     )
     assert summary["service_managed_by"] is None
     assert summary["markers_missing"] == []
-    assert summary["pr5885_badge_fix_present"] is True
+    assert summary["desktop_managed_property_marker_seen_in_sampled_chunks"] is True
 
     # Pre-PR-#5885 bundle containing existing `dashboard.desktopManagedUpdate*` i18n keys
-    # must NOT false-positive as pr5885_badge_fix_present.
+    # must NOT false-positive on the sampled-chunk property marker.
     pre_fix_pages = {
         "/": (200, "text/html", b'<html><script type="module" src="/assets/index-old.js"></script></html>'),
         "/assets/index-old.js": (
@@ -268,7 +323,7 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
         fetcher=lambda p: pre_fix_pages.get(p, (404, "", b"")),
     )
     assert pre_summary["markers_missing"] == []
-    assert pre_summary["pr5885_badge_fix_present"] is False
+    assert pre_summary["desktop_managed_property_marker_seen_in_sampled_chunks"] is False
 
     # Desktop-managed service must fail standalone badge assertion.
     with pytest.raises(attach.AttachAssertionError) as mgd_exc:
@@ -289,8 +344,12 @@ def test_inspect_served_ui_badge_bundle_follows_vite_chunks_and_checks_ownership
     assert miss_exc.value.reason == "version_badge_bundle_markers_missing"
 
 
-def test_evaluate_case_b_cli_start_accepts_single_service_and_rejects_duplicates():
+def test_evaluate_case_b_cli_start_strict_singleton_pids_post_version_and_exit_classification():
     rid = "a" * 64
+    clean_samples = [
+        case_d.ProcessSample(1001, 1, "desktop_private_tree", "service", "trees.noindex/x/py", "service_main"),
+        case_d.ProcessSample(1002, 1, "desktop_private_tree", "ui", "trees.noindex/x/py", "vibe.ui_server"),
+    ]
     base_kw = dict(
         expected_runtime_id=rid,
         expected_version="3.2.15rc5",
@@ -302,32 +361,94 @@ def test_evaluate_case_b_cli_start_accepts_single_service_and_rejects_duplicates
         desktop_version_payload={"current": "3.2.15rc5", "managed_by": "desktop"},
         desktop_listeners=(1002,),
         cli_start_exit=0,
+        cli_start_output_tail="",
         after_service_pid=1001,
         after_ui_pid=1002,
         after_service_alive=True,
         after_ui_alive=True,
         after_ready={"product": "avibe", "ready": True, "desktop_runtime_id": rid},
+        after_version_payload={"current": "3.2.15rc5", "managed_by": "desktop"},
         after_listeners=(1002,),
-        extra_cli_samples=[],
+        after_samples=clean_samples,
     )
     ok = matrix.evaluate_case_b_cli_start(**base_kw)
     assert ok["service_count"] == 1
+    assert ok["ui_count"] == 1
+    assert ok["after_helper_count"] == 0
     assert ok["cli_start_behavior"] == "adopted_existing_single_service"
 
-    refused = matrix.evaluate_case_b_cli_start(**{**base_kw, "cli_start_exit": 1})
-    assert refused["cli_start_behavior"] == "refused_leaving_single_service"
+    # [P1-2] Documented runtime-claim refusal (exit 3) passes as runtime_claim_refused_leaving_single_service.
+    refused = matrix.evaluate_case_b_cli_start(
+        **{
+            **base_kw,
+            "cli_start_exit": 3,
+            "cli_start_output_tail": "Another Avibe Runtime is running here and does not belong to this desktop app",
+        }
+    )
+    assert refused["cli_start_behavior"] == "runtime_claim_refused_leaving_single_service"
 
-    # Duplicate CLI service spawned -> FAIL.
+    # [P1-2] Non-3 nonzero exits (1, 2, -9 signal) MUST NOT pass as a refusal.
+    for bad_exit in (1, 2, -9):
+        with pytest.raises(attach.AttachAssertionError) as exit_exc:
+            matrix.evaluate_case_b_cli_start(
+                **{**base_kw, "cli_start_exit": bad_exit, "cli_start_output_tail": "Traceback: boom"}
+            )
+        assert exit_exc.value.reason == f"case_b_cli_start_unexpected_exit_{bad_exit}"
+        assert exit_exc.value.details["cli_start_behavior"] == "unknown_cli_failure"
+        assert "Traceback: boom" in exit_exc.value.details["cli_start_output_tail"]
+
+    # [P1-1] Second Desktop-origin private service with no listener MUST FAIL (not hidden!).
+    with pytest.raises(attach.AttachAssertionError) as priv_dup_exc:
+        matrix.evaluate_case_b_cli_start(
+            **{
+                **base_kw,
+                "after_samples": [
+                    *clean_samples,
+                    case_d.ProcessSample(1099, 1, "desktop_private_tree", "service", "trees.noindex/x/py", "service_main"),
+                ],
+            }
+        )
+    assert priv_dup_exc.value.reason == "case_b_duplicate_service_started"
+    assert priv_dup_exc.value.details["service_count"] == 2
+
+    # [P1-1] Second script-origin service MUST FAIL.
     with pytest.raises(attach.AttachAssertionError) as dup_exc:
         matrix.evaluate_case_b_cli_start(
             **{
                 **base_kw,
-                "extra_cli_samples": [
-                    case_d.ProcessSample(2001, 1, "script_install_generation", "service", "install-generations/g/py", "service_main")
+                "after_samples": [
+                    *clean_samples,
+                    case_d.ProcessSample(2001, 1, "script_install_generation", "service", "install-generations/g/py", "service_main"),
                 ],
             }
         )
     assert dup_exc.value.reason == "case_b_duplicate_service_started"
+
+    # [P1-1] A surviving CLI helper alone is reported separately and NOT misclassified as a second service.
+    with_helper = matrix.evaluate_case_b_cli_start(
+        **{
+            **base_kw,
+            "after_samples": [
+                *clean_samples,
+                case_d.ProcessSample(2050, 1, "script_install_generation", "cli_helper", "install-generations/g/py", "vibe start"),
+            ],
+        }
+    )
+    assert with_helper["service_count"] == 1
+    assert with_helper["ui_count"] == 1
+    assert with_helper["after_helper_count"] == 1
+
+    # [P1-1] Unavailable process scan (None) fails closed.
+    with pytest.raises(attach.AttachAssertionError) as scan_exc:
+        matrix.evaluate_case_b_cli_start(**{**base_kw, "after_samples": None})
+    assert scan_exc.value.reason == "case_b_process_scan_unavailable"
+
+    # [P1-1] Post-start /api/version managed_by or current drift fails closed.
+    with pytest.raises(attach.AttachAssertionError) as ver_exc:
+        matrix.evaluate_case_b_cli_start(
+            **{**base_kw, "after_version_payload": {"current": "3.2.15rc5", "managed_by": None}}
+        )
+    assert ver_exc.value.reason == "case_b_version_changed_after_cli_start"
 
     # Replaced service PID -> FAIL.
     with pytest.raises(attach.AttachAssertionError) as rep_exc:
@@ -351,6 +472,7 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
         update_state_protected={"install_id": "id-1"},
     )
     after = replace(before)
+    attached_cu_ok = {"supported": True, "status": "off", "reason": "never_enabled", "host_platform": "macos"}
     ok = matrix.assert_case_e_after_desktop_removal(
         before=before,
         after=after,
@@ -363,13 +485,37 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
         ready_payload={"product": "avibe", "ready": True},
         health_payload={"status": "ok"},
         version_payload={"current": "3.2.15rc5", "managed_by": None},
+        attached_cu_status=attached_cu_ok,
         cu_status={"supported": False, "status": "unavailable", "reason": "unsupported_host"},
         vibe_version_exit=0,
         vibe_version_output="avibe 3.2.15rc5\n",
         vibe_launcher_intact=True,
     )
     assert ok["app_deleted"] is True
+    assert ok["cu_baseline_supported"] is True
     assert ok["cu_degraded_cleanly"] is True
+
+    # [P2-4] No positive CU baseline while Desktop was attached -> fail closed.
+    with pytest.raises(attach.AttachAssertionError) as base_exc:
+        matrix.assert_case_e_after_desktop_removal(
+            before=before,
+            after=after,
+            control_after=before,
+            expected_version="3.2.15rc5",
+            app_exists=False,
+            app_support_exists=False,
+            service_alive=True,
+            ui_alive=True,
+            ready_payload={"product": "avibe", "ready": True},
+            health_payload={"status": "ok"},
+            version_payload={"current": "3.2.15rc5", "managed_by": None},
+            attached_cu_status={"supported": False, "status": "unavailable", "reason": "unsupported_host"},
+            cu_status={"supported": False, "status": "unavailable", "reason": "unsupported_host"},
+            vibe_version_exit=0,
+            vibe_version_output="avibe 3.2.15rc5\n",
+            vibe_launcher_intact=True,
+        )
+    assert base_exc.value.reason == "case_e_cu_baseline_not_supported"
 
     # SQLite core state mutation fails closed.
     with pytest.raises(attach.AttachAssertionError) as sql_exc:
@@ -385,6 +531,7 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
             ready_payload={"product": "avibe", "ready": True},
             health_payload={"status": "ok"},
             version_payload={"current": "3.2.15rc5", "managed_by": None},
+            attached_cu_status=attached_cu_ok,
             cu_status={"supported": False, "status": "unavailable"},
             vibe_version_exit=0,
             vibe_version_output="avibe 3.2.15rc5\n",
@@ -452,3 +599,26 @@ def test_case_b_cleans_up_partially_started_cli_seed_on_failure(monkeypatch, tmp
             uv_python=tmp_path / "uv-python",
         )
     assert stopped_cmds == [[str(vibe_bin), "stop"]]
+
+
+def test_sanitize_cli_output_tail_and_strict_process_scan_fail_closed(monkeypatch, tmp_path: Path):
+    home = tmp_path / "secret-home"
+    home.mkdir()
+    tail = matrix.sanitize_cli_output_tail(
+        b"stdout info",
+        f"Failed at {home}/runtime/lock\nwith control\x00bytes".encode("utf-8"),
+        redact_paths=(home,),
+    )
+    assert str(home) not in tail
+    assert "<path>/runtime/lock" in tail
+    assert "\x00" not in tail
+
+    # strict=True fails closed on nonzero ps exit or empty ps stdout.
+    monkeypatch.setattr(
+        case_d.subprocess,
+        "run",
+        lambda *_a, **_kw: type("R", (), {"returncode": 1, "stdout": b""})(),
+    )
+    with pytest.raises(attach.AttachAssertionError) as ps_exc:
+        case_d.scan_home_processes(home, home / ".avibe", strict=True)
+    assert ps_exc.value.reason == "process_scan_unavailable"
