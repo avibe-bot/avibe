@@ -12,6 +12,8 @@
 // travel, and treats a drag on the handle as a tap.
 import { readMotionMs } from '@/lib/motion';
 
+import { cancelLiveTravelAnimations } from './boardPhaseTravel';
+
 export type MorphState = 'closed' | 'open' | 'morph';
 export type MorphSide = 'closed' | 'open';
 
@@ -295,6 +297,66 @@ export interface MorphItemInput<T = string> {
   titleRect?: MorphRect;
   /** Mark rect inside a board card (origin for `grow(dot, card)`). */
   markRect?: MorphRect;
+  /** Content/text rect inside a board card (`rect` inset by CSS padding). */
+  textRect?: MorphRect;
+}
+
+/** Linearly travelling head name box (`solid` with `transform-origin: 0 50%`). */
+export interface TravellingNameRect {
+  fromX: number;
+  toX: number;
+  fromW: number;
+  toW: number;
+  fromCy: number;
+  toCy: number;
+  fromH: number;
+  toH: number;
+}
+
+function intersectLinearPositive(
+  lo: number,
+  hi: number,
+  a: number,
+  b: number,
+): [number, number] {
+  if (b === 0) return a > 0 ? [lo, hi] : [1, 0];
+  const root = -a / b;
+  return b > 0 ? [Math.max(lo, root), hi] : [lo, Math.min(hi, root)];
+}
+
+/**
+ * Exact progress `p ∈ [0, 1]` when a linearly travelling head name (`solid` with
+ * `transform-origin: 0 50%`) finishes crossing a card's text box (`card rect` less padding).
+ * Returns `null` when the name never overlaps the text box during `p ∈ [0, 1]`.
+ */
+export function headNameClearProgress(
+  name: TravellingNameRect,
+  cardText: MorphRect,
+): number | null {
+  if (cardText.w <= 0 || cardText.h <= 0) return null;
+  const x0a = name.fromX;
+  const x0b = name.toX;
+  const x1a = name.fromX + name.fromW;
+  const x1b = name.toX + name.toW;
+  const y0a = name.fromCy - name.fromH / 2;
+  const y0b = name.toCy - name.toH / 2;
+  const y1a = name.fromCy + name.fromH / 2;
+  const y1b = name.toCy + name.toH / 2;
+
+  const tLeft = cardText.x;
+  const tRight = cardText.x + cardText.w;
+  const tTop = cardText.y;
+  const tBottom = cardText.y + cardText.h;
+
+  let lo = 0;
+  let hi = 1;
+  [lo, hi] = intersectLinearPositive(lo, hi, x1a - tLeft, x1b - x1a);
+  [lo, hi] = intersectLinearPositive(lo, hi, tRight - x0a, -(x0b - x0a));
+  [lo, hi] = intersectLinearPositive(lo, hi, y1a - tTop, y1b - y1a);
+  [lo, hi] = intersectLinearPositive(lo, hi, tBottom - y0a, -(y0b - y0a));
+
+  if (hi - lo <= 1e-6) return null;
+  return hi;
 }
 
 export interface MorphPlateInput<T = string> {
@@ -411,8 +473,40 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
   const pairedLinePlates = new Set<string>();
   let span: number | null = null;
 
+  const travellingNames: TravellingNameRect[] = [];
+  for (const [key, bv] of b.map) {
+    if (!key.startsWith('name:')) continue;
+    const av = a.map.get(key);
+    if (!av) continue;
+    const scale = bv.scalable && bv.rect.w > 0 ? av.rect.w / bv.rect.w : 1;
+    travellingNames.push({
+      fromX: av.rect.x,
+      toX: bv.rect.x,
+      fromW: bv.rect.w * scale,
+      toW: bv.rect.w,
+      fromCy: av.rect.cy,
+      toCy: bv.rect.cy,
+      fromH: bv.rect.h * scale,
+      toH: bv.rect.h,
+    });
+  }
+
   const pushFadeIn = (bv: MorphItemInput<TItem>) => {
     actions.push({ kind: 'fadeIn', b: bv.ref, from: bv.late ? 0.82 : 0.5 });
+  };
+
+  // In a phone front column, delay a card's fade-in until every crossing travelling head's name
+  // has left the card's text box (card rect less padding), never before 0.5, ending at 1.
+  const pushFrontCardFadeIn = (bv: MorphItemInput<TItem>) => {
+    let from = bv.late ? 0.82 : 0.5;
+    const cardText = bv.textRect ?? bv.rect;
+    for (const headName of travellingNames) {
+      const clearAt = headNameClearProgress(headName, cardText);
+      if (clearAt !== null && clearAt < 1) {
+        from = Math.max(from, Math.min(0.96, clearAt));
+      }
+    }
+    actions.push({ kind: 'fadeIn', b: bv.ref, from });
   };
 
   for (const [key, bv] of b.map) {
@@ -499,7 +593,7 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
         });
         used.add(`dot:${id}`);
       } else {
-        pushFadeIn(bv);
+        pushFrontCardFadeIn(bv);
       }
     } else if (av) {
       const scale = bv.scalable && bv.rect.w > 0 ? av.rect.w / bv.rect.w : 1;
@@ -1087,6 +1181,8 @@ export class BoardMorphController {
     ) {
       document.activeElement.blur();
     }
+    // Stop any in-flight live column-change travel before measuring morph geometry.
+    cancelLiveTravelAnimations(root);
     this.from = this.state;
     if (this.from === 'closed') {
       this.recordClosedGlanceTop(root);
@@ -1404,6 +1500,24 @@ export class BoardMorphController {
           ? el.querySelector('[data-live-card-title]')
           : el.querySelector('[data-live-line-title]');
         const markEl = isBoard ? el.querySelector('[data-live-mark]') : null;
+        let textRect: MorphRect | undefined;
+        if (isBoard && key.startsWith('card:')) {
+          const cs = getComputedStyle(el);
+          const pl = parseFloat(cs.paddingLeft) || 0;
+          const pr = parseFloat(cs.paddingRight) || 0;
+          const pt = parseFloat(cs.paddingTop) || 0;
+          const pb = parseFloat(cs.paddingBottom) || 0;
+          const tw = Math.max(0, rect.w - pl - pr);
+          const th = Math.max(0, rect.h - pt - pb);
+          textRect = {
+            x: rect.x + pl,
+            y: rect.y + pt,
+            w: tw,
+            h: th,
+            cx: rect.x + pl + tw / 2,
+            cy: rect.y + pt + th / 2,
+          };
+        }
         result.push({
           ref: el,
           key,
@@ -1416,6 +1530,7 @@ export class BoardMorphController {
           dotPhase: el.dataset.liveDotPhase ?? null,
           titleRect: titleEl ? rectOf(titleEl) : undefined,
           markRect: markEl ? rectOf(markEl) : undefined,
+          textRect,
         });
       });
       return result;

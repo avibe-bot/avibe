@@ -11,13 +11,16 @@ import { useTranslation } from 'react-i18next';
 
 import { BotFace } from '@/components/workbench/bots/BotFace';
 import {
+  buildGlancePhaseMap,
   chevronPath,
+  glancePhaseSignature,
   type GlanceAskItem,
   type GlanceDotColumn,
   type GlanceLane,
 } from '@/lib/board';
 
 import { AskLine } from './AskLine';
+import { BoardPhaseTravel } from './BoardPhaseTravel';
 import {
   formatAskTail,
   formatDotFieldLabel,
@@ -108,6 +111,7 @@ function DotField({
             <i
               key={dot.sessionId}
               data-live-m={`dot:${dot.sessionId}`}
+              data-live-travel-id={`dot:${dot.sessionId}`}
               data-live-dot-bot={botId}
               data-live-dot-phase={dot.phase}
               className="inline-flex shrink-0 not-italic"
@@ -163,6 +167,8 @@ export interface GlanceProps {
   /** True when no ask wants a reply -> head shows 「没有事找你」 at its right end. */
   allClear: boolean;
   phone?: boolean;
+  /** True while the summary is visible at rest (gates live dot column-change travel). */
+  active?: boolean;
   /** Render working dots still at full opacity (used by static design captures). */
   still?: boolean;
   onOpenAsk?: (ask: GlanceAskItem) => void;
@@ -327,6 +333,7 @@ export function Glance({
   lanes,
   allClear,
   phone = false,
+  active = true,
   still = false,
   onOpenAsk,
   onOpenList,
@@ -338,17 +345,25 @@ export function Glance({
   const { t } = useTranslation();
   const headingId = React.useId();
   const hasHandle = Boolean(onExpand);
-
   const headOnly = lanes.length === 0 && !hasHandle;
+  const travelSignature = React.useMemo(() => glancePhaseSignature(lanes), [lanes]);
+  const travelPhases = React.useMemo(() => buildGlancePhaseMap(lanes), [lanes]);
 
   return (
-    <section
-      data-glance=""
-      data-live-plate="sheet"
-      data-live-look="shadow-live-sheet"
-      aria-labelledby={headingId}
-      className={clsx('@container flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}
+    <BoardPhaseTravel
+      signature={travelSignature}
+      phases={travelPhases}
+      active={active}
+      still={still}
+      className="w-full"
     >
+      <section
+        data-glance=""
+        data-live-plate="sheet"
+        data-live-look="shadow-live-sheet"
+        aria-labelledby={headingId}
+        className={clsx('@container flex flex-col overflow-hidden rounded-3xl shadow-live-sheet', className)}
+      >
       <div
         data-live-head=""
         data-live-plate="head"
@@ -418,6 +433,7 @@ export function Glance({
           <HandleWords open={false} />
         </button>
       )}
-    </section>
+      </section>
+    </BoardPhaseTravel>
   );
 }

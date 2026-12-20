@@ -160,3 +160,19 @@ export {
   type UseArmedReplyOptions,
   type UseArmedReplyResult,
 } from './useArmedReply';
+export {
+  LIVE_FLYING_ATTR,
+  LIVE_TRAVEL_ANIMATION_ID,
+  LIVE_TRAVEL_ATTR,
+  boardPhaseSignature,
+  buildBoardPhaseMap,
+  buildGlancePhaseMap,
+  cancelLiveTravelAnimations,
+  diffChangedPhases,
+  diffChangedPlates,
+  glancePhaseSignature,
+  liveMoveTiming,
+  planPhaseTravel,
+  recordLiveTravelBurst,
+  type TravelItemMeta,
+} from './boardPhaseTravel';

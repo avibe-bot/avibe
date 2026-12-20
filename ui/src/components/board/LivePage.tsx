@@ -291,11 +291,34 @@ export function LivePage({
   const openRef = useLatestRef(open);
   const controllerRef = React.useRef<BoardMorphController | null>(null);
   const [morphing, setMorphing] = React.useState(false);
+  // While a pull-open / push-closed flight is running or held, keep summary and board on
+  // the feed snapshot they had when the flight began; apply any deferred change once the
+  // flight settles at rest so it travels with its arrival cue like any other live update.
+  const latestAtRestFeedRef = React.useRef<{ glance: GlanceViewModel; board: BoardViewModel }>({
+    glance,
+    board,
+  });
+  const [heldFeed, setHeldFeed] = React.useState<{
+    glance: GlanceViewModel;
+    board: BoardViewModel;
+  } | null>(null);
+
+  React.useLayoutEffect(() => {
+    if (!morphing && heldFeed === null) {
+      latestAtRestFeedRef.current = { glance, board };
+    }
+  }, [board, glance, heldFeed, morphing]);
+
+  const renderedGlance = heldFeed?.glance ?? glance;
+  const renderedBoard = heldFeed?.board ?? board;
 
   React.useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return undefined;
     const setMorphFlag = (next: boolean) => {
+      if (next) {
+        setHeldFeed((prev) => prev ?? latestAtRestFeedRef.current);
+      }
       setMorphing(next);
       onMorphingChangeRef.current?.(next);
     };
@@ -306,11 +329,19 @@ export function LivePage({
         if (fromLifecycle) {
           setMorphFlag(false);
           onOpenChangeRef.current(nextOpen);
+          queueMicrotask(() => {
+            if (controllerRef.current === controller && controller.getState() !== 'morph') {
+              setHeldFeed(null);
+            }
+          });
         } else {
           flushSync(() => {
             setMorphFlag(false);
             onOpenChangeRef.current(nextOpen);
           });
+          // Commit 1 (`open = nextOpen`, `morphing = false`, pre-flight feed) is now in the DOM;
+          // releasing `heldFeed` applies any deferred feed at rest so it travels with its cue.
+          setHeldFeed(null);
         }
       },
       // Plain setState at drag start (no flushSync on the first drag frame).
@@ -449,9 +480,10 @@ export function LivePage({
         >
           <div className="mx-auto w-full max-w-4xl">
             <Glance
-              lanes={glance.lanes}
-              allClear={glance.allClear}
+              lanes={renderedGlance.lanes}
+              allClear={renderedGlance.allClear}
               phone={phone}
+              active={!open}
               still={still}
               onOpenAsk={onOpenAsk}
               onOpenList={onOpenList}
@@ -479,11 +511,11 @@ export function LivePage({
           )}
         >
           <BoardPhone
-            lanes={board.lanes}
-            counts={board.counts}
-            botCount={board.botCount}
-            totalSessions={board.totalSessions}
-            firstNonEmptyPhase={board.firstNonEmptyPhase}
+            lanes={renderedBoard.lanes}
+            counts={renderedBoard.counts}
+            botCount={renderedBoard.botCount}
+            totalSessions={renderedBoard.totalSessions}
+            firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
             open={open}
             picked={phonePicked}
             selected={selectedSessionId}
@@ -508,14 +540,14 @@ export function LivePage({
           )}
         >
           <div className="flex w-full flex-col gap-3.5 pb-6">
-            <PageTitle bots={board.botCount} sessions={board.totalSessions} />
+            <PageTitle bots={renderedBoard.botCount} sessions={renderedBoard.totalSessions} />
             {useCompactDesktop ? (
               <BoardPhone
-                lanes={board.lanes}
-                counts={board.counts}
-                botCount={board.botCount}
-                totalSessions={board.totalSessions}
-                firstNonEmptyPhase={board.firstNonEmptyPhase}
+                lanes={renderedBoard.lanes}
+                counts={renderedBoard.counts}
+                botCount={renderedBoard.botCount}
+                totalSessions={renderedBoard.totalSessions}
+                firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
                 open={open}
                 picked={phonePicked}
                 selected={selectedSessionId}
@@ -529,8 +561,8 @@ export function LivePage({
               />
             ) : (
               <Board
-                lanes={board.lanes}
-                counts={board.counts}
+                lanes={renderedBoard.lanes}
+                counts={renderedBoard.counts}
                 fold={fold}
                 active={open}
                 selected={selectedSessionId}
