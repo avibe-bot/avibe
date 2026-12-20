@@ -99,6 +99,14 @@ const BUSY_RAW: RawSession[] = [
 function buildSessions(lang: 'zh' | 'en', quiet = false): BoardSession[] {
   const pick = (text: T) => text[lang === 'en' ? 1 : 0];
   const quietWorking = new Set(['signing', 'rotate', 'drill']);
+  const openAsksBySession = new Map<string, number>();
+  if (!quiet) {
+    for (const row of lang === 'en' ? BUSY_ASKS_EN : BUSY_ASKS_ZH) {
+      if (row.expects === 'reply' && !row.answered_at) {
+        openAsksBySession.set(row.session_id, (openAsksBySession.get(row.session_id) ?? 0) + 1);
+      }
+    }
+  }
   return BUSY_RAW.map((row) => {
     const backToWork = quiet && quietWorking.has(row.id);
     return {
@@ -112,6 +120,7 @@ function buildSessions(lang: 'zh' | 'en', quiet = false): BoardSession[] {
       line: pick(row.line),
       waits_on: backToWork ? null : row.waits ? pick(row.waits) : null,
       blocked: backToWork ? false : row.blocked === true,
+      asks_open: backToWork ? 0 : (openAsksBySession.get(row.id) ?? 0),
     };
   });
 }

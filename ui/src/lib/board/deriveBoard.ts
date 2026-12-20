@@ -56,9 +56,9 @@ export interface BoardCard {
   stateAt: string;
   /** Dispatching Session's title when another Session dispatched this one; null otherwise. */
   parent: string | null;
-  /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot). */
+  /** True strictly when `session.blocked === true` on the board feed (renders the flat warm dot and solid card). */
   hold: boolean;
-  /** True when `hold` is true or this Session has an open reply ask (renders 「找你」 on the card). */
+  /** True when `hold` is true, `session.asks_open > 0`, or this Session has an open unanswered reply ask (renders 「找你」 on full or dense cards). */
   hasAsk: boolean;
 }
 
@@ -120,7 +120,8 @@ function trimOrNull(value: string | null | undefined): string | null {
  * Derive the four-column board view model from `GET /api/board` and `GET /api/inbox/envelopes`.
  *
  * Invariants:
- * - Warm dot (`hold`) comes strictly from `session.blocked`, never inferred from `asks`.
+ * - Warm dot (`hold`) and solid first-in-等待中 card come strictly from `session.blocked`, never inferred from `asks` or `asks_open`.
+ * - 「找你」 (`hasAsk`) shows when `session.blocked`, `session.asks_open > 0`, or an unanswered open reply envelope in `asks` matches the Session.
  * - A Session's column is always its own `session.state` (`stuck | go | wait | done`).
  * - Inside every column, stopped Sessions (`hold`) come first, then Sessions with an open
  *   reply ask (`hasAsk`), then the rest (stable within each bucket).
@@ -166,7 +167,10 @@ export function deriveBoard({
         .filter((session) => session.state === phase)
         .map((session, index) => {
           const hold = session.blocked === true;
-          const hasAsk = hold || openAskSessionIds.has(session.session_id);
+          const hasAsk =
+            hold ||
+            (session.asks_open ?? 0) > 0 ||
+            openAskSessionIds.has(session.session_id);
           return {
             index,
             card: {
