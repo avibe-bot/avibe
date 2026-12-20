@@ -400,7 +400,7 @@ def _borrowed_context_view(entries: Sequence[ContextEntry], *, fork_point: Optio
                     continue
                 projected = result.message
                 if result.row_id in edits:
-                    projected = replace(projected, content=(text(edits[result.row_id]),))
+                    projected = projected.with_projected_content((text(edits[result.row_id]),))
                 entries_of_unit.append((result, projected))
         units.append(Unit(row.context_seq, tuple(entries_of_unit)))
     kept: list[int] = []

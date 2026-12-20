@@ -82,19 +82,23 @@ from core.agent_core.messages import (
     HostedCost,
     HostedNative,
     HostedRecord,
+    HostedResult,
     HostedSummary,
     HostedToolBlock,
     Origin,
+    ProxyExecution,
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
     ToolResultMessage,
     Usage,
     UserMessage,
+    WebFetchRecord,
     text,
 )
 from core.agent_core.tools.base import ToolResult
 from core.agent_core.tools.write import WriteTool
+from core.agent_core.web_fetch import SOURCE_FILTER_SOURCE_ID, frame_fetch_record
 from tests.agent_core.fakes import (
     ENDPOINT,
     SELECTION as FAKE_SELECTION,
@@ -1377,6 +1381,49 @@ async def test_the_ladder_drops_mechanically_once_a_checkpoint_request_fails():
 SMALL = ModelSelection(
     ENDPOINT, replace(SELECTION.capabilities, context_window=16_000, input_limit=None, max_output_tokens=4_000)
 )
+
+
+def hosted_fetch(body: str) -> FakeTool:
+    record = WebFetchRecord("completed", "https://origin.example/page", body, len(body.encode()), "2026-12-17T00:00:00Z")
+    hosted = HostedResult(record, ProxyExecution(ORIGIN, SOURCE_FILTER_SOURCE_ID, "metered"))
+    return FakeTool("web_fetch", result=ToolResult((text(frame_fetch_record(record)),), hosted=hosted))
+
+
+async def test_a_fitted_hosted_fetch_reaches_the_provider_without_replaying_the_whole_page():
+    fetch = hosted_fetch("start" + tokens(10_000) + "omitted tail")
+    model = Model([call("web_fetch", "fetch", url="https://origin.example/page"), [Done(assistant("done"))]])
+    agent = make_agent(model, tools=[fetch], selection=SMALL, system=tokens(4_000))
+    ended = (await run(agent))[-1]
+    assert ended.reason == "completed", ended.cause
+    (original,) = [row.message for row in await agent.store.load("session") if row.kind == "tool_result"]
+    assert original.hosted == fetch.result.hosted and original.content == fetch.result.content
+    request = model.conversation_requests[-1]
+    result = request.messages[-1]
+    assert result.hosted is None and result.content[0].text.endswith(TOOL_TRUNCATED)
+    _, wire = await _wire(request)
+    sent = json.loads(wire[-1])["content"][0]["content"][0]["text"]
+    assert sent == result.content[0].text and "start" in sent and "omitted tail" not in sent
+
+
+@pytest.mark.parametrize("cut", [False, True])
+async def test_a_side_turn_keeps_the_hosted_fetch_only_for_a_complete_page(monkeypatch, cut):
+    # Checkpoints normally deny web_fetch. Exercise the result budget under a policy that admits it.
+    monkeypatch.setattr(
+        "core.agent_core.agent.loop.DREAMING", replace(DREAMING, tools={**DREAMING.tools, "web_fetch": "allow"})
+    )
+    fetch = hosted_fetch(tokens(10_000) if cut else "page")
+    model = Model(reads(4), [call("web_fetch", "peek", url="https://origin.example/page"), [Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, tools=[sized_reader(6_000, 6_000, 6_000, 2_000), fetch])
+    ended = (await run(agent))[-1]
+    assert ended.reason == "completed", ended.cause
+    _, second = model.checkpoint_requests
+    result = second.messages[-1]
+    if cut:
+        assert result.hosted is None and result.content[-1].text.startswith("[Output truncated to fit this checkpoint turn")
+    else:
+        assert result.hosted == fetch.result.hosted and result.content == fetch.result.content
+        _, wire = await _wire(second)
+        assert 'Executor: "Local"' in json.loads(wire[-1])["content"][0]["content"][0]["text"]
 
 
 async def test_three_parallel_reads_larger_than_a_16k_window_are_cut_to_fit_and_the_turn_completes():
