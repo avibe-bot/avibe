@@ -87,6 +87,7 @@ from core.agent_core.ai.provider import (
     TextDelta,
     ThinkingDelta,
 )
+from core.agent_core.ai.registry import sent_effort
 from core.agent_core.cancel import CancelToken
 from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import CacheTracker
@@ -118,6 +119,8 @@ from core.agent_core.harness.context import (
     cache_cold,
     checkpoint_block,
     checkpoint_max_tokens,
+    checkpoint_output_limit,
+    CHECKPOINT_MAX_TOKENS,
     checkpoint_repair,
     checkpoint_request,
     checkpoint_text,
@@ -321,6 +324,22 @@ def _same_hop(fresh: ModelEndpoint, refused: ModelEndpoint) -> bool:
     )
 
 
+def _lower_effort(request: ModelRequest, selected: ModelSelection) -> str | None:
+    """One supported step down, skipping aliases with identical wire behavior. Never turn thinking off."""
+    levels = ("minimal", "low", "medium", "high", "xhigh", "max")
+    effort = request.reasoning_effort
+    if effort not in levels:
+        return None
+    endpoint = request.endpoint
+    original = sent_effort(endpoint.protocol, endpoint.model_id, effort)
+    for level in reversed(levels[:levels.index(effort)]):
+        if level in selected.capabilities.reasoning_efforts:
+            wire = sent_effort(endpoint.protocol, endpoint.model_id, level)
+            if wire and wire != original:
+                return level
+    return None
+
+
 @dataclass
 class _Ladder:
     """One model request's progress through C-9 sections 3 and 8."""
@@ -428,6 +447,7 @@ class Agent:
         self._scope = RunScope(self._ctx.cancel)
         self._outcome = OutcomeOwner()
         self._rows: list[ContextEntry] = []
+        self._checkpoint_lengths: Mapping[str, Any] | None = None
         self._carry_projection = ""
         self._committed_state: dict[str, Any] = {}
         self._committed_state_json = "{}"
@@ -549,6 +569,7 @@ class Agent:
             if self._running:
                 raise RuntimeError("cannot preview an Agent with an active run")
             clocks = {}
+            lengths = None
             stored_cut = entries is None and context_seq is not None
             if entries is None:
                 runtime = (await self.store.load_for_preview(self.session_id) if context_seq is None else
@@ -556,6 +577,7 @@ class Agent:
                 entries = runtime.entries
                 clocks = dict(runtime.response_clocks)
                 epoch = runtime.carry_projection
+                lengths = runtime.checkpoint_lengths if context_seq is None else None
                 preview_session = self.session_id if context_seq is None else None
             else:
                 epoch = ""
@@ -583,6 +605,8 @@ class Agent:
             preparing._run_tools = None
             preparing._turn_inputs = {seq for seq in turn_inputs if 0 < seq <= snapshot.context_seq}
             preparing._unproductive = 0
+            preparing._carry_projection = epoch
+            preparing._checkpoint_lengths = lengths
             preparing._last_model_at = clocks
             preparing._refusals = _Refusals(opaque=set(projection.opaque_refused))
             if preparing.context is not None:
@@ -837,6 +861,7 @@ class Agent:
                     self._typed_failure = None
                     self._last_model_at.clear()
                 self._carry_projection = runtime.carry_projection
+                self._checkpoint_lengths = runtime.checkpoint_lengths
                 for route, used_at in runtime.response_clocks.items():
                     self._last_model_at[route] = max(self._last_model_at.get(route, used_at), used_at)
                 if self.context is not None:
@@ -2047,11 +2072,26 @@ class Agent:
             )
         return normal_cut(view.units, plan.keep, turn_inputs=self._turn_inputs, pinned=view.pinned)
 
+    def _length_key(self, request: ModelRequest, view: ContextView, plan: Budget) -> str:
+        # Not a head sequence: new inputs must not clear a failure in the same checkpoint window.
+        endpoint = request.endpoint
+        values = (endpoint.provider, endpoint.protocol, endpoint.model_id, request.reasoning_effort,
+                  plan.window, plan.input_limit, request.max_tokens, self._carry_projection,
+                  view.compaction.row_id if view.compaction else None, view.reset.row_id if view.reset else None)
+        return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
     def _context_transition(
         self, request: ModelRequest, view: ContextView, plan: Budget, ladder: _Ladder,
         *, minimal_checked: bool = False, image_sizes: Optional[Mapping[str, int]] = None,
     ) -> ContextTransition | None:
         """Select the next effect without applying it, for both live and dry preparation."""
+        saved = self._checkpoint_lengths
+        if saved is not None and (
+            not isinstance(saved, Mapping) or type(saved.get("count")) is not int
+            or not 0 < saved["count"] <= UNPRODUCTIVE_CHECKPOINTS
+            or saved.get("key") != self._length_key(request, view, plan)
+        ):
+            self._checkpoint_lengths = None
         if (not plan.can_fit and not minimal_checked) or ladder.refused:
             return "context_relief"
         if self.context.clear_tool_results and (
@@ -2146,7 +2186,7 @@ class Agent:
                 cut = self._normal_cut(view, plan, image_sizes=image_sizes)
                 if cut is not None:
                     ladder.compacted = True
-                    turn = self._checkpoint_turn(request, view, plan, cut, mode="normal", reason="threshold")
+                    turn = self._next_checkpoint(request, selected, view, plan, cut, reason="threshold")
                     if not self.side_turn_fits(turn, selected, system=system):
                         shrink = True  # no fork can take the whole context: the ladder from (b)
                     else:
@@ -2171,9 +2211,11 @@ class Agent:
 
     @property
     def _stopped(self) -> bool:
-        """The run has made ``UNPRODUCTIVE_CHECKPOINTS`` failed or ineffective checkpoint attempts (section 10): it
-        takes no more checkpoints. The drop, which calls no model, still makes room."""
-        return self._unproductive >= UNPRODUCTIVE_CHECKPOINTS
+        """Either the run's unproductive bound or this Session window's length bound is spent.
+        The drop, which calls no model, still makes room."""
+        return self._unproductive >= UNPRODUCTIVE_CHECKPOINTS or (
+            self._checkpoint_lengths is not None and self._checkpoint_lengths["count"] >= UNPRODUCTIVE_CHECKPOINTS
+        )
 
     async def _minimal(
         self,
@@ -2282,7 +2324,7 @@ class Agent:
                 turn = (
                     None
                     if cut is None
-                    else self._checkpoint_turn(request, view, plan, cut, mode="normal", reason="overflow")
+                    else self._next_checkpoint(request, selected, view, plan, cut, reason="overflow")
                 )
                 if turn is not None and self.side_turn_fits(turn, selected, system=system):
                     outcome = await self._checkpoint(
@@ -2495,6 +2537,17 @@ class Agent:
             start -= 1
         return replace(turn, skip_units=start) if start < cut else None
 
+    def _next_checkpoint(
+        self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget, cut: int,
+        *, reason: Literal["threshold", "overflow"],
+    ) -> SideTurn:
+        # If effort cannot be reduced, summarize only the older prefix. Unlike an overflow trim,
+        # this leaves the unsummarized tail verbatim and never discards the start of the window.
+        if self._checkpoint_lengths and not _lower_effort(request, selected):
+            prefix = half_cut(view.units, turn_inputs=self._turn_inputs, pinned=view.pinned)
+            return self._checkpoint_turn(request, view, plan, prefix or cut, mode="rolling", reason=reason)
+        return self._checkpoint_turn(request, view, plan, cut, mode="normal", reason=reason)
+
     def _checkpoint_turn(
         self, request: ModelRequest, view: ContextView, plan: Budget, cut: int, *, mode: str, reason: str,
         skip_units: int = 0,
@@ -2586,6 +2639,7 @@ class Agent:
 
         return SideTurn(
             purpose="checkpoint",
+            length_key=self._length_key(request, view, plan),
             detail=CheckpointDetail(reason=reason, mode=mode),
             units=None if mode == "normal" or skip_units else cut,
             skip_units=skip_units,
@@ -2806,7 +2860,12 @@ class Agent:
         closed = False  # a call the turn made got the used-up budget's text instead of running
         selection: Optional[ModelSelection] = route
 
+        follow_up_output = 0
+
         async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool]]:
+            nonlocal follow_up_output
+            follow_up_output = (min(CHECKPOINT_MAX_TOKENS, checkpoint_output_limit(selected.capabilities, self.max_tokens))
+                                if turn.length_key else turn.max_tokens(selected.capabilities))
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
             if not (plan.can_fit if so_far else plan.can_start_checkpoint):
                 raise _SideTurnTooLarge()
@@ -2877,6 +2936,9 @@ class Agent:
                     if message.stop_reason != "tool_use" or not message.tool_calls:
                         # Only a stop with no call is a reply, and only a tool-use stop carries calls. The provider's
                         # word on why it stopped (a refusal's category, say) is the audit's to keep.
+                        if message.stop_reason == "length" and turn.length_key:
+                            count = self._checkpoint_lengths["count"] if self._checkpoint_lengths else 0
+                            self._checkpoint_lengths = {"key": turn.length_key, "count": count + 1}
                         why = f" ({message.error_message})" if message.error_message else ""
                         error = (
                             f"The {turn.purpose} turn stopped with {message.stop_reason}{why}"
@@ -2897,7 +2959,9 @@ class Agent:
                         # still grow by the floor, after the fixed-text results every later call of the batch may
                         # need are reserved (C-9 section 6).
                         reserved = (len(calls) - index - 1) * fixed
-                        room = sent.input_limit - grown - sent.output - reserved
+                        # The response itself is in grown. Reserve the next request's cap, not the
+                        # first request's enlarged cap a second time.
+                        room = sent.input_limit - grown - follow_up_output - reserved
                         # A scratch write or edit answers with one short line: it runs above its own floor, uncut.
                         scratch = policy.scratch_floor > 0 and gate.scratch_call(call)
                         floor = policy.scratch_floor if scratch else policy.room_floor
@@ -2930,6 +2994,11 @@ class Agent:
             raise
         finally:
             if not aborted:
+                if turn.length_key:
+                    if finished["outcome"] == "completed":
+                        self._checkpoint_lengths = None
+                    elif self._checkpoint_lengths:
+                        finished["checkpoint_lengths"] = self._checkpoint_lengths
                 await self._audit("fork_turn", self._side_record(turn, point, rounds, produced, start, finished))
                 for attempt in self._attempts[start:]:
                     self._unsettled_wire_facts.pop(id(attempt.cache), None)
@@ -2954,11 +3023,17 @@ class Agent:
         request, tools = self._built(
             system, route, messages=(*self._rehydrated(), *transcript), max_tokens=turn.max_tokens(route.capabilities)
         )
+        if turn.length_key and self._checkpoint_lengths:
+            lower = _lower_effort(request, route)
+            if lower:
+                request = replace(request, reasoning_effort=lower)
         plan = budget(request, route.capabilities, transcript=transcript, anchor=anchor)
-        if turn.purpose == "checkpoint" and not so_far and request.reasoning_effort == "max":
-            # Reasoning alone can consume the checkpoint reserve. Only grow it, so a view that would
-            # fail admission still takes the overflow ladder. Tool accounting uses the actual cap sent.
-            output = min(output_tokens(route.capabilities, self.max_tokens), plan.checkpoint_output_room)
+        if turn.length_key:
+            # Only grow: a view that fails admission still takes the overflow ladder. On an unknown
+            # hop a tool follow-up may also need room for the final block beyond the 8K default.
+            limit = checkpoint_output_limit(route.capabilities, self.max_tokens)
+            output = (min(limit, CHECKPOINT_MAX_TOKENS, plan.input_limit - plan.est) if so_far
+                      else min(limit, plan.checkpoint_output_room))
             if output > plan.output:
                 request = replace(request, max_tokens=output)
                 plan = replace(plan, output=output)

@@ -36,7 +36,7 @@ stage only considers: the fork it would send first, and the minimal request of t
 W    = context_window                              (128,000 when unknown)
 L_in = input_limit                                 (W when unknown)
 O    = the request's max_tokens: for a conversation request max_output_tokens (8,192 when unknown), capped by the
-       Agent's output budget; for a checkpoint request min(64,000, that) before any first-request extension (§6)
+       Agent's output budget; checkpoint admission reserves min(64,000, that), then spends measured room (§6)
 M    = min(max(8,000, ceil(0.03 * W)), floor(W / 8))
 P    = the smallest context_price_steps size of at least 100,000 and below W   (none when there is none)
 C    = max(M, floor(min(L_in, W) / 8))             checkpoint prompt and safety allowance
@@ -250,11 +250,12 @@ out, and §8 (d) applies.
 
 A checkpoint is written by a **side turn** of the conversation (C-10 `fork.md` §7), the only delivery path:
 
-- The request uses the same hop, system prompt, tool definitions, tool choice, and reasoning settings as the
-  conversation's next request, and its messages begin with the conversation's projected messages unchanged, so its
-  prefix is byte-identical to the previous request's and a warm provider cache hits. Tool choice, thinking, and
-  effort are never changed: Anthropic renders them into the prompt. The reserve `min(64,000, O)` covers both
-  reasoning and checkpoint text. A length stop fails the turn. Three checkpoints measured at
+- The request uses the conversation's hop, system prompt, tool definitions and tool choice. Its first attempt keeps
+  reasoning and effort unchanged, so a normal checkpoint can reuse the whole warm prefix. The exception is the next
+  checkpoint after `length`: take one lower advertised reasoning level with a distinct wire setting, never turn
+  thinking off. Use it for the side turn only, including its tool and repair requests. This may miss the cache.
+  If no such step exists, roll the older prefix nearest half instead, leaving the tail verbatim. Neither path
+  replays a truncated response or changes the conversation's effort. A length stop fails the turn. Three checkpoints measured at
   `xhigh` effort on 246,000 to 307,000-token contexts wrote 9,200 to 10,600 tokens of checkpoint text, and 11,552 to
   20,644 tokens of output with their reasoning. Reasoning varied from 2,070 to 10,018 tokens and may grow with the
   context; a checkpoint near `T` on a 1,000,000-token window reads about three times those contexts. Output is billed
@@ -297,12 +298,13 @@ applies them:
   scratch directory sent the model looking for the files with `bash`, and a denial that said "write the checkpoint as
   your reply text, not into a file" made it write its whole mind into its now. The request names the directory's
   absolute path (§11).
-- Every request starts with the resolved route's `min(64,000, O)` reserve. Only the first request at `max` effort
-  may raise `max_tokens` after composition, up to `min(O, L_in - est - ceil(0.03 * min(L_in, W)))`: reasoning alone
-  can exhaust the reserve. Never lower the reserve to admit a request. Thresholds, rolling view selection and
-  follow-ups still use the ordinary reserve.
-- The bound is the window, not `T`, the same way in threshold and rolling turns. Before each call,
-  `room = L_in - est - max_tokens - reserved`, using the cap actually sent. `est` is the latest request's estimate plus the
+- The first request at any effort uses up to `min(O, L_in - est - ceil(0.03 * min(L_in, W)))` after composition.
+  Never lower the `min(64,000, O)` reserve to admit a request. Thresholds and rolling view selection use that
+  reserve. Follow-ups ask for at most 64,000. Only when the hop states no output maximum, the checkpoint may
+  use up to 16,384 rather than 8,192 (including after tools, as space permits): a 26 KiB multibyte block alone
+  can exceed 8,192 estimated tokens. The Agent cap, quarter-window bound and every known smaller limit still apply.
+- Before each call, `room = L_in - est - follow_up_cap - reserved` using this route's follow-up allowance:
+  the first response is counted once, not reserved again. `est` is the latest request's estimate plus the
   tokens of the response and results since, and `reserved` is one fixed-text result (the longer of the two below)
   for each later call of the same response, so every result of the batch is accounted for before it exists. This is
   the one bound that extends the latest request's budget by arithmetic (§10, invariant 1). A call runs only while
@@ -593,8 +595,8 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   by provider/model, so same-provider/model Sources share it.
 - The limits (§1): the route's capabilities come from the Model Hub model definition the user edits
   (`context_window`, `max_output_tokens`; `input_limit` stays unknown until Model Hub stores one, so `L_in = W`), and
-  the Agent asks for `min(max_output_tokens, floor(W / 4))` (the maximum 8,192 when unknown) on every hop it resolves,
-  which is `O`.
+  the conversation asks for `min(max_output_tokens, floor(W / 4))` (8,192 when unknown before the window cap).
+  A missing limit stays distinguishable from an explicit 8,192 so checkpoint composition can apply §6.
 - `scratch_dir`: this Session's scratch directory, `<state>/agent_core/scratch/<session_id>/`; without it, the
   policy denies every write and the checkpoint turn has no files (§6).
 - `checkpoint_dir`: this Session's directory of read-only mind copies, `<state>/agent_core/checkpoints/<session_id>/`
@@ -649,7 +651,7 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
 - **One compaction in flight per Session.** A checkpoint turn never starts another; it runs inside a run, and an
   Agent refuses a second run while one is active; across Agent instances the adapter's Session writer lock
   serializes them.
-- **A per-run bound on unproductive checkpoints.** A checkpoint attempt that fails, or a normal one whose result is
+- **Run and Session bounds.** A checkpoint attempt that fails, or a normal one whose result is
   still at least `0.75 * T` (ineffective), is unproductive; an effective one is not counted. After 2 unproductive
   attempts in one run (`UNPRODUCTIVE_CHECKPOINTS`), the run takes no more checkpoints, normal or rolling: a request
   that can fit is still sent, and one that cannot fit or that the provider refuses as overflow takes the mechanical
@@ -657,9 +659,11 @@ ends the run `context_exhausted`, as in P1. The adapter supplies the following; 
   (§8 d). A provider's refusal of a checkpoint is no exception: the next run would drop anyway, so ending this one
   would only make the user start over. The bound is read live first on every request, so nothing is built for a
   compaction that cannot follow (a request sent as it is asks the host nothing), and before every step of the
-  overflow ladder, which is one loop, so an attempt that uses it up moves the ladder on to the drop. It is held in
-  memory and never persisted: the next run starts at zero, whatever route or restart lies between, so wasted
-  checkpoint spend is at most 2 attempts per Turn. Nothing of it is shown to the user.
+  overflow ladder. The general count starts at zero each Run. Separately, two `length` stops in the same Session
+  window exhaust checkpoints across Runs, including restarts. The first changes the next attempt (§6), not the
+  number allowed. This uses the latest local `fork_turn` audit's small count and key (model, protocol, provider,
+  effort, limits and projected window). Success, drop, reset or a changed key starts fresh. Missing, old or pruned
+  audits contribute nothing. Forks inherit no count. Neither bound stops a fitting conversation or prevents a drop.
 - **The mind and the memo hold, whatever the model wrote.** The turn's files are checked when it gives a final reply
   (§6). One repair names every problem; after it, a file still rejected takes its fallback and never fails the turn.
   Every check compares with what the harness wrote, or reads a box; nothing parses the model's free text:
@@ -739,7 +743,7 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
    every call that ran (§6). The two fixed texts are never cut.
 3. **One commit for C-9 state.** A transition (its `context_edit` rows or its `context_compaction` row, and the hook
    state of that commit point in `AgentState`) is written in one transaction (`append_payloads`), before any event
-   announces it; a failed commit leaves nothing. C-9 keeps no other durable state.
+   announces it; a failed commit leaves nothing. The length counter is a scheduling hint in the audit, not context.
 4. **One attempt ledger.** Every model attempt of a run (success, overflow, error, retry, checkpoint) records its
    request, its response or partial, and so its usage, in one place. The checkpoint audit and the request facts of a
    committed response (the anchor) read only from it. An attempt that does not become the run's response is never
@@ -1007,7 +1011,7 @@ This consolidation cannot be used yet: {problem}. Correct it as asked above: rev
 
 Not built: background precomputed compaction; server-side compaction (forbidden by hard constraint 8);
 automatic re-read of recently modified files; memory tools (the policy reserves their row; a memory side turn,
-C-10 §13); lowering effort for the checkpoint turn through a per-message system effort; the checkpoint turn choosing
+C-10 §13); the checkpoint turn choosing
 which skills and files return instead of the most recent ones, folding or dropping recent messages unit by unit, and
 reordering the context's parts from a manifest of them (each with its id, kind, size, allowed operations, and place),
 recorded as declarative operations projection applies; a revision that may rewrite the whole mind when it is past its

@@ -36,6 +36,8 @@ class RunTranscript:
     cache_records: tuple[Mapping[str, Any], ...] = ()
     change_seqs: Mapping[str, int] = field(default_factory=dict)
     carry_projection: str = ""
+    #: Latest own checkpoint audit only, never inherited or included in a prefix certificate.
+    checkpoint_lengths: Mapping[str, Any] | None = None
 
 
 def is_anchor_response(row: ContextEntry) -> bool:

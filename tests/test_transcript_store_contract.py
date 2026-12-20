@@ -25,7 +25,7 @@ from core.agent_core.harness.store import TranscriptStore
 from core.agent_core.messages import AssistantMessage, ToolCallBlock, ToolResultMessage, Usage, text, usage_to_dict
 from modules.agents.vibey.store import AdapterTranscriptStore
 from storage import agent_events_service, messages_service
-from storage.agent_transcript import SQLiteTranscriptStore, resolve_fork_point
+from storage.agent_transcript import CHECKPOINT_LENGTHS_SQL, SQLiteTranscriptStore, resolve_fork_point
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import agent_events
@@ -295,6 +295,25 @@ async def test_append_payloads_commits_every_entry_in_order_or_none(backend):
         with pytest.raises(ValueError):
             await store.append_payloads(SESSION, invalid)
     assert list(await store.load(SESSION)) == [*before, *written]  # nothing of a rejected batch landed
+
+
+async def test_only_the_sessions_latest_checkpoint_audit_supplies_length_state(backend):
+    store = backend.store
+    before = [await _started(backend)]
+    state = {"key": "route-and-window", "count": 1}
+    if isinstance(backend, _SQLite):
+        with backend.engine.connect() as conn:
+            rows = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + CHECKPOINT_LENGTHS_SQL, {"session_id": SESSION})
+            plan = " ".join(row[3] for row in rows)
+        assert "SEARCH" in plan and "ix_agent_events_session_type_created_id" in plan
+        assert "TEMP B-TREE" not in plan
+    assert (await store.load_for_run(SESSION)).checkpoint_lengths is None
+    await store.append_audit(SESSION, "fork_turn", {"version": 1, "checkpoint_lengths": state})
+    assert (await store.load_for_run(SESSION)).checkpoint_lengths == state
+    assert (await store.load_for_preview(SESSION)).checkpoint_lengths == state
+    await store.append_audit(SESSION, "fork_turn", {"version": 1, "outcome": "completed"})
+    assert (await store.load_for_run(SESSION)).checkpoint_lengths is None
+    assert list(await store.load(SESSION)) == before
 
 
 async def test_audit_rows_are_kept_outside_the_context(backend):

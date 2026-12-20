@@ -317,8 +317,8 @@ turn runs inside the caller's run, in these steps:
    - It is composed by the caller's request builder (`_built`, `loop.py:622-649`) from the caller's rehydrated
      messages (hook state, which are not rows; C-5 §3 step 6), then `prefix(caller, (latest, units))`, then `prompt`,
      then the turn so far, as `_fork` composes it today (`loop.py:1284-1302`).
-   - It uses the caller's endpoint, system prompt, tool definitions, and reasoning settings. `max_tokens` comes from
-     the spec per route, with C-9 §6's first-request extension for max-effort checkpoints.
+   - It uses the caller's endpoint, system prompt and tools. Reasoning stays the same except on C-9 §6's bounded
+     retry after a length stop. The route's output reserve can grow into measured first-request headroom at any effort.
    - The request actually composed is budgeted. One that cannot fit is never sent, and the turn fails as an overflow.
    - The dry run that decides whether to start (`side_turn_fits`; C-9's `_fork_fits`, `:1304-1309`) composes the same
      request, rehydrated messages included (C-9 §10, invariant 1).
@@ -360,7 +360,8 @@ turn runs inside the caller's run, in these steps:
    - its purpose, policy, point, and `detail` (required: the purpose's own fields, checked when the side turn is
      built);
    - every attempt's message, from the ledger, the turn's tool results, and a repair's follow-up;
-   - its usage, rounds, outcome, and error, and the problem a repair named;
+   - its usage, rounds, outcome, error, the problem a repair named and optional Session-local checkpoint length
+     count and window key (C-9 §10; these are never inherited by a fork Session);
    - the id of the folded row.
 
 Rules that hold for every side turn:
@@ -510,7 +511,7 @@ through `reserve_forked_session`:
 
 - When to compact: the trigger, the overflow ladder, and the bounds.
 - Which prefix to use: the whole view for a normal checkpoint, or `units` from `rolling_cut` for a rolling one.
-- The checkpoint request and its `min(64,000, O)` reserve (C-9 §6).
+- The checkpoint admission reserve, first-request output room and length recovery (C-9 §§6, 10).
 - The validator (the side turn's check, with its one repair), the row, and the events.
 
 Behavior does not change. The C-9 tests pass, with only the audit kind renamed.
