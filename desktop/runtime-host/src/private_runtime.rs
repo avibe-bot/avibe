@@ -355,6 +355,14 @@ impl PrivateRuntimeBundle {
         fs::remove_dir_all(&self.install_root).map_err(PrivateRuntimeError::Install)
     }
 
+    pub fn install_root(&self) -> &Path {
+        &self.install_root
+    }
+
+    pub fn manifest_runtime_version(&self) -> Result<String, PrivateRuntimeError> {
+        Ok(self.read_manifest()?.runtime_version)
+    }
+
     fn read_manifest(&self) -> Result<RuntimeBundleManifest, PrivateRuntimeError> {
         let path = self.bundle_dir.join(MANIFEST_NAME);
         let file = File::open(path).map_err(PrivateRuntimeError::ManifestUnavailable)?;

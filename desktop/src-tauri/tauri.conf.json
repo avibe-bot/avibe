@@ -51,7 +51,8 @@
         "show-share",
         "show-entry",
         "update-popover",
-        "main-desktop-voice"
+        "main-desktop-voice",
+        "main-desktop-migration"
       ],
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost; frame-src 'none'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     }

@@ -369,4 +369,46 @@ describe('AsksListContainer and AsksListPopover', () => {
     );
     expect(screen.getByRole('alert').textContent).toBe('Not undone. Try again.');
   });
+
+  it('renders 其他会话 找你 (zh) / From Other Sessions (en) without a Bot face and shows only null-lane asks when botHandle is null', async () => {
+    const pmAsk = row({
+      message_id: 'm_pm',
+      lane_bot_handle: 'pm',
+      bot_handle: 'pm',
+      subject: '伙伴的事项',
+    });
+    const otherAsk = row({
+      message_id: 'm_other',
+      lane_bot_handle: null,
+      bot_handle: null,
+      session_title: '刷新线上 CDN 缓存',
+      subject: '清理生产 CDN 缓存',
+    });
+    mockApiFetch.mockResolvedValueOnce(
+      jsonResponse({ enabled: true, rows: [pmAsk, otherAsk], truncated: false }),
+    );
+
+    const { container, rerender } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <AsksListContainer botHandle={null} enabled />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByText('清理生产 CDN 缓存')).toBeTruthy());
+    expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('其他会话 找你');
+    expect(screen.queryByText('伙伴的事项')).toBeNull();
+    expect(screen.getByText('刷新线上 CDN 缓存')).toBeTruthy();
+    // No Bot face in the header for 其他会话.
+    expect(container.querySelector('header img, header [data-bot-face]')).toBeNull();
+    expect(container.querySelector('header')?.children.length).toBe(1);
+
+    await i18n.changeLanguage('en');
+    rerender(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <AsksListContainer botHandle={null} enabled />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('From Other Sessions');
+    await i18n.changeLanguage('zh');
+  });
 });

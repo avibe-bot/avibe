@@ -25,12 +25,17 @@ export function tierOfAsk(
   return 'whenever';
 }
 
-/** Filter envelope rows to one Bot's lane when `botHandle` is provided. */
+/**
+ * Filter envelope rows by lane:
+ * - `botHandle === undefined`: all rows (unscoped).
+ * - `botHandle === null`: rows in no Bot's lane (`(row.lane_bot_handle ?? row.bot_handle) === null`).
+ * - `botHandle` string: rows in that Bot's lane (`(row.lane_bot_handle ?? row.bot_handle) === botHandle`).
+ */
 export function filterAsksByBot(
   rows: readonly EnvelopeRow[],
   botHandle?: string | null,
 ): EnvelopeRow[] {
-  if (!botHandle) return [...rows];
+  if (botHandle === undefined) return [...rows];
   return rows.filter(
     (row) => (row.lane_bot_handle ?? row.bot_handle) === botHandle,
   );
@@ -158,10 +163,10 @@ export function askMessagePath(row: Pick<EnvelopeRow, 'session_id' | 'message_id
 
 /**
  * Build the "who raised it" label for a row:
- * - In a single-Bot list (`scopedBotHandle` set): omit the Bot name; show `session_title` only
- *   when raised by a dispatched Session (i.e. `row.bot_handle` is null).
- * - In an all-Bots list: lead with the Bot's display name, followed by ` › <session_title>`
- *   when raised by a dispatched Session.
+ * - In a single-lane list (`scopedBotHandle` is a Bot handle or `null` for 其他会话): omit any
+ *   Bot name prefix and show `session_title` when raised by a non-Bot Session (`row.bot_handle` is null).
+ * - In an all-Bots list (`scopedBotHandle === undefined`): lead with the Bot's display name,
+ *   followed by ` › <session_title>` when raised by a dispatched Session.
  */
 export function formatAskAuthor(
   row: Pick<EnvelopeRow, 'lane_bot_handle' | 'bot_handle' | 'session_title'>,
@@ -172,7 +177,7 @@ export function formatAskAuthor(
 ): string | null {
   const isBotOwnSession = Boolean(row.bot_handle);
   const raisedBy = !isBotOwnSession && row.session_title?.trim() ? row.session_title.trim() : null;
-  if (options.scopedBotHandle) {
+  if (options.scopedBotHandle !== undefined) {
     return raisedBy;
   }
   const handle = row.lane_bot_handle ?? row.bot_handle;

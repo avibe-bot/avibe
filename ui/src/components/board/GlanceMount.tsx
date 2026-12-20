@@ -2,10 +2,12 @@
 // Completely inert when `session-whiteboard` is off (zero requests, zero hooks beyond the auth check,
 // unchanged Inbox DOM). When on, treats a missing board route (404) as "no summary shown".
 import { memo, useCallback, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
 import { useBots } from '@/context/BotsContext';
 import {
+  OTHER_SESSIONS_LANE_KEY,
   createBoardReplyLocationState,
   deriveGlance,
   useAsks,
@@ -37,13 +39,19 @@ function GlanceMountActive({
   onExpand,
   className,
 }: Omit<GlanceMountProps, 'enabled'>) {
+  const { t } = useTranslation();
   const isMobile = useIsMobile();
   const phone = phoneOverride ?? isMobile;
   const navigate = useNavigate();
   const { botForHandle, displayName } = useBots();
   const board = useBoard({ enabled: true });
   const asks = useAsks({ enabled: true });
-  const [openBotHandle, setOpenBotHandle] = useState<string | null>(null);
+  const [openLaneKey, setOpenLaneKey] = useState<string | null>(null);
+
+  const keepOtherLane =
+    openLaneKey === OTHER_SESSIONS_LANE_KEY &&
+    asks.lastDismissed !== null &&
+    (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === null;
 
   const viewModel = useMemo(
     () =>
@@ -57,8 +65,10 @@ function GlanceMountActive({
           const found = botForHandle(handle);
           return found ? displayName(found) : fallback;
         },
+        otherName: t('live.asks.others'),
+        keepOtherLane,
       }),
-    [asks.enabled, asks.rows, board.bots, board.sessions, botForHandle, displayName],
+    [asks.enabled, asks.rows, board.bots, board.sessions, botForHandle, displayName, keepOtherLane, t],
   );
 
   const handleOpenAsk = useCallback(
@@ -66,7 +76,7 @@ function GlanceMountActive({
       if (ask.kind === 'envelope') {
         const target = asks.openRow(ask.envelope);
         const state = createBoardReplyLocationState(ask.envelope);
-        setOpenBotHandle(null);
+        setOpenLaneKey(null);
         navigate(target, state ? { state } : undefined);
       }
     },
@@ -75,11 +85,11 @@ function GlanceMountActive({
 
   const renderTail = useCallback(
     (lane: GlanceLane, trigger: React.ReactElement) => {
-      if (lane.handle === null) return trigger;
+      const laneKey = lane.id;
       return (
         <AsksListPopover
-          open={openBotHandle === lane.handle}
-          onOpenChange={(nextOpen) => setOpenBotHandle(nextOpen ? lane.handle : null)}
+          open={openLaneKey === laneKey}
+          onOpenChange={(nextOpen) => setOpenLaneKey(nextOpen ? laneKey : null)}
           botHandle={lane.handle}
           enabled
           asksState={asks}
@@ -88,11 +98,14 @@ function GlanceMountActive({
         />
       );
     },
-    [asks, openBotHandle],
+    [asks, openLaneKey],
   );
 
   const keepOpenForList =
-    openBotHandle !== null && board.bots.some((bot) => bot.handle === openBotHandle);
+    openLaneKey !== null &&
+    (openLaneKey === OTHER_SESSIONS_LANE_KEY
+      ? viewModel.lanes.some((lane) => lane.id === OTHER_SESSIONS_LANE_KEY)
+      : board.bots.some((bot) => bot.handle === openLaneKey));
 
   // Wait until both `/api/board` and `/api/inbox/envelopes` settle before showing the sheet so it
   // mounts once at its final height instead of popping in and growing a second time.
@@ -106,7 +119,7 @@ function GlanceMountActive({
       phone={phone}
       still={still}
       onOpenAsk={handleOpenAsk}
-      openListBotHandle={openBotHandle}
+      openListBotHandle={openLaneKey}
       renderTail={asks.enabled ? renderTail : undefined}
       onExpand={onExpand}
       className={className}

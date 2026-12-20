@@ -273,7 +273,7 @@ async def test_room_envelope_claim_is_atomic_and_replays_only_the_sent_text(app,
         mid = row['message_id']
         assert messages_service.get_message(conn, mid)['type'] not in messages_service.TRANSCRIPT_TYPES
         for reopen in (False, True):
-            assert board.change(conn, OWNER, mid, reopen=reopen, check_target=lambda *_: None) == 'ok'
+            assert board.change(conn, OWNER, mid, reopen=reopen, check_target=lambda *_: None) == ('ok', SID)
         # An unstamped assistant row is not a board target, even if its envelope still exists.
         conn.exec_driver_sql('SAVEPOINT unstamp')
         conn.execute(messages.update().where(messages.c.id == mid).values(metadata_json='{}'))

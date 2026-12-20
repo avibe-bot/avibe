@@ -275,6 +275,35 @@ struct Adoption {
     launcher: Option<Arc<dyn ResolvedRuntimeLauncher>>,
 }
 
+/// Read-only snapshot of an adopted externally managed Runtime, exposed for
+/// the take-over pre-check and offer status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAdoptionSnapshot {
+    pub origin: LoopbackOrigin,
+    pub home: Option<PathBuf>,
+    pub has_launcher: bool,
+}
+
+/// Opaque token preserving an active `#5882` external-adoption fence across a
+/// take-over attempt so rollback can restore it verbatim if bundled start fails.
+#[derive(Clone)]
+pub struct ExternalFenceToken {
+    adoption: ExternalAdoption,
+}
+
+impl ExternalFenceToken {
+    #[cfg(test)]
+    pub(crate) fn for_test(origin: LoopbackOrigin) -> Self {
+        Self {
+            adoption: ExternalAdoption {
+                origin,
+                home: None,
+                launcher: None,
+            },
+        }
+    }
+}
+
 /// What the shell remembers after adopting an externally managed Runtime
 /// (`Presence::Unmanaged`).
 ///
@@ -507,6 +536,454 @@ impl RuntimeHost {
     pub fn has_external_adoption(&self) -> bool {
         let state = self.launched_runtime();
         !state.stopping && state.adopted_external.is_some()
+    }
+
+    /// Snapshot of the currently fenced external adoption, if any.
+    pub fn external_adoption_snapshot(&self) -> Option<ExternalAdoptionSnapshot> {
+        let state = self.launched_runtime();
+        if state.stopping {
+            return None;
+        }
+        state.adopted_external.as_ref().map(|ext| ExternalAdoptionSnapshot {
+            origin: ext.origin.clone(),
+            home: ext.home.clone(),
+            has_launcher: ext.launcher.is_some(),
+        })
+    }
+
+    /// Removes and returns the `#5882` external-adoption fence for an explicit
+    /// user-confirmed take-over, allowing rollback to restore it verbatim.
+    pub fn take_external_fence_for_takeover(&self) -> Option<ExternalFenceToken> {
+        let mut state = self.launched_runtime();
+        if state.stopping {
+            return None;
+        }
+        state
+            .adopted_external
+            .take()
+            .map(|adoption| ExternalFenceToken { adoption })
+    }
+
+    /// Restores a previously taken `#5882` external-adoption fence during
+    /// take-over rollback.
+    pub fn restore_external_fence(&self, token: ExternalFenceToken) {
+        let mut state = self.launched_runtime();
+        if !state.stopping {
+            state.adopted_external = Some(token.adoption);
+        }
+    }
+
+    /// Arms a `#5882` external-adoption fence for `home` and `origin` after
+    /// startup crash-journal recovery leaves a home unrecovered (`RollbackIncomplete`),
+    /// so subsequent bootstrap runs stay on the external-recovery-only route and
+    /// never spawn Desktop's built-in Runtime or hand over an intervening service.
+    pub fn arm_external_fence_for_startup_recovery(&self, origin: LoopbackOrigin, home: PathBuf) {
+        let mut state = self.launched_runtime();
+        if !state.stopping {
+            state.adopted_external = Some(ExternalAdoption {
+                origin,
+                home: Some(home),
+                launcher: None,
+            });
+        }
+    }
+
+    /// Read-only presence probe at `origin` (used by take-over release wait and
+    /// rollback confirmation without mutating ownership state).
+    pub async fn probe_origin_presence(&self, origin: &LoopbackOrigin) -> Presence {
+        self.probe.presence(origin, None).await
+    }
+
+    /// Read-only presence probe at `origin` parameterized with this host's
+    /// bundled Runtime identity (when available), distinguishing `Presence::Mine`
+    /// from `Presence::Foreign` and `Presence::Unmanaged`.
+    pub async fn probe_bundled_presence(&self, origin: &LoopbackOrigin) -> Presence {
+        let launcher = self.launcher.clone();
+        let expected = tokio::task::spawn_blocking(move || {
+            launcher
+                .resolve()
+                .ok()
+                .and_then(|resolved| resolved.expected_runtime_id().map(str::to_owned))
+        })
+        .await
+        .ok()
+        .flatten();
+        self.probe.presence(origin, expected.as_deref()).await
+    }
+
+    /// Whether this host owns a real bundled private Runtime (false in dev
+    /// builds that wrap an external `vibe` on PATH) and is not pinned to a
+    /// development origin override.
+    pub fn has_bundled_runtime(&self) -> bool {
+        self.launcher.owns_private_files() && self.settings.origin_override.is_none()
+    }
+
+    /// Starts Desktop's bundled Runtime explicitly pinned to `checked_home`
+    /// (`AVIBE_HOME`) and `expected_origin`, WITHOUT `hand_over` (so an
+    /// intervening managed service is never handed over). Adopts `Presence::Mine`
+    /// on success; returns `Failed` on any non-Mine presence, helper failure, or
+    /// timeout while leaving any started helper/process reconcilable via
+    /// [`stop_bundled_for_takeover_rollback`].
+    pub async fn start_bundled_for_takeover(
+        &self,
+        expected_origin: &LoopbackOrigin,
+        checked_home: &Path,
+    ) -> crate::migration::BundledStartResult {
+        if !self.launcher.owns_private_files() || self.settings.origin_override.is_some() {
+            return crate::migration::BundledStartResult::Failed {
+                step: crate::migration::TakeoverStep::StartBundled,
+                reason: Some(crate::migration::TakeoverFailureReason::BundledUnavailable),
+                spawned: false,
+            };
+        }
+        let run = {
+            let mut state = self.launched_runtime();
+            if state.stopping {
+                return crate::migration::BundledStartResult::Failed {
+                    step: crate::migration::TakeoverStep::StartBundled,
+                    reason: Some(crate::migration::TakeoverFailureReason::ShellBusy),
+                    spawned: false,
+                };
+            }
+            state.begin_run()
+        };
+
+        let launcher_factory = self.launcher.clone();
+        let resolved = match tokio::task::spawn_blocking(move || launcher_factory.resolve()).await {
+            Ok(Ok(resolved)) => resolved,
+            _ => {
+                return crate::migration::BundledStartResult::Failed {
+                    step: crate::migration::TakeoverStep::StartBundled,
+                    reason: Some(crate::migration::TakeoverFailureReason::BundledLaunchFailed),
+                    spawned: false,
+                };
+            }
+        };
+        if resolved.expected_runtime_id().is_none() {
+            return crate::migration::BundledStartResult::Failed {
+                step: crate::migration::TakeoverStep::StartBundled,
+                reason: Some(crate::migration::TakeoverFailureReason::BundledUnavailable),
+                spawned: false,
+            };
+        }
+
+        // Verify nothing else grabbed the origin before launching (no handover!).
+        let pre_presence = self.observe_presence(run, expected_origin, Some(&resolved)).await;
+        if pre_presence != Presence::Absent {
+            return crate::migration::BundledStartResult::Failed {
+                step: crate::migration::TakeoverStep::StartBundled,
+                reason: Some(crate::migration::TakeoverFailureReason::OriginOccupied),
+                spawned: false,
+            };
+        }
+
+        let reservation = self.launch_reservation.lock().await;
+        let prepared = !self.launched_runtime().launch_pending();
+        if prepared {
+            let preparing = resolved.clone();
+            let _ = tokio::task::spawn_blocking(move || preparing.prepare_launch()).await;
+        }
+        let launched = {
+            let mut state = self.launched_runtime();
+            if state.stopping {
+                Err(LaunchError::RuntimeStop)
+            } else {
+                if state.attempt.as_ref().is_some_and(|attempt| attempt.watch.succeeded()) {
+                    state.retain_completed_attempt_liveness();
+                    state.attempt = None;
+                }
+                if state.attempt.is_none() && prepared {
+                    match resolved.launch_with_ready_timeout_for_home(false, self.settings.ready_timeout, checked_home)
+                    {
+                        Ok(launched) => {
+                            state.attempt = Some(launched);
+                            state.runtime_may_be_running = true;
+                            Ok(true)
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    Ok(false)
+                }
+            }
+        };
+        drop(reservation);
+
+        match launched {
+            Err(_) => {
+                return crate::migration::BundledStartResult::Failed {
+                    step: crate::migration::TakeoverStep::StartBundled,
+                    reason: Some(crate::migration::TakeoverFailureReason::BundledLaunchFailed),
+                    spawned: false,
+                };
+            }
+            Ok(false) => {
+                return crate::migration::BundledStartResult::Failed {
+                    step: crate::migration::TakeoverStep::StartBundled,
+                    reason: Some(crate::migration::TakeoverFailureReason::ShellBusy),
+                    spawned: false,
+                };
+            }
+            Ok(true) => {}
+        }
+
+        let receipt_watch = self
+            .launched_runtime()
+            .attempt
+            .as_ref()
+            .map(|attempt| attempt.watch.clone())
+            .filter(|watch| watch.receipt_capable());
+
+        let status = if let Some(watch) = receipt_watch {
+            self.wait_for_startup_receipt(
+                &DiscardStatus,
+                run,
+                expected_origin.clone(),
+                resolved.clone(),
+                Some(checked_home.to_path_buf()),
+                1,
+                watch,
+            )
+            .await
+        } else {
+            let mut budget = ReadyBudget::new(self.settings.ready_timeout);
+            let mut attempt = 1u32;
+            loop {
+                if budget.expired() {
+                    self.clear_successful_launch();
+                    break BootstrapStatus::failed(expected_origin, attempt, budget.timeout_notice(), true);
+                }
+                sleep(self.settings.poll_interval).await;
+                attempt += 1;
+                let presence = self.observe_presence(run, expected_origin, Some(&resolved)).await;
+                budget.observe(presence == Presence::Migrating);
+                if matches!(presence, Presence::Mine { ready: true }) {
+                    break self
+                        .adopt(
+                            &DiscardStatus,
+                            expected_origin,
+                            (run, attempt),
+                            presence,
+                            Some(&resolved),
+                            Some(checked_home),
+                            BootstrapNoticeCode::Ready,
+                        )
+                        .await;
+                }
+                if let Some(notice) = self.retained_exit_failure(expected_origin).await {
+                    break BootstrapStatus::failed(expected_origin, attempt, notice, true);
+                }
+            }
+        };
+
+        if status.phase == BootstrapPhase::Ready && self.has_owned_runtime() {
+            crate::migration::BundledStartResult::Ready {
+                status,
+                runtime_id: self.owned_runtime_id(),
+            }
+        } else {
+            crate::migration::BundledStartResult::Failed {
+                step: crate::migration::TakeoverStep::BundledReady,
+                reason: Some(crate::migration::TakeoverFailureReason::BundledNotReady),
+                spawned: true,
+            }
+        }
+    }
+
+    /// Reconciles and stops a bundled Runtime started during take-over — even if
+    /// readiness timed out or the final probe failed before `owner` was recorded,
+    /// or while the launch helper is still settling. Returns `true` iff the stop
+    /// completed or proved no bundled Runtime of this app's identity holds the home.
+    pub async fn stop_bundled_for_takeover_rollback(
+        &self,
+        origin: &LoopbackOrigin,
+        checked_home: &Path,
+        settle_timeout: Duration,
+    ) -> bool {
+        // 1. Wait (bounded) for any in-flight start helper to settle so we don't
+        //    collide with an actively spawning bundled Runtime.
+        let deadline = Instant::now() + settle_timeout;
+        loop {
+            let pending = self.launched_runtime().launch_pending();
+            if !pending {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            sleep(self.settings.poll_interval.min(Duration::from_millis(50))).await;
+        }
+
+        // 2. Resolve our bundled launcher + expected identity (from owner if
+        //    already recorded, else by resolving the private bundle directly).
+        let existing_owner = self.launched_runtime().owner.clone();
+        let launcher = match existing_owner {
+            Some(owner) => Some(owner),
+            None => {
+                let factory = self.launcher.clone();
+                tokio::task::spawn_blocking(move || factory.resolve().ok())
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        let Some(launcher) = launcher else {
+            return false;
+        };
+        let Some(runtime_id) = launcher.expected_runtime_id().map(str::to_owned) else {
+            return false;
+        };
+
+        // 3. Probe the checked home's lock and bundled presence BEFORE
+        //    signalling anything:
+        //    - If lock is Free and origin is Absent -> home is proved empty,
+        //      skip stop completely and succeed.
+        //    - If lock is Free and origin is NOT Mine (e.g. an Unmanaged or
+        //      Foreign listener took the port), or lock is Unknown -> do NOT
+        //      dispatch any stop; fail closed so rollback stays incomplete
+        //      without touching another home or listener.
+        let lock_path = checked_home.join("runtime").join("service.lock");
+        let lock_state = tokio::task::spawn_blocking(move || crate::migration::probe_service_lock_state(&lock_path))
+            .await
+            .unwrap_or(crate::migration::LockState::Unknown);
+        let presence = self.probe.presence(origin, Some(&runtime_id)).await;
+        match (lock_state, &presence) {
+            (crate::migration::LockState::Free, Presence::Absent) => {
+                let mut state = self.launched_runtime();
+                state.retain_completed_attempt_liveness();
+                state.attempt = None;
+                state.owner = None;
+                return true;
+            }
+            (crate::migration::LockState::Free, p) if !matches!(p, Presence::Mine { .. }) => {
+                return false;
+            }
+            (crate::migration::LockState::Unknown, p) if !matches!(p, Presence::Mine { .. }) => {
+                return false;
+            }
+            _ => {}
+        }
+
+        // 3. Always run identity-scoped stop on `checked_home` (even if `owner`
+        //    was never recorded due to a receipt/readiness timeout!).
+        {
+            let mut state = self.launched_runtime();
+            if state.stopping || state.launch_pending() {
+                return false;
+            }
+            state.retire_claim();
+            state.stopping = true;
+        }
+
+        let home_owned = checked_home.to_path_buf();
+        let stop_launcher = launcher.clone();
+        let stop_id = runtime_id.clone();
+        let outcome = tokio::task::spawn_blocking(move || stop_launcher.stop_for_home(&stop_id, &home_owned))
+            .await
+            .unwrap_or_else(|_| CliOutcome::Failed {
+                part: "unknown".to_owned(),
+            });
+
+        {
+            let mut state = self.launched_runtime();
+            match &outcome {
+                CliOutcome::Completed => state.forget(),
+                CliOutcome::Refused { .. } => {
+                    state.retain_completed_attempt_liveness();
+                    state.attempt = None;
+                    state.owner = None;
+                }
+                CliOutcome::Failed { .. } | CliOutcome::Unrunnable => {}
+            }
+            state.finish_stopping();
+        }
+
+        match outcome {
+            CliOutcome::Completed => true,
+            CliOutcome::Refused { .. } => {
+                // Refused means either nothing was running or another identity answered.
+                // Confirm the origin is NOT serving our bundled Runtime.
+                let presence = self.probe.presence(origin, Some(&runtime_id)).await;
+                !matches!(presence, Presence::Mine { .. })
+            }
+            CliOutcome::Failed { .. } | CliOutcome::Unrunnable => false,
+        }
+    }
+
+    /// Re-adopts a verified external (`Presence::Unmanaged`) Runtime into
+    /// `RuntimeHost` after a take-over rollback restored both the script service
+    /// and the `#5882` external fence, so `is_serving()` stays true immediately
+    /// without a 3-miss monitor flash.
+    pub async fn restore_external_adoption_after_rollback(&self, origin: &LoopbackOrigin) -> bool {
+        self.reattach_external(&DiscardStatus, origin).await.is_some()
+    }
+
+    /// Expected Runtime id of this app's bundled Runtime (resolved from the
+    /// bundle without mutating launch state), if any.
+    pub async fn expected_bundled_runtime_id(&self) -> Option<String> {
+        if !self.has_bundled_runtime() {
+            return None;
+        }
+        let launcher = self.launcher.clone();
+        tokio::task::spawn_blocking(move || {
+            launcher
+                .resolve()
+                .ok()
+                .and_then(|resolved| resolved.expected_runtime_id().map(str::to_owned))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Expected Runtime id of the currently owned Runtime, if any.
+    pub fn owned_runtime_id(&self) -> Option<String> {
+        self.launched_runtime()
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.expected_runtime_id())
+            .map(str::to_owned)
+    }
+
+    /// Bundled Runtime version declared in the private bundle manifest, if any.
+    pub fn bundled_runtime_version(&self) -> Option<String> {
+        self.launcher.bundled_runtime_version()
+    }
+
+    /// Private Runtime install root (`bot.avibe.desktop/runtime`), if any.
+    pub fn private_install_root(&self) -> Option<PathBuf> {
+        self.launcher.private_install_root()
+    }
+
+    /// Proves that the live TCP listener at `origin` belongs to the service
+    /// holding `avibe_home/runtime/service.lock` (failing closed on mismatch or
+    /// missing proof).
+    pub async fn verify_origin_owned_by_home(&self, avibe_home: &Path, origin: &LoopbackOrigin) -> bool {
+        let launcher = self.launcher.clone();
+        let home = avibe_home.to_path_buf();
+        let origin_owned = origin.clone();
+        tokio::task::spawn_blocking(move || match launcher.resolve() {
+            Ok(resolved) => resolved.verify_origin_owned_by_home(&home, &origin_owned),
+            Err(_) => false,
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Runs the read-only SQLite / Alembic revision pre-check via the bundled
+    /// Runtime before stopping a live external service.
+    pub async fn check_bundled_database_compatibility(
+        &self,
+        avibe_home: &Path,
+    ) -> crate::migration::DatabaseRevisionCheck {
+        let launcher = self.launcher.clone();
+        let home = avibe_home.to_path_buf();
+        tokio::task::spawn_blocking(move || match launcher.resolve() {
+            Ok(resolved) => resolved.database_revision_check(&home),
+            Err(_) => crate::migration::DatabaseRevisionCheck::Unavailable,
+        })
+        .await
+        .unwrap_or(crate::migration::DatabaseRevisionCheck::Unavailable)
     }
 
     /// Passively probes whether an externally managed Runtime

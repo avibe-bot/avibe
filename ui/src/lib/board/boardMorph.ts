@@ -254,6 +254,21 @@ export function evaluateReducedCrossfade(p: number): {
   };
 }
 
+/** Progress window over which the handle's opaque `live-raised` backing enters as the foot leaves the sheet. */
+const HANDLE_BACKING_START = 0.05;
+const HANDLE_BACKING_END = 0.35;
+const DEFAULT_HANDLE_FAST_MS = 160;
+const DEFAULT_HANDLE_BASE_MS = 240;
+
+/**
+ * Pure opacity curve for the handle's opaque `live-raised` backing during flight (plan §6):
+ * ramps `0 -> 1` on `ss(0.05, 0.35, p)` as the foot leaves the closed summary sheet, and runs
+ * backwards (`1 -> 0`) on closing as the foot rejoins the sheet.
+ */
+export function evaluateHandleBacking(p: number): number {
+  return smoothstep(HANDLE_BACKING_START, HANDLE_BACKING_END, p);
+}
+
 export function rectFromBox(x: number, y: number, w: number, h: number): MorphRect {
   return { x, y, w, h, cx: x + w / 2, cy: y + h / 2 };
 }
@@ -761,6 +776,9 @@ export class BoardMorphController {
   private dirty = new Set<HTMLElement>();
   private undo: (() => void)[] = [];
   private plates: HTMLElement[] = [];
+  private handleEntryAnim: Animation | null = null;
+  private handleSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private handleSettlingEl: HTMLElement | null = null;
   private rafId: number | null = null;
   private lastClosedGlanceTop: number | null = null;
   private unbindRoot: (() => void) | null = null;
@@ -817,6 +835,7 @@ export class BoardMorphController {
 
   unmount(): void {
     this.stopAnimation();
+    this.clearHandleSettling();
     this.cancelDrag?.();
     this.cancelDrag = null;
     this.unbindRoot?.();
@@ -898,6 +917,7 @@ export class BoardMorphController {
 
   private commitImmediately(target: 0 | 1, fromLifecycle = false): void {
     this.stopAnimation();
+    this.clearHandleSettling();
     this.clear();
     const next: MorphSide = target === 1 ? 'open' : 'closed';
     this.state = next;
@@ -1172,6 +1192,7 @@ export class BoardMorphController {
   private begin(reduced: boolean, fromLifecycle = false): void {
     const root = this.root;
     if (!root || this.state === 'morph') return;
+    this.clearHandleSettling();
     // Blur focus inside the morphing tree so a programmatic focus ring on `<h1>` does not stay
     // behind while the title text flies across the page.
     if (
@@ -1214,6 +1235,7 @@ export class BoardMorphController {
     const root = this.root;
     if (!root) return;
     const changed = this.from !== target;
+    const wasReduced = root.dataset.reduced === 'true';
     this.stopAnimation();
     this.clear();
     this.state = target;
@@ -1225,6 +1247,9 @@ export class BoardMorphController {
     delete root.dataset.from;
     delete root.dataset.reduced;
     this.callbacks.onCommit(target === 'open');
+    if (target === 'open' && !wasReduced) {
+      this.startHandleSettling(root);
+    }
     if (
       changed &&
       typeof window !== 'undefined' &&
@@ -1237,6 +1262,29 @@ export class BoardMorphController {
       this.recordClosedGlanceTop(root);
     }
     this.callbacks.onStateChange?.(target);
+  }
+
+  private startHandleSettling(root: HTMLElement): void {
+    this.clearHandleSettling();
+    const openHandle = root.querySelector<HTMLElement>('[data-live-layer="board"] [data-live-handle="open"]');
+    if (!openHandle) return;
+    openHandle.setAttribute('data-live-handle-settling', '');
+    this.handleSettlingEl = openHandle;
+    const baseMs = readMotionMs('--motion-duration-base') || DEFAULT_HANDLE_BASE_MS;
+    this.handleSettleTimer = setTimeout(() => {
+      this.clearHandleSettling();
+    }, baseMs);
+  }
+
+  private clearHandleSettling(): void {
+    if (this.handleSettleTimer !== null) {
+      clearTimeout(this.handleSettleTimer);
+      this.handleSettleTimer = null;
+    }
+    if (this.handleSettlingEl) {
+      this.handleSettlingEl.removeAttribute('data-live-handle-settling');
+      this.handleSettlingEl = null;
+    }
   }
 
   private setProgress(next: number): void {
@@ -1276,6 +1324,10 @@ export class BoardMorphController {
   }
 
   private clear(): void {
+    if (this.handleEntryAnim) {
+      this.handleEntryAnim.cancel();
+      this.handleEntryAnim = null;
+    }
     for (const el of this.dirty) {
       el.style.transform = '';
       el.style.transformOrigin = '';
@@ -1621,6 +1673,7 @@ export class BoardMorphController {
     }
 
     const ops: Op[] = [];
+    let handleWordsSource: HTMLElement | null = null;
 
     // Compile pure pairing actions into per-frame style writers (transform & opacity only).
     for (const action of plan.actions) {
@@ -1629,29 +1682,19 @@ export class BoardMorphController {
           const sa = this.touch(action.a);
           const sb = this.touch(action.b);
           sa.opacity = '0';
+          if (action.isHandle) {
+            // Handle words travel inside the elevated handle plate above both layouts so no card
+            // can ever paint between the handle's plate and its words (plan §6).
+            sb.opacity = '0';
+            handleWordsSource = action.b;
+            break;
+          }
           sb.transformOrigin = '0 50%';
           const { dx, dy, scale, lead } = action;
           ops.push((p) => {
             const q = lead ? smoothstep(0, 0.62, p) : p;
             sb.transform = `translate3d(${roundPx(dx * (1 - q))},${roundPx(dy * (1 - q))},0) scale(${mix(scale, 1, q)})`;
           });
-          if (action.isHandle) {
-            const path = action.b.querySelector<SVGPathElement>('[data-live-handle-chev] path');
-            const expandWord = action.b.querySelector<HTMLElement>('[data-live-handle-word="expand"]');
-            const collapseWord = action.b.querySelector<HTMLElement>('[data-live-handle-word="collapse"]');
-            if (path && expandWord && collapseWord) {
-              const restD = path.getAttribute('d') ?? '';
-              this.undo.push(() => path.setAttribute('d', restD));
-              const sExpand = this.touch(expandWord);
-              const sCollapse = this.touch(collapseWord);
-              ops.push((p) => {
-                const h = evaluateHandleMorph(p);
-                path.setAttribute('d', h.path);
-                sExpand.opacity = String(h.expandOpacity);
-                sCollapse.opacity = String(h.collapseOpacity);
-              });
-            }
-          }
           break;
         }
         case 'say': {
@@ -1766,10 +1809,28 @@ export class BoardMorphController {
     }
 
     // Two-layer glass plates (summary look fades out, board look fades in).
+    // The moving handle plate (backing + glass + words together) mounts in `[data-live-handle-layer]`
+    // strictly above both Glance and Board layouts so no card shows through or paints over it.
+    const handleHolder = root.querySelector<HTMLElement>('[data-live-handle-layer]') ?? holder;
     for (const plateAction of plan.plates) {
       const plate = document.createElement('div');
       plate.className = 'live-morph-plate';
-      if (plateAction.isHandle) plate.dataset.liveHandle = 'morph';
+      let backingOuter: HTMLElement | null = null;
+      if (plateAction.isHandle) {
+        plate.dataset.liveHandle = 'morph';
+        backingOuter = document.createElement('i');
+        backingOuter.setAttribute('data-live-handle-backing', '');
+        const backingInner = document.createElement('b');
+        backingOuter.appendChild(backingInner);
+        plate.appendChild(backingOuter);
+        if (this.from === 'open' && typeof backingInner.animate === 'function') {
+          const fastMs = readMotionMs('--motion-duration-fast') || DEFAULT_HANDLE_FAST_MS;
+          this.handleEntryAnim = backingInner.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: fastMs,
+            easing: 'ease-out',
+          });
+        }
+      }
 
       const fromLayer = document.createElement('i');
       fromLayer.className = plateAction.fromLook;
@@ -1782,7 +1843,31 @@ export class BoardMorphController {
         plate.appendChild(toLayer);
       }
 
-      holder.appendChild(plate);
+      if (plateAction.isHandle && handleWordsSource) {
+        const wordsClone = handleWordsSource.cloneNode(true) as HTMLElement;
+        wordsClone.removeAttribute('data-live-m');
+        wordsClone.setAttribute('data-live-handle-words', '');
+        wordsClone.style.position = 'relative';
+        wordsClone.style.zIndex = '1';
+        wordsClone.style.pointerEvents = 'none';
+        wordsClone.style.opacity = '';
+        wordsClone.style.transform = '';
+        plate.appendChild(wordsClone);
+
+        const path = wordsClone.querySelector<SVGPathElement>('[data-live-handle-chev] path');
+        const expandWord = wordsClone.querySelector<HTMLElement>('[data-live-handle-word="expand"]');
+        const collapseWord = wordsClone.querySelector<HTMLElement>('[data-live-handle-word="collapse"]');
+        if (path && expandWord && collapseWord) {
+          ops.push((p) => {
+            const h = evaluateHandleMorph(p);
+            path.setAttribute('d', h.path);
+            expandWord.style.opacity = String(h.expandOpacity);
+            collapseWord.style.opacity = String(h.collapseOpacity);
+          });
+        }
+      }
+
+      (plateAction.isHandle ? handleHolder : holder).appendChild(plate);
       this.plates.push(plate);
 
       const s = plate.style;
@@ -1794,6 +1879,9 @@ export class BoardMorphController {
         s.borderRadius = fromRadii
           .map((r, i) => roundPx(mix(r, toRadii[i]!, p)))
           .join(' ');
+        if (backingOuter) {
+          backingOuter.style.opacity = String(evaluateHandleBacking(p));
+        }
         fromLayer.style.opacity = String(
           1 - (quick ? smoothstep(0, 0.4, p) : smoothstep(0.05, toLayer ? 0.7 : 0.95, p)),
         );

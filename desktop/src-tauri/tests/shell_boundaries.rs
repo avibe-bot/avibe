@@ -175,7 +175,8 @@ fn the_shell_enables_only_its_declared_capabilities() {
             "show-share",
             "show-entry",
             "update-popover",
-            "main-desktop-voice"
+            "main-desktop-voice",
+            "main-desktop-migration"
         ])
     );
     // The update popup (ui/design: chrome/remote-update-popup): its own bundled window only,
@@ -763,6 +764,9 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_voice_adopt",
         "desktop_voice_stop",
         "desktop_voice_list_devices",
+        "desktop_migration_status",
+        "desktop_migration_dismiss",
+        "desktop_migration_start",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -906,7 +910,21 @@ fn post_navigation_recovery_stays_in_the_unprivileged_rust_shell() {
     // the user's Try again may ask for it; every recovery path must not.
     assert_eq!(source.matches("BootstrapTrigger::Launch").count(), 1);
     assert!(source.contains("start_bootstrap_when_shell_url_ready"));
-    assert!(source.contains("spawn_bootstrap(app, BootstrapTrigger::Launch)"));
+    assert!(source.contains("spawn_owned_bootstrap(app, trigger)"));
+    let startup_block = source
+        .split("fn start_bootstrap_when_shell_url_ready(")
+        .nth(1)
+        .expect("startup block")
+        .split("/// Tells the Workbench")
+        .next()
+        .expect("startup body");
+    assert!(
+        startup_block
+            .find("compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP")
+            .unwrap()
+            < startup_block.find("recover_pending_journals_on_startup").unwrap(),
+        "startup journal recovery must hold ACTIVITY_BOOTSTRAP before running"
+    );
     assert_eq!(source.matches("BootstrapTrigger::Retry").count(), 1);
     assert!(source.contains("Ok(spawn_bootstrap(app, BootstrapTrigger::Retry))"));
     assert!(
@@ -2126,5 +2144,49 @@ fn desktop_voice_remote_capability_and_marker_respect_shell_boundaries() {
             "if (window.self === window.top && (location.protocol === 'http:' || location.protocol === 'https:') && !location.pathname.startsWith('/show/')) Object.defineProperty(window, '__AVIBE_DESKTOP_VOICE__', { value: 1 });"
         );
         assert!(!marker.contains("writable") && !marker.contains("configurable"));
+    }
+}
+
+#[test]
+fn desktop_migration_commands_are_main_only_and_loopback_scoped() {
+    let grant = read_json(crate_dir().join("capabilities/main-desktop-migration.json"));
+    assert_eq!(grant["windows"], serde_json::json!([MAIN_WINDOW]));
+    assert_eq!(grant["local"], false);
+    assert!(grant.get("platforms").is_none());
+    assert_eq!(
+        grant["permissions"],
+        serde_json::json!([
+            "allow-desktop-migration-status",
+            "allow-desktop-migration-dismiss",
+            "allow-desktop-migration-start"
+        ])
+    );
+    let patterns = loopback_patterns(&grant);
+    for allowed in ["http://127.0.0.1:5123/settings/general", "http://[::1]:6174/"] {
+        let url = url::Url::parse(allowed).unwrap();
+        assert!(patterns.iter().any(|pattern| pattern.test(&url)), "{url}");
+    }
+    for rejected in [
+        "https://example.com/settings/general",
+        "http://127.0.0.1.example.com/",
+        "http://192.168.1.2:5123/settings/general",
+        "http://localhost:5123/settings/general",
+    ] {
+        let url = url::Url::parse(rejected).unwrap();
+        assert!(!patterns.iter().any(|pattern| pattern.test(&url)), "{url}");
+    }
+
+    for entry in std::fs::read_dir(crate_dir().join("capabilities")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|name| name != "main-desktop-migration.json")
+        {
+            assert!(
+                !read_to_string(&path).contains("allow-desktop-migration-"),
+                "{} must not grant desktop migration commands",
+                path.display()
+            );
+        }
     }
 }

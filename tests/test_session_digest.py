@@ -307,7 +307,7 @@ def test_additive_upgrade_replay_and_downgrade_leave_the_parent_intact(tmp_path)
 def test_digest_run_upgrade_retention_and_downgrade(tmp_path):
     """Old measurements expire via a day index; a boundary-day run and its Session survive."""
     path = tmp_path / 'runs.sqlite'
-    parent, head = '20261221_0131', '20261221_0132'
+    parent, head = '20261221_0133', '20261221_0134'
     migrations.run_migrations(path, revision=parent)
     migrations.run_migrations(path, revision=head)
     now = datetime(2026, 12, 21, tzinfo=timezone.utc)

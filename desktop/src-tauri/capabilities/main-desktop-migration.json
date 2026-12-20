@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-desktop-migration",
+  "description": "One-time opt-in take-over of a script-installed Avibe Runtime into Desktop's built-in Runtime. Available only to the main Workbench window on the local Runtime loopback origin.",
+  "local": false,
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*/*", "http://[\\:\\:1]:*/*"]
+  },
+  "permissions": [
+    "allow-desktop-migration-status",
+    "allow-desktop-migration-dismiss",
+    "allow-desktop-migration-start"
+  ]
+}

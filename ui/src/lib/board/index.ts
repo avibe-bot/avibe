@@ -44,6 +44,7 @@ export {
   BOARD_PATH,
   BOARD_PHASES,
   BoardFeedApiError,
+  OTHER_SESSIONS_LANE_KEY,
   PHASES,
   boardFeedApi,
   normalizeBoardBot,

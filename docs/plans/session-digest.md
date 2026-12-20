@@ -24,7 +24,7 @@ The controller separately keeps the latest capture miss for up to 256 Sessions. 
 
 The standard digest keeps accepting and storing `attention` for older reports, but the wrapper no longer asks the model for it; `state` remains the Session's own narrative account. The wrapper also no longer asks for `asks` refs, while the reader remains compatible with older stored/model-written values. Open message envelopes are handed in as a separate bounded slot (newest ten) when the switch is enabled; they are evidence for notes, not an automatic state or closure mechanism.
 
-Each admitted digest attempt appends one row to `session_digest_runs` with its Session, UTC start/end, outcome, model, token usage, elapsed seconds and number of open envelope rows handed in. The maintenance worker deletes rows older than 90 days. `enabled_at` is written once, when the owner first turns the experiment on, and remains part of the setting object for measurement baselines.
+Migration `20261221_0134` adds `session_digest_runs` after the Mailbox revision `20261221_0133`. Each admitted digest attempt appends one row to `session_digest_runs` with its Session, UTC start/end, outcome, model, token usage, elapsed seconds and number of open envelope rows handed in. The maintenance worker deletes rows older than 90 days. `enabled_at` is written once, when the owner first turns the experiment on, and remains part of the setting object for measurement baselines.
 
 ## Read contract
  `storage.session_digest.enabled(conn) -> bool`; `read(conn, session_id) -> dict | None`; `read_many(conn, session_ids) -> dict[str, dict]` on a SQLAlchemy Connection. Only request visible Vibey ids. Missing rows mean no attempts. Timestamps are UTC ISO 8601.

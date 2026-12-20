@@ -138,6 +138,30 @@ def test_removed_assistant_does_not_strand_dismiss_or_undo(isolated_state, tmp_p
         assert client.post(f'{ROOT}/ask/{action}', headers=csrf_headers(client)).status_code == 200
 
 
+@pytest.mark.parametrize('visibility,topic', [('foreground', 'inbox.session.updated'), ('background', 'session.activity')])
+def test_envelope_changes_notify_other_readers_only_after_commit(isolated_state, tmp_path, monkeypatch, visibility, topic):
+    # MESSAGE-DELIVERY-340: reading back over HTTP misses absent or premature fan-out.
+    from vibe.sse_broker import broker
+
+    _, sid = _make_session(tmp_path)
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(visibility=visibility))
+        _ask(conn, sid, 'ask')
+    observed = []
+
+    def record(event_type, data):
+        with engine.connect() as reader:
+            observed.append((event_type, data['session_id'], envelopes.is_open(reader, sid, 'ask')))
+
+    monkeypatch.setattr(broker, 'publish', record)
+    client = ui_server.app.test_client()
+    for action, status in [('dismiss', 200), ('dismiss', 200), ('reopen', 200), ('reopen', 409)]:
+        assert client.post(f'{ROOT}/ask/{action}', headers=csrf_headers(client)).status_code == status
+    assert observed == [(topic, sid, False), (topic, sid, True)]
+
+
 def test_explicit_dismiss_is_idempotent_and_undo_cannot_revive_a_replaced_subject(isolated_state, tmp_path):
     _, sid = _make_session(tmp_path)
     client = ui_server.app.test_client()
