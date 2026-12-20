@@ -737,7 +737,8 @@ class EngineClient:
         first_response_bound: float | None = None
         manual_read_bound: float | None = None
         wait = getattr(request, "vibey_stream", None) if stream and silence_bound_s is not None else None
-        short_wait = wait is not None and not wait.patient and (source.source_id, model_id) not in wait.cut_hops
+        patient_retry = wait is not None and (source.source_id, model_id) in wait.cut_hops
+        short_wait = wait is not None and not wait.patient and not patient_retry
         if stream:
             measured = (
                 request_protocol == source.protocol
@@ -790,7 +791,9 @@ class EngineClient:
         started = time.monotonic()
         prelude_deadline = started + first_response_bound if first_response_bound is not None else None
         if wait is not None:
-            hop = dict(source_id=source.source_id, first_byte_ms=None, first_output_ms=None, cut_ms=None)
+            policy = 'patient' if patient_retry else 'short' if short_wait else 'full'
+            hop = dict(source_id=source.source_id, policy=policy, limit_ms=round(first_response_bound * 1000),
+                       first_byte_ms=None, first_output_ms=None, cut_ms=None)
             wait.hops.append(hop)
         response: aiohttp.ClientResponse | None = None
         retry_after: str | None = None

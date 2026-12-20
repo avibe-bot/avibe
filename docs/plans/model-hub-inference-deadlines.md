@@ -449,16 +449,29 @@ recovery. No change to native
 clients, direct providers, non-streaming calls or replay permissions.
 
 For settled requests, `cache.stream_requests` records each instrumented gateway
-POST's completion and ordered engine hops (Source ID, milliseconds from engine
-dispatch to first body and observed output, and the first-byte limit if cut).
+POST's completion, total milliseconds from client dispatch to terminal (including
+backoff and generation), and ordered engine hops. Each hop carries a Source ID,
+policy (short, patient retry of a cut pair, or full without a short cut), limit,
+first body and observed output times from engine dispatch, and limit if cut.
 Missing observations stay null. The final hop is the one to use for successful
 first-byte/output percentiles; do not time from the outer upload. No content,
 new rows or retention policy. Interrupted requests without a returned report,
 invalid or oversized chains and older builds lack these observations.
 
-After 24 hours run `vibe data query --sql-file docs/plans/model-hub-first-byte.sql --limit 100`.
+After 24 hours run `vibe data query --sql-file docs/plans/model-hub-first-byte-counts.sql --limit 100`.
 The query counts a POST once per cut Source and also counts its last Source
 if uncut; don't sum across routes for a POST total. A repeated cut on the same
 Source is `cut_again` even if a sibling later answered. `slow_same_source`
 flags an answer whose retry also took at least the short limit to send a byte;
 investigate before release. Missing coverage is not a clean sample.
+
+For the 2027-01-04 review, run
+`vibe data query --sql-file docs/plans/model-hub-first-byte.sql --max-chars 0 --limit 100`.
+One row per settled POST with a short cut over the last 16 days, patient answers
+first. Use `--page 2` and so on; split the date range into smaller intervals if
+the query times out. The chain is in send order. A cut is a first-byte timeout;
+a non-cut is failed unless it completed the POST. A fresh backup's answer is
+not a patient answer. If any patient attempt answered, size the patience limit
+from those first bytes, not the POST total; otherwise remove the patient retry
+once the observation window has been verified. With all Sources silent, the
+first-byte budgets sum to 900 s per Source now, 300 s without that retry.

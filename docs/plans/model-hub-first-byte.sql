@@ -1,27 +1,22 @@
-WITH routes AS (
-    SELECT r.protocol, r.model, s.value AS post, h.key AS i, h.value AS hop,
-           json_extract(h.value, '$.source_id') AS source,
-           json_extract(s.value, '$.hops[#-1]') AS last_hop
-    FROM _cache_rows r, json_each(r.cache, '$.stream_requests') s, json_each(s.value, '$.hops') h
-    WHERE r.at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-24 hours')
-      AND (json_extract(h.value, '$.cut_ms') IS NOT NULL OR h.key=json_array_length(s.value, '$.hops')-1)
-      AND NOT EXISTS (SELECT 1 FROM json_each(s.value, '$.hops') prior
-                      WHERE prior.key<h.key AND json_extract(prior.value, '$.cut_ms') IS NOT NULL
-                        AND json_extract(prior.value, '$.source_id')=json_extract(h.value, '$.source_id'))
-), results AS (
-    SELECT source, protocol, model, hop, last_hop,
-           CASE WHEN json_extract(hop, '$.cut_ms') IS NULL THEN 'uncut'
-                WHEN EXISTS (SELECT 1 FROM json_each(post, '$.hops') later
-                             WHERE later.key>i AND json_extract(later.value, '$.source_id')=source
-                               AND json_extract(later.value, '$.cut_ms') IS NOT NULL) THEN 'cut_again'
-                WHEN json_extract(post, '$.answered') THEN 'answered'
-                ELSE 'failed' END AS ending
-    FROM routes
+-- One row per settled POST with a short cut. Narrow the time range for large histories.
+WITH posts AS (
+    SELECT r.at, r.request_id, r.protocol, r.model, s.key AS post_index,
+           s.value ->> 'total_ms' / 1000.0 AS total_s, s.value ->> 'answered' AS answered,
+           s.value -> 'hops' AS hops, json_array_length(s.value -> 'hops') - 1 AS last_i
+    FROM _cache_rows r, json_each(r.cache -> 'stream_requests') s
+    WHERE r.at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-16 days')
+      AND EXISTS (SELECT 1 FROM json_each(s.value -> 'hops') h
+                  WHERE h.value ->> 'policy' = 'short' AND h.value ->> 'cut_ms' IS NOT NULL)
 )
-SELECT protocol, model, source, count(*) AS measured,
-       sum(ending!='uncut') AS cuts, sum(ending='answered') AS answered,
-       sum(ending='failed') AS failed, sum(ending='cut_again') AS cut_again,
-       sum(CASE WHEN ending='answered' AND source=json_extract(last_hop, '$.source_id')
-                     AND json_extract(last_hop, '$.first_byte_ms')>=json_extract(hop, '$.cut_ms')
-                THEN 1 ELSE 0 END) AS slow_same_source
-FROM results GROUP BY protocol, model, source
+SELECT at, protocol, model, post_index, total_s, answered,
+       (answered AND hops -> last_i ->> 'policy' = 'patient') AS patient_answered,
+       (SELECT json_group_array(json_object(
+           'source', hop ->> 'source_id', 'policy', hop ->> 'policy',
+           'limit_s', hop ->> 'limit_ms' / 1000.0, 'cut_s', hop ->> 'cut_ms' / 1000.0,
+           'first_byte_s', hop ->> 'first_byte_ms' / 1000.0, 'first_output_s', hop ->> 'first_output_ms' / 1000.0,
+           'ending', CASE WHEN hop ->> 'cut_ms' IS NOT NULL THEN
+                              CASE WHEN hop ->> 'policy' = 'short' THEN 'short_cut' ELSE 'cut_again' END
+                          WHEN i = last_i AND answered THEN 'answered' ELSE 'failed' END
+       )) FROM (SELECT key AS i, value AS hop FROM json_each(hops) ORDER BY key)) AS chain
+FROM posts
+ORDER BY patient_answered DESC, at, request_id, post_index

@@ -37,8 +37,10 @@ async def test_successful_wire_counts_exact_http_bytes_and_actual_serving_source
     req = replace(_direct_request(protocol), system='snow 雪\n"', successful_wires=receipts)
     source = "src_served0001"
     hop = {"source": source, "model": req.endpoint.model_id, "api": protocol, "provider": req.endpoint.provider}
+    invalid = dict(source_id=source, policy='not a metric', limit_ms=600000,
+                   first_byte_ms=1, first_output_ms=None, cut_ms=None)
     headers = {"x-avibe-served-hop": json.dumps(hop), "x-avibe-source-kind": kind,
-               "x-avibe-stream-hops": '[{"source_id":"src_served0001","text":"not a metric"}]'}
+               "x-avibe-stream-hops": json.dumps([invalid])}
     req = replace(req, stream_requests=[])
     sent, events = await _run(req, lambda _: httpx.Response(200, text=body, headers=headers), None, gateway=True)
     assert req.stream_requests == []  # never record arbitrary header content, even alongside a valid receipt
@@ -90,12 +92,16 @@ async def test_stop_before_send_leaves_no_receipt():
 
 @pytest.mark.parametrize("second", [200, 503])
 async def test_pause_turn_counts_the_first_completed_wire_even_if_the_second_fails(second):
-    req = replace(_request(), successful_wires=[])
-    headers = {**_served(), "x-avibe-source-kind": "subscription"}
+    req = replace(_request(), successful_wires=[], stream_requests=[])
+    hop = dict(source_id='src_served0001', policy='full', limit_ms=600000,
+               first_byte_ms=1, first_output_ms=None, cut_ms=None)
+    headers = {**_served(), "x-avibe-source-kind": "subscription", "x-avibe-stream-hops": json.dumps([hop])}
     answers = iter([httpx.Response(200, headers=headers, text=messages("pause_turn")),
                     httpx.Response(second, headers=headers, text=messages())])
     sent, events = await _run(req, lambda _: next(answers), None, gateway=True)
     assert len(sent) == 2 and isinstance(events[-1], Done if second == 200 else ProviderError)
+    assert [post['answered'] for post in req.stream_requests] == [True, second == 200]
+    assert all(post['total_ms'] >= 0 for post in req.stream_requests)
     assert [row["body_bytes"] for row in req.successful_wires] == [len(w.content) for w in sent[:2 if second == 200 else 1]]
 
 

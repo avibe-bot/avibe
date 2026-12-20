@@ -6067,6 +6067,7 @@ async def test_a_stream_that_drops_after_thinking_alone_gets_provider_retry_then
     ('retry_error', [300], 'failed'), ('slow', [], 'answered'), ('ping', [], 'answered'),
     ('refused_403', [300], 'answered'), ('slow_then_403', [300], 'answered'),
     ('slow_then_dead', [300, 300], 'answered'), ('dead_then_slow', [300, 300, 600], 'answered'),
+    ('cooling_peer', [300], 'answered'), ('fast_backup', [300], 'answered'),
 ])
 async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, continuation_policy, monkeypatch,
                                          shape, stops, ending):
@@ -6093,7 +6094,8 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         'refused_403': [other, source], 'slow_then_403': [source, other],
         'slow_then_dead': [source, other], 'dead_then_slow': [other, source],
     }
-    service = _vibey_service(tmp_path, routes.get(shape, [source]))
+    sources = [source, other] if shape in ('cooling_peer', 'fast_backup') else routes.get(shape, [source])
+    service = _vibey_service(tmp_path, sources)
     gateway = ModelHubTurnGateway(service)
     monkeypatch.setattr('vibe.model_hub_runtime.state.system_secrets.live_sealing_enabled', lambda: False)
     continuation_policy(max_elapsed_s=0.2, initial_delay_s=0)
@@ -6111,7 +6113,7 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
 
     monkeypatch.setattr(loop, 'time', lambda: real_time() + network_time())
     monkeypatch.setattr(transport, 'time', SimpleNamespace(monotonic=network_time))
-    monkeypatch.setattr(_common, 'time', SimpleNamespace(monotonic=network_time, time_ns=time.time_ns))
+    monkeypatch.setattr(_common, 'time', SimpleNamespace(monotonic=lambda: clock.elapsed, time_ns=time.time_ns))
     calls, cancelled = [], []
     reading = asyncio.Event()
     read = transport._read_content_chunk
@@ -6150,7 +6152,14 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
             if shape == 'slow':
                 clock.advance(290)
             elif (index == 1 and shape != 'ping') or shape in ('always_silent', 'always_400') or shape in routes:
-                clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
+                if shape == 'cooling_peer':
+                    # A concurrent Turn put the sibling in backoff half a second
+                    # earlier. Its timer must not drive this request's wait.
+                    clock.advance(299.5)
+                    service.recovery.failed(service.store.load().sources[1], 'network', model_id='shared-model', generation=1)
+                    clock.advance(0.5)
+                else:
+                    clock.advance(100 if shape == 'headers_only' and index == 1 else 300)
                 await asyncio.sleep(0.02)  # dispatch due timers and the peer close
                 if shape == 'always_400' or (shape in routes and prefix == thinker):
                     clock.advance(100)
@@ -6171,6 +6180,8 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
             await run
     finally:
         await gateway.close()
+    if shape == 'cooling_peer':
+        assert clock.delays == [1] and calls == [thinker, thinker]
     if shape in routes:
         assert calls.count(thinker) == 2 and calls[-1] == thinker
         assert len(calls) == (4 if shape == 'dead_then_slow' else 3)
@@ -6178,13 +6189,38 @@ async def test_vibey_first_byte_recovery(engine, session, tmp_path, published, c
         assert len(calls) == 1 + int(bool(stops)) + int(shape == 'admitted')
     assert cancelled == stops
     assert (harness.controller.im_client.sent == ['answer']) == (ending == 'answered')
-    sql = (Path(__file__).resolve().parents[1] / 'docs/plans/model-hub-first-byte.sql').read_text()
-    rows = run_read_only_query(sql, db_path=Path(engine.url.database), page_request=None,
-                               user_context=instance_owner_context()).rows
+
+    def report(name):
+        sql = (Path(__file__).resolve().parents[1] / 'docs/plans' / name).read_text()
+        return run_read_only_query(sql, db_path=Path(engine.url.database), page_request=None,
+                                   user_context=instance_owner_context()).rows
+
+    # Source totals alone cannot distinguish a successful backup from a
+    # successful patient attempt, or expose an earlier failed patient attempt.
+    posts = report('model-hub-first-byte.sql')
+    assert len(posts) == int(bool(stops))
+    if stops:
+        post, = posts
+        assert post['total_s'] == clock.elapsed  # includes recovery sleeps, not just the last hop
+        assert post['patient_answered'] == int(ending == 'answered' and shape != 'fast_backup')
+        chain = json.loads(post['chain'])
+        assert [hop['source'] for hop in chain] == [source.id if c == thinker else other.id for c in calls]
+        assert [hop['cut_s'] for hop in chain if hop['cut_s'] is not None] == stops
+        assert [hop['limit_s'] for hop in chain] == [600 if h['policy'] == 'patient' else 300 for h in chain]
+        assert chain[-1]['ending'] == ending
+        assert chain[-1]['policy'] == ('short' if shape == 'fast_backup' else 'patient')
+        if shape == 'dead_then_slow':
+            assert [(h['policy'], h['ending']) for h in chain] == [
+                ('short', 'short_cut'), ('short', 'short_cut'), ('patient', 'cut_again'), ('patient', 'answered'),
+            ]
+            assert chain[-1]['first_byte_s'] == chain[-1]['first_output_s'] == 400
+    rows = report('model-hub-first-byte-counts.sql')
     metrics = {row['source']: row for row in rows}
     if shape in ('dead_then_slow', 'slow_then_dead'):
         assert metrics[other.id]['cuts'] == 1
         assert metrics[other.id]['cut_again'] == int(shape == 'dead_then_slow')
+    elif shape == 'fast_backup':
+        assert metrics[other.id]['cuts'] == 0
     else:
         assert len(rows) == 1
     row = metrics[source.id]
