@@ -1,4 +1,6 @@
 export type {
+  AskActionError,
+  AskActionKind,
   AskCounts,
   AskGroup,
   AskTail,

@@ -1,5 +1,5 @@
 // Container and responsive surfaces for the 找你 list (ui/design: board/asks-list/*).
-// Inert (renders nothing) when `session-whiteboard` is off.
+// Inert (renders nothing, makes zero requests) when `enabled` is false (the default).
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
 import clsx from 'clsx';
@@ -17,7 +17,7 @@ import { AsksList, type AsksListBot } from './AsksList';
 export interface AsksListContainerProps {
   /** Scope to one Bot's open asks; omit for all Bots. */
   botHandle?: string | null;
-  /** When false, stays inert and renders nothing. */
+  /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
   /** Override mobile layout detection (used by design frames and tests). */
   phone?: boolean;
@@ -59,7 +59,7 @@ function useResolvedBot(botHandle: string | null | undefined): {
 
 export function AsksListContainer({
   botHandle = null,
-  enabled = true,
+  enabled = false,
   phone: phoneOverride,
   asksState,
   onAfterOpen,
@@ -89,9 +89,9 @@ export function AsksListContainer({
       bot={bot}
       botNameFor={botNameFor}
       lastDismissed={asks.lastDismissed}
+      actionError={asks.actionError}
       phone={phone}
       exitingIds={asks.exitingIds}
-      answeringIds={asks.answeringIds}
       onOpen={handleOpen}
       onAnswer={(id, choice) => {
         void asks.answer(id, choice);
@@ -113,6 +113,7 @@ export interface AsksListPopoverProps {
   /** Trigger element rendered via `asChild` on both desktop Popover and phone bottom sheet. */
   trigger: React.ReactNode;
   botHandle?: string | null;
+  /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
   asksState?: UseAsksResult;
   align?: 'start' | 'center' | 'end';
@@ -124,14 +125,14 @@ export interface AsksListPopoverProps {
  * Responsive 找你 list surface:
  * - Desktop (`md+`): shipped `Popover` anchored under what opened it.
  * - Phone (`< md`): shipped bottom sheet over the scrim with drag-to-dismiss and safe-area clearance.
- * Clears the undo footer when closed. Renders nothing when `session-whiteboard` is off.
+ * Clears the undo footer when closed. Renders nothing when `enabled` is false.
  */
 export function AsksListPopover({
   open,
   onOpenChange,
   trigger,
   botHandle = null,
-  enabled = true,
+  enabled = false,
   asksState,
   align = 'end',
   sideOffset = 6,
@@ -181,6 +182,7 @@ export function AsksListPopover({
         <PopoverContent
           align={align}
           sideOffset={sideOffset}
+          aria-label={accessibleTitle}
           className={clsx(
             'flex max-h-[min(680px,calc(100dvh-96px))] w-xl max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl p-0 text-foreground',
             className,
@@ -206,7 +208,7 @@ export function AsksListPopover({
           tabIndex={-1}
           aria-describedby={undefined}
           className={clsx(
-            'motion-sheet fixed inset-x-0 bottom-0 z-50 flex max-h-[86dvh] flex-col overflow-hidden rounded-t-3xl border-t border-edge bg-popover pb-[env(safe-area-inset-bottom)] text-foreground shadow-elevation-3-up outline-none',
+            'motion-sheet fixed inset-x-0 bottom-0 z-50 flex max-h-5/6 flex-col overflow-hidden rounded-t-3xl border-t border-edge bg-popover pb-[env(safe-area-inset-bottom)] text-foreground shadow-elevation-3-up outline-none',
             className,
           )}
         >
@@ -225,6 +227,7 @@ export function AsksListPopover({
 export interface AsksListMountProps {
   /** Scope to one Bot's asks; omit for all Bots. */
   botHandle?: string | null;
+  /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
   /** Presentation shell for standalone/page-level mounting and design frames. */
   surface?: 'popover' | 'sheet' | 'inline';
@@ -233,11 +236,11 @@ export interface AsksListMountProps {
 
 /**
  * Page-level mount for the 找你 list (one Bot via `botHandle`, or all Bots).
- * Renders nothing when `session-whiteboard` is off.
+ * Renders nothing when `enabled` is false.
  */
 export function AsksListMount({
   botHandle = null,
-  enabled = true,
+  enabled = false,
   surface = 'popover',
   className,
 }: AsksListMountProps) {

@@ -35,6 +35,15 @@ export interface EnvelopeRow {
   buttons: string[];
   /** Label already tapped, display only. */
   chosen: string | null;
+  /** Server-computed revision for bound answers (E2 contract; optional in fixtures). */
+  revision?: string | null;
+}
+
+export type AskActionKind = 'answer' | 'dismiss' | 'undo';
+
+export interface AskActionError {
+  messageId: string;
+  action: AskActionKind;
 }
 
 export interface EnvelopesResponse {

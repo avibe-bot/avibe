@@ -10271,6 +10271,7 @@
     "asks.clear": "清掉",
     "asks.cleared": "清掉了「{{subject}}」",
     "asks.undo": "撤销",
+    "asks.failed": "没发出去，再点一次",
     "clear": "没有事找你",
     "when": {
       "blocked": "停着等",

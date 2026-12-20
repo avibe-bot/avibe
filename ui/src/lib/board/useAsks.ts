@@ -11,7 +11,7 @@ import {
   groupAsks,
   tierOfAsk,
 } from './groupAsks';
-import type { AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
+import type { AskActionError, AskCounts, AskGroup, AskTier, EnvelopeRow } from './types';
 
 /** Default in-place hold after a quick-reply tap before the row moves to `你回过`. */
 export const DEFAULT_REPLY_HOLD_MS = 1000;
@@ -19,14 +19,14 @@ export const DEFAULT_REPLY_HOLD_MS = 1000;
 export interface UseAsksOptions {
   /** Scope rows to one Bot's lane; omit for all Bots. */
   botHandle?: string | null;
-  /** When false, the hook is completely inert (no network reads, no event subscription). */
+  /** Defaults to false (inert: zero network reads, zero SSE subscriptions) until caller passes the experimental switch. */
   enabled?: boolean;
   /** How long a tapped row stays in place showing 「你 刚刚 回过：…」 before moving to 你回过. */
   replyHoldMs?: number;
 }
 
 export interface UseAsksResult {
-  /** True only once the endpoint reports enabled (and the caller did not disable the hook). */
+  /** True only when caller enabled the hook and the endpoint reported enabled. */
   enabled: boolean;
   loading: boolean;
   truncated: boolean;
@@ -38,15 +38,15 @@ export interface UseAsksResult {
   counts: AskCounts;
   /** Most recently dismissed row (shown in the pinned undo footer), or null. */
   lastDismissed: EnvelopeRow | null;
+  /** Latest failed action (`answer`, `dismiss`, or `undo`) for inline feedback, or null. */
+  actionError: AskActionError | null;
   /** Message ids currently playing their collapse exit animation. */
   exitingIds: ReadonlySet<string>;
-  /** Message ids with an in-flight quick-reply send. */
-  answeringIds: ReadonlySet<string>;
   /** Optimistically clear a row and POST .../dismiss; rolls back on error. */
   dismiss: (messageId: string, opts?: { recordUndo?: boolean }) => Promise<boolean>;
   /** Reverse the latest clear via POST .../reopen; 409 author_closed keeps it gone silently. */
   undo: () => Promise<boolean>;
-  /** Dismiss the undo footer (for example when the popover or sheet closes). */
+  /** Dismiss the undo footer and any inline action error (e.g. when the popover or sheet closes). */
   clearUndo: () => void;
   /** Send the message's quick-reply label via `quick_reply_for`; holds in place ~1 s then moves to 你回过. */
   answer: (messageId: string, choice: string) => Promise<boolean>;
@@ -92,8 +92,8 @@ function parseAlreadyAnswered(value: unknown): { choice: string | null } | null 
 }
 
 export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
-  const { botHandle = null, enabled: callerEnabled = true, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
-  const api = useApi();
+  const { botHandle = null, enabled: callerEnabled = false, replyHoldMs = DEFAULT_REPLY_HOLD_MS } = options;
+  const { connectWorkbenchEvents, sendSessionMessage } = useApi();
 
   // `null` = not yet checked, `true` = server reported enabled, `false` = off (404/403/enabled:false).
   const [serverEnabled, setServerEnabled] = useState<boolean | null>(null);
@@ -101,8 +101,8 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const [truncated, setTruncated] = useState(false);
   const [allRows, setAllRows] = useState<EnvelopeRow[]>([]);
   const [lastDismissed, setLastDismissed] = useState<EnvelopeRow | null>(null);
+  const [actionError, setActionError] = useState<AskActionError | null>(null);
   const [exitingIds, setExitingIds] = useState<Set<string>>(() => new Set());
-  const [answeringIds, setAnsweringIds] = useState<Set<string>>(() => new Set());
   const [heldTiers, setHeldTiers] = useState<Map<string, AskTier>>(() => new Map());
 
   const mountedRef = useRef(true);
@@ -118,6 +118,8 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const opSeqRef = useRef(0);
   const pendingDismissalsRef = useRef<Set<string>>(new Set());
   const completedDismissalsRef = useRef<Map<string, number>>(new Map());
+  const pendingReopensRef = useRef<Map<string, EnvelopeRow>>(new Map());
+  const completedReopensRef = useRef<Map<string, { row: EnvelopeRow; seq: number }>>(new Map());
   const inFlightDismissRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const undoneDismissalsRef = useRef<Set<string>>(new Set());
   const pendingAnswersRef = useRef<Map<string, { answered_at: string; chosen: string; inFlight: boolean }>>(new Map());
@@ -165,18 +167,25 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   }, []);
 
   const applyFetchedRows = useCallback((rows: EnvelopeRow[], readSeq: number) => {
-    // Prune tombstones for dismissals committed before this read started: the server's answer is now authoritative.
+    // Prune tombstones for mutations committed before this read started: the server's answer is now authoritative.
     for (const [id, dismissedAtSeq] of completedDismissalsRef.current) {
       if (dismissedAtSeq < readSeq) {
         completedDismissalsRef.current.delete(id);
       }
     }
+    for (const [id, entry] of completedReopensRef.current) {
+      if (entry.seq < readSeq) {
+        completedReopensRef.current.delete(id);
+      }
+    }
 
     const next: EnvelopeRow[] = [];
+    const seen = new Set<string>();
     for (const row of rows) {
       if (pendingDismissalsRef.current.has(row.message_id)) continue;
       const dismissedAtSeq = completedDismissalsRef.current.get(row.message_id);
       if (dismissedAtSeq !== undefined && dismissedAtSeq > readSeq) continue;
+      seen.add(row.message_id);
       const pendingAnswer = pendingAnswersRef.current.get(row.message_id);
       if (pendingAnswer) {
         if (row.answered_at) {
@@ -194,6 +203,21 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         next.push(row);
       }
     }
+
+    // Protect rows optimistically restored by Undo while reopen is in flight or against pre-reopen reads.
+    for (const [id, restored] of pendingReopensRef.current) {
+      if (!seen.has(id) && !pendingDismissalsRef.current.has(id)) {
+        seen.add(id);
+        next.push(restored);
+      }
+    }
+    for (const [id, entry] of completedReopensRef.current) {
+      if (entry.seq > readSeq && !seen.has(id) && !pendingDismissalsRef.current.has(id)) {
+        seen.add(id);
+        next.push(entry.row);
+      }
+    }
+
     allRowsRef.current = next;
     setAllRows(next);
   }, []);
@@ -259,14 +283,14 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   }, [callerEnabled, runFetch]);
 
   // Reuse WorkbenchInboxProvider's SSE signals to stay fresh with zero polling loop.
-  // Retry discovery while `serverEnabledRef.current === null` (after an initial transient error),
-  // but continue suppressing reads once the server explicitly reports the switch is off (`false`).
+  // Subscribe ONLY while caller enabled the hook AND the server has not explicitly reported off (`false`).
+  const sseActive = callerEnabled && serverEnabled !== false;
   useEffect(() => {
-    if (!callerEnabled) return;
+    if (!sseActive) return;
     const refreshIfNotDisabled = () => {
       if (serverEnabledRef.current !== false) void runFetch();
     };
-    return api.connectWorkbenchEvents({
+    return connectWorkbenchEvents({
       onConnected: refreshIfNotDisabled,
       onInboxSessionUpdated: refreshIfNotDisabled,
       onTurnEnd: refreshIfNotDisabled,
@@ -276,16 +300,19 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         // Authorization changes void cached rows and may change whether the reader sees the feature.
         fetchGenerationRef.current += 1;
         completedDismissalsRef.current.clear();
+        pendingReopensRef.current.clear();
+        completedReopensRef.current.clear();
         allRowsRef.current = [];
         setAllRows([]);
         lastDismissedRef.current = null;
         setLastDismissed(null);
+        setActionError(null);
         serverEnabledRef.current = null;
         setServerEnabled(null);
         void runFetch();
       },
     });
-  }, [api, callerEnabled, runFetch]);
+  }, [connectWorkbenchEvents, runFetch, sseActive]);
 
   const dismiss = useCallback(
     async (messageId: string, opts?: { recordUndo?: boolean }): Promise<boolean> => {
@@ -294,7 +321,10 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       if (!target || pendingDismissalsRef.current.has(messageId)) return false;
 
       clearHoldTimer(messageId);
+      setActionError(null);
       undoneDismissalsRef.current.delete(messageId);
+      pendingReopensRef.current.delete(messageId);
+      completedReopensRef.current.delete(messageId);
       pendingDismissalsRef.current.add(messageId);
 
       if (recordUndo) {
@@ -351,6 +381,9 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
               lastDismissedRef.current = null;
               setLastDismissed(null);
             }
+            if (recordUndo) {
+              setActionError({ messageId, action: 'dismiss' });
+            }
           }
           return false;
         } finally {
@@ -373,18 +406,15 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     if (!target) return false;
     const messageId = target.message_id;
 
+    const undoSeq = ++opSeqRef.current;
+    setActionError(null);
     lastDismissedRef.current = null;
     setLastDismissed(null);
     undoneDismissalsRef.current.add(messageId);
     pendingDismissalsRef.current.delete(messageId);
     completedDismissalsRef.current.delete(messageId);
+    pendingReopensRef.current.set(messageId, target);
     clearExitTimer(messageId);
-
-    // Fence any pre-reopen read in flight so it cannot drop the restored row when it settles.
-    if (fetchInFlightRef.current) {
-      fetchGenerationRef.current += 1;
-      fetchPendingRef.current = true;
-    }
 
     setAllRows((prev) => {
       const restored = upsertRow(prev, target);
@@ -397,16 +427,23 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     if (inFlight) {
       const dismissSucceeded = await inFlight;
       if (!dismissSucceeded) {
+        pendingReopensRef.current.delete(messageId);
         // The dismiss never took effect on the server, so the optimistic restore is already true.
         return true;
       }
     }
 
+    const supersededByDismiss = () =>
+      pendingDismissalsRef.current.has(messageId)
+      || (completedDismissalsRef.current.get(messageId) ?? -1) > undoSeq;
+
     try {
       const result = await envelopesApi.reopen(messageId);
-      if (!mountedRef.current) return false;
+      pendingReopensRef.current.delete(messageId);
+      if (!mountedRef.current || supersededByDismiss()) return false;
       if (!result.ok) {
         // 409 author_closed: the author has since closed it — keep it gone and say nothing more.
+        completedReopensRef.current.delete(messageId);
         completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
         setAllRows((prev) => {
           const filtered = prev.filter((row) => row.message_id !== messageId);
@@ -415,11 +452,19 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         });
         return false;
       }
+      completedReopensRef.current.set(messageId, { row: target, seq: ++opSeqRef.current });
+      setAllRows((prev) => {
+        const restored = upsertRow(prev, target);
+        allRowsRef.current = restored;
+        return restored;
+      });
       return true;
     } catch (error) {
+      pendingReopensRef.current.delete(messageId);
       console.debug('[board] reopen envelope failed', error);
-      if (mountedRef.current) {
+      if (mountedRef.current && !supersededByDismiss()) {
         // Roll back the optimistic restore and keep the undo line available if nothing replaced it.
+        completedReopensRef.current.delete(messageId);
         completedDismissalsRef.current.set(messageId, ++opSeqRef.current);
         setAllRows((prev) => {
           const filtered = prev.filter((row) => row.message_id !== messageId);
@@ -430,6 +475,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
           lastDismissedRef.current = target;
           setLastDismissed(target);
         }
+        setActionError({ messageId, action: 'undo' });
       }
       return false;
     }
@@ -438,6 +484,7 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
   const clearUndo = useCallback(() => {
     lastDismissedRef.current = null;
     setLastDismissed(null);
+    setActionError(null);
   }, []);
 
   const answer = useCallback(
@@ -447,15 +494,11 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
         return false;
       }
 
+      setActionError(null);
       const originalTier = tierOfAsk(target);
       const answeredAt = new Date().toISOString();
       pendingAnswersRef.current.set(messageId, { answered_at: answeredAt, chosen: choice, inFlight: true });
 
-      setAnsweringIds((prev) => {
-        const next = new Set(prev);
-        next.add(messageId);
-        return next;
-      });
       setAllRows((prev) => {
         const updated = prev.map((row) =>
           row.message_id === messageId
@@ -505,9 +548,9 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
       };
 
       try {
-        const response = await api.sendSessionMessage(target.session_id, {
+        const response = await sendSessionMessage(target.session_id, {
           text: choice,
-          metadata: { quick_reply_for: target.message_id },
+          metadata: { quick_reply_for: target.message_id, input_surface: 'board' },
         });
         const already = parseAlreadyAnswered(response);
         if (already) {
@@ -541,20 +584,12 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
             allRowsRef.current = rolledBack;
             return rolledBack;
           });
+          setActionError({ messageId, action: 'answer' });
         }
         return false;
-      } finally {
-        if (mountedRef.current) {
-          setAnsweringIds((prev) => {
-            if (!prev.has(messageId)) return prev;
-            const next = new Set(prev);
-            next.delete(messageId);
-            return next;
-          });
-        }
       }
     },
-    [api, clearHoldTimer, replyHoldMs, runFetch],
+    [clearHoldTimer, replyHoldMs, runFetch, sendSessionMessage],
   );
 
   const openRow = useCallback(
@@ -603,8 +638,8 @@ export function useAsks(options: UseAsksOptions = {}): UseAsksResult {
     groups,
     counts,
     lastDismissed: scopedLastDismissed,
+    actionError: isEnabled ? actionError : null,
     exitingIds: isEnabled ? exitingIds : EMPTY_SET,
-    answeringIds: isEnabled ? answeringIds : EMPTY_SET,
     dismiss,
     undo,
     clearUndo,

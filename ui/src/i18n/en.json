@@ -10271,6 +10271,7 @@
     "asks.clear": "Clear",
     "asks.cleared": "Cleared “{{subject}}”",
     "asks.undo": "Undo",
+    "asks.failed": "Not sent. Tap again.",
     "clear": "Nothing for you",
     "when": {
       "blocked": "Stopped",

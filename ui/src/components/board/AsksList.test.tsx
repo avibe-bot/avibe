@@ -63,6 +63,7 @@ describe('AsksList view', () => {
     await i18n.changeLanguage('zh');
     mockApiFetch.mockReset();
     mockSendSessionMessage.mockReset();
+    mockConnectWorkbenchEvents.mockClear();
   });
 
   afterEach(async () => {
@@ -70,7 +71,7 @@ describe('AsksList view', () => {
     await i18n.changeLanguage('zh');
   });
 
-  it('renders all five groups in zh without ever using 等你, plus buttons and answered fact', () => {
+  it('renders all five groups as labelled lists in zh without 等你, links buttons/clear to subjects, and keeps a mounted live region', () => {
     const rows = [
       row({ message_id: 'b1', when: 'blocked', subject: '阻塞项' }),
       row({ message_id: 't1', when: 'today', bot_handle: 'pm', subject: '今天项' }),
@@ -104,15 +105,19 @@ describe('AsksList view', () => {
     );
 
     expect(screen.getByText('产品伙伴 找你')).toBeTruthy();
-    expect(screen.getByText('停着等')).toBeTruthy();
-    expect(screen.getByText('今天')).toBeTruthy();
-    expect(screen.getByText('不急')).toBeTruthy();
-    expect(screen.getByText('看一眼')).toBeTruthy();
-    expect(screen.getByText('你回过')).toBeTruthy();
+    expect(screen.getByRole('list', { name: '停着等' })).toBeTruthy();
+    expect(screen.getByRole('list', { name: '今天' })).toBeTruthy();
+    expect(screen.getByRole('list', { name: '不急' })).toBeTruthy();
+    expect(screen.getByRole('list', { name: '看一眼' })).toBeTruthy();
+    expect(screen.getByRole('list', { name: '你回过' })).toBeTruthy();
     expect(container.textContent).not.toContain('等你');
 
-    // Quick-reply buttons show on unanswered row and stay hidden on answered row.
-    fireEvent.click(screen.getByRole('button', { name: '做' }));
+    // Quick-reply button and clear button are described by their row subject.
+    const doBtn = screen.getByRole('button', { name: '做' });
+    expect(doBtn.getAttribute('aria-describedby')).toBeTruthy();
+    expect(document.getElementById(doBtn.getAttribute('aria-describedby')!)?.textContent).toBe('不急项');
+
+    fireEvent.click(doBtn);
     expect(onAnswer).toHaveBeenCalledWith('w1', '做');
     expect(screen.queryByRole('button', { name: '我已删' })).toBeNull();
     expect(screen.getByText('你 刚刚 回过：我已删')).toBeTruthy();
@@ -121,22 +126,34 @@ describe('AsksList view', () => {
     fireEvent.click(screen.getByText('阻塞项'));
     expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ message_id: 'b1' }));
 
-    // Clicking clear calls onDismiss.
+    // Clicking clear calls onDismiss and is described by the row subject.
     const clearButtons = screen.getAllByRole('button', { name: '清掉' });
+    expect(document.getElementById(clearButtons[0]!.getAttribute('aria-describedby')!)?.textContent).toBe('阻塞项');
     fireEvent.click(clearButtons[0]!);
     expect(onDismiss).toHaveBeenCalledWith('b1');
 
-    // Undo footer renders and fires onUndo.
-    expect(screen.getByText('清掉了「刚清掉的那条」')).toBeTruthy();
+    // Always-mounted status live region carries the cleared announcement; undo button works.
+    expect(screen.getByRole('status').textContent).toBe('清掉了「刚清掉的那条」');
     fireEvent.click(screen.getByRole('button', { name: '撤销' }));
     expect(onUndo).toHaveBeenCalledTimes(1);
   });
 
-  it('renders empty state and English working copy cleanly', async () => {
+  it('renders empty state with an empty pre-mounted status live region and English copy cleanly', async () => {
     await i18n.changeLanguage('en');
     render(<AsksList groups={[]} now={NOW} />);
     expect(screen.getByText('For you')).toBeTruthy();
     expect(screen.getByText('Nothing for you')).toBeTruthy();
+    expect(screen.getByRole('status').textContent).toBe('');
+  });
+
+  it('marks exiting rows inert instead of focusable', () => {
+    const r1 = row({ message_id: 'm1', subject: '正在离开' });
+    const { container } = render(
+      <AsksList groups={groupAsks([r1], NOW)} exitingIds={new Set(['m1'])} now={NOW} />,
+    );
+    const exitingWrapper = container.querySelector('[inert]');
+    expect(exitingWrapper).not.toBeNull();
+    expect(exitingWrapper?.contains(screen.getByText('正在离开'))).toBe(true);
   });
 });
 
@@ -145,51 +162,91 @@ describe('AsksListContainer and AsksListPopover', () => {
     await i18n.changeLanguage('zh');
     mockApiFetch.mockReset();
     mockSendSessionMessage.mockReset();
+    mockConnectWorkbenchEvents.mockClear();
   });
 
   afterEach(() => {
     cleanup();
   });
 
-  it('renders nothing at all when session-whiteboard is off (404)', async () => {
+  it('makes zero requests and renders nothing by default when enabled is omitted', () => {
+    const { container } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <AsksListContainer botHandle="pm" />
+        <AsksListPopover open onOpenChange={() => {}} trigger={<button type="button">触发器</button>} />
+      </MemoryRouter>,
+    );
+    expect(container.innerHTML).toBe('');
+    expect(mockApiFetch).not.toHaveBeenCalled();
+    expect(mockConnectWorkbenchEvents).not.toHaveBeenCalled();
+  });
+
+  it('renders nothing at all when enabled is true but server returns 404', async () => {
     mockApiFetch.mockResolvedValueOnce(jsonResponse({ error: 'not_found' }, 404));
     const { container } = render(
       <MemoryRouter initialEntries={['/inbox']}>
-        <AsksListPopover open onOpenChange={() => {}} trigger={<button type="button">触发器</button>} />
+        <AsksListPopover open onOpenChange={() => {}} enabled trigger={<button type="button">触发器</button>} />
       </MemoryRouter>,
     );
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
     expect(container.innerHTML).toBe('');
   });
 
-  it('navigates to /chat/<sid>?msg=<mid> on row click and supports optimistic dismiss + undo', async () => {
-    const r1 = row({ message_id: 'm_nav', session_id: 'ses_signing', subject: '签名的密码改为保护档' });
+  it('moves focus to the next row after clear, to the restored row after undo, and navigates on click', async () => {
+    const r1 = row({ message_id: 'm1', session_id: 'ses_1', subject: '第一条', created_at: new Date(NOW - 60_000).toISOString() });
+    const r2 = row({ message_id: 'm2', session_id: 'ses_2', subject: '第二条', created_at: new Date(NOW - 120_000).toISOString() });
     mockApiFetch
-      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }))
       .mockResolvedValueOnce(jsonResponse({ ok: true }))
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
 
     render(
       <MemoryRouter initialEntries={['/inbox']}>
         <Routes>
-          <Route path="/inbox" element={<AsksListContainer botHandle="pm" />} />
+          <Route path="/inbox" element={<AsksListContainer botHandle="pm" enabled />} />
           <Route path="/chat/:sessionId" element={<RouteProbe />} />
         </Routes>
       </MemoryRouter>,
     );
 
-    await waitFor(() => expect(screen.getByText('签名的密码改为保护档')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('第一条')).toBeTruthy());
 
-    // Dismiss -> shows empty state + undo footer -> undo brings it back.
-    fireEvent.click(screen.getByRole('button', { name: '清掉' }));
-    expect(screen.getByText('没有事找你')).toBeTruthy();
-    expect(screen.getByText('清掉了「签名的密码改为保护档」')).toBeTruthy();
+    // Dismiss first row -> focus moves to second row's main button.
+    const clearButtons = screen.getAllByRole('button', { name: '清掉' });
+    fireEvent.click(clearButtons[0]!);
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute('data-ask-main')).toBe('m2');
+    });
 
+    // Undo -> focus moves to restored first row's main button.
     fireEvent.click(screen.getByRole('button', { name: '撤销' }));
-    await waitFor(() => expect(screen.getByText('签名的密码改为保护档')).toBeTruthy());
+    await waitFor(() => {
+      expect(document.activeElement?.getAttribute('data-ask-main')).toBe('m1');
+    });
 
-    // Clicking the row navigates to the chat message deep link.
-    fireEvent.click(screen.getByText('签名的密码改为保护档'));
-    await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_signing?msg=m_nav'));
+    // Clicking the row navigates to /chat/<sid>?msg=<mid>.
+    fireEvent.click(screen.getByText('第一条'));
+    await waitFor(() => expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_1?msg=m1'));
+  });
+
+  it('shows inline error line and returns focus to the tapped button when quick-reply send fails', async () => {
+    const r1 = row({ message_id: 'm1', session_id: 'ses_1', subject: '发不出去的那条', buttons: ['做', '不做'] });
+    mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }));
+    mockSendSessionMessage.mockRejectedValueOnce(new Error('network down'));
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <AsksListContainer botHandle="pm" enabled />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(screen.getByRole('button', { name: '做' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: '做' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('没发出去，再点一次');
+    });
+    const restoredBtn = screen.getByRole('button', { name: '做' });
+    expect(document.activeElement).toBe(restoredBtn);
   });
 });

@@ -91,6 +91,40 @@ const enRows: EnvelopeRow[] = [
   }),
 ];
 
+const zhManyButtonsRows: EnvelopeRow[] = [
+  row('pm_four', 'pm', '这次灰度发布先放哪几个平台', 45, {
+    when: 'blocked',
+    session_title: '发布负责人',
+    buttons: ['macOS', 'Windows', 'iOS TestFlight', '全平台一起发'],
+  }),
+  row('pm_long', 'pm', '密钥轮换窗口要不要顺延到周一上午', 90, {
+    when: 'today',
+    session_title: '密钥轮换',
+    buttons: ['按原计划今晚 22:00 切，不等周一', '顺延到周一'],
+  }),
+  row('pm_short', 'pm', '商店页的截图用哪一组', 180, {
+    session_title: '商店上架',
+    buttons: ['浅色', '深色'],
+  }),
+];
+
+const enManyButtonsRows: EnvelopeRow[] = [
+  row('pm_four', 'pm', 'Which platforms go into the first staged rollout', 45, {
+    when: 'blocked',
+    session_title: 'Release lead',
+    buttons: ['macOS', 'Windows', 'iOS TestFlight', 'All platforms'],
+  }),
+  row('pm_long', 'pm', 'Move the key rotation window to Monday morning?', 90, {
+    when: 'today',
+    session_title: 'Key rotation',
+    buttons: ['Keep tonight at 22:00 and do not wait for Monday', 'Move to Monday'],
+  }),
+  row('pm_short', 'pm', 'Which screenshots for the store page', 180, {
+    session_title: 'Store listing',
+    buttons: ['Light', 'Dark'],
+  }),
+];
+
 function makeFixtures(rows: EnvelopeRow[], bots = boardBots): WorkbenchFixtures {
   const api: Record<string, unknown> = {
     ...agentsApi,
@@ -139,7 +173,7 @@ const designFrames: FrameSpec[] = frames([
     title: '找你清单 · 桌面 · 一位伙伴的五段分组、按钮与已回行',
     fixtures: makeFixtures(zhRows),
     render: desktopOver(
-      <AsksListMount botHandle="pm" surface="popover" className="absolute right-46 top-28 z-40" />,
+      <AsksListMount botHandle="pm" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
     ),
   },
   {
@@ -147,7 +181,7 @@ const designFrames: FrameSpec[] = frames([
     name: 'phone',
     title: '找你清单 · 手机 · 底部弹层，分组名在行上方',
     fixtures: makeFixtures(zhRows),
-    render: phoneOver(<AsksListMount botHandle="pm" surface="sheet" />),
+    render: phoneOver(<AsksListMount botHandle="pm" enabled surface="sheet" />),
   },
   {
     ...D,
@@ -160,7 +194,7 @@ const designFrames: FrameSpec[] = frames([
     ],
     wait: 1100,
     render: desktopOver(
-      <AsksListMount botHandle="cso" surface="popover" className="absolute right-46 top-28 z-40" />,
+      <AsksListMount botHandle="cso" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
     ),
   },
   {
@@ -174,7 +208,7 @@ const designFrames: FrameSpec[] = frames([
       '[data-ask-id="cso_wrapup"] button[aria-label="{t:live.asks.clear}"]',
     ],
     wait: 1100,
-    render: phoneOver(<AsksListMount botHandle="cso" surface="sheet" />),
+    render: phoneOver(<AsksListMount botHandle="cso" enabled surface="sheet" />),
   },
   {
     ...D,
@@ -182,7 +216,16 @@ const designFrames: FrameSpec[] = frames([
     title: '找你清单 · 桌面 · 没有事找你',
     fixtures: makeFixtures([]),
     render: desktopOver(
-      <AsksListMount botHandle="pm" surface="popover" className="absolute right-46 top-28 z-40" />,
+      <AsksListMount botHandle="pm" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
+    ),
+  },
+  {
+    ...D,
+    name: 'desktop-many-buttons',
+    title: '找你清单 · 桌面 · 超过两个按钮或长标签时自动落到标题下方',
+    fixtures: makeFixtures(zhManyButtonsRows),
+    render: desktopOver(
+      <AsksListMount botHandle="pm" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
     ),
   },
   {
@@ -191,7 +234,16 @@ const designFrames: FrameSpec[] = frames([
     title: '找你清单 · 桌面 · 英文版式',
     fixtures: makeFixtures(enRows, boardBotsEn),
     render: desktopOver(
-      <AsksListMount botHandle="pm" surface="popover" className="absolute right-46 top-28 z-40" />,
+      <AsksListMount botHandle="pm" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
+    ),
+  },
+  {
+    ...D,
+    name: 'desktop-many-buttons-en',
+    title: '找你清单 · 桌面 · 英文多按钮与长标签落行',
+    fixtures: makeFixtures(enManyButtonsRows, boardBotsEn),
+    render: desktopOver(
+      <AsksListMount botHandle="pm" enabled surface="popover" className="absolute right-46 top-28 z-40" />,
     ),
   },
   {
@@ -199,7 +251,7 @@ const designFrames: FrameSpec[] = frames([
     name: 'phone-en',
     title: '找你清单 · 手机 · 英文版式',
     fixtures: makeFixtures(enRows, boardBotsEn),
-    render: phoneOver(<AsksListMount botHandle="pm" surface="sheet" />),
+    render: phoneOver(<AsksListMount botHandle="pm" enabled surface="sheet" />),
   },
 ]);
 

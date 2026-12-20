@@ -70,6 +70,9 @@ export function normalizeEnvelopeRow(raw: unknown): EnvelopeRow | null {
     answered_at: optionalString(obj.answered_at),
     buttons: normalizeButtons(obj.buttons),
     chosen: optionalString(obj.chosen),
+    ...(typeof obj.revision === 'string' && obj.revision.length > 0
+      ? { revision: obj.revision }
+      : {}),
   };
 }
 

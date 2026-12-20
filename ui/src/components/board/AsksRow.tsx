@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import clsx from 'clsx';
 import { X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -16,12 +17,25 @@ export interface AsksRowProps {
   now?: number;
   /** True while this row is collapsing away after being cleared. */
   exiting?: boolean;
-  /** True while a quick-reply send for this row is in flight. */
-  answering?: boolean;
   onOpen?: (row: EnvelopeRow) => void;
   onAnswer?: (messageId: string, choice: string) => void;
   onDismiss?: (messageId: string) => void;
 }
+
+/**
+ * On desktop, keep up to 2 short buttons inline beside the subject; drop the button row
+ * below the subject whenever there are > 2 buttons or labels would crowd past half the row.
+ */
+function shouldStackButtons(phone: boolean, buttons: readonly string[]): boolean {
+  if (phone || buttons.length === 0) return phone;
+  if (buttons.length > 2) return true;
+  if (buttons.some((label) => label.length > 14)) return true;
+  return buttons.reduce((total, label) => total + label.length, 0) > 22;
+}
+
+const MetaSeparator = () => (
+  <span aria-hidden="true" className="inline-block size-0.75 shrink-0 rounded-full bg-muted/70" />
+);
 
 /**
  * One row of the 找你 list: subject, who raised it and when (relative), the message's
@@ -35,14 +49,15 @@ export function AsksRow({
   phone = false,
   now,
   exiting = false,
-  answering = false,
   onOpen,
   onAnswer,
   onDismiss,
 }: AsksRowProps) {
   const { t } = useTranslation();
+  const subjectId = useId();
   const isAnswered = Boolean(row.answered_at);
   const buttons = !isAnswered && row.buttons.length > 0 ? row.buttons.slice(0, MAX_ENVELOPE_BUTTONS) : [];
+  const stackButtons = shouldStackButtons(phone, buttons);
 
   const answeredAt = isAnswered ? formatRelativeTime(row.answered_at, t, now) : null;
   const repliedFact = answeredAt
@@ -54,8 +69,9 @@ export function AsksRow({
 
   const subject = (
     <span
+      id={subjectId}
       className={clsx(
-        'line-clamp-2 leading-snug underline-offset-[3px] group-hover/ask:underline',
+        'line-clamp-2 wrap-anywhere leading-snug underline-offset-[3px] group-hover/ask:underline',
         phone ? 'text-scope-heading' : 'text-scope-lead',
         isAnswered
           ? 'font-medium text-muted'
@@ -71,18 +87,28 @@ export function AsksRow({
   const meta = (
     <span
       className={clsx(
-        "flex flex-wrap items-center gap-x-1.5 text-muted [&>*+*]:before:mr-1.5 [&>*+*]:before:font-normal [&>*+*]:before:text-muted [&>*+*]:before:content-['·']",
+        'flex flex-wrap items-center gap-x-1.5 text-muted',
         phone ? 'text-scope-sentence' : 'text-scope-body',
       )}
     >
       {repliedFact ? (
         <>
           <span className="font-semibold text-foreground">{repliedFact}</span>
-          {who && <span>{who}</span>}
+          {who && (
+            <>
+              <MetaSeparator />
+              <span className="wrap-anywhere">{who}</span>
+            </>
+          )}
         </>
       ) : (
         <>
-          {who && <span>{who}</span>}
+          {who && (
+            <>
+              <span className="wrap-anywhere">{who}</span>
+              <MetaSeparator />
+            </>
+          )}
           <span>{createdAge}</span>
         </>
       )}
@@ -92,8 +118,9 @@ export function AsksRow({
   const mainButton = (
     <button
       type="button"
+      data-ask-main={row.message_id}
       onClick={() => onOpen?.(row)}
-      className="group/ask flex min-w-0 flex-1 flex-col gap-0.5 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="group/ask press press-surface flex min-w-0 flex-1 flex-col gap-0.5 rounded-md text-left active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
     >
       {subject}
       {meta}
@@ -101,17 +128,24 @@ export function AsksRow({
   );
 
   const quickButtons = buttons.length > 0 && (
-    <span className={clsx('flex shrink-0 flex-wrap gap-1.5', !phone && 'justify-end')}>
+    <span
+      className={clsx(
+        'flex min-w-0 flex-wrap gap-1.5',
+        !stackButtons && 'shrink-0 justify-end',
+      )}
+    >
       {buttons.map((label) => (
         <Button
           key={label}
           type="button"
           size="sm"
           variant="secondary"
-          disabled={answering}
+          aria-describedby={subjectId}
+          data-ask-choice={label}
+          className="max-w-full"
           onClick={() => onAnswer?.(row.message_id, label)}
         >
-          {label}
+          <span className="truncate">{label}</span>
         </Button>
       ))}
     </span>
@@ -121,20 +155,30 @@ export function AsksRow({
     <button
       type="button"
       aria-label={t('live.asks.clear')}
+      aria-describedby={subjectId}
       title={t('live.asks.clear')}
       onClick={() => onDismiss?.(row.message_id)}
       className={clsx(
-        'grid shrink-0 place-items-center rounded-full text-muted/70 transition-colors hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-        phone ? 'size-8.5 self-start' : 'size-7.5',
+        'press relative grid shrink-0 place-items-center rounded-full text-muted/70 hover:bg-wash hover:text-foreground active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+        phone
+          ? "size-8.5 self-start before:absolute before:-inset-1.25 before:content-['']"
+          : 'size-7.5',
       )}
     >
       <X className="size-4" />
     </button>
   );
 
-  const inner = phone ? (
-    <div className="flex flex-col gap-2 pb-3 pl-5 pr-2.5 pt-2.5" data-ask-tier={tier} data-ask-id={row.message_id}>
-      <div className="flex items-start gap-1">
+  const inner = stackButtons ? (
+    <div
+      className={clsx(
+        'flex flex-col gap-2',
+        phone ? 'pb-3 pl-5 pr-2.5 pt-2.5' : 'py-2.5 pr-2.5',
+      )}
+      data-ask-tier={tier}
+      data-ask-id={row.message_id}
+    >
+      <div className="flex items-start gap-2">
         {mainButton}
         {clearButton}
       </div>
@@ -154,7 +198,7 @@ export function AsksRow({
 
   return (
     <div
-      aria-hidden={exiting || undefined}
+      inert={exiting || undefined}
       className={clsx(
         'grid transition-[grid-template-rows,opacity] duration-(--motion-duration-base) ease-exit motion-reduce:transition-none',
         exiting ? 'pointer-events-none grid-rows-[0fr] opacity-0' : 'grid-rows-[1fr] opacity-100',

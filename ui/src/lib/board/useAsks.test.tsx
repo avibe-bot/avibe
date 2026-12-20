@@ -10,10 +10,12 @@ import { useAsks } from './useAsks';
 const mockApiFetch = vi.hoisted(() => vi.fn());
 const mockSendSessionMessage = vi.hoisted(() => vi.fn());
 let eventHandlers: WorkbenchEventHandlers | null = null;
+const mockDisconnect = vi.hoisted(() => vi.fn());
 const mockConnectWorkbenchEvents = vi.hoisted(() =>
   vi.fn((handlers: WorkbenchEventHandlers) => {
     eventHandlers = handlers;
     return () => {
+      mockDisconnect();
       if (eventHandlers === handlers) eventHandlers = null;
     };
   }),
@@ -53,6 +55,7 @@ function row(overrides: Partial<EnvelopeRow> = {}): EnvelopeRow {
     answered_at: null,
     buttons: ['Do it', 'Skip'],
     chosen: null,
+    revision: 'rev_abc123',
     ...overrides,
   };
 }
@@ -63,6 +66,7 @@ describe('useAsks', () => {
     mockApiFetch.mockReset();
     mockSendSessionMessage.mockReset();
     mockConnectWorkbenchEvents.mockClear();
+    mockDisconnect.mockClear();
   });
 
   afterEach(() => {
@@ -70,8 +74,8 @@ describe('useAsks', () => {
     vi.useRealTimers();
   });
 
-  it('stays completely inert when enabled is false', () => {
-    const { result } = renderHook(() => useAsks({ enabled: false }));
+  it('defaults to off and stays completely inert with zero requests and zero SSE subscriptions', () => {
+    const { result } = renderHook(() => useAsks());
     expect(result.current.enabled).toBe(false);
     expect(result.current.rows).toEqual([]);
     expect(result.current.groups).toEqual([]);
@@ -83,30 +87,26 @@ describe('useAsks', () => {
     ['404', jsonResponse({ error: 'not_found' }, 404)],
     ['403', jsonResponse({ error: 'forbidden' }, 403)],
     ['enabled:false', jsonResponse({ enabled: false, rows: [], truncated: false }, 200)],
-  ])('treats %s from GET /api/inbox/envelopes as off and ignores inbox events', async (_label, response) => {
+  ])('treats %s from GET /api/inbox/envelopes as off and disconnects SSE', async (_label, response) => {
     mockApiFetch.mockResolvedValueOnce(response);
 
-    const { result } = renderHook(() => useAsks());
-    await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
+    const { result } = renderHook(() => useAsks({ enabled: true }));
+    await waitFor(() => expect(mockDisconnect).toHaveBeenCalledTimes(1));
 
     expect(result.current.enabled).toBe(false);
     expect(result.current.rows).toEqual([]);
-
-    // Incoming inbox events must not spam requests while the switch is off.
-    act(() => {
-      eventHandlers?.onInboxSessionUpdated?.({} as never);
-      eventHandlers?.onTurnEnd?.({ session_id: 'ses_1' });
-    });
+    expect(eventHandlers).toBeNull();
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('treats a missing enabled field as on when rows arrive', async () => {
+  it('treats a missing enabled field as on when rows arrive and preserves optional revision', async () => {
     mockApiFetch.mockResolvedValueOnce(jsonResponse({ rows: [row()], truncated: false }));
 
-    const { result } = renderHook(() => useAsks({ botHandle: 'pm' }));
+    const { result } = renderHook(() => useAsks({ botHandle: 'pm', enabled: true }));
     await waitFor(() => expect(result.current.enabled).toBe(true));
 
     expect(result.current.rows).toHaveLength(1);
+    expect(result.current.rows[0]!.revision).toBe('rev_abc123');
     expect(result.current.groups.map((g) => g.tier)).toEqual(['blocked']);
     expect(result.current.counts.reply).toBe(1);
   });
@@ -120,7 +120,7 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ ok: true }))
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(result.current.rows).toHaveLength(2));
 
     await act(async () => {
@@ -145,13 +145,13 @@ describe('useAsks', () => {
     expect(mockApiFetch).toHaveBeenLastCalledWith('/api/inbox/envelopes/m2/reopen', { method: 'POST' });
   });
 
-  it('rolls back an optimistic dismiss when POST .../dismiss fails', async () => {
+  it('rolls back an optimistic dismiss and sets actionError when POST .../dismiss fails', async () => {
     const r1 = row({ message_id: 'm1' });
     mockApiFetch
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
       .mockResolvedValueOnce(jsonResponse({ code: 'internal_error' }, 500));
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(result.current.rows).toHaveLength(1));
 
     let ok = true;
@@ -161,16 +161,17 @@ describe('useAsks', () => {
     expect(ok).toBe(false);
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
     expect(result.current.lastDismissed).toBeNull();
+    expect(result.current.actionError).toEqual({ messageId: 'm1', action: 'dismiss' });
   });
 
-  it('handles 409 author_closed on undo silently: row stays gone and undo line stays cleared', async () => {
+  it('handles 409 author_closed on undo silently: row stays gone, undo line and error stay cleared', async () => {
     const r1 = row({ message_id: 'm1' });
     mockApiFetch
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
       .mockResolvedValueOnce(jsonResponse({ ok: true }))
       .mockResolvedValueOnce(jsonResponse({ code: 'author_closed' }, 409));
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(result.current.rows).toHaveLength(1));
 
     await act(async () => {
@@ -185,6 +186,28 @@ describe('useAsks', () => {
     expect(reopened).toBe(false);
     expect(result.current.rows).toEqual([]);
     expect(result.current.lastDismissed).toBeNull();
+    expect(result.current.actionError).toBeNull();
+  });
+
+  it('sets actionError and rolls back restore when undo POST .../reopen fails with 500', async () => {
+    const r1 = row({ message_id: 'm1' });
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockResolvedValueOnce(jsonResponse({ code: 'unavailable' }, 500));
+
+    const { result } = renderHook(() => useAsks({ enabled: true }));
+    await waitFor(() => expect(result.current.rows).toHaveLength(1));
+
+    await act(async () => {
+      await result.current.dismiss('m1');
+    });
+    await act(async () => {
+      expect(await result.current.undo()).toBe(false);
+    });
+    expect(result.current.rows).toEqual([]);
+    expect(result.current.lastDismissed?.message_id).toBe('m1');
+    expect(result.current.actionError).toEqual({ messageId: 'm1', action: 'undo' });
   });
 
   it('serializes undo behind an in-flight dismiss and skips reopen if dismiss failed', async () => {
@@ -197,7 +220,7 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }))
       .mockReturnValueOnce(dismissPromise);
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(result.current.rows).toHaveLength(1));
 
     let dismissDone: Promise<boolean>;
@@ -210,7 +233,6 @@ describe('useAsks', () => {
     act(() => {
       undoDone = result.current.undo();
     });
-    // Row is restored immediately and no reopen call went out before dismiss settled.
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
     expect(mockApiFetch).toHaveBeenCalledTimes(2);
 
@@ -219,18 +241,17 @@ describe('useAsks', () => {
       await dismissDone!;
       expect(await undoDone!).toBe(true);
     });
-    // Because dismiss failed on the server, reopen was never needed.
     expect(mockApiFetch).toHaveBeenCalledTimes(2);
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']);
   });
 
-  it('tapping a button sends quick_reply_for, holds in place for ~1 s, then moves to answered without closing', async () => {
+  it('tapping a button sends quick_reply_for with input_surface=board (no operation_id/revision), holds ~1 s, then moves to answered', async () => {
     vi.useFakeTimers();
-    const r1 = row({ message_id: 'm1', session_id: 'ses_pm', when: 'today', buttons: ['做', '不做'] });
+    const r1 = row({ message_id: 'm1', session_id: 'ses_pm', when: 'today', buttons: ['做', '不做'], revision: 'rev_9' });
     mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }));
     mockSendSessionMessage.mockResolvedValueOnce({ id: 'u1' });
 
-    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    const { result } = renderHook(() => useAsks({ enabled: true, replyHoldMs: 1000 }));
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
@@ -244,9 +265,8 @@ describe('useAsks', () => {
 
     expect(mockSendSessionMessage).toHaveBeenCalledExactlyOnceWith('ses_pm', {
       text: '做',
-      metadata: { quick_reply_for: 'm1' },
+      metadata: { quick_reply_for: 'm1', input_surface: 'board' },
     });
-    // Immediately held in original tier ('today') with answered_at and chosen set.
     expect(result.current.groups).toHaveLength(1);
     expect(result.current.groups[0]!.tier).toBe('today');
     expect(result.current.groups[0]!.rows[0]!.chosen).toBe('做');
@@ -254,7 +274,6 @@ describe('useAsks', () => {
     expect(result.current.counts.reply).toBe(0);
     expect(result.current.counts.answered).toBe(1);
 
-    // After the 1 s hold, the row moves down to `answered` (你回过) and stays open.
     act(() => {
       vi.advanceTimersByTime(1000);
     });
@@ -263,12 +282,12 @@ describe('useAsks', () => {
     expect(result.current.rows).toHaveLength(1);
   });
 
-  it('rolls back an optimistic button tap when sendSessionMessage fails', async () => {
+  it('rolls back an optimistic button tap and sets actionError when sendSessionMessage fails', async () => {
     const r1 = row({ message_id: 'm1', when: 'today', buttons: ['做', '不做'] });
     mockApiFetch.mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1], truncated: false }));
     mockSendSessionMessage.mockRejectedValueOnce(new Error('network down'));
 
-    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    const { result } = renderHook(() => useAsks({ enabled: true, replyHoldMs: 1000 }));
     await waitFor(() => expect(result.current.enabled).toBe(true));
 
     await act(async () => {
@@ -277,6 +296,7 @@ describe('useAsks', () => {
     expect(result.current.groups[0]!.tier).toBe('today');
     expect(result.current.groups[0]!.rows[0]!.answered_at).toBeNull();
     expect(result.current.groups[0]!.rows[0]!.chosen).toBeNull();
+    expect(result.current.actionError).toEqual({ messageId: 'm1', action: 'answer' });
   });
 
   it('silently dismisses expects=read on openRow without showing undo, and leaves expects=reply open', async () => {
@@ -286,7 +306,7 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [readRow, replyRow], truncated: false }))
       .mockResolvedValueOnce(jsonResponse({ ok: true }));
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(result.current.rows).toHaveLength(2));
 
     let replyUrl = '';
@@ -312,7 +332,7 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ error: 'unavailable' }, 503))
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [row({ message_id: 'm_rec' })], truncated: false }));
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(mockApiFetch).toHaveBeenCalledTimes(1));
     expect(result.current.enabled).toBe(false);
 
@@ -338,32 +358,27 @@ describe('useAsks', () => {
       .mockResolvedValueOnce(jsonResponse({ ok: true }))
       .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
 
-    const { result } = renderHook(() => useAsks());
+    const { result } = renderHook(() => useAsks({ enabled: true }));
     await waitFor(() => expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1']));
 
-    // Start an SSE-triggered read BEFORE the dismissal begins.
     act(() => {
       eventHandlers?.onInboxSessionUpdated?.({} as never);
     });
     expect(mockApiFetch).toHaveBeenCalledTimes(2);
 
-    // Dismiss m1 and let POST .../dismiss finish BEFORE the stale read resolves.
     await act(async () => {
       expect(await result.current.dismiss('m1')).toBe(true);
     });
     expect(result.current.rows).toEqual([]);
 
-    // Now the pre-dismiss read resolves with its stale snapshot containing m1 plus new m2.
     await act(async () => {
       resolveStaleRead(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }));
       await Promise.resolve();
       await Promise.resolve();
     });
 
-    // m1 must stay dismissed while m2 is adopted.
     expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
 
-    // A subsequent post-dismiss read confirms removal cleanly.
     await act(async () => {
       await result.current.refresh();
     });
@@ -394,7 +409,7 @@ describe('useAsks', () => {
       },
     });
 
-    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    const { result } = renderHook(() => useAsks({ enabled: true, replyHoldMs: 1000 }));
     await waitFor(() => expect(result.current.enabled).toBe(true));
 
     let accepted = true;
@@ -432,7 +447,7 @@ describe('useAsks', () => {
       },
     });
 
-    const { result } = renderHook(() => useAsks({ replyHoldMs: 1000 }));
+    const { result } = renderHook(() => useAsks({ enabled: true, replyHoldMs: 1000 }));
     await waitFor(() => expect(result.current.enabled).toBe(true));
 
     await act(async () => {
@@ -441,5 +456,63 @@ describe('useAsks', () => {
 
     expect(result.current.groups[0]!.tier).toBe('answered');
     expect(result.current.rows[0]!.chosen).toBeNull();
+  });
+
+  it('keeps an optimistically restored row protected while reopen is in flight and against pre-reopen reads', async () => {
+    const r1 = row({ message_id: 'm1', subject: 'Restored ask' });
+    const r2 = row({ message_id: 'm2', subject: 'Other ask', created_at: '2026-12-20T11:00:00Z' });
+    let resolveInFlightRead!: (res: Response) => void;
+    const inFlightRead = new Promise<Response>((resolve) => {
+      resolveInFlightRead = resolve;
+    });
+    let resolveReopen!: (res: Response) => void;
+    const reopenPromise = new Promise<Response>((resolve) => {
+      resolveReopen = resolve;
+    });
+
+    mockApiFetch
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r1, r2], truncated: false }))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+      .mockReturnValueOnce(inFlightRead)
+      .mockReturnValueOnce(reopenPromise)
+      .mockResolvedValueOnce(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
+
+    const { result } = renderHook(() => useAsks({ enabled: true }));
+    await waitFor(() => expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1', 'm2']));
+
+    await act(async () => {
+      expect(await result.current.dismiss('m1')).toBe(true);
+    });
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m2']);
+
+    act(() => {
+      eventHandlers?.onInboxSessionUpdated?.({} as never);
+    });
+
+    let undoPromise!: Promise<boolean>;
+    act(() => {
+      undoPromise = result.current.undo();
+    });
+    expect(result.current.rows.map((r) => r.message_id)).toEqual(['m1', 'm2']);
+
+    await act(async () => {
+      resolveInFlightRead(jsonResponse({ enabled: true, rows: [r2], truncated: false }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.groups[0]!.rows.map((r) => r.message_id)).toEqual(['m2', 'm1']);
+
+    await act(async () => {
+      eventHandlers?.onInboxSessionUpdated?.({} as never);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.groups[0]!.rows.map((r) => r.message_id)).toEqual(['m2', 'm1']);
+
+    await act(async () => {
+      resolveReopen(jsonResponse({ ok: true }));
+      expect(await undoPromise).toBe(true);
+    });
+    expect(result.current.groups[0]!.rows.map((r) => r.message_id)).toEqual(['m2', 'm1']);
   });
 });
