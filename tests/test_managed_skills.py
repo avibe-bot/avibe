@@ -2247,9 +2247,12 @@ def test_switch_on_a_project_skill_controls_catalog_and_explicit_load(tmp_path, 
 
     engine = get_cached_sqlite_engine()
     state_meta.create(engine, checkfirst=True)
+    invalid_keys = ("123", "true", "null", "two words", "broken..key")
     with engine.begin() as conn:
-        conn.execute(state_meta.insert().values(key=key, value_json='{"enabled":true}', updated_at="t"))
+        for switch in (key, *invalid_keys):
+            conn.execute(state_meta.insert().values(key=switch, value_json='{"enabled":true}', updated_at="t"))
     invalid_declarations = (
+        *invalid_keys,
         "", f"[{key}]", f"{key}\nrequires_switch: {key}",
         # Unrelated invalid YAML invokes the loose parser; the first declaration must not win.
         f"{key}\nunknown: [invalid yaml\nrequires_switch: experimental.off",
@@ -2265,6 +2268,26 @@ def test_switch_on_a_project_skill_controls_catalog_and_explicit_load(tmp_path, 
         conn.execute(state_meta.update().where(state_meta.c.key == key).values(value_json='{"enabled":false}'))
     assert not resolve_skills()
     assert load_skill("sketch", resolved_skills=catalog) is None
+    # Rewriting the file in place must not remove the condition from an already selected Skill.
+    path.write_text(path.read_text().replace(f"requires_switch: {key}\n", ""))
+    assert load_skill("sketch", resolved_skills=catalog) is None
+    assert load_skill("sketch").body == "Sketch body"
+
+
+def test_switch_read_failure_only_hides_gated_candidates(tmp_path, monkeypatch):
+    _, cwd = _isolate_live_commands(monkeypatch, tmp_path)
+    root = cwd / ".agents/skills"
+    _write_skill(root, "plain", "plain", "Always available")
+    gated = _write_skill(root, "gated", "gated", "Conditional")
+    gated.write_text(gated.read_text().replace("name: gated", "name: gated\nrequires_switch: example.flag"))
+    # A real file but no state_meta table: this is a read failure, not the missing-file path.
+    db_path = tmp_path / "tableless" / "vibe.sqlite"
+    db_path.parent.mkdir()
+    db_path.touch()
+    monkeypatch.setattr(managed_skills.paths, "get_sqlite_state_path", lambda: db_path)
+    assert [s.name for s in resolve_skills(cwd)] == ["plain"]
+    assert load_skill("gated", cwd) is None
+    assert load_skill("plain", cwd).body == "Body\n"
 
 
 def test_flagged_skill_is_advertised_while_unavailable_builtin_remains_hidden(tmp_path: Path) -> None:

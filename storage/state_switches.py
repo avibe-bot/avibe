@@ -25,5 +25,7 @@ def _enabled(raw: str) -> bool:
 
 def enabled_switches(conn: Connection, keys: set[str]) -> set[str]:
     """One indexed lookup for the requested keys; a malformed setting disables only itself."""
+    if not keys:
+        return set()
     rows = conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(state_meta.c.key.in_(keys)))
     return {key for key, raw in rows if _enabled(raw)}

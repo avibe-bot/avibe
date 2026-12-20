@@ -55,6 +55,7 @@ _PORTABLE_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TOP_LEVEL_FIELD_RE = re.compile(r"^[^ \t#][^:]*:")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?[1-9]?$|^[|>][1-9]?[+-]?$")
 _CATALOG_FIELDS = frozenset({"name", "description", "requires", "requires_switch"})
+_SWITCH_KEY_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+")
 _WINDOWS_RESERVED = {
     "con",
     "prn",
@@ -1029,7 +1030,7 @@ def resolve_skills(
 
     # A switch controls presence for every source, before precedence. A
     # switched-off candidate must not shadow another Skill of the same name.
-    keys = {skill.requires_switch for skill in candidates if skill.requires_switch and skill.requires_switch.isprintable()}
+    keys = {key for skill in candidates if (key := skill.requires_switch) and _SWITCH_KEY_RE.fullmatch(key)}
     db_path = None
     if keys:
         db_path = resolved_avibe_home / "state/vibe.sqlite" if avibe_home is not None else paths.get_sqlite_state_path()
