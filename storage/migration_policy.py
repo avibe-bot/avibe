@@ -12,7 +12,6 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from types import MappingProxyType
 from typing import Literal
 
 from alembic.operations import ops
@@ -67,14 +66,18 @@ _METADATA_FIELDS = {
 # Frozen 0127 pair. ix_messages_scope_created still serves history and FK cascades.
 REDUNDANT_MESSAGE_INDEXES = frozenset({("messages", "ix_messages_scope_unread")})
 _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
-# Frozen 0129 keys and predicates, independent of mutable model metadata.
-_MARK_OPEN = "ix_messages_mark_read_open"
-_OPEN_AGENT = "author = 'agent' AND read_at IS NULL"
-_OPEN_BADGE = _OPEN_AGENT + " AND type <> 'assistant'"
-_MESSAGE_OPEN_INDEXES = MappingProxyType({
-    "ix_messages_unread_scope_open": (("platform", "type", "author", "read_at", "scope_id", "session_id"), _OPEN_BADGE),
-    "ix_messages_unread_session_open": (("platform", "type", "author", "read_at", "session_id"), _OPEN_BADGE),
-    _MARK_OPEN: (("session_id", "author", "read_at", "coalesce(delivered_at, created_at)", "id"), _OPEN_AGENT),
+# Unbounded history with wide text/JSON or FTS payloads. Even a small
+# partial index can read overflow pages for every row before readiness.
+# Narrow session_turns and smaller session/config tables still need timing
+# on a cold, large copy before merge; see sqlite-compatibility.md.
+STARTUP_MIGRATION_HEAVY_TABLES = frozenset({
+    "messages", "agent_events", "message_deliveries", "agent_runs", "messages_fts",
+})
+# Preserve no-copy admission for immutable, already shipped index builds.
+# The release guard checks new revisions independently of this runtime list.
+_RELEASED_HISTORY_INDEX_REVISIONS = frozenset({
+    "20261108_0079", "20261108_0081", "20261108_0082", "20261112_0084", "20261123_0099",
+    "20261130_0104", "20261201_0105", "20261209_0108", "20261213_0115", "20261216_0120",
 })
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
@@ -221,7 +224,7 @@ def _value(node: ast.AST):
         raise UnprovenMigration("non-literal operation argument") from exc
 
 
-def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
+def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.MigrateOperation]:
     # Reject top-level code that could replace the op/sa bindings or execute
     # hidden work. Helpers in downgrade are irrelevant; calls from upgrade are
     # not on this allowlist even when the helper happens to look safe today.
@@ -284,16 +287,17 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             and isinstance(statement.value.value, str)
         ):
             raise UnprovenMigration("unclassified module-level work")
-    if "COMPATIBILITY_EPOCH" in bindings:
+    if not startup and "COMPATIBILITY_EPOCH" in bindings:
         raise UnprovenMigration("an epoch boundary must be classified breaking")
-    if "op" not in imports or (
-        any(isinstance(node, ast.Name) and node.id == "sa" for node in ast.walk(tree)) and "sa" not in imports
-    ):
+    missing = {"op", "sa"} - imports
+    if any(isinstance(node, ast.Name) and node.id in missing for node in ast.walk(tree)):
         raise UnprovenMigration("operation namespace was not imported")
     upgrades = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "upgrade"]
     if len(upgrades) != 1:
         raise UnprovenMigration("expected one upgrade function")
     upgrade = upgrades[0]
+    if len(upgrade.body) == 1 and isinstance(upgrade.body[0], ast.Pass):
+        return []  # Explicit no-op, after all module and function checks.
     emitted = []
     for statement in upgrade.body:
         if (
@@ -328,15 +332,15 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             or any(not isinstance(keyword.value, ast.Constant) for keyword in call.keywords)
         ):
             raise UnprovenMigration("drop_index requires literal arguments")
-        # Decode constructors only for the two fixed expression key lists.
-        # _operation_safe checks the constructor position and exact SQL.
+        # Only 0123 may embed a constructor in the index key list.
+        # Decode its three keys; _operation_safe checks the entire operation.
         if (
             fn.attr == "create_index" and len(call.args) == 3
-            and isinstance(call.args[0], ast.Constant) and isinstance(call.args[2], ast.List)
-            and (call.args[0].value, len(call.args[2].elts)) in ((JOB_WATCH_OWNER_INDEX, 3), (_MARK_OPEN, 5))
+            and isinstance(call.args[0], ast.Constant) and call.args[0].value == JOB_WATCH_OWNER_INDEX
+            and isinstance(call.args[2], ast.List) and len(call.args[2].elts) == 3
         ):
             keys = [_value(key) for key in call.args[2].elts]
-            args = [call.args[0].value, _value(call.args[1]), keys]
+            args = [JOB_WATCH_OWNER_INDEX, _value(call.args[1]), keys]
         else:
             args = [_value(arg) for arg in call.args]
         kwargs = {keyword.arg: _value(keyword.value) for keyword in call.keywords}
@@ -352,10 +356,10 @@ def _emitted_operations(tree: ast.Module) -> list[ops.MigrateOperation]:
             operation = ops.ExecuteSQLOp(args[0])
         elif fn.attr == "create_index":
             operation = ops.CreateIndexOp(*args, **kwargs)
-            if type(operation.index_name) is str and operation.index_name in _MESSAGE_OPEN_INDEXES:
-                # Check before defaults can hide an omitted flag or explicit schema.
-                if kwargs.keys() != {"unique", "if_not_exists", "sqlite_where"}:
-                    raise UnprovenMigration("expected the exact 0129 index options")
+            if _heavy_table(operation.table_name) and (
+                startup or _literal_value(tree, "revision") not in _RELEASED_HISTORY_INDEX_REVISIONS
+            ):
+                raise UnprovenMigration(f"startup index build on heavy table {operation.table_name!r}")
         elif fn.attr == "drop_index":
             if type(kwargs.get("if_exists")) is not bool:
                 raise UnprovenMigration("if_exists must be a literal boolean")
@@ -490,27 +494,12 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
-        # Only the frozen job Watch and open Message shapes are proven safe.
+        # Only the two frozen, CASE-guarded job Watch shapes are proven safe.
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
         if not isinstance(columns, (list, tuple)) or not columns:
             return False
-        if operation.index_name in _MESSAGE_OPEN_INDEXES:
-            keys, where = _MESSAGE_OPEN_INDEXES[operation.index_name]
-            predicate = operation.kw.get("sqlite_where")
-            return (
-                operation.table_name == "messages"
-                and operation.if_not_exists is True
-                and operation.kw.keys() == {"sqlite_where"}
-                and isinstance(predicate, sa.sql.elements.TextClause) and predicate.text == where
-                and isinstance(columns, list) and len(columns) == len(keys)
-                and all(
-                    (isinstance(column, sa.sql.elements.TextClause) and column.text == key)
-                    if operation.index_name == _MARK_OPEN and i == 3 else (type(column) is str and column == key)
-                    for i, (column, key) in enumerate(zip(columns, keys))
-                )
-            )
         if operation.index_name == JOB_WATCH_OWNER_INDEX:
             predicate = operation.kw.get("sqlite_where")
             return (
@@ -543,6 +532,39 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
     if isinstance(operation, ops.CreateTableOp):
         return bool(operation.columns) and all(_column_safe(column, independent=True) for column in operation.columns)
     return False
+
+
+def _heavy_table(name: str) -> bool:
+    if not isinstance(name, str) or not name:
+        raise UnprovenMigration("expected a literal table name")
+    # Check each component conservatively: a quoted FTS suffix can itself
+    # contain dots, and a qualified target can also quote the schema.
+    for part in name.lower().split("."):
+        table = part.strip().strip("\"'`[]")
+        if table in STARTUP_MIGRATION_HEAVY_TABLES or table.startswith("messages_fts_"):
+            return True
+    return False
+
+
+def startup_migration_problem(source: str) -> str | None:
+    """Prove bounded startup work even for a declared breaking migration.
+
+    Use a positive grammar rather than trying to extract targets from
+    arbitrary SQL. Connection calls, Index.create(), batch operations,
+    helpers and SQL outside the exact journal trigger bundle fail closed.
+    """
+    try:
+        operations = _emitted_operations(ast.parse(source), startup=True)
+        for operation in operations:
+            if isinstance(operation, ops.ExecuteSQLOp):
+                continue  # Exact SQL and effects checked by _validate_search_journal_operations.
+            if _heavy_table(operation.table_name) and not (
+                isinstance(operation, (ops.AddColumnOp, ops.DropIndexOp)) and _operation_safe(operation)
+            ):
+                return f"unproven operation on heavy table {operation.table_name!r}"
+    except (SyntaxError, TypeError, ValueError, IndexError, AttributeError, sa.exc.ArgumentError) as exc:
+        return str(exc)
+    return None
 
 
 def classify_migration_source(source: str) -> MigrationCompatibility:

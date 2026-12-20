@@ -11,7 +11,9 @@ import pytest
 import sqlalchemy as sa
 
 from storage.job_watch_index import UNRELEASED_JOB_WATCH_INDEX, UNRELEASED_JOB_WATCH_PREDICATE
-from storage.migration_policy import classify_migration, classify_migration_source, declared_migration_epoch
+from storage.migration_policy import (
+    classify_migration, classify_migration_source, declared_migration_epoch, startup_migration_problem,
+)
 
 
 def migration(body: str, *, declaration: str = 'MIGRATION_COMPATIBILITY = "additive"') -> str:
@@ -39,7 +41,7 @@ ADDITIVE = [
 ]
 
 
-@pytest.mark.parametrize("body", ADDITIVE)
+@pytest.mark.parametrize("body", [*ADDITIVE, "pass"])
 def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
     source = migration(body)
     decision = classify_migration_source(source)
@@ -139,7 +141,7 @@ def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
     op.add_column("items", sa.Column("extra", sa.Text(), nullable=True))''',
         'if True:\n    op.create_index("ix", "items", ["value"])',
         'with op.batch_alter_table("items") as batch:\n    batch.add_column(sa.Column("extra", sa.Text()))',
-        "pass",
+        'pass\nhelper()',
     ],
 )
 def test_unknown_or_write_restricting_operations_are_breaking(body):
@@ -149,55 +151,37 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
     assert decision.reason
 
 
+@pytest.mark.parametrize("table", [
+    "messages", "agent_events", "message_deliveries", "agent_runs", "messages_fts", "messages_fts_data",
+    'main."MESSAGES"', "[AGENT_EVENTS]", "`Agent_Runs`", "Messages_FTS_Custom", "'Message_Deliveries'",
+])
+def test_heavy_history_index_is_never_a_new_additive_operation(table):
+    source = migration(f'op.create_index("ix", {table!r}, ["id"], if_not_exists=True)')
+    assert classify_migration_source(source).permitted == "breaking"
+    assert "heavy table" in startup_migration_problem(source)
+
+
+@pytest.mark.parametrize("body", [
+    'op.add_column("messages", sa.Column("note", sa.Text(), nullable=True))',
+    'op.add_column("agent_runs", sa.Column("n", sa.Integer(), nullable=False, server_default=sa.text("0")))',
+    'op.add_column("session_envelopes", sa.Column("answered_at", sa.String(), nullable=True))',
+    'op.create_index("ix", "session_turns", ["terminal_at", "session_id"], if_not_exists=True)',
+])
+def test_metadata_only_additions_and_narrow_index_pass_both_gates(body):
+    assert classify_migration_source(migration(body)).permitted == "additive"
+    assert startup_migration_problem(migration(body)) is None
+
+
 @pytest.mark.parametrize("filename", [
     "20261220_0126_drop_redundant_background_indexes.py",
     "20261220_0127_drop_dead_messages_scope_unread_index.py",
 ])
 def test_frozen_index_drops_are_mechanically_additive(filename):
     versions = Path(__file__).resolve().parents[1] / "storage/alembic/versions"
+    assert startup_migration_problem((versions / filename).read_text()) is None
     decision = classify_migration(versions / filename)
     assert decision.declared == "additive"
     assert decision.permitted == "additive", decision.reason
-
-
-@pytest.mark.parametrize("name, keys", [
-    ("unread_scope", '"platform", "type", "author", "read_at", "scope_id", "session_id"'),
-    ("unread_session", '"platform", "type", "author", "read_at", "session_id"'),
-    ("mark_read", '"session_id", "author", "read_at", sa.text("coalesce(delivered_at, created_at)"), "id"'),
-])
-def test_open_message_indexes_require_exact_keys_predicate_and_flags(name, keys):
-    predicate = "author = 'agent' AND read_at IS NULL"
-    if name != "mark_read":
-        predicate += " AND type <> 'assistant'"
-    where = f', sqlite_where=sa.text("{predicate}")'
-    body = (
-        f'op.create_index("ix_messages_{name}_open", "messages", [{keys}], '
-        f'unique=False, if_not_exists=True{where})'
-    )
-    assert classify_migration_source(migration(body)).permitted == "additive"
-    changes = [
-        ('"messages"', '"other"'), ("_open", "_other"), ('"session_id"', '"scope_id"'),
-        ('"author", "read_at"', '"read_at", "author"'), ('"author", ', ""),
-        ('"author"', 'sa.text("author")'), (keys, keys + ', "id"'),
-        (where, ""), ("sqlite_where=sa.text", "sqlite_where="),
-        ("'agent'", "'user'"), ("IS NULL", "IS NOT NULL"), ("IS NULL", "IS NULL OR 1"),
-        ("unique=False", "unique=True"), ("unique=False, ", ""), ("unique=False", "unique=0"),
-        ("if_not_exists=True", "if_not_exists=False"), (", if_not_exists=True", ""),
-        ("if_not_exists=True", "if_not_exists=1"), (where, where + ', schema="main"'),
-        (where, where + ", schema=None"), (where, where + ", postgresql_concurrently=True"),
-    ]
-    if name == "mark_read":
-        changes.extend([
-            ("delivered_at, created_at", "created_at, delivered_at"), ("coalesce", "ifnull"),
-            ("sa.text(", "("), ('"id"', 'sa.text("id")'),
-            ("IS NULL", "IS NULL AND type <> 'assistant'"),
-        ])
-    else:
-        changes.extend([(" AND type <> 'assistant'", ""), ("'assistant'", "'result'"), ("<>", "!=")])
-    for old, new in changes:
-        forged = body.replace(old, new, 1)
-        assert forged != body
-        assert classify_migration_source(migration(forged)).permitted == "breaking", forged
 
 
 def test_job_watch_owner_only_allows_the_frozen_index():
