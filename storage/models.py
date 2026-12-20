@@ -1250,6 +1250,7 @@ session_turns = Table(
     Index("ix_session_turns_session_outcome", "session_id", "terminal_outcome", "id"),
     Index("ix_turns_session_started", "session_id", "start_receipt_outcome", "started_at", "id"),
     Index("ix_session_turns_session_created", "session_id", "created_at", "id"),
+    Index("ix_session_turns_terminal_session", "terminal_at", "session_id"),
     Index(
         "ix_session_turns_recovery_owner",
         "backend",

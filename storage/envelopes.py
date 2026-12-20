@@ -16,6 +16,7 @@ from storage.messages_service import TRANSCRIPT_TYPES
 from vibe.authorization import AuthorizationContext, require_instance_role
 
 _LIMIT = 100
+_OPEN_WINDOW = 2048
 _OPEN = 'closed_at IS NULL'
 
 
@@ -87,7 +88,7 @@ def _rows(conn, mask, chat, limit, sid=None):
     from core.message_answers import revision
     where, args = ('', ()) if sid is None else ('AND session_id=?', (sid,))
     # Limit physical open candidates too, even if a caller cannot read any of them.
-    window = 2048 if sid is None else 256
+    window = _OPEN_WINDOW if sid is None else 256
     candidates = conn.exec_driver_sql(f'''
         SELECT message_id, session_id, subject, expects, when_, created_at, answered_at FROM session_envelopes
         WHERE {_OPEN} {where} ORDER BY created_at DESC, message_id DESC LIMIT ?
@@ -129,8 +130,26 @@ def open_rows(conn: Connection, context: AuthorizationContext, limit: int = _LIM
     return open_for_sessions(conn, None, context=context, limit=limit)
 
 
+def _reply_totals(conn, mask, sid):
+    """Only for overflow: stream open keys, not history, bodies or button labels."""
+    count = 0
+    blocked = False
+    for mid, when, author, kind, seq in conn.exec_driver_sql(f'''
+        SELECT e.message_id,e.when_,m.author,m.type,m.context_seq
+        FROM (SELECT message_id,session_id,when_,expects,answered_at FROM session_envelopes
+              WHERE session_id=? AND {_OPEN} ORDER BY created_at DESC,message_id DESC LIMIT ?) e
+        CROSS JOIN messages m
+        WHERE e.expects='reply' AND e.answered_at IS NULL
+          AND m.id=e.message_id AND m.session_id=e.session_id
+    ''', (sid, _OPEN_WINDOW)):
+        if visible_target(mask, sid, mid, author, kind, seq):
+            count += 1
+            blocked |= when == 'blocked'
+    return count, blocked
+
+
 def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, context: AuthorizationContext | None = None,
-                      limit: int = _LIMIT) -> dict:
+                      limit: int = _LIMIT, overflow_totals: dict[str, tuple[int, bool]] | None = None) -> dict:
     """Named Sessions get independent pages; None selects one global inbox page.
 
     Keep both on the same visibility snapshot through lane projection. HTTP callers
@@ -152,6 +171,10 @@ def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, co
         if session_ids is None:
             rows, truncated = pages[None]
             return {'enabled': True, 'rows': rows, 'truncated': truncated}
+        if overflow_totals is not None:
+            for sid, (_, truncated) in pages.items():
+                if truncated and chat(sid):
+                    overflow_totals[sid] = _reply_totals(conn, mask, sid)
         return {sid: rows for sid, (rows, _) in pages.items()}
 
 

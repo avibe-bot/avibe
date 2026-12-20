@@ -72,6 +72,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     # for unread counts; ix_messages_scope_created still serves _scope_has_history and the scope_id FK cascade.
     '20261220_0127',
     '20261220_0129',  # Optional partial indexes; keep the unfiltered paths for 3.2.15 rollback.
+    '20261221_0131',  # Optional Turn-end index; no table, column or hard hint change.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
     '20261209_0109',
