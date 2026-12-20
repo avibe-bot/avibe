@@ -693,6 +693,97 @@ describe('desktop version ownership', () => {
     }
   });
 
+  it.each(['desktop', 'standalone'] as const)('automatically retries a failed initial version read in the desktop shell and lights the %s update dot', async (mode) => {
+    vi.useFakeTimers();
+    api.getVersion.mockRejectedValueOnce(new Error('offline'));
+    if (mode === 'standalone') {
+      api.getVersion.mockRejectedValueOnce(new Error('still starting'));
+      api.getVersion.mockResolvedValue({ current: '3.2.12rc5', latest: '3.2.12rc6', has_update: true });
+    } else {
+      api.getVersion.mockResolvedValue({ current: '3.2.12rc5', latest: '10.0.0', has_update: true, managed_by: 'desktop' });
+    }
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', { value: '3.2.12-rc.5', configurable: true });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { invoke: desktopInvoke, transformCallback: () => 1 },
+      configurable: true,
+    });
+    render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const entry = screen.getByTitle('v3.2.12-rc.5');
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+    expect(entry.querySelector('.animate-pulse')).toBeNull();
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_999); });
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(api.getVersion).toHaveBeenCalledTimes(2);
+
+    if (mode === 'standalone') {
+      expect(entry.querySelector('.animate-pulse')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(api.getVersion).toHaveBeenCalledTimes(3);
+      expect(entry.querySelector('.animate-pulse')).toBeTruthy();
+      expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+    } else {
+      expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_state');
+      expect(entry.className).toContain('text-gold-ink');
+      expect(entry.querySelector('.animate-pulse')).toBeTruthy();
+    }
+
+    // Stops timed retries once versionInfo has loaded.
+    const callsAfterRecovery = api.getVersion.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(callsAfterRecovery);
+  });
+
+  it('bounds automatic initial-read retries to 5 s, 15 s, 60 s, then recovers on focus and cleans up on unmount', async () => {
+    vi.useFakeTimers();
+    api.getVersion.mockRejectedValue(new Error('offline'));
+    Object.defineProperty(window, '__AVIBE_DESKTOP_SHELL__', { value: true, configurable: true });
+    Object.defineProperty(window, '__AVIBE_DESKTOP_VERSION__', { value: '3.2.12-rc.5', configurable: true });
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: { invoke: desktopInvoke, transformCallback: () => 1 },
+      configurable: true,
+    });
+    const view = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(3);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(4);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(4);
+
+    // Returning to the window retries even after the timed backoff has exhausted.
+    api.getVersion.mockResolvedValue({ current: '3.2.12rc5', latest: '10.0.0', has_update: true, managed_by: 'desktop' });
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(api.getVersion).toHaveBeenCalledTimes(5);
+    expect(desktopInvoke).toHaveBeenCalledWith('desktop_update_state');
+    expect(screen.getByTitle('v3.2.12-rc.5').querySelector('.animate-pulse')).toBeTruthy();
+    view.unmount();
+
+    // Unmounting clears any pending retry timer.
+    api.getVersion.mockReset().mockRejectedValue(new Error('offline'));
+    desktopInvoke.mockClear();
+    const second = render(<I18nextProvider i18n={i18n}><VersionBadge /></I18nextProvider>);
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+    second.unmount();
+    await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+    expect(api.getVersion).toHaveBeenCalledTimes(1);
+    expect(desktopInvoke.mock.calls.filter(([command]) => String(command).startsWith('desktop_update_'))).toEqual([]);
+  });
+
   it('does not probe desktop updater IPC on client projections or grant controls to non-managers for a script-adopted Runtime', async () => {
     enableClient();
     authorization.capabilities.can_manage_instance = false;
