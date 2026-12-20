@@ -2,12 +2,11 @@
 
 ## User-approved contract
 
-On 2026-09-25 at 01:43:52 Asia/Shanghai the direct user approved a simpler
-recovery-oriented lifecycle. The stable `vibe` command must remain usable;
-arbitrary stale processes and commands that directly name retired environments
-are not guaranteed to keep working. Their interrupted tasks are not promised
-lossless recovery. This supersedes the former universal process/alias retention
-contract and permanent exemption for environments without activation receipts.
+The stable `vibe` command must remain usable. The 2026-12-20 lifecycle
+revision also preserves a generation while a live process references its
+paths, including detached helpers that survive launcher and runtime upgrades.
+This supersedes the unregistered-process exception in the original 2026-09-25
+contract. No new aliases, persistent leases or activation receipts are required.
 
 Normal upgrades and installer reruns must reclaim unused historical Avibe
 environments as well as stop future accumulation. Normally one selected
@@ -22,8 +21,7 @@ service restart or merge is authorized.
 ## One owner, existing evidence
 
 `vibe/install_generations.py` owns collection under the existing `.install.lock`.
-It does not enumerate all user processes, interpret arbitrary interpreter
-arguments, maintain an alias registry, or add an activation-receipt schema.
+It uses process references only as vetoes, never as ownership evidence.
 
 Existing uv installation artifacts identify eligible environments:
 
@@ -51,6 +49,7 @@ environments while preserving:
 2. This invocation's module/interpreter environment.
 3. The recorded official service and UI interpreters until their handoff ends.
 4. Pending restart and concurrent installation handoffs.
+5. Live executable, working directory, open file and command-line paths.
 
 The optional PATH lookup only adds positively identified managed targets to the
 keep set. An unrelated command earlier on PATH does not block retirement by a
@@ -59,9 +58,26 @@ If either selected command is positively mapped into this root but that
 generation is unrecognized, collection defers: it can be a wrapper depending
 on another generation. This is not the unrelated outside-PATH veto.
 
-Only official recorded PIDs need process inspection. Unreadable or ambiguous
-official runtime references defer collection; unrelated user processes do not.
-The collector never signals or terminates runtime processes.
+Keep the stricter checks for official processes. If candidates remain, take a
+fresh psutil snapshot, ignoring exited processes and zombies. Inspect the
+registered service, UI and active/candidate/draining connector PIDs first.
+Require complete evidence for these and recognizable helper commands, including
+log sinks (no independent PID file). Preserve every visible path on other
+processes; individual access denials there do not veto the whole sweep. Thus an
+unregistered process whose only reference is unreadable may lose that install
+immediately: there is no age grace. Enumeration, anchor or registry failures
+and exceeding the cooperative budget (5 seconds, 45 on Windows for psutil's
+serialized system handle walks) defer deletion.
+The activating process and its Windows launchers' consumed, matching
+`--source-generation` snapshot is metadata, not a dependency. A different
+process with those arguments still pins the generation. Never log arguments,
+persist the snapshot or signal processes.
+Recheck handoffs before retiring at most 16 installations on activation or
+startup, two per controller pass. The controller retries off-loop after the first
+idle interval (60 seconds), then every six hours. Shutdown and task cancellation
+signal the worker to stop between PIDs and before each deletion. A system call
+or a deletion already underway can finish. Generic main scripts are runtime
+anchors only with a matching registration.
 
 Full restart success and successful normal CLI startup retry retirement after
 readiness has been established. Failure to start does not run final collection.
@@ -86,9 +102,9 @@ residue but not a full unidentifiable environment.
 
 ## Known by design
 
-- Arbitrary detached workers and explicit paths/secondary aliases into retired
-  environments may stop working. The selected stable command remains usable;
-  this is recovery, not a guarantee that interrupted work is lossless.
+- Inspection is a snapshot, not a lease against new launches. It cannot see
+  paths never reported by the OS (notably some Windows open handles), predict
+  future use or guarantee recovery of interrupted work.
 - Canonical uv environments outside `install-generations` are never deleted.
   An outside or unrecognized plain/copy invocation cannot authorize retirement
   of managed generations; collection waits for a later identified activation.
@@ -118,7 +134,7 @@ All tests use private homes, files and processes. Cover:
 - active launcher identity across symlink, hardlink, copy, stale marker and
   alias-first directory enumeration;
 - current invocation and official service/UI handoff, successful readiness
-  versus startup failure, and retired unrecorded old processes;
+  versus startup failure, and delayed imports by unrecorded processes;
 - pending/future restart records, concurrent staging, legacy shell PID and
   Windows deferred-helper ownership;
 - unknown/incomplete/outside/symlinked directories and non-ASCII paths;

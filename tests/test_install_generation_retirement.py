@@ -1,17 +1,20 @@
-"""Recovery-oriented retirement; arbitrary stale processes are not pinned."""
+"""Retire idle installations while preserving live users and handoffs."""
 
 from __future__ import annotations
 
 import vibe.upgrade
 
 
+import asyncio
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 import zipfile
 
 import psutil
@@ -39,6 +42,9 @@ def installation(tmp_path, monkeypatch):
     monkeypatch.setattr(upgrade, "verify_upgrade_candidate", lambda _: upgrade.IntegrityResult(True, 1))
     monkeypatch.setattr(retention, "_runtime_paths", lambda: set(), raising=False)
     monkeypatch.setattr(retention, "_invocation_paths", lambda: set(), raising=False)
+    # Never enumerate the host. Tests for the official PID and marker readers
+    # supply their own narrow Process doubles, independent of this scan.
+    monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid()])
     monkeypatch.setattr(retention, "_installer_is_live", lambda _: False)
     return root, launcher
 
@@ -274,7 +280,7 @@ def test_official_runtime_and_current_invocation_survive_until_handoff(
     assert {path.name for path in root.iterdir()} == {"current"}
 
 
-def test_unregistered_old_process_is_retired_and_current_command_still_runs(
+def test_unregistered_old_process_keeps_late_import_until_exit(
     installation, tmp_path, monkeypatch,
 ):
     root, launcher = installation
@@ -292,20 +298,399 @@ def test_unregistered_old_process_is_retired_and_current_command_still_runs(
         cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True,
     )
-    monkeypatch.setattr(
-        retention.psutil, "process_iter",
-        lambda *args, **kwargs: pytest.fail("retirement must not enumerate unrelated processes"),
-    )
+    monkeypatch.setattr(retention.psutil, "pids", lambda: [os.getpid(), process.pid])
     try:
         assert process.stdout.readline().strip() == "ready"
         current = activate(root, launcher, "current")
-        assert not generation.exists()
+        assert generation.is_dir()
         assert current.exists()
         assert subprocess.run([str(launcher)], check=False).returncode == 0
     finally:
         _, error = process.communicate("\n", timeout=10)
-    assert process.returncode != 0
-    assert "ModuleNotFoundError" in error
+    assert process.returncode == 0, error
+    assert collect(launcher) == [generation]
+
+
+def test_process_references_pin_only_their_generations(installation, monkeypatch):
+    root, launcher = installation
+    selected = activate(root, launcher, "selected")
+    cwd, exe, opened, arg, embedded, idle = (
+        candidate(root, name) for name in ("cwd", "exe", "opened file", "argv", "embedded", "arg")
+    )
+    # No service records, parent chain or recognizable helper names.
+    processes = {pid: Mock(wraps=psutil.Process()) for pid in range(100, 104)}
+    processes[100].cwd.return_value = str(cwd.parent.parent)
+    processes[101].exe.return_value = str(exe)
+    processes[101].open_files.return_value = [SimpleNamespace(path=str(opened))]
+    processes[102].cmdline.return_value = [sys.executable, str(arg), f'--data="{embedded}"']
+    processes[103].open_files.side_effect = psutil.NoSuchProcess(103)
+    # An accessible reference counts even when another account started it.
+    processes[101].uids.return_value = SimpleNamespace(real=-1, effective=-1)
+    processes[101].username.return_value = "different-account"
+    real = psutil.Process
+    monkeypatch.setattr(psutil, "pids", lambda: [os.getpid(), *processes])
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: processes[pid] if pid in processes else real(pid))
+    assert collect(launcher) == [idle.parent.parent]
+    assert all(path.exists() for path in (cwd, exe, opened, arg, embedded, selected))
+
+    processes[103].open_files.side_effect = psutil.AccessDenied(103)
+    retry = candidate(root, "retry")
+    assert collect(launcher) == [retry.parent.parent]
+    # A shell installer can stage outside the lock during a process scan.
+    def stage():
+        retention.mark_install_generation(selected, os.getpid())
+        return [os.getpid()]
+
+    monkeypatch.setattr(psutil, "pids", stage)
+    monkeypatch.setattr(retention, "_installer_is_live", INSTALLER_IS_LIVE)
+    assert collect(launcher) == []
+    assert cwd.exists()
+    retention.finish_install_generation(selected)
+    monkeypatch.setattr(psutil, "pids", lambda: [os.getpid()])
+    processes.clear()
+    monkeypatch.setattr(retention, "_PROCESS_SCAN_SECONDS", 0)
+    assert collect(launcher) == []
+    assert cwd.exists()
+
+
+@pytest.mark.parametrize("other_reference", [True, False])
+def test_consumed_source_snapshot_is_not_a_live_dependency(installation, monkeypatch, other_reference):
+    root, launcher = installation
+    old = activate(root, launcher, "old")
+    current = candidate(root, "current")
+    args = ["--launcher", str(launcher), "--candidate", str(current), "--source-generation", str(old.parent.parent)]
+    monkeypatch.setattr(sys, "argv", [str(current), "__activate-install", *args])
+    caller = Mock(wraps=psutil.Process(), pid=os.getpid())
+    caller.cmdline.return_value = [sys.executable, *sys.argv]
+    other = Mock(wraps=psutil.Process(), pid=9876)
+    other.cmdline.return_value = [sys.executable, *sys.argv] if other_reference else [sys.executable]
+    monkeypatch.setattr(psutil, "pids", lambda: [os.getpid(), other.pid])
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: other if pid == other.pid else caller)
+    upgrade.activate_installer_candidate(upgrade.AtomicActivation(launcher, current, old.parent.parent))
+    assert old.exists() is other_reference
+    assert current.exists()
+
+
+@pytest.mark.parametrize("role", ["unrelated", "kernel", "cloudflared", "sink", "service", "ui"])
+@pytest.mark.parametrize("denied", [psutil.AccessDenied, PermissionError])
+def test_only_anchor_inspection_denial_defers(installation, monkeypatch, role, denied):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    referenced = candidate(root, "referenced")
+    # No PID records. A Windows-style denial must not hide other readable
+    # fields, nor may a same-owner system task pin every installation.
+    process = Mock(wraps=psutil.Process(), pid=os.getpid())
+    process.exe.return_value = sys.executable
+    process.cmdline.return_value = [sys.executable, str(referenced)]
+    process.open_files.side_effect = denied(process.pid)
+    if role == "cloudflared":
+        process.exe.return_value = r"C:\Apps\CLOUDFLARED.EXE"
+        process.cmdline.side_effect = denied(process.pid)
+    elif role == "sink":
+        process.cmdline.return_value = [sys.executable, "-m", "vibe.log_sink", "stdout.log"]
+    elif role == "service":
+        process.cmdline.return_value = [sys.executable, "-m", "vibe.service_main"]
+    elif role == "ui":
+        process.cmdline.return_value = runtime.ui_server_argv(sys.executable, "localhost", 1234)
+    elif role == "kernel":
+        process.exe.return_value = process.cwd.return_value = ""
+        process.cmdline.return_value = []
+        process.open_files.side_effect = None
+        process.open_files.return_value = []
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    collect(launcher)
+    assert idle.exists() is (role not in {"unrelated", "kernel"})
+    assert referenced.exists() is (role != "kernel")
+
+
+def test_registered_shebang_connector_keeps_only_its_live_generation(installation, monkeypatch):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    live = candidate(root, "live")
+    idle = candidate(root, "idle")
+    pid = os.getpid()
+    path = paths.get_runtime_remote_access_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(str(pid))
+    process = Mock(wraps=psutil.Process(), pid=pid)
+    process.is_running.return_value = True
+    process.cwd.return_value = str(live.parent)
+    process.exe.return_value = "/usr/bin/python3"
+    process.cmdline.return_value = ["/usr/bin/python3", "/path/cloudflared"]
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [] and idle.exists()  # A script name alone cannot verify a reused PID.
+    process.cmdline.return_value = ["/usr/bin/python3", "/path/cloudflared", "tunnel", "--metrics", "localhost:1234"]
+    assert collect(launcher) == [idle.parent.parent]
+    assert live.exists()
+
+
+@pytest.mark.parametrize("record", ["pid-file", "candidate-file", "pid", "active", "candidate", "draining"])
+def test_unverifiable_tunnel_record_defers_even_without_visible_identity(installation, monkeypatch, record, caplog):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    pid = os.getpid()
+    path = paths.get_runtime_remote_access_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    if record == "pid-file":
+        path.write_text(str(pid))
+    elif record == "candidate-file":
+        path.with_name("remote-access-cloudflared-candidate.pid").write_text(str(pid))
+    else:
+        path.with_suffix(".json").write_text(json.dumps({record: pid if record == "pid" else {"pid": pid}}))
+    process = Mock(wraps=psutil.Process(), pid=pid)
+    process.is_running.return_value = True
+    process.exe.side_effect = PermissionError()
+    process.cmdline.side_effect = psutil.AccessDenied(pid)
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [] and idle.exists()
+    process.exe.side_effect = process.cmdline.side_effect = None
+    process.exe.return_value = "/bin/unrelated"
+    process.cmdline.return_value = ["/bin/unrelated", "/private/not-cloudflared", "tunnel", "--metrics", "sensitive"]
+    caplog.clear()
+    assert collect(launcher) == [] and idle.exists()  # PID reuse, not verified
+    assert caplog.text.count(f"registered connector pid={pid} failed exe/cmdline identity") == 1
+    assert "sensitive" not in caplog.text and "/private/" not in caplog.text
+    process.exe.return_value = "/bin/cloudflared"
+    process.cmdline.return_value = ["/bin/cloudflared", "tunnel", "run"]
+    assert collect(launcher) == [idle.parent.parent]
+
+
+@pytest.mark.parametrize("record", ["service", "ui"])
+def test_stale_registered_runtime_pid_is_not_an_unrelated_process(installation, monkeypatch, record, caplog):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    path = paths.get_runtime_pid_path() if record == "service" else paths.get_runtime_ui_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_text(str(os.getpid()))
+    process = Mock(wraps=psutil.Process(), pid=os.getpid())
+    process.is_running.return_value = True
+    process.cmdline.return_value = [sys.executable, "-m", "something_else"]
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [] and idle.exists()
+    assert caplog.text.count(f"registered service/UI pid={os.getpid()} failed cmdline identity") == 1
+    process.cmdline.return_value = (
+        [sys.executable, "/app/vibe/service_main.py"] if record == "service"
+        else runtime.ui_server_argv(sys.executable, "localhost", 1234)
+    )
+    assert collect(launcher) == [idle.parent.parent]
+
+
+@pytest.mark.parametrize("argv", [["main.py"], ["-m", "main"]])
+def test_unregistered_main_is_not_an_avibe_anchor(installation, monkeypatch, argv):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    proc = Mock(wraps=psutil.Process())
+    proc.cmdline.return_value = ["python", *argv]
+    proc.cwd.side_effect = proc.exe.side_effect = proc.open_files.side_effect = psutil.AccessDenied()
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    assert collect(launcher) == [idle.parent.parent]
+    candidate(root, "retry")
+    path = paths.get_runtime_pid_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(os.getpid()))
+    assert collect(launcher) == []
+
+
+def test_overlapping_generation_names_keep_the_longest_match(installation, monkeypatch):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    short = candidate(root, "gen")
+    long = candidate(root, "gen old")
+    proc = Mock(wraps=psutil.Process())
+    proc.cwd.return_value = str(long.parent)
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    # Force shorter-first iteration rather than depend on randomized set order.
+    ordered = dict.fromkeys([short.parent.parent, long.parent.parent]).keys()
+    assert retention._live_generations(root, ordered) == {long.parent.parent}
+    assert collect(launcher) == [short.parent.parent]
+    assert long.exists()
+
+
+@pytest.mark.parametrize("case", ["relative", "custom", "legacy", "darwin"])
+def test_path_variants_protect_a_live_reference(installation, monkeypatch, tmp_path, case):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    live = candidate(root, "Café")
+    proc = Mock(wraps=psutil.Process())
+    proc.cwd.return_value = str(root.parent)
+    if case == "relative":
+        arg = str(Path("other") / ".." / live.relative_to(root.parent))
+    elif case == "darwin":
+        monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="darwin", argv=[]))
+        arg = str(live).upper().replace("É", "E\u0301")
+    else:
+        alias = tmp_path / (".vibe_remote" if case == "legacy" else "custom-home")
+        alias.symlink_to(root.parent.parent, target_is_directory=True)
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+        if case == "custom":
+            monkeypatch.setenv("AVIBE_HOME", str(alias))
+        arg = str(alias / live.relative_to(root.parent.parent))
+    proc.cmdline.return_value = [sys.executable, arg]
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    assert collect(launcher) == [idle.parent.parent]
+    assert live.exists()
+
+
+@pytest.mark.parametrize("case", ["incomplete", "changed", "process", "status"])
+def test_scan_safeguards_defer_before_any_deletion(installation, monkeypatch, case):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    idle = candidate(root, "idle")
+    pid = os.getpid()
+    path = paths.get_runtime_remote_access_pid_path()
+    path.parent.mkdir(exist_ok=True, parents=True)
+    proc = Mock(wraps=psutil.Process(), pid=pid)
+    proc.is_running.return_value = True
+    proc.cmdline.return_value = ["cloudflared", "tunnel", "run"]
+    lookup = Mock(return_value=proc)
+    monkeypatch.setattr(psutil, "Process", lookup)
+    if case == "incomplete":
+        monkeypatch.setattr(psutil, "pids", lambda: [])
+    elif case == "changed":
+        def files():
+            path.write_text(str(pid))
+            return []
+        proc.open_files.side_effect = files
+    else:
+        path.write_text(str(pid))
+        (lookup if case == "process" else proc.status).side_effect = psutil.AccessDenied(pid)
+    assert collect(launcher) == [] and idle.exists()
+
+
+@pytest.mark.parametrize("phase", ["scan", "retire"])
+def test_cancel_install_collection_stops_before_next_unit(installation, monkeypatch, phase):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    first, second = candidate(root, "first"), candidate(root, "second")
+    cancel = threading.Event()
+    if phase == "scan":
+        def enumerate_pids():
+            cancel.set()
+            return [os.getpid()]
+        monkeypatch.setattr(psutil, "pids", enumerate_pids)
+        lookup = Mock(wraps=psutil.Process)
+        monkeypatch.setattr(psutil, "Process", lookup)
+    else:
+        retire = retention._retire_installation
+
+        def retire_first(*args):
+            retire(*args)
+            cancel.set()
+        monkeypatch.setattr(retention, "_retire_installation", retire_first)
+    removed = retention.collect_install_generations(launcher, cancel_event=cancel)
+    if phase == "scan":
+        lookup.assert_not_called()
+        assert not removed and first.exists()
+    else:
+        assert removed == [first.parent.parent]
+    assert second.exists()
+
+
+def test_windows_process_paths_ignore_case_and_separator(installation, monkeypatch):
+    root, launcher = installation
+    activate(root, launcher, "selected")
+    old = candidate(root, "Old")
+    idle = candidate(root, "Oldest")
+    process = Mock(wraps=psutil.Process())
+    process.cwd.return_value = str(old.parent).upper().replace("/", "\\")
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32", argv=[]))
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: process)
+    assert collect(launcher) == [idle.parent.parent]
+    assert old.exists()
+
+
+@pytest.fixture
+def idle_controller():
+    from core import controller
+
+    owner = object.__new__(controller.Controller)
+    owner.agent_service = SimpleNamespace(agents={}, retry_pending=AsyncMock())
+    owner.session_handler = SimpleNamespace(evict_idle_sessions=AsyncMock())
+    owner.config = SimpleNamespace()
+    owner._get_idle_cleanup_timeouts = lambda: (0, 0)
+    owner._recover_platform_credentials = AsyncMock()
+    owner._maybe_cleanup_vault_wal = AsyncMock()
+    owner._maybe_checkpoint_sqlite_wal = AsyncMock()
+    owner._maybe_prune_agent_core_disk = AsyncMock()
+    return owner
+
+
+@pytest.mark.parametrize("shutdown", [True, False])
+def test_cancel_install_worker_on_shutdown_or_task_cancellation(idle_controller, monkeypatch, shutdown):
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        signals = []
+        observed = []
+
+        def sweep(*, cancel_event=None):
+            signals.append(cancel_event)
+            loop.call_soon_threadsafe(entered.set)
+            observed.append(cancel_event is not None and cancel_event.wait(3))
+
+        async def first_tick(_seconds):
+            if signals:
+                raise asyncio.CancelledError
+
+        monkeypatch.setattr(retention, "collect_install_generations", sweep)
+        monkeypatch.setattr(asyncio, "sleep", first_tick)
+        task = asyncio.create_task(idle_controller.periodic_cleanup())
+        await asyncio.wait_for(entered.wait(), 3)
+        if shutdown:
+            idle_controller.request_shutdown()
+            assert signals[0] is not None and signals[0].is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return observed
+
+    assert asyncio.run(exercise()) == [True]
+
+
+def test_controller_retries_after_live_selected_marker_off_loop(installation, monkeypatch, idle_controller):
+    from core import controller
+
+    root, launcher = installation
+    selected = activate(root, launcher, "selected")
+    old = candidate(root, "idle")
+    retention.mark_install_generation(selected, os.getpid())
+    monkeypatch.setattr(retention, "_installer_is_live", INSTALLER_IS_LIVE)
+    monkeypatch.setattr(upgrade, "get_running_vibe_path", lambda: str(launcher))
+    owner = idle_controller
+    clock = iter([60, 120, 21660, 43260])
+    now = 0
+    calls = []
+    original = retention.collect_install_generations
+
+    def sweep(**kwargs):
+        calls.append((now, threading.get_ident()))
+        return original(**kwargs)
+
+    async def sleep(seconds):
+        nonlocal now
+        assert seconds == 60
+        if now == 60:
+            assert old.exists()
+            retention.finish_install_generation(selected)
+        now = next(clock, None)
+        if now == 43260:
+            owner.request_shutdown()
+        if now is None:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(controller, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(controller.asyncio, "sleep", sleep)
+    monkeypatch.setattr(retention, "collect_install_generations", sweep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(owner.periodic_cleanup())
+    assert [when for when, _ in calls] == [60, 21660]
+    assert all(thread != threading.get_ident() for _, thread in calls)
+    assert not old.exists() and selected.exists()
 
 
 @pytest.mark.parametrize("state", [None, "future-state", "unknown", "scheduled", "running"])
@@ -490,7 +875,7 @@ def test_windows_official_base_python_child_keeps_redirector_generation(installa
     old = candidate(root, "official-ui")
     monkeypatch.setattr(retention, "_runtime_paths", OFFICIAL_PATHS)
     monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (True, None))
-    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32", argv=[]))
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     paths.get_runtime_ui_pid_path().write_text("123")
     monkeypatch.setattr(retention.psutil, "Process", lambda _: SimpleNamespace(
@@ -513,7 +898,7 @@ def test_windows_redirector_loss_is_not_the_official_child_exiting(
     old = candidate(root, "official-ui")
     monkeypatch.setattr(retention, "_runtime_paths", OFFICIAL_PATHS)
     monkeypatch.setattr(runtime, "service_instance_lock_available", lambda **kwargs: (True, None))
-    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(retention, "sys", SimpleNamespace(platform="win32", argv=[]))
     paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     paths.get_runtime_ui_pid_path().write_text("123")
     inspections = []
@@ -540,7 +925,15 @@ def test_windows_redirector_loss_is_not_the_official_child_exiting(
         parent=parent,
         is_running=lambda: child_state != "exited",
     )
-    monkeypatch.setattr(retention.psutil, "Process", lambda _: child)
+    real = psutil.Process
+    def lookup(pid=None):
+        if pid != 123:
+            return real(pid)
+        if child_state == "exited" and inspections:
+            raise psutil.NoSuchProcess(pid)
+        return child
+
+    monkeypatch.setattr(retention.psutil, "Process", lookup)
     current = activate(root, launcher, "selected")
     must_keep = child_state in {"live", "in-root"} or (
         child_state == "exited" and parent_state == "denied"
@@ -655,7 +1048,11 @@ def test_old_marker_does_not_permanently_pin_retired_generation(installation, mo
     marker = old.parent.parent / retention.INSTALLER_PID
     monkeypatch.setattr(retention, "_installer_is_live", INSTALLER_IS_LIVE)
 
-    def process(_):
+    real = psutil.Process
+
+    def process(pid=None):
+        if pid != 123:
+            return real(pid)
         if condition == "dead":
             raise psutil.NoSuchProcess(123)
         return SimpleNamespace(

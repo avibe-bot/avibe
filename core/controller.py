@@ -212,6 +212,7 @@ def _refresh_status_bubble_config(controller: Any) -> None:
 
 # Idle eviction and the runtime generation sweep run on this cadence.
 _IDLE_SWEEP_INTERVAL_SECONDS = 60
+_INSTALL_GENERATION_SWEEP_SECONDS = 6 * 60 * 60
 # Periodic off-loop SQLite WAL truncation runs at most once per 5 minutes.
 _SQLITE_WAL_CHECKPOINT_INTERVAL_SECONDS = 5 * 60
 # Bounded off-loop disk retention for agent_core/jobs and agent_core/prompts.
@@ -2552,6 +2553,8 @@ class Controller:
         if getattr(self, "_shutdown_requested", False):
             return
         self._shutdown_requested = True
+        if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
+            cancel.set()
         self._service_lock_safe_to_release = False
         loop = getattr(self, "_loop", None)
         if loop is None or loop.is_closed() or not loop.is_running():
@@ -3209,9 +3212,13 @@ class Controller:
         on them, so a saved change applies within one interval without a
         backend restart.
         """
+        self._install_sweep_cancel = cancel = threading.Event()
         try:
             # Recover committed conversions before the first idle interval.
             await self._maybe_cleanup_vault_wal()
+            # Retry startup collection after one idle interval, then slowly.
+            # A handoff or an unreadable process can defer any individual pass.
+            next_install_sweep = 0.0
             while True:
                 await asyncio.sleep(_IDLE_SWEEP_INTERVAL_SECONDS)
                 try:
@@ -3301,12 +3308,27 @@ class Controller:
                     raise
                 except Exception as e:
                     logger.error("Agent-core disk retention sweep failed: %s", e, exc_info=True)
+
+                now = time.monotonic()
+                if now >= next_install_sweep and not getattr(self, "_shutdown_requested", False):
+                    next_install_sweep = now + _INSTALL_GENERATION_SWEEP_SECONDS
+                    try:
+                        from vibe.install_generations import collect_install_generations
+
+                        await asyncio.to_thread(collect_install_generations, cancel_event=cancel)
+                    except Exception:
+                        logger.warning("Install generation sweep deferred", exc_info=True)
         except asyncio.CancelledError:
             logger.info("Idle cleanup loop stopped.")
             raise
+        finally:
+            # Cancelling the asyncio task alone doesn't stop a running thread.
+            cancel.set()
 
     def cleanup_sync(self):
         """Best-effort synchronous cleanup without cross-loop awaits"""
+        if (cancel := getattr(self, "_install_sweep_cancel", None)) is not None:
+            cancel.set()
         if (cancel := getattr(self, "_bot_session_cancel", None)) is not None:
             cancel.set()  # Never join optional Bot maintenance, even when its reader is stalled.
         self._cleanup_owns_loop = True

@@ -1,19 +1,18 @@
-"""Retire managed installations without promising arbitrary old-process longevity.
-
-uv's existing tool receipt identifies an installation, including released
-pre-retention layouts. The selected launcher, this invocation, official runtime
-and install/restart handoffs are protected. Unregistered stale processes and
-commands naming retired directories are outside this recovery-oriented contract.
-"""
+"""Retire recognized, idle uv installations. Live process references only veto deletion."""
 
 from __future__ import annotations
 
 import json
 import logging
+import ntpath
+import os
 from pathlib import Path
 import re
 import shutil
 import sys
+import threading
+import time
+import unicodedata
 
 import psutil
 from packaging.requirements import Requirement
@@ -28,6 +27,10 @@ from config import paths
 from config.atomic_io import read_snapshot, write_atomic
 
 logger = logging.getLogger(__name__)
+# Windows psutil serializes the system handle walk and resolves filenames
+# on dedicated native threads. Even healthy x64 and ARM runners exceed 5s.
+_PROCESS_SCAN_SECONDS = 45 if os.name == "nt" else 5
+_MAX_RETIREMENTS = 16
 INSTALLER_PID = ".avibe-installing"
 
 
@@ -193,12 +196,9 @@ def _invocation_paths() -> set[Path]:
     return {Path(sys.executable).absolute(), Path(sys.prefix).absolute(), Path(__file__).absolute()}
 
 
-def _runtime_paths() -> set[Path]:
-    """Inspect only official service/UI records, never the user's process table."""
-    from vibe import runtime, upgrade
+def _runtime_pids() -> set[int]:
+    from vibe import runtime
 
-    root = upgrade.atomic_uv_install_root().expanduser().resolve()
-    result: set[Path] = set()
     pids: set[int] = set()
     for pid_path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()):
         try:
@@ -225,7 +225,16 @@ def _runtime_paths() -> set[Path]:
         if not owner:
             raise ValueError("official service lock owner could not be identified")
         pids.add(owner)
-    for pid in pids:
+    return pids
+
+
+def _runtime_paths() -> set[Path]:
+    """Keep the stricter identity checks for the official service/UI records."""
+    from vibe import upgrade
+
+    root = upgrade.atomic_uv_install_root().expanduser().resolve()
+    result: set[Path] = set()
+    for pid in _runtime_pids():
         try:
             process = psutil.Process(pid)
             if process.status() == psutil.STATUS_ZOMBIE:
@@ -259,6 +268,174 @@ def _runtime_paths() -> set[Path]:
             continue
         # Access denial or an unknown official launch shape defers this pass.
     return result
+
+
+def _path_key(value: str) -> str:
+    if sys.platform == "win32":
+        return value.replace("\\", "/").casefold()
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFC", value).casefold()
+    return value
+
+
+def _connector_pids() -> set[int]:
+    """Read the active, staging and draining records without importing the UI/API."""
+    path = paths.get_runtime_remote_access_pid_path()
+    pids: set[int] = set()
+    for record in (path, path.with_name("remote-access-cloudflared-candidate.pid")):
+        try:
+            pids.add(int(read_snapshot(record, encoding="utf-8")))
+        except FileNotFoundError:
+            pass
+    try:
+        state = json.loads(read_snapshot(path.with_suffix(".json"), encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    if not isinstance(state, dict):
+        raise ValueError("invalid connector state")
+    if state.get("pid") is not None:
+        pids.add(state["pid"])
+    for key in ("active", "candidate", "draining"):
+        if state.get(key) is not None:
+            pids.add(state[key]["pid"])
+    if any(type(pid) is not int or pid <= 0 for pid in pids):
+        raise ValueError("invalid connector PID")
+    return pids
+
+
+class _UnverifiedHelper(ValueError):
+    """Safe to log: only the registered PID and fixed identity predicate labels."""
+
+
+def _is_cloudflared_name(value: str) -> bool:
+    return ntpath.basename(value.strip("\"'")).casefold() in {"cloudflared", "cloudflared.exe"}
+
+
+def _inspect_process(process: psutil.Process, *, registered: bool, connector: bool) -> tuple[str, str, list[str], list]:
+    """Require complete evidence for our helpers, retain all visible paths otherwise."""
+    from vibe import runtime
+
+    def read(field):
+        try:
+            return field()
+        except (psutil.AccessDenied, PermissionError):
+            logger.debug("Process path field inaccessible during install collection")
+            return None
+
+    cwd = read(process.cwd)
+    exe = read(process.exe)
+    argv = read(process.cmdline) or []
+    files = read(process.open_files)
+    tunnel = any(_is_cloudflared_name(value) for value in (exe or "", *argv[:1]))
+    if connector and not tunnel:
+        command = ["tunnel", "--metrics"]
+        # A shebang shifts the connector command by one. A filename alone could be an editor argument.
+        wrapped = argv[2:4] == command and _is_cloudflared_name(argv[1])
+        if argv[1:3] != command and not wrapped:
+            raise _UnverifiedHelper(f"registered connector pid={process.pid} failed exe/cmdline identity")
+    entry = runtime._service_entry_arg_from_argv(argv)
+    modules = {module for arg, module in zip(argv, argv[1:]) if arg == "-m"}
+    script = ntpath.basename(entry).casefold() if entry else None
+    runtime_entry = (
+        runtime._is_ui_server_argv(argv)
+        or script == "service_main.py"
+        or modules.intersection({"vibe.service_main", "vibe.ui_server"})
+        or (registered and (script == "main.py" or "main" in modules))
+    )
+    if registered and not runtime_entry:
+        raise _UnverifiedHelper(f"registered service/UI pid={process.pid} failed cmdline identity")
+    # log_sink has no PID file: the pipe outlives its launching process.
+    if connector or tunnel or runtime_entry or "vibe.log_sink" in modules:
+        if not cwd or not exe or not argv or files is None or not process.is_running():
+            raise PermissionError("incomplete Avibe process evidence")
+    return cwd or "", exe or "", argv, files or []
+
+
+def _live_generations(
+    root: Path, candidates: set[Path], cancel_event: threading.Event | None = None,
+) -> set[Path]:
+    """Snapshot references, not names or ancestry: detached helpers outlive parents.
+
+    Match logical as well as physical installation paths. Never resolve arbitrary
+    argv against the filesystem (network paths, uv links to a shared Python),
+    log process data, or carry a partial negative result into retirement.
+    """
+    from vibe import upgrade
+
+    deadline = time.monotonic() + _PROCESS_SCAN_SECONDS
+    roots = {root, upgrade.atomic_uv_install_root().expanduser().absolute()}
+    # Config may already have resolved a symlinked custom or migrated home.
+    for home in (os.environ.get(paths.AVIBE_HOME_ENV), Path.home() / paths.LEGACY_HOME_DIRNAME):
+        if home:
+            roots.add(Path(home).expanduser().absolute() / "runtime" / "install-generations")
+    by_path: dict[str, set[Path]] = {}
+    for generation in candidates:
+        for base in roots:
+            by_path.setdefault(_path_key(str(base / generation.name)), set()).add(generation)
+    # Match a whole component (generation names may contain spaces), including
+    # paths embedded in --option=, quoted commands and -c arguments.
+    # A delimiter can itself be part of another generation's name.
+    keys = sorted(by_path, key=len, reverse=True)
+    pattern = re.compile(r"(?:" + "|".join(map(re.escape, keys)) + r''')(?=\Z|[/\s"'=:;,)])''')
+    kept: set[Path] = set()
+
+    def inspect(value: str) -> None:
+        for match in pattern.finditer(_path_key(value)):
+            kept.update(by_path[match.group()])
+
+    # process_iter caches Process.exe across exec and PID reuse. Use fresh
+    # objects without invalidating other controller users' psutil caches.
+    official, connectors = _runtime_pids(), _connector_pids()
+    pids = set(psutil.pids())
+    if os.getpid() not in pids:
+        raise RuntimeError("incomplete process list")
+    # The activating CLI has already checked and consumed --source-generation.
+    # This last argument is a compare-and-swap witness, not a dependency. Its
+    # Windows launcher/venv redirectors relay the exact same arguments.
+    activation = sys.argv[-6:]
+    witnesses: set[int] = set()
+    if len(activation) == 6 and activation[::2] == ["--launcher", "--candidate", "--source-generation"]:
+        witnesses.add(os.getpid())
+        if os.name == "nt":
+            witnesses.update(parent.pid for parent in psutil.Process().parents())
+    anchors = official | connectors
+    for pid in (*anchors, *(pids - anchors)):
+        if cancel_event is not None and cancel_event.is_set():
+            return candidates  # Never authorize deletion from a partial scan.
+        if time.monotonic() >= deadline:
+            raise TimeoutError("process scan budget exhausted")
+        try:
+            try:
+                process = psutil.Process(pid)
+            except (psutil.AccessDenied, PermissionError):
+                if pid in anchors:
+                    raise
+                logger.debug("Unregistered process inaccessible during install collection")
+                continue
+            try:
+                if process.status() == psutil.STATUS_ZOMBIE:
+                    continue
+            except (psutil.AccessDenied, PermissionError):
+                if pid in anchors:
+                    raise
+            cwd, exe, argv, files = _inspect_process(process, registered=pid in official, connector=pid in connectors)
+            inspect(cwd)
+            inspect(exe)
+            if pid in witnesses and argv[-6:] == activation:
+                argv = argv[:-1]
+            for arg in argv:
+                inspect(arg)
+                path = arg.partition("=")[2] if arg.startswith("-") and "=" in arg else arg
+                inspect(os.path.normpath(os.path.join(cwd, path.strip("\"'"))))
+            for opened in files:
+                inspect(opened.path)
+        except (psutil.NoSuchProcess, ProcessLookupError):
+            continue
+    if (official, connectors) != (_runtime_pids(), _connector_pids()):
+        raise RuntimeError("runtime ownership changed during process scan")
+    if time.monotonic() >= deadline:
+        raise TimeoutError("process scan budget exhausted")
+    return kept
 
 
 def _restart_is_unsettled() -> bool:
@@ -320,16 +497,35 @@ def _launcher_targets(
     }
 
 
-def collect_install_generations(launcher: str | Path | None = None) -> list[Path]:
-    """Best-effort retirement after activation or successful runtime startup.
+def _settled_generations(root: Path, selected: Path | None) -> list[Path]:
+    if _restart_is_unsettled():
+        logger.info("Install generation collection deferred: restart in progress")
+        return []
+    generations = [
+        path for path in root.iterdir()
+        if not path.is_symlink() and path.is_dir() and path.resolve().parent == root
+    ]
+    # An explicit marker always counts. Only the legacy PID encoded in
+    # the selected directory name stops mattering on publication.
+    if any(
+        (generation != selected or (generation / INSTALLER_PID).exists())
+        and _installer_is_live(generation)
+        for generation in generations
+    ):
+        logger.info("Install generation collection deferred: installer handoff")
+        return []
+    return generations
 
-    Normally only the selected environment remains. Current invocation/official
-    runtime and concurrent handoffs may retain more temporarily. Old activation
-    receipts and arbitrary old processes are not prerequisites for collection.
-    """
+
+def collect_install_generations(
+    launcher: str | Path | None = None, *, cancel_event: threading.Event | None = None,
+) -> list[Path]:
+    """Best-effort retirement at activation, successful startup and idle sweeps."""
     from vibe import upgrade
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            return []
         root = upgrade.atomic_uv_install_root().expanduser().resolve()
         if not root.is_dir():
             return []
@@ -342,19 +538,9 @@ def collect_install_generations(launcher: str | Path | None = None) -> list[Path
         # Same lock/path as installation, but optional maintenance must not make
         # startup wait behind a long package download.
         with upgrade.atomic_upgrade_lock(timeout_seconds=0):
-            if _restart_is_unsettled():
-                logger.info("Install generation collection deferred: restart in progress")
-                return []
-            generations = [
-                path for path in root.iterdir()
-                if not path.is_symlink() and path.is_dir() and path.resolve().parent == root
-            ]
             selected_generation = upgrade._launcher_generation(launcher_path, root)
-            if any(
-                generation != selected_generation and _installer_is_live(generation)
-                for generation in generations
-            ):
-                logger.info("Install generation collection deferred: installer handoff")
+            generations = _settled_generations(root, selected_generation)
+            if not generations:
                 return []
             managed = {
                 generation: installation for generation in generations
@@ -386,8 +572,26 @@ def collect_install_generations(launcher: str | Path | None = None) -> list[Path
                 generation for path in references
                 if (generation := upgrade._generation_for_path(path, root)) is not None
             )
+            candidates = managed.keys() - kept
+            if not candidates:
+                return []
+            try:
+                kept.update(_live_generations(root, candidates, cancel_event))
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, _UnverifiedHelper) else type(exc).__name__
+                logger.warning("Install generation collection deferred: process scan (%s)", reason)
+                return []
+            # Shell staging can start outside the install lock while we scan.
+            idle = candidates - kept
+            if not idle or set(_settled_generations(root, selected_generation)) != set(generations):
+                return []
             removed = []
-            for generation in managed.keys() - kept:
+            # Finish any deletion already in progress, but don't start another
+            # on shutdown. Background passes hold the install lock for less work.
+            limit = 2 if cancel_event is not None else _MAX_RETIREMENTS
+            for generation in sorted(idle)[:limit]:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 try:
                     _retire_installation(generation, managed[generation][0])
                     removed.append(generation)
