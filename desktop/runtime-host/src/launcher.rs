@@ -1265,6 +1265,7 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "        exact_pids.add(pid)\n",
     "    else:\n",
     "        wildcard_pids.add(pid)\n",
+    "scan_complete = True\n",
     "try:\n",
     "    for conn in psutil.net_connections(kind='tcp'):\n",
     "        record_conn(conn, getattr(conn, 'pid', None))\n",
@@ -1273,15 +1274,20 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    try:\n",
     "        procs = list(psutil.process_iter())\n",
     "    except (psutil.Error, OSError):\n",
+    "        scan_complete = False\n",
     "        procs = []\n",
     "    for proc in procs:\n",
     "        try:\n",
     "            for conn in proc.net_connections(kind='tcp'):\n",
     "                seen_any = True\n",
     "                record_conn(conn, proc.pid)\n",
+    "        except psutil.NoSuchProcess:\n",
+    "            continue\n",
     "        except (psutil.Error, OSError):\n",
+    "            scan_complete = False\n",
     "            continue\n",
     "    if not seen_any:\n",
+    "        scan_complete = False\n",
     "        for pid in list(allowed_pids):\n",
     "            try:\n",
     "                for conn in psutil.Process(pid).net_connections(kind='tcp'):\n",
@@ -1292,7 +1298,7 @@ pub(crate) const VERIFY_ORIGIN_OWNER_SCRIPT: &str = concat!(
     "    sys.exit(4)\n",
     "if exact_pids:\n",
     "    effective_pids = exact_pids\n",
-    "elif unattributed['wildcard']:\n",
+    "elif unattributed['wildcard'] or not scan_complete:\n",
     "    sys.exit(4)\n",
     "elif wildcard_pids:\n",
     "    effective_pids = wildcard_pids\n",
@@ -4187,12 +4193,17 @@ mod tests {
                 "        self.pid = pid\n",
                 "    def ppid(self): return 1\n",
                 "    def net_connections(self, kind='tcp'):\n",
+                "        denied = int(os.environ.get('TEST_PROC_DENIED_PID', '0'))\n",
+                "        if denied and self.pid == denied:\n",
+                "            raise AccessDenied()\n",
                 "        return [_Conn(item['ip'], item['port'], self.pid) for item in _configured_listeners() if item['pid'] == self.pid]\n",
                 "def net_connections(kind='tcp'):\n",
                 "    if os.environ.get('TEST_SYS_DENIED') == '1':\n",
                 "        raise AccessDenied()\n",
                 "    return [_Conn(item['ip'], item['port'], item['pid']) for item in _configured_listeners()]\n",
                 "def process_iter():\n",
+                "    if os.environ.get('TEST_PROC_ITER_EMPTY') == '1':\n",
+                "        return []\n",
                 "    pids = sorted({item['pid'] for item in _configured_listeners() if item.get('pid')})\n",
                 "    return [Process(p) for p in pids]\n",
             ),
@@ -4472,6 +4483,72 @@ mod tests {
             "2",
             "0"
         ));
+
+        // GPT P1 negative test 1: per-process AccessDenied on B (serving 127.0.0.1:5123)
+        // + wildcard A (serving [::]:5123) under global AccessDenied -> scan is incomplete
+        // so wildcard-only evidence MUST REFUSE!
+        assert!(!Command::new(python)
+            .env("PYTHONPATH", &root)
+            .env("AVIBE_VERIFY_HOST", "127.0.0.1")
+            .env("AVIBE_VERIFY_PORT", "5123")
+            .env("TEST_LOCK_PID", "1001")
+            .env("TEST_UI_PID", "1002")
+            .env(
+                "TEST_LISTENERS_JSON",
+                r#"[{"ip":"::","port":5123,"pid":1002},{"ip":"127.0.0.1","port":5123,"pid":2009}]"#,
+            )
+            .env("TEST_LOCK_FREE", "0")
+            .env("TEST_HOME_MATCH", "true")
+            .env("TEST_SYS_DENIED", "1")
+            .env("TEST_PROC_DENIED_PID", "2009")
+            .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run python")
+            .success());
+
+        // GPT P1 negative test 2: allowed-PIDs-only fallback (global AccessDenied +
+        // empty process_iter) + wildcard A ([::]:5123 or 0.0.0.0:5123) -> MUST REFUSE!
+        assert!(!Command::new(python)
+            .env("PYTHONPATH", &root)
+            .env("AVIBE_VERIFY_HOST", "127.0.0.1")
+            .env("AVIBE_VERIFY_PORT", "5123")
+            .env("TEST_LOCK_PID", "1001")
+            .env("TEST_UI_PID", "1002")
+            .env("TEST_LISTENERS_JSON", r#"[{"ip":"0.0.0.0","port":5123,"pid":1002}]"#)
+            .env("TEST_LOCK_FREE", "0")
+            .env("TEST_HOME_MATCH", "true")
+            .env("TEST_SYS_DENIED", "1")
+            .env("TEST_PROC_ITER_EMPTY", "1")
+            .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run python")
+            .success());
+
+        // Exact address+port match on A is UNAFFECTED by an incomplete scan (e.g. macOS root AccessDenied):
+        assert!(Command::new(python)
+            .env("PYTHONPATH", &root)
+            .env("AVIBE_VERIFY_HOST", "127.0.0.1")
+            .env("AVIBE_VERIFY_PORT", "5123")
+            .env("TEST_LOCK_PID", "1001")
+            .env("TEST_UI_PID", "1002")
+            .env(
+                "TEST_LISTENERS_JSON",
+                r#"[{"ip":"127.0.0.1","port":5123,"pid":1002},{"ip":"::1","port":5123,"pid":2009}]"#,
+            )
+            .env("TEST_LOCK_FREE", "0")
+            .env("TEST_HOME_MATCH", "true")
+            .env("TEST_SYS_DENIED", "1")
+            .env("TEST_PROC_DENIED_PID", "2009")
+            .args(["-c", VERIFY_ORIGIN_OWNER_SCRIPT])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run python")
+            .success());
 
         std::fs::remove_dir_all(root).ok();
     }
