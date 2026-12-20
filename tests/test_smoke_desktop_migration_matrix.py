@@ -275,34 +275,49 @@ def test_preseeded_computer_use_writer_and_assertions(tmp_path: Path):
     assert unapp_exc.value.reason == "cu_snapshot_unapproved"
 
 
+def _read_i18n_string(path: Path, dotted_key: str) -> str:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    cur: object = data
+    for segment in dotted_key.split("."):
+        assert isinstance(cur, dict) and segment in cur, f"Missing i18n key {dotted_key!r} in {path}"
+        cur = cur[segment]
+    assert isinstance(cur, str) and cur.strip(), f"Expected non-empty string for {dotted_key!r} in {path}"
+    return cur
+
+
 def test_full_desktop_switch_i18n_lookup_reads_real_en_and_zh_catalogs():
+    skew_key = "settings.computerUse.desktopControl.availability.desktopProfileUnavailable"
     skew = matrix.summarize_full_desktop_switch(
         200,
         {"supported": True, "available": False, "enabled": False, "reason": "desktop_profile_unavailable"},
     )
-    assert skew["i18n_key"] == "settings.computerUse.desktopControl.availability.desktopProfileUnavailable"
-    assert "Avibe Desktop" in (skew["ui_text_en"] or "")
-    assert "Avibe Desktop" in (skew["ui_text_zh"] or "")
+    assert skew["i18n_key"] == skew_key
+    assert skew["ui_text_en"] == _read_i18n_string(matrix.I18N_EN_PATH, skew_key)
+    assert skew["ui_text_zh"] == _read_i18n_string(matrix.I18N_ZH_PATH, skew_key)
 
+    perm_key = "settings.computerUse.desktopControl.availability.accessibility"
     perm = matrix.summarize_full_desktop_switch(
         200,
         {"supported": True, "available": False, "enabled": False, "reason": "accessibility"},
     )
-    assert "Accessibility" in (perm["ui_text_en"] or "")
-    assert "辅助功能" in (perm["ui_text_zh"] or "")
+    assert perm["i18n_key"] == perm_key
+    assert perm["ui_text_en"] == _read_i18n_string(matrix.I18N_EN_PATH, perm_key)
+    assert perm["ui_text_zh"] == _read_i18n_string(matrix.I18N_ZH_PATH, perm_key)
 
+    owner_key = "settings.computerUse.desktopControl.ownerOnly"
     owner = matrix.summarize_full_desktop_switch(403, {"ok": False, "code": "not_owner"})
     assert owner["reason"] == "owner_only"
-    assert "owner" in (owner["ui_text_en"] or "").lower()
-    assert "所有者" in (owner["ui_text_zh"] or "")
+    assert owner["i18n_key"] == owner_key
+    assert owner["ui_text_en"] == _read_i18n_string(matrix.I18N_EN_PATH, owner_key)
+    assert owner["ui_text_zh"] == _read_i18n_string(matrix.I18N_ZH_PATH, owner_key)
 
     unknown = matrix.summarize_full_desktop_switch(
         200,
         {"supported": True, "available": False, "enabled": False, "reason": "future_reason_code"},
     )
     assert unknown["i18n_key"] == matrix.DEFAULT_DESKTOP_CONTROL_UNAVAILABLE_KEY
-    assert unknown["ui_text_en"]
-    assert unknown["ui_text_zh"]
+    assert unknown["ui_text_en"] == _read_i18n_string(matrix.I18N_EN_PATH, matrix.DEFAULT_DESKTOP_CONTROL_UNAVAILABLE_KEY)
+    assert unknown["ui_text_zh"] == _read_i18n_string(matrix.I18N_ZH_PATH, matrix.DEFAULT_DESKTOP_CONTROL_UNAVAILABLE_KEY)
 
 
 def test_version_at_least_pr5885_compares_rc_and_stable_versions():
@@ -715,7 +730,9 @@ def test_assert_case_e_after_desktop_removal_and_markdown_rendering():
     )
     assert "| C1 | gh-v3.2.15rc5 -> gh-v3.2.15rc4 | PASS |" in md
     assert "desktop_profile_unavailable" in md
-    assert "当前 Avibe Desktop 不提供整个桌面操作" in md
+    skew_key = "settings.computerUse.desktopControl.availability.desktopProfileUnavailable"
+    assert _read_i18n_string(matrix.I18N_EN_PATH, skew_key).replace("|", "/") in md
+    assert _read_i18n_string(matrix.I18N_ZH_PATH, skew_key).replace("|", "/") in md
     assert matrix.NO_PROFILE_SKEW_NOTE in md
 
 
