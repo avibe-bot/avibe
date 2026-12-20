@@ -10,6 +10,7 @@
   "permissions": [
     "allow-desktop-migration-status",
     "allow-desktop-migration-dismiss",
-    "allow-desktop-migration-start"
+    "allow-desktop-migration-start",
+    "allow-desktop-migration-ack-outcome"
   ]
 }

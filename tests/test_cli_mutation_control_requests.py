@@ -39,6 +39,12 @@ from core.handlers.cli_requests import _command_arguments, handle_control_reques
 from vibe import cli, internal_client
 
 _ARGV = {
+    "mail.send": ["mail", "send", "--to", "bob", "--subject", "hello", "--body", "hi", "--json"],
+    "mail.reply": ["mail", "reply", "letter", "--body", "hi", "--json"],
+    "mail.list": ["mail", "list", "--json"],
+    "mail.read": ["mail", "read", "a", "b", "--json"],
+    "mail.log": ["mail", "log", "--json"],
+    "mail.purge": ["mail", "purge", "--older-than", "5", "--yes", "--json"],
     "task.add": ["task", "add", "--cron", "0 * * * *", "--message", "hi"],
     "task.update": ["task", "update", "t1", "--name", "n"],
     "task.pause": ["task", "pause", "t1"],

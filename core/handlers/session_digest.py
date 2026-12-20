@@ -63,6 +63,13 @@ def _current(conn, sid, prefix, caller, authority) -> bool:
     return carry.identity == prefix.projection and carry.floor <= prefix.context_seq
 
 
+def _open_envelopes(engine, sid, authority):
+    from storage import envelopes
+
+    with engine.connect() as conn:
+        return envelopes.open_for_sessions(conn, [sid], context=authority, limit=10).get(sid, [])
+
+
 class Digests:
     def __init__(self, engine, controller):
         self.engine = engine
@@ -140,6 +147,8 @@ class Digests:
     async def _run(self, sid, prefix, previous, caller, authority, captures):
         started = _now()
         digest = error = None
+        usage = {}
+        open_rows_handed_in = 0
         detail = ''
         reserved = False
 
@@ -164,8 +173,27 @@ class Digests:
                     return True  # Preserve the original local refusal.
                 conn.exec_driver_sql('BEGIN IMMEDIATE')
                 valid = current(conn)
-                return store.finish(conn, sid, started, digest=digest,
-                                    error=error if valid else 'stale_request') and valid
+                finished = _now()
+                outcome = error if valid else 'stale_request'
+                settled = store.finish(conn, sid, started, digest=digest if valid else None, error=outcome)
+                if not settled:
+                    # Reset/return fences the answer, not the bill. A hard delete
+                    # removes the Session under this same write lock.
+                    if not conn.exec_driver_sql('SELECT 1 FROM agent_sessions WHERE id=?', (sid,)).first():
+                        return False
+                    valid, outcome = False, 'stale_request'
+                store.record_run(
+                    conn,
+                    session_id=sid,
+                    started_at=started,
+                    finished_at=finished,
+                    outcome=outcome or 'ready',
+                    model=prefix.model,
+                    usage=usage,
+                    seconds=(finished - started).total_seconds(),
+                    open_rows_handed_in=open_rows_handed_in,
+                )
+                return valid
 
         # The paired cache trials support the Anthropic protocol; the transport drops
         # the optional hint for a route if a measured side request loses most of its prefix.
@@ -174,8 +202,10 @@ class Digests:
         try:
             transport = SideTransport(self.controller.model_hub_runtime.service, prefix)
             language = 'Chinese' if self.controller.config.language == 'zh' else 'English'
-            prompt = question(started, previous and previous['digest'], language)
-            parsed, usage = await asyncio.wait_for(ask(prompt, transport.send, guards), timeout=120)
+            open_envelopes = await asyncio.to_thread(_open_envelopes, self.engine, sid, authority)
+            open_rows_handed_in = len(open_envelopes)
+            prompt = question(started, previous and previous['digest'], language, open_envelopes)
+            parsed, usage = await asyncio.wait_for(ask(prompt, transport.send, guards, usage_out=usage), timeout=120)
             digest = dict(**parsed, started_at=started.isoformat(), finished_at=_now().isoformat(),
                           context_seq=prefix.context_seq, projection=prefix.projection, model=prefix.model, usage=usage)
         except Rejected as exc:

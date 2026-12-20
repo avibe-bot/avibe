@@ -14,6 +14,7 @@ from pathlib import Path
 
 from sqlalchemy.engine import Connection
 
+from core.agent_input import format_harness_time
 from core.read_attribution import track_read_op
 from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
@@ -70,11 +71,29 @@ def _single(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _open_envelope(item: dict, now: datetime) -> dict:
+    sent = _instant(item.get('created_at'))
+    return {
+        'message_id': item['message_id'],
+        'subject': item['subject'],
+        'expects': item['expects'],
+        'when': item['when'],
+        'sent_time': format_harness_time(sent.astimezone(), compact=True) if sent else None,
+        'age_seconds': max(0, int((now - sent).total_seconds())) if sent else 0,
+        'answered': item.get('answered_at') is not None,
+    }
+
+
+def _envelope_subject(value, limit=60):
+    text = _single(str(value or "")).replace('"', "'")
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
 def _cut(text: str, size: int = 100) -> str:
     if len(text) <= size:
         return text
-    # Keep complete words (including a marker or URL); fall back to an ellipsis
-    # when a single unbroken token exceeds the entire width.
     ends = [m.start() for m in re.finditer(r"\s|(?<=[。！？；，、])", text[:size])]
     return (text[: ends[-1]].rstrip() if ends else "") + "…"
 
@@ -241,6 +260,8 @@ class _DetailBatch:
         self.tasks: dict[str, list[str]] = {}
         self.children: dict[str, tuple[list[str], bool]] = {}
         self.digests: dict[str, dict | None] = {}
+        self.pending: dict[str, Pending] = {}
+        self.queued_counts: dict[str, int] = {}
 
 
 class Roster:
@@ -776,10 +797,19 @@ class Roster:
         opened = envelopes.open_for_sessions(self.conn, ids, context=context, overflow_totals=overflow)
         queued = set()
         for chunk in _chunks(ids, _IN_BATCH_SIZE):
-            queued.update(self.conn.exec_driver_sql(
-                "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued' "
-                f'AND session_id IN ({_placeholders(len(chunk))})', tuple(chunk),
-            ).scalars())
+            if context is None:
+                counts = self.conn.exec_driver_sql(
+                    "SELECT session_id, count(*) FROM message_deliveries WHERE state='queued' "
+                    f'AND session_id IN ({_placeholders(len(chunk))}) GROUP BY session_id', tuple(chunk),
+                )
+                for sid, count in counts:
+                    batch.queued_counts[sid] = count
+                    queued.add(sid)
+            else:
+                queued.update(self.conn.exec_driver_sql(
+                    "SELECT DISTINCT session_id FROM message_deliveries WHERE state='queued' "
+                    f'AND session_id IN ({_placeholders(len(chunk))})', tuple(chunk),
+                ).scalars())
         if context is not None and not context.is_instance_owner:
             # Like the Web queue, never surface another user's Bot inputs.
             for sid in queued.intersection(self.bots):
@@ -868,9 +898,12 @@ class Roster:
                 bodies.add(result["id"])
         self._hydrate(bodies, provenance)
         self._prefetch_parents([self._bodies[mid]["run_id"] for mid in provenance], batch)
-        self._prefetch_watches(valid, batch)
-        self._prefetch_tasks(valid, batch)
-        self._prefetch_children(valid, batch)
+        if self.digest_source.enabled():
+            batch.pending.update(self.pending_for_sessions(valid, context=None, _batch=batch))
+        else:
+            self._prefetch_watches(valid, batch)
+            self._prefetch_tasks(valid, batch)
+            self._prefetch_children(valid, batch)
 
     def session(self, sid):
         if self.hidden(sid):
@@ -1064,6 +1097,7 @@ class Roster:
         last = _snippet(self._bodies[reply["id"]] if reply else None, sentence=True)
         title = _cut(_single(row["title"] or "") or sid)
         goal = goal or title
+        pending = _batch.pending.get(sid)
         defs = list(_batch.watches[sid]) if sid in _batch.watches else [
             ("Watch", _single(r["name"] or r["id"]))
             for r in self.query(
@@ -1091,6 +1125,15 @@ class Roster:
             waits.append(
                 f"+{n}{'+' if more_children else ''} more {'Session' if n == 1 and not more_children else 'Sessions'}"
             )
+        if pending and pending.queued:
+            queued = _batch.queued_counts[sid]
+            waits.append(f"queued input ({queued})")
+        if pending:
+            shown = pending.unanswered[:3]
+            waits.extend(f'open envelope "{_envelope_subject(row["subject"])}"' for row in shown)
+            remaining = pending.asks_open - len(shown)
+            if remaining > 0:
+                waits.append(f"+{remaining} more")
         from_label = (
             ("you" if parent == self.caller else self.ref(parent)) if parent else ("the user" if user_started else None)
         )
@@ -1104,6 +1147,11 @@ class Roster:
             more_definitions_is_lower_bound=len(defs) > COUNT_WINDOW,
             more_sessions_is_lower_bound=more_children,
         )
+        if pending:
+            waits_detail.update(
+                queued_inputs=_batch.queued_counts.get(sid, 0),
+                reply_envelopes=[item['message_id'] for item in pending.unanswered],
+            )
         if sid in self.bots or self.hidden(parent):
             parent = from_label = None
         record = _batch.digests.get(sid)
@@ -1132,6 +1180,9 @@ class Roster:
             last_active_at=row["last_active_at"] or row["created_at"],
             backend=row["backend"],
             digest=digest,
+            **({
+                "open_envelopes": [_open_envelope(item, self.now) for item in pending.envelopes]
+            } if pending and pending.envelopes else {}),
         )
 
     def dispatch_peers(self, sender, *, active_since=None):

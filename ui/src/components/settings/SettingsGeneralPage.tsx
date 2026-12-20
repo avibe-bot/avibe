@@ -19,6 +19,7 @@ import type { TranslationKey } from '../../i18n/types';
 import { useDesktopPetSettings } from '../../lib/useDesktopPetSettings';
 import { AppLockSetting } from './AppLockSetting';
 import { DesktopRemoteUpdateSetting } from './DesktopRemoteUpdateSetting';
+import { DesktopTakeoverSetting } from './DesktopTakeoverSetting';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
 import { useHomePreferences } from '../home/useHomePreferences';
 import { VoiceInputSetting } from '../voice/VoiceConsent';
@@ -337,6 +338,7 @@ export const SettingsGeneralPage: React.FC = () => {
           </SettingsPanel>
         )}
         <DesktopRemoteUpdateSetting />
+        <DesktopTakeoverSetting />
 
         {/* i3LvLl — the autosave contract, stated once for the whole page. */}
         <div className="flex items-center gap-2 text-[12px] text-muted">

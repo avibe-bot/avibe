@@ -36,6 +36,14 @@ def _items(handler):
     return [item for item in items if not item.cursor_only]
 
 
+def _marker_payload(store):
+    with store.engine.connect() as conn:
+        raw = conn.scalar(select(runtime_records.c.payload_json).where(
+            runtime_records.c.id == "mail_notice:bob",
+        ))
+    return json.loads(raw) if raw is not None else None
+
+
 def _send(store):
     letter = store.create("ses_alice", "bob", "secret subject", "private body")
     notify_arrival(store.engine, "bob")
@@ -155,6 +163,184 @@ async def test_owed_requires_all_definitive_unwritten_retirement_facts(mailbox, 
                 message_id="materialized-message",
             ))
         assert not _owed(conn, "bob")
+
+
+async def test_abandoned_claim_with_no_receipt_reowes_marker(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = _rows(store.engine)
+    result = await handler.manager._terminalize_durable_turn_async(
+        delivery["turn_id"], "failed", settled_by=SETTLED_BY_BACKEND_REFRESH,
+        evidence_kind="backend_refresh_start_failed", evidence={"backend": "vibey"},
+        abandon_unaccepted_start=True,
+    )
+    assert result["changed"]
+    with store.engine.connect() as conn:
+        turn = deliveries.get_turn(conn, delivery["turn_id"])
+    retired = _rows(store.engine)[0]
+    assert retired["state"] == "retired" and retired["message_id"] is None
+    assert turn["state"] == "terminal" and turn["start_receipt_outcome"] is None
+    retry, = _items(handler)
+    await handler.process(retry)
+    assert _marker_payload(store)["renotice_count"] == 1
+
+
+async def test_three_re_notices_then_next_arrival_starts_a_fresh_cycle(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    assert _marker_payload(store)["renotice_count"] == 0
+
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    for attempt in range(1, 4):
+        retry, = _items(handler)
+        await handler.process(retry)
+        assert _marker_payload(store)["renotice_count"] == attempt
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+    assert not _items(handler)
+    assert _marker_payload(store)["renotice_count"] == 3
+
+    _send(store)
+    retry, = _items(handler)
+    await handler.process(retry)
+    assert _marker_payload(store)["renotice_count"] == 0
+
+
+async def test_arrival_before_last_claim_does_not_reopen_an_exhausted_cycle(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    new_letter = _send(store)  # This arrival belongs to the next claim's count, not a new cycle.
+
+    for attempt in range(1, 4):
+        retry, = _items(handler)
+        await handler.process(retry)
+        payload = _marker_payload(store)
+        assert payload["renotice_count"] == attempt
+        assert payload["cycle_last_letter"]["id"] == new_letter.id
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+    assert not _items(handler)
+
+
+async def test_partial_purge_does_not_hide_arrival_after_exhaustion(mailbox, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    store, handler = mailbox
+    with monkeypatch.context() as clock:
+        clock.setattr("core.mail._now", lambda: datetime.now(timezone.utc) - timedelta(days=2))
+        _send(store)
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    for _ in range(3):
+        item, = _items(handler)
+        await handler.process(item)
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+    assert not _items(handler)
+    assert store.purge(1) == 1
+    _send(store)
+    assert len(_items(handler)) == 1
+
+
+async def test_claim_refreshes_boundary_after_scan_before_last_renotice(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    for _ in range(2):
+        retry, = _items(handler)
+        await handler.process(retry)
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+
+    item, = _items(handler)  # Scan the final re-notice before its writer claim.
+    between = _send(store)
+    await handler.process(item)
+    payload = _marker_payload(store)
+    assert payload["renotice_count"] == 3
+    assert payload["cycle_last_letter"]["id"] == between.id
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    assert not _items(handler)  # The between-scan arrival was included in the claim.
+    _send(store)  # Only an arrival after that claim re-arms the exhausted cycle.
+    assert len(_items(handler)) == 1
+
+
+async def test_read_clears_an_exhausted_retry_cycle(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    for _ in range(3):
+        item, = _items(handler)
+        await handler.process(item)
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+    assert not _items(handler)
+    store.read_unread("bob", 1, "ses_bob")
+    after_read(store.engine, "bob")
+    assert _marker_payload(store) is None and not _items(handler)
+
+
+async def test_retry_counter_survives_restart(mailbox, managers):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    retry, = _items(handler)
+    await handler.process(retry)
+    assert _marker_payload(store)["renotice_count"] == 1
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+
+    restarted = MailNoticeHandler(managers[1])
+    retry, = _items(restarted)
+    await restarted.process(retry)
+    assert _marker_payload(store)["renotice_count"] == 2
 
 
 async def test_retired_before_native_start_rearms_but_accepted_notice_is_final(mailbox):

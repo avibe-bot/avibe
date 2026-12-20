@@ -767,6 +767,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_migration_status",
         "desktop_migration_dismiss",
         "desktop_migration_start",
+        "desktop_migration_ack_outcome",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -2158,7 +2159,8 @@ fn desktop_migration_commands_are_main_only_and_loopback_scoped() {
         serde_json::json!([
             "allow-desktop-migration-status",
             "allow-desktop-migration-dismiss",
-            "allow-desktop-migration-start"
+            "allow-desktop-migration-start",
+            "allow-desktop-migration-ack-outcome"
         ])
     );
     let patterns = loopback_patterns(&grant);

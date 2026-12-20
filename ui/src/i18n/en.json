@@ -30,6 +30,53 @@
     "systemOff": "Live Activities are off in Settings",
     "settings": "Settings"
   },
+  "desktopTakeover": {
+    "dialog": {
+      "title": "Let Avibe Desktop manage Avibe?",
+      "bodyFirst": "Avibe on this computer was installed from the command line. After the switch, Avibe Desktop starts, stops and updates it; your data, your Sessions and the vibe command in your terminal all stay.",
+      "bodySecond": "The service restarts once during the switch, and work in progress is interrupted. You can switch later in Settings › General.",
+      "declineNote": "If you do not switch, Avibe Desktop only connects to the service you already run; it does not start, stop or update it.",
+      "accept": "Switch to Desktop",
+      "decline": "Not now",
+      "close": "Close",
+      "checking": "Checking version and environment…",
+      "failedRestored": "The switch did not finish, and your command-line Avibe is running again as before (its start-at-login setting too). You can keep using it and try again later in Settings › General.",
+      "unrecoveredCli": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Run vibe start in a terminal, then quit Avibe Desktop and open it again.",
+      "unrecoveredDesktop": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. Quit Avibe Desktop, then open it again.",
+      "unrecoveredReinstall": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here. In a terminal, run the Avibe install script again, then run vibe start, then quit Avibe Desktop and open it again.",
+      "refused": {
+        "databaseAhead": "Your Avibe data uses a newer format than this desktop app supports. Nothing was changed; update Avibe Desktop first, then switch.",
+        "newerRuntime": "Your command-line Avibe (v{{runtimeVersion}}) is newer than this desktop app (v{{appVersion}}). Nothing was changed; update Avibe Desktop first, then switch.",
+        "newerRuntimeNoVersions": "Your command-line Avibe is newer than this desktop app. Nothing was changed; update Avibe Desktop first, then switch.",
+        "versionCheckUnavailable": "Could not check the version of your command-line Avibe. Nothing was changed; try again later.",
+        "databaseCheckUnavailable": "Could not check your Avibe data version. Nothing was changed; try again later.",
+        "unverifiedLauncher": "Could not verify the command-line Avibe installation on this computer. Nothing was changed; re-run the official install script, then try again in Settings › General.",
+        "bundledUnavailable": "This desktop app does not include a built-in Avibe runtime. Nothing was changed.",
+        "targetChanged": "The Avibe service connected to this window changed. Nothing was changed; try again later.",
+        "pendingRecovery": "An earlier switch still needs to finish restoring. Nothing was changed; restart Avibe Desktop first.",
+        "generic": "Could not start the switch right now. Nothing was changed; try again later."
+      }
+    },
+    "toast": {
+      "finished": "Avibe Desktop now manages Avibe"
+    },
+    "settings": {
+      "title": "Manage local Avibe with Desktop",
+      "description": "Avibe Desktop is connected to the Avibe you installed from the command line. After the switch, Desktop starts, stops and updates it, and the vibe command in your terminal keeps working.",
+      "action": "Switch to Desktop",
+      "managed": "On",
+      "managedDescription": "Avibe Desktop starts, stops and updates Avibe; the vibe command in your terminal keeps working.",
+      "reasons": {
+        "newerRuntime": "Update Avibe Desktop before switching",
+        "databaseAhead": "Update Avibe Desktop before switching",
+        "pendingRecovery": "Restart Avibe Desktop to finish restoring the last switch",
+        "versionCheckUnavailable": "Could not check the command-line Avibe version right now",
+        "databaseCheckUnavailable": "Could not check your Avibe data version right now",
+        "unverifiedLauncher": "Re-run the official install script before switching",
+        "generic": "Switching is not available right now"
+      }
+    }
+  },
   "desktopBootstrap": {
     "askVibey": {
       "kept": "Kept on this Mac. It will go into Vibey's message box once you're connected.",
@@ -40,6 +87,7 @@
     "notRunningTitle": "Avibe — not running",
     "shellUnavailable": "Avibe isn't responding. Quit Avibe and open it again.",
     "slowStart": "Still starting. This can take a little while.",
+    "takeoverKeepOpen": "Please keep Avibe open.",
     "genericFailure": "Avibe could not connect to its Runtime.",
     "notices": {
       "preparing": "Getting Avibe ready…",
@@ -107,6 +155,23 @@
         "do": "Free at least {{need}} on the disk that holds the location below, then choose Try again.",
         "why": "This update needs room for the database first, and there isn't enough. Avibe didn't start and nothing was changed.",
         "whyUnconfirmed": "This update needs room for the database first, and there isn't enough. Avibe didn't start."
+      },
+      "takeover_stopping": "Stopping command-line Avibe…",
+      "takeover_starting": "Starting Avibe…",
+      "takeover_updating_cli": "Updating the vibe command in your terminal…",
+      "takeover_rolling_back": "The switch could not finish. Restoring command-line Avibe…",
+      "takeover_recovering": "The last switch did not finish. Restoring…",
+      "takeover_unrecovered_cli": {
+        "do": "Run vibe start in a terminal, then press Try again.",
+        "why": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here."
+      },
+      "takeover_unrecovered_desktop": {
+        "do": "Quit Avibe Desktop, then open it again.",
+        "why": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here."
+      },
+      "takeover_unrecovered_reinstall": {
+        "do": "In a terminal, run the Avibe install script again, then run vibe start, and press Try again.",
+        "why": "The last switch did not finish and could not be undone by itself. Your data and Sessions are still here."
       }
     },
     "tray": {

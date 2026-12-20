@@ -38,10 +38,11 @@ _SUFFIX = ".avibe.email"
 
 
 class MailError(ValueError):
-    def __init__(self, code: str, *, retry_after: int | None = None):
+    def __init__(self, code: str, *, retry_after: int | None = None, hops: int | None = None):
         super().__init__(code)
         self.code = code
         self.retry_after = retry_after
+        self.hops = hops
 
 
 def _unique(pairs: list) -> dict:
@@ -210,9 +211,9 @@ def _sender(conn: Connection, session_id: str) -> str:
 
 
 class MailStore:
-    """The caller supplies the shared engine and current configuration, never a sender address."""
+    """Use the shared engine and current configuration, never a supplied sender address."""
 
-    def __init__(self, engine: Engine, config: V2Config):
+    def __init__(self, engine: Engine, config: V2Config | None = None):
         self.engine = engine
         self.config = config
 
@@ -229,10 +230,20 @@ class MailStore:
                     raise MailError("mailbox_disabled")
             yield conn
 
+    def caller(self, session_id: str, *, owner: bool = False) -> str:
+        """Gate before resolving a caller, including for envelope-only queries."""
+        with self._connection() as conn:
+            if owner:
+                if session_id:
+                    raise MailError("owner_only")
+                return ""
+            return _sender(conn, session_id)
+
     def create(self, session_id: str, to: str, subject: str, body: str, *, reply_to: str | None = None) -> Envelope:
+        config = self.config or V2Config.load(recover=False)
         with self._connection(write=True) as conn:
             sender = _sender(conn, session_id)
-            label = instance_label(self.config)
+            label = instance_label(config)
             target = Address.parse(to, label)
             if target.bot == sender:
                 raise MailError("self_address")
@@ -257,7 +268,7 @@ class MailStore:
             # Replying to an older thread must not reset a recent read's hop floor.
             hops = max(parent.hops + 1 if parent else 0, _inherited_hops(conn, session_id, now))
             if hops > MAX_HOPS:
-                raise MailError("hop_limit")
+                raise MailError("hop_limit", hops=hops)
             _check_rates(conn, sender, target.bot, now)
             unread = _unread_count(conn, target.bot)
             if unread >= MAX_UNREAD:
@@ -284,14 +295,18 @@ class MailStore:
             return _inherited_hops(conn, session_id, _now())
 
     def read_unread(self, bot: str, limit: int, session_id: str) -> list[Letter]:
+        return self.read_batch(bot, limit, session_id)[0]
+
+    def read_batch(self, bot: str, limit: int, session_id: str) -> tuple[list[Letter], int]:
+        """Report the remaining count as of the same transaction that marked the batch."""
         query = select(letters).where(letters.c.read_at.is_(None)).order_by(letters.c.date, letters.c.id)
         return self._read(bot, session_id, query.limit(max(0, min(limit, READ_BATCH))))
 
     def read(self, bot: str, ids: Sequence[str], session_id: str) -> list[Letter]:
         """Explicit rereads also count toward the Session's recent reads."""
-        return self._read(bot, session_id, select(letters).where(letters.c.id.in_(ids)), ids)
+        return self._read(bot, session_id, select(letters).where(letters.c.id.in_(ids)), ids)[0]
 
-    def _read(self, bot, session_id, query, ids=None) -> list[Letter]:
+    def _read(self, bot, session_id, query, ids=None) -> tuple[list[Letter], int]:
         with self._connection(write=True) as conn:
             if _sender(conn, session_id) != bot:
                 raise MailError("not_a_bot")
@@ -299,7 +314,7 @@ class MailStore:
             if ids is not None and set(ids) != rows.keys():
                 raise LookupError("Letter not found")
             if not rows:
-                return []
+                return [], 0
             mark = dict(read_at=_now().isoformat(), read_by_session=session_id)
             changed = conn.execute(letters.update().where(
                 letters.c.id.in_(rows.keys()), letters.c.read_at.is_(None),
@@ -310,7 +325,8 @@ class MailStore:
             rereads = [key for key, row in rows.items() if row["read_at"] is not None]
             if rereads:
                 conn.execute(letters.update().where(letters.c.id.in_(rereads)).values(**mark))
-            return [Letter(**(rows[key] | mark)) for key in (ids if ids is not None else rows)]
+            more = _unread_count(conn, bot) if ids is None else 0
+            return [Letter(**(rows[key] | mark)) for key in (ids if ids is not None else rows)], more
 
     def list_for(
         self, bot: str, *, unread: bool = False, sent: bool = False, limit: int = 50, letter_id: str | None = None,

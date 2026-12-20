@@ -41,30 +41,28 @@ COPY = {
     'digest.tool_refused': 'No tool runs while you write the digest. Answer now with the digest block only.',
 }
 
-QUESTION = """Describe your own work in this conversation for an Agent that coordinates with you and for the owner glancing at a board: your state, what you hold, wait on, are blocked on or still ask, and what changed. Use only what the conversation shows; say so where it does not, and mark an inference `(guess)`. Copy ids exactly as shown above; never make up an id, ask, approval or decision."""
+QUESTION = """Describe your own work in this conversation for an Agent that coordinates with you and for the owner glancing at a board: your state, what you hold, wait on or are blocked on, and what changed. Use only what the conversation shows; say so where it does not, and mark an inference `(guess)`. Copy ids exactly as shown above; never make up an id, ask, approval or decision."""
 WRAPPER = r"""This is a request for a status digest, not new work. Do not call tools; none will run.
 
 {question}
 
 Now: {now}
+{envelopes}
 {earlier}
 
 Answer with one JSON object and nothing else, in exactly this shape:
 
 {{"doing": "Migrating the billing export to the new schema; the dry run passed.",
  "state": "healthy-wait",
- "attention": "none",
  "refs": [
-  {{"relation": "waits-on", "ref": "external", "text": "the nightly export job's 02:00 run"}},
-  {{"relation": "asks", "ref": "spoken", "text": "whether to delete the old exports after the migration"}}
+  {{"relation": "waits-on", "ref": "external", "text": "the nightly export job's 02:00 run"}}
  ],
  "changed": ["Dry run passed on the new schema"],
  "notes": "Nothing is blocked."}}
 
 doing is one line. changed is 1 to 3 items, what changed since your earlier digest. notes is a few sentences: why you are stuck, risks and how serious, anything else a reader should know. Use [] or "" for what you have nothing to say about. Write doing, changed, notes and the text of refs in {language}; keys, ids and values stay as shown. In strings write a line break as \n and a quote as \"; a Session or Bot mention may stay as shown above. Copy no secrets, tokens or personal data.
 state is one of advancing, healthy-wait, stuck, needs-owner, done (nothing in hand) or unknown (only when the conversation does not show it).
-attention is one of none, notice, soon (a person is needed today for the work to continue) or urgent (a person is needed now; waiting causes an irreversible loss). Most digests are none.
-relation is holds, waits-on, blocked-on or asks (a question you put to the owner or a Session, in words, that you believe is still open). ref is a PR (#123 or org/repo#123), a commit, a Session id or a request id as shown above, or owner, external or none; for asks, spoken unless an id shows above."""
+relation is holds, waits-on or blocked-on. ref is a PR (#123 or org/repo#123), a commit, a Session id or a request id as shown above, or owner, external or none."""
 
 STATES = {'advancing', 'healthy-wait', 'stuck', 'needs-owner', 'done', 'unknown'}
 ATTENTION = {'none', 'notice', 'soon', 'urgent'}
@@ -142,8 +140,6 @@ def _fields(doing='', state='', attention='', refs=(), changed=(), notes='', war
         warnings.append('rule:R1')
     if state == 'stuck' and 'blocked-on' not in rels:
         warnings.append('rule:R2')
-    if state == 'needs-owner' and 'asks' not in rels and not any(r['ref'].lower() == 'owner' for r in items):
-        warnings.append('rule:R3')
     return dict(doing=doing, state=state, attention=attention, refs=items, changed=changes,
                 notes=notes, warnings=list(dict.fromkeys(warnings)), raw=raw)
 
@@ -244,16 +240,17 @@ def _read(text):
             refs = []
         changed = data.get('changed')
         changes = [_scalar(c) for c in changed] if isinstance(changed, list) else _scalar(changed).splitlines()
-        return _fields(_scalar(data.get('doing')), _scalar(data.get('state')), _scalar(data.get('attention')),
+        return _fields(_scalar(data.get('doing')), _scalar(data.get('state')), _scalar(data.get('attention', 'none')),
                        refs, changes, _scalar(data.get('notes')), warnings)
     except (ValueError, RecursionError):
         return _unparsed(text)
 
 
 def _previous(digest):
+    # Only what the question asks for: `attention` and `asks` are still read and stored, never shown back.
     tags = digest['tags']
-    return json.dumps({**tags, 'attention': digest['attention'], 'refs': digest['refs'],
-                       'changed': tags['changed'].splitlines()}, ensure_ascii=False)
+    refs = [r for r in digest['refs'] if r['relation'] != 'asks']
+    return json.dumps({**tags, 'refs': refs, 'changed': tags['changed'].splitlines()}, ensure_ascii=False)
 
 
 def _stamp(value: datetime) -> str:
@@ -261,11 +258,43 @@ def _stamp(value: datetime) -> str:
     return stamp[:-2] + ':' + stamp[-2:]
 
 
-def question(now: datetime, previous: dict | None, language: str) -> Question:
+def _envelope_age(now: datetime, created_at: str) -> str:
+    try:
+        seconds = max(0, int((now - datetime.fromisoformat(str(created_at or '').replace('Z', '+00:00'))).total_seconds()))
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds < 60:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m'
+    if seconds < 48 * 3600:
+        return f'{seconds // 3600}h'
+    return f'{seconds // 86400}d'
+
+
+def _envelope_slot(now: datetime, rows) -> str:
+    if not rows:
+        return ''
+    items = []
+    for row in list(rows)[:10]:
+        subject = _line(str(row.get('subject') or '')).replace('"', "'")
+        if len(subject) > 60:
+            subject = subject[:59].rstrip() + '…'
+        if subject:
+            age = _envelope_age(now, row.get('created_at'))
+            items.append(f'"{subject}" ({row.get("expects", "reply")}, {row.get("when", "whenever")}, {age} ago)')
+    if not items:
+        return ''
+    return ("Your open envelopes (rows on the user's board; they stay until you or the user close them): "
+            + '; '.join(items) + '. In notes, name any that is no longer true; this digest closes none.')
+
+
+def question(now: datetime, previous: dict | None, language: str, envelopes=()) -> Question:
     earlier = "You have not written a digest before."
     if previous:
         written = _stamp(datetime.fromisoformat(previous['finished_at']))
         earlier = (f"Your earlier digest, written {written}. It may be out of date: fill `changed` from the difference, "
                    f"and keep one of its claims only if the conversation above still supports it.\n{_previous(previous)}")
-    return Question(WRAPPER.format(question=QUESTION, language=language, now=_stamp(now), earlier=earlier), validate,
+    return Question(WRAPPER.format(question=QUESTION, language=language, now=_stamp(now),
+                                   envelopes=_envelope_slot(now, envelopes), earlier=earlier), validate,
                     COPY['digest.tool_refused'])

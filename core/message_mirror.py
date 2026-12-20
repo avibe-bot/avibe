@@ -561,6 +561,35 @@ def _trace_ids_from_context(context: MessageContext) -> tuple[Optional[str], Opt
     return turn_id, run_id
 
 
+def persist_room_envelope(conn, call, body: str, envelope: dict[str, str],
+                          native_message_id: str | None) -> dict | None:
+    """Mirror an authorized room send, returning private evidence for a silent close."""
+    session_id = call.session_id
+    if not body:
+        created_at = messages_service.canonical_message_timestamp(_now())
+        matched = envelope_store.record(
+            conn, message_id=None, session_id=session_id, envelope=envelope, created_at=created_at,
+            allow_open=False, close_witness_id=call.response_id,
+        )
+        if matched is not None:
+            return {'closes': envelope['closes'], 'closes_matched': matched, 'created_at': created_at}
+        return None
+    session = _session_row(conn, session_id)
+    if not session:
+        raise LookupError(session_id)
+    author_id, author_name = assistant_history.mirror_author(
+        conn, session['agent_id'], session['agent_name'], session['agent_backend'],
+    )
+    row = messages_service.append(
+        conn, scope_id=session['scope_id'], session_id=session_id, platform='avibe', author='agent',
+        source='agent', author_id=author_id, author_name=author_name, message_type='assistant',
+        text=body, content={'kind': 'assistant', 'envelope': envelope}, native_message_id=native_message_id,
+        metadata={'reply_tool_envelope': True},
+    )
+    envelope_store.record(conn, message_id=row['id'], session_id=session_id,
+                          envelope=envelope, created_at=row['created_at'])
+
+
 def persist_agent_message(
     context: MessageContext,
     canonical_type: str,

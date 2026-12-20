@@ -54,6 +54,8 @@ def test_open_reads_share_visibility_order_and_tap_evidence_without_history_scan
         stamp = conn.exec_driver_sql("SELECT answered_at FROM session_envelopes WHERE message_id='old'").scalar_one()
         assert stamp
         event.listen(conn, 'before_cursor_execute', plan)
+        assert envelopes.answer_target(conn, 'child', 'old') == ('old', True)
+        assert any('SEARCH session_envelopes' in line and '(message_id=?)' in line for line in plans), plans
         result = envelopes.open_rows(conn, OWNER)
         read, old = result['rows']
         assert read['expects'] == 'read' and read['answered_at'] is None and read['revision'] == revision([])
@@ -115,6 +117,50 @@ def test_member_cannot_read_or_change_a_private_session_or_see_its_lane(manageme
     assert management_http('viewer')('GET', ROOT).status_code == 403
 
 
+@pytest.mark.parametrize('role,source', [('member', 'public_instance'), ('owner', 'organization_group')])
+@pytest.mark.parametrize('action', ['list', 'overflow', 'dismiss', 'reopen', 'answer'])
+def test_shared_bot_does_not_share_room_envelopes(isolated_state, role, source, action):
+    """Chat access to the Bot grants neither room reads nor authority over guessed receipt IDs."""
+    from core import message_answers
+    from core.bots import BotService
+    from storage.models import messages
+    from vibe.authorization import AuthorizationContext
+
+    with BotService() as bots:
+        bots.ensure_main_bot()
+    sid = 'ses_main'
+    reader = AuthorizationContext(instance_role=role, instance_access_source=source, is_remote=True, subject='reader')
+    direct = AuthorizationContext(instance_role='owner', instance_access_source='owner', is_remote=True, subject='owner')
+    with get_cached_sqlite_engine().begin() as conn:
+        session_digest.update_settings(conn, {'enabled': True})
+        _ask(conn, sid, 'room', content={}, native_message_id='receipt')
+        conn.execute(messages.update().where(messages.c.id == 'room').values(
+            type='assistant', metadata_json='{"reply_tool_envelope":true}',
+        ))
+        _ask(conn, sid, 'chat', t=2)
+        _ask(conn, sid, 'read', t=3, expects='read')
+        if action == 'list':
+            assert [r['message_id'] for r in envelopes.open_for_sessions(conn, [sid])[sid]] == ['read', 'chat', 'room']
+            assert [r['message_id'] for r in envelopes.open_rows(conn, direct)['rows']] == ['read', 'chat', 'room']
+            assert [r['message_id'] for r in envelopes.open_rows(conn, reader)['rows']] == ['read', 'chat']
+        elif action == 'overflow':
+            totals = {}
+            envelopes.open_for_sessions(conn, [sid], context=reader, limit=1, overflow_totals=totals)
+            assert totals == {sid: (1, False)}
+        elif action == 'answer':
+            answer = message_answers.parse(dict(in_reply_to='room', text='Yes', operation_id='guess', revision=revision([])))
+            metadata = {}
+            result = message_answers.prepare(conn, sid, 'reader', answer, context=reader, metadata=metadata)
+            assert result and result['status'] == 404 and result['body']['answer']['outcome'] == 'not_found'
+            assert not metadata
+        else:
+            if action == 'reopen':
+                assert envelopes.change(conn, direct, 'room', reopen=False, check_target=lambda *_: None) == ('ok', sid)
+            result = envelopes.change(conn, reader, 'room', reopen=action == 'reopen', check_target=lambda *_: None)
+            assert result == ('not_found', None)
+            assert envelopes.answer_target(conn, sid, 'room') == ('room', action == 'dismiss')
+
+
 def test_bootstrap_switch_never_advertises_a_forbidden_list(management_http):
     for enabled in (False, True):
         with get_cached_sqlite_engine().begin() as conn:
@@ -151,7 +197,8 @@ def test_envelope_changes_notify_other_readers_only_after_commit(isolated_state,
 
     def record(event_type, data):
         with engine.connect() as reader:
-            observed.append((event_type, data['session_id'], envelopes.is_open(reader, sid, 'ask')))
+            _, is_open = envelopes.answer_target(reader, sid, 'ask')
+            observed.append((event_type, data['session_id'], is_open))
 
     monkeypatch.setattr(broker, 'publish', record)
     client = ui_server.app.test_client()

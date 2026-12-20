@@ -2,38 +2,56 @@
 //! opt-in take-over of a script-installed Avibe Runtime into Desktop's built-in
 //! Runtime.
 //!
-//! All three commands are restricted to the main Workbench WebView on the
+//! All four commands are restricted to the main Workbench WebView on the
 //! active loopback origin (`capabilities/main-desktop-migration.json` +
 //! `pet::is_workbench`), and return only structured codes/versions — never raw
 //! filesystem paths, stderr text, or localized display prose.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use avibe_runtime_host::migration::{
-    current_avibe_home, inspect_offer_status, is_takeover_supported_platform, recover_pending_journal, run_takeover,
-    HostTakeoverOps, JournalRecoveryOutcome, MigrationStore, TakeoverOfferStatus, TakeoverOutcome,
-    TakeoverProgressStep, TakeoverStep, TakeoverTimeouts,
+    classify_unrecovered_state, current_avibe_home, inspect_offer_status_cached, inspect_unrecovered_state,
+    is_takeover_supported_platform, recover_pending_journal, run_takeover, CachedHeavyPrecheck, HostTakeoverOps,
+    JournalRecoveryOutcome, MigrationStore, TakeoverOfferStatus, TakeoverOps, TakeoverOutcome, TakeoverProgressStep,
+    TakeoverStep, TakeoverTimeouts, UnrecoveredStateKind,
 };
-use avibe_runtime_host::{BootstrapTrigger, LoopbackOrigin};
+use avibe_runtime_host::{
+    is_desktop_trampoline, BootstrapNoticeCode, BootstrapStatus, BootstrapTrigger, LoopbackOrigin, Presence,
+};
 use tauri::{AppHandle, Manager, Webview};
 use tokio::sync::Notify;
 
 use crate::{
-    instance_client, notifications, open_workbench, pet, refresh_runtime_tray, spawn_owned_bootstrap,
-    start_runtime_monitor, Shell, TrayRuntimeState, ACTIVITY_BOOTSTRAP, ACTIVITY_MONITOR,
+    instance_client, open_workbench, pet, publish_bootstrap_status, refresh_runtime_tray, return_to_bootstrap_page,
+    spawn_owned_bootstrap, start_runtime_monitor, Shell, TrayRuntimeState, ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE,
+    ACTIVITY_MONITOR,
 };
 
 /// Custom DOM event dispatched to the active Workbench WebView during take-over.
 /// Carries only `{ step: "<code_string>" }` — never localized prose.
 pub(crate) const PROGRESS_EVENT: &str = "avibe:desktop-migration-progress";
 
+/// Outcome of running startup or retry crash-journal recovery for the current home.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupRecoveryResult {
+    /// No pending `in_progress` journal existed for the current home.
+    NonePending,
+    /// Current home's pending journal was positively reconciled (completed or rolled back).
+    Recovered,
+    /// Current home still has an unrecovered journal; `#5882` external fence is
+    /// armed and the shell must show the matching `takeover_unrecovered_*` card.
+    Unrecovered(BootstrapNoticeCode),
+}
+
 pub(crate) struct MigrationController {
     store: MigrationStore,
     in_progress: Arc<AtomicBool>,
     finished: Arc<Notify>,
-    last_outcome: Mutex<Option<TakeoverOutcome>>,
+    next_outcome_id: AtomicU64,
+    last_outcome: Mutex<Option<(u64, TakeoverOutcome)>>,
+    precheck_cache: Mutex<Option<CachedHeavyPrecheck>>,
 }
 
 impl MigrationController {
@@ -42,12 +60,36 @@ impl MigrationController {
             store: MigrationStore::new(record_path),
             in_progress: Arc::new(AtomicBool::new(false)),
             finished: Arc::new(Notify::new()),
+            next_outcome_id: AtomicU64::new(1),
             last_outcome: Mutex::new(None),
+            precheck_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_precheck(&self) -> Option<CachedHeavyPrecheck> {
+        self.precheck_cache.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_cached_precheck(&self, entry: CachedHeavyPrecheck) {
+        if let Ok(mut guard) = self.precheck_cache.lock() {
+            *guard = Some(entry);
+        }
+    }
+
+    fn invalidate_precheck_cache(&self) {
+        if let Ok(mut guard) = self.precheck_cache.lock() {
+            *guard = None;
         }
     }
 
     pub(crate) fn is_in_progress(&self) -> bool {
         self.in_progress.load(Ordering::SeqCst)
+    }
+
+    /// Read-only check for an `in_progress` crash-recovery journal belonging
+    /// specifically to `home`. Never creates or mutates `desktop-migration.json`.
+    pub(crate) fn has_pending_journal_for_home(&self, home: &Path) -> bool {
+        self.store.has_pending_journal(home)
     }
 
     /// Awaits completion of an in-flight take-over without borrowing `tauri::State`
@@ -70,49 +112,128 @@ impl MigrationController {
         })
     }
 
-    fn last_outcome(&self) -> Option<TakeoverOutcome> {
+    fn last_outcome(&self) -> Option<(u64, TakeoverOutcome)> {
         self.last_outcome.lock().ok().and_then(|g| g.clone())
     }
 
-    fn set_last_outcome(&self, outcome: TakeoverOutcome) {
+    fn set_last_outcome(&self, outcome: TakeoverOutcome) -> u64 {
+        let id = self.next_outcome_id.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut guard) = self.last_outcome.lock() {
-            *guard = Some(outcome);
+            *guard = Some((id, outcome));
         }
+        id
+    }
+
+    /// Clears `last_outcome` iff `outcome_id` is `Some(expected_id)` matching
+    /// the currently stored outcome generation. An untagged (`None`) ack is a
+    /// strict no-op so a delayed untagged call can never clear a newer outcome.
+    fn ack_last_outcome(&self, outcome_id: Option<u64>) -> bool {
+        let Some(expected_id) = outcome_id else {
+            return false;
+        };
+        let Ok(mut guard) = self.last_outcome.lock() else {
+            return false;
+        };
+        let matches = matches!(&*guard, Some((stored_id, _)) if *stored_id == expected_id);
+        if matches {
+            *guard = None;
+        }
+        matches
+    }
+}
+
+/// Pure read-only check scoped strictly to the CURRENT `AVIBE_HOME`, used by
+/// `bootstrap_retry` so Desktops with no pending journal for this home (even if
+/// another home has a stale journal) execute the exact existing
+/// `BootstrapTrigger::Retry` path without touching `desktop-migration.json`.
+pub(crate) fn has_pending_journal_for_current_home(app: &AppHandle) -> bool {
+    if !is_takeover_supported_platform() {
+        return false;
+    }
+    let Some(current_home) = current_avibe_home() else {
+        return false;
+    };
+    app.try_state::<MigrationController>()
+        .is_some_and(|controller| controller.has_pending_journal_for_home(&current_home))
+}
+
+/// Maps a live take-over progress step to the bootstrap card notice code shown
+/// while the Workbench's server is down. `Checking` stays in the Workbench
+/// dialog and returns `None`.
+pub(crate) const fn progress_notice_code(step: TakeoverProgressStep) -> Option<BootstrapNoticeCode> {
+    match step {
+        TakeoverProgressStep::Checking => None,
+        TakeoverProgressStep::Stopping => Some(BootstrapNoticeCode::TakeoverStopping),
+        TakeoverProgressStep::Starting => Some(BootstrapNoticeCode::TakeoverStarting),
+        TakeoverProgressStep::UpdatingCli => Some(BootstrapNoticeCode::TakeoverUpdatingCli),
+        TakeoverProgressStep::RollingBack => Some(BootstrapNoticeCode::TakeoverRollingBack),
+    }
+}
+
+/// Maps the engine-derived [`UnrecoveredStateKind`] (from presence, launcher
+/// kind, and runtime pointer validity) 1-to-1 to its closed bootstrap notice code.
+pub(crate) const fn notice_for_unrecovered_kind(kind: UnrecoveredStateKind) -> BootstrapNoticeCode {
+    match kind {
+        UnrecoveredStateKind::CliLauncherIntact => BootstrapNoticeCode::TakeoverUnrecoveredCli,
+        UnrecoveredStateKind::DesktopReopen => BootstrapNoticeCode::TakeoverUnrecoveredDesktop,
+        UnrecoveredStateKind::ReinstallCli => BootstrapNoticeCode::TakeoverUnrecoveredReinstall,
     }
 }
 
 /// Runs startup crash-recovery for any persisted `in_progress` take-over
 /// journal entries BEFORE initial bootstrap starts.
 ///
-/// Startup recovery NEVER stops anything and NEVER hands over. If the current
-/// home has a pending journal whose recovery is `RollbackIncomplete` (or could
-/// not be probed), arms a `#5882` external fence on `Shell.host` and returns
-/// [`BootstrapTrigger::Recovery`] so Desktop stays on the external-recovery-only
-/// route and never falls into `Launch` (which would spawn Desktop's built-in
-/// Runtime or hand over an intervening service).
-/// Returns `true` iff the current home has an unrecovered journal and the
-/// `#5882` external fence was armed so initial startup must use
-/// [`BootstrapTrigger::Recovery`] instead of `Launch`.
-pub(crate) async fn recover_pending_journals_on_startup(app: &AppHandle) -> bool {
+/// Startup recovery NEVER stops anything and NEVER hands over. When the current
+/// home has a pending journal, publishes `takeover_recovering` to the shell's
+/// bootstrap card first. Only positive reconciliation of THAT current home
+/// clears a startup-recovery external fence and returns `Recovered`; stale
+/// journals belonging only to other homes never alter the current home's
+/// external fence or bootstrap trigger.
+pub(crate) async fn recover_pending_journals_on_startup(app: &AppHandle) -> StartupRecoveryResult {
+    run_pending_journal_recovery(app, false).await
+}
+
+/// Runs retry crash-recovery scoped strictly to the CURRENT `AVIBE_HOME`.
+/// Ignores journals for unrelated homes and never clears an external fence
+/// unless THIS home's pending journal was positively reconciled.
+pub(crate) async fn recover_pending_journal_for_current_home(app: &AppHandle) -> StartupRecoveryResult {
+    run_pending_journal_recovery(app, true).await
+}
+
+async fn run_pending_journal_recovery(app: &AppHandle, current_home_only: bool) -> StartupRecoveryResult {
     if !is_takeover_supported_platform() {
-        return false;
+        return StartupRecoveryResult::NonePending;
     }
     let (store, host, diagnostics) = {
         let Some(controller) = app.try_state::<MigrationController>() else {
-            return false;
+            return StartupRecoveryResult::NonePending;
         };
         let Some(shell) = app.try_state::<Shell>() else {
-            return false;
+            return StartupRecoveryResult::NonePending;
         };
         (controller.store.clone(), shell.host.clone(), shell.diagnostics.clone())
     };
-    let pending = store.load_pending_journals();
-    if pending.is_empty() {
-        return false;
-    }
     let current_home = current_avibe_home();
+    let pending: Vec<_> = store
+        .load_pending_journals()
+        .into_iter()
+        .filter(|(home, _)| !current_home_only || current_home.as_deref() == Some(home.as_path()))
+        .collect();
+    if pending.is_empty() {
+        return StartupRecoveryResult::NonePending;
+    }
+    let current_home_has_pending = current_home
+        .as_deref()
+        .is_some_and(|cur| pending.iter().any(|(home, _)| home.as_path() == cur));
+    if current_home_has_pending {
+        publish_bootstrap_status(
+            app,
+            BootstrapStatus::takeover_progress(BootstrapNoticeCode::TakeoverRecovering),
+        );
+    }
     let timeouts = TakeoverTimeouts::default();
-    let mut fence_current_home = false;
+    let mut unrecovered_code: Option<BootstrapNoticeCode> = None;
+    let mut current_home_recovered = false;
     for (home, journal) in pending {
         let is_current_home = current_home.as_deref() == Some(home.as_path());
         let Some(ops) = HostTakeoverOps::for_journal_recovery(host.clone(), &home, &journal) else {
@@ -125,22 +246,43 @@ pub(crate) async fn recover_pending_journals_on_startup(app: &AppHandle) -> bool
                 if let Some(origin) = fallback_origin {
                     host.arm_external_fence_for_startup_recovery(origin, home.clone());
                 }
-                fence_current_home = true;
+                let launcher_is_trampoline = is_desktop_trampoline(&journal.launcher);
+                let kind = classify_unrecovered_state(&Presence::Absent, launcher_is_trampoline, false);
+                unrecovered_code = Some(notice_for_unrecovered_kind(kind));
             }
             continue;
         };
         let outcome = recover_pending_journal(&ops, &store, &home, &journal, &diagnostics, timeouts).await;
-        if is_current_home && outcome == JournalRecoveryOutcome::RollbackIncomplete {
-            let origin = journal
-                .origin
-                .as_deref()
-                .and_then(|raw| LoopbackOrigin::parse(raw).ok())
-                .unwrap_or_else(|| avibe_runtime_host::migration::TakeoverOps::origin(&ops));
-            host.arm_external_fence_for_startup_recovery(origin, home.clone());
-            fence_current_home = true;
+        if is_current_home {
+            match outcome {
+                JournalRecoveryOutcome::RollbackIncomplete => {
+                    let origin = journal
+                        .origin
+                        .as_deref()
+                        .and_then(|raw| LoopbackOrigin::parse(raw).ok())
+                        .unwrap_or_else(|| TakeoverOps::origin(&ops));
+                    host.arm_external_fence_for_startup_recovery(origin, home.clone());
+                    let kind = inspect_unrecovered_state(&ops, &journal.launcher).await;
+                    unrecovered_code = Some(notice_for_unrecovered_kind(kind));
+                }
+                JournalRecoveryOutcome::CompletedAlreadyRunning | JournalRecoveryOutcome::RolledBack => {
+                    current_home_recovered = true;
+                }
+                JournalRecoveryOutcome::NonePending => {}
+            }
         }
     }
-    fence_current_home
+    if let Some(code) = unrecovered_code {
+        StartupRecoveryResult::Unrecovered(code)
+    } else if current_home_recovered {
+        // Recovery positively reconciled the current home's journal and proved
+        // a live service is running. Release any temporary startup-recovery
+        // external fence so bootstrap adopts the live service cleanly.
+        let _ = host.take_external_fence_for_takeover();
+        StartupRecoveryResult::Recovered
+    } else {
+        StartupRecoveryResult::NonePending
+    }
 }
 
 fn ensure_workbench(window: &Webview) -> Result<(), String> {
@@ -160,7 +302,18 @@ fn active_origin_matches(shell: &Shell, expected: &LoopbackOrigin) -> bool {
         .is_some_and(|active| active == *expected)
 }
 
-fn dispatch_progress(app: &AppHandle, step: TakeoverProgressStep) {
+fn dispatch_progress(app: &AppHandle, step: TakeoverProgressStep, navigated: &AtomicBool) {
+    if let Some(notice_code) = progress_notice_code(step) {
+        // Only record `navigated = true` when the window actually navigated to
+        // the bootstrap page; if navigation failed (or instance_client held the
+        // window), later steps and terminal arms will retry it.
+        if !navigated.load(Ordering::SeqCst) && return_to_bootstrap_page(app) {
+            navigated.store(true, Ordering::SeqCst);
+        }
+        publish_bootstrap_status(app, BootstrapStatus::takeover_progress(notice_code));
+        return;
+    }
+
     let Some(window) = instance_client::active_webview(app).filter(pet::is_workbench) else {
         return;
     };
@@ -180,19 +333,22 @@ pub(crate) async fn desktop_migration_status(window: Webview, app: AppHandle) ->
             eligible: false,
             should_prompt: false,
             in_progress: false,
+            managed_by_desktop: false,
             app_version: None,
             runtime_version: None,
             refusal_code: Some("unsupported_platform".to_owned()),
+            last_outcome_id: None,
             last_outcome: None,
         });
     }
-    let (host, store, external, in_progress, last_outcome, origin_ok) = {
+    let (host, store, external, in_progress, last_outcome_pair, origin_ok, has_active_origin) = {
         let shell = app.state::<Shell>();
         let controller = app.state::<MigrationController>();
         let external = shell.host.external_adoption_snapshot();
         let origin_ok = external
             .as_ref()
             .is_some_and(|snapshot| active_origin_matches(&shell, &snapshot.origin) && snapshot.has_launcher);
+        let has_active_origin = shell.active_origin.lock().ok().is_some_and(|guard| guard.is_some());
         (
             shell.host.clone(),
             controller.store.clone(),
@@ -200,17 +356,32 @@ pub(crate) async fn desktop_migration_status(window: Webview, app: AppHandle) ->
             controller.is_in_progress(),
             controller.last_outcome(),
             origin_ok,
+            has_active_origin,
         )
+    };
+    let (last_outcome_id, last_outcome) = match last_outcome_pair {
+        Some((id, outcome)) => (Some(id), Some(outcome)),
+        None => (None, None),
     };
 
     let Some(snapshot) = external else {
+        // L7b: `managed_by_desktop` is true ONLY for homes that were actually
+        // taken over from a CLI install (`migrated_at.is_some()`); a pure
+        // Desktop-only install sees no take-over row in Settings.
+        let was_taken_over = current_avibe_home()
+            .and_then(|home| store.load_for_home(&home))
+            .is_some_and(|record| record.migrated_at.is_some());
+        let managed_by_desktop =
+            has_active_origin && host.has_bundled_runtime() && host.has_owned_runtime() && was_taken_over;
         return Ok(TakeoverOfferStatus {
             eligible: false,
             should_prompt: false,
             in_progress,
+            managed_by_desktop,
             app_version: host.bundled_runtime_version(),
             runtime_version: None,
             refusal_code: None,
+            last_outcome_id,
             last_outcome,
         });
     };
@@ -220,21 +391,33 @@ pub(crate) async fn desktop_migration_status(window: Webview, app: AppHandle) ->
             eligible: false,
             should_prompt: false,
             in_progress,
+            managed_by_desktop: false,
             app_version: host.bundled_runtime_version(),
             runtime_version: None,
             refusal_code: Some("target_changed".to_owned()),
+            last_outcome_id,
             last_outcome,
         });
     }
 
     let ops =
         HostTakeoverOps::new(host, snapshot.origin, snapshot.home).map_err(|_| "http_client_unavailable".to_owned())?;
-    Ok(inspect_offer_status(&ops, &store, true, in_progress, last_outcome).await)
+    let cached = app.state::<MigrationController>().cached_precheck();
+    let (mut status, fresh_cache) =
+        inspect_offer_status_cached(&ops, &store, true, in_progress, last_outcome, cached.as_ref()).await;
+    if let Some(entry) = fresh_cache {
+        app.state::<MigrationController>().set_cached_precheck(entry);
+    }
+    status.last_outcome_id = last_outcome_id;
+    Ok(status)
 }
 
 #[tauri::command]
 pub(crate) fn desktop_migration_dismiss(window: Webview, app: AppHandle) -> Result<(), String> {
     ensure_workbench(&window)?;
+    if !is_takeover_supported_platform() {
+        return Err("unsupported_platform".to_owned());
+    }
     let shell = app.state::<Shell>();
     let controller = app.state::<MigrationController>();
     let home = shell
@@ -248,6 +431,21 @@ pub(crate) fn desktop_migration_dismiss(window: Webview, app: AppHandle) -> Resu
     } else {
         Err("store_write_failed".to_owned())
     }
+}
+
+/// Clears the in-memory `last_outcome` after the Workbench has displayed the
+/// one-time completion toast or restored-failure dialog. Accepts only an
+/// optional opaque monotonic `outcome_id` so a delayed ack cannot clear a newer
+/// outcome; has no filesystem or lifecycle side effects.
+#[tauri::command]
+pub(crate) fn desktop_migration_ack_outcome(
+    window: Webview,
+    app: AppHandle,
+    outcome_id: Option<u64>,
+) -> Result<(), String> {
+    ensure_workbench(&window)?;
+    app.state::<MigrationController>().ack_last_outcome(outcome_id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -306,10 +504,9 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
         )
     };
 
-    notifications::stop(&app);
     refresh_runtime_tray(&app, TrayRuntimeState::Starting);
 
-    let ops = match HostTakeoverOps::new(host, origin.clone(), bound_home) {
+    let ops = match HostTakeoverOps::new(host, origin.clone(), bound_home.clone()) {
         Ok(ops) => ops,
         Err(_) => {
             restore_monitor_after_precheck(&app, origin, activity);
@@ -319,24 +516,48 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
         }
     };
 
+    let navigated = Arc::new(AtomicBool::new(false));
+    app.state::<MigrationController>().invalidate_precheck_cache();
     let progress_app = app.clone();
-    let (outcome, ready_status) = run_takeover(&ops, &store, &diagnostics, TakeoverTimeouts::default(), move |step| {
-        dispatch_progress(&progress_app, step)
-    })
-    .await;
+    let progress_navigated = navigated.clone();
+    let (mut outcome, ready_status) =
+        run_takeover(&ops, &store, &diagnostics, TakeoverTimeouts::default(), move |step| {
+            dispatch_progress(&progress_app, step, &progress_navigated)
+        })
+        .await;
 
-    app.state::<MigrationController>().set_last_outcome(outcome.clone());
+    let was_navigated = navigated.load(Ordering::SeqCst);
+    // L3: `failed_restored` counts as answered (its copy points to Settings ›
+    // General), so mark the first-open offer dismissed and never auto-prompt again.
+    if matches!(outcome, TakeoverOutcome::FailedRestored { .. }) {
+        if let Some(ref home) = bound_home {
+            let _ = store.dismiss_offer(home);
+        }
+    }
+    // Persist `last_outcome` in memory only when a reloaded Workbench needs to
+    // display a one-time completion toast or restored-failure/target-changed dialog
+    // (pre-navigation refusals return directly to the open Workbench dialog;
+    // N1 keep-bundle stays on the healthy Runtime without showing a failure dialog).
+    if matches!(outcome, TakeoverOutcome::Succeeded { .. })
+        || (was_navigated
+            && matches!(
+                outcome,
+                TakeoverOutcome::FailedRestored { .. } | TakeoverOutcome::RefusedTargetChanged
+            ))
+    {
+        app.state::<MigrationController>().set_last_outcome(outcome.clone());
+    }
 
     match (&outcome, ready_status) {
         (TakeoverOutcome::Succeeded { .. }, Some(ready))
         | (TakeoverOutcome::FailedRestoreIncomplete { .. }, Some(ready)) => {
             // Re-enter normal Workbench monitoring on the healthy built-in Runtime
-            // (including N1: when rollback preserved the healthy bundled Runtime
-            // because restoring the original launcher failed, leaving the fence off).
+            // (including Stage 3a / N1 when rollback preserved the healthy bundled
+            // Runtime because restoring the original launcher failed).
             open_workbench(&app, &ready, activity);
         }
-        // Pre-check refusals or pre-stop failures left the original adoption
-        // untouched: resume monitoring the existing external service directly.
+        // Refusals or restored failures before we navigated to the bootstrap card
+        // leave the Workbench open and the original adoption untouched.
         (
             TakeoverOutcome::RefusedUnsupportedPlatform
             | TakeoverOutcome::RefusedBundledUnavailable
@@ -347,26 +568,65 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
             | TakeoverOutcome::RefusedDatabaseAhead
             | TakeoverOutcome::RefusedDatabaseCheckUnavailable
             | TakeoverOutcome::RefusedUnverifiedLauncher { .. }
-            | TakeoverOutcome::FailedRestored {
-                failed_step: TakeoverStep::Precheck | TakeoverStep::JournalWrite | TakeoverStep::AutostartOff,
+            | TakeoverOutcome::FailedRestored { .. },
+            _,
+        ) if !was_navigated => {
+            restore_monitor_after_precheck(&app, origin, activity);
+        }
+        // Post-navigation FailedRestored after a real post-stop rollback already
+        // proved `Presence::Unmanaged` and re-adopted the external service;
+        // navigate back to the Workbench so it displays the one-time dialog.
+        (
+            TakeoverOutcome::FailedRestored {
+                failed_step:
+                    TakeoverStep::StopScript
+                    | TakeoverStep::WaitRelease
+                    | TakeoverStep::StartBundled
+                    | TakeoverStep::BundledReady
+                    | TakeoverStep::InstallTrampoline
+                    | TakeoverStep::RecordCompleted,
                 ..
             },
             _,
         ) => {
-            restore_monitor_after_precheck(&app, origin, activity);
+            let restored = BootstrapStatus::ready(&origin, 0, BootstrapNoticeCode::Adopted);
+            open_workbench(&app, &restored, activity);
         }
-        // Post-stop FailedRestored already re-adopted Presence::Unmanaged into
-        // RuntimeHost during rollback; resume monitoring directly without a reload flash.
-        (TakeoverOutcome::FailedRestored { .. }, _) => {
-            restore_monitor_after_precheck(&app, origin, activity);
-        }
-        // FailedRestoreIncomplete (or unexpected Ready absence): NEVER label the
-        // tray Serving. Activity is already ACTIVITY_BOOTSTRAP, so hand directly
-        // to spawn_owned_bootstrap(..., Recovery) to reflect real service state
-        // under the restored #5882 external fence.
-        _ => {
-            refresh_runtime_tray(&app, TrayRuntimeState::Unreachable);
+        // Post-navigation pre-stop FailedRestored (AutostartOff / JournalWrite)
+        // or step-7b RefusedTargetChanged restored autostart and cleared the
+        // journal without proving service readiness on `origin`. Hand off to
+        // readiness-checked Recovery under the `#5882` external fence instead of
+        // manufacturing a Ready status.
+        (TakeoverOutcome::FailedRestored { .. } | TakeoverOutcome::RefusedTargetChanged, _) => {
             spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery);
+        }
+        // FailedRestoreIncomplete without a healthy Ready bundle (or unexpected
+        // Ready absence): NEVER label the tray Serving. Retry bootstrap-page
+        // navigation whenever it has not succeeded yet, publish the state-matched
+        // `takeover_unrecovered_*` card, and release activity so Retry can recover.
+        _ => {
+            if !navigated.load(Ordering::SeqCst) && return_to_bootstrap_page(&app) {
+                navigated.store(true, Ordering::SeqCst);
+            }
+            let unrecovered_kind = match bound_home
+                .as_deref()
+                .and_then(|home| store.load_for_home(home))
+                .and_then(|record| record.in_progress)
+            {
+                Some(journal) => inspect_unrecovered_state(&ops, &journal.launcher).await,
+                None => classify_unrecovered_state(&ops.probe_bundled_presence().await, false, false),
+            };
+            if let TakeoverOutcome::FailedRestoreIncomplete {
+                unrecovered_kind: ref mut slot,
+                ..
+            } = outcome
+            {
+                *slot = Some(unrecovered_kind);
+            }
+            let unrecovered_code = notice_for_unrecovered_kind(unrecovered_kind);
+            publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(unrecovered_code));
+            refresh_runtime_tray(&app, TrayRuntimeState::Unreachable);
+            let _ = activity.compare_exchange(ACTIVITY_BOOTSTRAP, ACTIVITY_IDLE, Ordering::SeqCst, Ordering::SeqCst);
         }
     }
 
@@ -386,5 +646,234 @@ fn restore_monitor_after_precheck(app: &AppHandle, origin: LoopbackOrigin, activ
     {
         refresh_runtime_tray(app, TrayRuntimeState::Serving(origin.clone()));
         start_runtime_monitor(app.clone(), origin, activity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use avibe_runtime_host::{
+        BootstrapPhase, DiscardStatus, HealthProbe, LaunchError, LaunchWatch, LaunchedRuntime, ResolvedRuntimeLauncher,
+        RuntimeHost, RuntimeHostSettings, RuntimeLauncher,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct AlwaysAbsentProbe;
+
+    #[async_trait::async_trait]
+    impl HealthProbe for AlwaysAbsentProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected_runtime_id: Option<&str>) -> Presence {
+            Presence::Absent
+        }
+    }
+
+    struct CountingStubLauncher {
+        origin: LoopbackOrigin,
+        launches: Arc<AtomicUsize>,
+    }
+
+    impl ResolvedRuntimeLauncher for CountingStubLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(self.origin.clone())
+        }
+
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: LaunchWatch::default(),
+            })
+        }
+    }
+
+    impl RuntimeLauncher for CountingStubLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(Self {
+                origin: self.origin.clone(),
+                launches: self.launches.clone(),
+            }))
+        }
+    }
+
+    #[test]
+    fn ack_outcome_requires_matching_generation_and_never_touches_disk() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let record_path = dir.path().join("desktop-migration.json");
+        let controller = MigrationController::new(record_path.clone());
+        assert_eq!(controller.last_outcome(), None);
+
+        let first_id = controller.set_last_outcome(TakeoverOutcome::FailedRestored {
+            failed_step: TakeoverStep::StartBundled,
+            reason: None,
+        });
+        let second_id = controller.set_last_outcome(TakeoverOutcome::Succeeded {
+            origin: "http://127.0.0.1:5123".to_owned(),
+        });
+        assert!(second_id > first_id);
+
+        // Untagged (None) ack is a strict no-op and must not clear any outcome.
+        assert!(!controller.ack_last_outcome(None));
+        assert!(matches!(
+            controller.last_outcome(),
+            Some((id, TakeoverOutcome::Succeeded { .. })) if id == second_id
+        ));
+
+        // A delayed ack for the older outcome must not clear the newer one.
+        assert!(!controller.ack_last_outcome(Some(first_id)));
+        assert!(matches!(
+            controller.last_outcome(),
+            Some((id, TakeoverOutcome::Succeeded { .. })) if id == second_id
+        ));
+
+        // Acking the matching generation clears it without creating or mutating disk state.
+        assert!(controller.ack_last_outcome(Some(second_id)));
+        assert_eq!(controller.last_outcome(), None);
+        assert!(
+            !record_path.exists(),
+            "acking last_outcome must never write or create desktop-migration.json"
+        );
+    }
+
+    #[test]
+    fn current_home_journal_check_is_read_only_and_ignores_other_homes_stale_journals() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home_a = dir.path().join("home-a");
+        let home_b = dir.path().join("home-b");
+        std::fs::create_dir_all(&home_a).expect("home_a");
+        std::fs::create_dir_all(&home_b).expect("home_b");
+        let record_path = dir.path().join("desktop-migration.json");
+
+        // Fresh install / no store file: false and zero disk writes.
+        let fresh = MigrationController::new(record_path.clone());
+        assert!(!fresh.has_pending_journal_for_home(&home_b));
+        assert!(
+            !record_path.exists(),
+            "checking for pending journals must not create desktop-migration.json"
+        );
+
+        // Stale unresolvable journal on home A while current home B has adopted
+        // an external service and has NO journal of its own:
+        assert!(fresh.store.begin_in_progress(
+            &home_a,
+            dir.path().join("missing-vibe-a"),
+            false,
+            Some("http://127.0.0.1:5123".to_owned()),
+            None,
+        ));
+        assert!(fresh.has_pending_journal_for_home(&home_a));
+        assert!(
+            !fresh.has_pending_journal_for_home(&home_b),
+            "stale journal on home A must not trigger retry recovery on home B"
+        );
+
+        // Verify adopted-then-absent home B with ONLY stale A pending:
+        // 1. Retry routes straight to BootstrapTrigger::Retry (no recovery of A).
+        // 2. Real RuntimeHost::bootstrap(..., Retry) honors B's external fence,
+        //    makes ZERO launcher calls, and returns ExternalServiceUnavailable.
+        // 3. desktop-migration.json is byte-for-byte unchanged (zero writes after seed).
+        let before_bytes = std::fs::read(&record_path).expect("seeded store bytes");
+        let origin_b = LoopbackOrigin::parse("http://127.0.0.1:5124").expect("origin_b");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let host = RuntimeHost::new(
+            Arc::new(AlwaysAbsentProbe),
+            Arc::new(CountingStubLauncher {
+                origin: origin_b.clone(),
+                launches: launches.clone(),
+            }),
+            RuntimeHostSettings {
+                ready_timeout: std::time::Duration::from_millis(20),
+                poll_interval: std::time::Duration::from_millis(5),
+                ..RuntimeHostSettings::default()
+            },
+        );
+        host.arm_external_fence_for_startup_recovery(origin_b.clone(), home_b.clone());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let status = rt.block_on(host.bootstrap(&DiscardStatus, BootstrapTrigger::Retry));
+        assert_eq!(status.phase, BootstrapPhase::Failed);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "Retry on adopted-then-absent B must never launch a bundled runtime"
+        );
+        assert_eq!(
+            std::fs::read(&record_path).expect("after store bytes"),
+            before_bytes,
+            "Retry on B must perform zero writes to desktop-migration.json"
+        );
+    }
+
+    #[test]
+    fn progress_notice_code_keeps_checking_in_workbench_and_maps_live_steps_to_bootstrap_card() {
+        assert_eq!(progress_notice_code(TakeoverProgressStep::Checking), None);
+        assert_eq!(
+            progress_notice_code(TakeoverProgressStep::Stopping),
+            Some(BootstrapNoticeCode::TakeoverStopping)
+        );
+        assert_eq!(
+            progress_notice_code(TakeoverProgressStep::Starting),
+            Some(BootstrapNoticeCode::TakeoverStarting)
+        );
+        assert_eq!(
+            progress_notice_code(TakeoverProgressStep::UpdatingCli),
+            Some(BootstrapNoticeCode::TakeoverUpdatingCli)
+        );
+        assert_eq!(
+            progress_notice_code(TakeoverProgressStep::RollingBack),
+            Some(BootstrapNoticeCode::TakeoverRollingBack)
+        );
+    }
+
+    #[test]
+    fn unrecovered_notice_maps_engine_state_table_facts_directly() {
+        // Stages 1–2: script launcher intact, not serving Mine -> CLI vibe start + Retry.
+        assert_eq!(
+            notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Absent, false, false)),
+            BootstrapNoticeCode::TakeoverUnrecoveredCli
+        );
+        assert_eq!(
+            notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Unmanaged, false, false)),
+            BootstrapNoticeCode::TakeoverUnrecoveredCli
+        );
+        // Stage 3b: Mine { ready: true } serving under fence (script launcher) -> Quit & reopen, no Retry.
+        assert_eq!(
+            notice_for_unrecovered_kind(classify_unrecovered_state(
+                &Presence::Mine { ready: true },
+                false,
+                false
+            )),
+            BootstrapNoticeCode::TakeoverUnrecoveredDesktop
+        );
+        // Mine { ready: false } with script launcher cannot complete case (a) -> CLI Retry.
+        assert_eq!(
+            notice_for_unrecovered_kind(classify_unrecovered_state(
+                &Presence::Mine { ready: false },
+                false,
+                false
+            )),
+            BootstrapNoticeCode::TakeoverUnrecoveredCli
+        );
+        // Stage 4a-i/ii: Mine { ready: true } serving under fence with trampoline + usable pointer -> Quit & reopen.
+        assert_eq!(
+            notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Mine { ready: true }, true, true)),
+            BootstrapNoticeCode::TakeoverUnrecoveredDesktop
+        );
+        // Every non-serving or unusable-pointer trampoline state (4a-iii, 4b, Unknown, Mine{ready:false}) -> Reinstall CLI.
+        for (presence, pointer_valid) in [
+            (Presence::Absent, true),
+            (Presence::Absent, false),
+            (Presence::Unknown, true),
+            (Presence::Mine { ready: false }, true),
+            (Presence::Mine { ready: true }, false),
+        ] {
+            assert_eq!(
+                notice_for_unrecovered_kind(classify_unrecovered_state(&presence, true, pointer_valid)),
+                BootstrapNoticeCode::TakeoverUnrecoveredReinstall,
+                "presence={presence:?} pointer_valid={pointer_valid}"
+            );
+        }
     }
 }

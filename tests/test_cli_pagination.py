@@ -102,7 +102,14 @@ def test_all_collection_commands_share_bounded_pagination_contract() -> None:
         if path[-1] == "list" and path[-1] != "ls"
     }
 
-    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands
+    # A newest-N window, not a page through the mailbox history.
+    recent_commands = {("mail", "list"), ("mail", "log")}
+    assert discovered_list_commands <= collection_commands | fixed_page_commands | whole_commands | recent_commands
+    for path in recent_commands:
+        leaf = _command_parser(path)
+        flags = _parser_flags(leaf)
+        assert "--limit" in flags and not {"--all", "--page"} & flags, path
+        assert leaf.get_default("limit") == 50
     for path in collection_commands:
         flags = _parser_flags(_command_parser(path))
         assert "--page" in flags, path

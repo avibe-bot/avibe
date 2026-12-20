@@ -487,3 +487,70 @@ export function computerUseShellActions(): {
     openPermission: async (pane) => { await invoke('computer_use_open_permission', { pane }); },
   };
 }
+
+export type DesktopUnrecoveredStateKind =
+  | 'cli_launcher_intact'
+  | 'desktop_reopen'
+  | 'reinstall_cli';
+
+/** Closed outcome codes returned by `desktop_migration_start` and `last_outcome`. */
+export type DesktopTakeoverOutcome =
+  | { code: 'succeeded'; origin: string }
+  | { code: 'refused_bundled_unavailable' }
+  | { code: 'refused_target_changed' }
+  | { code: 'refused_pending_recovery' }
+  | { code: 'refused_newer_runtime'; app_version: string; runtime_version: string }
+  | { code: 'refused_version_check_unavailable' }
+  | { code: 'refused_database_ahead' }
+  | { code: 'refused_database_check_unavailable' }
+  | { code: 'refused_unverified_launcher'; reason: string }
+  | { code: 'refused_unsupported_platform' }
+  | { code: 'failed_restored'; failed_step: string; reason?: string }
+  | {
+      code: 'failed_restore_incomplete';
+      failed_step: string;
+      reason?: string;
+      unrecovered_kind?: DesktopUnrecoveredStateKind;
+    };
+
+/** Typed status payload returned by `desktop_migration_status` to the Workbench. */
+export type DesktopTakeoverStatus = {
+  eligible: boolean;
+  should_prompt: boolean;
+  in_progress: boolean;
+  managed_by_desktop?: boolean;
+  app_version?: string;
+  runtime_version?: string;
+  refusal_code?: string;
+  last_outcome_id?: number;
+  last_outcome?: DesktopTakeoverOutcome;
+};
+
+export type DesktopMigrationActions = {
+  status: () => Promise<DesktopTakeoverStatus>;
+  dismiss: () => Promise<void>;
+  start: () => Promise<DesktopTakeoverOutcome>;
+  ackOutcome: (outcomeId?: number) => Promise<void>;
+};
+
+/**
+ * CLI-to-Desktop Runtime take-over commands owned by the local Desktop shell.
+ * Restricted to the main Workbench window on loopback by Tauri capability
+ * `main-desktop-migration.json`; browsers and older shells return `null` or
+ * reject and simply hide the surface.
+ */
+export function desktopMigrationActions(): DesktopMigrationActions | null {
+  const invoke = desktopUpdateInvoke();
+  if (!invoke) return null;
+  return {
+    status: async () => (await invoke('desktop_migration_status')) as DesktopTakeoverStatus,
+    dismiss: async () => { await invoke('desktop_migration_dismiss'); },
+    start: async () => (await invoke('desktop_migration_start')) as DesktopTakeoverOutcome,
+    ackOutcome: async (outcomeId) => {
+      await invoke(
+        'desktop_migration_ack_outcome',
+        outcomeId === undefined ? undefined : { outcomeId },
+      );
+    },
+  };
+}

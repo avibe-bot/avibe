@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -333,6 +333,241 @@ def test_migration_refuses_show_auth_and_socket_reconnect_before_storage(monkeyp
         forbidden.assert_not_called()
 
 
+def _enable_show_prewarm(monkeypatch):
+    from core import show_runtime
+    from vibe import api
+
+    monkeypatch.setattr(ui_server, '_wait_for_ui_host_ready', AsyncMock())
+    monkeypatch.setenv('VIBE_STARTUP_SHOW_PAGE_PREWARM_LIMIT', '1')
+    monkeypatch.setattr(api, 'reconcile_startup_dependencies', lambda: {
+        'ok': True, 'show_runtime': {'policy': {'state': 'allowed'}, 'install': {'state': 'installed'}},
+    })
+    monkeypatch.setattr(show_runtime, 'prewarm_show_runtime', AsyncMock(return_value=SimpleNamespace(available=True)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route, reads', [
+    ('prewarm', ['list_page'] * 3),
+    ('read', ['get']),
+    ('apply', ['get']),
+    ('private', ['require_access']),
+    ('private_hmr', ['require_access']),
+    ('public_hmr', ['get_by_share_id']),
+    ('callback', ['get_by_share_id', 'get_access']),
+    ('public', ['get_by_share_id', 'require_access', 'get_access']),
+    ('guest', ['get_by_share_id', 'get', 'get_access']),
+])
+async def test_show_store_lifetime_stays_on_one_worker(monkeypatch, route, reads):
+    from core import show_pages
+    from vibe import show_identity
+    from vibe.authorization import instance_owner_context
+
+    loop_thread = threading.get_ident()
+    page = SimpleNamespace(session_id='ses123', visibility='limited')
+    active = set()
+    calls = []
+
+    class Store:
+        def __init__(self):
+            self.owner = threading.get_ident()
+            assert self.owner != loop_thread
+            active.add(self)
+
+        def record(self, method):
+            assert self in active and threading.get_ident() == self.owner
+            calls.append(method)
+
+        def require_access(self, session_id, *, user_context):
+            self.record('require_access')
+            raise show_pages.ShowPageError('Denied', code='resource_access_forbidden')
+
+        def get_by_share_id(self, share_id):
+            self.record('get_by_share_id')
+            return None if route == 'guest' else page
+
+        def get(self, session_id):
+            self.record('get')
+            return page if route == 'guest' else None
+
+        def list_page(self, **kwargs):
+            self.record('list_page')
+            return SimpleNamespace(items=[])
+
+        def get_access(self, session_id):
+            self.record('get_access')
+            return None
+
+        def close(self):
+            assert threading.get_ident() == self.owner
+            active.remove(self)
+
+    def context(*args):
+        assert not active, 'store held across context resolution'
+        return instance_owner_context()
+
+    monkeypatch.setattr(show_pages, 'ShowPageStore', Store)
+    monkeypatch.setattr(ui_server, '_load_remote_access_config', V2Config.default)
+    with ui_server.app.test_request_context('/p/share/'):
+        if route == 'prewarm':
+            _enable_show_prewarm(monkeypatch)
+            await ui_server._reconcile_startup_dependencies_task()
+        elif route in ('read', 'apply'):
+            payload = {'page_id': 'ses123'}
+            handler = ui_server.show_page_access_settings_read
+            if route == 'apply':
+                payload.update(expected_revision=1, target_access_mode='private', target_share_id=None, target_emails=[])
+                handler = ui_server.show_page_access_settings_apply
+            with ui_server.app.test_request_context(
+                f'/api/show-pages/ses123/access-settings/{route}', method='POST', json=payload,
+            ):
+                _, status = await handler('ses123')
+                assert status == 404
+        elif route.endswith('_hmr'):
+            monkeypatch.setattr(ui_server, '_show_runtime_hmr_origin_allowed', lambda ws: True)
+            monkeypatch.setattr(ui_server, '_websocket_is_local_request', lambda *args: True)
+            ws = AsyncMock()
+            if route == 'private_hmr':
+                await ui_server.show_runtime_hmr_websocket(ws, 'ses123')
+            else:
+                await ui_server.public_show_runtime_hmr_websocket(ws, 'share')
+            ws.close.assert_awaited_once_with(code=1008)
+        elif route == 'private':
+            await ui_server.serve_private_show_page('ses123', '')
+        elif route == 'callback':
+            state = SimpleNamespace(share_id='share', nonce='nonce')
+            monkeypatch.setattr(ui_server, '_auth_rate_limited', lambda: False)
+            monkeypatch.setattr(ui_server, '_show_identity_callback_fields', AsyncMock(return_value={}))
+            monkeypatch.setattr(show_identity, 'read_show_identity_state', Mock(return_value=state))
+            monkeypatch.setattr(show_identity, 'verify_show_identity_assertion', Mock())
+            await ui_server.complete_show_identity_login()
+        else:
+            lease = SimpleNamespace(page_id='ses123') if route == 'guest' else None
+            monkeypatch.setattr(ui_server, '_show_guest_lease', lambda *args: lease)
+            monkeypatch.setattr(ui_server, '_show_public_editor_context', context)
+            monkeypatch.setattr(ui_server, '_show_public_authenticated_context', context)
+            await ui_server.serve_public_show_page('share', '')
+    assert calls == reads
+    assert not active
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route', ['append', 'list', 'replay', 'settle', 'retire'])
+async def test_show_event_store_lifetime_stays_on_one_worker(monkeypatch, route):
+    from core import show_session_events
+    from storage import message_deliveries
+
+    loop_thread = threading.get_ident()
+    calls = []
+
+    class Store:
+        def __init__(self):
+            self.owner = threading.get_ident()
+            assert self.owner != loop_thread
+            calls.append('open')
+
+        def record(self, method):
+            assert self.owner == threading.get_ident()
+            calls.append(method)
+
+        def append(self, *args, **kwargs):
+            self.record('append')
+            return {'id': 'evt', 'session_id': 'ses123'}
+
+        def list(self, *args, **kwargs):
+            self.record('list')
+            return {'events': [{'id': 'evt'}]}
+
+        def get_event(self, *args):
+            self.record('get_event')
+            return None
+
+        def close(self):
+            self.record('close')
+
+    monkeypatch.setattr(ui_server, '_load_remote_access_config', V2Config.default)
+    monkeypatch.setattr(show_session_events, 'ShowSessionEventStore', Store)
+    if route in ('retire', 'settle'):
+        monkeypatch.setattr(internal_client, 'dispatch_async', AsyncMock(return_value={
+            'status_code': 202 if route == 'settle' else 400,
+        }))
+        monkeypatch.setattr(message_deliveries, 'retire_reserved', Mock(return_value=True))
+        await ui_server._run_show_event_dispatch({
+            'session_id': 'ses123', 'id': 'evt', 'delivery_id': 'd',
+            'delivery': {'id': 'd', 'state': 'reserved', 'dispatch_text': 'hello'},
+        })
+        assert calls == ['open', 'get_event', 'close']
+    elif route == 'append':
+        monkeypatch.setattr(ui_server, '_publish_show_session_event', lambda event: calls.append('publish'))
+        with ui_server.app.test_request_context('/api/show/sessions/ses123/events', method='POST'):
+            await ui_server._show_event_response_from_payload('ses123', {})
+        assert calls == ['open', 'append', 'close', 'publish']
+    else:
+        with ui_server.app.test_request_context('/show/ses123/__show/events'):
+            if route == 'list':
+                await ui_server._show_events_response('ses123')
+            else:
+                response = await ui_server._show_events_stream(
+                    'ses123', fence=AsyncMock(), public=True, public_share_id='share',
+                )
+                iterator = response.body_iterator
+                try:
+                    await anext(iterator)  # connected
+                    assert 'evt' in await anext(iterator)
+                    assert calls[-1] == 'close'  # no live store across a yield
+                finally:
+                    await iterator.aclose()
+        assert calls == ['open', 'list', 'close']
+
+
+def _assert_cold_show_during_backup(monkeypatch, client, db, operation, *, events=False):
+    from core import show_pages, show_session_events
+    from storage import importer
+
+    # The service prepared the home, but the UI process has no memo and the
+    # bound home's deferred context still prevents a read-only fast path.
+    importer.reset_ensured_sqlite_state()
+    assert not importer.probe_current_sqlite_state(db)
+    waiting = threading.Event()
+    opened, closed = [], []
+
+    module = show_session_events if events else show_pages
+    store_type = module.ShowSessionEventStore if events else module.ShowPageStore
+
+    class ObservedStore(store_type):
+        def __init__(self):
+            opened.append(threading.get_ident())
+            super().__init__()
+
+        def close(self):
+            super().close()
+            closed.append(threading.get_ident())
+
+    class ObservedLock(lock.MigrationFileLock):
+        def acquire(self):
+            if self.lock_path == lock.migration_lock_path_for(db) and threading.get_ident() in opened:
+                waiting.set()
+            super().acquire()
+
+    monkeypatch.setattr(module, store_type.__name__, ObservedStore)
+    monkeypatch.setattr(importer, 'MigrationFileLock', ObservedLock)
+    # Release the lock before joining the request, even on a probe timeout.
+    with ThreadPoolExecutor(1) as requests:
+        with lock.MigrationFileLock(lock.migration_lock_path_for(db), timeout_seconds=0):
+            show = requests.submit(operation)
+            assert waiting.wait(3), 'Show lookup never entered SQLite repair'
+            start = time.monotonic()
+            health = client.get('/health', timeout=.4)
+            assert health.status_code == 200 and health.json() == {'status': 'ok'}
+            ready = client.get('/ready', timeout=.4)
+            assert ready.status_code == 200 and ready.json()['ready'] is True
+            assert client.get('/', timeout=.4).status_code == 200
+            assert time.monotonic() - start < .5
+            assert not show.done()
+        result = show.result(timeout=5)
+        assert len(opened) == 1 and closed == opened
+        return result
+
+
 def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monkeypatch, tmp_path, caplog):
     config = _bound(monkeypatch, tmp_path)
     monkeypatch.setenv(ui_server.TRUSTED_PROXY_IPS_ENV, '192.0.2.10')
@@ -463,6 +698,35 @@ def test_bound_socket_serves_during_migration_and_retires_before_unpausing(monke
                 assert ready.status_code == 200 and ready.json()['ready'] is True
                 assert client.get('/health').json() == {'status': 'ok'}
                 assert client.get('/api/config').status_code == 200
+            # Run the startup task on the actual Uvicorn loop, letting only
+            # the real target lookup through (no installers or runtime).
+            with monkeypatch.context() as cold:
+                _enable_show_prewarm(cold)
+                loop = ui_server._startup_dependency_reconcile_task.get_loop()
+
+                def prewarm():
+                    task = ui_server._reconcile_startup_dependencies_task()
+                    return asyncio.run_coroutine_threadsafe(task, loop).result(timeout=10)
+
+                _assert_cold_show_during_backup(cold, client, db, prewarm)
+            for path in ('/show/ses123/', '/p/share/'):
+                with monkeypatch.context() as cold:
+                    response = _assert_cold_show_during_backup(cold, client, db, lambda path=path: client.get(path, timeout=10))
+                    assert response.status_code == 404
+            with monkeypatch.context() as cold:
+                response = _assert_cold_show_during_backup(cold, client, db, lambda: client.post(
+                    '/api/show-pages/ses123/access-settings/read', headers=csrf, json={'page_id': 'ses123'}, timeout=10,
+                ))
+                assert response.status_code == 404
+            with monkeypatch.context() as cold:
+                headers = {
+                    'X-Vibe-Show-Client': 'cli',
+                    ui_server.SHOW_CLI_EVENT_TOKEN_HEADER: ui_server.show_cli_event_token(),
+                }
+                response = _assert_cold_show_during_backup(cold, client, db, lambda: client.post(
+                    '/api/show/sessions/ses123/events', headers=headers, json={'type': 'assistant.mark.created'}, timeout=10,
+                ), events=True)
+                assert response.status_code == 404 and response.json()['code'] == 'session_not_found'
             repaired = client.post(route, json={'subscription': payload, 'binding_repair': True}, headers=csrf)
             assert repaired.status_code == 200 and repaired.json()['accepted']
         finally:

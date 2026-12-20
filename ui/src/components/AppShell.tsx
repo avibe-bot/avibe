@@ -4,7 +4,7 @@ import { DesktopClientPresentation } from '../desktop/useDesktopClient';
 import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
-import { canBringDesktopAppForward, desktopDragRegion, isNativeAppWindow } from '../lib/desktopShell';
+import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
 import React, { Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
@@ -462,11 +462,26 @@ function WindowLayerSlot({ active, desktop }: { active: boolean; desktop: boolea
 
 // The question's code loads when it is first put up; nothing on the first screen draws it.
 const VoiceConsentHost = lazyPage(() => import('./voice/VoiceConsent').then((module) => module.VoiceConsentHost));
+// CLI-to-Desktop take-over prompt, completion toast, and restored-failure dialog
+// (ui/design: desktop/takeover/*). Loaded only inside the local Desktop shell.
+const DesktopTakeoverHost = lazyPage(() =>
+  import('./desktop/DesktopTakeoverHost').then((module) => module.DesktopTakeoverHost),
+);
 
 function VoiceConsentSlot() {
   const asking = useVoiceConsentAsking();
   if (!asking) return null;
   return <LazyDialog onFailed={closeVoiceConsent}><VoiceConsentHost /></LazyDialog>;
+}
+
+function DesktopTakeoverSlot() {
+  const { remote } = useInstanceAuthorization();
+  if (remote || !isDesktopShell()) return null;
+  return (
+    <OptionalChromeSlot onReset={DesktopTakeoverHost.reset}>
+      <DesktopTakeoverHost />
+    </OptionalChromeSlot>
+  );
 }
 
 export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
@@ -1114,6 +1129,10 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       {/* Voice input's question (ui/design: composer/voice-consent/*): put up by any voice
           control, and by Settings › General, so it stays live over Settings too. */}
       <VoiceConsentSlot />
+
+      {/* One-time CLI-to-Desktop Runtime take-over offer, completion toast, and
+          restored-failure dialog (ui/design: desktop/takeover/*). */}
+      <DesktopTakeoverSlot />
 
       {/* ⌘K message-search palette. Mounted shell-wide; the sidebar field is the
           Workbench entry point. */}

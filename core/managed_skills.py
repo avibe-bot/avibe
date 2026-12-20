@@ -943,13 +943,17 @@ def resolve_skills(
         catalog_root=builtin_catalog_root,
     )
     if builtin_root is not None:
+        builtins = _scan_root(
+            builtin_root,
+            priority=(0, 0, 0),
+            budget=builtin_budget,
+            skip_catalog_noise=True,
+        )
+        # Unlike an unmet `requires`, off means absent even for explicit
+        # loads. Do not shadow a project's own Skill by the same name.
         candidates.extend(
-            _scan_root(
-                builtin_root,
-                priority=(0, 0, 0),
-                budget=builtin_budget,
-                skip_catalog_noise=True,
-            )
+            skill for skill in builtins
+            if skill.name != "use-mail" or _mailbox_enabled(resolved_avibe_home if avibe_home is not None else None)
         )
 
     compatibility_budget = _DiscoveryBudget()
@@ -1018,6 +1022,20 @@ def resolve_skills(
         if current is None or candidate.priority < current.priority:
             winners[candidate.name] = candidate
     return sorted((_with_availability(skill) for skill in winners.values()), key=lambda skill: skill.name)
+
+
+def _mailbox_enabled(home: Path | None) -> bool:
+    try:
+        db_path = home / "state/vibe.sqlite" if home is not None else paths.get_sqlite_state_path()
+        if not db_path.is_file():
+            return False
+        from core.mail import mailbox_enabled
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(db_path, read_only=True).connect() as conn:
+            return mailbox_enabled(conn)
+    except Exception:
+        return False
 
 
 def _source_filter_enabled() -> bool:
