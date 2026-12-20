@@ -43,7 +43,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import sqlite3
 import sys
 import threading
 import time
@@ -51,6 +50,8 @@ from typing import Any, Callable
 
 import sqlalchemy
 from sqlalchemy import Engine, event
+
+from storage.definition_invalidation import DefinitionWriter
 
 logger = logging.getLogger(__name__)
 
@@ -95,7 +96,7 @@ def unbind_loop_thread() -> None:
     _loop_thread = None
 
 
-class CensusConnection(sqlite3.Connection):
+class CensusConnection(DefinitionWriter):
     """A sqlite3 connection that ends the census's record of a loop transaction."""
 
     _census: list[Any] | None = None
@@ -219,7 +220,10 @@ def mark_write_attempt(conn: Any) -> None:
 
 
 def _on_checkout(dbapi_connection: Any, _record: Any, _proxy: Any) -> None:
-    if threading.get_ident() != _loop_thread or not isinstance(dbapi_connection, CensusConnection):
+    if not isinstance(dbapi_connection, CensusConnection):
+        return
+    dbapi_connection.observe_definitions()
+    if threading.get_ident() != _loop_thread:
         return
     dbapi_connection._census = [time.perf_counter(), False, False]
 

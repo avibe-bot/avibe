@@ -1691,6 +1691,38 @@ def test_channel_state_loss_does_not_replace_installed_engine_integrity_checks(
     assert manager.status()["installed"] is False
 
 
+def test_engine_resolve_shares_one_binary_read_across_manifest_checks(tmp_path, monkeypatch):
+    archive, binary = _write_fixture_archive(tmp_path / "fixture")
+    manifest = _write_fixture_manifest(tmp_path / "fixture", archive, binary)
+    manager = EngineRuntimeManager(runtime_dir=tmp_path / "runtime", manifest_path=manifest)
+    installed = Path(manager.ensure()["path"])
+    manager = EngineRuntimeManager(runtime_dir=tmp_path / "runtime", offline=True)
+    monkeypatch.setattr(manager, "bundled_manifest_bytes", manifest.read_bytes)
+    monkeypatch.setattr(managed_runtime, "_digest_cache", {})
+    original_hash = managed_runtime.file_sha256
+    calls = []
+
+    def tracked_hash(path, **kwargs):
+        calls.append(path)
+        return original_hash(path, **kwargs)
+
+    monkeypatch.setattr(managed_runtime, "file_sha256", tracked_hash)
+    opened = []
+    original = Path.open
+
+    def record(path, *args, **kwargs):
+        if path == installed:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", record)
+    assert manager.resolve_binary() == installed
+    assert calls == [installed, installed]
+    assert opened == [installed]
+    assert manager.resolve_binary() == installed
+    assert opened == [installed]
+
+
 def test_engine_status_rehashes_binary_only_after_file_identity_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

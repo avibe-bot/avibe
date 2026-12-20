@@ -328,17 +328,25 @@ def test_try_admitted_sqlite_writer_supports_normal_and_full_admission_and_uses_
         with sqlite_db.try_admitted_sqlite_writer() as writer_conn:
             assert writer_conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
             assert writer_conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+            assert writer_conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+            assert writer_conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == 4096
     finally:
         sqlite_db.dispose_cached_sqlite_engines()
 
 
-def test_prepared_home_writer_enforces_synchronous_full(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+def test_prepared_home_writer_enforces_synchronous_full(tmp_path: Path, monkeypatch, journal) -> None:
     """prepared_home_writer explicitly enforces PRAGMA synchronous = FULL (2)."""
     db_path = tmp_path / "home.sqlite"
     run_migrations(db_path)
     monkeypatch.setattr("config.paths.get_sqlite_state_path", lambda: db_path)
 
+    with sqlite3.connect(db_path) as raw:
+        assert raw.execute(f"PRAGMA journal_mode = {journal}").fetchone() == (journal,)
+    raw.close()
     with sqlite_db.prepared_home_writer(tmp_path, time.monotonic() + 10.0) as conn:
+        assert conn.exec_driver_sql("PRAGMA journal_mode").scalar_one() == journal
+        assert conn.exec_driver_sql("PRAGMA wal_autocheckpoint").scalar_one() == (4096 if journal == "wal" else 1000)
         assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
 

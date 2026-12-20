@@ -35,6 +35,7 @@ from core.dependency_network import (
     redact_url,
 )
 from core.os_errors import local_os_errno
+from core.read_attribution import track_read_op
 from storage.lock import (
     MigrationFileLock,
     MigrationLockTimeout,
@@ -2605,14 +2606,49 @@ def _selection_digest(path: Path, check: Callable[[], None] | None) -> str:
     return file_sha256(path) if check is None else file_sha256(path, check=check)
 
 
+_DigestKey = tuple[str, int, int, int, int, int]
+_digest_cache: dict[_DigestKey, str] = {}
+_digest_lock = threading.Lock()
+
+
+def _digest_key(real_path: str, info: os.stat_result) -> _DigestKey | None:
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return real_path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def file_sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
+    real_path = os.path.realpath(path)
+    key = _digest_key(real_path, path.stat())
+    if key is not None:
+        with _digest_lock:
+            cached = _digest_cache.get(key)
+        if cached is not None:
+            if check is not None:
+                check()
+            if _digest_key(real_path, path.stat()) == key:
+                return cached
+
     digest = hashlib.sha256()
-    with path.open("rb") as handle:
+    with track_read_op("managed_runtime_verify"), path.open("rb") as handle:
+        before = _digest_key(real_path, os.fstat(handle.fileno()))
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             if check is not None:
                 check()
             digest.update(chunk)
-    return digest.hexdigest()
+        # Never publish a digest for an inode replaced or edited during verification.
+        if before is not None and (
+            before != _digest_key(real_path, os.fstat(handle.fileno()))
+            or before != _digest_key(real_path, path.stat())
+        ):
+            raise OSError("File changed during verification")
+    result = digest.hexdigest()
+    if before is not None:
+        with _digest_lock:
+            _digest_cache[before] = result
+            if len(_digest_cache) > 256:
+                del _digest_cache[next(iter(_digest_cache))]
+    return result
 
 
 def make_executable(path: Path) -> None:

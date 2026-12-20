@@ -66,6 +66,7 @@ def _accepted_input(
     message_type: str,
     text: str | None,
     metadata: dict[str, Any] | None = None,
+    backend: str = "vibey",
 ) -> tuple[str, str]:
     delivery_id = f"dlv_recovery_{session_id}_{ordinal}"
     turn_id = f"turn_recovery_{session_id}_{ordinal}"
@@ -94,7 +95,7 @@ def _accepted_input(
             conn,
             turn_id=turn_id,
             session_id=session_id,
-            backend="vibey",
+            backend=backend,
             deliveries=[delivery],
             dispatch_text=dispatch_text,
         )
@@ -299,6 +300,29 @@ def test_recovery_excludes_hidden_history_before_delivery_and_attachment_hydrati
     delivery_lookups.clear()
     assert agent._sessions_with_unconsumed_inputs() == [_SESSION]
     assert delivery_lookups == []
+
+
+def test_global_recovery_seeks_only_vibey_sessions_and_keeps_cross_session_links(recovery_engine):
+    agent = _agent(recovery_engine)
+    ordinary = dict(author="user", source="user", message_type="user", text="pending")
+    with recovery_engine.begin() as conn:
+        for i in range(80):
+            _insert_session(conn, f"other-{i}")
+    for i in range(80):
+        _accepted_input(recovery_engine, f"other-{i}", i, backend="claude", **ordinary)
+    _accepted_input(recovery_engine, _SESSION, 100, **ordinary)
+    delivery, _ = _accepted_input(recovery_engine, _SESSION, 101, **ordinary)
+    with recovery_engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET session_id = 'other-1' WHERE id = ?", (delivery,))
+    for analyzed in (False, True):
+        if analyzed:
+            with recovery_engine.begin() as conn:
+                conn.exec_driver_sql("ANALYZE")
+        assert agent._sessions_with_unconsumed_inputs() == sorted([_SESSION, "other-1"])
+        plan = _recovery_query_plan(recovery_engine, agent._sessions_with_unconsumed_inputs)
+        assert "SEARCH session_turns USING COVERING INDEX ix_session_turns_recovery_owner (backend=?)" in plan, plan
+        assert "ix_messages_vibey_recovery_input (context_seq=? AND session_id=?)" in plan, plan
+        assert "SCAN messages" not in plan and "SCAN message_deliveries" not in plan, plan
 
 
 def test_recovery_queries_seek_the_partial_index(recovery_engine) -> None:

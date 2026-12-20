@@ -253,6 +253,8 @@ def _create_sqlite_engine(
         cursor.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute(f"PRAGMA cache_size = {SQLITE_CACHE_SIZE_PRAGMA}")
         cursor.close()
+        if not read_only and journal_mode == "wal":
+            dbapi_connection.definition_path = path
 
     loop_writers.watch_engine(engine)
     return engine
@@ -569,6 +571,8 @@ def prepared_home_writer(home: Path, deadline: float):
         try:
             db.execute('PRAGMA foreign_keys=ON')
             db.execute('PRAGMA synchronous=FULL')
+            if db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal':
+                db.execute(f'PRAGMA wal_autocheckpoint={SQLITE_WAL_AUTOCHECKPOINT_PAGES}')
             db.execute(f'PRAGMA busy_timeout={remaining()}')
             db.execute('BEGIN IMMEDIATE')
             check_connection_cut(db, binding.path)
@@ -619,6 +623,8 @@ def try_admitted_sqlite_writer():
     with engine.begin() as conn:
         conn.exec_driver_sql('PRAGMA foreign_keys=ON')
         conn.exec_driver_sql('PRAGMA synchronous=FULL')
+        if conn.exec_driver_sql('PRAGMA journal_mode').scalar_one() == 'wal':
+            conn.exec_driver_sql(f'PRAGMA wal_autocheckpoint={SQLITE_WAL_AUTOCHECKPOINT_PAGES}')
         conn.exec_driver_sql('BEGIN IMMEDIATE')
         from storage.device_migration_target import check_connection_cut
 
@@ -820,6 +826,33 @@ class SqliteInvalidationProbe:
         if self._connection is not None:
             return int(self._connection.exec_driver_sql("PRAGMA data_version").scalar_one())
         raise sqlite3.ProgrammingError("Cannot operate on a closed SqliteInvalidationProbe.")
+
+    def track_definitions(self, engine: Engine) -> None:
+        from storage.definition_invalidation import register
+
+        path = _sqlite_probe_file_path(engine)
+        if path is not None and self._raw_connection is not None:
+            register(self, path)
+
+    def clean_version(self, *, require_clean: bool = True) -> int | None:
+        # Optional fast path: never serialize a DB commit behind a busy probe.
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if self._closed:
+                return None
+            version = self._read_data_version()
+            return version if not require_clean or version == self._last_data_version else None
+        finally:
+            self._lock.release()
+
+    def skip_commit(self, before: int, after: int | None) -> None:
+        if after is not None and self._lock.acquire(blocking=False):
+            try:
+                if self._last_data_version == before:
+                    self._last_data_version = after
+            finally:
+                self._lock.release()
 
     def has_external_write(self) -> bool:
         # Runtime work lanes may ask the same store to refresh from separate

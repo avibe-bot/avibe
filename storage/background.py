@@ -2027,8 +2027,33 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         if self._owns_engine:
             self.engine.dispose()
 
+    def track_definition_changes(self) -> None:
+        """Only definition mirrors can ignore unrelated local commits; Run stores cannot."""
+        if self._probe is not None:
+            self._probe.track_definitions(self.engine)
+
     def maybe_reload(self) -> bool:
         return self._probe is None or self._probe.has_external_write()
+
+    def resident_changed(self, kind: str, baseline: list[tuple] | None) -> bool:
+        if not self.maybe_reload():
+            return False
+        # A local publication invalidates the old baseline, even if another
+        # writer then restores exactly the values from the last full load.
+        if baseline is None:
+            return True
+        # An unknown writer may have changed just an unindexed field. Compare
+        # ordered resident rows exactly, stopping at the first difference.
+        stmt = self._definitions_query(kind, include_retired=False, columns=(run_definitions,)).order_by(
+            run_definitions.c.created_at, run_definitions.c.id
+        )
+        op = "watch_store_reload" if kind == "watch" else "task_store_reload"
+        try:
+            with track_read_op(op), self.engine.connect() as conn, conn.execute(stmt) as result:
+                return any(result.fetchone() != row for row in baseline) or result.fetchone() is not None
+        except Exception:
+            # The probe has advanced. Let load() retry and own HFR-277 repair.
+            return True
 
     def get_definition_record(self, definition_type: str, definition_id: str) -> Optional[dict[str, Any]]:
         """One definition and, for a consumed Task, its exact owning Run.
@@ -2096,6 +2121,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         converter: Callable[[Any], dict[str, Any]],
         include_retired: bool = True,
         enrich: bool = True,
+        resident_rows: list[tuple] | None = None,
     ) -> list[dict[str, Any]]:
         # Keep the primary resident/live SELECT first without correlated
         # subqueries so SQLite scans ``ix_run_definitions_resident`` in index
@@ -2112,6 +2138,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             stmt = stmt.order_by(run_definitions.c.created_at, run_definitions.c.id)
         with self.engine.connect() as conn, _sqlite_read_snapshot(conn):
             raw_rows = list(conn.execute(stmt).mappings())
+            if resident_rows is not None:
+                resident_rows.extend(tuple(row.values()) for row in raw_rows)
             if not raw_rows:
                 return []
             if not enrich:

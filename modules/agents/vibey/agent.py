@@ -2976,12 +2976,27 @@ class VibeyAgent(BaseAgent):
         with self._engine.connect() as conn:
             rows = conn.execute(
                 sql_text(
-                    "select messages.session_id from messages "
+                    # Acceptance materializes the snapshot's session, which is not
+                    # constrained by a composite FK to the owning Turn. Include
+                    # cross-session links via Turn-keyed delivery lookups, too.
+                    "with vibey_sessions(session_id) as materialized ("
+                    "select distinct session_id from session_turns indexed by ix_session_turns_recovery_owner "
+                    "where backend = :backend) "
+                    "select messages.session_id from vibey_sessions "
+                    "cross join messages indexed by ix_messages_vibey_recovery_input "
+                    "on messages.session_id = vibey_sessions.session_id "
                     "cross join message_deliveries on message_deliveries.message_id = messages.id "
                     "cross join session_turns on session_turns.id = message_deliveries.turn_id "
                     f"where {VIBEY_RECOVERY_INPUT_PREDICATE} "
                     "and messages.session_id is not null "
-                    "and message_deliveries.state = 'accepted' and session_turns.backend = :backend"
+                    "and message_deliveries.state = 'accepted' and session_turns.backend = :backend "
+                    "union "
+                    "select messages.session_id from session_turns indexed by ix_session_turns_recovery_owner "
+                    "cross join message_deliveries on message_deliveries.turn_id = session_turns.id "
+                    "cross join messages on messages.id = message_deliveries.message_id "
+                    "where session_turns.backend = :backend and message_deliveries.state = 'accepted' "
+                    "and messages.session_id is not null and messages.session_id is not session_turns.session_id "
+                    f"and {VIBEY_RECOVERY_INPUT_PREDICATE}"
                 ),
                 {"backend": BACKEND},
             ).scalars()

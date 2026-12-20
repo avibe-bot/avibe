@@ -93,6 +93,7 @@ def _make_controller(*, claude=None, codex=None, opencode=None):
 @pytest.fixture(autouse=True)
 def _no_db_no_registry(monkeypatch):
     # Keep the aggregator hermetic: never read the real DB or process registry.
+    enrich = running_agents._enrich_from_db
     monkeypatch.setattr(running_agents, "_enrich_from_db", lambda rows: None)
     monkeypatch.setattr(
         "modules.agents.claude_process_reaper._load_owned_process_registry",
@@ -112,6 +113,50 @@ def _no_db_no_registry(monkeypatch):
     )
     monkeypatch.setattr("vibe.runtime.pid_alive", lambda pid: True)
     monkeypatch.setattr("vibe.runtime.process_start_seconds", lambda pid: 1000.0)
+    return enrich
+
+
+def test_enrichment_seeks_scopes_including_archived_and_null_candidates(_no_db_no_registry, monkeypatch):
+    from sqlalchemy import event
+
+    from storage.db import get_cached_sqlite_engine
+    from storage.importer import ensure_sqlite_state
+    from storage.models import agent_sessions
+    from tests.test_message_search import _seed_scope, _seed_session
+
+    ensure_sqlite_state()
+    engine = get_cached_sqlite_engine()
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: engine)
+    with engine.begin() as conn:
+        for key, scope, backend, status, anchor in (
+            ("shared", "first", "claude", "active", "shared"),
+            ("winner", "second", "codex", "archived", "shared"),
+            ("unscoped", None, "claude", "archived", "old"),
+        ):
+            _seed_session(conn, _seed_scope(conn, scope) if scope else None, key, status=status)
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == key).values(
+                session_anchor=anchor, agent_backend=backend, last_active_at="2026" if status == "active" else "2025"
+            ))
+    statements = []
+
+    def capture(_conn, _cursor, sql, params, *_):
+        if "agent_sessions" in sql:
+            statements.append((sql, params))
+
+    rows = [running_agents._make_row(backend=b, state="active", base_session_id=a)
+            for b, a in (("codex", "shared"), ("vibey", "shared"), ("claude", "old"))]
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        _no_db_no_registry(rows)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert [row.get("session_id") for row in rows] == ["winner", "shared", "unscoped"]
+    (sql, params), = statements
+    with engine.connect() as conn:
+        plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
+    assert "SCAN agent_sessions" not in plan, plan
+    assert "SEARCH agent_sessions USING INTEGER PRIMARY KEY" in plan, plan
+    assert "USING COVERING INDEX uq_agent_sessions_scope_anchor (scope_id=? AND session_anchor=?)" in plan, plan
 
 
 def test_safe_items_tolerates_concurrent_mutation():

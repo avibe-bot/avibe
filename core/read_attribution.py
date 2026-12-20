@@ -14,6 +14,7 @@ import os
 import sys
 from collections import Counter
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Lock
 from time import monotonic
@@ -34,6 +35,8 @@ class _Stats:
 
 
 _OPS = frozenset({
+    "managed_runtime_verify", "fts_maintenance", "running_agents", "sessions_load_state",
+    "watch_store_reload", "task_store_reload",
     "job_watch_precheck", "job_watch_locked_check", "scheduler_enqueue", "scheduler_tick",
     "watch_cycle", "watch_reconcile", "transcript_load", "carry_projection",
     "controller_job_pruning", "session_runs_list", "session_runs_count", "who_snapshot",
@@ -182,6 +185,12 @@ class _Span:
     busy: int = 0
     log_frames: int = 0
     checkpointed_frames: int = 0
+    closed: bool = False
+
+
+_RELOAD_OWNER = {"watch_cycle": "watch_store_reload", "watch_reconcile": "watch_store_reload",
+                 "scheduler_tick": "task_store_reload"}
+_reload_owner: ContextVar[tuple[str, _Span] | None] = ContextVar("reload_owner", default=None)
 
 
 @contextmanager
@@ -192,6 +201,13 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
     if type(op_name) is not str or op_name not in _OPS:
         yield span
         return
+    # Suppress only a nested mirror load, never an unrelated concurrent one.
+    # Copied task contexts may outlive the operation that spawned them.
+    owner = _reload_owner.get()
+    if owner and owner[0] == op_name and not owner[1].closed:
+        yield span
+        return
+    token = _reload_owner.set((_RELOAD_OWNER[op_name], span)) if op_name in _RELOAD_OWNER else None
     with _lock:
         before = _partition.advance()
         start = monotonic()
@@ -201,6 +217,9 @@ def track_read_op(op_name: str, *, rows: int = 0) -> Iterator[_Span]:
     try:
         yield span
     finally:
+        if token is not None:
+            span.closed = True
+            _reload_owner.reset(token)
         with _lock:
             end = monotonic()
             after = _partition.advance()

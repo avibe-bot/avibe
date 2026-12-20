@@ -383,16 +383,22 @@ class ManagedWatchStore:
         self._mirror_lock = threading.RLock()
         #: Set when a failed write left this mirror INCOMPLETE, cleared by the reload
         #: that repairs it. See ``maybe_reload`` and ``_reload_after_lost_write``.
+        self._resident_rows: list[tuple] | None = None
         self._reload_required = False
+        if self._sqlite is not None:
+            self._sqlite.track_definition_changes()
         self.load()
 
     def load(self) -> None:
         with self._mirror_lock:
             if self._sqlite is not None:
-                self._watches = {
-                    item["id"]: ManagedWatch.from_dict(item)
-                    for item in self._sqlite.list_watches(include_retired=False, enrich=False)
-                }
+                with track_read_op("watch_store_reload"):
+                    baseline: list[tuple] = []
+                    self._watches = {
+                        item["id"]: ManagedWatch.from_dict(item)
+                        for item in self._sqlite.list_watches(include_retired=False, enrich=False, resident_rows=baseline)
+                    }
+                    self._resident_rows = baseline
                 count_watch("actual_reloads")
                 count_watch("resident_rows", len(self._watches))
                 self._reload_required = False
@@ -446,7 +452,7 @@ class ManagedWatchStore:
         count_watch("reload_calls")
         with self._mirror_lock:
             if self._sqlite is not None:
-                changed = self._sqlite.maybe_reload()
+                changed = self._sqlite.resident_changed("watch", self._resident_rows)
                 if self._reload_required:
                     try:
                         self.load()
@@ -551,10 +557,12 @@ class ManagedWatchStore:
         if self._sqlite is not None and watch.retired_at is not None:
             self._unpublish(watch.id)
         else:
+            self._resident_rows = None
             self._watches = {**self._watches, watch.id: watch}
 
     def _unpublish(self, watch_id: str) -> None:
         if watch_id in self._watches:
+            self._resident_rows = None
             self._watches = {key: value for key, value in self._watches.items() if key != watch_id}
 
     @staticmethod

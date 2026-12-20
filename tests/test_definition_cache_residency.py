@@ -7,6 +7,7 @@ rows remain addressable and mutable without being cached again.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from importlib import import_module
 
 import pytest
@@ -17,6 +18,81 @@ from core.watches import ManagedWatchStore, WatchRuntimeStateStore
 from storage.background import SQLiteBackgroundTaskStore
 from storage.models import run_definitions
 from vibe import cli
+
+
+@pytest.mark.parametrize("kind", ["watch", "scheduled"])
+def test_mirror_skips_unrelated_writes_but_observes_body_only_edits(kind, monkeypatch):
+    from storage.db import get_cached_sqlite_engine
+
+    db = SQLiteBackgroundTaskStore()
+    encode = db._watch_values if kind == "watch" else db._scheduled_task_values
+    stamp = "2026-11-01T00:00:00+00:00"
+    values = encode({"id": "paused", "enabled": False, "name": "old", "mode": "once",
+                     "schedule_type": "at", "run_at": stamp, "timezone": "UTC",
+                     "created_at": stamp, "updated_at": stamp, "shell_command": "true"})
+    with db.engine.begin() as conn:
+        conn.execute(run_definitions.insert(), values)
+    store = ManagedWatchStore() if kind == "watch" else ScheduledTaskStore()
+    get = store.get_watch if kind == "watch" else store.get_task
+    engine = get_cached_sqlite_engine(synchronous_full=True)
+    reads = []
+
+    def trace(_conn, _cursor, sql, *_):
+        if "FROM run_definitions" in sql:
+            reads.append(sql)
+
+    event.listen(db.engine, "before_cursor_execute", trace)
+    try:
+        for i in range(10):
+            with engine.begin() as conn:
+                conn.exec_driver_sql("INSERT INTO state_meta(key, value_json, updated_at) VALUES (?, '1', ?)",
+                                     (f"unrelated-{i}", stamp))
+            assert not store.maybe_reload()
+        assert not reads
+        with sqlite3.connect(db.db_path) as raw:
+            raw.execute("UPDATE state_meta SET value_json = '3' WHERE key = 'unrelated-1'")
+        raw.close()
+        assert not store.maybe_reload()
+        assert len(reads) == 1  # ambiguous version, raw equality only
+        statement = "UPDATE run_definitions SET name = ? WHERE id = 'paused'"
+        for name in ("first", "again"):
+            with engine.begin() as conn:
+                conn.exec_driver_sql(statement, (name,))
+            assert store.maybe_reload()
+            assert get("paused").name == name
+        # An unknown writer immediately followed by a known unrelated commit
+        # must not get swallowed by the local writer's data_version advance.
+        with sqlite3.connect(db.db_path) as raw:
+            raw.execute(statement, ("external",))
+        raw.close()
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE state_meta SET value_json = '2' WHERE key = 'unrelated-1'")
+        assert store.maybe_reload()
+        assert get("paused").name == "external"
+
+        # Inject an external commit after the pooled COMMIT but before the
+        # probe samples it. Both changes can coalesce into a single bump.
+        probe = store.sqlite_backend._probe
+        sample = probe.clean_version
+        raced = []
+
+        def race(*, require_clean=True):
+            if not require_clean:
+                with sqlite3.connect(db.db_path) as writer:
+                    writer.execute(statement, ("raced",))
+                writer.close()
+                raced.append(True)
+            return sample(require_clean=require_clean)
+
+        monkeypatch.setattr(probe, "clean_version", race)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE state_meta SET value_json = '4' WHERE key = 'unrelated-1'")
+        assert raced and store.maybe_reload()
+        assert get("paused").name == "raced"
+    finally:
+        event.remove(db.engine, "before_cursor_execute", trace)
+        store.sqlite_backend.close()
+        db.close()
 
 
 @pytest.mark.parametrize("kind,total,retired", [("watch", 3800, 3500), ("scheduled", 4000, 3500)])

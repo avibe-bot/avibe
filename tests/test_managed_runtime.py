@@ -414,6 +414,27 @@ def _write_fixture_runtime_release(
     return archive_path
 
 
+def test_file_hash_hit_checks_cancellation_and_revalidates_identity(tmp_path):
+    binary = tmp_path / "runtime"
+    binary.write_bytes(b"first")
+    initial = binary.stat()
+    assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"first").hexdigest()
+
+    def cancelled():
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        managed_runtime.file_sha256(binary, check=cancelled)
+    binary.write_bytes(b"other")
+    os.utime(binary, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"other").hexdigest()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"third")
+    os.utime(replacement, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    replacement.replace(binary)
+    assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"third").hexdigest()
+
+
 def test_binary_artifact_manifest_still_requires_binary_sha256(tmp_path: Path) -> None:
     manifest_path = tmp_path / "manifest.json"
     _write_fixture_runtime_release(

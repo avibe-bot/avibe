@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from config import paths
 from config.atomic_io import write_atomic
+from core.read_attribution import track_read_op
 from core.scheduled_tasks_models import (
     BINDING_FOLLOWS_SESSION_METADATA_KEY,
     BINDING_RECOVERY_METADATA_KEY,
@@ -72,7 +73,10 @@ class ScheduledTaskStore:
         #: Set when a failed write left this mirror INCOMPLETE, cleared by the reload
         #: that repairs it. See ``maybe_reload`` and ``_reload_after_lost_write``.
         self._reload_required = False
+        self._resident_rows: list[tuple] | None = None
         self._reload_lock = threading.RLock()
+        if self._sqlite is not None:
+            self._sqlite.track_definition_changes()
         self.load()
 
     def load(self) -> None:
@@ -81,10 +85,13 @@ class ScheduledTaskStore:
 
     def _load_unlocked(self) -> None:
         if self._sqlite is not None:
-            self._tasks = {
-                item["id"]: ScheduledTask.from_dict(item)
-                for item in self._sqlite.list_scheduled_tasks(include_retired=False)
-            }
+            with track_read_op("task_store_reload"):
+                baseline: list[tuple] = []
+                self._tasks = {
+                    item["id"]: ScheduledTask.from_dict(item)
+                    for item in self._sqlite.list_scheduled_tasks(include_retired=False, resident_rows=baseline)
+                }
+                self._resident_rows = baseline
             self._reload_required = False
             return
         if not self.path.exists():
@@ -140,7 +147,7 @@ class ScheduledTaskStore:
 
     def _maybe_reload_unlocked(self) -> bool:
         if self._sqlite is not None:
-            changed = self._sqlite.maybe_reload()
+            changed = self._sqlite.resident_changed("scheduled", self._resident_rows)
             if self._reload_required:
                 try:
                     self.load()
@@ -196,6 +203,7 @@ class ScheduledTaskStore:
     def _tasks(self, tasks: Dict[str, ScheduledTask]) -> None:
         # Every publication is a new generation, so a reader can tell which of two
         # mirrors it captured is newer, whatever order the captures complete in.
+        self._resident_rows = None
         self._published = (self._published[0] + 1, tasks)
 
     def list_tasks(self) -> list[ScheduledTask]:
