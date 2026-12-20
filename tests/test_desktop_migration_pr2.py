@@ -359,31 +359,30 @@ def test_install_sh_reinstalls_over_trampoline_and_refuses_mid_staging_swap(tmp_
     )
     vibe1.chmod(0o755)
 
+    # Exercise the REAL Python activation owner (`_dispatch_installer_activation` ->
+    # `activate_installer_candidate` -> `os.replace` + generation marker), stubbing
+    # only wheel/package integrity (`verify_upgrade_candidate`) as in test_install_script.py.
+    activation_driver = tmp_path / "real_activation_driver.py"
+    activation_driver.write_text(
+        f"""import sys
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from vibe import cli, upgrade
+upgrade.verify_upgrade_candidate = lambda activation: upgrade.IntegrityResult(True, 1)
+sys.exit(cli._dispatch_installer_activation(sys.argv[1:]))
+""",
+        encoding="utf-8",
+    )
     fake_uv_bin1 = tmp_path / "fake-uv-1"
     fake_uv_bin1.mkdir()
     fake_uv1 = fake_uv_bin1 / "uv"
     fake_uv1.write_text(
-        """#!/bin/sh
+        f"""#!/bin/sh
 mkdir -p "$UV_TOOL_BIN_DIR"
 cat > "$UV_TOOL_BIN_DIR/vibe" <<'STUB'
 #!/bin/sh
-if [ "$1" = "__activate-install" ] && [ "$2" = "--protocol-version" ]; then
-  echo 2
-  exit 0
-fi
 if [ "$1" = "__activate-install" ]; then
-  launcher=""
-  candidate=""
   shift
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --launcher) launcher="$2"; shift 2 ;;
-      --candidate) candidate="$2"; shift 2 ;;
-      *) shift ;;
-    esac
-  done
-  ln -sf "$candidate" "$launcher"
-  exit 0
+  exec "{sys.executable}" "{activation_driver}" "$@"
 fi
 exit 0
 STUB
@@ -406,7 +405,8 @@ exit 0
     )
     res1 = subprocess.run(["bash", str(run1)], capture_output=True, text=True, check=False)
     assert res1.returncode == 0, f"stdout={res1.stdout!r} stderr={res1.stderr!r}"
-    assert vibe1.is_symlink(), "unchanged trampoline must be replaced with activated generation symlink"
+    assert vibe1.is_symlink(), "real activation owner must replace unchanged trampoline with generation symlink"
+    assert (bin1 / ".vibe.avibe-generation").is_file(), "real activation owner must write generation marker"
 
     # --- Case 2: foreign tool replaces trampoline DURING uv staging -> REFUSED! ---
     home2 = tmp_path / "home2"

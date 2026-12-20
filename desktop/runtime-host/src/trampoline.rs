@@ -371,10 +371,24 @@ if [ ! -x "$PYTHON_BIN" ]; then
   exit 1
 fi
 
-unset PYTHONPATH PYTHONHOME PYTHONSTARTUP PYTHONUSERBASE PYTHONEXECUTABLE \
-  PYTHONNOUSERSITE PYTHONOPTIMIZE PYTHONDEBUG PYTHONINSPECT PYTHONVERBOSE \
-  PYTHONCASEOK PYTHONIOENCODING PYTHONHASHSEED PYTHONWARNINGS \
-  AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE
+_avibe_python_vars() {{
+  export -p | while IFS= read -r _avibe_line; do
+    case "$_avibe_line" in
+      'export PYTHON'*|'declare -x PYTHON'*)
+        _avibe_name="PYTHON${{_avibe_line#*PYTHON}}"
+        _avibe_name="${{_avibe_name%%=*}}"
+        case "$_avibe_name" in
+          *[!A-Za-z0-9_]*) ;;
+          *) printf '%s\n' "$_avibe_name" ;;
+        esac
+        ;;
+    esac
+  done
+}}
+for _avibe_pyvar in $(_avibe_python_vars); do
+  unset "$_avibe_pyvar"
+done
+unset _avibe_pyvar AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE
 export AVIBE_DESKTOP_MANAGED_RUNTIME=1
 export AVIBE_DESKTOP_RUNTIME_ROOT="$RUNTIME_ROOT"
 export AVIBE_DESKTOP_RUNTIME_ID="$RUNTIME_ID"
@@ -816,6 +830,8 @@ printf 'NPM=%s\n' "${AVIBE_DESKTOP_NPM_CLI:-}"
 printf 'BACKENDS=%s\n' "${AVIBE_DESKTOP_BACKENDS_ROOT:-}"
 printf 'PYPATH=%s\n' "${PYTHONPATH:-}"
 printf 'PYHOME=%s\n' "${PYTHONHOME:-}"
+printf 'PYPLAT=%s\n' "${PYTHONPLATLIBDIR:-}"
+printf 'PYCUSTOM=%s\n' "${PYTHON_CUSTOM_TEST:-}"
 printf 'NOWRITE=%s\n' "${PYTHONDONTWRITEBYTECODE:-}"
 printf 'PATH_HEAD=%s\n' "${PATH%%:*}"
 printf 'ARGS='
@@ -868,6 +884,8 @@ printf '\n'
             .args(["status", "--note", "hello world & 'quotes'"])
             .env("PYTHONPATH", "/bad/py")
             .env("PYTHONHOME", "/bad/home")
+            .env("PYTHONPLATLIBDIR", "/bad/platlib")
+            .env("PYTHON_CUSTOM_TEST", "bad")
             .env_remove("AVIBE_DESKTOP_SHELL")
             .output()
             .expect("run trampoline");
@@ -882,6 +900,8 @@ printf '\n'
         assert!(stdout.contains(&format!("ROOT={}\n", rt_root.display())), "{stdout}");
         assert!(stdout.contains("PYPATH=\n"), "must unset PYTHONPATH: {stdout}");
         assert!(stdout.contains("PYHOME=\n"), "must unset PYTHONHOME: {stdout}");
+        assert!(stdout.contains("PYPLAT=\n"), "must unset PYTHONPLATLIBDIR: {stdout}");
+        assert!(stdout.contains("PYCUSTOM=\n"), "must unset all PYTHON* vars: {stdout}");
         assert!(stdout.contains("NOWRITE=1\n"), "{stdout}");
         assert!(
             stdout.contains(&format!("PATH_HEAD={}\n", rt_bin.display())),
@@ -919,6 +939,7 @@ printf '\n'
         assert_eq!(fs::read_to_string(&gen_marker).unwrap(), "/old/gen\n");
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_trampoline_reads_pointer_file_in_one_single_snapshot_open() {
         let script = render_unix_trampoline(Path::new(

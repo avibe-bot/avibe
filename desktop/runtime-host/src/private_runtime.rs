@@ -383,6 +383,11 @@ impl PrivateRuntimeBundle {
         &self.install_root
     }
 
+    #[cfg(test)]
+    pub(crate) fn trees_root(&self) -> &Path {
+        &self.trees_root
+    }
+
     pub fn manifest_runtime_version(&self) -> Result<String, PrivateRuntimeError> {
         Ok(self.read_manifest()?.runtime_version)
     }
@@ -2038,7 +2043,8 @@ pub(crate) mod tests {
         let app_dir = temp.path().join("bot.avibe.desktop");
         let bundle_dir = temp.path().join("bundle");
         let install_root = app_dir.join("runtime");
-        let trees_root = install_root.join("trees.noindex");
+        let bundle = PrivateRuntimeBundle::new(bundle_dir.clone(), install_root.clone());
+        let trees_root = bundle.trees_root().to_path_buf();
         fs::create_dir_all(&bundle_dir).unwrap();
 
         let active_root = trees_root.join("3.2.15").join("aaaaaaaaaaaaaaaa");
@@ -2058,7 +2064,6 @@ pub(crate) mod tests {
         );
         crate::trampoline::write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
 
-        let bundle = PrivateRuntimeBundle::new(bundle_dir, install_root);
         bundle.prune_superseded(&active_root).expect("prune");
 
         assert!(active_root.is_dir(), "active slot must remain");

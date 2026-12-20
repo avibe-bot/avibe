@@ -4615,7 +4615,9 @@ mod tests {
         let root = scratch_dir("prune-n5-pointer-fail");
         let app_dir = root.join("bot.avibe.desktop");
         let install_root = app_dir.join("runtime");
-        let trees_root = install_root.join("trees.noindex");
+        let trees_root = PrivateRuntimeBundle::new(root.join("bundle"), install_root.clone())
+            .trees_root()
+            .to_path_buf();
         let stale_tree = trees_root.join("3.2.13").join("0000000000000000");
         let pointed_tree = trees_root.join("3.2.14").join("1111111111111111");
         let new_tree = trees_root.join("3.2.15").join("2222222222222222");
