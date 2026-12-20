@@ -348,6 +348,48 @@ const designFrames: FrameSpec[] = frames([
     ),
     render: usersPage,
   },
+  // 8d. Shipped botSentence copy with ⓘ open: group (Bound only, Require @mention) and DM non-admin member.
+  {
+    ...D,
+    width: 1440,
+    height: 1000,
+    themes: ['light', 'dark'],
+    name: 'bot-sentence-group',
+    title: '群组 · 仅绑定用户 + 需要 @提及 · ⓘ 说明',
+    fixtures: groupsFixtures({
+      C04AIBOTS: botChannel('main', { require_bind: true, require_mention: true }),
+    }),
+    click: ['text=ai-bots', 'role=button[name="{t:channelList.botBindingInfoLabel}"]'],
+    render: groupsPage,
+  },
+  {
+    ...D,
+    width: 1440,
+    height: 1200,
+    themes: ['light', 'dark'],
+    name: 'bot-sentence-dm-member',
+    title: '私聊 · 非管理员用户 · ⓘ 说明',
+    route: '/settings/platforms/users?platform=telegram&user=58181121',
+    fixtures: settingsFixtures(
+      {
+        ...scopeSettingsApi,
+        ...usersApi,
+        ...bindCodesApi,
+        '/api/users?platform=telegram': {
+          ok: true,
+          users: {
+            '58181121': {
+              ...usersApi['/api/users?platform=telegram'].users['58181121'],
+              ...botChannel('main'),
+            },
+          },
+        },
+      },
+      { bots },
+    ),
+    click: ['role=button[name="{t:channelList.botBindingInfoLabel}"]'],
+    render: usersPage,
+  },
   // 8c. Bind-code card description (approved 12-16 18:21): shipped UserList reads the main Bot from BotsContext.
   ...([['dm-bind-code', 1440, 1000], ['phone-dm-bind-code', 390, 844]] as const).map(([name, width, height]) => ({
     ...D,

@@ -288,7 +288,7 @@ describe('UserList DM title precedence, avatar, subtitle and search', () => {
     await userEvent.click(await screen.findByText('微信私聊'));
     await userEvent.click(screen.getByRole('button', { name: '说明' }));
     expect(
-      screen.getByText('这位用户 的私聊会进奶酪包的同一个对话；它会帮这位用户，但不替对方用你的凭据，也不说你在别处讲过的话。'),
+      screen.getByText('这位用户 的私聊会进奶酪包的同一个对话；它知道对方不是你，帮到什么程度由它判断。请你教它该如何行事。'),
     ).toBeTruthy();
     unmount();
 
@@ -296,7 +296,7 @@ describe('UserList DM title precedence, avatar, subtitle and search', () => {
     await userEvent.click(await screen.findByText('WeChat DM'));
     await userEvent.click(screen.getByRole('button', { name: 'About this binding' }));
     expect(
-      screen.getByText("Direct messages from this user go into the same conversation you have with 奶酪包; it will help this user, but it won't use your credentials for them or repeat what you said elsewhere."),
+      screen.getByText('Direct messages from this user go into the same conversation you have with 奶酪包; it knows this is not you and judges how far to help. Teach it how it should act.'),
     ).toBeTruthy();
   });
 
