@@ -895,3 +895,162 @@ def test_startup_route_wait_honors_owner_cancellation_and_cleans_up() -> None:
         release_poll.set()
         server.shutdown()
         server.server_close()
+
+
+def test_queued_sync_sources_during_admission_and_unknown_bindings_invalidate_retry(
+    tmp_path: Path,
+) -> None:
+    """A sync queued while invoke holds _routing_lock, or unavailable registry_bindings(), must invalidate retry."""
+
+    store = EngineStateStore(tmp_path / "state")
+    cred1 = store.store_api_key("key-1", base_url="https://api.example.test/v1")
+    cred2 = store.store_api_key("key-2", base_url="https://api.example.test/v1")
+    model_id = "gemini-4-neon-high"
+    binding_initial = SourceBinding(
+        source_id="src_syncrace02",
+        vendor="custom",
+        protocol="openai_chat",
+        base_url="https://api.example.test/v1",
+        credential_ref=cred1,
+        allowed_origins=("opencode",),
+        model_ids=(model_id,),
+    )
+    store.sync_sources((binding_initial,))
+    saved = store.get_source("src_syncrace02")
+    assert saved is not None
+    routed_model = f"{saved.prefix}/{model_id}"
+
+    get_source_entered = threading.Event()
+    release_get_source = threading.Event()
+    poll_seen = threading.Event()
+    release_poll = threading.Event()
+    original_get_source = store.get_source
+
+    def blocking_get_source(source_id: str):
+        get_source_entered.set()
+        assert release_get_source.wait(5.0)
+        return original_get_source(source_id)
+
+    store.get_source = blocking_get_source  # type: ignore[method-assign]
+
+    def on_models_poll(poll_index: int, state: dict[str, Any]) -> None:
+        if poll_index == 1:
+            poll_seen.set()
+            assert release_poll.wait(5.0)
+            with state["lock"]:
+                state["registered"] = True
+
+    server, state = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{saved.prefix}/other-model",
+        register_after_model_polls=None,
+        on_models_poll=on_models_poll,
+    )
+    state["ready"] = True
+    supervisor = _AdapterStubSupervisor(f"http://127.0.0.1:{server.server_address[1]}", ready_at=time.monotonic())
+    # Simulate a momentarily busy supervisor returning None for registry_bindings().
+    supervisor._bindings = None
+    adapter = CLIProxyEngineAdapter(supervisor=supervisor, state_store=store)
+    try:
+        async def run() -> None:
+            invoke_task = asyncio.create_task(
+                adapter.invoke("src_syncrace02", model_id, _RequestDict(protocol="openai_chat"), False, "opencode")
+            )
+            await asyncio.to_thread(get_source_entered.wait, 5.0)
+            assert get_source_entered.is_set()
+            binding_updated = SourceBinding(
+                source_id="src_syncrace02",
+                vendor="custom",
+                protocol="openai_chat",
+                base_url="https://api.example.test/v1",
+                credential_ref=cred2,
+                allowed_origins=("vibey",),
+                model_ids=(model_id,),
+            )
+            # Queue sync_sources while invoke still holds _routing_lock in get_source.
+            sync_task = asyncio.create_task(adapter.sync_sources((binding_updated,)))
+            await asyncio.sleep(0.02)
+            release_get_source.set()
+            await asyncio.to_thread(poll_seen.wait, 5.0)
+            await sync_task
+            release_poll.set()
+            handle = await invoke_task
+            outcome = await handle.outcome()
+            assert outcome.local_model_unregistered
+            assert outcome.http_status == 400
+            assert adapter._unsent_requests == 0
+
+        asyncio.run(run())
+        assert len(state["posts"]) == 1
+    finally:
+        release_get_source.set()
+        release_poll.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_startup_route_wait_returns_promptly_on_slow_parse_and_consumes_request_sent_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled parse worker must not stretch return past grace, and on_request_sent fires once per POST."""
+
+    monkeypatch.setattr(client_module, "MODEL_HUB_STARTUP_ROUTE_GRACE_SECONDS", 0.12)
+    monkeypatch.setattr(client_module, "_STARTUP_ROUTE_POLL_INTERVAL_SECONDS", 0.02)
+
+    worker_release = threading.Event()
+
+    def stalled_contains(_raw: bytes, _routed_model: str, _deadline: float) -> bool:
+        worker_release.wait(1.0)
+        return True
+
+    monkeypatch.setattr(client_module, "_model_list_contains", stalled_contains)
+
+    prefix = "source-gemini-oauth"
+    model_id = "gemini-4-neon-high"
+    routed_model = f"{prefix}/{model_id}"
+    server, state = _start_loopback_engine(
+        routed_model=routed_model,
+        other_model=f"{prefix}/other-model",
+        register_after_model_polls=1,
+    )
+    state["ready"] = True
+    client = EngineClient(
+        EngineConnection(
+            f"http://127.0.0.1:{server.server_address[1]}",
+            "management",
+            "gateway",
+            ready_at=time.monotonic(),
+        )
+    )
+    sent_calls = 0
+
+    def on_request_sent() -> None:
+        nonlocal sent_calls
+        sent_calls += 1
+
+    try:
+        elapsed_holder: list[float] = []
+
+        async def run() -> None:
+            started = time.monotonic()
+            handle = await client.invoke(
+                _source(prefix=prefix, model_id=model_id),
+                model_id,
+                {"messages": [{"role": "user", "content": "hi"}]},
+                stream=False,
+                on_request_sent=on_request_sent,
+            )
+            outcome = await handle.outcome()
+            elapsed_holder.append(time.monotonic() - started)
+            worker_release.set()
+            assert outcome.local_model_unregistered
+            assert outcome.http_status == 400
+
+        asyncio.run(run())
+        assert elapsed_holder[0] < 0.35
+        assert len(state["posts"]) == 1
+        assert sent_calls == 1
+    finally:
+        worker_release.set()
+        server.shutdown()
+        server.server_close()

@@ -782,6 +782,14 @@ class EngineClient:
         # A body can carry megabytes of images: encoded off the controller loop.
         encoded = await run_owned_in_thread(lambda: json.dumps(body).encode("utf-8"))
         active_request_sent = on_request_sent
+
+        def consume_request_sent() -> None:
+            nonlocal active_request_sent
+            callback = active_request_sent
+            if callback is not None:
+                active_request_sent = None
+                callback()
+
         trace_configs: list[aiohttp.TraceConfig] = []
         if on_request_sent is not None or prepare_startup_retry is not None:
             # CPA resolves the route as soon as it reads the body, while a
@@ -792,8 +800,7 @@ class EngineClient:
             trace = aiohttp.TraceConfig()
 
             async def request_sent(*_args: Any) -> None:
-                if active_request_sent is not None:
-                    active_request_sent()
+                consume_request_sent()
 
             trace.on_request_chunk_sent.append(request_sent)
             trace_configs.append(trace)
@@ -955,9 +962,7 @@ class EngineClient:
                     if model_miss and not startup_retried:
                         startup_deadline = self._startup_route_deadline(prelude_deadline)
                         if startup_deadline is not None:
-                            if active_request_sent is not None:
-                                active_request_sent()
-                                active_request_sent = None
+                            consume_request_sent()
                             response.close()
                             response = None
                             prelude.close()
@@ -1250,8 +1255,7 @@ class EngineClient:
                         response.close()
                     await session.close()
             finally:
-                if active_request_sent is not None:
-                    active_request_sent()
+                consume_request_sent()
                 if not transport_transferred and on_transport_done is not None:
                     on_transport_done()
 
@@ -1407,11 +1411,10 @@ class EngineClient:
                             ),
                             timeout=min(request_timeout, read_remaining),
                         )
-                        if await run_owned_in_thread(
-                            _model_list_contains,
+                        if await _await_model_list_contains(
                             raw,
                             routed_model,
-                            deadline,
+                            deadline=deadline,
                         ):
                             return "registered"
             except aiohttp.ClientConnectorError as exc:
@@ -2039,6 +2042,36 @@ def _model_list_contains(raw: bytes, routed_model: str, deadline: float) -> bool
         if isinstance(row, dict) and row.get("id") == routed_model:
             return time.monotonic() < deadline
     return False
+
+
+async def _await_model_list_contains(
+    raw: bytes,
+    routed_model: str,
+    *,
+    deadline: float,
+) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    task = asyncio.create_task(
+        asyncio.to_thread(_model_list_contains, raw, routed_model, deadline)
+    )
+
+    def _consume_result(done_task: asyncio.Task[bool]) -> None:
+        if not done_task.cancelled():
+            done_task.exception()
+
+    try:
+        done, _ = await asyncio.wait({task}, timeout=remaining)
+        if not done:
+            task.cancel()
+            task.add_done_callback(_consume_result)
+            return False
+        return task.result()
+    except BaseException:
+        task.cancel()
+        task.add_done_callback(_consume_result)
+        raise
 
 
 async def _read_bounded_bytes(

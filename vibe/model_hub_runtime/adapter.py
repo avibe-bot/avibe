@@ -2501,8 +2501,8 @@ class CLIProxyEngineAdapter:
 
     @engine_operation
     async def sync_sources(self, bindings: Sequence[SourceBinding]) -> None:
-        self._projection_epoch += 1
         async with self._routing_lock:
+            self._projection_epoch += 1
             # The routing lock orders the projection against new admissions.
             # An admitted request keeps the projection it was admitted under
             # until the engine has read it; established streams keep their
@@ -3007,8 +3007,8 @@ class CLIProxyEngineAdapter:
     async def activate_oauth_credential(self, credential_ref: str) -> None:
         """Publish a staged grant without replacing a live auth file."""
 
-        self._projection_epoch += 1
         async with self._routing_lock:
+            self._projection_epoch += 1
             await self._transports_idle.wait()
 
             def publish_grant(running: EngineClient | None):
@@ -4222,7 +4222,8 @@ class CLIProxyEngineAdapter:
                     source = replace(source, prefix=image_prefix(source))
             admitted_engine_release = await run_owned_in_thread(self.engine_release)
             registry_bindings = getattr(self.supervisor, "registry_bindings", None)
-            admitted_bindings = registry_bindings() if callable(registry_bindings) else None
+            has_registry_bindings = callable(registry_bindings)
+            admitted_bindings = registry_bindings() if has_registry_bindings else None
             admitted_epoch = self._projection_epoch
             transport_lease = self._engine_admission.retain()
             release = self._acquire_transport(transport_lease)
@@ -4240,9 +4241,8 @@ class CLIProxyEngineAdapter:
                 or self._engine_admission.reason is not None
                 or transport_lease.interrupted
                 or (
-                    admitted_bindings is not None
-                    and callable(registry_bindings)
-                    and registry_bindings() is not admitted_bindings
+                    has_registry_bindings
+                    and (admitted_bindings is None or registry_bindings() is not admitted_bindings)
                 )
             ):
                 return None
