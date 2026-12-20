@@ -2803,13 +2803,26 @@ def reject_disabled_model_hub_api():
     return None
 
 
+def _migration_refusal():
+    response, status = _coded_error_response('database_migrating', 'database_migrating', 503)
+    response.headers['Cache-Control'] = 'no-store'
+    response.headers['Retry-After'] = '1'
+    return response, status
+
+
 @app.before_request
 def enforce_remote_access_cookie():
+    from vibe import runtime
     from vibe.authorization import http_authorization_policy
 
     if http_authorization_policy(request.method, request.path).direct_loopback_only:
         if not _is_direct_loopback_connection():
             return jsonify({"ok": False, "error": "direct_loopback_required"}), 403
+    # Even reading a session may bootstrap SQLite, refresh a grant or write
+    # device state. Refuse before the auth exemptions and before parsing cookies.
+    storage_route = request.path.startswith(('/api/', '/show/', '/p/', '/auth/', '/remote/claim/'))
+    if storage_route and runtime.database_migration_in_progress():
+        return _migration_refusal()
     if (
         request.method == "GET"
         and request.path in {"/health", "/api/vault/agent/status"}
@@ -2909,6 +2922,12 @@ def enforce_remote_access_cookie():
     if not config.remote_access.vibe_cloud.session_secret:
         return jsonify({"ok": False, "error": "remote_access_session_secret_missing"}), 503
     cookie = request.cookies.get(remote_access.SESSION_COOKIE_NAME)
+    if not storage_route and cookie and runtime.database_migration_in_progress():
+        # The public SPA requires no principal. Do not grant access to private
+        # readiness/progress on the strength of an unverified cookie.
+        if _is_ui_static_request():
+            return None
+        return _migration_refusal()
     stream_path = re.fullmatch(r"/show/([^/]+)/(?:__show/events|__events)/*", request.path)
     workbench_stream = request.method == "GET" and request.path == "/api/events"
     if workbench_stream or (stream_path and request.method == "GET" and request.args.get("stream") == "1"):
@@ -3981,6 +4000,10 @@ class _InstanceAddressRoleMiddleware:
         )
         status, content_type, body = 410, "text/html; charset=utf-8", b""
         clear = instance_address_responses.CLEAR_SITE_DATA
+        from vibe import runtime
+
+        # Clearing the retired origin is independent of its optional SQLite
+        # receipt. Never wait for storage or record an unverified report.
         reported_receipt = ""
         if method == "POST" and path == instance_address.CLEARED_REPORT_PATH:
             reported_receipt = (await _bounded_request_text(receive, 256)).strip()
@@ -4001,7 +4024,7 @@ class _InstanceAddressRoleMiddleware:
                     break
             receipt = await asyncio.to_thread(
                 instance_address.receipt_for_cleanup_request, instance_address.normalize_host(host), session_cookie
-            ) if session_cookie else None
+            ) if session_cookie and not await asyncio.to_thread(runtime.database_migration_in_progress) else None
             binding = await asyncio.to_thread(instance_address.current_binding)
             body = instance_address_responses.cleaning_document(
                 language=instance_address_responses.response_language(request_headers.get(b"accept-language", "")),
@@ -4017,7 +4040,7 @@ class _InstanceAddressRoleMiddleware:
         try:
             await send({"type": "http.response.start", "status": status, "headers": headers})
             await send({"type": "http.response.body", "body": b"" if method == "HEAD" or status == 204 else body})
-            if reported_receipt:
+            if reported_receipt and not await asyncio.to_thread(runtime.database_migration_in_progress):
                 # Only now: the page's HTTP cache is cleared by this very answer,
                 # so "cleared" is recorded once it was admitted and sent, never
                 # for a report that ended in the plain 503.
@@ -4201,6 +4224,28 @@ class _SetupNetworkMiddleware:
         await response(scope, receive, send)
 
 
+class _MigrationWebSocketGuard:
+    """Upgrades bypass HTTP request hooks, including for Show event streams."""
+
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'websocket' and scope['path'].startswith(('/show/', '/p/', '/api/')):
+            from vibe import runtime
+
+            if await asyncio.to_thread(runtime.database_migration_in_progress):
+                # A pre-handshake ASGI close becomes HTTP 403 in Uvicorn.
+                # Complete only the handshake so the peer receives 1013; no
+                # data is read and no authenticated handler is entered.
+                socket = WebSocket(scope, receive, send)
+                await socket.accept()
+                await socket.close(code=1013)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_MigrationWebSocketGuard)
 app.add_middleware(_SetupNetworkMiddleware)
 app.add_middleware(_InstanceAddressRoleMiddleware)
 
@@ -4541,14 +4586,8 @@ def _health_payload() -> dict[str, str]:
     """Public liveness: only the phase, never the progress or runtime identity."""
     from vibe import runtime
 
-    try:
-        record = runtime.read_service_instance_lock_record()
-        if record and record.get('phase') == runtime.SERVICE_PHASE_MIGRATING:
-            pid = runtime.resolve_service_owner_pid(include_starting=False)
-            if pid and runtime.service_instance_migrating(pid):
-                return {"status": "ok", "phase": "database_migrating"}
-    except Exception:
-        logger.debug('Could not probe database phase for liveness', exc_info=True)
+    if runtime.database_migration_in_progress():
+        return {"status": "ok", "phase": "database_migrating"}
     return {"status": "ok"}
 
 
@@ -4586,6 +4625,8 @@ def status():
 async def ready():
     """Report whether the UI and its authoritative Controller are ready."""
 
+    from starlette.concurrency import run_in_threadpool
+    from storage.lock import migration_lock_state
     from vibe import internal_client, runtime
     from vibe.desktop_runtime import DESKTOP_RUNTIME_ID_ENV, desktop_runtime_id
 
@@ -4614,7 +4655,12 @@ async def ready():
     owner_before = await resolve_owner(include_starting=False)
     if owner_before is owner_probe_failed:
         return unavailable("owner_probe_failed")
+    # A standalone migrator may not have a service record. It can report
+    # the phase but never progress, which requires a validated owner below.
+    lock_state = await run_in_threadpool(migration_lock_state, paths.get_sqlite_state_path())
     if owner_before is None:
+        if lock_state in ('held', 'unknown'):
+            return unavailable('database_migrating')
         starting_owner = await resolve_owner(include_starting=True)
         if starting_owner is owner_probe_failed:
             return unavailable("owner_probe_failed")
@@ -4628,6 +4674,11 @@ async def ready():
     except Exception:
         logger.debug("Failed to read the service phase for readiness", exc_info=True)
         migrating = False
+    if not migrating and lock_state in ('held', 'unknown'):
+        # Only a proved running owner can explain contention as backup
+        # housekeeping. Inspection failures are never evidence of contention.
+        if lock_state == 'unknown' or not await asyncio.to_thread(runtime.service_instance_running, owner_before):
+            return unavailable('database_migrating')
     if migrating:
         # Desktop recognizes only the exact four-field JSON body, including
         # shells installed before progress was introduced.
@@ -20424,8 +20475,12 @@ app.add_event_handler("shutdown", _stop_terminal_service)
 async def _wait_for_ui_host_ready() -> None:
     """Do not mutate managed dependencies until Uvicorn accepts traffic."""
 
+    from vibe import runtime
+
     while _server is None or not bool(getattr(_server, "started", False)):
         await asyncio.sleep(0.05)
+    while await asyncio.to_thread(runtime.database_migration_in_progress):
+        await asyncio.sleep(1)
 
 
 async def _reconcile_voicebox_listener_task() -> None:
