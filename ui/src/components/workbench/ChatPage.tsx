@@ -352,6 +352,7 @@ export const ChatPage: React.FC = () => {
     armedReply,
     armedReplyRef,
     replyNotice,
+    clearClosedNotice,
     dismissReply,
     beginBoundSend,
     confirmBoundSend,
@@ -2911,6 +2912,7 @@ export const ChatPage: React.FC = () => {
       // boundary (covering composer submit, quick-reply clicks, and voice sends).
       cancelFindForSendRef.current?.();
       cancelPendingUnreadJump();
+      if (fromComposer) clearClosedNotice();
       const boundTicket = wantsBoundReply
         ? beginBoundSend(text, ready.map((a) => a.token))
         : null;
@@ -3301,6 +3303,7 @@ export const ChatPage: React.FC = () => {
       writable,
       whiteboardEnabled,
       armedReplyRef,
+      clearClosedNotice,
       beginBoundSend,
       confirmBoundSend,
       discardBoundSend,
@@ -4936,6 +4939,7 @@ export const ChatPage: React.FC = () => {
           sendsNow={steerSetting}
           voiceTarget={composeVoiceTarget}
           replyTarget={armedReply}
+          replyClosed={replyNotice?.kind === 'closed'}
           onDismissReply={handleDismissReply}
           replyAnnouncement={replyAnnouncement}
           // Hidden with the rest of the chat surface in Show Page mode, which is

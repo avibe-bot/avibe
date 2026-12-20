@@ -10,6 +10,7 @@ import type { SessionRuntimeState, WorkbenchSession } from '../../context/ApiCon
 import { ApiProvider } from '../../context/ApiContext';
 import {
   createBoardReplyLocationState,
+  envelopesApi,
   sessionDraftReplyCache,
   type EnvelopeRow,
 } from '../../lib/board';
@@ -520,6 +521,14 @@ describe('ChatPage reply chip integration', () => {
     });
     await waitFor(() => expect(mocks.composer).not.toBeNull());
     expect(mocks.composer!.replyTarget).toBeNull();
+    expect(mocks.composer!.replyClosed).toBe(false);
+    expect(mocks.composer!.replyAnnouncement).toBeNull();
+    await act(async () => {
+      await mocks.composer!.onSend('开关关闭时发普通消息');
+    });
+    expect(mocks.composer!.replyTarget).toBeNull();
+    expect(mocks.composer!.replyClosed).toBe(false);
+    expect(mocks.composer!.replyAnnouncement).toBeNull();
     const envelopeCalls = mocks.apiFetch.mock.calls.filter(([p]) => p === '/api/inbox/envelopes');
     expect(envelopeCalls).toHaveLength(0);
   });
@@ -727,5 +736,64 @@ describe('ChatPage reply chip integration', () => {
       attachments: [expect.objectContaining({ token: 'tok_a', name: 'a.pdf' })],
     });
     await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+  });
+
+  it('shows replyClosed in place when the ask closes meanwhile and clears it immediately on send', async () => {
+    let askClosed = false;
+    const sentBodies: Record<string, unknown>[] = [];
+    installDefaultApi((body) => {
+      sentBodies.push(body);
+      return jsonRes({
+        id: 'u_ordinary',
+        text: body.text,
+        author: 'user',
+        type: 'user',
+        content: {},
+        metadata: {},
+        created_at: '2026-12-20T10:12:00Z',
+        updated_at: '2026-12-20T10:12:00Z',
+      }, 201);
+    });
+    const baseImpl = mocks.apiFetch.getMockImplementation()!;
+    mocks.apiFetch.mockImplementation(async (input: string, init?: RequestInit) => {
+      if (input === '/api/inbox/envelopes') {
+        return jsonRes({ enabled: true, rows: askClosed ? [] : [askRow], truncated: false });
+      }
+      if (input === '/api/inbox/envelopes/m2/dismiss' && init?.method === 'POST') {
+        askClosed = true;
+        return jsonRes({ ok: true });
+      }
+      return baseImpl(input, init);
+    });
+
+    renderChat({
+      pathname: `/chat/${SESSION}`,
+      search: '?msg=m2',
+      state: createBoardReplyLocationState(askRow),
+    });
+
+    await waitFor(() => expect(mocks.composer?.replyTarget?.messageId).toBe('m2'));
+    expect(mocks.composer?.replyClosed).toBe(false);
+
+    // Ask closes meanwhile (cleared locally in the same tab -> triggers immediate verify).
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    await act(async () => {
+      await envelopesApi.dismiss('m2');
+    });
+
+    await waitFor(() => expect(mocks.composer?.replyTarget).toBeNull());
+    expect(mocks.composer?.replyClosed).toBe(true);
+    expect(mocks.composer?.replyAnnouncement).toBe('live.reply.closed');
+
+    // Sending an ordinary message immediately clears the closed notice and sends without bound fields.
+    await act(async () => {
+      const ok = await mocks.composer!.onSend('普通消息');
+      expect(ok).not.toBe(false);
+    });
+    await waitFor(() => expect(mocks.composer?.replyClosed).toBe(false));
+    expect(sentBodies).toHaveLength(1);
+    expect('in_reply_to' in sentBodies[0]!).toBe(false);
+    expect('operation_id' in sentBodies[0]!).toBe(false);
+    expect('revision' in sentBodies[0]!).toBe(false);
   });
 });
