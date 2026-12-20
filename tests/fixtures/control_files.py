@@ -38,6 +38,19 @@ def complete(path):
     return text if text.endswith("\n") else None
 
 
+def wait_for_file(
+    path: Path, *, timeout: float = 20, poll: Callable[[], int | None] = lambda: None,
+) -> str:
+    """Read one terminated record. Pass poll only if the writer must stay alive."""
+    budget = timeout * (2 if os.environ.get("CI") else 1)
+    message = wait_for_owner_witness(path, deadline=monotonic() + budget, poll=poll)
+    if message is None:
+        exit_code = poll()
+        reason = f"writer exited with {exit_code}" if exit_code is not None else f"timed out after {budget:g}s"
+        raise AssertionError(f"No complete record in {path.name}: {reason}")
+    return message.removesuffix("\n")
+
+
 def wait_for_owner_witness(path: Path, *, deadline: float, poll: Callable[[], int | None]) -> str | None:
     """Poll a live owner's witness without mistaking a Windows sharing denial for absence."""
     denial_deadline = None

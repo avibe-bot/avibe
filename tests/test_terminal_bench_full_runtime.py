@@ -21,6 +21,7 @@ import pytest
 
 from scripts.terminal_bench.profile import Profile, validate_layout
 from scripts.terminal_bench.runner import FullRuntimeTrial, OwnedProcesses, TrialError
+from tests.fixtures.control_files import wait_for_file
 
 ROOT = Path(__file__).resolve().parents[1]
 # Fresh SQLite migrations reached Controller construction only after 30s in
@@ -182,20 +183,16 @@ def test_owned_cleanup_reaps_detached_child_and_preserves_bystander(tmp_path):
     pidfile = tmp_path / "child-pid"
     child = "import time; time.sleep(60)"
     program = (
-        "import subprocess,sys,time; from pathlib import Path; "
+        "import subprocess,sys,time; from tests.fixtures.control_files import publish; "
         f"p=subprocess.Popen([sys.executable,'-c',{child!r}], start_new_session=True); "
-        "Path(sys.argv[1]).write_text(str(p.pid)); time.sleep(60)"
+        "publish(sys.argv[1], str(p.pid)); time.sleep(60)"
     )
     env = {"PATH": os.defpath, "AVIBE_BENCHMARK_OWNER": marker}
-    process = subprocess.Popen([sys.executable, "-c", program, str(pidfile)], env=env, start_new_session=True)
+    process = subprocess.Popen([sys.executable, "-c", program, str(pidfile)], cwd=ROOT, env=env, start_new_session=True)
     bystander = subprocess.Popen([sys.executable, "-c", child], start_new_session=True)
     owner = OwnedProcesses(process, marker)
     try:
-        deadline = time.monotonic() + 5
-        while not pidfile.exists() and time.monotonic() < deadline:
-            time.sleep(.02)
-        assert pidfile.exists()
-        child_pid = int(pidfile.read_text())
+        child_pid = int(wait_for_file(pidfile, timeout=5, poll=process.poll))
         # A clock shift must not make an owned, still-live process disappear
         # from verification. A reused unrelated pid must not become authority.
         with owner._lock:

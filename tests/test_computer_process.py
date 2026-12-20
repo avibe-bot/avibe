@@ -22,6 +22,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.fixtures.control_files import wait_for_file
 from vibe import computer_process as processes
 
 
@@ -353,15 +354,6 @@ def test_public_js_rollback_refuses_windows_prior_enabled_state(monkeypatch):
 native_windows = pytest.mark.skipif(os.name != "nt", reason="requires actual Windows Job Objects")
 
 
-def _wait_file(path: Path, timeout: float = 10) -> str:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if path.exists():
-            return path.read_text(encoding="utf-8")
-        time.sleep(0.02)
-    pytest.fail(f"child did not write {path}")
-
-
 def _wait_dead(pid: int) -> None:
     from core.agent_core.tools.windows_job import process_running
 
@@ -378,14 +370,16 @@ def _wait_dead(pid: int) -> None:
 def test_windows_job_kills_descendants_even_after_root_exit(tmp_path, root_exits):
     child_pid = tmp_path / "child.pid"
     source = (
-        "import subprocess,sys,time,pathlib; "
+        "import subprocess,sys,time; from tests.fixtures.control_files import publish; "
         "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-        f"pathlib.Path({str(child_pid)!r}).write_text(str(child.pid),encoding='utf-8'); "
+        f"publish({str(child_pid)!r}, str(child.pid)); "
         + ("sys.exit(0)" if root_exits else "time.sleep(60)")
     )
-    process = processes.WindowsProcess([sys.executable, "-c", source], env=dict(os.environ))
+    process = processes.WindowsProcess(
+        [sys.executable, "-c", source], env=dict(os.environ), cwd=str(Path(__file__).resolve().parents[1])
+    )
     try:
-        descendant = int(_wait_file(child_pid))
+        descendant = int(wait_for_file(child_pid, timeout=10))
         if root_exits:
             assert process.wait(timeout=5) == 0
         process.kill()
@@ -401,19 +395,19 @@ def test_windows_parent_death_kills_atomic_child_and_descendants(tmp_path, phase
     pids = tmp_path / "pids.json"
     supervisor = tmp_path / "supervisor.py"
     source = (
-        "import subprocess,sys,time,pathlib,json; "
+        "import subprocess,sys,time,json; from tests.fixtures.control_files import publish; "
         "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
-        f"pathlib.Path({str(pids)!r}).write_text(json.dumps([__import__('os').getpid(),child.pid])); "
+        f"publish({str(pids)!r}, json.dumps([__import__('os').getpid(),child.pid])); "
         "time.sleep(60)"
     )
     # The stopped ResumeThread hook is a crash injection, not an alternative
     # launcher. CreateProcess/JOB_LIST/HANDLE_LIST remain the real OS path.
     supervisor.write_text(
-        "import json,os,sys,time\nfrom pathlib import Path\n"
+        "import json,os,sys,time\nfrom tests.fixtures.control_files import publish\n"
         "from vibe.computer_process import WindowsProcess, _api\n"
         + (
             "def pause(thread):\n"
-            f"    Path({str(pids)!r}).write_text(json.dumps([launched[0]]))\n"
+            f"    publish({str(pids)!r}, json.dumps([launched[0]]))\n"
             "    time.sleep(60)\n"
             "api=_api()\nreal_create=api.CreateProcessW\nlaunched=[]\n"
             "def create(*args):\n"
@@ -430,7 +424,7 @@ def test_windows_parent_death_kills_atomic_child_and_descendants(tmp_path, phase
     environment = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
     owner = subprocess.Popen([sys.executable, str(supervisor)], env=environment)
     try:
-        owned_pids = json.loads(_wait_file(pids))
+        owned_pids = json.loads(wait_for_file(pids, timeout=10, poll=owner.poll))
         owner.kill()  # forced parent death, no Python cleanup handler
         owner.wait(timeout=5)
         for pid in owned_pids:
@@ -464,13 +458,14 @@ def test_windows_pipe_acl_and_wrong_peer_do_not_consume_owned_connection(tmp_pat
         ready = tmp_path / "wrong-peer-ready"
         wrong = subprocess.Popen([
             sys.executable, "-c",
-            f"import time,pathlib; p=open({pipe.path!r},'r+b',buffering=0); "
-            f"pathlib.Path({str(ready)!r}).touch(); time.sleep(30)",
-        ])
+            "import time; from tests.fixtures.control_files import publish; "
+            f"p=open({pipe.path!r},'r+b',buffering=0); "
+            f"publish({str(ready)!r}, 'connected'); time.sleep(30)",
+        ], cwd=Path(__file__).resolve().parents[1])
         owned = None
         writer = None
         try:
-            await asyncio.to_thread(_wait_file, ready)
+            assert await asyncio.to_thread(wait_for_file, ready, timeout=10, poll=wrong.poll) == "connected"
             owned = await processes.create_windows_process([
                 sys.executable, "-c",
                 # Wait for the first peer to be refused; our connect loop

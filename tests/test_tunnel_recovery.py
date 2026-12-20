@@ -13,6 +13,7 @@ import pytest
 
 from config.v2_config import V2Config
 from tests import process_reaper
+from tests.fixtures.control_files import wait_for_file
 from tests.test_remote_access_vibe_cloud import _config
 from vibe import remote_access, runtime
 
@@ -2331,6 +2332,7 @@ import json, sys
 from pathlib import Path
 
 from tests import process_reaper
+from tests.fixtures.control_files import publish
 
 process_reaper.record_spawns(Path(sys.argv[3]))
 
@@ -2345,7 +2347,7 @@ remote_access._report_runtime_status_async = lambda *args, **kwargs: None
 action, report = sys.argv[1], Path(sys.argv[2])
 if action == "hold":
     with remote_access._connector_lifecycle():
-        report.write_text("held", encoding="utf-8")
+        publish(report, "held")
         sys.stdin.read()  # held until the test kills this process
     sys.exit(0)
 try:
@@ -2353,10 +2355,10 @@ try:
         probe = "free"
 except remote_access._ConnectorLifecycleBusy:
     probe = "busy"
-report.with_suffix(".probe").write_text(probe, encoding="utf-8")
+publish(report.with_suffix(".probe"), probe)
 result = {"stop": remote_access.stop, "start": remote_access.start,
           "restore": remote_access.restore_connector, "shutdown": remote_access.stop_connector}[action]()
-report.write_text(json.dumps({"ok": result.get("ok"), "error": result.get("error")}), encoding="utf-8")
+publish(report, json.dumps({"ok": result.get("ok"), "error": result.get("error")}))
 """
 
 
@@ -2369,14 +2371,6 @@ def _lifecycle_child(tmp_path: Path, action: str, name: str) -> tuple[subprocess
         stdin=subprocess.PIPE,
     )
     return process, report
-
-
-def _wait_for_file(path: Path, timeout: float = 20.0) -> str:
-    deadline = time.monotonic() + timeout
-    while not path.exists() or not path.read_text(encoding="utf-8"):
-        assert time.monotonic() < deadline, f"{path.name} never appeared"
-        time.sleep(0.05)
-    return path.read_text(encoding="utf-8")
 
 
 def _live_connectors(binary: Path) -> list[int]:
@@ -2401,11 +2395,11 @@ def test_processes_serialize_upgrade_restore_and_shutdown(monkeypatch, tmp_path,
             for i, action in enumerate(actions):
                 children.append(_lifecycle_child(tmp_path, action, f"worker-{i}"))
             for process, report in children:
-                assert _wait_for_file(report.with_suffix(".probe")) == "busy"
+                assert wait_for_file(report.with_suffix(".probe"), poll=process.poll) == "busy"
                 assert process.poll() is None and not report.exists()
         for process, report in children:
             assert process.wait(timeout=60) == 0
-            assert json.loads(_wait_for_file(report))["ok"]
+            assert json.loads(report.read_text(encoding="utf-8"))["ok"]
         assert remote_access._intent_marker().is_file()
         assert remote_access._connector_requested_path().is_file() == ("stop" not in actions)
         if actions == ("restore", "restore"):
@@ -2434,8 +2428,8 @@ def test_ra_tq_034_cross_process_stop_and_start_serialize_with_the_restart(monke
         # exited pid now. Each child finds the lock busy and must wait for it.
         for name in children:
             launched.append(_lifecycle_child(tmp_path, name, name))
-        for _process, report in launched:
-            assert _wait_for_file(report.with_suffix(".probe")) == "busy"
+        for process, report in launched:
+            assert wait_for_file(report.with_suffix(".probe"), poll=process.poll) == "busy"
         return real_start(loaded, record_request=record_request, install_failure=install_failure)
 
     try:
@@ -2448,7 +2442,7 @@ def test_ra_tq_034_cross_process_stop_and_start_serialize_with_the_restart(monke
         monkeypatch.setattr(remote_access, "_start", real_start)
         for process, report in launched:
             assert process.wait(timeout=60) == 0
-            assert json.loads(_wait_for_file(report))["ok"] is True
+            assert json.loads(report.read_text(encoding="utf-8"))["ok"] is True
 
         live = _live_connectors(binary)
         if remote_access._connector_requested_path().exists():
@@ -2475,7 +2469,7 @@ def test_ra_tq_034_lifecycle_lock_frees_when_its_holder_dies_and_status_never_wa
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
     try:
-        assert _wait_for_file(report) == "held"
+        assert wait_for_file(report, poll=holder.poll) == "held"
         remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
         remote_access._pid_path().write_text(str(dead.pid), encoding="utf-8")
         with pytest.raises(remote_access._ConnectorLifecycleBusy):
@@ -2546,7 +2540,7 @@ def test_ra_tq_034_orphan_candidate_reconcile_waits_for_the_lock_and_for_recover
     monkeypatch.setattr(remote_access, "_set_recovery_state", lambda **changes: changes)
     holder, report = _lifecycle_child(tmp_path, "hold", "holder")
     try:
-        assert _wait_for_file(report) == "held"
+        assert wait_for_file(report, poll=holder.poll) == "held"
         assert remote_access._reconcile_orphan_candidate_when_free() is False
         holder.kill()
         holder.wait()
@@ -2583,7 +2577,7 @@ def test_ra_tq_034_candidate_cleanup_waits_out_lifecycle_contention(monkeypatch,
 
     cleaner = threading.Thread(target=discard)
     try:
-        assert _wait_for_file(report) == "held"
+        assert wait_for_file(report, poll=holder.poll) == "held"
         cleaner.start()
         cleaner.join(timeout=1.0)
         assert cleaner.is_alive() and errors == []  # still waiting, not failed
@@ -2658,7 +2652,7 @@ def test_ra_tq_034_candidate_cleanup_gives_up_only_after_its_long_bound(monkeypa
     runtime.write_json(remote_access._state_path(), {"schema_version": 2, "candidate": {"pid": dead.pid}})
     holder, report = _lifecycle_child(tmp_path, "hold", "holder")
     try:
-        assert _wait_for_file(report) == "held"
+        assert wait_for_file(report, poll=holder.poll) == "held"
 
         remote_access._discard_candidate_connector(dead.pid)  # returns instead of hanging or raising
 
