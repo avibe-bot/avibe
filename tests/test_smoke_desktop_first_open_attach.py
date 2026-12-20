@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import re
 import signal
+import sqlite3
 import subprocess
 
 import pytest
@@ -280,12 +281,24 @@ def test_assert_attach_invariants_passes_on_matching_snapshots_and_allowlisted_l
         ("service_dead", "service_not_alive"),
         ("ui_dead", "ui_not_alive"),
         ("avibe_file_appeared", "avibe_files_changed"),
+        ("desktop_file_under_config", "avibe_files_changed"),
+        ("new_top_level_dir", "avibe_files_changed"),
+        ("file_inside_bots", "avibe_files_changed"),
+        ("non_pyc_inside_pycache", "avibe_files_changed"),
+        ("file_named_pycache", "avibe_files_changed"),
+        ("dir_named_pyc", "avibe_files_changed"),
+        ("nested_file_under_ui_assets", "avibe_files_changed"),
+        ("bad_manifest_under_ui_assets_builds", "avibe_files_changed"),
+        ("arbitrary_tunnel_quality_suffix", "avibe_files_changed"),
+        ("symlink_under_ui_assets", "avibe_files_changed"),
         ("avibe_file_removed", "avibe_files_changed"),
         ("sqlite_modified_in_place", "avibe_entries_modified"),
         ("mode_changed_on_sqlite", "avibe_entries_modified"),
         ("mode_changed_on_allowlisted_log", "avibe_entries_modified"),
+        ("mode_changed_on_update_state", "avibe_entries_modified"),
         ("swapped_symlink_on_sqlite", "avibe_entries_modified"),
         ("swapped_symlink_on_allowlisted_log", "avibe_entries_modified"),
+        ("swapped_symlink_on_wal", "avibe_entries_modified"),
         ("config_hash_changed", "config_sha256_changed"),
         ("launch_agent_appeared", "launch_agents_changed"),
         ("real_launch_agent_appeared", "launch_agents_changed"),
@@ -319,6 +332,41 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         ui_alive = False
     elif mutation == "avibe_file_appeared":
         after_tree["state/unexpected.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
+    elif mutation == "desktop_file_under_config":
+        after_tree["config/desktop.json"] = attach.FileEntry(kind="file", mode=0o600, sha256="b" * 64)
+    elif mutation == "new_top_level_dir":
+        after_tree["desktop-state"] = attach.FileEntry(kind="dir", mode=0o755)
+        after_tree["desktop-state/marker.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
+    elif mutation == "file_inside_bots":
+        after_tree["bots/main/injected.txt"] = attach.FileEntry(kind="file", mode=0o644, sha256="b" * 64)
+    elif mutation == "non_pyc_inside_pycache":
+        after_tree["runtime/install-generations/gen1/lib/__pycache__/evil.py"] = attach.FileEntry(
+            kind="file", mode=0o644, sha256="b" * 64
+        )
+    elif mutation == "file_named_pycache":
+        after_tree["runtime/install-generations/gen1/lib/__pycache__"] = attach.FileEntry(
+            kind="file", mode=0o644, sha256="b" * 64
+        )
+    elif mutation == "dir_named_pyc":
+        after_tree["runtime/install-generations/gen1/lib/__pycache__/evil.cpython-315.pyc"] = attach.FileEntry(
+            kind="dir", mode=0o755
+        )
+    elif mutation == "nested_file_under_ui_assets":
+        after_tree["runtime/ui-assets/files/nested/evil.js"] = attach.FileEntry(
+            kind="file", mode=0o644, sha256="b" * 64
+        )
+    elif mutation == "bad_manifest_under_ui_assets_builds":
+        after_tree["runtime/ui-assets/builds/not-a-hex-id.json"] = attach.FileEntry(
+            kind="file", mode=0o644, sha256="b" * 64
+        )
+    elif mutation == "arbitrary_tunnel_quality_suffix":
+        after_tree["runtime/remote-access-tunnel-quality-evil.json"] = attach.FileEntry(
+            kind="file", mode=0o644, sha256="b" * 64
+        )
+    elif mutation == "symlink_under_ui_assets":
+        after_tree["runtime/ui-assets/files/evil.js"] = attach.FileEntry(
+            kind="symlink", mode=0o777, link_target="/etc/passwd"
+        )
     elif mutation == "avibe_file_removed":
         del after_tree["state/vibe.sqlite"]
     elif mutation == "sqlite_modified_in_place":
@@ -327,10 +375,15 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         after_tree["state/vibe.sqlite"] = replace(after_tree["state/vibe.sqlite"], mode=0o600)
     elif mutation == "mode_changed_on_allowlisted_log":
         after_tree["logs/vibe_ui.log"] = replace(after_tree["logs/vibe_ui.log"], mode=0o600)
+    elif mutation == "mode_changed_on_update_state":
+        before.avibe_tree["state/update_state.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="1" * 64)
+        after_tree["state/update_state.json"] = attach.FileEntry(kind="file", mode=0o600, sha256="1" * 64)
     elif mutation == "swapped_symlink_on_sqlite":
         after_tree["state/vibe.sqlite"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.db")
     elif mutation == "swapped_symlink_on_allowlisted_log":
         after_tree["logs/vibe_ui.log"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.log")
+    elif mutation == "swapped_symlink_on_wal":
+        after_tree["state/vibe.sqlite-wal"] = attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/other.wal")
     elif mutation == "config_hash_changed":
         after = replace(after, config_sha256="b" * 64)
     elif mutation == "launch_agent_appeared":
@@ -373,6 +426,10 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
     assert exc_info.value.reason == expected_reason
     if mutation == "avibe_file_appeared":
         assert exc_info.value.details["added_avibe_files"] == ["state/unexpected.json"]
+    if mutation == "desktop_file_under_config":
+        assert exc_info.value.details["added_avibe_files"] == ["config/desktop.json"]
+    if mutation == "new_top_level_dir":
+        assert exc_info.value.details["added_avibe_files"] == ["desktop-state", "desktop-state/marker.json"]
     if mutation in {"sqlite_modified_in_place", "mode_changed_on_sqlite", "swapped_symlink_on_sqlite"}:
         assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
     if mutation in {"mode_changed_on_allowlisted_log", "swapped_symlink_on_allowlisted_log"}:
@@ -383,6 +440,341 @@ def test_assert_attach_invariants_negative_cases_fail(mutation: str, expected_re
         assert exc_info.value.details["added_launchctl_labels"] == ["bot.avibe.autostart"]
     if mutation == "foreign_launchctl_label_appeared":
         assert exc_info.value.details["added_launchctl_labels"] == ["com.example.helper"]
+
+
+def test_control_phase_and_ambient_classification_accepts_run_50582995104_ambient_writes():
+    before_tree = _base_avibe_tree()
+    before_tree["config/.config.json.lock"] = attach.FileEntry(kind="file", mode=0o600, sha256="1" * 64)
+    before_tree["runtime/model-hub/engine/lifecycle-status.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="2" * 64)
+    before_tree["state/update_state.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="3" * 64)
+    before = replace(_base_snapshot(), avibe_tree=before_tree)
+
+    # Control phase (GET / + read-only probes without Desktop) materializes UI assets and bots/main.
+    control_tree = dict(before_tree)
+    control_tree["runtime/ui-assets"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_tree["runtime/ui-assets/files"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_tree["runtime/ui-assets/files/ChatPage-DI0DTloq.js"] = attach.FileEntry(kind="file", mode=0o644, sha256="c" * 64)
+    control_tree["bots"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_tree["bots/main"] = attach.FileEntry(kind="dir", mode=0o755)
+    control_after = replace(before, avibe_tree=control_tree)
+
+    # Desktop phase sees the control-explained paths plus ambient pyc/telemetry/WAL/status updates.
+    after_tree = dict(control_tree)
+    after_tree[
+        "runtime/install-generations/1797742407-1450-8743/uv/tools/avibe-os/lib/python3.15/site-packages/vibe/__pycache__/event_websocket.cpython-315.pyc"
+    ] = attach.FileEntry(kind="file", mode=0o644, sha256="d" * 64)
+    after_tree["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="e" * 64)
+    after_tree["runtime/remote-access-tunnel-quality-history.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="f" * 64)
+    after_tree["config/.config.json.lock"] = replace(after_tree["config/.config.json.lock"], sha256="a" * 64)
+    after_tree["runtime/model-hub/engine/lifecycle-status.json"] = replace(
+        after_tree["runtime/model-hub/engine/lifecycle-status.json"], sha256="b" * 64
+    )
+    after_tree["state/update_state.json"] = replace(after_tree["state/update_state.json"], sha256="c" * 64)
+    after_tree["state/vibe.sqlite-wal"] = replace(after_tree["state/vibe.sqlite-wal"], sha256="d" * 64)
+    after = replace(before, avibe_tree=after_tree)
+
+    summary = attach.assert_attach_invariants(
+        before, after, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG, control_after=control_after
+    )
+    cls = summary["diff_classification"]
+    assert cls["control_explained_counts"] == {"added": 5, "removed": 0, "modified": 0}
+    assert cls["ambient_allowlisted_counts"] == {"added": 3, "modified": 4}
+    assert cls["unexplained_added"] == []
+    assert cls["unexplained_removed"] == []
+    assert cls["unexplained_modified"] == []
+
+    md = attach.render_diff_summary_markdown({"tag": "gh-v3.2.15rc4", "diff_summary": summary})
+    assert "Control-explained" in md
+    assert "Service ambient allowlisted" in md
+    assert "| Unexplained (strict fail) | 0 | 0 | 0 | none |" in md
+
+    # Any unexplained Desktop-like file written alongside ambient paths still fails closed.
+    bad_tree = dict(after_tree)
+    bad_tree["config/desktop-prefs.json"] = attach.FileEntry(kind="file", mode=0o600, sha256="9" * 64)
+    with pytest.raises(attach.AttachAssertionError) as exc_info:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=bad_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert exc_info.value.reason == "avibe_files_changed"
+    assert exc_info.value.details["diff_classification"]["unexplained_added"] == ["config/desktop-prefs.json"]
+
+
+    # Changing mode on a file created during control (even an ambient path) must fail closed.
+    control_with_tq = dict(control_tree)
+    control_with_tq["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="e" * 64)
+    chmod_after_tree = dict(after_tree)
+    chmod_after_tree["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(kind="file", mode=0o777, sha256="e" * 64)
+    with pytest.raises(attach.AttachAssertionError) as chmod_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=chmod_after_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=replace(before, avibe_tree=control_with_tq),
+        )
+    assert chmod_exc.value.reason == "avibe_entries_modified"
+    assert chmod_exc.value.details["diff_classification"]["unexplained_modified"] == [
+        "runtime/remote-access-tunnel-quality.json"
+    ]
+
+
+    # Negative: Desktop deleting a path materialized during the control phase
+    # (absent from both before and after) must fail closed as an unexplained removal.
+    deleted_after_tree = dict(after_tree)
+    del deleted_after_tree["runtime/ui-assets/files/ChatPage-DI0DTloq.js"]
+    with pytest.raises(attach.AttachAssertionError) as del_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=deleted_after_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert del_exc.value.reason == "avibe_files_changed"
+    assert del_exc.value.details["diff_classification"]["unexplained_removed"] == [
+        "runtime/ui-assets/files/ChatPage-DI0DTloq.js"
+    ]
+
+    # Negative: a non-allowlisted file (e.g. state/vibe.sqlite) changing A -> B
+    # during control and then B -> C during Desktop must NOT be attributed to control.
+    control_db_b = dict(control_tree)
+    control_db_b["state/vibe.sqlite"] = replace(before_tree["state/vibe.sqlite"], sha256="1" * 64)
+    after_db_c = dict(after_tree)
+    after_db_c["state/vibe.sqlite"] = replace(before_tree["state/vibe.sqlite"], sha256="2" * 64)
+    with pytest.raises(attach.AttachAssertionError) as db_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=after_db_c), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=replace(before, avibe_tree=control_db_b),
+        )
+    assert db_exc.value.reason == "avibe_entries_modified"
+    assert db_exc.value.details["diff_classification"]["unexplained_modified"] == ["state/vibe.sqlite"]
+
+    # Positive: if state/vibe.sqlite changed A -> B in control and stayed B during Desktop, it is control-explained.
+    after_db_b = dict(after_tree)
+    after_db_b["state/vibe.sqlite"] = replace(before_tree["state/vibe.sqlite"], sha256="1" * 64)
+    ok_db_b = attach.assert_attach_invariants(
+        before, replace(after, avibe_tree=after_db_b), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+        control_after=replace(before, avibe_tree=control_db_b),
+    )
+    assert ok_db_b["diff_classification"]["unexplained_modified"] == []
+
+
+    # [P1-1] Negative: a non-allowlisted path present before, deleted during control,
+    # and recreated identically after Desktop (regular file OR symlink) must fail closed.
+    before_with_extra = replace(
+        before,
+        avibe_tree={
+            **before_tree,
+            "state/marker.dat": attach.FileEntry(kind="file", mode=0o644, sha256="5" * 64),
+            "state/link.dat": attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/a"),
+        },
+    )
+    after_restored_file = replace(
+        after,
+        avibe_tree={**after_tree, "state/marker.dat": attach.FileEntry(kind="file", mode=0o644, sha256="5" * 64)},
+    )
+    with pytest.raises(attach.AttachAssertionError) as restored_exc:
+        attach.assert_attach_invariants(
+            before_with_extra, after_restored_file, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert restored_exc.value.reason == "avibe_files_changed"
+    assert restored_exc.value.details["diff_classification"]["unexplained_added"] == ["state/marker.dat"]
+
+    after_restored_link = replace(
+        after,
+        avibe_tree={**after_tree, "state/link.dat": attach.FileEntry(kind="symlink", mode=0o777, link_target="/tmp/a")},
+    )
+    with pytest.raises(attach.AttachAssertionError) as restored_link_exc:
+        attach.assert_attach_invariants(
+            before_with_extra, after_restored_link, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert restored_link_exc.value.reason == "avibe_files_changed"
+    assert restored_link_exc.value.details["diff_classification"]["unexplained_added"] == ["state/link.dat"]
+
+    # [P1-2] Negative: rewriting a creation-only control entry (ui-assets file) after control fails closed.
+    rewritten_asset_tree = dict(after_tree)
+    rewritten_asset_tree["runtime/ui-assets/files/ChatPage-DI0DTloq.js"] = attach.FileEntry(
+        kind="file", mode=0o644, sha256="0" * 64
+    )
+    with pytest.raises(attach.AttachAssertionError) as rewrite_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=rewritten_asset_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert rewrite_exc.value.reason == "avibe_entries_modified"
+    assert rewrite_exc.value.details["diff_classification"]["unexplained_modified"] == [
+        "runtime/ui-assets/files/ChatPage-DI0DTloq.js"
+    ]
+
+    # [P1-2] Positive: a content-allowlisted file created in control and updated after control
+    # is counted in ambient_modified, NEVER as an exact control_explained match.
+    control_with_tq2 = dict(control_tree)
+    control_with_tq2["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(
+        kind="file", mode=0o644, sha256="1" * 64
+    )
+    after_with_tq2 = dict(after_tree)
+    after_with_tq2["runtime/remote-access-tunnel-quality.json"] = attach.FileEntry(
+        kind="file", mode=0o644, sha256="2" * 64
+    )
+    tq_summary = attach.assert_attach_invariants(
+        before, replace(after, avibe_tree=after_with_tq2), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+        control_after=replace(before, avibe_tree=control_with_tq2),
+    )
+    assert tq_summary["diff_classification"]["control_explained_counts"]["added"] == 5
+    assert "runtime/remote-access-tunnel-quality.json" not in tq_summary["diff_classification"]["control_explained_sample"]
+    assert "runtime/remote-access-tunnel-quality.json" in tq_summary["diff_classification"]["ambient_allowlisted_sample"]
+
+    # [P3-6] Markdown reports raw unexplained counts even when > 50 paths fail (sample capped at 50).
+    many_bad_tree = dict(after_tree)
+    for idx in range(60):
+        many_bad_tree[f"state/extra-{idx:02d}.json"] = attach.FileEntry(kind="file", mode=0o644, sha256="9" * 64)
+    with pytest.raises(attach.AttachAssertionError) as many_exc:
+        attach.assert_attach_invariants(
+            before, replace(after, avibe_tree=many_bad_tree), VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG,
+            control_after=control_after,
+        )
+    assert many_exc.value.details["diff_classification"]["unexplained_counts"]["added"] == 60
+    assert len(many_exc.value.details["diff_classification"]["unexplained_added"]) == 50
+    many_md = attach.render_diff_summary_markdown({"tag": "gh-v3.2.15rc4", "diff_summary": many_exc.value.details})
+    assert "| Unexplained (strict fail) | 60 | 0 | 0 |" in many_md
+
+
+def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(monkeypatch):
+    fetched: list[str] = []
+    valid_root = (200, "text/html; charset=utf-8", b'<!doctype html><html><head><title>Avibe</title></head><body><div id="root"></div></body></html>')
+    valid_ready = (200, "application/json", b'{"schema_version":1,"product":"avibe","ready":true}')
+    valid_health = (200, "application/json", b'{"status":"ok"}')
+
+    def fake_get(path: str):
+        fetched.append(path)
+        if path == "/":
+            return valid_root
+        if path == "/ready":
+            return valid_ready
+        if path == "/health":
+            return valid_health
+        return 200, "application/json", b"{}"
+
+    monkeypatch.setattr(attach, "local_http_get", fake_get)
+    monkeypatch.setattr(intel_smoke, "local_json", lambda p: VALID_READY if p == "/ready" else VALID_HEALTH)
+    statuses = attach.run_control_probes(duration_seconds=0.0)
+    assert statuses["/"] == 200
+    assert statuses["/ready"] == 200
+    assert statuses["/health"] == 200
+    assert fetched[0] == "/"
+    assert set(attach.CONTROL_HTTP_PATHS) == set(statuses)
+
+    # Arbitrary non-Avibe HTML on `/` must fail closed.
+    monkeypatch.setattr(attach, "local_http_get", lambda p: (200, "text/html", b"<html>hello</html>") if p == "/" else fake_get(p))
+    with pytest.raises(attach.AttachAssertionError) as root_exc:
+        attach.run_control_probes(duration_seconds=0.0)
+    assert root_exc.value.reason == "control_root_invalid"
+
+    # Good `/` with failed `/ready` must fail closed and record probe statuses.
+    monkeypatch.setattr(attach, "local_http_get", lambda p: (503, "application/json", b'{"ready":false}') if p == "/ready" else fake_get(p))
+    with pytest.raises(attach.AttachAssertionError) as ready_exc:
+        attach.run_control_probes(duration_seconds=0.0)
+    assert ready_exc.value.reason == "control_ready_invalid"
+    assert ready_exc.value.details["probe_statuses"]["/"] == 200
+    assert ready_exc.value.details["probe_statuses"]["/ready"] == 503
+
+    # Good `/` with failed `/health` must fail closed.
+    monkeypatch.setattr(attach, "local_http_get", lambda p: (500, "application/json", b"{}") if p == "/health" else fake_get(p))
+    with pytest.raises(attach.AttachAssertionError) as health_exc:
+        attach.run_control_probes(duration_seconds=0.0)
+    assert health_exc.value.reason == "control_health_invalid"
+
+    # Good `/`, `/ready`, `/health` with transport failure (0) on `/api/bots` must fail closed and record 0.
+    monkeypatch.setattr(attach, "local_http_get", lambda p: (0, "", b"") if p == "/api/bots" else fake_get(p))
+    with pytest.raises(attach.AttachAssertionError) as api_exc:
+        attach.run_control_probes(duration_seconds=0.0)
+    assert api_exc.value.reason == "control_api_probe_failed"
+    assert api_exc.value.details["probe_statuses"]["/api/bots"] == 0
+
+
+def test_sqlite_wal_logical_state_and_protected_update_state_invariants(tmp_path: Path):
+    avibe_home = tmp_path / ".avibe"
+    launch_agents = tmp_path / "LaunchAgents"
+    (avibe_home / "runtime").mkdir(parents=True)
+    (avibe_home / "config").mkdir(parents=True)
+    (avibe_home / "state").mkdir(parents=True)
+    launch_agents.mkdir(parents=True)
+
+    (avibe_home / "runtime" / "vibe.pid").write_text("1001\n", encoding="utf-8")
+    (avibe_home / "runtime" / "vibe-ui.pid").write_text("1002\n", encoding="utf-8")
+    (avibe_home / "config" / "config.json").write_text('{"ui": {"setup_port": 5123}}\n', encoding="utf-8")
+
+    update_path = avibe_home / "state" / "update_state.json"
+    update_path.write_text(
+        '{"last_activity_at": 100.0, "last_check_at": null, "blocked_auto_update_version": null, "package_failure": null}\n',
+        encoding="utf-8",
+    )
+
+    # Create a real WAL-mode SQLite DB with core tables (`agents`, `state_meta`) and a non-core telemetry table.
+    db_path = avibe_home / "state" / "vibe.sqlite"
+    writer = sqlite3.connect(db_path)
+    try:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute("CREATE TABLE agents (id TEXT PRIMARY KEY, name TEXT)")
+        writer.execute("CREATE TABLE state_meta (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)")
+        writer.execute("CREATE TABLE internal_telemetry (k TEXT PRIMARY KEY, v TEXT)")
+        writer.execute("INSERT INTO agents VALUES ('a1', 'vibey')")
+        writer.execute("INSERT INTO state_meta VALUES ('default_agent_name', '\"vibey\"', '2026-12-20T05:00:00Z')")
+        writer.execute("INSERT INTO internal_telemetry VALUES ('tick', '1')")
+        writer.commit()
+
+        before = attach.take_snapshot(avibe_home, launch_agents)
+
+        # Positive: non-core WAL write, ambient state_meta retention marker, volatile
+        # update_state timestamps, and non-authoritative state/latest_versions.json pass.
+        writer.execute("UPDATE internal_telemetry SET v = '2' WHERE k = 'tick'")
+        writer.execute(
+            "INSERT INTO state_meta VALUES ('agent_events_trace_retention.last_run', '\"2026-12-20\"', '2026-12-20T05:01:00Z')"
+        )
+        writer.commit()
+        update_path.write_text(
+            '{"last_activity_at": 200.0, "last_check_at": "2026-12-20T05:00:00Z", "blocked_auto_update_version": null, "package_failure": null}\n',
+            encoding="utf-8",
+        )
+        (avibe_home / "state" / "latest_versions.json").write_text('{"schema_version": 1, "entries": {}}\n', encoding="utf-8")
+        after_ok = attach.take_snapshot(avibe_home, launch_agents)
+        attach.assert_attach_invariants(before, after_ok, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+
+        # [P2-4] Negative: a WAL-only committed mutation in core table `agents` (main DB bytes unchanged)
+        # MUST fail closed with sqlite_core_state_changed.
+        main_db_hash_before = attach.sha256_file(db_path)
+        writer.execute("INSERT INTO agents VALUES ('a2', 'mutated-in-wal')")
+        writer.commit()
+        assert attach.sha256_file(db_path) == main_db_hash_before
+        after_wal_core = attach.take_snapshot(avibe_home, launch_agents)
+        with pytest.raises(attach.AttachAssertionError) as wal_exc:
+            attach.assert_attach_invariants(before, after_wal_core, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+        assert wal_exc.value.reason == "sqlite_core_state_changed"
+        assert wal_exc.value.details["sqlite_core_tables_changed"] == ["agents"]
+
+        # Negative (Codex): a WAL-only update to `state_meta.default_agent_name` (main DB bytes unchanged)
+        # MUST fail closed with sqlite_core_state_changed on `state_meta`.
+        writer.execute("DELETE FROM agents WHERE id = 'a2'")
+        writer.execute("UPDATE state_meta SET value_json = '\"claude\"' WHERE key = 'default_agent_name'")
+        writer.commit()
+        assert attach.sha256_file(db_path) == main_db_hash_before
+        after_wal_meta = attach.take_snapshot(avibe_home, launch_agents)
+        with pytest.raises(attach.AttachAssertionError) as meta_exc:
+            attach.assert_attach_invariants(before, after_wal_meta, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+        assert meta_exc.value.reason == "sqlite_core_state_changed"
+        assert meta_exc.value.details["sqlite_core_tables_changed"] == ["state_meta"]
+
+        # Revert state_meta; now mutate a protected field in update_state.json -> MUST fail closed.
+        writer.execute("UPDATE state_meta SET value_json = '\"vibey\"' WHERE key = 'default_agent_name'")
+        writer.commit()
+        update_path.write_text(
+            '{"last_activity_at": 300.0, "last_check_at": null, "blocked_auto_update_version": "3.2.16", "package_failure": null}\n',
+            encoding="utf-8",
+        )
+        after_bad_update = attach.take_snapshot(avibe_home, launch_agents)
+        with pytest.raises(attach.AttachAssertionError) as upd_exc:
+            attach.assert_attach_invariants(before, after_bad_update, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
+        assert upd_exc.value.reason == "update_state_protected_changed"
+    finally:
+        writer.close()
 
 
 def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mutations(tmp_path: Path):
@@ -400,7 +792,10 @@ def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mu
     (avibe_home / "runtime" / "vibe-ui.pid").write_text("1002\n", encoding="utf-8")
     (avibe_home / "config" / "config.json").write_text('{"ui": {"setup_port": 5123}}\n', encoding="utf-8")
     db_path = avibe_home / "state" / "vibe.sqlite"
-    db_path.write_bytes(b"initial-sqlite-bytes")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE agents (id TEXT PRIMARY KEY)")
+        conn.commit()
+    initial_db_bytes = db_path.read_bytes()
     db_path.chmod(0o644)
     log_path = avibe_home / "logs" / "vibe_ui.log"
     log_path.write_text("line1\n", encoding="utf-8")
@@ -420,7 +815,7 @@ def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mu
         attach.assert_attach_invariants(before, after_mod, VALID_READY, VALID_HEALTH, VALID_BOOTSTRAP_LOG)
     assert exc_info.value.reason == "avibe_entries_modified"
     assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
-    db_path.write_bytes(b"initial-sqlite-bytes")
+    db_path.write_bytes(initial_db_bytes)
 
     # Mode change on same content fails.
     db_path.chmod(0o600)
@@ -433,7 +828,7 @@ def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mu
 
     # Swapping regular file for same-name symlink (even with identical target bytes) fails.
     decoy = tmp_path / "decoy.sqlite"
-    decoy.write_bytes(b"initial-sqlite-bytes")
+    decoy.write_bytes(initial_db_bytes)
     db_path.unlink()
     db_path.symlink_to(decoy)
     after_symlink = attach.take_snapshot(avibe_home, launch_agents, real_launch_agents_dir=real_launch_agents)
@@ -442,7 +837,7 @@ def test_take_snapshot_detects_real_filesystem_content_mode_symlink_and_agent_mu
     assert exc_info.value.reason == "avibe_entries_modified"
     assert exc_info.value.details["modified_avibe_entries"] == ["state/vibe.sqlite"]
     db_path.unlink()
-    db_path.write_bytes(b"initial-sqlite-bytes")
+    db_path.write_bytes(initial_db_bytes)
     db_path.chmod(0o644)
 
     # A new file appearing inside ~/.avibe fails.

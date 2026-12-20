@@ -2,7 +2,10 @@ name: Desktop first-open attach
 
 # Dispatch-only check that Desktop's first open over a script-installed service
 # adopts the running service on the fast path without replacing it or altering
-# ~/.avibe or LaunchAgents.
+# ~/.avibe or LaunchAgents. Includes a plain-HTTP (no JS / no WebView) control
+# phase that fetches the same first page (`/` = runtime.start.navigation target)
+# and read-only probes so the service's own lazy UI materialization and ambient
+# state writes are separated from Desktop-specific changes.
 #
 # Isolation boundary: runs on an ephemeral GitHub-hosted macos-26 VM with no
 # secrets and contents: read. HOME, AVIBE_HOME, XDG_*, and TMPDIR are isolated

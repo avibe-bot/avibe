@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import hashlib
+from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import plistlib
 import pwd
 import re
 import signal
+import sqlite3
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
@@ -28,6 +30,7 @@ REPO = intel_smoke.REPO
 ARM = intel_smoke.ARM
 PORT = intel_smoke.PORT
 MAX_WHEEL_BYTES = 256 * 1024 * 1024
+MAX_CONTROL_HTML_BYTES = 262_144
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SCRIPT = REPO_ROOT / "install.sh"
 BOOTSTRAP_LOG_REL = Path("Library/Application Support/bot.avibe.desktop/bootstrap.log")
@@ -44,9 +47,19 @@ BOOTSTRAP_RECORD_RE = re.compile(
 BOOTSTRAP_FIELD_RE = re.compile(r' ([A-Za-z0-9_.-]+)="((?:\\.|[^"\\])*)"')
 
 # Exact relative paths inside ~/.avibe whose regular-file bytes may legitimately
-# change while the running script service serves read-only Desktop probes and
-# WebView loads. File kind (regular vs symlink/dir), permissions (mode), and
-# presence are STILL strictly verified for every entry, including these paths.
+# change while the running script service serves read-only probes and WebView
+# loads, even when a plain HTTP control run cannot deterministically align every
+# timer or WAL write with the Desktop window. File kind (regular vs symlink/dir),
+# permissions (mode), and presence are STILL strictly verified for every entry.
+#
+# Note on logical state coverage:
+# - `state/update_state.json`: only `last_activity_at` and `last_check_at` may
+#   change; all other fields (including `blocked_auto_update_*` and
+#   `package_failure`) are strictly compared via `protected_update_state()`.
+# - `state/vibe.sqlite-wal` / `-shm`: raw WAL/SHM bytes are excluded from byte
+#   equality (internal telemetry tables may write frames), while the 15 core
+#   tables in `PROTECTED_SQLITE_TABLES` are logically verified across main DB +
+#   WAL via `sqlite_core_state()`.
 AVIBE_CONTENT_MUTATION_ALLOWLIST: dict[str, str] = {
     "logs/vibe_remote.log": "controller appends routine runtime/IPC log lines while serving",
     "logs/vibe_ui.log": "UI server appends HTTP/SSE access lines when Desktop connects",
@@ -56,10 +69,115 @@ AVIBE_CONTENT_MUTATION_ALLOWLIST: dict[str, str] = {
     "runtime/ui_stderr.log": "UI server captured stderr appends uvicorn access logs",
     "runtime/service.lock": "flock file opened by /ready service-ownership probes",
     "runtime/ui-start.lock": "flock file opened by UI runtime probes",
+    "config/.config.json.lock": "flock file opened by read-only config/local-instance helpers",
     "config/config.json.lock": "flock file opened by read-only config/local-instance helpers",
+    "runtime/model-hub/engine/lifecycle-status.json": "Model Hub engine monitor refreshes lifecycle status on its timer",
+    "runtime/remote-access-tunnel-quality.json": "UI/controller remote-access monitor updates tunnel quality state (vibe/remote_access.py:379)",
+    "runtime/remote-access-tunnel-quality-history.json": "UI/controller remote-access monitor updates tunnel quality history (vibe/remote_access.py:383)",
+    "state/latest_versions.json": "UpdateChecker writes non-authoritative published-version cache (core/latest_version_cache.py:85)",
+    "state/update_state.json": "UpdateChecker updates last_activity_at/last_check_at; all other fields verified logically",
     "state/update_state.json.lock": "flock file opened by read-only UpdateState.load()",
+    "state/vibe.sqlite-wal": "SQLite WAL frames; core tables verified logically via PROTECTED_SQLITE_TABLES",
     "state/vibe.sqlite-shm": "SQLite WAL shared-memory index updates read-mark slots on read-only SELECTs",
 }
+
+# Exact path patterns for service-owned ambient creations that may happen lazily
+# when the WebView loads JS routes not exercised by the plain HTTP control fetch.
+# Directories and files are separated strictly; symlinks are NEVER allowlisted.
+AVIBE_AMBIENT_CREATION_PATTERNS: tuple[tuple[re.Pattern[str], frozenset[str], str], ...] = (
+    (
+        re.compile(r"^runtime/ui-assets(?:/(?:files|builds))?$"),
+        frozenset({"dir"}),
+        "UI asset archive root/files/builds directories (vibe/ui_asset_archive.py:114-117)",
+    ),
+    (
+        re.compile(r"^runtime/ui-assets/files/[A-Za-z0-9_][A-Za-z0-9._-]*$"),
+        frozenset({"file"}),
+        "flat hashed Web UI asset archived on first HTTP load (vibe/ui_asset_archive.py:45,107-136)",
+    ),
+    (
+        re.compile(r"^runtime/ui-assets/builds/[0-9a-f]{16}\.json$"),
+        frozenset({"file"}),
+        "Web UI asset build manifest written on first HTTP load (vibe/ui_asset_archive.py:138-144)",
+    ),
+    (
+        re.compile(r"^runtime/install-generations/[^/]+/(?:.+/)?__pycache__$"),
+        frozenset({"dir"}),
+        "Python __pycache__ directory inside active install generation on lazy route import",
+    ),
+    (
+        re.compile(r"^runtime/install-generations/[^/]+/(?:.+/)?__pycache__/[^/]+\.pyc(?:\.[0-9]+)?$"),
+        frozenset({"file"}),
+        "Python compiled bytecode .pyc inside active install generation on lazy route import",
+    ),
+    (
+        re.compile(r"^runtime/remote-access-tunnel-quality(?:-history)?\.json$"),
+        frozenset({"file"}),
+        "UI/controller remote-access monitor writes exact tunnel quality files (vibe/remote_access.py:379,383)",
+    ),
+    (
+        re.compile(r"^bots(?:/main)?$"),
+        frozenset({"dir"}),
+        "controller lazily creates the built-in bots/main workspace directory on first access",
+    ),
+    (
+        re.compile(r"^config/\.?config\.json\.lock$"),
+        frozenset({"file"}),
+        "flock file created on demand by read-only config/local-instance helpers",
+    ),
+    (
+        re.compile(r"^state/latest_versions\.json$"),
+        frozenset({"file"}),
+        "non-authoritative published-version cache written by 30s UpdateChecker timer (core/latest_version_cache.py:85)",
+    ),
+)
+
+# Core user/instance SQLite tables verified logically across main DB + WAL.
+PROTECTED_SQLITE_TABLES: tuple[str, ...] = (
+    "alembic_version",
+    "state_meta",
+    "agents",
+    "configured_assistants",
+    "scopes",
+    "scope_settings",
+    "agent_sessions",
+    "messages",
+    "run_definitions",
+    "show_pages",
+    "vault_secrets",
+    "vault_grants",
+    "vault_policy",
+    "remote_access_authorizations",
+    "remote_account_pairings",
+    "browser_account_links",
+)
+
+# Only periodic background retention markers are excluded from `state_meta`;
+# all persistent routing/config keys (e.g. `default_agent_name`) stay protected.
+STATE_META_AMBIENT_KEYS: frozenset[str] = frozenset(
+    {
+        "agent_events_trace_retention.last_run",
+        "agent_events_trace_retention.lease",
+    }
+)
+
+UPDATE_STATE_VOLATILE_KEYS: frozenset[str] = frozenset({"last_activity_at", "last_check_at"})
+
+# Exact loopback URLs exercised during the plain-HTTP (no JS / no WebView)
+# control phase: `/` is `LoopbackOrigin::navigation_url()`, the first page
+# Desktop opens at `runtime.start.navigation`, plus initial read-only endpoints.
+CONTROL_HTTP_PATHS: tuple[str, ...] = (
+    "/",
+    "/ready",
+    "/health",
+    "/api/version",
+    "/api/config",
+    "/api/desktop/capabilities",
+    "/api/desktop/local-instance",
+    "/api/desktop/computer-use/status",
+    "/api/bots",
+    "/api/remote-access/status",
+)
 
 STAGES = (
     "admission",
@@ -72,6 +190,7 @@ STAGES = (
     "script_install",
     "script_start",
     "before_snapshot",
+    "control_phase",
     "app_install",
     "app_signature",
     "app_notarization",
@@ -113,6 +232,8 @@ class AttachSnapshot:
     launch_agents: dict[str, FileEntry]
     real_launch_agents: dict[str, FileEntry]
     launchctl_labels: tuple[str, ...] = ()
+    sqlite_core_digests: dict[str, str] | None = None
+    update_state_protected: dict[str, Any] | None = None
 
     @property
     def avibe_files(self) -> tuple[str, ...]:
@@ -130,6 +251,7 @@ class Evidence:
             "failure_reason": None,
             "bootstrap_events": [],
             "before_counts": None,
+            "control_counts": None,
             "after_counts": None,
             "diff_summary": None,
             "verdicts": dict.fromkeys(STAGES, "not_run"),
@@ -334,6 +456,64 @@ def real_user_launch_agents_dir() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir) / LAUNCH_AGENTS_REL
 
 
+def protected_update_state(path: Path) -> dict[str, Any] | None:
+    """Return protected fields of `state/update_state.json` (all keys except volatile timestamps)."""
+    if not path.exists() and not path.is_symlink():
+        return None
+    if path.is_symlink() or not path.is_file():
+        return {"<invalid_update_state>": "not_regular_file"}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {"<invalid_update_state>": "unreadable_json"}
+    if not isinstance(data, dict):
+        return {"<invalid_update_state>": "not_json_object"}
+    return {key: value for key, value in sorted(data.items()) if key not in UPDATE_STATE_VOLATILE_KEYS}
+
+
+def sqlite_core_state(db_path: Path) -> dict[str, str] | None:
+    """Hash canonical row contents of core tables across main DB + committed WAL (read-only)."""
+    if not db_path.exists() and not db_path.is_symlink():
+        return None
+    if db_path.is_symlink() or not db_path.is_file():
+        return {"<invalid_sqlite>": "not_regular_file"}
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=5.0)
+        conn.execute("PRAGMA query_only = ON")
+        present = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            if isinstance(row[0], str)
+        }
+        digests: dict[str, str] = {}
+        for table in PROTECTED_SQLITE_TABLES:
+            if table not in present:
+                continue
+            cursor = conn.execute(f'SELECT * FROM "{table}"')
+            columns = [desc[0] for desc in (cursor.description or ())]
+            rows = cursor.fetchall()
+            if table == "state_meta" and "key" in columns:
+                key_idx = columns.index("key")
+                rows = [row for row in rows if row[key_idx] not in STATE_META_AMBIENT_KEYS]
+            encoded_rows = sorted(
+                json.dumps(
+                    [cell.hex() if isinstance(cell, (bytes, bytearray, memoryview)) else cell for cell in row],
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                )
+                for row in rows
+            )
+            payload = json.dumps({"columns": columns, "rows": encoded_rows}, separators=(",", ":"), ensure_ascii=True)
+            digests[table] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return digests
+    except sqlite3.Error:
+        return {"<invalid_sqlite>": "sqlite_error"}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def take_snapshot(
     avibe_home: Path,
     launch_agents_dir: Path,
@@ -347,14 +527,17 @@ def take_snapshot(
     else:
         real_dir = real_launch_agents_dir if real_launch_agents_dir is not None else launch_agents_dir
         real_tree = snapshot_tree(real_dir)
+    avibe_tree = snapshot_tree(avibe_home)
     return AttachSnapshot(
         service_pid=read_pid_file(avibe_home / "runtime" / "vibe.pid"),
         ui_pid=read_pid_file(avibe_home / "runtime" / "vibe-ui.pid"),
-        avibe_tree=snapshot_tree(avibe_home),
+        avibe_tree=avibe_tree,
         config_sha256=sha256_file(avibe_home / "config" / "config.json"),
         launch_agents=snapshot_tree(launch_agents_dir),
         real_launch_agents=real_tree,
         launchctl_labels=launchctl_labels,
+        sqlite_core_digests=sqlite_core_state(avibe_home / "state" / "vibe.sqlite"),
+        update_state_protected=protected_update_state(avibe_home / "state" / "update_state.json"),
     )
 
 
@@ -407,6 +590,238 @@ def is_unmanaged_ready(ready_payload: dict[str, Any]) -> bool:
     )
 
 
+def match_ambient_creation_rule(rel: str, entry: FileEntry) -> str | None:
+    """Return the reason string if a newly created path is a known service ambient entry."""
+    if entry.kind == "symlink" or ".." in Path(rel).parts:
+        return None
+    for pattern, allowed_kinds, reason in AVIBE_AMBIENT_CREATION_PATTERNS:
+        if entry.kind in allowed_kinds and pattern.fullmatch(rel):
+            return reason
+    return None
+
+
+def match_ambient_content_rule(rel: str, prev: FileEntry, curr: FileEntry) -> str | None:
+    """Return the reason string if an in-place content change is an allowlisted ambient write."""
+    if prev.kind != "file" or curr.kind != "file" or prev.mode != curr.mode or prev.link_target != curr.link_target:
+        return None
+    if rel in AVIBE_CONTENT_MUTATION_ALLOWLIST:
+        return AVIBE_CONTENT_MUTATION_ALLOWLIST[rel]
+    return None
+
+
+def classify_avibe_diff(
+    before_tree: dict[str, FileEntry],
+    after_tree: dict[str, FileEntry],
+    *,
+    control_tree: dict[str, FileEntry] | None = None,
+) -> dict[str, Any]:
+    """Classify every `~/.avibe` diff entry into control_explained, ambient_allowlisted, or unexplained.
+
+    When `control_tree` is provided, Desktop-phase changes are computed directly
+    from `diff_tree(control_tree, after_tree)` so:
+    - a path present before, deleted during control, and recreated identically
+      after Desktop appears in `desktop_added` and fails closed unless allowlisted;
+    - a creation-only path (e.g. `runtime/ui-assets/files/*` or `.pyc`) rewritten
+      after control appears in `desktop_modified` and fails closed because it is
+      not in `AVIBE_CONTENT_MUTATION_ALLOWLIST`;
+    - a content-allowlisted path updated after control is counted in
+      `ambient_modified`, never misattributed to `control_explained`.
+
+    Strict invariants (NEVER allowlisted):
+    - `config/config.json` (bytes, kind, mode, presence)
+    - any file kind change (e.g. swapping a regular file for a same-name symlink)
+    - any permission mode change on an existing path
+    - any removal during the Desktop phase (including control-created paths)
+    - any non-ambient file under `config/` or any new top-level dir/file
+    """
+    base_tree = control_tree if control_tree is not None else before_tree
+    desktop_added, desktop_removed, desktop_modified = diff_tree(base_tree, after_tree)
+
+    control_explained_added: set[str] = set()
+    control_explained_removed: set[str] = set()
+    control_explained_modified: set[str] = set()
+    if control_tree is not None:
+        ctrl_added, ctrl_removed, ctrl_modified = diff_tree(before_tree, control_tree)
+        # Only exact matches carried unchanged through the Desktop phase count
+        # as control-explained; any further Desktop change is classified below.
+        control_explained_added = {
+            rel for rel in ctrl_added if rel not in desktop_removed and rel not in desktop_modified
+        }
+        control_explained_removed = {rel for rel in ctrl_removed if rel not in desktop_added}
+        control_explained_modified = {
+            rel for rel in ctrl_modified if rel not in desktop_removed and rel not in desktop_modified
+        }
+
+    ambient_added: dict[str, str] = {}
+    ambient_modified: dict[str, str] = {}
+    unexplained_added: set[str] = set()
+    unexplained_removed: set[str] = set(desktop_removed)
+    unexplained_modified: set[str] = set()
+
+    for rel in sorted(desktop_added):
+        curr = after_tree[rel]
+        reason = match_ambient_creation_rule(rel, curr)
+        if reason is not None:
+            ambient_added[rel] = reason
+        else:
+            unexplained_added.add(rel)
+
+    for rel in sorted(desktop_modified):
+        prev = base_tree[rel]
+        curr = after_tree[rel]
+        if rel == "config/config.json":
+            unexplained_modified.add(rel)
+            continue
+        if prev.kind != curr.kind or prev.mode != curr.mode or prev.link_target != curr.link_target:
+            unexplained_modified.add(rel)
+            continue
+        reason = match_ambient_content_rule(rel, prev, curr)
+        if reason is not None:
+            ambient_modified[rel] = reason
+        else:
+            unexplained_modified.add(rel)
+
+    return {
+        "control_explained_counts": {
+            "added": len(control_explained_added),
+            "removed": len(control_explained_removed),
+            "modified": len(control_explained_modified),
+        },
+        "control_explained_sample": _safe_rel_names(
+            control_explained_added | control_explained_modified | control_explained_removed, limit=25
+        ),
+        "ambient_allowlisted_counts": {
+            "added": len(ambient_added),
+            "modified": len(ambient_modified),
+        },
+        "ambient_allowlisted_sample": _safe_rel_names(set(ambient_added) | set(ambient_modified), limit=25),
+        "unexplained_counts": {
+            "added": len(unexplained_added),
+            "removed": len(unexplained_removed),
+            "modified": len(unexplained_modified),
+        },
+        "unexplained_added": _safe_rel_names(unexplained_added),
+        "unexplained_removed": _safe_rel_names(unexplained_removed),
+        "unexplained_modified": _safe_rel_names(unexplained_modified),
+        "_raw_unexplained": (unexplained_added, unexplained_removed, unexplained_modified),
+    }
+
+
+def local_http_get(path: str) -> tuple[int, str, bytes]:
+    """Direct loopback HTTP GET (no proxies, no redirects, bounded body)."""
+    conn = HTTPConnection("127.0.0.1", PORT, timeout=5)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        content_type = response.getheader("Content-Type", "")
+        body = response.read(MAX_CONTROL_HTML_BYTES)
+        return response.status, content_type, body
+    except (OSError, HTTPException):
+        return 0, "", b""
+    finally:
+        conn.close()
+
+
+def _parse_json_object(body: bytes) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(body)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def run_control_probes(*, duration_seconds: float = 12.0) -> dict[str, int]:
+    """Exercise the script service via plain HTTP (no JS / no WebView) before Desktop opens.
+
+    Requires valid responses for the essential endpoints (`/`, `/ready`, `/health`)
+    both initially and throughout the window, records every probe's HTTP status
+    (0 = transport failure), and fails closed on transport or 5xx errors on any probe.
+    """
+    statuses: dict[str, int] = {}
+    for path in CONTROL_HTTP_PATHS:
+        status, content_type, body = local_http_get(path)
+        statuses[path] = status
+        if path == "/":
+            if not (
+                status == 200
+                and "text/html" in content_type.lower()
+                and b'<div id="root"></div>' in body
+                and b"<title>Avibe</title>" in body
+            ):
+                raise AttachAssertionError("control_root_invalid", {"probe_statuses": statuses})
+        elif path == "/ready":
+            payload = _parse_json_object(body) if status == 200 else None
+            if payload is None or not is_unmanaged_ready(payload):
+                raise AttachAssertionError("control_ready_invalid", {"probe_statuses": statuses})
+        elif path == "/health":
+            payload = _parse_json_object(body) if status == 200 else None
+            if payload is None or payload.get("status") != "ok":
+                raise AttachAssertionError("control_health_invalid", {"probe_statuses": statuses})
+        elif status == 0 or status >= 500:
+            raise AttachAssertionError("control_api_probe_failed", {"probe_statuses": statuses})
+
+    deadline = time.monotonic() + duration_seconds
+    while time.monotonic() < deadline:
+        ready = intel_smoke.local_json("/ready")
+        health = intel_smoke.local_json("/health")
+        if not is_unmanaged_ready(ready):
+            statuses["/ready"] = 0
+            raise AttachAssertionError("control_ready_invalid", {"probe_statuses": statuses})
+        if health.get("status") != "ok":
+            statuses["/health"] = 0
+            raise AttachAssertionError("control_health_invalid", {"probe_statuses": statuses})
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(3.0, remaining))
+    return statuses
+
+
+def render_diff_summary_markdown(evidence_data: dict[str, Any]) -> str:
+    """Format a closed-field Markdown summary of ambient vs unexplained `~/.avibe` diffs."""
+    diff = evidence_data.get("diff_summary") or {}
+    cls = diff.get("diff_classification") or {}
+    ctrl_counts = cls.get("control_explained_counts") or {}
+    amb_counts = cls.get("ambient_allowlisted_counts") or {}
+    unexplained_counts = cls.get("unexplained_counts") or {}
+    unexplained_added = cls.get("unexplained_added") or []
+    unexplained_removed = cls.get("unexplained_removed") or []
+    unexplained_modified = cls.get("unexplained_modified") or []
+    raw_u_added = unexplained_counts.get("added", len(unexplained_added))
+    raw_u_removed = unexplained_counts.get("removed", len(unexplained_removed))
+    raw_u_modified = unexplained_counts.get("modified", len(unexplained_modified))
+    lines = [
+        f"## Desktop first-open attach ({evidence_data.get('tag') or 'unknown'})",
+        "",
+        "| Bucket | Added | Removed | Modified | Sample paths |",
+        "| --- | ---: | ---: | ---: | --- |",
+        (
+            f"| Control-explained (plain HTTP without Desktop) | {ctrl_counts.get('added', 0)} "
+            f"| {ctrl_counts.get('removed', 0)} | {ctrl_counts.get('modified', 0)} "
+            f"| {', '.join(cls.get('control_explained_sample') or ['none'])} |"
+        ),
+        (
+            f"| Service ambient allowlisted | {amb_counts.get('added', 0)} "
+            f"| 0 | {amb_counts.get('modified', 0)} "
+            f"| {', '.join(cls.get('ambient_allowlisted_sample') or ['none'])} |"
+        ),
+        (
+            f"| Unexplained (strict fail) | {raw_u_added} "
+            f"| {raw_u_removed} | {raw_u_modified} "
+            f"| {', '.join((*unexplained_added, *unexplained_removed, *unexplained_modified)[:25]) or 'none'} |"
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _changed_sqlite_tables(before_digests: dict[str, str] | None, after_digests: dict[str, str] | None) -> list[str]:
+    if before_digests is None and after_digests is None:
+        return []
+    if before_digests is None or after_digests is None:
+        return ["<sqlite_presence_changed>"]
+    keys = sorted(set(before_digests) | set(after_digests))
+    return [key for key in keys if before_digests.get(key) != after_digests.get(key)]
+
+
 def assert_attach_invariants(
     before: AttachSnapshot,
     after: AttachSnapshot,
@@ -414,6 +829,7 @@ def assert_attach_invariants(
     health_payload: dict[str, Any],
     bootstrap_log_text: str,
     *,
+    control_after: AttachSnapshot | None = None,
     service_alive: bool = True,
     ui_alive: bool = True,
 ) -> dict[str, Any]:
@@ -429,15 +845,35 @@ def assert_attach_invariants(
         raise AttachAssertionError("invalid_before_snapshot")
 
     bootstrap_ok, events = bootstrap_attach_complete(bootstrap_log_text)
-    added_avibe, removed_avibe, modified_avibe = diff_tree(
-        before.avibe_tree, after.avibe_tree, content_allowlist=AVIBE_CONTENT_MUTATION_ALLOWLIST
+    classified = classify_avibe_diff(
+        before.avibe_tree,
+        after.avibe_tree,
+        control_tree=control_after.avibe_tree if control_after is not None else None,
     )
+    unexplained_added, unexplained_removed, unexplained_modified = classified.pop("_raw_unexplained")
     added_agents, removed_agents, modified_agents = diff_tree(before.launch_agents, after.launch_agents)
     added_real_agents, removed_real_agents, modified_real_agents = diff_tree(
         before.real_launch_agents, after.real_launch_agents
     )
     added_launchctl = set(after.launchctl_labels) - set(before.launchctl_labels)
     removed_launchctl = set(before.launchctl_labels) - set(after.launchctl_labels)
+
+    logical_baseline = control_after if control_after is not None else before
+    sqlite_invalid = (
+        (logical_baseline.sqlite_core_digests is not None and "<invalid_sqlite>" in logical_baseline.sqlite_core_digests)
+        or (after.sqlite_core_digests is not None and "<invalid_sqlite>" in after.sqlite_core_digests)
+    )
+    update_state_invalid = (
+        (logical_baseline.update_state_protected is not None and "<invalid_update_state>" in logical_baseline.update_state_protected)
+        or (after.update_state_protected is not None and "<invalid_update_state>" in after.update_state_protected)
+        or (before.update_state_protected is not None and "<invalid_update_state>" in before.update_state_protected)
+    )
+    changed_sqlite_tables = _changed_sqlite_tables(logical_baseline.sqlite_core_digests, after.sqlite_core_digests)
+    update_state_unchanged = (
+        not update_state_invalid
+        and logical_baseline.update_state_protected == after.update_state_protected
+        and (before.update_state_protected is None or before.update_state_protected == after.update_state_protected)
+    )
 
     ready_ok = (
         isinstance(ready_payload, dict) and ready_payload.get("product") == "avibe" and ready_payload.get("ready") is True
@@ -454,9 +890,12 @@ def assert_attach_invariants(
         "ready_unmanaged": ready_unmanaged,
         "health_ok": health_ok,
         "config_sha256_unchanged": after.config_sha256 == before.config_sha256,
-        "added_avibe_files": _safe_rel_names(added_avibe),
-        "removed_avibe_files": _safe_rel_names(removed_avibe),
-        "modified_avibe_entries": _safe_rel_names(modified_avibe),
+        "sqlite_core_tables_changed": changed_sqlite_tables,
+        "update_state_protected_unchanged": update_state_unchanged,
+        "added_avibe_files": classified["unexplained_added"],
+        "removed_avibe_files": classified["unexplained_removed"],
+        "modified_avibe_entries": classified["unexplained_modified"],
+        "diff_classification": classified,
         "added_launch_agents": _safe_rel_names(added_agents | added_real_agents),
         "removed_launch_agents": _safe_rel_names(removed_agents | removed_real_agents),
         "modified_launch_agents": _safe_rel_names(modified_agents | modified_real_agents),
@@ -483,10 +922,14 @@ def assert_attach_invariants(
         raise AttachAssertionError("health_not_ok", summary)
     if after.config_sha256 != before.config_sha256:
         raise AttachAssertionError("config_sha256_changed", summary)
-    if added_avibe or removed_avibe:
+    if unexplained_added or unexplained_removed:
         raise AttachAssertionError("avibe_files_changed", summary)
-    if modified_avibe:
+    if unexplained_modified:
         raise AttachAssertionError("avibe_entries_modified", summary)
+    if sqlite_invalid or changed_sqlite_tables:
+        raise AttachAssertionError("sqlite_core_state_changed", summary)
+    if not update_state_unchanged:
+        raise AttachAssertionError("update_state_protected_changed", summary)
     if (
         added_agents
         or removed_agents
@@ -765,6 +1208,8 @@ def _snapshots_settled_equal(prev: AttachSnapshot, curr: AttachSnapshot) -> bool
         or prev.ui_pid != curr.ui_pid
         or prev.config_sha256 != curr.config_sha256
         or prev.launchctl_labels != curr.launchctl_labels
+        or prev.sqlite_core_digests != curr.sqlite_core_digests
+        or prev.update_state_protected != curr.update_state_protected
     ):
         return False
     avibe_diff = diff_tree(prev.avibe_tree, curr.avibe_tree, content_allowlist=AVIBE_CONTENT_MUTATION_ALLOWLIST)
@@ -931,6 +1376,33 @@ def run(evidence: Evidence, root: Path) -> None:
                 "launchctl_labels": len(before.launchctl_labels),
             }
 
+        with evidence.stage("control_phase"):
+            try:
+                control_http_statuses = run_control_probes()
+            except AttachAssertionError as exc:
+                if "probe_statuses" in exc.details:
+                    evidence.data["control_counts"] = {"probe_statuses": exc.details["probe_statuses"]}
+                raise
+            control_after = take_snapshot(
+                avibe_home,
+                launch_agents,
+                real_launch_agents_dir=real_launch_agents,
+                launchctl_labels=current_launchctl_labels(),
+            )
+            intel_smoke.require(
+                control_after.service_pid == before.service_pid
+                and control_after.ui_pid == before.ui_pid
+                and control_after.config_sha256 == before.config_sha256
+            )
+            ctrl_added, ctrl_removed, ctrl_modified = diff_tree(before.avibe_tree, control_after.avibe_tree)
+            evidence.data["control_counts"] = {
+                "avibe_files": len(control_after.avibe_tree),
+                "added_during_control": len(ctrl_added),
+                "removed_during_control": len(ctrl_removed),
+                "modified_during_control": len(ctrl_modified),
+                "probe_statuses": control_http_statuses,
+            }
+
         mount = root / "mount"
         mount.mkdir()
         app = root / "Avibe.app"
@@ -1030,6 +1502,7 @@ def run(evidence: Evidence, root: Path) -> None:
                 intel_smoke.local_json("/ready"),
                 intel_smoke.local_json("/health"),
                 bootstrap_text,
+                control_after=control_after,
                 service_alive=pid_alive(before.service_pid),
                 ui_alive=pid_alive(before.ui_pid),
             )
@@ -1111,6 +1584,14 @@ def main() -> int:
     finally:
         text = json.dumps(evidence.data, indent=2) + "\n"
         (temp / RESULT_FILENAME).write_text(text, encoding="utf-8")
+        diff_summary = evidence.data.get("diff_summary")
+        if isinstance(diff_summary, dict) and "diff_classification" in diff_summary:
+            summary_md = render_diff_summary_markdown(evidence.data)
+            print(summary_md, end="")
+            step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+            if step_summary:
+                with Path(step_summary).open("a", encoding="utf-8") as stream:
+                    stream.write(summary_md)
         print(text, end="")
     return 0
 
