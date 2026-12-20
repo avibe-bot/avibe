@@ -96,6 +96,37 @@ function Get-StableBinDirectory {
     return Resolve-InstallPath $directory
 }
 
+function Test-DesktopTrampoline {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.LinkType -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            return $false
+        }
+        $lines = Get-Content -LiteralPath $Path -TotalCount 5 -ErrorAction Stop
+        return ($lines -contains "rem AVIBE_DESKTOP_TRAMPOLINE_V1")
+    } catch {
+        return $false
+    }
+}
+
+function Get-DesktopTrampolineHash {
+    param([string]$Path)
+
+    if (-not (Test-DesktopTrampoline $Path)) {
+        return $null
+    }
+    try {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+    } catch {
+        return $null
+    }
+}
+
 function Get-LauncherState {
     param(
         [string]$Launcher,
@@ -498,6 +529,9 @@ function Invoke-UvToolInstallAttempt {
         # a generation. PowerShell must not duplicate junction/symlink identity.
         $launcherState = Get-LauncherState -Launcher $stableLauncher -RuntimeHome $runtimeHome
         $previousSourcePath = $launcherState.SourcePath
+        $desktopTrampoline = Join-Path $stableBin "vibe.cmd"
+        $trampolineHashAtDiscovery = Get-DesktopTrampolineHash $desktopTrampoline
+        $wasDesktopTrampoline = $null -ne $trampolineHashAtDiscovery
         $env:UV_TOOL_DIR = $generationTools
         $env:UV_TOOL_BIN_DIR = $generationBin
         if ($PythonInstallMirror) {
@@ -555,6 +589,28 @@ function Invoke-UvToolInstallAttempt {
             } else {
                 $null
             }
+            # Recheck the expected Desktop trampoline (and absent vibe.exe) at
+            # commit time so a concurrent replacement during uv staging is never
+            # silently clobbered.
+            $activation = $null
+            if ($wasDesktopTrampoline) {
+                $currentTrampolineHash = Get-DesktopTrampolineHash $desktopTrampoline
+                if ($currentTrampolineHash -cne $trampolineHashAtDiscovery) {
+                    $activation = @{
+                        Success = $false
+                        ExitCode = 1
+                        Output = "Refusing to replace a changed vibe.cmd trampoline in $stableBin"
+                    }
+                    $activationOwner = $null
+                } elseif (-not $launcherState.Exists -and (Test-Path -LiteralPath $stableLauncher)) {
+                    $activation = @{
+                        Success = $false
+                        ExitCode = 1
+                        Output = "Refusing to replace an unexpected vibe.exe that appeared in $stableBin during staging"
+                    }
+                    $activationOwner = $null
+                }
+            }
             if ($activationOwner) {
                 $activationArguments = @(
                     "__activate-install",
@@ -565,6 +621,8 @@ function Invoke-UvToolInstallAttempt {
                     $activationArguments += @("--source-generation", $previousSourcePath)
                 }
                 $activation = Invoke-NativeCommand -FilePath $activationOwner -Arguments $activationArguments
+            } elseif ($wasDesktopTrampoline -and $activation -and -not $activation.Success) {
+                # Preserve the refusal recorded by the commit-time trampoline recheck above.
             } elseif ($launcherState.Exists) {
                 $activation = @{
                     Success = $false
@@ -592,6 +650,22 @@ function Invoke-UvToolInstallAttempt {
                 Success = $false
                 ExitCode = $activation.ExitCode
                 Output = if ($activation.Output) { $activation.Output } else { "candidate Avibe environment could not be activated" }
+            }
+        }
+        if ($wasDesktopTrampoline) {
+            $postCommitHash = Get-DesktopTrampolineHash $desktopTrampoline
+            if ($postCommitHash -ceq $trampolineHashAtDiscovery) {
+                try {
+                    Remove-Item -LiteralPath $desktopTrampoline -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning "Activated $stableLauncher, but could not remove Avibe Desktop trampoline $desktopTrampoline."
+                }
+            }
+        } elseif (Test-DesktopTrampoline $desktopTrampoline) {
+            try {
+                Remove-Item -LiteralPath $desktopTrampoline -Force -ErrorAction Stop
+            } catch {
+                Write-Warning "Activated $stableLauncher, but could not remove Avibe Desktop trampoline $desktopTrampoline."
             }
         }
         if ($activation.Output) {
@@ -1472,8 +1546,12 @@ function Write-RemainingVibe {
 
     $remaining = Get-Command vibe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($remaining -and $Launchers -notcontains $remaining.Source) {
-        Write-Info "Another vibe command remains at $($remaining.Source). This installer did not install it, so it was left in place."
-        Write-Host "  If it is a pip install of Avibe, remove it with that pip: pip uninstall avibe-os vibe-remote"
+        if (Test-DesktopTrampoline $remaining.Source) {
+            Write-Info "Avibe Desktop's vibe launcher remains at $($remaining.Source). It belongs to the Avibe desktop app, so this installer left it in place."
+        } else {
+            Write-Info "Another vibe command remains at $($remaining.Source). This installer did not install it, so it was left in place."
+            Write-Host "  If it is a pip install of Avibe, remove it with that pip: pip uninstall avibe-os vibe-remote"
+        }
     }
 }
 
@@ -1556,7 +1634,12 @@ function Uninstall-Avibe {
 
     # Nothing is removed while Avibe could still be using it: first ask it to
     # stop, then check that no process runs from or names what goes next.
-    $stoppers = @($launchers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
+    $generationStoppers = @(if ($launchers.Count -eq 0 -and (Test-Path -LiteralPath $root -PathType Container)) {
+        Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName "bin\vibe.exe" } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+    })
+    $stoppers = @($launchers) + @($generationStoppers) + @($uvTools | ForEach-Object { Join-Path $toolDirectory "$_\Scripts\vibe.exe" })
     $doomed = @($launchers) + @($root) + @($uvTools | ForEach-Object { Join-Path $toolDirectory $_ }) + @($doomedData)
     $stopped = Stop-AvibeService -Launchers $stoppers -RuntimeHome $runtimeHome
     if ($stopped) {

@@ -1851,13 +1851,38 @@ fn expand_tilde_path(raw: &OsStr, home: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(raw))
 }
 
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(raw) = path.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'\\' || bytes[2] == b'/')
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
 pub(crate) fn normalize_home_path(path: &Path) -> Option<PathBuf> {
     if let Ok(canonical) = std::fs::canonicalize(path) {
-        return Some(canonical);
+        return Some(strip_windows_verbatim_prefix(canonical));
     }
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
-            return Some(canonical_parent.join(name));
+            return Some(strip_windows_verbatim_prefix(canonical_parent).join(name));
         }
     }
     None
@@ -4095,6 +4120,15 @@ mod tests {
 
         let uncanonicalizable = root.join("nonexistent-parent").join("leaf");
         assert!(normalize_home_path(&uncanonicalizable).is_none());
+
+        #[cfg(windows)]
+        {
+            assert!(
+                !_canonical_modern.to_string_lossy().starts_with(r"\\?\"),
+                "Windows AVIBE_HOME must not carry the \\\\?\\ verbatim prefix (breaks Python Path.as_uri() / SQLite URI): {:?}",
+                _canonical_modern
+            );
+        }
 
         #[cfg(unix)]
         {
