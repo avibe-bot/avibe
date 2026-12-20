@@ -183,6 +183,10 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
     ):
         return {"ok": False, "configured": False, "poll_after_seconds": DEFAULT_POLL_SECONDS}
 
+    from vibe import runtime
+
+    if runtime.database_migration_in_progress():
+        return {'ok': True, 'skipped': 'database_migrating', 'poll_after_seconds': 1}
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"ok": True, "skipped": "already_running", "poll_after_seconds": DEFAULT_POLL_SECONDS}
     try:
@@ -213,6 +217,8 @@ def sync_project_access_once(config: V2Config | None = None) -> dict[str, Any]:
         if not isinstance(raw_intents, list) or len(raw_intents) > MAX_PROJECTS_PER_REQUEST:
             raise ProjectAccessSyncError("project_access_sync_invalid_intents")
 
+        if runtime.database_migration_in_progress():
+            return {'ok': True, 'skipped': 'database_migrating', 'poll_after_seconds': 1}
         changed_project_ids: list[str] = []
         applied = rejected = stale = ack_errors = 0
         with sqlite_engine_scope() as engine:

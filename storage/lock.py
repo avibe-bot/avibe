@@ -279,6 +279,33 @@ def _acquire_file_lock(
         raise
 
 
+def migration_lock_busy(db_path: Path) -> bool:
+    """Read the migration lock without creating it or altering its PID/ownership.
+
+    Use a separate *shared* handle so concurrent probes never block one another.
+    Only absence or a successful lease proves availability. In particular a
+    zero-timeout MigrationFileLock would re-enter on its owning thread.
+    """
+    try:
+        path = migration_lock_path_for(db_path)
+        key = _state_key(path)
+        with _registry_lock:
+            state = _states.get(key)
+            if state is not None and state.depth:
+                return True
+        try:
+            handle = open(path, 'r', encoding='utf-8')
+        except FileNotFoundError:
+            return False
+        lease = _try_shared_lease(handle)
+        if lease is None:
+            return True
+        lease.close()
+        return False
+    except OSError:
+        return True
+
+
 def try_shared_file_lease(lock_path: Path) -> IO[str] | None:
     """Try the shared side of MigrationFileLock. Close the handle to release it.
 
@@ -286,7 +313,10 @@ def try_shared_file_lease(lock_path: Path) -> IO[str] | None:
     finish on a different thread. Do not unlink the underlying lock path.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(lock_path, 'a+', encoding='utf-8')
+    return _try_shared_lease(open(lock_path, 'a+', encoding='utf-8'))
+
+
+def _try_shared_lease(handle: IO[str]) -> IO[str] | None:
     try:
         handle.seek(0)
         if os.name == 'nt':

@@ -715,6 +715,23 @@ def service_instance_migrating(pid: int) -> bool:
     )
 
 
+def database_migration_in_progress(db_path: Path | None = None) -> bool:
+    """Nonblocking UI admission, including migrations without a service owner."""
+    from storage.lock import migration_lock_busy
+
+    try:
+        # Avoid a PID/ownership probe on every ordinary HTTP request. Never
+        # trust a stale phase alone: check both live ownership and process birth.
+        record = read_service_instance_lock_record()
+        if record and record.get('phase') == SERVICE_PHASE_MIGRATING:
+            holder = resolve_service_owner_pid(include_starting=False)
+            if holder is not None and service_instance_migrating(holder):
+                return True
+        return migration_lock_busy(db_path or paths.get_sqlite_state_path())
+    except OSError:
+        return True  # An unreadable lock is not permission to enter SQLite.
+
+
 def mark_service_instance_started() -> None:
     """Record that this service is past startup and into its normal life.
 

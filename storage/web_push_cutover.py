@@ -20,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.exc import SQLAlchemyError
 
+from config import paths
 from config.v2_config import V2Config, config_file_lock, config_recovery_refusal
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta, web_push_subscriptions as push
@@ -182,10 +183,30 @@ def publishing(previous, current):
         yield
 
 
-def reconcile_startup(config):
-    """Serving UI startup and periodic check. Recheck the file under the writer lock."""
-    if _listener_pid != os.getpid() or binding_state(config) is not BindingState.BOUND:
-        return
+def _pending_path():
+    # The Controller sends from another process. An old receipt can match the
+    # file even though this listener has a narrower environment. Fence it even
+    # across a crash, without a SQLite write while the migrator owns the DB.
+    return paths.get_state_dir() / 'web-push-policy.pending'
+
+
+def attestation_pending() -> bool:
+    try:
+        _pending_path().lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def reconcile_startup(config) -> bool:
+    """True only after verifying the current receipt, committing, or proving unbound."""
+    if _listener_pid != os.getpid():
+        return False
+    state = binding_state(config)
+    if state is not BindingState.BOUND:
+        return state is BindingState.UNBOUND
     from storage.importer import ensure_sqlite_state
 
     ensure_sqlite_state()
@@ -197,27 +218,34 @@ def reconcile_startup(config):
         with engine.connect() as conn:
             raw = _raw(conn)
             if raw == json.dumps(_target(config, policy), sort_keys=True):
-                return
+                return True
     with config_file_lock():
         current = V2Config.load()
         if binding_state(current) is not BindingState.BOUND:
-            return
+            return False
         policy = declared_proxy.listener_policy(current)
         if policy is None:
-            return
+            return False
         with engine.begin() as conn:
             conn.exec_driver_sql('BEGIN IMMEDIATE')
             _attest(conn, current, policy)
+    return True
 
 
 @contextmanager
 def serving_listener():
     """Scope one checker to the UI's listening sockets, including a first run with no config."""
+    from vibe import runtime
+
     stop = threading.Event()
+    pending = attestation_pending()
 
     def check():
+        nonlocal pending
         config, _ = position_snapshot()
-        reconcile_startup(config)
+        if reconcile_startup(config) and pending:
+            _pending_path().unlink(missing_ok=True)
+            pending = False
 
     def poll():
         deadline = time.monotonic() + _POLICY_CHECK_INTERVAL
@@ -225,6 +253,8 @@ def serving_listener():
         while not stop.wait(max(0., deadline - time.monotonic())):
             deadline = time.monotonic() + _POLICY_CHECK_INTERVAL
             try:
+                if runtime.database_migration_in_progress():
+                    continue
                 check()
                 failing = False
             except Exception:
@@ -235,7 +265,16 @@ def serving_listener():
                 failing = True
 
     with listener_publications():
-        check()  # Before accepting requests with this listener's environment.
+        if runtime.database_migration_in_progress():
+            path = _pending_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(exist_ok=True)
+            pending = True
+            logging.getLogger(__name__).info(
+                'Deferring anonymous push policy reconciliation until database migration completes'
+            )
+        else:
+            check()  # Before accepting requests with this listener's environment.
         worker = threading.Thread(target=poll, name='ui-push-policy', daemon=True)
         worker.start()
         try:
@@ -257,6 +296,8 @@ def may_dispatch(engine, subscription):
     """Last check on the current grant, not a stale queue snapshot. No lock over I/O."""
     if subscription['user_key'] != 'local':
         return subscription['user_key'] != RETIRED_LOCAL
+    if attestation_pending():
+        return False
     try:
         with engine.connect() as conn:
             conn.exec_driver_sql('BEGIN')

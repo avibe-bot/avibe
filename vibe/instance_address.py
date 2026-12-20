@@ -931,6 +931,10 @@ def refresh_state(*, force: bool = False, wait: bool = True, again: bool = False
             with _LOCK:
                 _last_read_failed = _monotonic()
             return False
+        from vibe import runtime
+
+        if runtime.database_migration_in_progress():
+            return False  # Migration began during the request; leave the read owed.
         return _apply_state(read)
     finally:
         _read_lock.release()
@@ -1490,11 +1494,17 @@ _OWED_READ_RETRY_MAX_SECONDS = 3600.0
 
 
 def _worker_loop() -> None:
+    from vibe import runtime
+
     delay = 0.0
     owed_delay = _OWED_READ_RETRY_SECONDS
     while True:
         _worker_wake.wait(timeout=delay if delay > 0 else None)
         _worker_wake.clear()
+        # Preserve the owed read and any journal step until we can apply it.
+        if runtime.database_migration_in_progress():
+            delay = 1.0
+            continue
         try:
             if _read_when_asked():
                 owed_delay = _OWED_READ_RETRY_SECONDS
