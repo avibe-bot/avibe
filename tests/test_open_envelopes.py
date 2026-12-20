@@ -153,7 +153,8 @@ def test_envelope_changes_notify_other_readers_only_after_commit(isolated_state,
 
     def record(event_type, data):
         with engine.connect() as reader:
-            observed.append((event_type, data['session_id'], envelopes.is_open(reader, sid, 'ask')))
+            _, is_open = envelopes.answer_target(reader, sid, 'ask')
+            observed.append((event_type, data['session_id'], is_open))
 
     monkeypatch.setattr(broker, 'publish', record)
     client = ui_server.app.test_client()
