@@ -7,17 +7,16 @@
 // stays a window, nothing is asked again, and the row in Settings › General is the way back in.
 import { InboxPage } from '@/components/workbench/InboxPage';
 import { SettingsGeneralPage } from '@/components/settings/SettingsGeneralPage';
+import { BootstrapCardView } from '@/desktop/BootstrapCardView';
+import type { BootstrapStatus } from '@/desktop/bootstrapView';
+import type { DesktopTakeoverStatus } from '@/lib/desktopShell';
 
 import { frames, type FrameSpec } from '../../frame';
-import { TakeoverCard, type TakeoverCardState } from '../../kit/desktop-takeover/card';
-import { TakeoverDialog, type TakeoverDialogState } from '../../kit/desktop-takeover/dialog';
-import { TakeoverSettingRow, type TakeoverRowState } from '../../kit/desktop-takeover/row';
-import { takeoverEn, takeoverZh } from '../../kit/desktop-takeover/copy';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { inboxRow } from '../../shell/fixtures';
-import { PatchedScreen } from '../../shell/PatchedScreen';
 import { settingsFixtures, settingsPage } from '../settings/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
+import { ShippedTakeoverDialog, type TakeoverDialogFrameState } from './takeover-fixtures';
 
 const rows = [
   inboxRow('ses_cso', null, '首席安全官', 'avault 依赖里发现 2 个高危漏洞，**升级到 0.7.0** 可以修复，要我开 PR 吗？', 6, 2),
@@ -35,53 +34,57 @@ const over = (overlay?: React.ReactNode) => () => (
     {overlay}
   </>
 );
-const dialog = (state: TakeoverDialogState) => over(<TakeoverDialog state={state} />);
-const card = (state: TakeoverCardState) => () => <TakeoverCard state={state} />;
+const dialog = (state: TakeoverDialogFrameState) => over(<ShippedTakeoverDialog state={state} />);
+
+const card = (status: BootstrapStatus) => () => <BootstrapCardView status={status} />;
+const runningCard = (code: BootstrapStatus['notice']['code']) =>
+  card({ phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false });
+const unrecoveredCard = (code: BootstrapStatus['notice']['code'], retryable: boolean) =>
+  card({ phase: 'failed', origin: '', attempt: 0, notice: { code }, retryable });
 
 const general = settingsPage('general', <SettingsGeneralPage />);
-/** Settings › General with the row where the remote-update row sits: after the last preference panel. */
-const settings = (state: TakeoverRowState) => () => (
-  <PatchedScreen
-    patches={[
-      {
-        key: 'takeover-row',
-        find: (root) => [...root.querySelectorAll('section.rounded-lg')].at(-1) ?? null,
-        place: 'after',
-        node: <TakeoverSettingRow state={state} />,
-      },
-    ]}
-  >
-    {general()}
-  </PatchedScreen>
-);
+const settingsWithTakeover = (desktopTakeoverStatus: DesktopTakeoverStatus) =>
+  settingsFixtures({}, { desktopShell: true, desktopTakeoverStatus });
 
-// The owner saw the dialog and the card states in light Chinese on 2026-12-21 and approved them with
-// their new words. He left details of this size to Product, who approved the Settings row and the second
-// and third form of the unrecovered card the same night.
-const W = { width: 1200, height: 760, status: 'approved' as const, route: '/inbox', fixtures: workbench };
-const C = { width: 880, height: 600, status: 'approved' as const };
-const S = { width: 1440, height: 1140, status: 'approved' as const, route: '/settings/general', fixtures: settingsFixtures() };
+const W = { width: 1200, height: 760, status: 'shipped' as const, route: '/inbox', fixtures: workbench };
+const C = { width: 880, height: 600, status: 'shipped' as const };
+const S = { width: 1440, height: 1140, status: 'shipped' as const, route: '/settings/general', render: general };
 /** The Workbench the built-in Avibe now serves, saying once that the switch is done. */
-const finished = { ...workbench, toasts: [{ draft: { zh: takeoverZh.offered.finished, en: takeoverEn.offered.finished }, type: 'success' as const }] };
+const finished = { ...workbench, toasts: [{ key: 'desktopTakeover.toast.finished' as const, type: 'success' as const }] };
 
 const designFrames: FrameSpec[] = frames([
   { ...W, name: 'ask', title: '接管 · 第一次打开：工作台已经连上（窗口模式），问一次。两段正文，一行小字说明「暂不切换」，两个按钮；没有 ×，只有这两个出口', render: dialog('ask') },
   { ...W, name: 'ask-checking', title: '接管 · 按下「切换到桌面端管理」：还没动任何东西，正在检查。按钮自己转圈，两个都不可按，弹窗不可关，什么都不挪动', render: dialog('checking') },
   { ...W, name: 'ask-refused', title: '接管 · 检查后不能切换（数据版本更高）：没有改动任何内容，一句话，一个「关闭」', render: dialog('refused') },
-  { ...C, name: 'running-stopping', title: '接管 · 进行中 · 壳自己的卡片：正在停止命令行版 Avibe（工作台此时没有服务，画不了）', render: card('stopping') },
-  { ...C, name: 'running-starting', title: '接管 · 进行中：正在启动 Avibe', render: card('starting') },
-  { ...C, name: 'running-cli', title: '接管 · 进行中：正在更新终端里的 vibe 命令', render: card('updatingCli') },
-  { ...C, name: 'rolling-back', title: '接管 · 没能完成，引擎自己在恢复：正在恢复命令行版 Avibe', render: card('rollingBack') },
+  { ...C, name: 'running-stopping', title: '接管 · 进行中 · 壳自己的卡片：正在停止命令行版 Avibe（工作台此时没有服务，画不了）', render: runningCard('takeover_stopping') },
+  { ...C, name: 'running-starting', title: '接管 · 进行中：正在启动 Avibe', render: runningCard('takeover_starting') },
+  { ...C, name: 'running-cli', title: '接管 · 进行中：正在更新终端里的 vibe 命令', render: runningCard('takeover_updating_cli') },
+  { ...C, name: 'rolling-back', title: '接管 · 没能完成，引擎自己在恢复：正在恢复命令行版 Avibe', render: runningCard('takeover_rolling_back') },
   { ...W, name: 'finished', title: '接管 · 完成：壳自己打开工作台（现在由内置的 Avibe 提供），一条提示，不用再点什么', fixtures: finished, render: over() },
   { ...W, name: 'failed-restored', title: '接管 · 没能完成、已恢复：工作台回来了（还是命令行版），一句话，一个「关闭」；以后从设置再试', render: dialog('failed') },
-  { ...C, name: 'unrecovered', title: '接管 · 没能完成、也没能恢复（少见），命令行版的启动器还在：壳的卡片，先说要做什么，再说发生了什么；「重试」', render: card('unrecovered') },
-  { ...C, name: 'unrecovered-desktop', title: '接管 · 没能完成、也没能恢复，而桌面端自己的 Avibe 或它的 vibe 命令已经换上：终端里的 vibe start 帮不上，所以说另一句真话：退出桌面端再打开。没有「重试」（它接不上任何东西）', render: card('unrecoveredDesktop') },
-  { ...C, name: 'unrecovered-reinstall', title: '接管 · 没能完成、也没能恢复，而桌面端的 vibe 命令已经换上、命令行版按原样起不来：先重新安装，再 vibe start，再「重试」，每一步都写出来。那一行安装命令就在卡片上（可以选中复制，和安装文档里的是同一行）', render: card('unrecoveredReinstall') },
-  { ...C, name: 'recovering', title: '启动 · 上次切换没做完：壳先恢复，说的是这件事，不用泛泛的「正在准备」；不写时长（通常几秒，最坏几分钟，都保证不了）', render: card('recovering') },
+  { ...C, name: 'unrecovered', title: '接管 · 没能完成、也没能恢复（少见），命令行版的启动器还在：壳的卡片，先说要做什么，再说发生了什么；「重试」', render: unrecoveredCard('takeover_unrecovered_cli', true) },
+  { ...C, name: 'unrecovered-desktop', title: '接管 · 没能完成、也没能恢复，而桌面端自己的 Avibe 或它的 vibe 命令已经换上：终端里的 vibe start 帮不上，所以说另一句真话：退出桌面端再打开。没有「重试」（它接不上任何东西）', render: unrecoveredCard('takeover_unrecovered_desktop', false) },
+  { ...C, name: 'unrecovered-reinstall', title: '接管 · 没能完成、也没能恢复，而桌面端的 vibe 命令已经换上、命令行版按原样起不来：先重新安装，再 vibe start，再「重试」，每一步都写出来。那一行安装命令就在卡片上（可以选中复制，和安装文档里的是同一行）', render: unrecoveredCard('takeover_unrecovered_reinstall', true) },
+  { ...C, name: 'recovering', title: '启动 · 上次切换没做完：壳先恢复，说的是这件事，不用泛泛的「正在准备」；不写时长（通常几秒，最坏几分钟，都保证不了）', render: runningCard('takeover_recovering') },
   { ...W, name: 'declined', title: '接管 · 暂不切换之后：就是工作台，窗口模式，不再问，哪里都不留提示', render: over() },
-  { ...S, name: 'settings-offer', title: '设置 › 常规 · 连着命令行版 Avibe：这一行是以后再切换的入口，按下打开同一个弹窗', render: settings('offer') },
-  { ...S, name: 'settings-refused', title: '设置 › 常规 · 现在不能切换（桌面应用比命令行版旧）：按钮不可按，旁边一句为什么', render: settings('refused') },
-  { ...S, name: 'settings-managed', title: '设置 › 常规 · 已由桌面端管理：同一行变成状态，没有按钮，也没有回去的开关', render: settings('managed') },
+  {
+    ...S,
+    name: 'settings-offer',
+    title: '设置 › 常规 · 连着命令行版 Avibe：这一行是以后再切换的入口，按下打开同一个弹窗',
+    fixtures: settingsWithTakeover({ eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false }),
+  },
+  {
+    ...S,
+    name: 'settings-refused',
+    title: '设置 › 常规 · 现在不能切换（桌面应用比命令行版旧）：按钮不可按，旁边一句为什么',
+    fixtures: settingsWithTakeover({ eligible: true, should_prompt: false, in_progress: false, managed_by_desktop: false, refusal_code: 'newer_runtime' }),
+  },
+  {
+    ...S,
+    name: 'settings-managed',
+    title: '设置 › 常规 · 已由桌面端管理：同一行变成状态，没有按钮，也没有回去的开关',
+    fixtures: settingsWithTakeover({ eligible: false, should_prompt: false, in_progress: false, managed_by_desktop: true }),
+  },
 ]);
 
 export default designFrames;

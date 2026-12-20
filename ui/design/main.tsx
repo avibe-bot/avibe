@@ -69,9 +69,22 @@ async function boot() {
     if (shown.fixtures.desktopComputerUse === 'on-off') {
       Object.defineProperty(window, '__AVIBE_DESKTOP_COMPUTER_USE_DISABLE__', { configurable: true, value: true });
     }
+  }
+  if (shown?.fixtures?.desktopComputerUse || shown?.fixtures?.desktopTakeoverStatus) {
+    const takeoverStatus = shown.fixtures.desktopTakeoverStatus;
     Object.defineProperty(window, '__TAURI_INTERNALS__', {
       configurable: true,
-      value: { invoke: () => new Promise(() => {}) },
+      value: {
+        invoke: (command: string) => {
+          if (takeoverStatus && command === 'desktop_migration_status') {
+            return Promise.resolve(takeoverStatus);
+          }
+          if (takeoverStatus) {
+            return Promise.reject(new Error(`Design stub: command ${command} unavailable`));
+          }
+          return new Promise(() => {});
+        },
+      },
     });
   }
   // The desktop app's Show share marker, as the shell injects it. The design browser keeps Tauri's

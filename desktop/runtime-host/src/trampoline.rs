@@ -1165,6 +1165,7 @@ printf '\n'
             node: PathBuf::from("/usr/bin/node"),
             npm_cli: PathBuf::from("/usr/bin/npm"),
             backends_root: PathBuf::from("/tmp/backends"),
+            app_bundle_dir: None,
             updated_at: "2026-12-21T00:00:00Z".to_owned(),
         };
         write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
