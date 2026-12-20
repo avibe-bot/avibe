@@ -674,7 +674,7 @@ present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
-| `board/glance` | `phone` (2026-12-20) | `desktop`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `phone-quiet`, `desktop-en`, `phone-en` |
+| `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `desktop-en`, `phone-en` |
 | `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en` |
 | `board/board` | | `desktop`, `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
@@ -687,9 +687,12 @@ present form.
   decision card on earlier stills. None of that is withdrawn; what changed since
   is the model (section 2), and with it what several frames draw.
 - On 2026-12-20 he chose the summary's present form and the list on phone
-  stills of a heavy day: `board/glance/phone` and `board/list/phone`.
+  stills of a heavy day: `board/glance/phone` and `board/list/phone`. The phone
+  on a day with nothing for him, `board/glance/phone-quiet`, he approved the
+  same day in the form before; it draws the same in this one and stays
+  `approved`.
 - Everything else is drawn to the same rules and waits for his look: the
-  summary on a desktop and on the other two days, the list on a desktop and
+  summary on a desktop and on a normal day, the list on a desktop and
   after a tap and a clear, the board in four columns, the entry above the
   composer, the page of one matter, and all English frames. The board's frames
   were `approved` with five columns; in four they are `proposed` until he has

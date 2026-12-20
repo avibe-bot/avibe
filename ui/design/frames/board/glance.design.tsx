@@ -7,8 +7,9 @@
 // stopped for the reader is a waiting one whose dot is warm.
 // How the summary grows into the board: docs/plans/2026-12-20-live-board.md §7.
 // The owner picked this form on 2026-12-20 (新 1) on the phone still of the busy day: that frame is approved.
-// The desktop, the other days and English are the same form and wait for his look; 「现场」 has no English
-// name yet.
+// So is the phone on a day with nothing for him, which he approved the same day in the form before and which
+// draws the same in this one. The desktop, the normal day and English are the same form and wait for his
+// look; 「现场」 has no English name yet.
 import { frames, type FrameSpec } from '../../frame';
 import { asks, normalAsks } from '../../kit/board/asks';
 import { Glance } from '../../kit/board/glance';
@@ -24,7 +25,7 @@ const designFrames: FrameSpec[] = frames([
   { ...DRAFT, name: 'desktop-normal', title: '摘要 · 桌面 · 平常的一天：一位伙伴三件（一件停着等），另一位只有一件不急的和一条看一眼', render: desktopInbox(<Glance lanes={normalLanes()} asks={normalAsks()} />) },
   { ...DRAFT_P, name: 'phone-normal', title: '摘要 · 手机 · 平常的一天', render: phoneInbox(<Glance lanes={normalLanes()} asks={normalAsks()} phone />) },
   { ...DRAFT, name: 'desktop-quiet', title: '摘要 · 桌面 · 没有事找你：顶上说一句，一行字都没有', render: desktopInbox(<Glance lanes={quietLanes()} asks={[]} />) },
-  { ...DRAFT_P, name: 'phone-quiet', title: '摘要 · 手机 · 没有事找你', render: phoneInbox(<Glance lanes={quietLanes()} asks={[]} phone />) },
+  { ...P, name: 'phone-quiet', title: '摘要 · 手机 · 没有事找你', render: phoneInbox(<Glance lanes={quietLanes()} asks={[]} phone />) },
   { ...DRAFT, height: 620, name: 'desktop-en', title: '摘要 · 桌面 · 英文（只为看版式；「现场」的英文未定，Board 是占位）', render: alone('px-12 py-10', <Glance lanes={lanes('en')} asks={asks('en')} lang="en" className="mx-auto max-w-5xl" />) },
   { ...DRAFT_P, name: 'phone-en', title: '摘要 · 手机 · 英文：一行字最多折成两行', render: alone('px-3.5 py-4', <Glance lanes={lanes('en')} asks={asks('en')} lang="en" phone />) },
 ]);
