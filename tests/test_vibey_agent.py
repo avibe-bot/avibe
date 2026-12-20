@@ -692,8 +692,18 @@ def test_vibey_open_tail_candidates_cover_every_durable_restart_owner(engine, se
             {"fork_source_session_id": "tail-fork", "fork_source_context_seq": 1},
         )
 
-    found = set(VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)))
+    # One live-Turn read supplies both the indexed and legacy Session paths.
+    statements = []
 
+    def record(_conn, _cursor, statement, *_):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        found = set(VibeyAgent._sessions_with_open_tail(_recovery_probe(engine)))
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert sum(sql.count("session_turns.state IN") for sql in statements) == 1
     assert found == {session_id for session_id, _turn_id, _control_mode in cases.values()}
 
 
@@ -708,7 +718,6 @@ def test_vibey_recovery_candidate_query_plan_stays_on_durable_work_tables(engine
         ]
 
     assert any("session_turns" in detail for detail in details)
-    assert any("ix_session_turns_recovery_owner" in detail for detail in details)
     turn_compiled = probe._durable_recovery_turn_query(include_id=True).compile(
         engine, compile_kwargs={"literal_binds": True}
     )

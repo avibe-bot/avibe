@@ -87,7 +87,7 @@ class SettingsManager:
         self.store = SettingsStore.get_instance(self.settings_file)
         self.sessions_store = sessions_store or SessionsStore()
         if sessions_store is None:
-            self.sessions_store.load()
+            self.sessions_store.maybe_reload()
         self.sessions = sessions_facade or SessionsFacade(self.sessions_store)
         self._runtime_settings_lock = threading.RLock()
         self._last_seen_store_generation: Optional[int] = None
@@ -541,7 +541,9 @@ class MultiSettingsManager:
         self.platform = primary_platform
         self.primary_platform = primary_platform
         self.sessions_store = SessionsStore()
-        self.sessions_store.load()
+        # Construction publishes the first generation. A concurrent writer can
+        # still invalidate it before the migration checks below.
+        self.sessions_store.maybe_reload()
         self.sessions_store.migrate_active_polls(primary_platform)
         self.sessions_store.migrate_session_mappings(primary_platform)
         self.sessions = SessionsFacade(self.sessions_store)
