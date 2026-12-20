@@ -182,8 +182,9 @@ export const stacked = (buttons: string[] = []) => buttons.length > 2 || buttons
 export const open = (all: Ask[]) => all.filter((ask) => ask.expects === 'reply' && !ask.answered);
 export const count = (all: Ask[], tier: Tier) => all.filter((ask) => tierOf(ask) === tier).length;
 
-/** The same asks after the reader tapped one of an ask's buttons: it is a fact on the row, not a closure. */
-export const replied = (all: Ask[], id: string, text: string, at: string): Ask[] => all.map((ask) => (ask.id === id ? { ...ask, answered: { at, text } } : ask));
+/** The same asks after the reader tapped one of an ask's buttons (`text`) or sent a reply bound to it: it is
+ *  a fact on the row, not a closure. */
+export const replied = (all: Ask[], id: string, text: string | undefined, at: string): Ask[] => all.map((ask) => (ask.id === id ? { ...ask, answered: { at, text } } : ask));
 /** The same asks after the reader cleared one. */
 export const cleared = (all: Ask[], id: string): Ask[] => all.filter((ask) => ask.id !== id);
 
