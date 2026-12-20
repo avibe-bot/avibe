@@ -6,8 +6,8 @@ Reduce repeated verification, search maintenance, mirror hydration, and startup 
 
 ## Plan and checks
 
-- Reuse stable regular-file hashes; count binary reads across both manifest checks, cancellation, and replacement. Existing tamper tests only check the result.
-- Batch more FTS work and skip deletes for fresh document IDs; trace SQL across insert/update/delete, not just returned hits. Check dedicated writers retain journal mode and full sync at the pooled WAL threshold.
+- Share the verified digest within one selection. Cache aged, regular POSIX files only; stream on Windows and uncertain identities. Test cold and warm reads, cancellation, and overwrite invalidation.
+- Keep 16-row backfills, drain up to 64 dirty messages, and skip deletes for fresh document IDs; trace SQL across insert/update/delete, not just returned hits. Check dedicated writers retain journal mode and full sync at the pooled WAL threshold.
 - Filter invalidations without trusting timestamps or enabled counts. Test unrelated commits, paused rows, raw edits and rollback repair (HFR-277); residency alone does not protect against unnecessary reloads.
-- Seek all scope/anchor candidates, including unscoped and archived backend winners. Narrow recovery by Vibey ownership without assuming snapshot and Turn sessions must match. Pin actual query plans as well as results; existing selection and partial-index tests alone allow broad reads.
+- Seek all scope/anchor candidates, including unscoped and archived backend winners. Production acceptance uses a session-scoped request or FIFO and materializes the matching snapshot; steer checks Turn ownership. Seek distinct Vibey state/session prefixes rather than checking every completed Turn for artificially cross-linked data. Pin plans and compare VM work to the original query on consumed history.
 - Check attribution conservation and avoid counting nested mirror loads twice. Measure mixed-load physical I/O separately after deployment.

@@ -30,7 +30,8 @@ from vibe.message_types import types_with
 logger = logging.getLogger(__name__)
 
 # Keep writer-lock occupancy small, even for messages with large rendered text.
-BATCH_SIZE = 64
+BATCH_SIZE = 16  # Keep historical backfill transactions short.
+DIRTY_BATCH_SIZE = 64  # Avoid splitting ordinary steady-state bursts into tiny FTS segments.
 # Bounded legacy prune parameters: scan outside write lock, delete in tiny
 # transactions so live writers always win.
 PRUNE_SCAN_BATCH = 256
@@ -626,7 +627,7 @@ def _run_batch_detailed(engine: Engine, *, cancel_event: Event | None = None) ->
                         LEFT JOIN messages AS m ON m.id = q.message_id
                         ORDER BY q.message_id LIMIT ?
                     """,
-                        (*searchable_types, BATCH_SIZE),
+                        (*searchable_types, DIRTY_BATCH_SIZE),
                     ).all()
                     if rows:
                         batch_kind = "dirty"

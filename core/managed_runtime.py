@@ -1708,6 +1708,12 @@ class ManagedRuntimeManager:
     def _binary_version(self, binary: Path | None) -> str | None:
         raise NotImplementedError
 
+    def _selection_matches_manifest(
+        self, binary: Path, manifest: ManagedRuntimeManifest, verified_digest: str | None
+    ) -> bool:
+        # Most runtimes still require a runnable/version probe after the byte check.
+        return self._binary_matches_manifest(binary, manifest)
+
     def _binary_matches_manifest(self, binary: Path, manifest: ManagedRuntimeManifest) -> bool:
         self._install_reason = None
         return self._binary_version(binary) == manifest.runtime_version
@@ -2064,7 +2070,8 @@ class ManagedRuntimeManager:
         if relocation_check is not None:
             # Legacy digestless tmux requires a runnable probe for admission.
             return None if legacy_without_binary_digest else binary
-        if not self._binary_matches_manifest(binary, manifest):
+        verified_digest = expected_binary_sha256 if self.spec.binary_artifact else None
+        if not self._selection_matches_manifest(binary, manifest, verified_digest):
             if self._install_reason != self._reason("binary_not_runnable"):
                 self._install_reason = self._reason("binary_not_runnable")
             return None
@@ -2606,20 +2613,30 @@ def _selection_digest(path: Path, check: Callable[[], None] | None) -> str:
     return file_sha256(path) if check is None else file_sha256(path, check=check)
 
 
+_RACY_STAT_FRESHNESS_NS = 2_000_000_000
 _DigestKey = tuple[str, int, int, int, int, int]
 _digest_cache: dict[_DigestKey, str] = {}
 _digest_lock = threading.Lock()
 
 
+def cacheable_file_stat(info: os.stat_result) -> bool:
+    # Windows ctime is creation time. On coarse POSIX filesystems two writes
+    # can share a tick; don't trust a digest computed during that window.
+    return (
+        os.name != "nt" and stat.S_ISREG(info.st_mode) and bool(info.st_ino)
+        and time.time_ns() - max(info.st_mtime_ns, info.st_ctime_ns) >= _RACY_STAT_FRESHNESS_NS
+    )
+
+
 def _digest_key(real_path: str, info: os.stat_result) -> _DigestKey | None:
-    if not stat.S_ISREG(info.st_mode):
+    if os.name == "nt" or not stat.S_ISREG(info.st_mode) or not info.st_ino:
         return None
     return real_path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def file_sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
-    real_path = os.path.realpath(path)
-    key = _digest_key(real_path, path.stat())
+    real_path = os.path.realpath(path) if os.name != "nt" else ""
+    key = _digest_key(real_path, path.stat()) if real_path else None
     if key is not None:
         with _digest_lock:
             cached = _digest_cache.get(key)
@@ -2628,10 +2645,13 @@ def file_sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
                 check()
             if _digest_key(real_path, path.stat()) == key:
                 return cached
+            real_path = os.path.realpath(path)
 
     digest = hashlib.sha256()
     with track_read_op("managed_runtime_verify"), path.open("rb") as handle:
-        before = _digest_key(real_path, os.fstat(handle.fileno()))
+        info = os.fstat(handle.fileno()) if real_path else None
+        before = _digest_key(real_path, info) if info is not None else None
+        cacheable = info is not None and cacheable_file_stat(info)
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             if check is not None:
                 check()
@@ -2643,7 +2663,7 @@ def file_sha256(path: Path, *, check: Callable[[], None] | None = None) -> str:
         ):
             raise OSError("File changed during verification")
     result = digest.hexdigest()
-    if before is not None:
+    if before is not None and cacheable:
         with _digest_lock:
             _digest_cache[before] = result
             if len(_digest_cache) > 256:

@@ -172,6 +172,38 @@ def test_reload_excludes_retirement_history_without_changing_by_id_or_lists(kind
         db.close()
 
 
+@pytest.mark.parametrize("mutation", ["pause", "release"])
+def test_local_watch_publication_cannot_hide_external_restore(mutation):
+    store = ManagedWatchStore()
+    db = store.sqlite_backend
+    try:
+        values = db._watch_values({
+            "id": "restored", "enabled": True, "mode": "once", "shell_command": "true",
+            "metadata": {"watch_target": {"kind": "job", "job_id": "local-job"}} if mutation == "release" else {},
+            "created_at": "2026-11-01T00:00:00Z", "updated_at": "2026-11-01T00:00:00Z",
+        })
+        with db.engine.begin() as conn:
+            conn.execute(run_definitions.insert(), values)
+        assert store.maybe_reload()
+        watch = store.get_watch("restored")
+        assert watch.enabled
+        if mutation == "pause":
+            store.set_enabled(watch.id, False)
+            assert not store.get_watch(watch.id).enabled
+        else:
+            store.release_job_watch(watch.id, released_at="2026-12-01T00:00:00Z")
+            assert store.get_watch(watch.id).job_target["released_at"]
+        with db.engine.begin() as conn:
+            conn.execute(update(run_definitions).where(run_definitions.c.id == watch.id).values(**values))
+        assert store.maybe_reload()
+        restored = store.get_watch(watch.id)
+        assert restored.enabled
+        if mutation == "release":
+            assert not restored.job_target.get("released_at")
+    finally:
+        db.close()
+
+
 def test_watch_retirement_evicts_immediately_and_resume_republishes():
     store = ManagedWatchStore()
     try:

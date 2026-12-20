@@ -414,17 +414,51 @@ def _write_fixture_runtime_release(
     return archive_path
 
 
-def test_file_hash_hit_checks_cancellation_and_revalidates_identity(tmp_path):
+def test_windows_hashes_each_time_without_comparing_descriptor_and_path_ids(tmp_path, monkeypatch):
+    binary = tmp_path / "runtime.exe"
+    binary.write_bytes(b"first")
+    # Only change this module's view of the OS. Windows fstat can report
+    # inode zero even when stat returns a nonzero identifier.
+    monkeypatch.setattr(managed_runtime, "os", SimpleNamespace(name="nt", path=os.path,
+                        fstat=lambda _: SimpleNamespace(st_ino=0, st_dev=0, st_mode=stat.S_IFREG)))
+    monkeypatch.setattr(managed_runtime, "_digest_cache", {})
+    initial = binary.stat()
+    assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"first").hexdigest()
+    binary.write_bytes(b"other")
+    os.utime(binary, ns=(initial.st_atime_ns, initial.st_mtime_ns))
+    assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"other").hexdigest()
+    assert not managed_runtime._digest_cache
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows always streams")
+def test_only_stable_aged_regular_files_can_hit_the_digest_cache(tmp_path, monkeypatch):
+    binary = tmp_path / "runtime"
+    binary.write_bytes(b"first")
+    info = binary.stat()
+    assert managed_runtime._digest_key(str(binary), SimpleNamespace(st_mode=info.st_mode, st_ino=0)) is None
+    now = max(info.st_mtime_ns, info.st_ctime_ns)
+    monkeypatch.setattr(managed_runtime.time, "time_ns", lambda: now)
+    monkeypatch.setattr(managed_runtime, "_digest_cache", {})
+    expected = hashlib.sha256(b"first").hexdigest()
+    assert managed_runtime.file_sha256(binary) == expected
+    assert not managed_runtime._digest_cache
+    now += 3_000_000_000
+    assert managed_runtime.file_sha256(binary) == expected
+    def cancel():
+        raise InterruptedError
+
+    with patch.object(Path, "open", side_effect=AssertionError("warm hit re-opened file")):
+        assert managed_runtime.file_sha256(binary) == expected
+        with pytest.raises(InterruptedError):
+            managed_runtime.file_sha256(binary, check=cancel)
+
+
+def test_file_hash_revalidates_identity(tmp_path):
     binary = tmp_path / "runtime"
     binary.write_bytes(b"first")
     initial = binary.stat()
     assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"first").hexdigest()
 
-    def cancelled():
-        raise InterruptedError
-
-    with pytest.raises(InterruptedError):
-        managed_runtime.file_sha256(binary, check=cancelled)
     binary.write_bytes(b"other")
     os.utime(binary, ns=(initial.st_atime_ns, initial.st_mtime_ns))
     assert managed_runtime.file_sha256(binary) == hashlib.sha256(b"other").hexdigest()

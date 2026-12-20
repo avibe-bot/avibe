@@ -1716,16 +1716,20 @@ def test_engine_resolve_shares_one_binary_read_across_manifest_checks(tmp_path, 
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", record)
+    fresh = installed.stat().st_ctime_ns
+    monkeypatch.setattr(managed_runtime.time, "time_ns", lambda: fresh)
     assert manager.resolve_binary() == installed
-    assert calls == [installed, installed]
-    assert opened == [installed]
+    assert calls == opened == [installed]
     assert manager.resolve_binary() == installed
-    assert opened == [installed]
+    assert calls == opened == [installed, installed]
+    assert not managed_runtime._digest_cache
 
 
+@pytest.mark.parametrize("fresh", [False, True])
 def test_engine_status_rehashes_binary_only_after_file_identity_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fresh: bool,
 ) -> None:
     archive, binary = _write_fixture_archive(tmp_path / "fixture")
     manifest = _write_fixture_manifest(tmp_path / "fixture", archive, binary)
@@ -1740,15 +1744,19 @@ def test_engine_status_rehashes_binary_only_after_file_identity_changes(
         return original_file_sha256(path)
 
     monkeypatch.setattr(managed_runtime, "file_sha256", tracked_file_sha256)
+    now = binary_path.stat().st_ctime_ns if fresh else time.time_ns() + 3_000_000_000
+    monkeypatch.setattr(managed_runtime.time, "time_ns", lambda: now)
 
     assert manager.status()["installed"] is True
     assert manager.status()["installed"] is True
-    assert hashed_paths == [binary_path]
+    # Legacy status separately checks the resolved binary and the pointer.
+    checks = 4 if fresh or sys.platform == "win32" else 1
+    assert hashed_paths == [binary_path] * checks
 
     binary_path.write_bytes(binary_path.read_bytes() + b"\n# tampered\n")
 
     assert manager.status()["installed"] is False
-    assert hashed_paths == [binary_path, binary_path]
+    assert hashed_paths == [binary_path] * (checks + 1)
 
 
 def test_engine_version_check_uses_minimal_environment(

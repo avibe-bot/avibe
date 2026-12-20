@@ -97,8 +97,20 @@ def test_only_existing_documents_delete_old_fts_postings(engine):
     assert not hits("rep")
 
 
+def test_ready_index_drains_a_dirty_burst_in_one_batch(engine):
+    seed(engine, count=30)
+    drain(engine)
+    with engine.begin() as conn:
+        conn.execute(messages.update().values(content_text="replacement"))
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_dirty").scalar_one() == 30
+    index.run_batch(engine)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM message_search_dirty").scalar_one() == 0
+    assert search(engine, "replacement")["total"] == 30
+
+
 def test_backfill_partial_restart_and_pending_writes_keep_complete_results(engine):
-    scope = seed(engine, count=index.BATCH_SIZE + 24)
+    scope = seed(engine)
     expected = search(engine)
     assert index.run_batch(engine) == "pending"
     with engine.connect() as conn:
@@ -231,7 +243,7 @@ os._exit(23)
     assert result.returncode == 23
     with engine.connect() as conn:
         count = conn.exec_driver_sql("SELECT count(*) FROM message_search_documents").scalar_one()
-        assert count == (min(40, index.BATCH_SIZE) if after_commit else 0)
+        assert count == (index.BATCH_SIZE if after_commit else 0)
     drain(engine)
     assert search(engine)["total"] == 40
 

@@ -625,6 +625,7 @@ class ManagedWatchStore:
         """
 
         def _publish_snapshot() -> None:
+            self._resident_rows = None
             cached = self._watches.get(watch.id)
             if cached is None:
                 self._publish(watch)
@@ -986,6 +987,7 @@ class ManagedWatchStore:
                 if self._sqlite is None:
                     self._save({**self._watches, watch_id: replace(cached, metadata=released)})
                     landed = True
+                self._resident_rows = None
                 cached.metadata = released
         if landed:
             _publish_watch_definitions_updated()
