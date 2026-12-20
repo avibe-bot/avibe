@@ -639,6 +639,8 @@ pub struct TakeoverOfferStatus {
     pub eligible: bool,
     pub should_prompt: bool,
     pub in_progress: bool,
+    #[serde(default)]
+    pub managed_by_desktop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2485,6 +2487,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
             eligible: false,
             should_prompt: false,
             in_progress: false,
+            managed_by_desktop: false,
             app_version: None,
             runtime_version: None,
             refusal_code: Some("unsupported_platform".to_owned()),
@@ -2497,6 +2500,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
             eligible: false,
             should_prompt: false,
             in_progress,
+            managed_by_desktop: false,
             app_version,
             runtime_version: None,
             refusal_code: (!ops.has_bundled_runtime() && has_external_adoption)
@@ -2510,6 +2514,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
             eligible: false,
             should_prompt: false,
             in_progress,
+            managed_by_desktop: false,
             app_version,
             runtime_version: None,
             refusal_code: Some("target_changed".to_owned()),
@@ -2540,6 +2545,7 @@ pub async fn inspect_offer_status<O: TakeoverOps>(
         eligible: true,
         should_prompt: should_prompt && refusal_code.is_none(),
         in_progress,
+        managed_by_desktop: false,
         app_version: valid_app_version,
         runtime_version: valid_runtime_version,
         refusal_code,

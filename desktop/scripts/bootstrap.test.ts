@@ -120,3 +120,71 @@ test('external_service_unavailable renders the CLI-installed message in zh and e
   assert.equal(waiting.showHint, false)
   assert.equal(waiting.hint, null)
 })
+
+test('takeover_cards render locked zh copy, immediate keepOpen hint, and unrecovered action/explanation', async () => {
+  const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
+
+  const runningCodes = [
+    'takeover_stopping',
+    'takeover_starting',
+    'takeover_updating_cli',
+    'takeover_rolling_back',
+    'takeover_recovering',
+  ] as const
+
+  for (const code of runningCodes) {
+    const zhView = projectBootstrapCard(
+      { phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false },
+      zh,
+      { slow: false },
+    )
+    assert.equal(zhView.message, locked.get(`bootstrap.${code}.zh`))
+    assert.equal(zhView.hint, locked.get('bootstrap.takeoverKeepOpen.zh'))
+    assert.equal(zhView.showHint, true)
+    assert.equal(zhView.showTrack, true)
+    assert.equal(zhView.origin, null)
+    assert.equal(zhView.showActions, false)
+    assert.equal(zhView.documentTitle, 'Avibe')
+
+    const enView = projectBootstrapCard(
+      { phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false },
+      en,
+      { slow: false },
+    )
+    assert.equal(enView.message, en.notices[code])
+    assert.equal(enView.hint, en.takeoverKeepOpen)
+    assert.equal(enView.showHint, true)
+    assert.equal(enView.showTrack, true)
+    assert.equal(enView.origin, null)
+  }
+
+  const zhUnrecovered = projectBootstrapCard(
+    { phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered' }, retryable: true },
+    zh,
+  )
+  assert.equal(zhUnrecovered.message, locked.get('bootstrap.takeover_unrecovered.do.zh'))
+  assert.equal(zhUnrecovered.hint, locked.get('bootstrap.takeover_unrecovered.why.zh'))
+  assert.equal(zhUnrecovered.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start'), true)
+  assert.deepEqual(
+    zhUnrecovered.hintParts,
+    [
+      { kind: 'nowrap', text: '上次切换没有完成，也没能自动恢复。' },
+      { kind: 'nowrap', text: '数据和会话都还在。' },
+    ],
+  )
+  assert.equal(zhUnrecovered.showTrack, false)
+  assert.equal(zhUnrecovered.showRetry, true)
+  assert.equal(zhUnrecovered.showHelp, false)
+  assert.equal(zhUnrecovered.origin, null)
+
+  const enUnrecovered = projectBootstrapCard(
+    { phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered' }, retryable: true },
+    en,
+  )
+  assert.equal(enUnrecovered.message, en.notices.takeover_unrecovered.do)
+  assert.equal(enUnrecovered.hint, en.notices.takeover_unrecovered.why)
+  assert.equal(enUnrecovered.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start'), true)
+  assert.equal(enUnrecovered.showTrack, false)
+  assert.equal(enUnrecovered.showRetry, true)
+  assert.equal(enUnrecovered.origin, null)
+})

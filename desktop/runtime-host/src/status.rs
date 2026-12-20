@@ -70,6 +70,18 @@ pub enum BootstrapNoticeCode {
     PartialCutRecordConflict,
     DeviceRecoveryFailed,
     DeviceRecoveryBusy,
+    /// Take-over is stopping the command-line Avibe service.
+    TakeoverStopping,
+    /// Take-over is starting Desktop's built-in Avibe service.
+    TakeoverStarting,
+    /// Take-over is updating the terminal `vibe` command.
+    TakeoverUpdatingCli,
+    /// Take-over failed and is restoring the command-line Avibe service.
+    TakeoverRollingBack,
+    /// Desktop launched or retried with an unfinished take-over journal and is recovering it.
+    TakeoverRecovering,
+    /// Take-over did not finish and could not automatically restore the service.
+    TakeoverUnrecovered,
 }
 
 /// Typed, bounded arguments for one localized bootstrap notice.
@@ -271,6 +283,38 @@ impl BootstrapStatus {
             retryable,
         }
     }
+
+    /// In-progress take-over step rendered on the shell's bootstrap card.
+    pub fn takeover_progress(code: BootstrapNoticeCode) -> Self {
+        debug_assert!(matches!(
+            code,
+            BootstrapNoticeCode::TakeoverStopping
+                | BootstrapNoticeCode::TakeoverStarting
+                | BootstrapNoticeCode::TakeoverUpdatingCli
+                | BootstrapNoticeCode::TakeoverRollingBack
+                | BootstrapNoticeCode::TakeoverRecovering
+        ));
+        Self {
+            phase: BootstrapPhase::Starting,
+            origin: String::new(),
+            attempt: 0,
+            notice: BootstrapNotice::new(code),
+            retryable: false,
+        }
+    }
+
+    /// Take-over did not finish and could not automatically restore the service.
+    /// Origin is omitted so the card renders only the recovery action, explanation,
+    /// and Retry control (matching `ui/design: desktop/takeover/unrecovered`).
+    pub fn takeover_unrecovered() -> Self {
+        Self {
+            phase: BootstrapPhase::Failed,
+            origin: String::new(),
+            attempt: 0,
+            notice: BootstrapNotice::new(BootstrapNoticeCode::TakeoverUnrecovered),
+            retryable: true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,10 +442,40 @@ mod tests {
             ),
             (BootstrapNoticeCode::DeviceRecoveryFailed, "device_recovery_failed"),
             (BootstrapNoticeCode::DeviceRecoveryBusy, "device_recovery_busy"),
+            (BootstrapNoticeCode::TakeoverStopping, "takeover_stopping"),
+            (BootstrapNoticeCode::TakeoverStarting, "takeover_starting"),
+            (BootstrapNoticeCode::TakeoverUpdatingCli, "takeover_updating_cli"),
+            (BootstrapNoticeCode::TakeoverRollingBack, "takeover_rolling_back"),
+            (BootstrapNoticeCode::TakeoverRecovering, "takeover_recovering"),
+            (BootstrapNoticeCode::TakeoverUnrecovered, "takeover_unrecovered"),
         ];
         for (code, expected) in cases {
             assert_eq!(serde_json::to_value(code).expect("code serializes"), expected);
         }
+    }
+
+    #[test]
+    fn takeover_progress_and_unrecovered_keep_five_top_level_keys() {
+        let progress = serde_json::to_value(BootstrapStatus::takeover_progress(
+            BootstrapNoticeCode::TakeoverUpdatingCli,
+        ))
+        .expect("progress");
+        assert_eq!(progress["phase"], "starting");
+        assert_eq!(progress["origin"], "");
+        assert_eq!(progress["notice"]["code"], "takeover_updating_cli");
+        assert_eq!(progress["retryable"], false);
+        let mut keys: Vec<&str> = progress.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["attempt", "notice", "origin", "phase", "retryable"]);
+
+        let unrecovered = serde_json::to_value(BootstrapStatus::takeover_unrecovered()).expect("unrecovered");
+        assert_eq!(unrecovered["phase"], "failed");
+        assert_eq!(unrecovered["origin"], "");
+        assert_eq!(unrecovered["notice"]["code"], "takeover_unrecovered");
+        assert_eq!(unrecovered["retryable"], true);
+        let mut unrec_keys: Vec<&str> = unrecovered.as_object().unwrap().keys().map(String::as_str).collect();
+        unrec_keys.sort_unstable();
+        assert_eq!(unrec_keys, ["attempt", "notice", "origin", "phase", "retryable"]);
     }
 
     #[test]

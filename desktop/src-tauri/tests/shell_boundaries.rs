@@ -767,6 +767,7 @@ fn every_shell_command_is_declared_so_its_permission_exists() {
         "desktop_migration_status",
         "desktop_migration_dismiss",
         "desktop_migration_start",
+        "desktop_migration_ack_outcome",
     ];
     let declared: Vec<&str> = commands
         .into_iter()
@@ -2158,7 +2159,8 @@ fn desktop_migration_commands_are_main_only_and_loopback_scoped() {
         serde_json::json!([
             "allow-desktop-migration-status",
             "allow-desktop-migration-dismiss",
-            "allow-desktop-migration-start"
+            "allow-desktop-migration-start",
+            "allow-desktop-migration-ack-outcome"
         ])
     );
     let patterns = loopback_patterns(&grant);
@@ -2189,4 +2191,28 @@ fn desktop_migration_commands_are_main_only_and_loopback_scoped() {
             );
         }
     }
+
+    let migration_rs = read_to_string(&crate_dir().join("src/migration.rs"));
+    let ack_idx = migration_rs
+        .find("fn desktop_migration_ack_outcome(")
+        .expect("desktop_migration_ack_outcome command");
+    let ack_block = &migration_rs[ack_idx..migration_rs.len().min(ack_idx + 320)];
+    assert!(
+        ack_block.contains("fn desktop_migration_ack_outcome(window: Webview, app: AppHandle) -> Result<(), String>"),
+        "desktop_migration_ack_outcome must accept zero caller arguments"
+    );
+    assert!(ack_block.contains("ensure_workbench(&window)?;"));
+    assert!(ack_block.contains("clear_last_outcome();"));
+    assert!(
+        !ack_block.contains("store."),
+        "desktop_migration_ack_outcome must only clear in-memory last_outcome"
+    );
+
+    let lib_rs = read_to_string(&crate_dir().join("src/lib.rs"));
+    let retry_idx = lib_rs.find("fn bootstrap_retry(").expect("bootstrap_retry command");
+    let retry_block = &lib_rs[retry_idx..lib_rs.len().min(retry_idx + 360)];
+    assert!(
+        retry_block.contains("if !migration::has_pending_journals(&app) {\n        return Ok(spawn_bootstrap(app, BootstrapTrigger::Retry));\n    }"),
+        "bootstrap_retry must execute the untouched Retry path when no pending journal exists"
+    );
 }

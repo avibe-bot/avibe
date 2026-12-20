@@ -133,6 +133,258 @@
       "key": "desktopRuntime.stopRefusedWindows",
       "expected": "这个 Avibe 由桌面应用管理。请从系统托盘的 Avibe 图标停止。没有改动任何内容。",
       "source": "tests/test_desktop_migration_pr2.py::test_managed_mode_vibe_stop_refuses_plain_terminal_and_agent_shell"
+    },
+    {
+      "id": "desktopTakeover.dialog.title.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.title",
+      "expected": "交给 Avibe 桌面端管理？",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.bodyFirst.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.bodyFirst",
+      "expected": "这台电脑上的 Avibe 是用命令行安装的。切换后由桌面端负责启动、停止和更新；数据、会话和终端里的 vibe 命令都保留。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.bodySecond.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.bodySecond",
+      "expected": "切换时服务会重启一次，正在进行的工作会被中断。以后可以在「设置 › 常规」里再切换。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.declineNote.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.declineNote",
+      "expected": "暂不切换时，桌面端只连接现有服务，不替你启停或更新。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.accept.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.accept",
+      "expected": "切换到桌面端管理",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.decline.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.decline",
+      "expected": "暂不切换",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.close.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.close",
+      "expected": "关闭",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.checking.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.checking",
+      "expected": "正在检查版本与环境…",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.failedRestored.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.failedRestored",
+      "expected": "没能完成切换，已恢复为你原来的命令行版 Avibe（登录自启设置也已保持原样）。你可以继续正常使用，稍后在「设置 › 常规」里再试。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.databaseAhead.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.databaseAhead",
+      "expected": "当前数据版本高于这个桌面应用支持的版本。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.newerRuntime.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.newerRuntime",
+      "expected": "当前命令行版 Avibe 版本高于这个桌面应用。没有改动任何内容；请先更新 Avibe 桌面应用后再切换。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.versionCheckUnavailable.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.versionCheckUnavailable",
+      "expected": "暂时无法确认命令行版 Avibe 的版本。没有改动任何内容；请稍后再试。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.databaseCheckUnavailable.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.databaseCheckUnavailable",
+      "expected": "暂时无法检查当前数据版本。没有改动任何内容；请稍后再试。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.unverifiedLauncher.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.unverifiedLauncher",
+      "expected": "未能确认这台电脑上的命令行安装来源。没有改动任何内容。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.bundledUnavailable.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.bundledUnavailable",
+      "expected": "这个桌面应用不包含内置 Avibe 运行环境。没有改动任何内容。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.targetChanged.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.targetChanged",
+      "expected": "当前连接的 Avibe 服务已变化。没有改动任何内容；请稍后再试。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.pendingRecovery.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.pendingRecovery",
+      "expected": "上次切换尚未恢复完成。没有改动任何内容；请先重启 Avibe 桌面应用。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.refused.generic.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.refused.generic",
+      "expected": "现在无法开始切换。没有改动任何内容；请稍后再试。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.toast.finished.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.toast.finished",
+      "expected": "已切换到桌面端管理",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.title.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.title",
+      "expected": "由桌面端管理本机 Avibe",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.description.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.description",
+      "expected": "桌面端现在连接的是你用命令行安装的 Avibe。切换后，启停和更新由桌面端管理，终端里的 vibe 命令照常可用。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.action.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.action",
+      "expected": "切换为桌面端管理",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.managed.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.managed",
+      "expected": "已启用",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.managedDescription.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.managedDescription",
+      "expected": "启停和更新由桌面端管理，终端里的 vibe 命令照常可用。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.reasons.newerRuntime.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.newerRuntime",
+      "expected": "请先更新 Avibe 桌面应用后再切换",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.reasons.pendingRecovery.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.pendingRecovery",
+      "expected": "请先重启 Avibe 桌面应用以完成上次恢复",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.reasons.versionCheckUnavailable.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.versionCheckUnavailable",
+      "expected": "暂时无法确认命令行版 Avibe 的版本",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.settings.reasons.generic.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.settings.reasons.generic",
+      "expected": "暂时无法切换",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "bootstrap.takeoverKeepOpen.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.takeoverKeepOpen",
+      "expected": "请先不要关闭 Avibe。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_stopping.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_stopping",
+      "expected": "正在停止命令行版 Avibe…",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_starting.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_starting",
+      "expected": "正在启动 Avibe…",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_updating_cli.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_updating_cli",
+      "expected": "正在更新终端里的 vibe 命令…",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_rolling_back.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_rolling_back",
+      "expected": "切换未能完成，正在恢复命令行版 Avibe…",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_recovering.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_recovering",
+      "expected": "上次切换没有完成，正在恢复…",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered.do.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_unrecovered.do",
+      "expected": "在终端里运行 vibe start，然后点「重试」。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
+    },
+    {
+      "id": "bootstrap.takeover_unrecovered.why.zh",
+      "locale": "zh",
+      "key": "desktopBootstrap.notices.takeover_unrecovered.why",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。",
+      "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
     }
   ]
 }

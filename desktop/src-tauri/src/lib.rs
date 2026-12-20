@@ -1533,17 +1533,32 @@ struct WindowSink {
 
 impl StatusSink for WindowSink {
     fn publish(&self, status: BootstrapStatus) {
-        if let Ok(mut links) = self.app.state::<Mutex<DeepLinks>>().lock() {
-            links.observe_bootstrap(&status);
-        }
-        if let Ok(mut latest) = self.latest.lock() {
-            *latest = Some(status.clone());
-        }
-        refresh_runtime_tray(&self.app, TrayRuntimeState::from_status(&status));
-        // Addressed to the shell's window specifically: a broadcast would also
-        // reach the Workbench after navigation.
-        let _ = self.app.emit_to(MAIN_WINDOW, STATUS_EVENT, status);
+        publish_bootstrap_status_into(&self.app, &self.latest, status);
     }
+}
+
+/// Publishes one [`BootstrapStatus`] to `DeepLinks`, `Shell.latest`, the tray,
+/// and the main window's `bootstrap-status` event stream.
+pub(crate) fn publish_bootstrap_status(app: &AppHandle, status: BootstrapStatus) {
+    let latest = app.state::<Shell>().latest.clone();
+    publish_bootstrap_status_into(app, &latest, status);
+}
+
+fn publish_bootstrap_status_into(
+    app: &AppHandle,
+    latest: &Mutex<Option<BootstrapStatus>>,
+    status: BootstrapStatus,
+) {
+    if let Ok(mut links) = app.state::<Mutex<DeepLinks>>().lock() {
+        links.observe_bootstrap(&status);
+    }
+    if let Ok(mut guard) = latest.lock() {
+        *guard = Some(status.clone());
+    }
+    refresh_runtime_tray(app, TrayRuntimeState::from_status(&status));
+    // Addressed to the shell's window specifically: a broadcast would also
+    // reach the Workbench after navigation.
+    let _ = app.emit_to(MAIN_WINDOW, STATUS_EVENT, status);
 }
 
 /// Rejects any caller that is not the shell's own bootstrap page.
@@ -1692,10 +1707,54 @@ fn bootstrap_status(window: Webview, app: AppHandle) -> Result<Option<BootstrapS
 
 /// Starts another bootstrap run after a failure. Returns as soon as the run is
 /// scheduled; progress arrives through [`STATUS_EVENT`].
+///
+/// When no pending take-over journal exists (fresh install, upgraded home, or
+/// ordinary recovery), executes the exact `spawn_bootstrap(..., Retry)` path
+/// without touching `desktop-migration.json`. When an unrecovered take-over
+/// journal is pending, reconciles that journal first (`takeover_recovering`)
+/// before handing off to bootstrap or re-showing `takeover_unrecovered`.
 #[tauri::command]
 fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
     ensure_shell_ui(&window)?;
-    Ok(spawn_bootstrap(app, BootstrapTrigger::Retry))
+    if !migration::has_pending_journals(&app) {
+        return Ok(spawn_bootstrap(app, BootstrapTrigger::Retry));
+    }
+    Ok(spawn_journal_recovery_and_bootstrap(app))
+}
+
+fn spawn_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
+    if !app.state::<Shell>().is_bootstrap_ready() {
+        return false;
+    }
+    let activity = app.state::<Shell>().activity.clone();
+    if activity
+        .compare_exchange(ACTIVITY_IDLE, ACTIVITY_BOOTSTRAP, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return false;
+    }
+    tauri::async_runtime::spawn(async move {
+        run_startup_journal_recovery_and_bootstrap(app).await;
+    });
+    true
+}
+
+async fn run_startup_journal_recovery_and_bootstrap(app: AppHandle) {
+    match migration::recover_pending_journals_on_startup(&app).await {
+        migration::StartupRecoveryResult::Unrecovered => {
+            publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered());
+            let _ = app.state::<Shell>().activity.compare_exchange(
+                ACTIVITY_BOOTSTRAP,
+                ACTIVITY_IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            refresh_latest_tray(&app);
+        }
+        migration::StartupRecoveryResult::NonePending | migration::StartupRecoveryResult::Recovered => {
+            spawn_owned_bootstrap(app, BootstrapTrigger::Launch);
+        }
+    }
 }
 
 /// Opens installation guidance in the system browser.
@@ -2128,7 +2187,7 @@ fn recover_after_readiness_loss(
 
 /// Hands the shell back to bootstrap and, only once that succeeded, gives up
 /// the notification connection the abandoned origin owned.
-fn return_to_bootstrap(app: &AppHandle) -> bool {
+pub(crate) fn return_to_bootstrap(app: &AppHandle) -> bool {
     if !restore_bootstrap_view(app) {
         return false;
     }
@@ -2483,12 +2542,7 @@ fn start_bootstrap_when_shell_url_ready(
                     .is_ok()
                 {
                     tauri::async_runtime::spawn(async move {
-                        let trigger = if migration::recover_pending_journals_on_startup(&app).await {
-                            BootstrapTrigger::Recovery
-                        } else {
-                            BootstrapTrigger::Launch
-                        };
-                        spawn_owned_bootstrap(app, trigger);
+                        run_startup_journal_recovery_and_bootstrap(app).await;
                     });
                 }
             }
@@ -3480,7 +3534,8 @@ pub fn run() {
             desktop_voice::desktop_voice_list_devices,
             migration::desktop_migration_status,
             migration::desktop_migration_dismiss,
-            migration::desktop_migration_start
+            migration::desktop_migration_start,
+            migration::desktop_migration_ack_outcome
         ])
         .setup(|app| {
             show_entry::refresh_installed(app.handle());

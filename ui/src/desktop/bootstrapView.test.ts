@@ -761,4 +761,65 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
       expect(card.originEl.textContent).toBe(LOOPBACK_ORIGIN);
     }
   });
+
+  it('renders takeover progress and unrecovered cards with locked zh copy and immediate keepOpen hint', () => {
+    const locked = loadLockedCopy();
+
+    const runningCodes = [
+      'takeover_stopping',
+      'takeover_starting',
+      'takeover_updating_cli',
+      'takeover_rolling_back',
+      'takeover_recovering',
+    ] as const;
+
+    for (const code of runningCodes) {
+      const zhView = projectBootstrapCard(
+        status({ phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false }),
+        zhCatalog,
+        { slow: false },
+      );
+      expect(zhView.message).toBe(locked.get(`bootstrap.${code}.zh`));
+      expect(zhView.hint).toBe(locked.get('bootstrap.takeoverKeepOpen.zh'));
+      expect(zhView.showHint).toBe(true);
+      expect(zhView.showTrack).toBe(true);
+      expect(zhView.origin).toBeNull();
+      expect(zhView.showActions).toBe(false);
+
+      const enView = projectBootstrapCard(
+        status({ phase: 'starting', origin: '', attempt: 0, notice: { code }, retryable: false }),
+        enCatalog,
+        { slow: false },
+      );
+      expect(enView.message).toBe(enCatalog.notices[code]);
+      expect(enView.hint).toBe(enCatalog.takeoverKeepOpen);
+      expect(enView.showHint).toBe(true);
+      expect(enView.showTrack).toBe(true);
+      expect(enView.origin).toBeNull();
+    }
+
+    const zhUnrec = projectBootstrapCard(
+      status({ phase: 'failed', origin: '', attempt: 0, notice: { code: 'takeover_unrecovered' }, retryable: true }),
+      zhCatalog,
+    );
+    expect(zhUnrec.message).toBe(locked.get('bootstrap.takeover_unrecovered.do.zh'));
+    expect(zhUnrec.hint).toBe(locked.get('bootstrap.takeover_unrecovered.why.zh'));
+    expect(zhUnrec.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
+    expect(zhUnrec.hintParts).toEqual([
+      { kind: 'nowrap', text: '上次切换没有完成，也没能自动恢复。' },
+      { kind: 'nowrap', text: '数据和会话都还在。' },
+    ]);
+    expect(zhUnrec.showTrack).toBe(false);
+    expect(zhUnrec.showRetry).toBe(true);
+    expect(zhUnrec.showHelp).toBe(false);
+    expect(zhUnrec.origin).toBeNull();
+
+    const container = document.createElement('div');
+    const card = mountBootstrapCard(container, '/logo.png');
+    applyBootstrapCardView(card, zhUnrec, zhCatalog);
+    expect(card.messageEl.querySelector('.desktop-bootstrap__command')?.textContent).toBe('vibe start');
+    expect(card.hintEl.querySelectorAll('.desktop-bootstrap__nowrap')).toHaveLength(2);
+    expect(card.retryEl.hidden).toBe(false);
+    expect(card.originRowEl.hidden).toBe(true);
+  });
 });

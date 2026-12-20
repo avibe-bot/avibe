@@ -33,6 +33,12 @@ const expectedNoticeCodes = [
   'runtime_stop_failed',
   'runtime_stopped',
   'starting',
+  'takeover_recovering',
+  'takeover_rolling_back',
+  'takeover_starting',
+  'takeover_stopping',
+  'takeover_unrecovered',
+  'takeover_updating_cli',
   'workbench_navigation_failed',
 ]
 
