@@ -56,3 +56,23 @@ def test_background_admission_rejects_changed_epoch_without_ddl(tmp_path, sqlite
     assert not migrations.background_store_current(path)
     with pytest.raises(migrations.IncompatibleDatabaseRevisionError):
         SQLiteBackgroundTaskStore(path)
+
+
+def test_background_admission_handles_symlink_hot_journal_without_sqlite_errorcode(
+    tmp_path, sqlite_db_factory, monkeypatch
+):
+    real_dir = tmp_path / 'real'
+    real_dir.mkdir()
+    real_db = sqlite_db_factory(real_dir / 'vibe.sqlite')
+    real_db.with_name(real_db.name + '-journal').write_bytes(b'\xd9\xd5\x05\xf9\x20\xa1\x63\xd7' + b'\x00' * 504)
+    link_db = tmp_path / 'alias.sqlite'
+    try:
+        link_db.symlink_to(real_db)
+    except OSError:
+        pytest.skip('symlinks unavailable on this host')
+
+    def readonly_error(*_args, **_kwargs):
+        raise sqlite3.OperationalError('attempt to write a readonly database')
+
+    monkeypatch.setattr(migrations, 'preflight_database', readonly_error)
+    assert not migrations.background_store_current(link_db)

@@ -1219,7 +1219,7 @@ def background_store_current(db_path: Path) -> bool:
     except IncompatibleDatabaseRevisionError:
         return False
     except sqlite3.OperationalError as exc:
-        if _needs_hot_journal_recovery(exc, db_path):
+        if _needs_hot_journal_recovery(exc, db_path.expanduser().resolve()):
             return False
         raise
 
