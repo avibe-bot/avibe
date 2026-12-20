@@ -3,6 +3,7 @@
 // Built from the Workbench's shipped Dialog primitive (max-w-lg): the ask and
 // checking states have two named exits and no close mark; refusals and restored
 // failures show one sentence and a single Close button.
+import { useLayoutEffect, useRef } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
@@ -43,6 +44,16 @@ export function DesktopTakeoverDialog({
 }) {
   const { t } = useTranslation();
   const closeLabel = t('desktopTakeover.dialog.close');
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const checking = mode.kind === 'checking';
+
+  // Move focus to the dialog container before/as the disabled accept button
+  // drops focus so keyboard focus stays inside the dialog during checking.
+  useLayoutEffect(() => {
+    if (checking) {
+      contentRef.current?.focus();
+    }
+  }, [checking]);
 
   if (mode.kind === 'refused' || mode.kind === 'failed') {
     return (
@@ -60,14 +71,13 @@ export function DesktopTakeoverDialog({
     );
   }
 
-  const checking = mode.kind === 'checking';
-
   return (
     <Dialog open={open} onOpenChange={noop}>
       {/* Two named ways out: no close mark, and Escape or outside click does nothing.
           tabIndex=-1 keeps focus inside the dialog when both buttons disable during checking,
           and the persistent role=status node announces the transition reliably to screen readers. */}
       <DialogContent
+        ref={contentRef}
         className="max-w-lg [&>button:last-child]:hidden"
         closeLabel={closeLabel}
         keepOnOutsideClick
@@ -87,7 +97,14 @@ export function DesktopTakeoverDialog({
           <Button variant="ghost" disabled={checking} onClick={onDecline}>
             {t('desktopTakeover.dialog.decline')}
           </Button>
-          <Button variant="brand" disabled={checking} onClick={onAccept}>
+          <Button
+            variant="brand"
+            disabled={checking}
+            onClick={() => {
+              contentRef.current?.focus();
+              onAccept();
+            }}
+          >
             {checking && <LoaderCircle className="size-4 motion-safe:animate-spin" />}
             {t('desktopTakeover.dialog.accept')}
           </Button>

@@ -488,6 +488,11 @@ export function computerUseShellActions(): {
   };
 }
 
+export type DesktopUnrecoveredStateKind =
+  | 'cli_launcher_intact'
+  | 'desktop_reopen'
+  | 'reinstall_cli';
+
 /** Closed outcome codes returned by `desktop_migration_start` and `last_outcome`. */
 export type DesktopTakeoverOutcome =
   | { code: 'succeeded'; origin: string }
@@ -501,7 +506,12 @@ export type DesktopTakeoverOutcome =
   | { code: 'refused_unverified_launcher'; reason: string }
   | { code: 'refused_unsupported_platform' }
   | { code: 'failed_restored'; failed_step: string; reason?: string }
-  | { code: 'failed_restore_incomplete'; failed_step: string; reason?: string };
+  | {
+      code: 'failed_restore_incomplete';
+      failed_step: string;
+      reason?: string;
+      unrecovered_kind?: DesktopUnrecoveredStateKind;
+    };
 
 /** Typed status payload returned by `desktop_migration_status` to the Workbench. */
 export type DesktopTakeoverStatus = {

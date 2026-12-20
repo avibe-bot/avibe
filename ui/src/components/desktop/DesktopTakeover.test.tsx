@@ -87,6 +87,7 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       ['desktopTakeover.dialog.failedRestored.zh', dt.dialog.failedRestored],
       ['desktopTakeover.dialog.unrecoveredCli.zh', dt.dialog.unrecoveredCli],
       ['desktopTakeover.dialog.unrecoveredDesktop.zh', dt.dialog.unrecoveredDesktop],
+      ['desktopTakeover.dialog.unrecoveredReinstall.zh', dt.dialog.unrecoveredReinstall],
       ['desktopTakeover.dialog.refused.databaseAhead.zh', dt.dialog.refused.databaseAhead],
       ['desktopTakeover.dialog.refused.newerRuntimeNoVersions.zh', dt.dialog.refused.newerRuntimeNoVersions],
       ['desktopTakeover.dialog.refused.versionCheckUnavailable.zh', dt.dialog.refused.versionCheckUnavailable],
@@ -180,6 +181,10 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     fireEvent.click(accept);
     expect(accept.disabled).toBe(true);
     expect(decline.disabled).toBe(true);
+    expect(dialog.getAttribute('aria-busy')).toBe('true');
+    // S2: focus stays inside the dialog container when both buttons disable.
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
     expect(within(dialog).getByRole('status').textContent).toBe(locked.get('desktopTakeover.dialog.checking.zh'));
 
     await act(async () => {
@@ -421,7 +426,7 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 
-  it('leaves checking on failed_restore_incomplete with honest unrecovered copy and maps pre-stop failed_restored to generic', async () => {
+  it('leaves checking on failed_restore_incomplete using engine unrecovered_kind (all 3 forms) and maps pre-stop failed_restored to generic', async () => {
     const locked = loadLockedCopy();
     const status: DesktopTakeoverStatus = {
       eligible: true,
@@ -429,7 +434,11 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
       in_progress: false,
       managed_by_desktop: false,
     };
-    let nextOutcome: DesktopTakeoverOutcome = { code: 'failed_restore_incomplete', failed_step: 'start_bundled' };
+    let nextOutcome: DesktopTakeoverOutcome = {
+      code: 'failed_restore_incomplete',
+      failed_step: 'install_trampoline',
+      unrecovered_kind: 'reinstall_cli',
+    };
     const invoke = vi.fn(async (command: string) => {
       if (command === 'desktop_migration_status') return status;
       if (command === 'desktop_migration_start') return nextOutcome;
@@ -443,12 +452,27 @@ describe('CLI-to-Desktop Runtime take-over UI', () => {
     expect(within(dialog).getByRole('status').textContent).toBe('');
     fireEvent.click(within(dialog).getByRole('button', { name: locked.get('desktopTakeover.dialog.accept.zh')! }));
 
-    // Leaves checking cleanly with unrecovered guidance (never "Nothing was changed").
-    expect(
-      await within(dialog).findByText(locked.get('desktopTakeover.dialog.unrecoveredDesktop.zh')!),
-    ).toBeTruthy();
+    // Reinstall form (4a-iii / 4b) via engine unrecovered_kind (never "Nothing was changed").
+    await waitFor(() =>
+      expect(dialog.textContent).toContain(locked.get('desktopTakeover.dialog.unrecoveredReinstall.zh')!),
+    );
     expect(dialog.textContent).not.toContain('没有改动任何内容');
     fireEvent.click(within(dialog).getAllByRole('button', { name: locked.get('desktopTakeover.dialog.close.zh')! })[0]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Desktop reopen form (3b / 4a-i/ii) via engine unrecovered_kind.
+    nextOutcome = {
+      code: 'failed_restore_incomplete',
+      failed_step: 'start_bundled',
+      unrecovered_kind: 'desktop_reopen',
+    };
+    fireEvent.click(await screen.findByRole('button', { name: locked.get('desktopTakeover.settings.action.zh')! }));
+    const reopenDialog = await screen.findByRole('dialog');
+    fireEvent.click(within(reopenDialog).getByRole('button', { name: locked.get('desktopTakeover.dialog.accept.zh')! }));
+    expect(
+      await within(reopenDialog).findByText(locked.get('desktopTakeover.dialog.unrecoveredDesktop.zh')!),
+    ).toBeTruthy();
+    fireEvent.click(within(reopenDialog).getAllByRole('button', { name: locked.get('desktopTakeover.dialog.close.zh')! })[0]);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // Pre-stop failed_restored (Precheck) shows generic "Nothing was changed" instead of "running again as before".

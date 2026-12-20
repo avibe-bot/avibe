@@ -1717,10 +1717,14 @@ fn bootstrap_status(window: Webview, app: AppHandle) -> Result<Option<BootstrapS
 #[tauri::command]
 fn bootstrap_retry(window: Webview, app: AppHandle) -> Result<bool, String> {
     ensure_shell_ui(&window)?;
-    if !migration::has_pending_journal_for_current_home(&app) {
-        return Ok(spawn_bootstrap(app, BootstrapTrigger::Retry));
+    dispatch_bootstrap_retry(app, true)
+}
+
+fn dispatch_bootstrap_retry(app: AppHandle, allow_recovery: bool) -> Result<bool, String> {
+    if allow_recovery && migration::has_pending_journal_for_current_home(&app) {
+        return Ok(spawn_retry_journal_recovery_and_bootstrap(app));
     }
-    Ok(spawn_retry_journal_recovery_and_bootstrap(app))
+    Ok(spawn_bootstrap(app, BootstrapTrigger::Retry))
 }
 
 fn spawn_retry_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
@@ -1748,10 +1752,20 @@ fn spawn_retry_journal_recovery_and_bootstrap(app: AppHandle) -> bool {
             }
             // Positive reconciliation cleared the temporary startup-recovery fence
             // and proved a live service is running; Recovery adopts either `Mine`
-            // or `Unmanaged` without forcing a handover. If the journal vanished
-            // before recovery (`NonePending`), Recovery keeps any `#5882` fence.
-            migration::StartupRecoveryResult::Recovered | migration::StartupRecoveryResult::NonePending => {
+            // or `Unmanaged` without forcing a handover.
+            migration::StartupRecoveryResult::Recovered => {
                 spawn_owned_bootstrap(app, BootstrapTrigger::Recovery);
+            }
+            // If the current home's journal vanished between the fast check and
+            // recovery, release activity and preserve the exact original Retry trigger.
+            migration::StartupRecoveryResult::NonePending => {
+                let _ = app.state::<Shell>().activity.compare_exchange(
+                    ACTIVITY_BOOTSTRAP,
+                    ACTIVITY_IDLE,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                let _ = dispatch_bootstrap_retry(app, false);
             }
         }
     });

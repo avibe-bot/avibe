@@ -201,14 +201,21 @@
       "id": "desktopTakeover.dialog.unrecoveredCli.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.unrecoveredCli",
-      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。请在终端里运行 vibe start，然后重新打开 Avibe。",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里运行 vibe start，然后点「重试」。",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
       "id": "desktopTakeover.dialog.unrecoveredDesktop.zh",
       "locale": "zh",
       "key": "desktopTakeover.dialog.unrecoveredDesktop",
-      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。请退出 Avibe 桌面端，再重新打开。",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。退出 Avibe 桌面端，再重新打开。",
+      "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
+    },
+    {
+      "id": "desktopTakeover.dialog.unrecoveredReinstall.zh",
+      "locale": "zh",
+      "key": "desktopTakeover.dialog.unrecoveredReinstall",
+      "expected": "上次切换没有完成，也没能自动恢复。数据和会话都还在。在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后点「重试」。",
       "source": "ui/src/components/desktop/DesktopTakeover.test.tsx::locked_zh_copy"
     },
     {
@@ -478,7 +485,7 @@
       "id": "bootstrap.takeover_unrecovered_reinstall.do.zh",
       "locale": "zh",
       "key": "desktopBootstrap.notices.takeover_unrecovered_reinstall.do",
-      "expected": "重新运行 Avibe 安装脚本，然后点「重试」。",
+      "expected": "在终端里重新运行 Avibe 安装脚本，再运行 vibe start，然后点「重试」。",
       "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
     },
     {
@@ -492,7 +499,7 @@
       "id": "bootstrap.takeover_unrecovered_reinstall.do.en",
       "locale": "en",
       "key": "desktopBootstrap.notices.takeover_unrecovered_reinstall.do",
-      "expected": "Run the Avibe install script again, then press Try again.",
+      "expected": "In a terminal, run the Avibe install script again, then run vibe start, and press Try again.",
       "source": "desktop/scripts/bootstrap.test.ts::takeover_cards"
     },
     {

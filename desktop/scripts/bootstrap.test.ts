@@ -178,7 +178,7 @@ test('takeover_cards render locked zh copy, immediate keepOpen hint, and unrecov
     {
       code: 'takeover_unrecovered_reinstall' as const,
       retryable: true,
-      expectCommandToken: null,
+      expectCommandToken: 'vibe start',
       expectOrigin: INSTALL_SCRIPT_COMMAND,
     },
   ]

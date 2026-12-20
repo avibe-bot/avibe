@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use avibe_runtime_host::migration::{
-    classify_unrecovered_state, current_avibe_home, inspect_offer_status, inspect_unrecovered_state,
-    is_takeover_supported_platform, recover_pending_journal, run_takeover, HostTakeoverOps, JournalRecoveryOutcome,
-    MigrationStore, TakeoverOfferStatus, TakeoverOps, TakeoverOutcome, TakeoverProgressStep, TakeoverTimeouts,
-    UnrecoveredStateKind,
+    classify_unrecovered_state, current_avibe_home, inspect_offer_status_cached, inspect_unrecovered_state,
+    is_takeover_supported_platform, recover_pending_journal, run_takeover, CachedHeavyPrecheck, HostTakeoverOps,
+    JournalRecoveryOutcome, MigrationStore, TakeoverOfferStatus, TakeoverOps, TakeoverOutcome, TakeoverProgressStep,
+    TakeoverStep, TakeoverTimeouts, UnrecoveredStateKind,
 };
 use avibe_runtime_host::{
     is_desktop_trampoline, BootstrapNoticeCode, BootstrapStatus, BootstrapTrigger, LoopbackOrigin, Presence,
@@ -51,6 +51,7 @@ pub(crate) struct MigrationController {
     finished: Arc<Notify>,
     next_outcome_id: AtomicU64,
     last_outcome: Mutex<Option<(u64, TakeoverOutcome)>>,
+    precheck_cache: Mutex<Option<CachedHeavyPrecheck>>,
 }
 
 impl MigrationController {
@@ -61,6 +62,23 @@ impl MigrationController {
             finished: Arc::new(Notify::new()),
             next_outcome_id: AtomicU64::new(1),
             last_outcome: Mutex::new(None),
+            precheck_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_precheck(&self) -> Option<CachedHeavyPrecheck> {
+        self.precheck_cache.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_cached_precheck(&self, entry: CachedHeavyPrecheck) {
+        if let Ok(mut guard) = self.precheck_cache.lock() {
+            *guard = Some(entry);
+        }
+    }
+
+    fn invalidate_precheck_cache(&self) {
+        if let Ok(mut guard) = self.precheck_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -106,18 +124,17 @@ impl MigrationController {
         id
     }
 
-    /// Clears `last_outcome` iff `outcome_id` is `None` or matches the currently
-    /// stored outcome generation, preventing a delayed ack from clearing a newer
-    /// take-over's outcome.
+    /// Clears `last_outcome` iff `outcome_id` is `Some(expected_id)` matching
+    /// the currently stored outcome generation. An untagged (`None`) ack is a
+    /// strict no-op so a delayed untagged call can never clear a newer outcome.
     fn ack_last_outcome(&self, outcome_id: Option<u64>) -> bool {
+        let Some(expected_id) = outcome_id else {
+            return false;
+        };
         let Ok(mut guard) = self.last_outcome.lock() else {
             return false;
         };
-        let matches = match (&*guard, outcome_id) {
-            (Some(_), None) => true,
-            (Some((stored_id, _)), Some(expected_id)) => *stored_id == expected_id,
-            (None, _) => false,
-        };
+        let matches = matches!(&*guard, Some((stored_id, _)) if *stored_id == expected_id);
         if matches {
             *guard = None;
         }
@@ -389,7 +406,12 @@ pub(crate) async fn desktop_migration_status(window: Webview, app: AppHandle) ->
 
     let ops =
         HostTakeoverOps::new(host, snapshot.origin, snapshot.home).map_err(|_| "http_client_unavailable".to_owned())?;
-    let mut status = inspect_offer_status(&ops, &store, true, in_progress, last_outcome).await;
+    let cached = app.state::<MigrationController>().cached_precheck();
+    let (mut status, fresh_cache) =
+        inspect_offer_status_cached(&ops, &store, true, in_progress, last_outcome, cached.as_ref()).await;
+    if let Some(entry) = fresh_cache {
+        app.state::<MigrationController>().set_cached_precheck(entry);
+    }
     status.last_outcome_id = last_outcome_id;
     Ok(status)
 }
@@ -499,9 +521,10 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
     };
 
     let navigated = Arc::new(AtomicBool::new(false));
+    app.state::<MigrationController>().invalidate_precheck_cache();
     let progress_app = app.clone();
     let progress_navigated = navigated.clone();
-    let (outcome, ready_status) = run_takeover(&ops, &store, &diagnostics, TakeoverTimeouts::default(), move |step| {
+    let (mut outcome, ready_status) = run_takeover(&ops, &store, &diagnostics, TakeoverTimeouts::default(), move |step| {
         dispatch_progress(&progress_app, step, &progress_navigated)
     })
     .await;
@@ -553,19 +576,30 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
         ) if !was_navigated => {
             restore_monitor_after_precheck(&app, origin, activity);
         }
-        // Post-navigation FailedRestored already proved `Presence::Unmanaged`
-        // and re-adopted the external service during rollback; navigate back to
-        // the Workbench so it displays the one-time dialog from `last_outcome`.
-        (TakeoverOutcome::FailedRestored { .. }, _) => {
+        // Post-navigation FailedRestored after a real post-stop rollback already
+        // proved `Presence::Unmanaged` and re-adopted the external service;
+        // navigate back to the Workbench so it displays the one-time dialog.
+        (
+            TakeoverOutcome::FailedRestored {
+                failed_step: TakeoverStep::StopScript
+                    | TakeoverStep::WaitRelease
+                    | TakeoverStep::StartBundled
+                    | TakeoverStep::BundledReady
+                    | TakeoverStep::InstallTrampoline
+                    | TakeoverStep::RecordCompleted,
+                ..
+            },
+            _,
+        ) => {
             let restored = BootstrapStatus::ready(&origin, 0, BootstrapNoticeCode::Adopted);
             open_workbench(&app, &restored, activity);
         }
-        // Post-navigation RefusedTargetChanged (step 7b during autostart_off)
-        // restored autostart and cleared the journal, but did NOT prove the
-        // target is still ready on `origin`. Hand off to readiness-checked
-        // Recovery under the `#5882` external fence instead of manufacturing a
-        // Ready status.
-        (TakeoverOutcome::RefusedTargetChanged, _) => {
+        // Post-navigation pre-stop FailedRestored (AutostartOff / JournalWrite)
+        // or step-7b RefusedTargetChanged restored autostart and cleared the
+        // journal without proving service readiness on `origin`. Hand off to
+        // readiness-checked Recovery under the `#5882` external fence instead of
+        // manufacturing a Ready status.
+        (TakeoverOutcome::FailedRestored { .. } | TakeoverOutcome::RefusedTargetChanged, _) => {
             spawn_owned_bootstrap(app.clone(), BootstrapTrigger::Recovery);
         }
         // FailedRestoreIncomplete without a healthy Ready bundle (or unexpected
@@ -584,6 +618,13 @@ pub(crate) async fn desktop_migration_start(window: Webview, app: AppHandle) -> 
                 Some(journal) => inspect_unrecovered_state(&ops, &journal.launcher).await,
                 None => classify_unrecovered_state(&ops.probe_bundled_presence().await, false, false),
             };
+            if let TakeoverOutcome::FailedRestoreIncomplete {
+                unrecovered_kind: ref mut slot,
+                ..
+            } = outcome
+            {
+                *slot = Some(unrecovered_kind);
+            }
             let unrecovered_code = notice_for_unrecovered_kind(unrecovered_kind);
             publish_bootstrap_status(&app, BootstrapStatus::takeover_unrecovered(unrecovered_code));
             refresh_runtime_tray(&app, TrayRuntimeState::Unreachable);
@@ -618,7 +659,48 @@ fn restore_monitor_after_precheck(app: &AppHandle, origin: LoopbackOrigin, activ
 #[cfg(test)]
 mod tests {
     use super::*;
-    use avibe_runtime_host::{default_runtime_host, TakeoverStep};
+    use avibe_runtime_host::{
+        BootstrapPhase, DiscardStatus, HealthProbe, LaunchError, LaunchWatch, LaunchedRuntime, ResolvedRuntimeLauncher,
+        RuntimeHost, RuntimeHostSettings, RuntimeLauncher,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct AlwaysAbsentProbe;
+
+    #[async_trait::async_trait]
+    impl HealthProbe for AlwaysAbsentProbe {
+        async fn presence(&self, _origin: &LoopbackOrigin, _expected_runtime_id: Option<&str>) -> Presence {
+            Presence::Absent
+        }
+    }
+
+    struct CountingStubLauncher {
+        origin: LoopbackOrigin,
+        launches: Arc<AtomicUsize>,
+    }
+
+    impl ResolvedRuntimeLauncher for CountingStubLauncher {
+        fn endpoint(&self) -> Result<LoopbackOrigin, LaunchError> {
+            Ok(self.origin.clone())
+        }
+
+        fn launch(&self, _hand_over: bool) -> Result<LaunchedRuntime, LaunchError> {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            Ok(LaunchedRuntime {
+                pid: 4242,
+                watch: LaunchWatch::default(),
+            })
+        }
+    }
+
+    impl RuntimeLauncher for CountingStubLauncher {
+        fn resolve(&self) -> Result<Arc<dyn ResolvedRuntimeLauncher>, LaunchError> {
+            Ok(Arc::new(Self {
+                origin: self.origin.clone(),
+                launches: self.launches.clone(),
+            }))
+        }
+    }
 
     #[test]
     fn ack_outcome_requires_matching_generation_and_never_touches_disk() {
@@ -635,6 +717,13 @@ mod tests {
             origin: "http://127.0.0.1:5123".to_owned(),
         });
         assert!(second_id > first_id);
+
+        // Untagged (None) ack is a strict no-op and must not clear any outcome.
+        assert!(!controller.ack_last_outcome(None));
+        assert!(matches!(
+            controller.last_outcome(),
+            Some((id, TakeoverOutcome::Succeeded { .. })) if id == second_id
+        ));
 
         // A delayed ack for the older outcome must not clear the newer one.
         assert!(!controller.ack_last_outcome(Some(first_id)));
@@ -684,14 +773,43 @@ mod tests {
             "stale journal on home A must not trigger retry recovery on home B"
         );
 
-        // Verify an armed external fence on home B remains completely untouched.
+        // Verify adopted-then-absent home B with ONLY stale A pending:
+        // 1. Retry routes straight to BootstrapTrigger::Retry (no recovery of A).
+        // 2. Real RuntimeHost::bootstrap(..., Retry) honors B's external fence,
+        //    makes ZERO launcher calls, and returns ExternalServiceUnavailable.
+        // 3. desktop-migration.json is byte-for-byte unchanged (zero writes after seed).
+        let before_bytes = std::fs::read(&record_path).expect("seeded store bytes");
         let origin_b = LoopbackOrigin::parse("http://127.0.0.1:5124").expect("origin_b");
-        let host = default_runtime_host().expect("default runtime host");
+        let launches = Arc::new(AtomicUsize::new(0));
+        let host = RuntimeHost::new(
+            Arc::new(AlwaysAbsentProbe),
+            Arc::new(CountingStubLauncher {
+                origin: origin_b.clone(),
+                launches: launches.clone(),
+            }),
+            RuntimeHostSettings {
+                ready_timeout: std::time::Duration::from_millis(20),
+                poll_interval: std::time::Duration::from_millis(5),
+                ..RuntimeHostSettings::default()
+            },
+        );
         host.arm_external_fence_for_startup_recovery(origin_b.clone(), home_b.clone());
-        assert!(host.has_external_adoption());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let status = rt.block_on(host.bootstrap(&DiscardStatus, BootstrapTrigger::Retry));
+        assert_eq!(status.phase, BootstrapPhase::Failed);
+        assert_eq!(status.notice.code, BootstrapNoticeCode::ExternalServiceUnavailable);
         assert_eq!(
-            host.external_adoption_snapshot().and_then(|s| s.home),
-            Some(home_b.clone())
+            launches.load(Ordering::SeqCst),
+            0,
+            "Retry on adopted-then-absent B must never launch a bundled runtime"
+        );
+        assert_eq!(
+            std::fs::read(&record_path).expect("after store bytes"),
+            before_bytes,
+            "Retry on B must perform zero writes to desktop-migration.json"
         );
     }
 
@@ -727,7 +845,7 @@ mod tests {
             notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Unmanaged, false, false)),
             BootstrapNoticeCode::TakeoverUnrecoveredCli
         );
-        // Stage 3b: Mine serving under fence (even with script launcher) -> Quit & reopen, no Retry.
+        // Stage 3b: Mine { ready: true } serving under fence (script launcher) -> Quit & reopen, no Retry.
         assert_eq!(
             notice_for_unrecovered_kind(classify_unrecovered_state(
                 &Presence::Mine { ready: true },
@@ -736,15 +854,37 @@ mod tests {
             )),
             BootstrapNoticeCode::TakeoverUnrecoveredDesktop
         );
-        // Stage 4a: trampoline installed with valid pointer -> Quit & reopen, no Retry.
+        // Mine { ready: false } with script launcher cannot complete case (a) -> CLI Retry.
         assert_eq!(
-            notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Absent, true, true)),
+            notice_for_unrecovered_kind(classify_unrecovered_state(
+                &Presence::Mine { ready: false },
+                false,
+                false
+            )),
+            BootstrapNoticeCode::TakeoverUnrecoveredCli
+        );
+        // Stage 4a-i/ii: Mine { ready: true } serving under fence with trampoline + usable pointer -> Quit & reopen.
+        assert_eq!(
+            notice_for_unrecovered_kind(classify_unrecovered_state(
+                &Presence::Mine { ready: true },
+                true,
+                true
+            )),
             BootstrapNoticeCode::TakeoverUnrecoveredDesktop
         );
-        // Stage 4b: trampoline installed with missing/invalid pointer -> Reinstall CLI + Retry.
-        assert_eq!(
-            notice_for_unrecovered_kind(classify_unrecovered_state(&Presence::Absent, true, false)),
-            BootstrapNoticeCode::TakeoverUnrecoveredReinstall
-        );
+        // Every non-serving or unusable-pointer trampoline state (4a-iii, 4b, Unknown, Mine{ready:false}) -> Reinstall CLI.
+        for (presence, pointer_valid) in [
+            (Presence::Absent, true),
+            (Presence::Absent, false),
+            (Presence::Unknown, true),
+            (Presence::Mine { ready: false }, true),
+            (Presence::Mine { ready: true }, false),
+        ] {
+            assert_eq!(
+                notice_for_unrecovered_kind(classify_unrecovered_state(&presence, true, pointer_valid)),
+                BootstrapNoticeCode::TakeoverUnrecoveredReinstall,
+                "presence={presence:?} pointer_valid={pointer_valid}"
+            );
+        }
     }
 }

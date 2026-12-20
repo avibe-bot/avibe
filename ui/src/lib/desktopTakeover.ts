@@ -75,10 +75,20 @@ export function isPreStopFailedRestored(outcome: Extract<DesktopTakeoverOutcome,
   return PRE_STOP_FAILED_STEPS.has(outcome.failed_step);
 }
 
-/** Fallback dialog copy if `failed_restore_incomplete` resolves while Workbench is still mounted. */
+/** Fallback dialog copy if `failed_restore_incomplete` resolves while Workbench is still mounted.
+ *  Uses the engine-provided `unrecovered_kind` discriminator so the dialog always agrees with the card. */
 export function unrecoveredFallbackTranslationKey(
   outcome: Extract<DesktopTakeoverOutcome, { code: 'failed_restore_incomplete' }>,
 ): TranslationKey {
+  if (outcome.unrecovered_kind === 'reinstall_cli') {
+    return 'desktopTakeover.dialog.unrecoveredReinstall';
+  }
+  if (outcome.unrecovered_kind === 'desktop_reopen') {
+    return 'desktopTakeover.dialog.unrecoveredDesktop';
+  }
+  if (outcome.unrecovered_kind === 'cli_launcher_intact') {
+    return 'desktopTakeover.dialog.unrecoveredCli';
+  }
   return DESKTOP_UNRECOVERED_STEPS.has(outcome.failed_step)
     ? 'desktopTakeover.dialog.unrecoveredDesktop'
     : 'desktopTakeover.dialog.unrecoveredCli';

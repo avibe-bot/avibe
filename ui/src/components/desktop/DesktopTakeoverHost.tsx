@@ -135,7 +135,6 @@ export function DesktopTakeoverHost() {
       if (outcome.code === 'succeeded') {
         setMode(null);
         showToastRef.current(translate('desktopTakeover.toast.finished'), 'success');
-        void actions.ackOutcome().catch(() => {});
         notifyDesktopTakeoverStatusChanged();
         return;
       }

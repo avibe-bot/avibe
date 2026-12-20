@@ -170,6 +170,52 @@ pub fn read_current_runtime_pointer(pointer_path: &Path) -> Option<CurrentRuntim
     Some(parsed)
 }
 
+/// Checks whether `pointer_path` contains a usable runtime pointer matching the
+/// exact runtime checks performed by the POSIX trampoline (`render_unix_trampoline`):
+/// valid v1 pointer fields (`validate_pointer`), non-symlink `runtime_root`
+/// directory, non-symlink `.avibe-runtime.json` marker file, `python` inside
+/// `runtime_root`, and an executable `python` file.
+pub fn is_current_runtime_pointer_usable(pointer_path: &Path) -> bool {
+    let Some(pointer) = read_current_runtime_pointer(pointer_path) else {
+        return false;
+    };
+    if validate_pointer(&pointer).is_err() {
+        return false;
+    }
+    let runtime_root = PathBuf::from(&pointer.runtime_root);
+    let Ok(root_meta) = fs::symlink_metadata(&runtime_root) else {
+        return false;
+    };
+    if !root_meta.is_dir() {
+        return false;
+    }
+    let marker = runtime_root.join(".avibe-runtime.json");
+    let Ok(marker_meta) = fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    if !marker_meta.is_file() {
+        return false;
+    }
+    let python = PathBuf::from(&pointer.python);
+    if !python.starts_with(&runtime_root) {
+        return false;
+    }
+    let Ok(python_meta) = fs::metadata(&python) else {
+        return false;
+    };
+    if !python_meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if python_meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Reads `"runtime_root"` from `pointer_path` regardless of `schema_version`
 /// (bounded regular non-symlink file), so `prune_superseded` can preserve the
 /// tree referenced by a future-schema pointer while still cleaning up older
@@ -1092,5 +1138,59 @@ printf '\n'
             "#!/bin/sh\necho user-reinstalled\n",
             "user-reinstalled launcher must never be touched"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pointer_usability_matches_trampoline_runtime_checks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let runtime_root = root.path().join("runtime");
+        let bin_dir = runtime_root.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let marker = runtime_root.join(".avibe-runtime.json");
+        fs::write(&marker, "{}").unwrap();
+        let python = bin_dir.join("python3");
+        fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pointer_path = root.path().join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+        let pointer = CurrentRuntimePointer {
+            schema_version: CURRENT_RUNTIME_POINTER_SCHEMA_VERSION,
+            runtime_root: runtime_root.clone(),
+            runtime_id: "a".repeat(64),
+            runtime_version: "3.2.15".to_owned(),
+            python: python.clone(),
+            node: PathBuf::from("/usr/bin/node"),
+            npm_cli: PathBuf::from("/usr/bin/npm"),
+            backends_root: PathBuf::from("/tmp/backends"),
+            updated_at: "2026-12-21T00:00:00Z".to_owned(),
+        };
+        write_current_runtime_pointer(&pointer_path, &pointer).unwrap();
+        assert!(is_current_runtime_pointer_usable(&pointer_path));
+
+        // Non-executable python -> unusable (4b-iii).
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_current_runtime_pointer_usable(&pointer_path));
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_current_runtime_pointer_usable(&pointer_path));
+
+        // Missing marker -> unusable.
+        fs::remove_file(&marker).unwrap();
+        assert!(!is_current_runtime_pointer_usable(&pointer_path));
+        fs::write(&marker, "{}").unwrap();
+        assert!(is_current_runtime_pointer_usable(&pointer_path));
+
+        // Symlinked runtime_root -> unusable.
+        let link_root = root.path().join("runtime-link");
+        std::os::unix::fs::symlink(&runtime_root, &link_root).unwrap();
+        let linked_pointer = CurrentRuntimePointer {
+            runtime_root: link_root.clone(),
+            python: link_root.join("bin/python3"),
+            ..pointer
+        };
+        write_current_runtime_pointer(&pointer_path, &linked_pointer).unwrap();
+        assert!(!is_current_runtime_pointer_usable(&pointer_path));
     }
 }
