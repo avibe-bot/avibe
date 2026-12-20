@@ -52,6 +52,7 @@ from storage.db import (
     retry_sqlite_write,
 )
 from storage.migrations import (
+    background_store_current,
     background_tables_ready,
     ensure_background_indexes,
     guard_source_checkout_default_state_migration,
@@ -2005,9 +2006,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 from storage.importer import ensure_sqlite_state, resolve_primary_platform_from_config
 
                 ensure_sqlite_state(primary_platform=resolve_primary_platform_from_config(paths.get_state_dir()))
-            if not background_tables_ready(self.db_path):
-                initialize_background_tables(self.db_path)
-            ensure_background_indexes(self.db_path)
+            if not background_store_current(self.db_path):
+                if not background_tables_ready(self.db_path):
+                    initialize_background_tables(self.db_path)
+                ensure_background_indexes(self.db_path)
         self._owns_engine = is_migration_lock_held_by_current_thread(self.db_path)
         self.engine = (
             create_sqlite_engine(self.db_path, read_only=read_only, synchronous_full=not read_only)

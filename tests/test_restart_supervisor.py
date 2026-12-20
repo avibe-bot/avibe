@@ -359,8 +359,23 @@ def test_restart_job_stops_and_starts_service(monkeypatch, tmp_path, scope, read
     paths.get_runtime_pid_path().write_text("111", encoding="utf-8")
     calls = []
 
+    clock = 0.0
+
+    def join():
+        nonlocal clock
+        clock += 0.25
+
+    def start(**kwargs):
+        nonlocal clock
+        clock += 0.125
+        return _fake_start_runtime(calls)
+
+    fake_time = SimpleNamespace(**vars(time))
+    fake_time.monotonic = lambda: clock
+    monkeypatch.setattr(restart_supervisor, "time", fake_time)
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_environment_prewarm", lambda: SimpleNamespace(join=join))
     monkeypatch.setattr(restart_supervisor, "_stop_runtime_for_restart", lambda stop_ui=True, **_kwargs: _fake_stop_runtime(calls))
-    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", lambda start_ui=True, **_kwargs: _fake_start_runtime(calls))
+    monkeypatch.setattr(restart_supervisor, "_start_runtime_processes", start)
     monkeypatch.setattr(restart_supervisor, "_wait_for_service_lock_release", lambda: True)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 222)
     monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: pid == 222)
@@ -409,8 +424,9 @@ def test_restart_job_stops_and_starts_service(monkeypatch, tmp_path, scope, read
     assert "stop_service_seconds" in status["stage_durations"]
     assert "stop_runtime_seconds" in status["stage_durations"]
     assert "wait_service_lock_release_seconds" in status["stage_durations"]
-    assert "start_runtime_seconds" in status["stage_durations"]
-    assert "restart_total_seconds" in status["stage_durations"]
+    assert status["stage_durations"]["login_path_join_seconds"] == 0.25
+    assert status["stage_durations"]["start_runtime_seconds"] == 0.125
+    assert status["stage_durations"]["restart_total_seconds"] == 0.375
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX graceful stop and SIGKILL escalation")

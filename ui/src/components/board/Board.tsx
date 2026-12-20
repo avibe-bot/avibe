@@ -294,6 +294,7 @@ const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
         data-board-asks={botHandle}
         data-live-bot-asks={botHandle}
         data-live-m={`asks:${botHandle}`}
+        data-live-late=""
         {...props}
         className={clsx(
           'press press-surface ml-auto -mr-1.5 inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',

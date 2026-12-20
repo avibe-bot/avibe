@@ -44,6 +44,7 @@ class MultiIMClient(BaseIMClient):
         self._clients_lock = threading.RLock()
         self._removing_platforms: set[str] = set()
         self._stop_requested = threading.Event()
+        self._stop_started_at: float | None = None
         self._ready_lock = threading.Lock()
         self._ready_platforms: set[str] = set()
         self._ready_emitted = False
@@ -455,6 +456,7 @@ class MultiIMClient(BaseIMClient):
 
     def run(self):
         self._run_started.set()
+        self._stop_started_at = None
         self._stop_requested.clear()
         with self._clients_lock:
             self._threads = {}
@@ -515,6 +517,12 @@ class MultiIMClient(BaseIMClient):
                     logger.warning("IM runtime for %s exited unexpectedly; retrying in %.1f seconds", platform, retry_delay)
             finally:
                 self._mark_transport_unready(platform)
+                if self._stop_started_at is not None:
+                    logger.info(
+                        "Shutdown phase=im_transport_stop platform=%s duration_ms=%d",
+                        platform if platform in {"slack", "discord", "lark", "wechat", "telegram"} else "other",
+                        round((time.monotonic() - self._stop_started_at) * 1000),
+                    )
 
             if not self._client_should_run(platform, client):
                 return
@@ -640,6 +648,8 @@ class MultiIMClient(BaseIMClient):
         return await client.send_dm(raw_user_id, text, **kwargs)
 
     def stop(self):
+        if self._stop_started_at is None:
+            self._stop_started_at = time.monotonic()
         self._stop_requested.set()
         for client in self._client_snapshot().values():
             stop_attr = getattr(client, "stop", None)

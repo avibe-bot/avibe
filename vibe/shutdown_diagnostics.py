@@ -47,6 +47,11 @@ def _record_active_phase(name: str) -> None:
         diagnostics.phase_sync(name)
 
 
+# Register at module import, before Avibe's own shutdown hooks. LIFO makes
+# this a late Python marker, not evidence that the process has exited.
+atexit.register(_record_active_phase, "atexit_final_marker")
+
+
 def register_shutdown_hook(name: str, func: Callable[..., object], *args: object, **kwargs: object) -> object:
     """Register an Avibe-owned exit hook with private synchronous diagnostics."""
 

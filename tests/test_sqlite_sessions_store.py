@@ -143,6 +143,30 @@ def test_sessions_store_reloads_external_sqlite_writes(tmp_path: Path) -> None:
         store.close()
 
 
+@pytest.mark.parametrize("dirty", [False, True])
+def test_multi_settings_reuses_initial_sessions_unless_invalidated(monkeypatch, dirty):
+    from modules.settings_manager import MultiSettingsManager
+
+    original = SQLiteSessionsService.load_state
+    loads = 0
+
+    def load_then_write(service):
+        nonlocal loads
+        state = original(service)
+        loads += 1
+        if dirty and loads == 1:
+            service.upsert_processed_message("C1", "thread", "external")
+        return state
+
+    monkeypatch.setattr(SQLiteSessionsService, "load_state", load_then_write)
+    manager = MultiSettingsManager(["slack", "discord"])
+    try:
+        assert loads == (2 if dirty else 1)
+        assert bool(manager.sessions_store.state.processed_message_ts) is dirty
+    finally:
+        manager.sessions_store.close()
+
+
 def test_sessions_store_preserves_write_during_initial_load_for_first_refresh(
     tmp_path: Path,
 ) -> None:
