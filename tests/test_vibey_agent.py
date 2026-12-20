@@ -4601,7 +4601,7 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
 
 # --- the dispatcher writes a committed row's display instead of a second row ---------------
 
-_SHIP = "Shipped.\n\n---\n[✅ Merge] | [👀 Review]"
+_SHIP = 'Shipped.\n<envelope subject="Ship?"/>\n---\n[✅ Merge] | [👀 Review]'
 
 
 @pytest.mark.parametrize(
@@ -4641,8 +4641,29 @@ async def test_every_persist_site_writes_the_committed_row_instead_of_a_second_o
     if site == "result":
         # The dispatcher's display copy, as for any backend: the quick replies left the text.
         assert row["content_text"].startswith("Shipped.") and "[✅ Merge]" not in row["content_text"]
+        assert "<envelope" not in row["content_text"]
+        assert body["envelope"]["subject"] == "Ship?"
         if platform == "avibe":
             assert body["quick_replies"] == ["✅ Merge", "👀 Review"]
+
+
+async def test_envelope_only_final_hides_precommitted_result_but_keeps_model(engine, session, tmp_path, published):
+    # A normal empty-output test cannot see the result Vibey commits *before* dispatch.
+    from storage.models import session_envelopes
+
+    raw = '<envelope closes="Ship?"/>'
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant(_SHIP))], [Done(assistant(raw))]])
+    await harness.agent.handle_message(harness.request("ship it"))
+    await harness.agent.handle_message(harness.request("shipped"))
+    [visible] = harness.rows("result")
+    [hidden] = harness.rows("assistant")
+    assert hidden["content_text"] == "" and not _announced(published, hidden["id"])
+    assert json.loads(hidden["content_json"])["envelope"]["closes"] == "Ship?"
+    assert (await harness.context_rows())[-1].message.content[0] == text(raw)
+    with engine.connect() as conn:
+        row = conn.execute(select(session_envelopes)).mappings().one()
+    assert row["message_id"] == visible["id"]
+    assert row["closed_by_message_id"] == hidden["id"]
 
 
 async def _committed_final(harness: _Harness, body: str):

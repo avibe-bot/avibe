@@ -2871,13 +2871,14 @@ class Controller:
         # Skill privacy retention remains active when collection/tool retention
         # is disabled; both policies share this bounded maintenance worker.
         engine = get_cached_sqlite_engine()
-        try:
-            from storage import session_envelopes
-            session_envelopes.maintain(engine, max_batches=4)
-        except Exception:
-            logger.warning("Session envelope maintenance deferred", exc_info=False)
-        from storage import device_activity, device_health_registry, source_filter_log
+        from storage import device_activity, device_health_registry, session_envelopes, source_filter_log
         if cancel_event is None or not cancel_event.is_set():
+            try:
+                self._envelope_cursor = session_envelopes.maintain(
+                    engine, cursor=getattr(self, "_envelope_cursor", None),
+                )
+            except Exception:
+                logger.warning("Session envelope maintenance deferred", exc_info=True)
             source_filter_log.maintain()
             try:
                 from storage import restore_points

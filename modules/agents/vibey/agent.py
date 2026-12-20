@@ -106,7 +106,7 @@ from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, r
 from core.native_dispatch_phase import mark_backend_dispatch_attempted
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import should_retry_silent_reply, turn_owes_direct_reply
-from core.reply_enhancer import strip_silent_blocks
+from core.reply_enhancer import process_reply, strip_silent_blocks
 from core.skill_observability import accept_catalog
 from modules.agents.vibey.context import (
     VibeyContextHost,
@@ -299,7 +299,7 @@ class VibeyAgent(BaseAgent):
 
         self._version = __version__
         self.store = AdapterTranscriptStore(
-            SQLiteTranscriptStore(self._engine, render=self._display_source),
+            SQLiteTranscriptStore(self._engine, render=self._committed_display),
             self._engine,
             environment=self._environment,
             on_response=self._on_response,
@@ -2283,12 +2283,21 @@ class VibeyAgent(BaseAgent):
                                  body_text_block=bool(rendered or not images), files=tuple(outcomes))
         return UserMessage(content=tuple(content))
 
+    def _committed_display(self, message: AssistantMessage, *, final: bool, replied: bool = False) -> str:
+        # The row is queryable even before dispatch (or if delivery fails). Hide
+        # declarations here too, but keep the source intact for the dispatcher's
+        # own parse and the model's transcript.
+        source = self._display_source(message, final=final, replied=replied)
+        if "<envelope" not in source:
+            return source
+        return process_reply(source, include_quick_replies=False, keep_file_links=True).visible_text
+
     def _display_source(
         self, message: AssistantMessage, *, final: bool, replied: bool = False
     ) -> str:
         """The text a surface renders a response from: its text blocks without silent blocks.
 
-        Also the row's commit-time display (the store's renderer). A final without
+        A final without
         text of its own (``final_outcome`` failed) is explained by localized copy:
         the refusal or safety explanation, else the empty-reply one, so the row
         never shows nothing for a failed Turn (loop-control.md section 2).

@@ -8,7 +8,7 @@ Extracts special syntaxes from agent reply text:
 2. **File links** – Markdown links whose URL starts with ``file://``
    e.g. ``[screenshot](file:///tmp/shot.png)``
 
-3. **Message envelopes** – one trailing ``<envelope .../>`` declaration whose
+3. **Message envelopes** – one standalone ``<envelope .../>`` declaration whose
    line is removed from the displayed body and returned as structured metadata.
 
 4. **Quick-reply buttons** – A trailing row of ``[button text]`` tokens
@@ -595,9 +595,9 @@ _SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 
 # A message envelope is deliberately line-oriented. Matching is first done against
 # the Markdown mask, so examples in fenced or inline code cannot become metadata.
-_ENVELOPE_LINE_RE = re.compile(r"^[ \t]*<envelope\b[^\n]*\r?$", re.MULTILINE)
+_ENVELOPE_LINE_RE = re.compile(r"^[ \t]*<envelope\b[^\r\n]*(?=\r?$)", re.MULTILINE)
 _ENVELOPE_SYNTAX_RE = re.compile(
-    r'^[ \t]*<envelope\b(?P<attrs>(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"]*")*)[ \t]*/>[ \t]*\r?$'
+    r'^[ \t]*<envelope\b(?P<attrs>(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"]*")*)[ \t]*/>[ \t]*$'
 )
 _ENVELOPE_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"')
 
@@ -664,10 +664,12 @@ def _extract_envelope(
 
     A second well-formed line deliberately disables extraction for the whole
     message. Malformed lines remain ordinary message text so an author can see
-    and correct them. Eligibility is limited to the final body line, optionally
-    immediately before a trailing quick-reply block, or immediately after it.
+    and correct them. Never inspect the button grammar before removing the line:
+    the declaration may itself contain button labels and separators.
     """
-    candidates: list[tuple[int, int, dict[str, str]]] = []
+    if "<envelope" not in markdown_mask:
+        return None, text, markdown_mask
+    candidate = None
     for masked_match in _ENVELOPE_LINE_RE.finditer(markdown_mask):
         start, end = masked_match.span()
         source_line = text[start:end]
@@ -696,28 +698,26 @@ def _extract_envelope(
         cleaned["when"] = attrs.get("when", "whenever")
         if cleaned["when"] not in {"blocked", "today", "whenever"}:
             cleaned["when"] = "whenever"
-        candidates.append((start, end, cleaned))
-
-    if len(candidates) != 1:
-        return None, text, markdown_mask
-    start, end, envelope = candidates[0]
-    suffix = text[end:]
-    if suffix.strip():
-        # Normalize blank lines after the candidate before checking the ordinary
-        # trailing button grammar. This keeps both ``body + envelope + ---`` and
-        # ``body + --- + buttons + envelope`` valid without broadening placement.
-        normalized_suffix = re.sub(r"^(?:[ \t]*\r?\n)+", "\n", suffix)
-        if (
-            _BUTTON_BLOCK_RE.fullmatch(normalized_suffix) is None
-            and _UNSEPARATED_BUTTON_ROW_RE.fullmatch(normalized_suffix) is None
-        ):
+        if candidate is not None:
             return None, text, markdown_mask
+        candidate = start, end, cleaned
+
+    if candidate is None:
+        return None, text, markdown_mask
+    start, end, envelope = candidate
+    # Keep one newline before a bodyless rule: the existing button grammar
+    # starts with it. Otherwise remove exactly the declaration's source line.
+    after = end + (2 if text.startswith("\r\n", end) else int(text.startswith("\n", end)))
+    if start or not text.startswith("---", after):
+        end = after
     return envelope, text[:start] + text[end:], markdown_mask[:start] + markdown_mask[end:]
 
 
 def _clean_envelope_value(value: str) -> str:
     """Remove controls and collapse whitespace in an envelope attribute."""
-    without_controls = "".join(char for char in value if not unicodedata.category(char).startswith("C"))
+    without_controls = "".join(
+        char for char in value if char.isspace() or unicodedata.category(char) != "Cc"
+    )
     return " ".join(without_controls.split())
 
 

@@ -25,7 +25,6 @@ from sqlalchemy.engine import Engine
 
 from modules.agents.catalog import AGENT_BACKENDS
 
-from config.json_time import utc_now
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
@@ -89,8 +88,6 @@ from storage.background import (
     normalize_run_status,
 )
 from storage.session_delegations import turn_took_person_input
-from storage import session_envelopes as envelope_store
-from storage.db import get_cached_sqlite_engine
 from vibe.i18n import t as i18n_t
 from vibe.message_types import TRANSCRIPT_COPY_KEY
 
@@ -2418,6 +2415,8 @@ class ConsolidatedMessageDispatcher:
                 allow_unseparated_quick_replies=self._supports_quick_replies(target_context),
                 keep_file_links=True,
             )
+            if narration.envelope:
+                text = narration.visible_text
         presentation = PresentationInput(
             message_type=kind,
             row_type=communication_type,
@@ -3315,26 +3314,11 @@ class ConsolidatedMessageDispatcher:
             output_semantics=output_semantics,
             background=bool((context.platform_specific or {}).get("suppress_delivery")),
         )
-        # Nothing to show (``level="silent"``, or a body that is empty once silent
-        # directives are stripped) is a fact of the output, not a decision: no policy
-        # is asked, nothing is recorded or delivered, and only its lifecycle runs. The
-        # message already settled the dot above (for a terminal result), so release
-        # the SSE waiter and return BEFORE any delivery, persistence, or streaming.
+        if narration and narration.envelope:
+            text = narration.visible_text
+        # Content-free replies run only their lifecycle, except for a structured
+        # envelope, which must land without a visible receipt or publication.
         if presentation.content_free:
-            # An envelope-only reply behaves like a silent reply for delivery, but
-            # its author-side close still commits. There is deliberately no empty
-            # message row, bubble, push, or IM post.
-            if enhanced and enhanced.envelope:
-                session_id = (context.platform_specific or {}).get("agent_session_id")
-                if session_id:
-                    with get_cached_sqlite_engine().begin() as conn:
-                        envelope_store.record(
-                            conn,
-                            message_id=None,
-                            session_id=session_id,
-                            envelope=enhanced.envelope,
-                            created_at=utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                        )
             async with self._terminal_emit(
                 context,
                 output_semantics,
@@ -3358,6 +3342,12 @@ class ConsolidatedMessageDispatcher:
                     raise ActivityOutputDeliveryError(
                         "Activity output batch recovery is incomplete",
                         delivered=False,
+                    )
+                parsed = enhanced or narration
+                if level != "silent" and parsed and parsed.envelope:
+                    await persist_agent_message(
+                        context, communication_type, "", envelope=parsed.envelope,
+                        existing_row_id=output_semantics.persisted_row_id,
                     )
                 # This row is the IM turn's ONLY terminal boundary — an IM turn has
                 # no durable execution owner, and ``list_turn_groups`` /

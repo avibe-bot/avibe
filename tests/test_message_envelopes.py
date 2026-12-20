@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import threading
+from datetime import datetime, timezone
+from unittest.mock import patch
 
 import pytest
 from alembic import command
@@ -10,275 +12,236 @@ from sqlalchemy import select
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.message_mirror import persist_agent_message
 from core.reply_enhancer import process_reply
+from core.web_push_notifications import maybe_notify_inbox_message
+from modules.agents.codex.agent import CodexAgent
 from modules.im import MessageContext
-from storage.db import create_sqlite_engine
+from storage import messages_service, migrations, session_envelopes as store, sessions_service
+from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import messages, session_envelopes
-from storage import migrations
+from storage.models import agent_sessions, messages, session_envelopes
+from tests.test_reply_enhancer_platform import _StubController
+from tests.test_ui_session_stream import _make_session
 
 
 @pytest.fixture()
-def isolated_state(monkeypatch, tmp_path):
+def engine(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
-    yield tmp_path
+    return get_cached_sqlite_engine()
 
 
-def test_envelope_parser_strips_three_button_placements_and_keeps_buttons():
-    cases = (
-        'body\n<envelope subject="x"/>',
-        'body\n<envelope subject="x"/>\n---\n[Yes] | [No]',
-        'body\n---\n[Yes] | [No]\n<envelope subject="x"/>',
-    )
-    for source in cases:
-        parsed = process_reply(source)
-        assert parsed.text == "body"
-        expected_buttons = ["Yes", "No"] if "---" in source else []
-        assert [button.text for button in parsed.buttons] == expected_buttons
-        assert parsed.envelope == {"subject": "x", "expects": "reply", "when": "whenever"}
-
-
-def test_envelope_parser_accepts_crlf_and_keeps_code_examples_malformed_and_two_lines_visible():
-    parsed = process_reply('body\r\n<envelope subject="x"/>\r\n')
-    assert parsed.text == "body"
-    assert parsed.envelope == {"subject": "x", "expects": "reply", "when": "whenever"}
-
-    code = process_reply("```\n<envelope subject=\"code\"/>\n```")
-    assert code.envelope is None
-    assert "<envelope" in code.text
-
-    for source in (
-        'body\n<envelope expects="reply"/>',
-        'body\n<envelope subject="broken"',
-        'body\n<envelope subject="one"/>\n<envelope subject="two"/>',
-    ):
-        parsed = process_reply(source)
-        assert parsed.envelope is None
-        assert parsed.text == source
-
-
-def test_envelope_parser_supports_closes_only_and_open_plus_close():
-    only_close = process_reply('body\n<envelope closes="Old question"/>')
-    assert only_close.text == "body"
-    assert only_close.envelope == {
-        "closes": "Old question",
-        "expects": "reply",
-        "when": "whenever",
-    }
-    both = process_reply(
-        'body\n<envelope subject="New question" closes="Old question" expects="read"/>'
-    )
-    assert both.envelope == {
-        "subject": "New question",
-        "closes": "Old question",
-        "expects": "read",
-        "when": "whenever",
-    }
-
-
-def test_envelope_parser_normalizes_fallbacks_and_cuts_values():
-    subject = "  " + "x " * 100 + "\x00  "
-    parsed = process_reply(
-        f'<envelope subject="{subject}" expects="none" when="soon" closes=" old   title "/>'
-    )
-    assert parsed.envelope["subject"] == ("x " * 100).strip()[:120]
-    assert parsed.envelope["expects"] == "reply"
-    assert parsed.envelope["when"] == "whenever"
-    assert parsed.envelope["closes"] == "old title"
-
-    malformed = process_reply('body\n<envelope expects="reply" when="today"/>')
-    assert malformed.envelope is None
-    assert malformed.text == 'body\n<envelope expects="reply" when="today"/>'
-
-
-def _session_context(tmp_path: Path) -> tuple[MessageContext, str]:
-    from tests.test_ui_session_stream import _make_session
-
-    _scope_id, session_id = _make_session(tmp_path)
+@pytest.fixture()
+def ctx(engine, tmp_path):
+    _, session_id = _make_session(tmp_path)
     return MessageContext(
-        user_id="owner",
-        channel_id="proj_stream",
-        platform="avibe",
-        message_id=None,
+        user_id="owner", channel_id="proj_stream", platform="avibe", message_id=None,
         platform_specific={"agent_session_id": session_id},
-    ), session_id
+    )
 
 
-def test_persisted_envelope_stores_clean_text_content_and_write_time_closure(isolated_state):
-    ctx, session_id = _session_context(isolated_state)
-    first = process_reply('Ask now\n<envelope subject="First question" when="today"/>')
-    persist_agent_message(ctx, "result", first.text, envelope=first.envelope)
-    second = process_reply('Changed ask\n<envelope subject="New question" closes="First question"/>')
-    persist_agent_message(ctx, "result", second.text, envelope=second.envelope)
-    close_only = process_reply('<envelope closes="New question"/>')
-    from storage import session_envelopes as envelope_store
-    with create_sqlite_engine().begin() as conn:
-        envelope_store.record(
-            conn,
-            message_id=None,
-            session_id=session_id,
-            envelope=close_only.envelope,
-            created_at="2026-12-20T10:00:00.000000Z",
-        )
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("position", range(4))
+def test_remove_envelope_before_buttons_even_between_rule_and_labels(position, newline):
+    # Real titles contain button syntax. Neither those tokens nor the declaration
+    # sitting inside the block should change which buttons are offered.
+    for subject in ("[WIP] a | b", "Yes"):
+        lines = ["body", "---", "[Yes] | [No]"]
+        lines.insert(position, f'<envelope subject="{subject}" closes="[Old] x | y"/>')
+        parsed = process_reply(newline.join(lines) + newline)
+        assert parsed.text.strip() == "body"
+        assert [b.text for b in parsed.buttons] == ["Yes", "No"]
+        assert parsed.envelope == {
+            "subject": subject, "closes": "[Old] x | y", "expects": "reply", "when": "whenever",
+        }
 
-    engine = create_sqlite_engine()
+
+@pytest.mark.parametrize("source", [
+    '```\n<envelope subject="code"/>\n```',
+    '`example\n<envelope subject="inline"/>\nend`',
+    'body\n<envelope expects="reply"/>',
+    'body\n<envelope closes="   " subject=""/>',
+    'body\n<envelope subject="broken"',
+    'body\n<envelope subject="a"b"/>',
+    'body\n<envelope subject="x" subject="y"/>',
+    'body\n<envelope subject="one"/>\n<envelope closes="two"/>',
+])
+def test_examples_malformed_or_multiple_declarations_remain_verbatim(source):
+    parsed = process_reply(source)
+    assert parsed.envelope is None
+    assert parsed.text == source
+
+
+def test_normalize_controls_and_whitespace_then_cap_both_titles_and_default_unknown_values():
+    title = "  x\t y\x00  " + "a" * 150
+    parsed = process_reply(f'body\n<envelope subject="{title}" closes="{title}" expects="none" when="soon"/>')
+    assert parsed.text == "body"
+    assert parsed.envelope == {
+        "subject": "x y " + "a" * 116, "closes": "x y " + "a" * 116, "expects": "reply", "when": "whenever",
+    }
+
+
+def _mirror(ctx, line):
+    parsed = process_reply("body\n" + line)
+    return persist_agent_message(ctx, "result", parsed.text, envelope=parsed.envelope)["id"]
+
+
+def test_only_matching_open_subjects_close_and_author_links_survive_later_closes(ctx, engine):
+    first = _mirror(ctx, '<envelope subject="First question" when="today"/>')
+    second = _mirror(ctx, '<envelope subject="New" closes="FIRST   question" expects="read"/>')
+    third = _mirror(ctx, '<envelope subject="new" closes="NEW"/>')
+    other = _mirror(ctx, '<envelope subject="Other" closes="Missing"/>')
+    fourth = _mirror(ctx, '<envelope subject="other"/>')
+    _mirror(ctx, '<envelope closes="First question"/>')
+    last = _mirror(ctx, '<envelope closes="New"/>')
     with engine.connect() as conn:
-        rows = conn.execute(
-            select(messages).where(messages.c.session_id == session_id, messages.c.author == "agent")
-        ).mappings().all()
-        envelopes = conn.execute(
-            select(session_envelopes)
-            .where(session_envelopes.c.session_id == session_id)
-            .order_by(session_envelopes.c.created_at, session_envelopes.c.message_id)
-        ).mappings().all()
-
-    assert [row["content_text"] for row in rows] == ["Ask now", "Changed ask"]
-    assert json.loads(rows[0]["content_json"])["envelope"]["subject"] == "First question"
-    assert json.loads(rows[1]["content_json"])["envelope"]["closes"] == "First question"
-    assert len(envelopes) == 2
-    assert envelopes[0]["closed_by"] == "author"
-    assert envelopes[0]["closed_by_message_id"] == rows[1]["id"]
-    assert envelopes[1]["closed_by"] == "author"
-    assert envelopes[1]["closed_by_message_id"] is None
-    assert all(row["closed_at"] is not None for row in envelopes)
-
-
-def test_closes_unknown_or_closed_subject_is_ignored_and_same_subject_supersedes(isolated_state):
-    ctx, session_id = _session_context(isolated_state)
-    from storage import session_envelopes as envelope_store
-    first = process_reply('<envelope subject="Same"/>')
-    persist_agent_message(ctx, "result", "one", envelope=first.envelope)
-    second = process_reply('<envelope subject="Same" closes="Missing"/>')
-    persist_agent_message(ctx, "result", "two", envelope=second.envelope)
-    third = process_reply('<envelope closes="Same"/>')
-    with create_sqlite_engine().begin() as conn:
-        envelope_store.record(
-            conn, message_id=None, session_id=session_id, envelope=third.envelope,
-            created_at="2026-12-20T10:00:01.000000Z",
-        )
-    with create_sqlite_engine().connect() as conn:
-        rows = conn.execute(select(session_envelopes).where(session_envelopes.c.session_id == session_id).order_by(session_envelopes.c.created_at)).mappings().all()
-    assert len(rows) == 2
-    assert rows[0]["closed_by"] == "author"
-    assert rows[0]["closed_by_message_id"] == rows[1]["message_id"]
-    assert rows[1]["closed_at"] is not None
-
-
-def test_envelope_only_closure_creates_no_message_row(isolated_state):
-    ctx, session_id = _session_context(isolated_state)
-    first = process_reply('<envelope subject="Old"/>')
-    persist_agent_message(ctx, "result", "open", envelope=first.envelope)
-    close_only = process_reply('<envelope closes="Old"/>')
-    from storage import session_envelopes as envelope_store
-    with create_sqlite_engine().begin() as conn:
-        envelope_store.record(
-            conn, message_id=None, session_id=session_id, envelope=close_only.envelope,
-            created_at="2026-12-20T10:00:02.000000Z",
-        )
-    with create_sqlite_engine().connect() as conn:
-        messages_rows = conn.execute(select(messages).where(messages.c.session_id == session_id)).all()
-        envelope_row = conn.execute(select(session_envelopes).where(session_envelopes.c.subject_key == "old")).mappings().one()
-    assert len(messages_rows) == 1
-    assert envelope_row["closed_by"] == "author"
-    assert envelope_row["closed_by_message_id"] is None
+        rows = {row.message_id: row for row in conn.execute(select(session_envelopes))}
+        close = conn.execute(select(messages.c.content_json).where(messages.c.id == last)).scalar_one()
+    assert json.loads(close)["envelope"] == {"closes": "New", "expects": "reply", "when": "whenever"}
+    assert set(rows) == {first, second, third, other, fourth}
+    assert rows[second].expects == "read" and rows[first].when_ == "today"
+    for key, closer in ((first, second), (second, third), (third, last), (other, fourth)):
+        assert rows[key].closed_at and rows[key].closed_by == "author"
+        assert rows[key].closed_by_message_id == closer
+    assert rows[fourth].closed_at is None
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_envelope_only_closure_is_silent_on_web(isolated_state):
-    from tests.test_reply_enhancer_platform import _StubController
+@pytest.mark.parametrize("platform", ["avibe", "telegram"])
+async def test_silent_close_lands_off_loop_without_post_push_or_blank_message(ctx, engine, platform, monkeypatch):
+    # Calling record() directly cannot detect a content-free early return or a
+    # lock wait on the controller loop. Observe the real mirror transaction.
+    ctx.platform = platform
+    _mirror(ctx, '<envelope subject="Old"/>')
+    controller = _StubController(platform)
+    dispatcher = ConsolidatedMessageDispatcher(controller)
+    writers = []
+    record = store.record
 
-    ctx, session_id = _session_context(isolated_state)
-    first = process_reply('<envelope subject="Old"/>')
-    persist_agent_message(ctx, "result", "open", envelope=first.envelope)
+    def observe(*args, **kwargs):
+        writers.append(threading.get_ident())
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(store, "record", observe)
+    with patch("core.web_push_notifications.maybe_notify_inbox_message") as notify:
+        await dispatcher.emit_agent_message(ctx, "result", '<envelope closes="Old"/>')
+        notify.assert_not_called()
+    assert writers and threading.get_ident() not in writers
+    assert not controller.im_client.sent_messages and not controller.im_client.sent_button_messages
+    with engine.connect() as conn:
+        assert conn.execute(select(messages.c.content_text)).scalars().all() == ["body"]
+        row = conn.execute(select(session_envelopes)).one()
+    assert row.closed_by == "author" and row.closed_by_message_id is None
+
+
+@pytest.mark.asyncio
+async def test_codex_result_keeps_title_out_of_inbox_and_push(ctx, engine):
     controller = _StubController("avibe")
-    dispatcher = ConsolidatedMessageDispatcher(controller)
-
-    await dispatcher.emit_agent_message(ctx, "result", '<envelope closes="Old"/>')
-
-    engine = create_sqlite_engine()
+    controller.emit_agent_message = ConsolidatedMessageDispatcher(controller).emit_agent_message
+    controller.config.show_duration = False
+    agent = CodexAgent(controller, None, registered_runtime=False)
+    with patch("core.web_push_notifications.maybe_notify_inbox_message"):
+        await agent.emit_result_message(ctx, 'Ready?\n<envelope subject="Ship"/>\n---\n[Yes] | [No]')
     with engine.connect() as conn:
-        messages_rows = conn.execute(select(messages).where(messages.c.session_id == session_id)).mappings().all()
-        envelope_row = conn.execute(select(session_envelopes).where(session_envelopes.c.subject_key == "old")).mappings().one()
-    assert [row["content_text"] for row in messages_rows] == ["open"]
-    assert controller.im_client.sent_messages == []
-    assert controller.im_client.sent_button_messages == []
-    assert envelope_row["closed_by"] == "author"
-    assert envelope_row["closed_by_message_id"] is None
+        row = conn.execute(select(messages)).one()
+        inbox = messages_service.get_inbox_session(conn, row.session_id)
+        message = messages_service.get_message(conn, row.id)
+    assert row.content_text == inbox["preview_text"] == "Ready?"
+    content = json.loads(row.content_json)
+    assert content["quick_replies"] == ["Yes", "No"] and content["envelope"]["subject"] == "Ship"
+    with patch("core.web_push_notifications.threading.Thread") as sender:
+        maybe_notify_inbox_message(message, inbox)
+        assert sender.call_args.kwargs["args"][0]["body"] == "Ready?"
 
 
 @pytest.mark.asyncio
-async def test_im_chunking_removes_envelope_before_each_chunk():
-    from tests.test_reply_enhancer_platform import _StubController
-
+async def test_im_chunks_are_clean_and_share_one_stored_envelope(ctx, engine):
+    ctx.platform = "telegram"
     controller = _StubController("telegram")
     dispatcher = ConsolidatedMessageDispatcher(controller)
-    context = MessageContext(user_id="owner", channel_id="C1", platform="telegram")
     body = "chunk body " * 900
-
-    await dispatcher.emit_agent_message(
-        context,
-        "result",
-        body + '\n<envelope subject="Chunk ask" when="today"/>',
-    )
-
+    await dispatcher.emit_agent_message(ctx, "result", body + '\n<envelope subject="Chunk ask" when="today"/>')
     assert len(controller.im_client.sent_messages) > 1
-    assert all("<envelope" not in text for _channel, text, _mode in controller.im_client.sent_messages)
-    assert "chunk body" in controller.im_client.sent_messages[0][1]
+    assert all("<envelope" not in text for _, text, _ in controller.im_client.sent_messages)
+    with engine.connect() as conn:
+        row = conn.execute(select(messages)).one()
+        assert conn.execute(select(session_envelopes.c.message_id)).scalar_one() == row.id
+    assert row.content_text == body.rstrip()
+    assert json.loads(row.content_json)["envelope"]["subject"] == "Chunk ask"
 
 
 @pytest.mark.asyncio
-async def test_envelope_with_buttons_is_not_content_free():
-    from tests.test_reply_enhancer_platform import _StubController
-
+async def test_envelope_with_buttons_is_not_content_free(ctx):
+    ctx.platform = "telegram"
     controller = _StubController("telegram")
-    dispatcher = ConsolidatedMessageDispatcher(controller)
-    context = MessageContext(user_id="owner", channel_id="C1", platform="telegram")
-
-    await dispatcher.emit_agent_message(
-        context,
-        "result",
-        '<envelope subject="Choose"/>\n---\n[Yes] | [No]',
+    await ConsolidatedMessageDispatcher(controller).emit_agent_message(
+        ctx, "result", '<envelope subject="Choose"/>\n---\n[Yes] | [No]',
     )
+    [(_, body, _, keyboard)] = controller.im_client.sent_button_messages
+    assert "<envelope" not in body
+    assert [button.text for row in keyboard.buttons for button in row] == ["Yes", "No"]
 
-    assert len(controller.im_client.sent_button_messages) == 1
-    assert controller.im_client.sent_button_messages[0][1].strip() == "---\n[Yes] | [No]"
 
-
-def test_message_without_envelope_keeps_content_shape(isolated_state):
-    ctx, _session_id = _session_context(isolated_state)
+def test_message_without_envelope_keeps_content_shape(ctx, engine):
     persist_agent_message(ctx, "result", "plain")
-    engine = create_sqlite_engine()
     with engine.connect() as conn:
-        row = conn.execute(select(messages).where(messages.c.author == "agent")).mappings().one()
-    assert row["content_text"] == "plain"
-    assert json.loads(row["content_json"]) == {"kind": "result", "text": "plain"}
+        row = conn.execute(select(messages)).one()
+    assert row.content_text == "plain"
+    assert json.loads(row.content_json) == {"kind": "result", "text": "plain"}
 
 
-def test_migration_up_and_down_preserves_the_additive_boundary(isolated_state):
-    path = isolated_state / "state" / "vibe.sqlite"
+def test_hard_deleted_session_drops_index_rows_without_waiting_for_maintenance(ctx, engine):
+    sid = ctx.platform_specific["agent_session_id"]
+    with engine.begin() as conn:
+        store.record(conn, message_id="gone", session_id=sid, envelope={"subject": "x"}, created_at="2026-01-01")
+        sessions_service._delete_agent_session_rows(
+            conn, select(agent_sessions.c.id).where(agent_sessions.c.id == sid),
+            reclaim_mode=sessions_service.RECLAIM_PAUSE, reclaim_reason=None,
+        )
+        assert conn.execute(select(agent_sessions.c.id)).first() is None
+        assert conn.execute(select(session_envelopes)).first() is None
+
+
+def test_maintenance_advances_past_a_live_page_and_expires_only_old_closes(ctx, engine, monkeypatch):
+    monkeypatch.setattr(store, "DELETE_BATCH_ROWS", 1)
+    live = _mirror(ctx, '<envelope subject="live"/>')
+    sid = ctx.platform_specific["agent_session_id"]
+    with engine.begin() as conn:
+        for name, closed in (("orphan", None), ("old", "2026-01-01"), ("recent", "2026-12-19")):
+            conn.execute(session_envelopes.insert().values(
+                message_id=name, session_id=sid, subject=name, subject_key=name, expects="reply",
+                when_="today", created_at="9999-01-01" if not closed else closed, closed_at=closed,
+            ))
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    cursor = store.maintain(engine, now=now)
+    assert cursor[1] == live
+    with engine.connect() as conn:
+        assert set(conn.execute(select(session_envelopes.c.message_id)).scalars()) == {live, "orphan", "recent"}
+    cursor = store.maintain(engine, now=now, cursor=cursor)
+    assert store.maintain(engine, now=now, cursor=cursor) is None
+    with engine.connect() as conn:
+        assert set(conn.execute(select(session_envelopes.c.message_id)).scalars()) == {live, "recent"}
+
+
+def test_migration_up_and_down_preserves_the_additive_boundary(engine, tmp_path):
+    path = tmp_path / "state" / "vibe.sqlite"
     command.downgrade(migrations.alembic_config(path), "20261220_0127")
-    with create_sqlite_engine(path).connect() as conn:
-        assert conn.exec_driver_sql(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_envelopes'"
-        ).scalar() is None
-    command.upgrade(migrations.alembic_config(path), "head")
-    with create_sqlite_engine(path).connect() as conn:
-        assert conn.exec_driver_sql(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_envelopes'"
-        ).scalar() == 1
-        columns = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(session_envelopes)")]
-    assert "closes" not in columns
-    assert "replaces" not in columns
-    assert "closed_by_message_id" in columns
-
-
-def test_envelope_open_indexes_are_used(isolated_state):
-    engine = create_sqlite_engine()
     with engine.connect() as conn:
-        plans = conn.exec_driver_sql(
-            "EXPLAIN QUERY PLAN SELECT message_id FROM session_envelopes "
-            "WHERE session_id = ? AND closed_at IS NULL ORDER BY created_at, message_id",
-            ("missing",),
-        ).fetchall()
-    details = " ".join(row[3] for row in plans)
-    assert "ix_session_envelopes_open_session" in details
+        assert not conn.exec_driver_sql("PRAGMA table_info(session_envelopes)").all()
+    command.upgrade(migrations.alembic_config(path), "head")
+    with engine.connect() as conn:
+        assert {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(session_envelopes)")} == set(session_envelopes.c.keys())
+
+
+@pytest.mark.parametrize("predicate, index", [
+    ("session_id = 's' AND closed_at IS NULL", "ix_session_envelopes_open_session"),
+    ("closed_at IS NULL", "ix_session_envelopes_open"),
+    ("closed_at IS NULL AND (created_at, message_id) > ('2026', 'm')", "ix_session_envelopes_open"),
+])
+def test_open_pages_seek_without_sorting_history(engine, predicate, index):
+    with engine.connect() as conn:
+        plan = conn.exec_driver_sql(
+            f"EXPLAIN QUERY PLAN SELECT message_id FROM session_envelopes WHERE {predicate} "
+            "ORDER BY created_at, message_id LIMIT 500"
+        ).all()
+    details = " ".join(row[3] for row in plan)
+    assert "SEARCH" in details and index + " " in details and "TEMP B-TREE" not in details

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, exists, select, update
+from sqlalchemy import bindparam, delete, exists, select, tuple_, update
 from sqlalchemy.engine import Connection, Engine
 
 from config.json_time import utc_now as _utc_now
@@ -43,15 +43,18 @@ def record(
     ).first() is not None:
         return
 
-    subject = str(envelope.get("subject") or "")
-    subject_key_value = subject_key(subject) if subject else ""
-    closes_key = subject_key(str(envelope.get("closes") or ""))
+    # Without a committed message a silent output cannot supersede a subject:
+    # only its explicit close is actionable.
+    subject = envelope.get("subject", "") if message_id else ""
+    subject_key_value = subject_key(subject)
+    closes_key = subject_key(envelope.get("closes", ""))
     close_keys = {key for key in (subject_key_value, closes_key) if key}
     if close_keys:
         conn.execute(
             update(session_envelopes)
             .where(session_envelopes.c.session_id == session_id)
             .where(session_envelopes.c.closed_at.is_(None))
+            .where(session_envelopes.c.created_at <= created_at)
             .where(session_envelopes.c.subject_key.in_(close_keys))
             .values(
                 closed_at=created_at,
@@ -84,23 +87,33 @@ def delete_for_session(conn: Connection, session_id: str) -> int:
     ).rowcount or 0)
 
 
-def maintain(engine: Engine, *, now: datetime | None = None, max_batches: int = 4) -> int:
-    """Bounded maintenance for closed history and open rows orphaned by messages."""
+def maintain(
+    engine: Engine, *, cursor: tuple[str, str] | None = None, now: datetime | None = None,
+) -> tuple[str, str] | None:
+    """Inspect at most one page each of closed and open rows per worker tick.
+
+    The controller keeps the last inspected open key, even when no rows were
+    deleted. Restarting or reaching the end simply restarts the sweep.
+    """
     cutoff = _iso((now or _utc_now()) - timedelta(days=CLOSED_RETENTION_DAYS))
-    removed = 0
-    for _ in range(max_batches):
+    c = session_envelopes.c
+    missing = ~exists(select(messages.c.id).where(messages.c.id == c.message_id))
+    open_page = select(c.created_at, c.message_id, missing.label("orphan")).where(c.closed_at.is_(None))
+    if cursor:
+        open_page = open_page.where(tuple_(c.created_at, c.message_id) > cursor)
+    with engine.connect() as conn:
+        page = conn.execute(open_page.order_by(c.created_at, c.message_id).limit(DELETE_BATCH_ROWS)).all()
+        expired = conn.execute(
+            select(c.message_id).where(c.closed_at < cutoff).order_by(c.closed_at).limit(DELETE_BATCH_ROWS)
+        ).scalars().all()
+    # Only primary-key candidates can be visited under the writer lock. Recheck
+    # eligibility there so a concurrent close or restore cannot lose a live row.
+    by_id = delete(session_envelopes).where(c.message_id == bindparam("candidate"))
+    orphans = [{"candidate": row.message_id} for row in page if row.orphan]
+    if expired or orphans:
         with engine.begin() as conn:
-            ids = select(session_envelopes.c.message_id).where(
-                (session_envelopes.c.closed_at.is_not(None) & (session_envelopes.c.closed_at < cutoff))
-                | (
-                    session_envelopes.c.closed_at.is_(None)
-                    & ~exists(select(messages.c.id).where(messages.c.id == session_envelopes.c.message_id))
-                )
-            ).limit(DELETE_BATCH_ROWS)
-            count = conn.execute(
-                delete(session_envelopes).where(session_envelopes.c.message_id.in_(ids))
-            ).rowcount or 0
-        removed += int(count)
-        if count < DELETE_BATCH_ROWS:
-            break
-    return removed
+            if expired:
+                conn.execute(by_id.where(c.closed_at < cutoff), [{"candidate": key} for key in expired])
+            if orphans:
+                conn.execute(by_id.where(c.closed_at.is_(None), missing), orphans)
+    return (page[-1].created_at, page[-1].message_id) if len(page) == DELETE_BATCH_ROWS else None
