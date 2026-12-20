@@ -20,6 +20,7 @@ import contextlib
 import json
 import ntpath
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -822,6 +823,29 @@ def _observe_install(stopped, home, *, failure=False):
         time.sleep(min(0.1, left))
 
 
+def _start_published_3211(service: _Service) -> None:
+    # 3.2.11 rolls back both processes if deleting the bind result fails (#5338).
+    # Retry only that wheel's double unlink failure; never relax candidate starts.
+    result = service.vibe('start', '--no-open-browser', check=False)
+    if result.returncode == 0:
+        return
+    stderr = result.stderr.rstrip()
+    error = stderr.rpartition('\n')[2]
+    traces = stderr.split('Traceback (most recent call last):\n')
+    if (
+        result.returncode == 1 and len(traces) == 3
+        and re.search(r'\\shutil\.py", line \d+, in _rmtree_unsafe\n', traces[1])
+        and re.search(r'\\runtime\.py", line \d+, in start_ui\n', traces[2])
+        and re.search(r'\\tempfile\.py", line \d+, in cleanup\n', traces[2])
+        and re.fullmatch(r"PermissionError: \[WinError 32\] .+: '.+\\\\avibe-ui-bind-[a-z0-9_]+\\\\result'", error)
+        and traces[1].endswith(f'\n{error}\n\nDuring handling of the above exception, another exception occurred:\n\n')
+    ):
+        print('Retrying published 3.2.11 start after UI bind result sharing violation', flush=True)
+        service.vibe('start', '--no-open-browser')
+        return
+    raise AssertionError((result.args, result.returncode, result.stdout[-4000:], result.stderr[-4000:]))
+
+
 @pytest.mark.e2e_service
 def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path, capsys) -> None:
     import sqlite3
@@ -857,7 +881,7 @@ def test_published_3211_home_starts_restarts_and_answers_after_upgrade(tmp_path,
         assert installed_version() == Version('3.2.11')
         protection = win_observation.defender_status()
         service.seed_config()
-        service.vibe('start', '--no-open-browser')
+        _start_published_3211(service)
         service.wait_ready()
         # Bypass capture only for the redacted diagnostics. The exit gate
         # tests liveness; the handle observations around pip stay best-effort.

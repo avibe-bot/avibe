@@ -98,6 +98,18 @@ def test_proven_operations_preserve_real_sqlite_named_column_writes(body):
         'op.drop_table("items")',
         'op.drop_index("ix_unknown", table_name="agent_runs", if_exists=True)',
         'op.drop_index("ix_messages_session_created", table_name="messages", if_exists=True)',
+        'op.drop_index("ix_messages_scope_created", table_name="messages", if_exists=True)',
+        'op.drop_index("ix_messages_platform_session_created_id", table_name="messages", if_exists=True)',
+        'op.drop_index("ix_messages_unread_scope", table_name="messages", if_exists=True)',
+        'op.drop_index("ix_messages_scope_unread", table_name="agent_runs", if_exists=True)',
+        'op.drop_index("ix_agent_runs_session_status", table_name="messages", if_exists=True)',
+        'op.drop_index("ix_messages_scope_unread", table_name="messages")',
+        'op.drop_index("ix_messages_scope_unread", table_name="messages", if_exists=False)',
+        'op.drop_index("ix_messages_scope_unread", table_name="messages", if_exists=1)',
+        'op.drop_index("ix_messages_scope_unread", table_name="messages", if_exists=True, schema="main")',
+        'op.drop_index("ix_messages_scope_unread", "messages", if_exists=True, postgresql_concurrently=True)',
+        'op.drop_index("ix_messages_scope_" + "unread", "messages", if_exists=True)',
+        'op.drop_index("ix_messages_scope_unread", table_name=owner, if_exists=True)',
         'op.drop_index("uq_agent_runs_delivery", table_name="agent_runs", if_exists=True)',
         'op.drop_index("ix_agent_runs_session_created", table_name="agent_runs", if_exists=True)',
         'op.drop_index("ix_run_definitions_type_enabled", table_name="run_definitions", if_exists=True)',
@@ -137,9 +149,14 @@ def test_unknown_or_write_restricting_operations_are_breaking(body):
     assert decision.reason
 
 
-def test_redundant_background_index_drops_are_mechanically_additive():
+@pytest.mark.parametrize("filename", [
+    "20261220_0126_drop_redundant_background_indexes.py",
+    "20261220_0127_drop_dead_messages_scope_unread_index.py",
+])
+def test_frozen_index_drops_are_mechanically_additive(filename):
     versions = Path(__file__).resolve().parents[1] / "storage/alembic/versions"
-    decision = classify_migration(versions / "20261220_0126_drop_redundant_background_indexes.py")
+    decision = classify_migration(versions / filename)
+    assert decision.declared == "additive"
     assert decision.permitted == "additive", decision.reason
 
 

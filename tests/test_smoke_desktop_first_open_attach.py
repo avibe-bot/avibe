@@ -660,14 +660,14 @@ def test_control_phase_and_ambient_classification_accepts_run_50582995104_ambien
     assert "| Unexplained (strict fail) | 60 | 0 | 0 |" in many_md
 
 
-def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(monkeypatch):
-    fetched: list[str] = []
+def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(monkeypatch, capsys):
+    fetched: list[tuple[str, float]] = []
     valid_root = (200, "text/html; charset=utf-8", b'<!doctype html><html><head><title>Avibe</title></head><body><div id="root"></div></body></html>')
     valid_ready = (200, "application/json", b'{"schema_version":1,"product":"avibe","ready":true}')
     valid_health = (200, "application/json", b'{"status":"ok"}')
 
-    def fake_get(path: str):
-        fetched.append(path)
+    def fake_get(path: str, *, timeout: float = 5.0):
+        fetched.append((path, timeout))
         if path == "/":
             return valid_root
         if path == "/ready":
@@ -678,39 +678,101 @@ def test_run_control_probes_fetches_root_and_essential_apis_and_fails_closed(mon
 
     monkeypatch.setattr(attach, "local_http_get", fake_get)
     monkeypatch.setattr(intel_smoke, "local_json", lambda p: VALID_READY if p == "/ready" else VALID_HEALTH)
-    statuses = attach.run_control_probes(duration_seconds=0.0)
-    assert statuses["/"] == 200
-    assert statuses["/ready"] == 200
-    assert statuses["/health"] == 200
-    assert fetched[0] == "/"
+    statuses = attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
+    assert statuses["/"]["status"] == 200
+    assert statuses["/"]["retried"] is False
+    assert isinstance(statuses["/"]["ms"], int)
+    assert statuses["/ready"]["status"] == 200
+    assert statuses["/health"]["status"] == 200
+    assert fetched[0] == ("/", 30.0)
+    assert all(timeout == 30.0 for _, timeout in fetched)
     assert set(attach.CONTROL_HTTP_PATHS) == set(statuses)
+    out = capsys.readouterr().out
+    assert "CONTROL_PROBE path=/api/bots status=200" in out
+
+    # Single transport failure (0) on /api/bots retried ONCE after delay and succeeding passes with retried=True.
+    bots_attempts = [0]
+
+    def flaky_bots(path: str, *, timeout: float = 5.0):
+        if path == "/api/bots":
+            bots_attempts[0] += 1
+            if bots_attempts[0] == 1:
+                return 0, "", b""
+        return fake_get(path, timeout=timeout)
+
+    monkeypatch.setattr(attach, "local_http_get", flaky_bots)
+    retried_statuses = attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
+    assert bots_attempts[0] == 2
+    assert retried_statuses["/api/bots"]["status"] == 200
+    assert retried_statuses["/api/bots"]["retried"] is True
 
     # Arbitrary non-Avibe HTML on `/` must fail closed.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (200, "text/html", b"<html>hello</html>") if p == "/" else fake_get(p))
+    monkeypatch.setattr(
+        attach,
+        "local_http_get",
+        lambda p, *, timeout=5.0: (200, "text/html", b"<html>hello</html>") if p == "/" else fake_get(p, timeout=timeout),
+    )
     with pytest.raises(attach.AttachAssertionError) as root_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert root_exc.value.reason == "control_root_invalid"
 
-    # Good `/` with failed `/ready` must fail closed and record probe statuses.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (503, "application/json", b'{"ready":false}') if p == "/ready" else fake_get(p))
+    # Good `/` with failed `/ready` (503) must fail closed immediately without retry.
+    monkeypatch.setattr(
+        attach,
+        "local_http_get",
+        lambda p, *, timeout=5.0: (503, "application/json", b'{"ready":false}') if p == "/ready" else fake_get(p, timeout=timeout),
+    )
     with pytest.raises(attach.AttachAssertionError) as ready_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert ready_exc.value.reason == "control_ready_invalid"
-    assert ready_exc.value.details["probe_statuses"]["/"] == 200
-    assert ready_exc.value.details["probe_statuses"]["/ready"] == 503
+    assert ready_exc.value.details["probe_statuses"]["/"]["status"] == 200
+    assert ready_exc.value.details["probe_statuses"]["/ready"]["status"] == 503
+    assert ready_exc.value.details["probe_statuses"]["/ready"]["retried"] is False
 
-    # Good `/` with failed `/health` must fail closed.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (500, "application/json", b"{}") if p == "/health" else fake_get(p))
+    # Good `/` with failed `/health` (500) must fail closed without retry.
+    monkeypatch.setattr(
+        attach,
+        "local_http_get",
+        lambda p, *, timeout=5.0: (500, "application/json", b"{}") if p == "/health" else fake_get(p, timeout=timeout),
+    )
     with pytest.raises(attach.AttachAssertionError) as health_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert health_exc.value.reason == "control_health_invalid"
+    assert health_exc.value.details["probe_statuses"]["/health"]["retried"] is False
 
-    # Good `/`, `/ready`, `/health` with transport failure (0) on `/api/bots` must fail closed and record 0.
-    monkeypatch.setattr(attach, "local_http_get", lambda p: (0, "", b"") if p == "/api/bots" else fake_get(p))
+    # 5xx on `/api/bots` fails closed immediately without retry.
+    api_5xx_calls = [0]
+
+    def api_5xx(path: str, *, timeout: float = 5.0):
+        if path == "/api/bots":
+            api_5xx_calls[0] += 1
+            return 502, "application/json", b"{}"
+        return fake_get(path, timeout=timeout)
+
+    monkeypatch.setattr(attach, "local_http_get", api_5xx)
+    with pytest.raises(attach.AttachAssertionError) as api_5xx_exc:
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
+    assert api_5xx_exc.value.reason == "control_api_probe_failed"
+    assert api_5xx_calls[0] == 1
+    assert api_5xx_exc.value.details["probe_statuses"]["/api/bots"]["status"] == 502
+    assert api_5xx_exc.value.details["probe_statuses"]["/api/bots"]["retried"] is False
+
+    # Two consecutive transport failures (0) on `/api/bots` must fail closed and record status=0, retried=True.
+    api_0_calls = [0]
+
+    def api_0(path: str, *, timeout: float = 5.0):
+        if path == "/api/bots":
+            api_0_calls[0] += 1
+            return 0, "", b""
+        return fake_get(path, timeout=timeout)
+
+    monkeypatch.setattr(attach, "local_http_get", api_0)
     with pytest.raises(attach.AttachAssertionError) as api_exc:
-        attach.run_control_probes(duration_seconds=0.0)
+        attach.run_control_probes(duration_seconds=0.0, retry_delay_seconds=0.0)
     assert api_exc.value.reason == "control_api_probe_failed"
-    assert api_exc.value.details["probe_statuses"]["/api/bots"] == 0
+    assert api_0_calls[0] == 2
+    assert api_exc.value.details["probe_statuses"]["/api/bots"]["status"] == 0
+    assert api_exc.value.details["probe_statuses"]["/api/bots"]["retried"] is True
 
 
 def test_sqlite_wal_logical_state_and_protected_update_state_invariants(tmp_path: Path):
@@ -1183,6 +1245,8 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
     monkeypatch.setenv("GITHUB_REPOSITORY", attach.REPO)
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
     monkeypatch.setenv("RELEASE_TAG", "gh-v3.2.15rc4")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_must_be_popped_from_os_environ")
+    monkeypatch.setenv("GH_TOKEN", "ghp_must_be_popped_from_os_environ")
     orig_stat = Path.stat
 
     def fake_stat(self: Path, *args, **kwargs):
@@ -1190,17 +1254,25 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
             return type("St", (), {"st_uid": 501})()
         return orig_stat(self, *args, **kwargs)
 
+    seen_cmd_envs: list[tuple[bool, bool]] = []
+
+    def fake_command(*_argv, **_kw):
+        seen_cmd_envs.append(("GITHUB_TOKEN" in attach.os.environ, "GH_TOKEN" in attach.os.environ))
+        return b"ok"
+
     monkeypatch.setattr(attach.os, "getuid", lambda: 501)
     monkeypatch.setattr(attach, "real_user_launch_agents_dir", lambda: tmp_path / "real-la")
     monkeypatch.setattr(Path, "stat", fake_stat)
-    monkeypatch.setattr(intel_smoke, "command", lambda *argv, timeout=30: b"ok")
+    monkeypatch.setattr(intel_smoke, "command", fake_command)
     monkeypatch.setattr(intel_smoke, "occupied", lambda: False)
-    monkeypatch.setattr(attach, "github_tag_commit", lambda _tag, _root: "1" * 40)
-    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root: release_doc)
+    monkeypatch.setattr(attach, "github_tag_commit", lambda _tag, _root, **_kw: "1" * 40)
+    monkeypatch.setattr(attach, "github_api_json", lambda _path, _root, **_kw: release_doc)
 
     downloaded: list[str] = []
 
     def fake_download(_url: str, dest: Path, _limit: int) -> None:
+        assert "GITHUB_TOKEN" not in attach.os.environ
+        assert "GH_TOKEN" not in attach.os.environ
         downloaded.append(dest.name)
         if dest.name.endswith(".SHA256SUMS.sig"):
             raise intel_smoke.MissingAsset(dest.name)
@@ -1210,6 +1282,10 @@ def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch,
     evidence = attach.Evidence()
     with pytest.raises(intel_smoke.MissingAsset):
         attach.run(evidence, tmp_path)
+
+    assert "GITHUB_TOKEN" not in attach.os.environ
+    assert "GH_TOKEN" not in attach.os.environ
+    assert all(entry == (False, False) for entry in seen_cmd_envs)
 
     assert evidence.data["verdicts"]["wheel_verify"] == "pass"
     assert evidence.data["verdicts"]["signed_checksums"] == "missing_asset"
@@ -1362,3 +1438,95 @@ def test_main_prints_and_summarizes_non_null_failure_reason(monkeypatch, tmp_pat
     payload = json.loads((tmp_path / attach.RESULT_FILENAME).read_text(encoding="utf-8"))
     assert payload["verdicts"]["wheel_verify"] == "fail"
     assert payload["failure_reason"] == "github_api_rate_limited"
+
+
+def test_real_launch_agents_allows_only_exact_runner_ambient_hca_plist():
+    hca_before = attach.FileEntry(kind="file", mode=0o644, sha256="1" * 64)
+    hca_after = attach.FileEntry(kind="file", mode=0o644, sha256="2" * 64)
+    before = replace(_base_snapshot(), real_launch_agents={"hca.plist": hca_before})
+    after_hca = replace(before, real_launch_agents={"hca.plist": hca_after})
+
+    # Exact hca.plist modified in real user's LaunchAgents passes and is recorded as runner_ambient.
+    summary = attach.assert_attach_invariants(
+        before,
+        after_hca,
+        VALID_READY,
+        VALID_HEALTH,
+        VALID_BOOTSTRAP_LOG,
+        service_alive=True,
+        ui_alive=True,
+    )
+    assert summary["modified_launch_agents"] == []
+    assert summary["runner_ambient"] == ["modified:hca.plist"]
+
+    # Any Avibe plist or other plist (e.g. com.example.helper.plist) added or modified still fails.
+    for other_name in ("bot.avibe.autostart.plist", "com.example.helper.plist", "sub/hca.plist", "hca.plist.bak"):
+        after_other = replace(
+            before,
+            real_launch_agents={
+                "hca.plist": hca_after,
+                other_name: attach.FileEntry(kind="file", mode=0o644, sha256="3" * 64),
+            },
+        )
+        with pytest.raises(attach.AttachAssertionError) as other_exc:
+            attach.assert_attach_invariants(
+                before,
+                after_other,
+                VALID_READY,
+                VALID_HEALTH,
+                VALID_BOOTSTRAP_LOG,
+                service_alive=True,
+                ui_alive=True,
+            )
+        assert other_exc.value.reason == "launch_agents_changed"
+        assert other_name in other_exc.value.details["added_launch_agents"]
+
+    # Modifying com.example.helper.plist in real LaunchAgents still fails.
+    before_helper = replace(
+        _base_snapshot(),
+        real_launch_agents={"com.example.helper.plist": hca_before},
+    )
+    after_helper = replace(
+        before_helper,
+        real_launch_agents={"com.example.helper.plist": hca_after},
+    )
+    with pytest.raises(attach.AttachAssertionError) as mod_exc:
+        attach.assert_attach_invariants(
+            before_helper,
+            after_helper,
+            VALID_READY,
+            VALID_HEALTH,
+            VALID_BOOTSTRAP_LOG,
+            service_alive=True,
+            ui_alive=True,
+        )
+    assert mod_exc.value.reason == "launch_agents_changed"
+    assert mod_exc.value.details["modified_launch_agents"] == ["com.example.helper.plist"]
+
+    # Isolated $HOME/Library/LaunchAgents stays 100% strict even for a file named hca.plist.
+    after_iso = replace(before, launch_agents={"hca.plist": hca_after})
+    with pytest.raises(attach.AttachAssertionError) as iso_exc:
+        attach.assert_attach_invariants(
+            before,
+            after_iso,
+            VALID_READY,
+            VALID_HEALTH,
+            VALID_BOOTSTRAP_LOG,
+            service_alive=True,
+            ui_alive=True,
+        )
+    assert iso_exc.value.reason == "launch_agents_changed"
+
+    # launchctl labels remain strict even when hca.plist changed.
+    after_label = replace(after_hca, launchctl_labels=(*before.launchctl_labels, "com.example.helper"))
+    with pytest.raises(attach.AttachAssertionError) as lbl_exc:
+        attach.assert_attach_invariants(
+            before,
+            after_label,
+            VALID_READY,
+            VALID_HEALTH,
+            VALID_BOOTSTRAP_LOG,
+            service_alive=True,
+            ui_alive=True,
+        )
+    assert lbl_exc.value.reason == "launchctl_labels_changed"

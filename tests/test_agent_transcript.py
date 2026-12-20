@@ -962,6 +962,76 @@ async def test_payloads_that_would_not_read_back_unchanged_are_refused(engine, v
     assert list(await store.load("ses_main")) == [entry]
 
 
+async def test_assistant_step_commits_indexed_and_read_in_one_message_write(engine) -> None:
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, "ses_main", home)
+        consumed = _row(conn, "ses_main", home, "go")
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input("ses_main", consumed, _user("go"))
+    writes = []
+
+    def trace(conn, cursor, statement, parameters, context, executemany):
+        if re.match(r"(INSERT INTO|UPDATE) messages\b", statement, re.I):
+            writes.append(statement)
+
+    event.listen(engine, "before_cursor_execute", trace)
+    try:
+        step = await store.append_response("ses_main", _assistant("step", call_id="call_1"), final=False)
+    finally:
+        event.remove(engine, "before_cursor_execute", trace)
+
+    assert len(writes) == 1 and writes[0].startswith("INSERT INTO messages")
+    with engine.begin() as conn:
+        row = conn.exec_driver_sql(
+            "SELECT id, type, created_at, read_at FROM messages INDEXED BY uq_messages_session_context_seq "
+            "WHERE session_id = ? AND context_seq = ?", ("ses_main", 2),
+        ).one()
+        assert row.id == step.row_id and row.type == "assistant"
+        assert row.read_at == row.created_at is not None
+        assert conn.exec_driver_sql(
+            "SELECT context_seq FROM messages INDEXED BY ix_messages_author_type_created_context "
+            "WHERE author = 'agent' AND type = 'assistant' AND created_at = ?", (row.created_at,),
+        ).scalar_one() == 2
+        assert not messages_service.has_unread_for_mark_read(conn, "ses_main")
+        assert messages_service.mark_session_read(conn, "ses_main") == 0
+
+
+@pytest.mark.parametrize("final_type", ["result", "error"])
+async def test_promoting_a_silent_assistant_starts_a_fresh_final_read_state(engine, final_type) -> None:
+    from core.message_mirror import persist_agent_message
+    from core.web_push_notifications import _message_still_unread
+    from modules.im import MessageContext
+
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home", platform="avibe")
+        _session(conn, "ses_main", home)
+        consumed = _row(conn, "ses_main", home, "go", platform="avibe")
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input("ses_main", consumed, _user("go"))
+    step = await store.append_response("ses_main", _assistant(""), final=True, replied=True)
+    with engine.begin() as conn:
+        # Opening the Session before delivery cannot acknowledge a future reply.
+        messages_service.mark_session_read(conn, "ses_main")
+        row = messages_service.get_message(conn, step.row_id)
+        assert row["type"] == "assistant" and row["read_at"] is not None
+
+    context = MessageContext(
+        user_id="owner", channel_id="ses_main", platform="avibe", platform_specific={"agent_session_id": "ses_main"},
+    )
+    promoted = persist_agent_message(context, final_type, "final", existing_row_id=step.row_id)
+    assert promoted["type"] == final_type and promoted["read_at"] is None
+    with engine.begin() as conn:
+        # Only results are badge-counted and read-gated for Push; both finals are mark-readable.
+        assert messages_service.unread_counts_by_session(conn) == ({"ses_main": 1} if final_type == "result" else {})
+        assert messages_service.has_unread_for_mark_read(conn, "ses_main")
+        assert _message_still_unread(conn, step.row_id)
+        assert messages_service.mark_session_read(conn, "ses_main") == 1
+        assert _message_still_unread(conn, step.row_id) == (final_type == "error")
+    replay = persist_agent_message(context, final_type, "final", existing_row_id=step.row_id)
+    assert replay["read_at"] is not None
+
+
 async def test_the_display_copy_commits_with_its_row_and_never_reaches_the_context(engine) -> None:
     with engine.begin() as conn:
         home = _scope(conn, "C-home")
@@ -1026,9 +1096,12 @@ async def test_a_final_commits_as_the_loops_reply_decision_says(engine, replied,
         "ses_main", AssistantMessage((), ORIGIN, "stop"), final=True, replied=replied
     )
 
-    with engine.connect() as conn:
-        committed = conn.execute(select(messages.c.type).where(messages.c.id == final.row_id)).scalar_one()
-    assert committed == row_type and given == [bool(replied)]
+    with engine.begin() as conn:
+        committed = messages_service.get_message(conn, final.row_id)
+        assert committed["type"] == row_type and given == [bool(replied)]
+        assert committed["read_at"] == (committed["created_at"] if row_type == "assistant" else None)
+        assert messages_service.has_unread_for_mark_read(conn, "ses_main") == (row_type != "assistant")
+        assert messages_service.mark_session_read(conn, "ses_main") == (0 if row_type == "assistant" else 1)
 
 
 @pytest.mark.parametrize(
