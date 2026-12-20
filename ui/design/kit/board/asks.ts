@@ -134,7 +134,7 @@ const VAULT: VaultRow[] = [
   { id: 'v-sign', bot: 'cso', type: 'sign', name: 'RELEASE_SIGNING_KEY', left: ['12 分钟', '12 min'], session: 'rotate', by: ['密钥轮换', 'Key rotation'] },
   { id: 'v-btc', bot: 'cso', type: 'sign', name: null, passkey: true, left: ['25 分钟', '25 min'], by: ['冷钱包对账', 'Cold wallet check'] },
   { id: 'v-fill', bot: 'cso', type: 'provision', name: 'STORE_SIGNING_KEY_NEW', left: ['6 天', '6 days'], session: 'rotate', by: ['密钥轮换', 'Key rotation'] },
-  { id: 'v-cdn', bot: null, type: 'access', name: 'CLOUDFLARE_API_TOKEN', left: ['21 分钟', '21 min'], by: ['刷新线上 CDN 缓存', 'Purge the CDN cache'] },
+  { id: 'v-cdn', bot: null, type: 'access', name: 'CLOUDFLARE_API_TOKEN', left: ['21 分钟', '21 min'], session: 'cdn', by: ['刷新线上 CDN 缓存', 'Purge the CDN cache'] },
 ];
 
 /** The busy day with requests to the Vault waiting as well: one for the first Bot, three for the second, and

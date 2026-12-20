@@ -8,19 +8,20 @@
 // It counts in 「还有 N 件」 and 「N 件找你」 and is a warm line on the summary. Its Session's card says
 // 「找你」 but is not drawn as stopped: an Agent may go on with other work while its request waits.
 // A request from a Session in no Bot's lane (a Session of no Bot, the command line) has no strip to sit
-// under: the summary ends in one more strip, 「其他会话」, with the same lines, and the open board in one more
-// lane that is a head alone (`board-*`), so those asks can be reached from both.
+// under: the summary ends in one more strip, 「其他会话」, and the open board in one more lane (`board-*`),
+// named instead of faced and without a sentence. Those Sessions have a state like any other, so they have
+// dots and cards; they have usually written no self-description, so a card is its title alone.
 // All proposals: the owner has not seen any of this.
 import type { VaultRequest } from '@/context/ApiContext';
 import { VaultApprovalDialog } from '@/components/ui/vault-approval-dialog';
 
 import { frames, type FrameSpec } from '../../frame';
-import { type Ask, listed, open, withVault } from '../../kit/board/asks';
+import { type Ask, listed, withVault } from '../../kit/board/asks';
 import { BoardPhone, LivePage } from '../../kit/board/board';
 import type { BotKey } from '../../kit/board/cases';
 import type { Lang } from '../../kit/board/copy';
 import { Glance } from '../../kit/board/glance';
-import { lanes } from '../../kit/board/sessions';
+import { lanes, withOthers } from '../../kit/board/sessions';
 import { AsksList, AsksPopover, AsksSheet } from '../../kit/board/stack';
 import { DesktopScreen } from '../../shell/DesktopScreen';
 import { accessRequest } from '../vault/fixtures';
@@ -36,13 +37,11 @@ const kinds = withVault();
 const of = (bot: BotKey, lang: Lang = 'zh') => ({ bot, name: lanes(lang).find((lane) => lane.bot === bot)!.name });
 const list = (all: Ask[], bot: BotKey, phone: boolean, lang: Lang = 'zh') => <AsksList asks={listed(all, bot)} of={of(bot, lang)} lang={lang} phone={phone} />;
 const others = (all: Ask[], phone: boolean) => <AsksList asks={listed(all, null)} phone={phone} />;
-const summary = (all: Ask[], phone: boolean, lang: Lang = 'zh') => <Glance lanes={lanes(lang, all)} asks={all} lang={lang} phone={phone} />;
+const summary = (all: Ask[], phone: boolean, lang: Lang = 'zh') => <Glance lanes={withOthers(lang, all)} asks={all} lang={lang} phone={phone} />;
 
 const desktop = (all: Ask[], over?: React.ReactNode, lang: Lang = 'zh') => desktopInbox(summary(all, false, lang), over);
 const phone = (all: Ask[], over?: React.ReactNode, lang: Lang = 'zh') => phoneInbox(summary(all, true, lang), over);
 const popover = (node: React.ReactNode) => <AsksPopover className="absolute right-46 top-88 z-40">{node}</AsksPopover>;
-
-const waiting = open(listed(few(), null)).length;
 
 // The door: the request the row stands for, as the shipped dialog reads it.
 const upload: VaultRequest = {
@@ -72,14 +71,15 @@ const designFrames: FrameSpec[] = frames([
   { ...DRAFT, name: 'list-desktop-others', title: '保险库请求 · 清单 · 桌面 · 「其他会话」那一条点开：不属于任何伙伴的会话找你的事', render: desktop(few(), <AsksPopover className="absolute right-46 top-136 z-40">{others(few(), false)}</AsksPopover>) },
   { ...DRAFT, name: 'open-desktop', title: '保险库请求 · 点「审阅」· 桌面：打开的是现在的审批对话框，没有新画的东西', render: desktop(few(), door) },
   { ...DRAFT_P, name: 'open-phone', title: '保险库请求 · 点「审阅」· 手机', render: phone(few(), door) },
-  { ...DRAFT, height: 1100, name: 'board-desktop', title: '保险库请求 · 现场 · 桌面：提请求的那张卡写着「找你」，但不画成停着；最后一条泳道只有头，「其他会话」和它们找你的件数', render: () => <DesktopScreen page={<LivePage lanes={lanes('zh', few())} others={waiting} />} /> },
+  { ...DRAFT, height: 1200, name: 'board-desktop', title: '保险库请求 · 现场 · 桌面：提请求的那张卡写着「找你」，但不画成停着；最后一条泳道是「其他会话」，没有头像、没有那句话，卡上只有标题', render: () => <DesktopScreen page={<LivePage lanes={withOthers('zh', few())} />} /> },
   {
     ...DRAFT_P,
+    height: 980,
     name: 'board-phone',
-    title: '保险库请求 · 现场 · 手机：眼前这一列的最后是「其他会话」那一行',
+    title: '保险库请求 · 现场 · 手机：一列里最后一组是「其他会话」',
     render: () => (
       <div className="page-glow-console relative h-full overflow-hidden text-foreground">
-        <BoardPhone lanes={lanes('zh', few())} others={waiting} />
+        <BoardPhone lanes={withOthers('zh', few())} picked="go" />
       </div>
     ),
   },

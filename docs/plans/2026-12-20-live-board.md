@@ -47,7 +47,7 @@ English, and it looks right standing still. Motion is extra.
 | Thing | What it is |
 | --- | --- |
 | Column | A state of work: 卡住 · 推进中 · 等待中 · 今天完成 (`stuck`, `go`, `wait`, `done`) |
-| Lane | A Bot |
+| Lane | A Bot. One more lane, last and without a face, holds the Sessions in no Bot's lane: 其他会话 (proposed; section 4.9) |
 | Card | A Session of that Bot (one it runs or one it dispatched) |
 | Dot | The same Session, where there is no room for a card |
 | Ask | A message with an envelope written by its author: a subject that stands alone, whether a reply is wanted or it is only worth a look (`expects`: `reply`, `read`), and how pressing it is (`when`: `blocked`, the author's work has stopped for it; `today`; `whenever`) |
@@ -216,6 +216,9 @@ The board shows work, not asks.
   on, then 「X 派出」 when another Session dispatched it.
 - `SessionCard` dense (等待中, 今天完成): title, then 「等 X」 or what came of it,
   one line each.
+- A Session that has written no self-description is its title alone, on either
+  card: the state is known to the system, the sentence is the Session's to
+  write.
 - **A Session with an open ask** carries a small 「找你」 at the right of its
   title, on either card. The ask's subject is not repeated on the card; the card
   opens its panel, which holds the ask (section 4.4).
@@ -446,14 +449,16 @@ shipped Inbox lists these in a block of their own; with 现场 they are part of
   while its request waits. The Session's card says 「找你」 and keeps its own
   mark; the warm dot is for a Session that says itself that it has stopped.
 - **A request in no Bot's lane** (from a Session of no Bot, or from the command
-  line) has no strip to sit under. The summary then ends in one more strip,
-  named 「其他会话」 instead of faced, with the same lines and tail and no
-  sentence; it opens a list titled 「找你」. The open board ends in one more lane
-  that is a head alone, 「其他会话」 and 「N 件找你」 (on a phone, a last line
-  under the column in front), so no ask is out of reach there. The same holds
-  for a message with an envelope from such a Session. The strip gets dots, and
-  the lane cards, only if those Sessions can report a state like any other; as
-  drawn they have neither.
+  line) has no Bot to sit under, and neither has a message with an envelope
+  from such a Session. So 现场 gets one more lane, the last: 「其他会话」, the
+  Sessions the reader started themselves. It is named instead of faced and has
+  no sentence. On the summary it is a strip with its dots, its lines and its
+  tail; on the board a lane with its cards and 「N 件找你」; its list is titled
+  「找你」. These Sessions have a state like any other (the system knows it), so
+  no work and no ask is out of reach. They have usually written no
+  self-description, so a card there is its title alone (section 4.2). The lane
+  is absent when no such Session is active today and none has an ask. The count
+  beside the page title counts Bots only.
 
 The data comes from two reads that the interface joins: the list of open
 envelopes, and the pending Vault requests it reads today (which name the

@@ -31,7 +31,7 @@ export function SessionPanel({
   children?: React.ReactNode;
   className?: string;
 }) {
-  const bot = bots[lane.bot];
+  const bot = lane.bot ? bots[lane.bot] : null;
   const sheet = form === 'sheet';
   return (
     <aside
@@ -44,7 +44,7 @@ export function SessionPanel({
       {sheet && <span aria-hidden className="mx-auto mt-2.5 h-1 w-10 shrink-0 rounded-full bg-muted/35" />}
       <header className={clsx('flex flex-col gap-2 px-5.5 pb-4.5', sheet ? 'pt-4' : 'pt-5')}>
         <div className="flex items-center gap-2 text-scope-row text-muted">
-          <BotFace avatar={bot.avatar} name={lane.name} size={20} />
+          {bot && <BotFace avatar={bot.avatar} name={lane.name} size={20} />}
           <span className="font-semibold text-foreground">{lane.name}</span>
           {session.parent && (
             <span className="flex min-w-0 items-center gap-1.5">

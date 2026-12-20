@@ -56,5 +56,5 @@ export const release = (lang: Lang = 'zh'): Matter => {
  *  unless a frame shows another). */
 export const releaseLanes = (lang: Lang = 'zh', all: Lane[] = lanes(lang)): Lane[] =>
   all
-    .map((lane) => ({ ...lane, sessions: lane.sessions.filter((session) => SESSIONS[lane.bot].includes(session.id)) }))
+    .map((lane) => ({ ...lane, sessions: lane.sessions.filter((session) => lane.bot !== null && SESSIONS[lane.bot].includes(session.id)) }))
     .filter((lane) => lane.sessions.length > 0);
