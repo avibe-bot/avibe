@@ -72,6 +72,7 @@ export {
   DEFAULT_QUIET_FOLD,
   deriveBoard,
   firstNonEmptyPhase,
+  foldBoardColumn,
   isQuietPhase,
   type BoardCard,
   type BoardLane,

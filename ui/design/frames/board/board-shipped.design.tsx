@@ -247,6 +247,16 @@ const designFrames: FrameSpec[] = frames([
     render: desktopInbox,
   },
   {
+    ...base,
+    width: 840,
+    height: 900,
+    name: 'desktop-narrow',
+    title: '现场（实装）· 窄桌面（840 px 含侧栏）· 容器宽小于 880 px 时切为条带加单列（列宽上限 448 px），侧栏保留，不挤扁四列',
+    fixtures: makeFixtures('zh', false),
+    click: ['[data-live-handle="closed"]'],
+    render: desktopInbox,
+  },
+  {
     ...D,
     name: 'desktop-en',
     title: '现场（实装）· 桌面 · 英文 · 展开后的四列看板',

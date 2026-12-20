@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
+import * as React from 'react';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxPage } from '@/components/workbench/InboxPage';
@@ -15,10 +16,11 @@ import {
   type BoardSession,
   type EnvelopeRow,
 } from '@/lib/board';
+import { APP_SHELL_SCROLL_ID } from '@/lib/mobileProjectsListMemory';
 import { OWNER_INSTANCE_CAPABILITIES } from '@/lib/sessionInfo';
 
 import { Board, BoardPhone, SessionCard } from './Board';
-import { LivePage } from './LivePage';
+import { LiveBoardMount, LivePage } from './LivePage';
 
 const mockApiFetch = vi.hoisted(() => vi.fn());
 const mockSendSessionMessage = vi.hoisted(() => vi.fn());
@@ -189,11 +191,18 @@ describe('SessionCard', () => {
 
     const drillLink = screen.getByRole('link', { name: /隔离演练/ });
     expect(drillLink.getAttribute('href')).toBe('/chat/ses_drill');
+    expect(drillLink.className).toContain('press-surface');
     expect(screen.getByText('五户隔离演练被拦下')).toBeTruthy();
     expect(screen.getByText('卡在 门禁规则')).toBeTruthy();
     expect(screen.getByText('发布负责人 派出')).toBeTruthy();
     expect(screen.getByText('找你')).toBeTruthy();
     expect(container.textContent).not.toContain('等你');
+
+    // Age yields (`min-w-0 truncate`) instead of forcing shrink-0 against the title.
+    const ageEl = screen.getByText('3 小时前');
+    expect(ageEl.className).toContain('truncate');
+    expect(ageEl.parentElement?.className).toContain('shrink');
+    expect(ageEl.parentElement?.className).not.toContain('shrink-0');
 
     const goMark = container.querySelector('[data-live-session="ses_search"] [data-phase="go"]') as HTMLElement;
     expect(goMark.className).toContain('live-dot-pulse');
@@ -306,7 +315,7 @@ describe('Board (desktop)', () => {
     expect(screen.getByText('等待中')).toBeTruthy();
     expect(screen.getByText('今天完成')).toBeTruthy();
 
-    // Waiting column for pm folds 7 cards -> 5 shown + 还有 2, with blocked w6 first.
+    // Waiting column for pm folds 7 cards -> 5 shown + 还有 2 button, with blocked w6 first.
     const pmWaitCol = container.querySelector(
       '[data-live-bot="pm"] [data-live-column="wait"]',
     ) as HTMLElement;
@@ -315,12 +324,47 @@ describe('Board (desktop)', () => {
     );
     expect(cards).toHaveLength(5);
     expect(cards[0]).toBe('w6');
-    expect(within(pmWaitCol).getByText('还有 2')).toBeTruthy();
+
+    // Clicking 「还有 2」 unfolds all 7 cards in place and switches the button to 「收起」.
+    const moreBtn = within(pmWaitCol).getByRole('button', { name: '还有 2' });
+    expect(moreBtn.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(moreBtn);
+    expect(pmWaitCol.querySelectorAll('[data-live-session]')).toHaveLength(7);
+    const collapseBtn = within(pmWaitCol).getByRole('button', { name: '收起' });
+    expect(collapseBtn.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.click(collapseBtn);
+    expect(pmWaitCol.querySelectorAll('[data-live-session]')).toHaveLength(5);
+    expect(within(pmWaitCol).getByRole('button', { name: '还有 2' })).toBeTruthy();
+
+    // Lane sections are named by Bot and Bot names truncate so 找你 is never pushed out.
+    expect(screen.getByRole('region', { name: '产品经理' })).toBeTruthy();
+    expect(screen.getByRole('region', { name: '首席安全官' })).toBeTruthy();
+    const pmName = container.querySelector('[data-live-bot-name="pm"]') as HTMLElement;
+    expect(pmName.className).toContain('truncate');
+    expect(pmName.className).toContain('max-w-48');
 
     // Lane head asks trigger opens that Bot's 找你 list; cso has 0 asks so no trigger.
-    fireEvent.click(screen.getByRole('button', { name: /2 件找你/ }));
-    expect(onOpenList).toHaveBeenCalledWith('pm');
+    const asksBtn = screen.getByRole('button', { name: /2 件找你/ });
+    expect(asksBtn.className).toContain('press-surface');
+    fireEvent.click(asksBtn);
+    expect(onOpenList).toHaveBeenCalledWith('pm', asksBtn);
     expect(container.querySelector('[data-board-asks="cso"]')).toBeNull();
+  });
+
+  it('renders head-only lane with no empty grid for a Bot with zero Sessions today', () => {
+    const vm = deriveBoard({
+      bots: [makeBot('pm', '产品经理', '暂无会话'), makeBot('cso', '首席安全官', '安全收尾')],
+      sessions: [],
+      asks: [makeAsk('a1', 'pm', { when: 'today' })],
+    });
+
+    const { container } = render(<Board lanes={vm.lanes} counts={vm.counts} now={NOW} />);
+    const pmLane = container.querySelector('[data-live-bot="pm"]') as HTMLElement;
+    expect(pmLane.querySelector('[data-live-column]')).toBeNull();
+    expect(within(pmLane).getByText('产品经理')).toBeTruthy();
+    expect(within(pmLane).getByRole('button', { name: /1 件找你/ })).toBeTruthy();
+    // All-empty desktop board has four zeros over head-only lanes and no extra empty sentence.
+    expect(screen.queryByText('这一列现在没有会话')).toBeNull();
   });
 });
 
@@ -356,11 +400,15 @@ describe('BoardPhone', () => {
       />,
     );
 
-    // 0 stuck -> lands on `go`, NOT `stuck`.
+    // 0 stuck -> lands on `go`, NOT `stuck`, using aria-current="true" on the active cell.
     expect(vm.firstNonEmptyPhase).toBe('go');
-    expect(
-      container.querySelector('[data-live-count="go"]')?.getAttribute('aria-pressed'),
-    ).toBe('true');
+    const goCell = container.querySelector('[data-live-count="go"]') as HTMLElement;
+    expect(goCell.getAttribute('aria-current')).toBe('true');
+    expect(goCell.getAttribute('aria-pressed')).toBeNull();
+    expect(goCell.className).toContain('press-surface');
+    expect(container.querySelector('[data-live-count="stuck"]')?.getAttribute('aria-current')).toBeNull();
+    // Named lane sections in phone columns too.
+    expect(container.querySelector('section[aria-label="产品经理"]')).toBeTruthy();
     // Empty `done` column is not in front, so it stays blank (no empty copy).
     expect(screen.queryByText('这一列现在没有会话')).toBeNull();
 
@@ -371,7 +419,7 @@ describe('BoardPhone', () => {
     // Tap empty `stuck` cell -> now in front, shows 「这一列现在没有会话」.
     fireEvent.click(container.querySelector('[data-live-count="stuck"]')!);
     expect(
-      container.querySelector('[data-live-count="stuck"]')?.getAttribute('aria-pressed'),
+      container.querySelector('[data-live-count="stuck"]')?.getAttribute('aria-current'),
     ).toBe('true');
     expect(screen.getByText('这一列现在没有会话')).toBeTruthy();
 
@@ -399,7 +447,7 @@ describe('BoardPhone', () => {
       />,
     );
     expect(
-      container.querySelector('[data-live-count="go"]')?.getAttribute('aria-pressed'),
+      container.querySelector('[data-live-count="go"]')?.getAttribute('aria-current'),
     ).toBe('true');
     expect(screen.queryByText('这一列现在没有会话')).toBeNull();
   });
@@ -436,7 +484,7 @@ describe('BoardPhone', () => {
     fireEvent.click(container.querySelector('[data-live-count="wait"]')!);
     scroller.scrollLeft = 680;
     expect(
-      container.querySelector('[data-live-count="wait"]')?.getAttribute('aria-pressed'),
+      container.querySelector('[data-live-count="wait"]')?.getAttribute('aria-current'),
     ).toBe('true');
 
     // Live feed update introduces a stuck Session, shifting firstNonEmptyPhase from `go` to `stuck`.
@@ -465,7 +513,7 @@ describe('BoardPhone', () => {
 
     // Strip selection and scrollLeft stay on Waiting instead of jumping to Stuck.
     expect(
-      container.querySelector('[data-live-count="wait"]')?.getAttribute('aria-pressed'),
+      container.querySelector('[data-live-count="wait"]')?.getAttribute('aria-current'),
     ).toBe('true');
     expect(scroller.scrollLeft).toBe(680);
 
@@ -482,7 +530,7 @@ describe('BoardPhone', () => {
       />,
     );
     expect(
-      container.querySelector('[data-live-count="stuck"]')?.getAttribute('aria-pressed'),
+      container.querySelector('[data-live-count="stuck"]')?.getAttribute('aria-current'),
     ).toBe('true');
     expect(scroller.scrollLeft).toBe(0);
   });
@@ -519,7 +567,7 @@ describe('BoardPhone', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /1 件找你/ }));
-    expect(onOpenList).toHaveBeenCalledWith('pm');
+    expect(onOpenList).toHaveBeenCalledWith('pm', expect.any(HTMLButtonElement));
 
     // Rerender with the sheet open, then move the Bot's only session out of `wait` into `go`.
     const movedVm = deriveBoard({
@@ -545,6 +593,50 @@ describe('BoardPhone', () => {
     // Even though `pm` no longer has any card in the active `wait` column, its sheet host stays mounted and open.
     expect(screen.getByText('这一列现在没有会话')).toBeTruthy();
     expect(screen.getByTestId('sheet-host-pm').getAttribute('data-open')).toBe('true');
+  });
+
+  it('shows compact head at end of front column for a Bot with asks but no card, omits idle Bots, and flattens Strip dots at 5+ Bots', () => {
+    const fiveBots = [
+      makeBot('b1', '伙伴一', '一线'),
+      makeBot('b2', '伙伴二', '二线'),
+      makeBot('b3', '伙伴三', '三线'),
+      makeBot('b4', '伙伴四', '四线'),
+      makeBot('b5', '伙伴五', '五线'),
+    ];
+    const vm = deriveBoard({
+      bots: fiveBots,
+      sessions: [makeSession('s1', 'b1', 'stuck', { title: '卡住任务', line: '被拦下' })],
+      asks: [makeAsk('a_b2', 'b2', { when: 'today' })],
+    });
+
+    const { container } = render(
+      <BoardPhone
+        lanes={vm.lanes}
+        counts={vm.counts}
+        botCount={vm.botCount}
+        totalSessions={vm.totalSessions}
+        firstNonEmptyPhase={vm.firstNonEmptyPhase}
+        open
+        now={NOW}
+      />,
+    );
+
+    // Column is capped at 448 px (`max-w-md`) for narrow desktop while keeping 85% basis on phone.
+    const stuckCol = container.querySelector('[data-live-column="stuck"]') as HTMLElement;
+    expect(stuckCol.className).toContain('max-w-md');
+    // b1 has the card; b2 has asks and no card -> compact head at end of front column; b3-b5 omitted.
+    expect(stuckCol.querySelector('[data-live-bot="b1"]')).toBeTruthy();
+    const askOnly = stuckCol.querySelector('[data-live-bot="b2"][data-live-asks-only="true"]');
+    expect(askOnly).toBeTruthy();
+    expect(within(askOnly as HTMLElement).getByRole('button', { name: /1 件找你/ })).toBeTruthy();
+    expect(stuckCol.querySelector('[data-live-bot="b3"]')).toBeNull();
+
+    // 5+ Bots flatten Strip cell into one 3-row-capped dot field (`max-h-6 overflow-hidden`).
+    const stuckField = container.querySelector('[data-live-strip-field="stuck"]') as HTMLElement;
+    expect(stuckField).toBeTruthy();
+    expect(stuckField.className).toContain('max-h-6');
+    expect(stuckField.className).toContain('overflow-hidden');
+    expect(stuckField.querySelectorAll('[data-live-session]')).toHaveLength(1);
   });
 });
 
@@ -593,7 +685,7 @@ describe('LivePage dual-layout mount & toggle', () => {
     fireEvent.click(screen.getByRole('button', { name: '展开' }));
     expect(onOpenChange).toHaveBeenCalledWith(true);
 
-    // Open: Board visible, Glance mounted-but-invisible, tapping 「收起」 toggles open -> false.
+    // Open: Board visible, focus moves to board title, Glance mounted-but-invisible, tapping 「收起」 toggles open -> false.
     rerender(
       <LivePage
         glance={glance}
@@ -605,36 +697,250 @@ describe('LivePage dual-layout mount & toggle', () => {
     );
     expect(glanceLayer.getAttribute('aria-hidden')).toBe('true');
     expect(boardLayer.getAttribute('aria-hidden')).toBeNull();
+    expect(document.activeElement).toBe(boardLayer.querySelector('[data-live-title]'));
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
+
+    // Close: focus returns to the closed handle so it never drops to document.body.
+    rerender(
+      <LivePage
+        glance={glance}
+        board={board}
+        open={false}
+        onOpenChange={onOpenChange}
+        now={NOW}
+      />,
+    );
+    expect(document.activeElement).toBe(glanceLayer.querySelector('[data-live-handle="closed"]'));
   });
 
-  it('mounts phone BoardPhone as a full-screen overlay above header/tab bar while keeping Glance measurable', () => {
+  it('switches desktop board to phone form below 900 px container width and resets app-shell scrollTop on close', () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造', line: '在做' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    // Simulate a narrow desktop container (512 px board width, as at 840 px viewport with 248 px sidebar).
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.hasAttribute('data-live-page')) {
+          return { width: 512, height: 800, top: 0, left: 0, bottom: 800, right: 512, x: 0, y: 0, toJSON: () => {} };
+        }
+        return { width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0, x: 0, y: 0, toJSON: () => {} };
+      });
+
+    try {
+      const { container, rerender } = render(
+        <div id={APP_SHELL_SCROLL_ID} style={{ overflowY: 'auto' }}>
+          <LivePage glance={glance} board={board} open onOpenChange={() => {}} now={NOW} />
+        </div>,
+      );
+
+      const boardLayer = container.querySelector('[data-live-layer="board"]') as HTMLElement;
+      expect(boardLayer.getAttribute('data-live-compact')).toBe('true');
+      expect(boardLayer.querySelector('[data-live-board="phone"]')).toBeTruthy();
+      expect(boardLayer.querySelector('[data-live-board="desktop"]')).toBeNull();
+
+      // Scroll the app-shell container while desktop board is open, then close -> scrollTop resets to 0.
+      const shell = container.querySelector(`#${APP_SHELL_SCROLL_ID}`) as HTMLElement;
+      shell.scrollTop = 420;
+      rerender(
+        <div id={APP_SHELL_SCROLL_ID} style={{ overflowY: 'auto' }}>
+          <LivePage glance={glance} board={board} open={false} onOpenChange={() => {}} now={NOW} />
+        </div>,
+      );
+      expect(shell.scrollTop).toBe(0);
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it('mounts phone BoardPhone as a modal dialog above header/tab bar, makes shell siblings inert while open, and restores them on close', () => {
     const bots = [makeBot('pm', '产品经理', '在带 2.5')];
     const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造', line: '在做' })];
     const glance = deriveGlance({ bots, sessions, asks: [] });
     const board = deriveBoard({ bots, sessions, asks: [] });
     const onOpenChange = vi.fn();
 
-    const { container } = render(
-      <LivePage
-        glance={glance}
-        board={board}
-        open
-        phone
-        onOpenChange={onOpenChange}
-        now={NOW}
-      />,
+    const { container, rerender } = render(
+      <div data-testid="app-shell">
+        <header data-testid="mobile-header">Header</header>
+        <main>
+          <LivePage
+            glance={glance}
+            board={board}
+            open
+            phone
+            onOpenChange={onOpenChange}
+            now={NOW}
+          />
+        </main>
+        <nav data-testid="mobile-tab-bar">Tabs</nav>
+      </div>,
     );
 
     const boardLayer = container.querySelector('[data-live-layer="board"]') as HTMLElement;
     const glanceLayer = container.querySelector('[data-live-layer="glance"]') as HTMLElement;
+    const header = screen.getByTestId('mobile-header') as HTMLElement;
+    const tabBar = screen.getByTestId('mobile-tab-bar') as HTMLElement;
+
+    expect(boardLayer.getAttribute('role')).toBe('dialog');
+    expect(boardLayer.getAttribute('aria-modal')).toBe('true');
+    expect(boardLayer.getAttribute('aria-label')).toBe('现场');
     expect(boardLayer.classList.contains('fixed')).toBe(true);
     expect(boardLayer.classList.contains('inset-0')).toBe(true);
     expect(boardLayer.classList.contains('invisible')).toBe(false);
     expect(glanceLayer.classList.contains('invisible')).toBe(true);
     expect(glanceLayer.classList.contains('hidden')).toBe(false);
     expect(boardLayer.querySelector('[data-live-board="phone"]')).toBeTruthy();
+    expect(header.inert).toBe(true);
+    expect(tabBar.inert).toBe(true);
+
+    rerender(
+      <div data-testid="app-shell">
+        <header data-testid="mobile-header">Header</header>
+        <main>
+          <LivePage
+            glance={glance}
+            board={board}
+            open={false}
+            phone
+            onOpenChange={onOpenChange}
+            now={NOW}
+          />
+        </main>
+        <nav data-testid="mobile-tab-bar">Tabs</nav>
+      </div>,
+    );
+    expect(header.inert).toBe(false);
+    expect(tabBar.inert).toBe(false);
+    expect(boardLayer.getAttribute('role')).toBeNull();
+  });
+
+  it('restores focus to the visible phone N 件找你 trigger when the asks sheet closes', async () => {
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({
+          enabled: true,
+          bots: [makeBot('pm', '产品经理', '在带 2.5')],
+          sessions: [makeSession('ses_s1', 'pm', 'wait', { title: '安装包签名', blocked: true })],
+        });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({
+          enabled: true,
+          rows: [
+            makeAsk('pm_1', 'pm', {
+              session_id: 'ses_s1',
+              when: 'blocked',
+              subject: '安装包签名的密码改为保护档',
+            }),
+          ],
+          truncated: false,
+        });
+      }
+      return jsonResponse({ ok: true });
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            sessionWhiteboard: true,
+          }}
+        >
+          <LiveBoardMount open phone onOpenChange={() => {}} />
+        </InstanceAuthorizationContext.Provider>
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: /1 件找你/ });
+    fireEvent.click(trigger);
+    await waitFor(() =>
+      expect(screen.getByRole('dialog', { name: '产品经理 找你' })).toBeTruthy(),
+    );
+
+    // Press Escape to close the phone asks sheet -> focus returns to the visible trigger button.
+    fireEvent.keyDown(document.activeElement ?? document, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '产品经理 找你' })).toBeNull(),
+    );
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('uses router history so Back closes the open board without leaving Inbox, pill close pops its entry, rapid toggles add no double entries, and stale state lands closed', async () => {
+    const bots = [makeBot('pm', '产品经理', '在带 2.5')];
+    const sessions = [makeSession('s1', 'pm', 'go', { title: '搜索改造', line: '在做' })];
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    const board = deriveBoard({ bots, sessions, asks: [] });
+
+    function HistoryHarness() {
+      const [open, setOpen] = React.useState(false);
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" data-testid="go-back" onClick={() => navigate(-1)}>
+            Back
+          </button>
+          <LivePage glance={glance} board={board} open={open} onOpenChange={setOpen} now={NOW} />
+        </>
+      );
+    }
+
+    const { container } = render(
+      <MemoryRouter
+        initialEntries={[
+          '/',
+          { pathname: '/inbox', state: { __liveBoardToken: 'stale-reloaded-boot:1' } },
+        ]}
+        initialIndex={1}
+      >
+        <Routes>
+          <Route path="/" element={<div data-testid="home-screen">Home</div>} />
+          <Route path="/inbox" element={<HistoryHarness />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    // Reload / deep link with stale token lands closed.
+    expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed');
+
+    // Open -> Back closes board without leaving /inbox.
+    fireEvent.click(screen.getByRole('button', { name: '展开' }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('open'),
+    );
+    fireEvent.click(screen.getByTestId('go-back'));
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed'),
+    );
+    expect(screen.queryByTestId('home-screen')).toBeNull();
+
+    // Open -> rapid close by pill -> open -> close by pill leaves zero stale entries, so one Back leaves to `/`.
+    fireEvent.click(screen.getByRole('button', { name: '展开' }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('open'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '收起' }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '展开' }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('open'),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '收起' }));
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-page]')?.getAttribute('data-state')).toBe('closed'),
+    );
+
+    fireEvent.click(screen.getByTestId('go-back'));
+    await waitFor(() => expect(screen.getByTestId('home-screen')).toBeTruthy());
   });
 });
 

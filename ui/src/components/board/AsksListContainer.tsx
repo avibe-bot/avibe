@@ -126,9 +126,13 @@ export interface AsksListPopoverProps {
   botHandle?: string | null;
   /** Defaults to false (inert) until caller passes the experimental `session-whiteboard` switch. */
   enabled?: boolean;
+  /** Override mobile sheet vs desktop popover presentation (defaults to `useIsMobile()`). */
+  phone?: boolean;
   asksState?: UseAsksResult;
   align?: 'start' | 'center' | 'end';
   sideOffset?: number;
+  /** Optional focus-restoration hook when the popover/sheet closes. */
+  onCloseAutoFocus?: (event: Event) => void;
   className?: string;
 }
 
@@ -144,15 +148,18 @@ export function AsksListPopover({
   trigger,
   botHandle = null,
   enabled,
+  phone: phoneOverride,
   asksState,
   align = 'end',
   sideOffset = 6,
+  onCloseAutoFocus,
   className,
 }: AsksListPopoverProps) {
   const { t } = useTranslation();
   const whiteboardEnabled = useWhiteboardEnabled();
   const active = enabled ?? whiteboardEnabled;
-  const isMobile = useIsMobile();
+  const isMobileViewport = useIsMobile();
+  const isMobile = phoneOverride ?? isMobileViewport;
   const ownAsks = useAsks({ botHandle, enabled: active && !asksState });
   const asks = React.useMemo(
     () => (asksState ? scopeAsksResult(asksState, botHandle) : ownAsks),
@@ -199,6 +206,7 @@ export function AsksListPopover({
           align={align}
           sideOffset={sideOffset}
           aria-label={accessibleTitle}
+          onCloseAutoFocus={onCloseAutoFocus}
           className={clsx(
             'flex max-h-[min(680px,calc(100dvh-96px))] w-xl max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-2xl p-0 text-foreground',
             className,
@@ -221,6 +229,7 @@ export function AsksListPopover({
             event.preventDefault();
             contentRef.current?.focus();
           }}
+          onCloseAutoFocus={onCloseAutoFocus}
           tabIndex={-1}
           aria-describedby={undefined}
           className={clsx(

@@ -18,6 +18,24 @@ export function isQuietPhase(phase: BoardPhase): boolean {
 }
 
 /**
+ * Single source of truth for desktop quiet-column folding (`wait`, `done`):
+ * slices at most `fold` (default 5) cards per lane and returns the overflow count for 「还有 N」.
+ * Active columns (`stuck`, `go`) never fold.
+ */
+export function foldBoardColumn(
+  sessions: readonly BoardCard[],
+  phase: BoardPhase,
+  fold: number = DEFAULT_QUIET_FOLD,
+): { shown: BoardCard[]; overflowCount: number } {
+  if (!isQuietPhase(phase)) {
+    return { shown: sessions as BoardCard[], overflowCount: 0 };
+  }
+  const effectiveFold = Math.max(0, Math.floor(fold));
+  const shown = sessions.slice(0, effectiveFold);
+  return { shown, overflowCount: sessions.length - shown.length };
+}
+
+/**
  * Phone opening column rule (docs/plans/2026-12-20-live-board.md §4.3):
  * land on the first column in `stuck -> go -> wait -> done` that has cards,
  * falling back to `stuck` when all columns are empty.
@@ -118,7 +136,6 @@ export function deriveBoard({
   nameFor,
   fold = DEFAULT_QUIET_FOLD,
 }: DeriveBoardInput): BoardViewModel {
-  const effectiveFold = Math.max(0, Math.floor(fold));
   const openAskSessionIds = new Set<string>();
   for (const row of open(asks)) {
     openAskSessionIds.add(row.session_id);
@@ -173,7 +190,7 @@ export function deriveBoard({
         )
         .map(({ card }) => card);
 
-      const shown = quiet ? cards.slice(0, effectiveFold) : cards;
+      const { shown, overflowCount } = foldBoardColumn(cards, phase, fold);
       counts[phase] += cards.length;
 
       columns[phase] = {
@@ -181,7 +198,7 @@ export function deriveBoard({
         quiet,
         sessions: cards,
         shown,
-        overflowCount: cards.length - shown.length,
+        overflowCount,
       };
     }
 

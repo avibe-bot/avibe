@@ -35,8 +35,10 @@ export {
 } from './glanceHelpers';
 export { GlanceMount, type GlanceMountProps } from './GlanceMount';
 export {
+  BOARD_DESKTOP_MIN_WIDTH,
   LiveBoardMount,
   LivePage,
+  type LiveAsksTriggerOptions,
   type LiveBoardMountProps,
   type LivePageProps,
 } from './LivePage';
