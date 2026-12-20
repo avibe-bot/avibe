@@ -595,9 +595,9 @@ _SECRET_REQUEST_RE = re.compile(r"\$<([A-Za-z_][A-Za-z0-9_]*)>")
 
 # A message envelope is deliberately line-oriented. Matching is first done against
 # the Markdown mask, so examples in fenced or inline code cannot become metadata.
-_ENVELOPE_LINE_RE = re.compile(r"^[ \t]*<envelope\b[^\r\n]*$", re.MULTILINE)
+_ENVELOPE_LINE_RE = re.compile(r"^[ \t]*<envelope\b[^\n]*\r?$", re.MULTILINE)
 _ENVELOPE_SYNTAX_RE = re.compile(
-    r'^[ \t]*<envelope\b(?P<attrs>(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"]*")*)[ \t]*/>[ \t]*$'
+    r'^[ \t]*<envelope\b(?P<attrs>(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"]*")*)[ \t]*/>[ \t]*\r?$'
 )
 _ENVELOPE_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)="([^"]*)"')
 
@@ -682,21 +682,20 @@ def _extract_envelope(
                 break
             attrs[name] = value
         subject = _clean_envelope_value(attrs.get("subject", ""))
-        if duplicate or not subject:
+        closes = _clean_envelope_value(attrs.get("closes", ""))
+        if duplicate or (not subject and not closes):
             continue
-        cleaned: dict[str, str] = {
-            "subject": subject[:120],
-            "expects": attrs.get("expects", "reply")
-            if attrs.get("expects") in {"reply", "read", "none"}
-            else "reply",
-            "when": attrs.get("when", "whenever")
-            if attrs.get("when") in {"blocked", "today", "whenever"}
-            else "whenever",
-        }
-        if "replaces" in attrs:
-            replaces = _clean_envelope_value(attrs["replaces"])
-            if replaces:
-                cleaned["replaces"] = replaces[:120]
+        cleaned: dict[str, str] = {}
+        if subject:
+            cleaned["subject"] = subject[:120]
+        if closes:
+            cleaned["closes"] = closes[:120]
+        cleaned["expects"] = attrs.get("expects", "reply")
+        if cleaned["expects"] not in {"reply", "read"}:
+            cleaned["expects"] = "reply"
+        cleaned["when"] = attrs.get("when", "whenever")
+        if cleaned["when"] not in {"blocked", "today", "whenever"}:
+            cleaned["when"] = "whenever"
         candidates.append((start, end, cleaned))
 
     if len(candidates) != 1:

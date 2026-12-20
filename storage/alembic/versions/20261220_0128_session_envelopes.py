@@ -20,10 +20,10 @@ def upgrade() -> None:
         sa.Column("subject_key", sa.Text(), nullable=False),
         sa.Column("expects", sa.String(), nullable=False),
         sa.Column("when_", sa.String(), nullable=False),
-        sa.Column("replaces", sa.Text(), nullable=True),
         sa.Column("created_at", sa.String(), nullable=False),
         sa.Column("closed_at", sa.String(), nullable=True),
         sa.Column("closed_by", sa.String(), nullable=True),
+        sa.Column("closed_by_message_id", sa.String(), nullable=True),
         if_not_exists=True,
     )
     op.create_index(

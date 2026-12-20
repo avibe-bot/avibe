@@ -25,6 +25,7 @@ from sqlalchemy.engine import Engine
 
 from modules.agents.catalog import AGENT_BACKENDS
 
+from config.json_time import utc_now
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
@@ -88,6 +89,8 @@ from storage.background import (
     normalize_run_status,
 )
 from storage.session_delegations import turn_took_person_input
+from storage import session_envelopes as envelope_store
+from storage.db import get_cached_sqlite_engine
 from vibe.i18n import t as i18n_t
 from vibe.message_types import TRANSCRIPT_COPY_KEY
 
@@ -3318,6 +3321,20 @@ class ConsolidatedMessageDispatcher:
         # message already settled the dot above (for a terminal result), so release
         # the SSE waiter and return BEFORE any delivery, persistence, or streaming.
         if presentation.content_free:
+            # An envelope-only reply behaves like a silent reply for delivery, but
+            # its author-side close still commits. There is deliberately no empty
+            # message row, bubble, push, or IM post.
+            if enhanced and enhanced.envelope:
+                session_id = (context.platform_specific or {}).get("agent_session_id")
+                if session_id:
+                    with get_cached_sqlite_engine().begin() as conn:
+                        envelope_store.record(
+                            conn,
+                            message_id=None,
+                            session_id=session_id,
+                            envelope=enhanced.envelope,
+                            created_at=utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z"),
+                        )
             async with self._terminal_emit(
                 context,
                 output_semantics,

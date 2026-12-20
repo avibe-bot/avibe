@@ -1063,10 +1063,10 @@ session_envelopes = Table(
     Column("subject_key", Text, nullable=False),
     Column("expects", String, nullable=False),
     Column("when_", String, nullable=False),
-    Column("replaces", Text, nullable=True),
     Column("created_at", String, nullable=False),
     Column("closed_at", String, nullable=True),
     Column("closed_by", String, nullable=True),
+    Column("closed_by_message_id", String, nullable=True),
     Index(
         "ix_session_envelopes_open_session",
         "session_id",
