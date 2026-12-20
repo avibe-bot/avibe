@@ -123,7 +123,7 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
     previous = _count_value(payload, _NOTICE_RENOTICE_COUNT) or 0
     if marker is not None and marker.record_type == NOTICE_DELIVERED and previous < NOTICE_MAX_RENOTICES:
         renotices = previous + 1
-        cycle_unread = _count_value(payload, _NOTICE_CYCLE_UNREAD_COUNT) or count
+        cycle_unread = count
     else:
         renotices = 0
         cycle_unread = count

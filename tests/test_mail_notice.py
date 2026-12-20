@@ -215,6 +215,30 @@ async def test_three_re_notices_then_next_arrival_starts_a_fresh_cycle(mailbox):
     assert _marker_payload(store)["renotice_count"] == 0
 
 
+async def test_arrival_before_last_claim_does_not_reopen_an_exhausted_cycle(mailbox):
+    store, handler = mailbox
+    _send(store)
+    item, = _items(handler)
+    await handler.process(item)
+    delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+    handler.manager._settle_durable_prewrite_failure(
+        delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+    )
+    _send(store)  # This arrival belongs to the next claim's count, not a new cycle.
+
+    for attempt in range(1, 4):
+        retry, = _items(handler)
+        await handler.process(retry)
+        payload = _marker_payload(store)
+        assert payload["renotice_count"] == attempt
+        assert payload["cycle_unread_count"] == 2
+        delivery, = [row for row in _rows(store.engine) if row["state"] == "claimed"]
+        handler.manager._settle_durable_prewrite_failure(
+            delivery["turn_id"], outcome=SETTLED_BY_STOPPED, failure_evidence={"retire_input": True},
+        )
+    assert not _items(handler)
+
+
 async def test_read_clears_an_exhausted_retry_cycle(mailbox):
     store, handler = mailbox
     _send(store)
