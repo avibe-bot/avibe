@@ -1017,7 +1017,7 @@
         "invalidPayload": "The full desktop control request was invalid. Reload the page and try again.",
         "availability": {
           "desktopRuntimeUnavailable": "Avibe Desktop is not running. Open it to enable full desktop control.",
-          "desktopProfileUnavailable": "This Avibe Desktop does not provide full desktop control. Update or reopen Avibe Desktop.",
+          "desktopProfileUnavailable": "Avibe and Avibe Desktop are on different versions, so full desktop control is unavailable for now. Update both to the latest version and reopen.",
           "controllerUnavailable": "Avibe's service is not responding. Full desktop control can be enabled when it recovers.",
           "computerUseOff": "Computer Use is off. Turn it on first, then allow full desktop control.",
           "computerUseStateUnverified": "Avibe could not verify the Computer Use state on this Mac.",
