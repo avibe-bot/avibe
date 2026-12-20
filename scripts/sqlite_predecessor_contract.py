@@ -71,7 +71,7 @@ OPENER_NEEDS_NOTHING = frozenset({
     # Neither opener pins ix_messages_scope_unread. Both use ix_messages_unread_scope / ix_messages_unread_session
     # for unread counts; ix_messages_scope_created still serves _scope_has_history and the scope_id FK cascade.
     '20261220_0127',
-    '20261220_0129',  # Optional partial indexes; keep the unfiltered paths for 3.2.15 rollback.
+    '20261220_0129',  # No-op. rc7's optional indexes are harmless to rc6, rc7 and rc8.
     '20261221_0131',  # Optional Turn-end index; no table, column or hard hint change.
 })
 OPENER_REQUIRES_REFUSAL = frozenset({
