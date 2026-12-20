@@ -2,7 +2,7 @@
 name: computer-use
 slug: computer-use
 description: Use Avibe's local Computer Use CLI for carefully bounded desktop observation and actions.
-version: 1.7.0
+version: 1.7.1
 requires: computer-use-runtime
 ---
 
@@ -86,25 +86,25 @@ Use only the reported evidence. If you have the original window handle, call
 `win.waitForDialog` with a readback check using
 `vibe computer js --code @/tmp/readback.js --timeout-ms 105000`.
 Write the check for the app state you expect after the previous step. It
-receives a fresh observation of that window after the dialog closes.
-Return `"ready"` only if the app shows that the previous step took effect and
-you can proceed, `"denied"` if the app shows a refusal, or `"unknown"` otherwise.
-For example, after allowing access to a folder, look for the newly populated
-document list before opening a document. A closed dialog alone tells you
-nothing about the owner's decision.
+gets a fresh observation of that window once the dialog closes and must return
+within 10 seconds, or the wait ends as `dialog_readback_unavailable`. Return
+`"ready"` only if the app shows that the previous step took effect, `"denied"`
+if it shows a refusal, or `"unknown"` otherwise. For example, after a folder
+access prompt, look for the populated document list. A closed dialog alone
+does not show what the person at the Mac chose.
 
 After `"ready"`, perform only your next step on this same window. Never replay
-the action that preceded the dialog. If there is no exact window, the driver
-cannot confirm closure, the wait ends, or readback fails, stop and report where
-you left off. Ask for a reply once someone handles the dialog on the Mac.
+the action that preceded the dialog. If there is no exact window, or the wait
+or readback fails, stop and report where you left off. Ask for a reply once
+someone handles the dialog on the Mac.
 Window tools must not switch targets or delivery modes to interact with a
 reported blocker. Leave permission prompts, credential and password fields,
 and Vault approvals to the person at the Mac in every mode.
 
 An observation with `observation_only: true` has no action tokens or screenshot
 capture binding. The legacy `app_dialog_unresolved` code alone means the window
-is visible but its accessibility surface cannot be resolved. Ask the owner to
-check it manually. Do not substitute Return/Escape, a pixel click, foreground
+is visible but its accessibility surface cannot be resolved. Ask the person at
+the Mac to check it. Do not substitute Return/Escape, a pixel click, foreground
 delivery, or a PID-only key for a refused exact-window action.
 
 An explicit Dock target returns `dock_unsupported`. Computer Use cannot control

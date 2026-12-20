@@ -124,10 +124,11 @@ export interface WindowHandle {
   ): Promise<ElementHandle>;
   observe(options?: ActionOptions): Promise<Record<string, unknown>>;
   /**
-   * Wait for the known blocker of this window to close. Use your app-specific
-   * readback to decide whether the previous step succeeded. Return "ready"
-   * only when the fresh original-window observation supports continuing.
-   * The SDK never repeats an action.
+   * Wait for the known blocker of this window to close, then pass a fresh
+   * original-window observation to your app-specific readback. Return "ready"
+   * only when it shows the previous step succeeded. The readback has 10
+   * seconds; a slower one ends as dialog_readback_unavailable. The SDK never
+   * repeats an action.
    */
   waitForDialog(
     readBack: (observation: Record<string, unknown>) =>
