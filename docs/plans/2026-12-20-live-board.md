@@ -296,8 +296,10 @@ the page of one matter it sits in the page (section 4.8).
   Bot's), then the age.
 - The buttons the message itself carries, as the shipped small secondary button
   (36 px high, 13 px, medium), so the subject stays the only semibold thing in a
-  row. A desktop puts them to the right of the words; a phone under them, and
-  they wrap.
+  row. A phone puts them under the words, and they wrap. A desktop puts them to
+  the right of the words, unless there are more than two or their labels are
+  long (one over 14 characters, or over 22 together): then they go under the
+  words there too, and × stays at the row's top right.
 - × at the right end: 清掉.
 - The row opens the message in its conversation.
 
@@ -310,6 +312,17 @@ second before it moves.
 **Clearing.** × takes the row out. A line at the list's foot, below the rows and
 not scrolling with them, says 「清掉了「{subject}」」 with 撤销 at its right end. It
 names the last cleared row only.
+
+**When it did not go through.** A tap on a button, a clear or an undo that
+fails is one line at the foot, above the undo line, in `destructive-ink`:
+「没发出去，再点一次」, 「没清掉，再点一次」 or 「没撤销，再点一次」. The row is back as
+it was. The line goes with the next action that succeeds. The foot is where the
+list says what just happened.
+
+**No field for a typed reply.** A row without buttons opens its message, and the
+reader answers there with the context in front of them. Whether a reply typed in
+a conversation opened from a row is bound to that message is not designed
+(section 12).
 
 **Times** come from the product's relative-time helper (「3 小时前」, 「1 天前」).
 
@@ -435,18 +448,23 @@ shipped Inbox lists these in a block of their own; with 现场 they are part of
 - **A request in no Bot's lane** (from a Session of no Bot, or from the command
   line) has no strip to sit under. The summary then ends in one more strip,
   named 「其他会话」 instead of faced, with the same lines and tail and no
-  sentence or dots; it opens a list titled 「找你」. The same holds for a message
-  with an envelope from such a Session.
+  sentence; it opens a list titled 「找你」. The open board ends in one more lane
+  that is a head alone, 「其他会话」 and 「N 件找你」 (on a phone, a last line
+  under the column in front), so no ask is out of reach there. The same holds
+  for a message with an envelope from such a Session. The strip gets dots, and
+  the lane cards, only if those Sessions can report a state like any other; as
+  drawn they have neither.
 
 The data comes from two reads that the interface joins: the list of open
 envelopes, and the pending Vault requests it reads today (which name the
 requesting Session; the lane is found the same way as for an envelope).
 
-Open, for Product: the words of the subject (the shipped type words are drawn);
-the name 「其他会话」 and whether the open board shows those asks at all; and
-pending device requests (an alarm or a reminder waiting to be confirmed on a
-device), which sit in the same shipped block and are not drawn here: waiting on
-a device is not proof of waiting on the reader.
+Decided by Product (2026-12-20): the subject uses the shipped type words; the
+strip and the lane head for asks in no Bot's lane, under the name 「其他会话」
+until the owner has seen it; and pending device requests (an alarm or a
+reminder waiting to be confirmed on a device) stay in the shipped block under
+the summary, which shows only them once Vault requests are part of 找你:
+waiting on a device is not proof of waiting on the reader.
 
 ## 5. Copy
 
@@ -482,6 +500,9 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.asks.clear` | 清掉 | Clear |
 | `live.asks.cleared` | 清掉了「{subject}」 | Cleared “{subject}” |
 | `live.asks.undo` | 撤销 | Undo |
+| `live.asks.failed.answer` | 没发出去，再点一次 | Not sent. Try again. |
+| `live.asks.failed.dismiss` | 没清掉，再点一次 | Not cleared. Try again. |
+| `live.asks.failed.undo` | 没撤销，再点一次 | Not undone. Try again. |
 | `live.asks.toBoard` | 现场 | Board |
 | `live.asks.others` | 其他会话 | Other Sessions |
 | `live.asks.expires` | {left}后过期 | expires in {left} |
@@ -724,17 +745,17 @@ Everything else uses the existing scales.
 
 ## 11. Frames
 
-62 frames in eight files. `approved` is what the owner himself was shown in its
+67 frames in eight files. `approved` is what the owner himself was shown in its
 present form.
 
 | File | `approved` (the owner) | `proposed` (not seen by him yet) |
 | --- | --- | --- |
 | `board/glance` | `phone`, `phone-quiet` (2026-12-20) | `desktop`, `desktop-normal`, `phone-normal`, `desktop-quiet`, `desktop-en`, `phone-en` |
-| `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en` |
+| `board/list` | `phone` (2026-12-20) | `desktop`, `desktop-cleared`, `phone-cleared`, `desktop-board`, `desktop-en`, `phone-en`, `desktop-many`, `desktop-many-en`, `phone-failed` |
 | `board/board` | | `desktop`, `desktop-open`, `desktop-en`, `phone`, `phone-wait`, `phone-open`, `phone-en` |
 | `board/entry` | | `phone`, `phone-open`, `desktop`, `desktop-open` |
 | `board/matter` | | `page`, `page-phone`, `page-quiet`, `page-phone-quiet`, `page-en`, `page-phone-en`, `window`, `phone` |
-| `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `list-desktop-en`, `list-phone-en` |
+| `board/vault` | | `glance-phone`, `glance-desktop`, `list-phone`, `list-desktop`, `list-desktop-kinds`, `list-phone-kinds`, `list-desktop-others`, `open-desktop`, `open-phone`, `board-desktop`, `board-phone`, `list-desktop-en`, `list-phone-en` |
 | `board/decision` | | `desktop-1-brief`, `desktop-2-ask`, `desktop-3a-answer`, `desktop-3b-review`, `phone-1-brief`, `phone-2a-sent`, `phone-2b-answered`, `phone-3a-answer`, `phone-3b-voice` |
 | `board/forms` | | `desktop-many`, `desktop-text`, `phone-many`, `phone-text`, `desktop-approve`, `desktop-passkey`, `phone-approve-brief`, `phone-approve` |
 
@@ -785,6 +806,8 @@ on a prototype outside the repository; sections 7 and 8 are their specification.
   a cleared row leaving. And a list long enough to scroll inside its popover.
 - A Session that wrote an ask marked as stopping it and is not in 等待中
   (section 4.2).
+- A typed reply bound to an ask: what the composer shows when a conversation is
+  opened from a row, so that the reader sees which message their words answer.
 - An ask that needs more than buttons (several questions, an approval with
   Passkey): the full decision card is the material, and no way into it is
   designed.

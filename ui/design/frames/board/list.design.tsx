@@ -7,10 +7,12 @@
 // A row has three looks: open; replied to (the subject steps back, 「你 … 回过」 is the fact, the row stays);
 // only worth a look (lighter; it closes when opened). After × the list's foot says what was cleared and
 // offers 撤销.
+// On a desktop the buttons sit beside the words; more than two, or long labels, go under them (`desktop-many`).
+// A tap, a clear or an undo that did not go through is one line at the foot (`phone-failed`).
 // The owner picked this list on 2026-12-20 on the phone stills: `phone` is approved. The desktop popover,
 // the states after a tap and a clear, and English wait for his look.
 import { frames, type FrameSpec } from '../../frame';
-import { type Ask, asks, cleared, listed, replied } from '../../kit/board/asks';
+import { type Ask, asks, cleared, listed, manyButtons, replied } from '../../kit/board/asks';
 import { LivePage } from '../../kit/board/board';
 import type { BotKey } from '../../kit/board/cases';
 import type { Lang } from '../../kit/board/copy';
@@ -52,6 +54,9 @@ const designFrames: FrameSpec[] = frames([
   },
   { ...DRAFT, height: 1120, name: 'desktop-en', title: '清单 · 桌面 · 英文（只为看版式）', render: desktop(asks('en'), <AsksPopover className="absolute right-46 top-88 z-40">{list(asks('en'), 'pm', false, 'en')}</AsksPopover>, 'en') },
   { ...DRAFT_P, name: 'phone-en', title: '清单 · 手机 · 英文：按钮放不下一行就折行', render: phone(asks('en'), list(asks('en'), 'pm', true, 'en'), 'en') },
+  { ...DRAFT, name: 'desktop-many', title: '清单 · 桌面 · 按钮多于两个，或者字长：按钮落到那句话下面，和手机上一样；放得下的仍在右边', render: desktop(manyButtons(), <AsksPopover className="absolute right-46 top-72 z-40">{list(manyButtons(), 'pm', false)}</AsksPopover>) },
+  { ...DRAFT, name: 'desktop-many-en', title: '清单 · 桌面 · 按钮落到下面 · 英文', render: desktop(manyButtons('en'), <AsksPopover className="absolute right-46 top-72 z-40">{list(manyButtons('en'), 'pm', false, 'en')}</AsksPopover>, 'en') },
+  { ...DRAFT_P, name: 'phone-failed', title: '清单 · 手机 · 点的那一下没发出去：那一行回到原样，清单底下一行说出来', render: phone(asks(), <AsksList asks={listed(asks(), 'pm')} of={of('pm')} failed="answer" phone />) },
 ]);
 
 export default designFrames;

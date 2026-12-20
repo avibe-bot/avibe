@@ -149,6 +149,17 @@ export const withVault = (lang: Lang = 'zh', only?: string[]): Ask[] => {
   return [...requests, ...asks(lang)];
 };
 
+/** Two asks whose buttons do not fit beside their words, and one whose buttons do. */
+export const manyButtons = (lang: Lang = 'zh'): Ask[] => {
+  const t = (text: T) => text[lang === 'en' ? 1 : 0];
+  const rows: Row[] = [
+    { id: 'rollout', bot: 'pm', when: 'blocked', subject: ['这次灰度发布先放哪几个平台', 'Which platforms go into the first staged rollout'], age: ['45 分钟前', '45 min ago'], by: ['发布负责人', 'Release lead'], buttons: [['macOS', 'macOS'], ['Windows', 'Windows'], ['iOS TestFlight', 'iOS TestFlight'], ['全平台一起发', 'All platforms']] },
+    { id: 'window', bot: 'pm', when: 'today', subject: ['密钥轮换窗口要不要顺延到周一上午', 'Move the key rotation window to Monday morning?'], age: ['2 小时前', '2 h ago'], by: ['密钥轮换', 'Key rotation'], buttons: [['按原计划今晚 22:00 切，不等周一', 'Keep tonight at 22:00 and do not wait for Monday'], ['顺延到周一', 'Move to Monday']] },
+    { id: 'shots', bot: 'pm', when: 'whenever', subject: ['商店页的截图用哪一组', 'Which screenshots for the store page'], age: H3, by: ['商店上架', 'Store listing'], buttons: [['浅色', 'Light'], ['深色', 'Dark']] },
+  ];
+  return rows.map((row) => ({ id: row.id, bot: row.bot, when: row.when, expects: 'reply', subject: t(row.subject), age: t(row.age), by: row.by && t(row.by), buttons: row.buttons?.map(t) }));
+};
+
 const NORMAL = ['signing', 'weekly', 'notes', 'wrapup', 'outage'];
 /** The same day around noon: three for one Bot, one for the other, one to look at. */
 export const normalAsks = (lang: Lang = 'zh') => asks(lang).filter((ask) => NORMAL.includes(ask.id));
@@ -162,6 +173,10 @@ export const listed = (all: Ask[], bot?: BotKey | null): Ask[] =>
     .map((ask, index) => ({ ask, index }))
     .sort((a, b) => TIERS.indexOf(tierOf(a.ask)) - TIERS.indexOf(tierOf(b.ask)) || a.index - b.index)
     .map(({ ask }) => ask);
+
+/** On a desktop a row's buttons sit beside its words unless there are more than two of them or their labels
+ *  are long; then they go under the words, as they always do on a phone. */
+export const stacked = (buttons: string[] = []) => buttons.length > 2 || buttons.some((label) => label.length > 14) || buttons.join('').length > 22;
 
 /** What still wants a reply from the reader. Only these are counted (N 件找你, 还有 N 件). */
 export const open = (all: Ask[]) => all.filter((ask) => ask.expects === 'reply' && !ask.answered);

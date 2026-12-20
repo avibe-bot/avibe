@@ -111,11 +111,24 @@ export function LaneHead({ lane, lang, compact = false, asks = true }: { lane: L
   );
 }
 
+/** What waits on the reader from Sessions in no Bot's lane (a Session of no Bot, the command line): the
+ *  board's last lane is this head alone, named instead of faced, with the way to their list. Those Sessions
+ *  have no cards here. */
+export function OthersHead({ n, lang, compact = false }: { n: number; lang: Lang; compact?: boolean }) {
+  return (
+    <div className="flex min-w-0 items-center">
+      <b className={clsx('shrink-0 font-semibold tracking-tight text-muted', compact ? 'text-scope-row' : 'pl-9.75 text-scope-lead')}>{t(lang, 'live.asks.others')}</b>
+      <Asks n={n} lang={lang} className="ml-auto" />
+    </div>
+  );
+}
+
 /** The board on a desktop. `fold` caps the two quiet columns of each lane; the rest is one line (还有 N).
  *  `asks` is off where the page around the board already lists what waits on the reader. `counts` is off
  *  where the board is short enough that every card is in view (the page of one matter): a count there would
- *  only repeat the cards under it. 现场 itself keeps them: its quiet columns fold. */
-export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true, counts = true }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number; asks?: boolean; counts?: boolean }) {
+ *  only repeat the cards under it. 现场 itself keeps them: its quiet columns fold. `others` is how many asks
+ *  in no Bot's lane still want a reply. */
+export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true, counts = true, others = 0 }: { lanes: Lane[]; lang?: Lang; selected?: string; fold?: number; asks?: boolean; counts?: boolean; others?: number }) {
   return (
     <div className="flex flex-col gap-3">
       <div className={clsx(FLOAT, GRID, 'relative z-10 -mx-2 rounded-3xl px-6.5', counts ? 'pb-3.5 pt-3.25' : 'py-3.5')}>
@@ -143,6 +156,11 @@ export function Board({ lanes, lang = 'zh', selected, fold = 5, asks = true, cou
           </div>
         </section>
       ))}
+      {others > 0 && (
+        <section className={clsx(GLASS, 'rounded-3xl px-4.5 py-3.25 shadow-live-lane')}>
+          <OthersHead n={others} lang={lang} />
+        </section>
+      )}
     </div>
   );
 }
@@ -167,11 +185,11 @@ function PageTitle({ lanes, lang, phone = false }: { lanes: Lane[]; lang: Lang; 
 }
 
 /** The opened board as a desktop page. `panel` is the open card's panel, drawn over the right edge. */
-export function LivePage({ lanes, lang = 'zh', selected, panel }: { lanes: Lane[]; lang?: Lang; selected?: string; panel?: React.ReactNode }) {
+export function LivePage({ lanes, lang = 'zh', selected, panel, others }: { lanes: Lane[]; lang?: Lang; selected?: string; panel?: React.ReactNode; others?: number }) {
   return (
     <div className="relative flex h-full w-full flex-col gap-3.5">
       <PageTitle lanes={lanes} lang={lang} />
-      <Board lanes={lanes} lang={lang} selected={selected} />
+      <Board lanes={lanes} lang={lang} selected={selected} others={others} />
       <HandlePill lang={lang} className="absolute -bottom-4 left-1/2 z-20 -translate-x-1/2" />
       {panel && <div className="absolute -bottom-2 -right-2 -top-2 z-30 flex w-104">{panel}</div>}
     </div>
@@ -222,6 +240,7 @@ export function BoardPhone({
   embedded = false,
   asks = true,
   counts = true,
+  others = 0,
 }: {
   lanes: Lane[];
   lang?: Lang;
@@ -230,6 +249,8 @@ export function BoardPhone({
   embedded?: boolean;
   asks?: boolean;
   counts?: boolean;
+  /** How many asks in no Bot's lane still want a reply: a last head under the column in front. */
+  others?: number;
 }) {
   const next = PHASES[PHASES.indexOf(picked) + 1];
   // An empty column says so when it is the one in front; as the edge of the next column it stays blank.
@@ -248,6 +269,11 @@ export function BoardPhone({
             ))}
           </section>
         ))}
+        {front && others > 0 && (
+          <div className="px-0.5 pt-0.5">
+            <OthersHead n={others} lang={lang} compact />
+          </div>
+        )}
       </div>
     );
   };
