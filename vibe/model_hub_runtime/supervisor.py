@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, TypeVar
 
@@ -807,13 +807,16 @@ class EngineSupervisor:
                 if not self._oauth_grants_listed_locked(connection) or process.poll() is not None:
                     time.sleep(min(_STARTUP_POLL_INTERVAL_SECONDS, max(0.0, deadline - time.monotonic())))
                     continue
+                ready_at = time.monotonic()
+                connection = replace(connection, ready_at=ready_at)
+                self._connection = connection
                 self._last_check = _utc_now()
-                self._verified_at = time.monotonic()
+                self._verified_at = ready_at
                 logger.info(
                     "Model Hub engine startup outcome=ready managed_version=%s "
                     "elapsed_seconds=%.3f child_output_retained=false",
                     managed.get("version"),
-                    time.monotonic() - started_at,
+                    ready_at - started_at,
                 )
                 if self.lifecycle is None and isinstance(self.installer, EngineRuntimeManager):
                     manifest = self.installer._load_manifest(allow_network=False)
