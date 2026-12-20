@@ -426,3 +426,52 @@ the 120 s per-read idle bound. Native callers retain the 120 s prelude bound.
 This is a client-side resilience margin, not proof that a relay is healthy. The
 relay still needs its own request-body idle timeout, phase diagnostics, and
 attempt-ID propagation; those changes are tracked in the relay project.
+
+## Vibey first body byte (2026-12-20)
+
+This supersedes the initial 600 s wait above for retryable Vibey HTTP streams.
+The engine client gives each admitted attempt 300 s from dispatch through
+headers to the first nonempty body chunk. A ping counts; only the existing
+protocol observer decides when model output starts. After the first byte
+all inter-byte limits are unchanged. This is not a Turn or generation limit.
+
+After a short cut, the same Source/model gets the original 600 s patience on
+re-entry. A fresh backup still gets 300 s. If the ordinary walk runs out of
+hops, only pairs still owed a patient attempt can be retried in the next walk.
+A sibling's hard refusal does not suppress that retry and is not retried with
+it. Admission consumes the obligation. A fallback that outlived the admission
+window renews it only while a short-cut pair is still owed; eligibility and
+half-open ownership still apply. The short cut enters shared network recovery
+at 300 s, so concurrent callers can exhaust their own 120 s admission windows
+while a patient attempt owns the hop. Pinned requests, single-use handbacks and
+the final exact replay keep full patience because they cannot take ordinary
+recovery. No change to native
+clients, direct providers, non-streaming calls or replay permissions.
+
+For settled requests, `cache.stream_requests` records each instrumented gateway
+POST's completion, total milliseconds from client dispatch to terminal (including
+backoff and generation), and ordered engine hops. Each hop carries a Source ID,
+policy (short, patient retry of a cut pair, or full without a short cut), limit,
+first body and observed output times from engine dispatch, and limit if cut.
+Missing observations stay null. The final hop is the one to use for successful
+first-byte/output percentiles; do not time from the outer upload. No content,
+new rows or retention policy. Interrupted requests without a returned report,
+invalid or oversized chains and older builds lack these observations.
+
+After 24 hours run `vibe data query --sql-file docs/plans/model-hub-first-byte-counts.sql --limit 100`.
+The query counts a POST once per cut Source and also counts its last Source
+if uncut; don't sum across routes for a POST total. A repeated cut on the same
+Source is `cut_again` even if a sibling later answered. `slow_same_source`
+flags an answer whose retry also took at least the short limit to send a byte;
+investigate before release. Missing coverage is not a clean sample.
+
+For the 2027-01-04 review, run
+`vibe data query --sql-file docs/plans/model-hub-first-byte.sql --max-chars 0 --limit 100`.
+One row per settled POST with a short cut over the last 16 days, patient answers
+first. Use `--page 2` and so on; split the date range into smaller intervals if
+the query times out. The chain is in send order. A cut is a first-byte timeout;
+a non-cut is failed unless it completed the POST. A fresh backup's answer is
+not a patient answer. If any patient attempt answered, size the patience limit
+from those first bytes, not the POST total; otherwise remove the patient retry
+once the observation window has been verified. With all Sources silent, the
+first-byte budgets sum to 900 s per Source now, 300 s without that retry.

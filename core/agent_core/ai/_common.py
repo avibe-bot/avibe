@@ -134,8 +134,8 @@ class WireField:
 # (Anthropic's pings included), until the first model output, so a model that
 # thinks without streaming its thinking is silent here however healthy it is.
 # Only the gateway sees the upstream until then, so the gateway bounds that
-# wait on every attempt: 120 s of byte silence for the Sources whose streams
-# keep sending, this bound for the rest (docs/plans/model-hub-inference-
+# wait on each attempt: first body byte under the Hub prelude policy,
+# then the Source's inter-byte bound (docs/plans/model-hub-inference-
 # deadlines.md, "Vibey's wait before output"). Once headers arrive the gateway
 # forwards every byte, and this bound covers each next chunk again.
 CONNECT_TIMEOUT_S = 10.0
@@ -1882,6 +1882,37 @@ async def iter_sse_events(
         yield event
 
 
+def _stream_hops(headers: Mapping[str, str]) -> list[dict[str, Any]] | None:
+    """Accept only local hop identities, durations and deadline flags, never response text."""
+    raw = headers.get('x-avibe-stream-hops')
+    if not raw or len(raw) > 7168:
+        return None
+    try:
+        hops = json.loads(raw, object_pairs_hook=_unique_json_object)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(hops, list) or not 1 <= len(hops) <= 64:
+        return None
+    fields = {'source_id', 'policy', 'limit_ms', 'first_byte_ms', 'first_output_ms', 'cut_ms'}
+    for hop in hops:
+        if not isinstance(hop, dict) or hop.keys() != fields:
+            return None
+        if hop['policy'] not in ('short', 'patient', 'full'):
+            return None
+        limit = hop['limit_ms']
+        if type(limit) is not int or not 0 <= limit < 2**63 or hop['cut_ms'] not in (None, limit):
+            return None
+        source = hop['source_id']
+        if not isinstance(source, str) or not _SOURCE_ID.fullmatch(source):
+            return None
+        byte, output, cut = hop['first_byte_ms'], hop['first_output_ms'], hop['cut_ms']
+        if any(t is not None and (type(t) is not int or not 0 <= t < 2**63) for t in (byte, output, cut)):
+            return None
+        if (cut is not None and byte is not None) or (output is not None and (byte is None or output < byte)):
+            return None
+    return hops
+
+
 async def drive_sse_stream(
     client: httpx.AsyncClient,
     *,
@@ -1899,6 +1930,7 @@ async def drive_sse_stream(
     on_send: Callable[[int], None] | None = None,
     on_upload: Callable[[bytes, str | None], Awaitable[None]] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
+    stream_requests: list[dict[str, Any]] | None = None,
     on_http_error: Callable[[int, str], None] | None = None,
     bound_pin_handback: bool = False,
     capture_artifact: bool = True,
@@ -1927,9 +1959,19 @@ async def drive_sse_stream(
     deferred_capture = ResponseCapture() if capture_artifact and private_failure is not None else None
 
     receipt = None
+    hops = None
+
+    def finish_stream(*, answered: bool) -> None:
+        # Settle before yielding or waiting on diagnostics, once per gateway POST.
+        nonlocal hops
+        if hops and stream_requests is not None and sent_at is not None:
+            total_ms = round((time.monotonic() - sent_at) * 1000)
+            stream_requests.append(dict(hops=hops, answered=answered, total_ms=total_ms))
+            hops = None
 
     def complete_wire() -> None:
         nonlocal receipt
+        finish_stream(answered=True)
         if receipt is not None and successful_wires is not None:
             successful_wires.append(receipt)
             receipt = None
@@ -2015,6 +2057,8 @@ async def drive_sse_stream(
                     cancel,
                     timeout_s=None if gateway else PROVIDER_SILENCE_TIMEOUT_S,
                 )
+                if response is not None and gateway and stream_requests is not None:
+                    hops = _stream_hops(response.headers)
                 if response is not None and capture is not None:
                     capture.response(response.status_code, response.headers)
                 if response is None:
@@ -2035,6 +2079,7 @@ async def drive_sse_stream(
                             headers=response.headers,
                         )
                     else:
+                        finish_stream(answered=False)
                         if body is not None and on_http_error is not None:
                             on_http_error(response.status_code, body)
                         if body is None:
@@ -2112,6 +2157,8 @@ async def drive_sse_stream(
                                 break
                             if item is PAUSE_TURN:
                                 complete_wire()
+                            elif isinstance(item, HandOff):
+                                finish_stream(answered=False)
                             if item is PAUSE_TURN and attempt is not None:
                                 # A paused response's request ended normally; its continuation is another request.
                                 await _await_artifact(attempt.succeeded(), cancel)
@@ -2145,6 +2192,8 @@ async def drive_sse_stream(
             # Once the provider completed this POST, even a Stop during artifact cleanup cannot un-send it.
             if isinstance(candidate, Done):
                 complete_wire()
+            else:
+                finish_stream(answered=False)
             # Decided before the artifact's write is awaited: diagnostic storage never counts as provider silence.
             # A model refusal arrives as HTTP 200 SSE ``Done(stop_reason="refusal")``; keep its request/response
             # artifact under the same retention and limits as a provider error so the classifier input is inspectable.

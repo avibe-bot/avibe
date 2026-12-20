@@ -1152,7 +1152,7 @@ class Agent:
                         causes=self.cache_causes, fork=self._cache_fork,
                     ))
                     cache.update(prompt_pending=self.prompt_pending, prompt_notice=self.prompt_notice, successful_wires=[])
-                    request = replace(request, successful_wires=cache['successful_wires'])
+                    request = replace(request, successful_wires=cache['successful_wires'], stream_requests=[])
                     self._unsettled_wire_facts[id(cache)] = {
                         key: cache[key] for key in ('version', 'started_at', 'provider', 'model', 'protocol', 'successful_wires')
                     }
@@ -1228,6 +1228,8 @@ class Agent:
                         served = terminal.message if isinstance(terminal, Done) else terminal.partial
                         upstream = served.origin if served is not None else endpoint_origin(request.endpoint)
                         self._last_model_at[_cache_of(upstream)] = self.context.clock()
+                        if request.stream_requests:
+                            cache['stream_requests'] = request.stream_requests
                         self._cache_tracker.finish(cache, served, rows=self._rows)
                         if upload_size is not None and cache.get('input_tokens'):
                             upload_size(cache['input_tokens'])

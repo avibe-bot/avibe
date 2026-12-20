@@ -83,6 +83,52 @@ def test_vibey_overload_uses_backup_without_leaking_origin_or_pinned_content(tmp
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('mode', ['pinned', 'plain_thread', 'exact_replay'])
+async def test_vibey_single_send_keeps_full_first_byte_patience(tmp_path, monkeypatch, mode):
+    """MH-RUNTIME-013: the short deadline is unsafe when there is no ordinary retry."""
+    from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
+    from vibe.model_hub_runtime import client as transport
+
+    monkeypatch.setattr(transport, '_VIBEY_FIRST_BYTE_SECONDS', 0.15)
+    replay = mode == 'exact_replay'
+    source = (_source('src_primary01', 'Primary') if replay else
+              _source('src_primary01', 'Primary', vendor='anthropic', protocol='anthropic'))
+    service = _vibey_service(tmp_path, [source])
+    clock = Clock()
+    service.now, service.recovery = clock.now, clock.policy()
+    calls = []
+    final = output('winner') + ending() if replay else b''.join(WIRE['anthropic'][:3])
+
+    async def respond(request):
+        calls.append(await request.json())
+        if replay and len(calls) == 1:
+            dropped = event({'type': 'error', 'error': {'code': 'upstream_http2_stream_error'}})
+            return web.Response(body=output('discarded') + dropped, content_type='text/event-stream')
+        await asyncio.sleep(0.3)
+        return web.Response(body=final, content_type='text/event-stream')
+
+    async with loopback_engine(tmp_path, service, respond):
+        gateway = ModelHubTurnGateway(service)
+        try:
+            base, token = await gateway.endpoint(
+                'vibey', process_scope='single', turn_id='turn_single', requested_model_id='menu-alias',
+                resolved_model_id='shared-model', source_id=source.id,
+            )
+            headers = {'Authorization': f'Bearer {token}', 'x-avibe-turn-id': 'turn_single'}
+            if not replay:
+                headers.update({'x-avibe-pin-source': source.id, 'x-avibe-pin-model': 'shared-model'})
+                if mode == 'plain_thread':
+                    headers[THREAD_RECOVERY_HEADER] = '1'
+            endpoint = 'responses' if replay else 'messages'
+            async with aiohttp.ClientSession(trust_env=False) as client:
+                async with client.post(f'{base}/v1/{endpoint}', headers=headers,
+                                       json={'model': 'shared-model', 'stream': True}) as response:
+                    assert response.status == 200 and await response.read() == final
+            assert len(calls) == (2 if replay else 1)
+        finally:
+            await gateway.close()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_initial_response_waits_for_terminal_and_owns_spool_until_cleanup(tmp_path, monkeypatch, cancel):
     """MH-RETRY-OVERLOAD-002: no early downstream bytes, bounded RAM, disconnect cleanup."""

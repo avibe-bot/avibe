@@ -1025,6 +1025,7 @@ class AnthropicAdapter(ProviderAdapter):
                     gateway=self._gateway,
                     translate=translate,
                     successful_wires=request.successful_wires,
+                    stream_requests=request.stream_requests,
                     on_upload=(lambda body, source: request.on_upload(
                         attempt.full_body if attempt and attempt.full_body else body, source,
                     )) if request.on_upload and not continuations else None,

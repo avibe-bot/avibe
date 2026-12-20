@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Final, Mapping
 
 if TYPE_CHECKING:
@@ -36,6 +38,25 @@ def forwarded_caller_headers(backend: str) -> frozenset[str]:
     return FORWARDED_CALLER_HEADERS
 
 
+@dataclass
+class VibeyStream:
+    """One gateway POST, shared by every re-rendered hop, never sent upstream."""
+
+    patient: bool = False
+    early_cut: bool = False
+    # Only a previously cut (Source, model) gets full patience on re-entry.
+    cut_hops: set[tuple[str, str]] = field(default_factory=set)
+    hops: list[dict[str, Any]] = field(default_factory=list)
+
+    def headers(self) -> dict[str, str]:
+        # Local gateway only. Never let diagnostics overflow a header or
+        # publish a truncated chain whose last hop looks like the winner.
+        if not self.hops or len(self.hops) > 64:
+            return {}
+        value = json.dumps(self.hops, separators=(',', ':'))
+        return {'x-avibe-stream-hops': value} if len(value) <= 7168 else {}
+
+
 class ModelHubRequest(dict[str, Any]):
     """Raw request body plus the protocol spoken by the local caller."""
 
@@ -55,8 +76,10 @@ class ModelHubRequest(dict[str, Any]):
         thread_calls: frozenset[tuple[str,str]] = frozenset(),
         plain_thread_recovery: bool = False,
         single_attempt: bool = False,
+        vibey_stream: VibeyStream | None = None,
     ) -> None:
         super().__init__(payload)
+        self.vibey_stream = vibey_stream
         self.single_attempt = single_attempt
         self.buffer_responses = buffer_responses  # gateway owns the uncommitted first stream
         self.protocol = protocol
@@ -90,7 +113,7 @@ class ModelHubRequest(dict[str, Any]):
             primary_origin=self.primary_origin, pinned_hop=self.pinned_hop, single_attempt=self.single_attempt,
             pin_identity_claim=self.pin_identity_claim, speed=self.speed, thread_calls=self.thread_calls,
             buffer_responses=self.buffer_responses, source_probe=self.source_probe,
-            plain_thread_recovery=self.plain_thread_recovery,
+            plain_thread_recovery=self.plain_thread_recovery, vibey_stream=self.vibey_stream,
         )
 
 

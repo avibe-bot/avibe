@@ -135,14 +135,18 @@ class RecoveryRequest:
     # refuses a replay if re-rendering changes the payload (e.g. opaque history).
     buffered_body: Mapping[str, Any] | None = field(default=None, repr=False)
     resending: bool = False
-    # A hard failure this request itself observed ends it with that verdict.
+    # An unrelated refusal must not cancel a cut hop's patient re-admission.
+    # Removed on admission, not when a candidate is merely inspected.
+    owed_hops: set[tuple[str, str]] = field(default_factory=set)
     non_retryable_failure: bool = False
     # Carried across walks so a later blocked walk still names what failed.
     last_upstream_failure: TurnUpstreamFailure | None = None
     quota: QuotaNotice | None = None
 
-    def start(self) -> None:
-        if self.started is None:
+    def start(self, *, after_first_byte_cut: bool = False) -> None:
+        # A previous attempt may have consumed the whole admission window.
+        # Only actual progress with an unserved short cut can renew it.
+        if self.started is None or (after_first_byte_cut and self.expired):
             self.started = self.policy.monotonic()
             self.started_at = self.policy.now()
             self.window_end = self.started_at + timedelta(seconds=self.policy.window_seconds)

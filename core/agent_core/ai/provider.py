@@ -171,6 +171,8 @@ class ModelRequest:
     on_upload: Callable[[bytes, str | None], Awaitable[None]] | None = field(default=None, compare=False, repr=False)
     # One receipt per completed adapter POST, including completed pause_turn subrequests.
     successful_wires: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
+    # Per gateway POST (including failures), independent of successful-upload accounting.
+    stream_requests: list[dict[str, Any]] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
