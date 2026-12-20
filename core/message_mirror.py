@@ -561,6 +561,28 @@ def _trace_ids_from_context(context: MessageContext) -> tuple[Optional[str], Opt
     return turn_id, run_id
 
 
+def persist_room_envelope(conn, session_id: str, body: str, envelope: dict[str, str],
+                          native_message_id: str | None) -> None:
+    """Mirror an authorized room send on the receipt transaction, never a second writer."""
+    if not body:
+        envelope_store.record(conn, message_id=None, session_id=session_id, envelope=envelope,
+                              created_at=messages_service.canonical_message_timestamp(_now()), allow_open=False)
+        return
+    session = _session_row(conn, session_id)
+    if not session:
+        raise LookupError(session_id)
+    author_id, author_name = assistant_history.mirror_author(
+        conn, session['agent_id'], session['agent_name'], session['agent_backend'],
+    )
+    row = messages_service.append(
+        conn, scope_id=session['scope_id'], session_id=session_id, platform='avibe', author='agent',
+        source='agent', author_id=author_id, author_name=author_name, message_type='assistant',
+        text=body, content={'kind': 'assistant', 'envelope': envelope}, native_message_id=native_message_id,
+    )
+    envelope_store.record(conn, message_id=row['id'], session_id=session_id,
+                          envelope=envelope, created_at=row['created_at'])
+
+
 def persist_agent_message(
     context: MessageContext,
     canonical_type: str,

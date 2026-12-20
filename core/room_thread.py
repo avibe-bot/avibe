@@ -95,7 +95,11 @@ def _replies(conn, session_id, room, row):
         receipt = json.loads(claims.get(_claim_path(call)[2:], "{}"))
         args = block["arguments"]
         if receipt.get("ok") is True and receipt.get("room") == room and args.get("room") == room:
-            item = {"id": receipt["message_id"], "direction": "out", "text": args["text"].strip()}
+            # An explicit empty body is a silent close, not a reply or an answer witness.
+            body = receipt['display_text'] if 'display_text' in receipt else args['text'].strip()
+            if not body:
+                continue
+            item = {"id": receipt["message_id"], "direction": "out", "text": body}
             if receipt.get("reply_to_applied"):
                 item["in_reply_to"] = args["reply_to"]
             yield item

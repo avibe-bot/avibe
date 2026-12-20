@@ -83,9 +83,14 @@ class ReplyTool:
             if receipt["room"].startswith("avibe::channel::"):
                 from core.inbox_events import bus
 
-                failure = await asyncio.to_thread(claim, self.engine, call, receipt, reply_to=arguments.get("reply_to"))
+                envelope = receipt.pop('_envelope', None)
+                failure = await asyncio.to_thread(
+                    claim, self.engine, call, receipt, reply_to=arguments.get('reply_to'), room_envelope=envelope,
+                )
                 if failure:
                     return receipt_result(failure)
+                if 'message_id' not in receipt:
+                    return receipt_result(receipt)  # A silent close has no room event.
                 try:
                     bus.publish("room.message", {"room": receipt["room"], "message_id": receipt["message_id"], "direction": "out"})
                 except Exception:
@@ -139,16 +144,10 @@ class ReplyTool:
                 raise Refused("failed")
             if ctx.cancel.cancelled or not self.live():
                 raise Refused("bot_unavailable")
-            context = MessageContext(
-                user_id=room.scope_id if room.is_dm else "",
-                channel_id=room.scope_id,
-                platform=platform,
-                thread_id=room.thread_id,
-                platform_specific={"agent_session_id": self.session_id},
-            )
+            receipt = {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to)}
             if parsed.envelope:
-                await self._persist_envelope(context, body, parsed.envelope)
-            return {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to)}
+                receipt['_envelope'] = (body, parsed.envelope)
+            return receipt
         body = _without_broadcast(platform, body)
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
         if parsed.envelope and not body:

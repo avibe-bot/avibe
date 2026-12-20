@@ -201,7 +201,7 @@ class Digests:
             open_envelopes = await asyncio.to_thread(_open_envelopes, self.engine, sid, authority)
             open_rows_handed_in = len(open_envelopes)
             prompt = question(started, previous and previous['digest'], language, open_envelopes)
-            parsed, usage = await asyncio.wait_for(ask(prompt, transport.send, guards), timeout=120)
+            parsed, usage = await asyncio.wait_for(ask(prompt, transport.send, guards, usage_out=usage), timeout=120)
             digest = dict(**parsed, started_at=started.isoformat(), finished_at=_now().isoformat(),
                           context_seq=prefix.context_seq, projection=prefix.projection, model=prefix.model, usage=usage)
         except Rejected as exc:

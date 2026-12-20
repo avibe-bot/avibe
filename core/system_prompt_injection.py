@@ -441,9 +441,9 @@ def build_system_prompt_blocks(
     if include_codex_generated_images:
         blocks.append(_codex_generated_images_block())
     blocks.append(render_prompt_block("show-pages-prompt"))
+    if _session_whiteboard_enabled(context):
+        blocks.append(render_prompt_block("message-envelope-prompt"))
     if include_quick_replies:
-        if _session_whiteboard_enabled(context):
-            blocks.append(render_prompt_block("message-envelope-prompt"))
         blocks.append(render_prompt_block("quick-replies-prompt"))
     if vault_skill_available:
         blocks.append(render_prompt_block("vault-routing-prompt"))

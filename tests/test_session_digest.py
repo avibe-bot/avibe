@@ -511,6 +511,39 @@ async def test_local_refusal_withdraws_but_cancellation_after_admission_leaves_a
             assert row is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop, count', [('length', 1), ('tool_use', 2)])
+async def test_failed_digest_run_keeps_all_reported_usage(engine, monkeypatch, stop, count):
+    """An admitted but rejected side answer used to lose every response's metering at settlement."""
+    from core.agent_core.messages import Usage
+    from modules.agents.vibey.side_question import SideTransport
+
+    async def send(self, tail, guards):
+        self.admitted = True
+        blocks = (ToolCallBlock('t', 'bash'),) if stop == 'tool_use' else (TextBlock('partial'),)
+        return AssistantMessage(blocks, Origin('anthropic', 'anthropic', 'm'), stop,
+                                usage=Usage(input_tokens=3, cache_read_tokens=5, cache_write_tokens=7, output_tokens=11))
+
+    monkeypatch.setattr(SideTransport, 'send', send)
+    controller = SimpleNamespace(model_hub_runtime=SimpleNamespace(service=None), config=SimpleNamespace(language='en'))
+    service = Digests(engine, controller)
+    with engine.begin() as conn:
+        store.update_settings(conn, {'enabled': True})
+    await service.initialize()
+    ep = ModelEndpoint('anthropic', 'http://local.invalid', 'm', 'unbound', provider='anthropic',
+                       source_id='src_abcdefgh', source_identity='identity', via_hub=True)
+    uploaded, _ = service.sent.capture('parent', 'm', ModelRequest(ep, '', (), (), 100), 7, '')
+    await uploaded(b'{"messages":[{"role":"user","content":"Old"}]}', ep.source_id)
+    result = await service.refresh('parent', None, True, authority=instance_owner_context())
+    assert result['code'] == 'failed'
+    with engine.connect() as conn:
+        run = conn.exec_driver_sql('SELECT * FROM session_digest_runs').mappings().one()
+        assert run['outcome'] == ('tools' if count == 2 else 'model')
+        assert (run['fresh_tokens'], run['cache_read_tokens'], run['cache_write_tokens'], run['output_tokens']) == (
+            3 * count, 5 * count, 7 * count, 11 * count,
+        )
+
+
 def _events(hosted=False, cache_read=0):
     frames = [dict(type='message_start', message=dict(type='message', role='assistant', model='m', id='1',
         content=[], usage=dict(input_tokens=123, cache_read_input_tokens=cache_read, output_tokens=1)))]

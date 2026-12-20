@@ -27,7 +27,8 @@ class Rejected(Exception):
 
 
 async def ask(question: Question, send: Callable[[tuple, Guards], Awaitable[AssistantMessage]],
-              guards: Guards = Guards()) -> tuple[Any, dict]:
+              guards: Guards = Guards(), *, usage_out: dict[str, int] | None = None) -> tuple[Any, dict]:
+    """Expose metering before validation so rejection or cancellation cannot discard a paid response."""
     tail = (UserMessage((TextBlock(question.text),)),)
     usage = dict(input_tokens=0, cache_read_tokens=0, cache_write_tokens=0, output_tokens=0)
     if guards.admit:
@@ -37,6 +38,8 @@ async def ask(question: Question, send: Callable[[tuple, Guards], Awaitable[Assi
         if answer.usage:
             for key in usage:
                 usage[key] += getattr(answer.usage, key)
+            if usage_out is not None:
+                usage_out.update(usage)
         if not answer.tool_calls:
             if answer.stop_reason != 'stop':
                 raise Rejected('model', 'interrupted')

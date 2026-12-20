@@ -302,7 +302,8 @@ session_status = Table(
 session_digest_runs = Table(
     "session_digest_runs", metadata,
     Column("id", String, primary_key=True),
-    Column("session_id", String, ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False),
+    # Reclaimed with session_status by the session deletion transaction.
+    Column("session_id", String, nullable=False),
     Column("started_at", String, nullable=False),
     Column("finished_at", String, nullable=False),
     Column("outcome", String, nullable=False),

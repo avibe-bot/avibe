@@ -25,7 +25,6 @@ def upgrade() -> None:
         sa.Column("output_tokens", sa.Integer(), nullable=False, server_default=sa.text("0")),
         sa.Column("seconds", sa.Float(), nullable=False, server_default=sa.text("0")),
         sa.Column("open_rows_handed_in", sa.Integer(), nullable=False, server_default=sa.text("0")),
-        sa.ForeignKeyConstraint(["session_id"], ["agent_sessions.id"], ondelete="CASCADE"),
         if_not_exists=True,
     )
     op.create_index(
