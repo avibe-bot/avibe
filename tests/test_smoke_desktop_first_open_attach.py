@@ -5,6 +5,8 @@ from dataclasses import replace
 import hashlib
 from pathlib import Path
 import re
+import signal
+import subprocess
 
 import pytest
 import yaml
@@ -393,6 +395,61 @@ def test_assert_post_quit_alive_checks_survival(
                 health_payload=health,
             )
         assert exc_info.value.reason == expected_reason
+
+
+def test_quit_app_gracefully_requires_normal_appkit_exit_zero(monkeypatch):
+    calls: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, *, pid: int = 7777, poll_result: int | None = None, wait_result: int | Exception = 0) -> None:
+            self.pid = pid
+            self._poll_result = poll_result
+            self._wait_result = wait_result
+
+        def poll(self) -> int | None:
+            return self._poll_result
+
+        def wait(self, timeout: float | None = None) -> int:
+            if isinstance(self._wait_result, Exception):
+                raise self._wait_result
+            return self._wait_result
+
+    def fake_run(cmd: list[str], **_kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(attach.subprocess, "run", fake_run)
+    attach.quit_app_gracefully(FakeProc(pid=7777, wait_result=0))  # type: ignore[arg-type]
+    assert len(calls) == 1
+    assert calls[0][:4] == ["/usr/bin/osascript", "-l", "JavaScript", "-e"]
+    assert calls[0][-2:] == ["--", "7777"]
+    assert "runningApplicationWithProcessIdentifier" in calls[0][4]
+    assert "bot.avibe.desktop" in calls[0][4]
+    assert "if (!app.terminate)" in calls[0][4]
+    assert "app.terminate()" not in calls[0][4]
+
+    # Abrupt SIGTERM termination must NOT pass the graceful-quit gate.
+    with pytest.raises(attach.AttachAssertionError) as sig_exc:
+        attach.quit_app_gracefully(FakeProc(wait_result=-signal.SIGTERM))  # type: ignore[arg-type]
+    assert sig_exc.value.reason == f"app_quit_exit_{-signal.SIGTERM}"
+
+    # Non-zero exit must fail.
+    with pytest.raises(attach.AttachAssertionError) as exit_exc:
+        attach.quit_app_gracefully(FakeProc(wait_result=1))  # type: ignore[arg-type]
+    assert exit_exc.value.reason == "app_quit_exit_1"
+
+    # Hanging on a modal quit dialog must fail on timeout.
+    with pytest.raises(attach.AttachAssertionError) as timeout_exc:
+        attach.quit_app_gracefully(
+            FakeProc(wait_result=subprocess.TimeoutExpired(cmd="avibe", timeout=30))  # type: ignore[arg-type]
+        )
+    assert timeout_exc.value.reason == "app_quit_timeout"
+
+    # Refused quit request must fail before waiting.
+    monkeypatch.setattr(attach.subprocess, "run", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1))
+    with pytest.raises(attach.AttachAssertionError) as req_exc:
+        attach.quit_app_gracefully(FakeProc(wait_result=0))  # type: ignore[arg-type]
+    assert req_exc.value.reason == "app_quit_request_failed"
 
 
 def test_missing_dmg_signature_fails_before_dmg_download_or_install(monkeypatch, tmp_path: Path):

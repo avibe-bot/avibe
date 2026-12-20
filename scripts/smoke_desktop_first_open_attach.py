@@ -10,7 +10,6 @@ from pathlib import Path
 import platform
 import plistlib
 import re
-import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -37,6 +36,17 @@ BOOTSTRAP_RECORD_RE = re.compile(
     r'(?P<fields>(?: [A-Za-z0-9_.-]+="(?:\\.|[^"\\])*")*)$'
 )
 BOOTSTRAP_FIELD_RE = re.compile(r' ([A-Za-z0-9_.-]+)="((?:\\.|[^"\\])*)"')
+JXA_QUIT_BY_PID = (
+    'ObjC.import("AppKit");\n'
+    "function run(argv) {\n"
+    '  const raw = String(argv[0] ?? "");\n'
+    '  if (!/^[1-9][0-9]*$/.test(raw)) { throw new Error("invalid_pid"); }\n'
+    "  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(raw));\n"
+    '  if (!app || app.isNil()) { throw new Error("app_not_found"); }\n'
+    '  if (ObjC.unwrap(app.bundleIdentifier) !== "bot.avibe.desktop") { throw new Error("bundle_mismatch"); }\n'
+    '  if (!app.terminate) { throw new Error("terminate_refused"); }\n'
+    "}\n"
+)
 
 STAGES = (
     "admission",
@@ -460,6 +470,28 @@ def _detach_dmg(mount: Path) -> None:
         intel_smoke.command("/usr/bin/hdiutil", "detach", "-force", mount)
 
 
+def quit_app_gracefully(proc: subprocess.Popen[bytes], *, timeout: float = 30.0) -> None:
+    """Request a normal AppKit quit for this exact child and require clean exit 0."""
+    if proc.poll() is not None:
+        raise AttachAssertionError("app_exited_before_quit")
+    result = subprocess.run(
+        ["/usr/bin/osascript", "-l", "JavaScript", "-e", JXA_QUIT_BY_PID, "--", str(proc.pid)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise AttachAssertionError("app_quit_request_failed")
+    try:
+        exit_code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise AttachAssertionError("app_quit_timeout") from exc
+    if exit_code != 0:
+        raise AttachAssertionError(f"app_quit_exit_{exit_code}")
+
+
 def run(evidence: Evidence, root: Path) -> None:
     tag = os.environ.get("RELEASE_TAG", "")
     with evidence.stage("admission"):
@@ -650,9 +682,9 @@ def run(evidence: Evidence, root: Path) -> None:
             evidence.data["diff_summary"] = summary
 
         with evidence.stage("app_quit"):
-            intel_smoke.require(app_proc is not None and app_proc.poll() is None)
-            app_proc.terminate()
-            intel_smoke.require(app_proc.wait(timeout=15) in (0, -signal.SIGTERM))
+            intel_smoke.require(app_proc is not None)
+            assert app_proc is not None
+            quit_app_gracefully(app_proc)
 
         with evidence.stage("service_alive_after_quit"):
             time.sleep(2)
