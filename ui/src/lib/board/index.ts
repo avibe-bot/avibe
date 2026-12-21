@@ -112,6 +112,7 @@ export {
   firstNonEmptyPhase,
   foldBoardColumn,
   isQuietPhase,
+  orderColumnCards,
   sessionDisplayTitle,
   type BoardCard,
   type BoardLane,

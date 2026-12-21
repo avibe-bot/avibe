@@ -1,8 +1,9 @@
 // Pure view-model derivation for 现场's opened four-column board (`Board` and `BoardPhone`).
-// Keeps column grouping, in-column ordering (warm/stopped first, then open-ask, then rest),
+// Keeps column grouping, in-column ordering (stopped, open ask, the cards others hang under, then
+// the rest; latest change first inside each group),
 // per-column folding (at most 5 per lane in every column on both desktop and phone, never hiding
 // stopped or unanswered-ask cards), and phone first-column selection deterministic and testable.
-import type { BotAvatar } from '@/lib/bots';
+import { BOT_SESSION_ID_PREFIX, type BotAvatar } from '@/lib/bots';
 
 import {
   BOARD_PHASES,
@@ -10,6 +11,7 @@ import {
   countUnderLetters,
   underCountsTotal,
   type BoardBot,
+  type BoardOmittedByState,
   type BoardPhase,
   type BoardSession,
   type BoardUnderCounts,
@@ -127,7 +129,7 @@ export interface BoardCard {
 export interface BoardLaneColumn {
   phase: BoardPhase;
   quiet: boolean;
-  /** All Sessions in this lane and column, ordered: stopped (`hold`) first, then `hasAsk`, then rest. */
+  /** All Sessions in this lane and column, in `orderColumnCards` order. */
   sessions: BoardCard[];
   /** Folded slice (up to `fold` cards, always retaining every `hold`/`hasAsk` card). */
   shown: BoardCard[];
@@ -152,12 +154,16 @@ export interface BoardLane {
 
 export interface BoardViewModel {
   lanes: BoardLane[];
-  /** Total Sessions in each column across all rendered lanes. */
+  /** Cards in each column across all rendered lanes. */
   counts: Record<BoardPhase, number>;
+  /** Columns the feed left cards out of (`omitted_by_state`): their head count carries a plus. */
+  countsCut: Record<BoardPhase, boolean>;
   /** Number of Bot lanes (`lanes.filter((lane) => lane.bot !== null).length`). */
   botCount: number;
-  /** Total Sessions across all rendered lanes. */
+  /** Cards across all rendered lanes: the sum of the four column heads. */
   totalSessions: number;
+  /** True when the feed left cards out (`omitted > 0`): the title's count carries a plus. */
+  totalCut: boolean;
   /** First column with at least one Session (phone landing & reset target). */
   firstNonEmptyPhase: BoardPhase;
   /** True when the ask read was truncated, so lane ask counts render as `N+`. */
@@ -172,8 +178,12 @@ export interface DeriveBoardInput {
   asks: readonly EnvelopeRow[];
   /** True when `GET /api/inbox/envelopes` reported `truncated: true`. */
   asksTruncated?: boolean;
-  /** True uncapped Session count today when provided by `GET /api/board` (used as given for header count). */
-  total?: number;
+  /** Cards the feed left out (`omitted`); a positive value puts a plus on the title's count. */
+  omitted?: number;
+  /** Per-column cards the feed left out (`omitted_by_state`); a positive value puts a plus on that head. */
+  omittedByState?: BoardOmittedByState;
+  /** A Bot's own permanent Session id (`ses_<handle>` when absent or unknown). */
+  botSessionIdFor?: (handle: string) => string | null;
   avatarFor?: (handle: string) => BotAvatar | null;
   nameFor?: (handle: string, fallback: string) => string;
   /** Words for untitled Sessions (`sessionDisplayTitle`); without them an absent title is empty. */
@@ -192,11 +202,39 @@ function trimOrNull(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function stateAtMs(card: BoardCard): number {
+  const ms = Date.parse(card.stateAt);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * Order inside one column of one lane: stopped for the reader; with an open ask; the cards
+ * others hang under (the Bot's own Session first, then cards with a dot row); then the rest.
+ * Inside each group the latest change comes first, so the fold (five) hides leaves first.
+ */
+export function orderColumnCards(
+  cards: readonly BoardCard[],
+  botSessionId: string | null = null,
+): BoardCard[] {
+  const rank = (card: BoardCard): number => {
+    if (card.hold) return 0;
+    if (card.hasAsk) return 1;
+    if (botSessionId !== null && card.id === botSessionId) return 2;
+    if ((card.underTotal ?? card.under?.length ?? 0) > 0) return 3;
+    return 4;
+  };
+  return cards
+    .map((card, index) => ({ card, index, rank: rank(card), at: stateAtMs(card) }))
+    .sort((a, b) => a.rank - b.rank || b.at - a.at || a.index - b.index)
+    .map(({ card }) => card);
+}
+
 function buildLaneColumns(
   laneSessions: readonly BoardSession[],
   openAskSessionIds: ReadonlySet<string>,
   fold: number,
   counts: Record<BoardPhase, number>,
+  botSessionId: string | null,
   titleWords: SessionTitleWords | undefined,
 ): Record<BoardPhase, BoardLaneColumn> {
   const columns = {} as Record<BoardPhase, BoardLaneColumn>;
@@ -205,7 +243,7 @@ function buildLaneColumns(
     const quiet = isQuietPhase(phase);
     const cards: BoardCard[] = laneSessions
       .filter((session) => session.state === phase)
-      .map((session, index) => {
+      .map((session) => {
         const hold = session.blocked === true;
         const hasAsk =
           hold ||
@@ -223,43 +261,34 @@ function buildLaneColumns(
         const parent = trimOrNull(session.dispatched_by_title);
         const { title, fromIsTitle } = sessionDisplayTitle(session.title, parent, titleWords);
         return {
-          index,
-          card: {
-            id: session.session_id,
-            title,
-            fromIsTitle,
-            phase,
-            line: trimOrNull(session.line),
-            lineAt: trimOrNull(session.line_at),
-            waitsOn: trimOrNull(session.waits_on),
-            stateAt: session.state_at,
-            parentId: trimOrNull(session.dispatched_by_session_id),
-            parent,
-            risen: session.risen === true,
-            under,
-            underTotal,
-            underCounts,
-            synthesized: session.synthesized === true,
-            hold,
-            hasAsk,
-          },
+          id: session.session_id,
+          title,
+          fromIsTitle,
+          phase,
+          line: trimOrNull(session.line),
+          lineAt: trimOrNull(session.line_at),
+          waitsOn: trimOrNull(session.waits_on),
+          stateAt: session.state_at,
+          parentId: trimOrNull(session.dispatched_by_session_id),
+          parent,
+          risen: session.risen === true,
+          under,
+          underTotal,
+          underCounts,
+          synthesized: session.synthesized === true,
+          hold,
+          hasAsk,
         };
-      })
-      .sort(
-        (a, b) =>
-          Number(b.card.hold) - Number(a.card.hold) ||
-          Number(b.card.hasAsk) - Number(a.card.hasAsk) ||
-          a.index - b.index,
-      )
-      .map(({ card }) => card);
+      });
+    const ordered = orderColumnCards(cards, botSessionId);
 
-    const { shown, overflowCount } = foldBoardColumn(cards, phase, fold);
-    counts[phase] += cards.length;
+    const { shown, overflowCount } = foldBoardColumn(ordered, phase, fold);
+    counts[phase] += ordered.length;
 
     columns[phase] = {
       phase,
       quiet,
-      sessions: cards,
+      sessions: ordered,
       shown,
       overflowCount,
     };
@@ -275,11 +304,12 @@ function buildLaneColumns(
  * - Warm dot (`hold`) and solid first-in-等待中 card come strictly from `session.blocked`, never inferred from `asks` or `asks_open`.
  * - 「找你」 (`hasAsk`) shows when `session.blocked`, `session.asks_open > 0`, or an unanswered open reply envelope in `asks` matches the Session.
  * - A Session's column is always its own `session.state` (`stuck | go | wait | done`).
- * - Inside every column, stopped Sessions (`hold`) come first, then Sessions with an open
- *   reply ask (`hasAsk`), then the rest (stable within each bucket).
+ * - Inside every column the order is `orderColumnCards`: stopped (`hold`), open ask (`hasAsk`),
+ *   the Bot's own Session, cards with a dot row, then the rest; latest change first in each group.
  * - Every column (`stuck`, `go`, `wait`, `done`) folds to at most `fold` (default 5) cards per lane
  *   on both desktop and phone, never hiding stopped (`hold`) or unanswered-ask (`hasAsk`) cards;
- *   column head counts, Strip dots, and summary dots always count all `sessions`.
+ *   column head counts, Strip dots, and summary dots always count all `sessions`; the title's
+ *   count is the sum of the column heads, with a plus where the feed left cards out.
  * - Sessions with `lane_bot_handle === null` (and null-lane asks) form one last lane, 「其他会话」,
  *   omitted whenever it has neither Sessions nor listed asks (unless `keepOtherLane` is true).
  * - Sessions whose non-null `lane_bot_handle` does not match any Bot in `bots` are omitted.
@@ -289,8 +319,10 @@ export function deriveBoard({
   sessions,
   asks,
   asksTruncated = false,
-  total,
+  omitted = 0,
+  omittedByState,
   titleWords,
+  botSessionIdFor,
   avatarFor,
   nameFor,
   otherName,
@@ -327,7 +359,15 @@ export function deriveBoard({
 
   const lanes: BoardLane[] = bots.map((bot) => {
     const botSessions = sessionsByBot.get(bot.handle) ?? [];
-    const columns = buildLaneColumns(botSessions, openAskSessionIds, fold, counts, titleWords);
+    const botSessionId = botSessionIdFor?.(bot.handle) ?? `${BOT_SESSION_ID_PREFIX}${bot.handle}`;
+    const columns = buildLaneColumns(
+      botSessions,
+      openAskSessionIds,
+      fold,
+      counts,
+      botSessionId,
+      titleWords,
+    );
     const botAsks = listed(asks, bot.handle);
     listedAskTotal += botAsks.length;
     const botAskCounts = askCounts(botAsks, asksTruncated);
@@ -356,23 +396,25 @@ export function deriveBoard({
       avatar: null,
       askCount: otherAskCounts.reply,
       asksTruncated: otherAskCounts.truncated,
-      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts, titleWords),
+      columns: buildLaneColumns(otherSessions, openAskSessionIds, fold, counts, null, titleWords),
     });
   }
 
   const renderedSessions = counts.stuck + counts.go + counts.wait + counts.done;
-  const totalSessions =
-    typeof total === 'number' && Number.isFinite(total) && total >= 0
-      ? Math.floor(total)
-      : renderedSessions;
+  const countsCut = {} as Record<BoardPhase, boolean>;
+  for (const phase of BOARD_PHASES) countsCut[phase] = (omittedByState?.[phase] ?? 0) > 0;
+  // Blocked waits are their own cut class on the server; they belong to 等待中's head.
+  if ((omittedByState?.b ?? 0) > 0) countsCut.wait = true;
   const botCount = lanes.filter((lane) => lane.bot !== null).length;
   const visible = lanes.length > 0 && (renderedSessions > 0 || listedAskTotal > 0);
 
   return {
     lanes,
     counts,
+    countsCut,
     botCount,
-    totalSessions,
+    totalSessions: renderedSessions,
+    totalCut: omitted > 0 || BOARD_PHASES.some((phase) => countsCut[phase]),
     firstNonEmptyPhase: firstNonEmptyPhase(counts),
     asksTruncated,
     visible,

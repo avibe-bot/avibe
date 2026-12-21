@@ -240,7 +240,7 @@ describe('SessionPanel i18n catalog coverage', () => {
     expect(zhPanel.dispatched).toBe('它派出的');
     expect(enPanel.dispatched).toBe('What it started');
     expect(enPanel.stuckAt).toBe('Stuck on');
-    expect(zhPanel.wrote).toBe('它{{age}}写的');
+    expect(zhPanel.wrote).toBe('{{age}}写的');
     expect(enPanel.wrote).toBe('it wrote this {{age}}');
   });
 });
@@ -311,11 +311,14 @@ describe('SessionPanel desktop & phone interactions', () => {
     expect(dialog.textContent).not.toContain('问它一句');
     expect(dialog.querySelector('input, textarea')).toBeNull();
 
-    // Dispatches render as a list with buttons and 「还有 1」.
+    // Dispatches render as a list with buttons; the one finished Session the server kept back is
+    // said once, muted, with no fold control that does nothing.
     const list = await within(dialog).findByRole('list', { name: '它派出的' });
     const rowButton = within(list).getByRole('button', { name: /PR C12 摘要规则/ });
     expect(rowButton).toBeTruthy();
-    expect(within(dialog).getByText('还有 1')).toBeTruthy();
+    expect(within(dialog).getByText('更早的没有列出')).toBeTruthy();
+    expect(within(dialog).queryByText('还有 1')).toBeNull();
+    expect(dialog.querySelector('[data-live-panel-more]')).toBeNull();
     expect(within(rowButton).getByText('PR C12 摘要规则')).toBeTruthy();
     expect(rowButton.querySelector('[data-live-row-dots]')).toBeTruthy();
 
@@ -465,6 +468,21 @@ describe('SessionPanel desktop & phone interactions', () => {
         blocked: false,
         asks_open: 0,
       },
+      {
+        session_id: 'ses_pm',
+        title: '产品经理的对话',
+        lane_bot_handle: 'pm',
+        dispatched_by_title: null,
+        state: 'go',
+        state_source: 'digest',
+        state_at: minsAgo(1),
+        line: null,
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
+        under: ['g'],
+        under_total: 1,
+      },
       ...SESSIONS,
     ];
     mockApiFetch.mockImplementation(async (url: string) => {
@@ -473,6 +491,13 @@ describe('SessionPanel desktop & phone interactions', () => {
       }
       if (url === '/api/inbox/envelopes') {
         return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      if (url === '/api/board/sessions/ses_pm/dispatches') {
+        return jsonResponse({
+          finished_more: 0,
+          truncated: false,
+          rows: [makeDispatchRow('ses_direct', '直接派出', 'go')],
+        });
       }
       if (url === '/api/board/sessions/ses_direct/dispatches') {
         return jsonResponse({
@@ -516,6 +541,19 @@ describe('SessionPanel desktop & phone interactions', () => {
     fireEvent.click(container.querySelector('[data-live-card="ses_risen"]')!);
     dialog = await screen.findByRole('dialog', { name: '安装包签名' });
     expect(within(dialog).getByRole('button', { name: '发布负责人' }).hasAttribute('data-live-panel-parent')).toBe(true);
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Opened from the Bot's own Session panel, the Bot's name (said once) is the way back.
+    fireEvent.click(container.querySelector('[data-live-card="ses_pm"]')!);
+    dialog = await screen.findByRole('dialog', { name: '产品经理的对话' });
+    fireEvent.click(await within(dialog).findByRole('button', { name: /直接派出/ }));
+    dialog = await screen.findByRole('dialog', { name: '直接派出' });
+    const back = within(dialog).getByRole('button', { name: '产品经理' });
+    expect(back.hasAttribute('data-live-panel-parent')).toBe(true);
+    expect(within(dialog).getAllByText('产品经理')).toHaveLength(1);
+    fireEvent.click(back);
+    await screen.findByRole('dialog', { name: '产品经理的对话' });
   });
 
   it('climbs multi-level ancestry from a directly opened risen card without showing children as parents', async () => {
@@ -637,6 +675,86 @@ describe('SessionPanel desktop & phone interactions', () => {
 
     fireEvent.click(collapseBtn);
     expect(screen.queryByText('完成 6')).toBeNull();
+  });
+
+  it('counts the finished Sessions the server kept back into 「还有 N」 and ends the unfolded list with the muted unlisted line (walk 3, problem 4)', () => {
+    const finished = Array.from({ length: 7 }, (_, i) =>
+      makeDispatchRow(`d${i + 1}`, `完成 ${i + 1}`, 'done'),
+    );
+    const panel = (rows: SessionDispatchRow[], finishedMore: number, truncated = false) => (
+      <SessionPanel
+        session={{
+          id: 'ses_fold_more',
+          title: '折叠面板测试',
+          phase: 'go',
+          stateAt: minsAgo(2),
+          line: null,
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+        dispatchesAvailable
+        dispatches={rows}
+        finishedMore={finishedMore}
+        truncated={truncated}
+        now={NOW}
+        still
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />
+    );
+
+    // Two local rows beyond five plus three the server holds: 「还有 5」 unfolds in place.
+    const { rerender } = render(panel(finished, 3));
+    expect(screen.queryByText('更早的没有列出')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '还有 5' }));
+    expect(screen.getByText('完成 7')).toBeTruthy();
+    const unlisted = screen.getByText('更早的没有列出');
+    const collapse = screen.getByRole('button', { name: '收起' });
+    expect(unlisted.compareDocumentPosition(collapse) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // No local overflow: no fold control at all, only the muted line (truncated says the same).
+    rerender(panel(finished.slice(0, 3), 2));
+    expect(document.querySelector('[data-live-panel-more]')).toBeNull();
+    expect(screen.queryByText(/还有/)).toBeNull();
+    expect(screen.getByText('更早的没有列出')).toBeTruthy();
+    rerender(panel(finished.slice(0, 3), 0, true));
+    expect(screen.getByText('更早的没有列出')).toBeTruthy();
+    rerender(panel(finished.slice(0, 3), 0));
+    expect(screen.queryByText('更早的没有列出')).toBeNull();
+  });
+
+  it('states the column and its age when the Session wrote nothing, and the words\' own age as 「写的」 when the feed says when (walk 3, problem 2)', () => {
+    const panel = (line: string | null, lineAt: string | null) => (
+      <SessionPanel
+        session={{
+          id: 'ses_state_line',
+          title: '状态行',
+          phase: 'go',
+          stateAt: minsAgo(2),
+          line,
+          lineAt,
+          waitsOn: null,
+          hold: false,
+        }}
+        lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+        now={NOW}
+        still
+        onClose={() => {}}
+        onOpenChat={() => {}}
+      />
+    );
+    const stateLine = () => document.querySelector('[data-live-panel-state]')?.textContent;
+    const { rerender } = render(panel(null, null));
+    expect(stateLine()).toBe('推进中2 分钟前');
+    expect(stateLine()).not.toContain('写的');
+
+    rerender(panel('在跑任务', minsAgo(9)));
+    expect(stateLine()).toBe('推进中9 分钟前写的');
+
+    // Words without a time: the state line as above, never the state's age as 「写的」.
+    rerender(panel('在跑任务', null));
+    expect(stateLine()).toBe('推进中2 分钟前');
   });
 
   it('opens the bottom sheet on a phone with scrim blur and no blur on the sheet itself', async () => {
@@ -1048,7 +1166,7 @@ describe('SessionPanel desktop & phone interactions', () => {
     }
   });
 
-  it('titles a panel row with no title of its own by this Session, never by its id (E7 nullable title)', () => {
+  it('titles a panel row with no title of its own by the untitled word, not 「X 派出」 under its own 「它派出的」, never by its id', () => {
     render(
       <SessionPanel
         session={{
@@ -1070,7 +1188,8 @@ describe('SessionPanel desktop & phone interactions', () => {
       />,
     );
     const row = document.querySelector<HTMLElement>('[data-live-dispatch-row="ses_untitled_row"]')!;
-    expect(row.textContent).toContain('总控 派出');
+    expect(row.textContent).toContain('未命名会话');
+    expect(row.textContent).not.toContain('派出');
     expect(row.textContent).not.toContain('ses_untitled_row');
   });
 
