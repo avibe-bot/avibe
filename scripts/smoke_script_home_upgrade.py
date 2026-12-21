@@ -777,43 +777,60 @@ def find_home_live_pids(avibe_home: Path) -> set[int]:
     return found
 
 
-def allowed_descendant_pids(root_pids: set[int]) -> set[int]:
-    """Return root_pids plus all live recursive children spawned by them."""
-    allowed = {pid for pid in root_pids if pid > 0}
-    for root_pid in list(allowed):
-        try:
-            proc = psutil.Process(root_pid)
-            for child in proc.children(recursive=True):
-                if child.pid > 0:
-                    allowed.add(child.pid)
-        except (psutil.Error, OSError):
-            continue
-    return allowed
+def snapshot_home_live_identities(avibe_home: Path, *, extra_pids: Iterable[int] = ()) -> dict[int, float]:
+    """Return {pid: create_time} for every live process currently belonging to avibe_home."""
+    pids = find_home_live_pids(avibe_home) | {pid for pid in extra_pids if pid > 0}
+    identities: dict[int, float] = {}
+    for pid in pids:
+        ctime = pid_create_time(pid)
+        if ctime is not None:
+            identities[pid] = ctime
+    return identities
 
 
-def wait_for_no_leftover_home_processes(
-    avibe_home: Path,
+def wait_for_no_leftover_old_processes(
     *,
-    expected_pids: set[int],
-    old_pids: set[int],
+    old_identities: dict[int, float],
     timeout: float = LEFTOVER_TIMEOUT_SECONDS,
 ) -> bool:
-    """Wait up to timeout for post-restart helpers to exit with no leftover old processes.
+    """Wait up to timeout until every pre-upgrade/pre-restart process identity has exited.
 
-    Permits live child/descendant processes of the newly started service/UI while
-    failing closed (False) if any old PID remains alive or any stray non-descendant
-    process still carries this AVIBE_HOME after the bounded wait.
+    Distinguishes recycled PIDs via create_time so a freshly spawned process
+    reusing an old PID is not mistaken for a leftover old process.
     """
     deadline = time.monotonic() + timeout
     while True:
-        old_gone = all(not pid_alive(pid) for pid in old_pids)
-        live_home_pids = find_home_live_pids(avibe_home)
-        allowed = allowed_descendant_pids(expected_pids)
-        if old_gone and live_home_pids.isdisjoint(old_pids) and live_home_pids.issubset(allowed):
+        still_old = [
+            pid
+            for pid, old_ctime in old_identities.items()
+            if (cur_ctime := pid_create_time(pid)) is not None and abs(cur_ctime - old_ctime) <= 0.01
+        ]
+        if not still_old:
             return True
         if time.monotonic() >= deadline:
-            stray = sorted(live_home_pids - allowed)
-            print(f"LEFTOVER_HOME_PIDS count={len(stray)} old_gone={old_gone}", flush=True)
+            print(f"LEFTOVER_OLD_PIDS count={len(still_old)}", flush=True)
+            return False
+        time.sleep(0.5)
+
+
+def wait_for_home_fully_stopped(
+    avibe_home: Path,
+    *,
+    old_identities: dict[int, float],
+    timeout: float = LEFTOVER_TIMEOUT_SECONDS,
+) -> bool:
+    """Wait up to timeout until every process carrying avibe_home has exited."""
+    deadline = time.monotonic() + timeout
+    while True:
+        old_gone = all(
+            (cur_ctime := pid_create_time(pid)) is None or abs(cur_ctime - old_ctime) > 0.01
+            for pid, old_ctime in old_identities.items()
+        )
+        live_home_pids = find_home_live_pids(avibe_home)
+        if old_gone and not live_home_pids:
+            return True
+        if time.monotonic() >= deadline:
+            print(f"LEFTOVER_STOP_PIDS count={len(live_home_pids)} old_gone={old_gone}", flush=True)
             return False
         time.sleep(0.5)
 
@@ -1123,6 +1140,10 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         )
 
         # 4. Run `vibe upgrade` pointing to the verified candidate wheel.
+        pre_upgrade_identities = snapshot_home_live_identities(
+            home_primary,
+            extra_pids=(snap_before.service_pid, snap_before.ui_pid),
+        )
         advertised = work_root / "latest.json"
         advertised.write_text('{"info":{"version":"9999.0.0"}}\n', encoding="utf-8")
         upgrade_env = {
@@ -1157,14 +1178,9 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         checks["old_service_stopped"] = (
             not pid_alive(snap_before.service_pid) and not pid_alive(snap_before.ui_pid)
         )
-        new_pids = {p for p in (snap_after.service_pid, snap_after.ui_pid) if p is not None}
         checks["no_leftover_old_process"] = (
             checks["old_service_stopped"]
-            and wait_for_no_leftover_home_processes(
-                home_primary,
-                expected_pids=new_pids,
-                old_pids={snap_before.service_pid, snap_before.ui_pid},
-            )
+            and wait_for_no_leftover_old_processes(old_identities=pre_upgrade_identities)
         )
         checks["new_service_running"] = (
             snap_after.service_pid not in (None, snap_before.service_pid)
@@ -1191,6 +1207,10 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
 
         # 5. Run `vibe restart` FROM THE CANDIDATE CLI (exercises #5975's stop path on rc9+).
         assert snap_after.service_pid is not None and snap_after.ui_pid is not None
+        pre_restart_identities = snapshot_home_live_identities(
+            home_primary,
+            extra_pids=(snap_after.service_pid, snap_after.ui_pid),
+        )
         cand_restart_res = subprocess.run(
             [str(vibe_bin), "restart"],
             cwd=str(work_root),
@@ -1210,11 +1230,8 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             expected_version=expected_version,
         )
         record_home_processes(snap_restarted, avibe_home=home_primary, recorded=recorded_processes)
-        restarted_pids = {p for p in (snap_restarted.service_pid, snap_restarted.ui_pid) if p is not None}
-        no_pre_restart_leftover = wait_for_no_leftover_home_processes(
-            home_primary,
-            expected_pids=restarted_pids,
-            old_pids={snap_after.service_pid, snap_after.ui_pid},
+        no_pre_restart_leftover = wait_for_no_leftover_old_processes(
+            old_identities=pre_restart_identities,
         )
         msg_count_after_restart, sentinel_after_restart = read_message_count_and_sentinel(home_primary)
         sentinel_untouched_after_restart = snapshot_tree(home_sentinel) == sentinel_before
@@ -1240,6 +1257,10 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
         )
 
         # 6. Run `vibe stop` FROM THE CANDIDATE CLI and assert the home is cleanly down.
+        pre_stop_identities = snapshot_home_live_identities(
+            home_primary,
+            extra_pids=tuple(p for p in (snap_restarted.service_pid, snap_restarted.ui_pid) if p is not None),
+        )
         cand_stop_res = subprocess.run(
             [str(vibe_bin), "stop"],
             cwd=str(work_root),
@@ -1251,10 +1272,9 @@ def run_smoke(work_root: Path, evidence_path: Path, *, candidate_wheel_spec: str
             check=False,
         )
         checks["stop_from_candidate_rc"] = cand_stop_res.returncode
-        all_down_after_stop = wait_for_no_leftover_home_processes(
+        all_down_after_stop = wait_for_home_fully_stopped(
             home_primary,
-            expected_pids=set(),
-            old_pids=restarted_pids,
+            old_identities=pre_stop_identities,
         )
         sentinel_untouched_after_stop = snapshot_tree(home_sentinel) == sentinel_before
         checks["stop_from_candidate_ok"] = (

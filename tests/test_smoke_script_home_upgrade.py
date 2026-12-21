@@ -440,50 +440,32 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
     assert snap == stale_snap
 
 
-def test_wait_for_no_leftover_home_processes_waits_for_helper_exit_and_fails_closed(monkeypatch, tmp_path: Path):
+def test_wait_for_no_leftover_old_processes_tracks_pre_upgrade_identities_and_fails_closed(
+    monkeypatch,
+    tmp_path: Path,
+):
     home = tmp_path / "home"
     home.mkdir()
-    polls = iter([{2001, 2002, 2099}, {2001, 2002}])
-    monkeypatch.setattr(smoke, "pid_alive", lambda _pid: False)
-    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: next(polls))
-    monkeypatch.setattr(smoke, "allowed_descendant_pids", lambda roots: set(roots))
+    polls = iter([1000.0, None])
+    monkeypatch.setattr(smoke, "pid_create_time", lambda pid: next(polls) if pid == 1001 else None)
     monkeypatch.setattr(smoke.time, "sleep", lambda _s: None)
 
-    assert (
-        smoke.wait_for_no_leftover_home_processes(
-            home,
-            expected_pids={2001, 2002},
-            old_pids={1001, 1002},
-            timeout=5.0,
-        )
-        is True
-    )
+    assert smoke.wait_for_no_leftover_old_processes(old_identities={1001: 1000.0}, timeout=5.0) is True
 
-    # New-generation child processes descended from new_service_pid/new_ui_pid are allowed.
-    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: {2001, 2002, 2050})
-    monkeypatch.setattr(smoke, "allowed_descendant_pids", lambda roots: set(roots) | {2050})
-    assert (
-        smoke.wait_for_no_leftover_home_processes(
-            home,
-            expected_pids={2001, 2002},
-            old_pids={1001, 1002},
-            timeout=0.0,
-        )
-        is True
-    )
+    # Recycled PID with a newer create_time is not a leftover old process.
+    monkeypatch.setattr(smoke, "pid_create_time", lambda pid: 2000.0 if pid == 1001 else None)
+    assert smoke.wait_for_no_leftover_old_processes(old_identities={1001: 1000.0}, timeout=0.0) is True
 
-    # Stray non-descendant process in AVIBE_HOME still fails closed.
-    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: {2001, 2002, 2099})
-    monkeypatch.setattr(smoke, "allowed_descendant_pids", lambda roots: set(roots))
-    assert (
-        smoke.wait_for_no_leftover_home_processes(
-            home,
-            expected_pids={2001, 2002},
-            old_pids={1001, 1002},
-            timeout=0.0,
-        )
-        is False
-    )
+    # Still-alive old process identity fails closed.
+    monkeypatch.setattr(smoke, "pid_create_time", lambda pid: 1000.0 if pid == 1001 else None)
+    assert smoke.wait_for_no_leftover_old_processes(old_identities={1001: 1000.0}, timeout=0.0) is False
+
+    # wait_for_home_fully_stopped fails closed if any home PID remains live after stop.
+    monkeypatch.setattr(smoke, "pid_create_time", lambda _pid: None)
+    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: {3001})
+    assert smoke.wait_for_home_fully_stopped(home, old_identities={1001: 1000.0}, timeout=0.0) is False
+    monkeypatch.setattr(smoke, "find_home_live_pids", lambda _home: set())
+    assert smoke.wait_for_home_fully_stopped(home, old_identities={1001: 1000.0}, timeout=0.0) is True
 
 
 def test_run_smoke_writes_evidence_and_runs_fallback_cleanup_when_stop_times_out(monkeypatch, tmp_path: Path):
