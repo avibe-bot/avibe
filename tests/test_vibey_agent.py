@@ -6474,6 +6474,7 @@ async def test_bash_runs_with_the_turns_caller_environment(engine, session, tmp_
     assert seen.get("PATH") and seen.get("HOME")
     # The Turn's caller provenance, as the other backends give their shells.
     assert seen[AVIBE_SESSION_ID_ENV] == SESSION
+    assert Path(seen["AVIBE_BUILTIN_SKILLS_ROOT"]) == Path(os.environ["AVIBE_HOME"]).resolve() / "builtin-skills"
     assert seen[AVIBE_CALLER_BACKEND_ENV] == "vibey"
     assert {key for key in seen if key in CALLER_CONTEXT_ENV_NAMES} >= {AVIBE_SESSION_ID_ENV, AVIBE_CALLER_BACKEND_ENV}
     # The Model Hub gateway token stays in the adapter: never in a command's environment.

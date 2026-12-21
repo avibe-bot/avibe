@@ -56,7 +56,7 @@ Service lifecycle:
 
 - `vibe` — start Avibe if needed and open the local Web UI; it does not stop an already-running service
 - `vibe status` — print service status, PID metadata, and last action
-- `vibe stop` — stop main service, Web UI, and any background helpers
+- `vibe stop` — stop main service, Web UI, and any background helpers. It refuses, exit 3, when run from an Agent Session shell of this Avibe home, and when the desktop app manages this Avibe (stop it from the system tray or menu bar)
 - `vibe restart` — stop and re-start the service. Pass `--delay-seconds N` when triggering from inside an active conversation so the current reply has time to deliver before the restart lands.
 - `vibe doctor` — run diagnostics and print the latest result
 - `vibe version` — print the installed version

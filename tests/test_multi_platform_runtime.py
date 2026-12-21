@@ -3633,7 +3633,10 @@ def test_multi_im_client_transport_ready_callbacks_do_not_repeat_runtime_ready()
 
 @pytest.mark.parametrize("custom_prompt", ["", "Custom Agent：保留 {text}。"])
 def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, custom_prompt):
+    import json
+
     from core.system_prompt_injection import build_system_prompt_injection
+    from modules.agents.opencode.caller_context import binding_path
 
     monkeypatch.setattr("core.managed_skills.resolve_skills", lambda *_args, **_kwargs: [])
     catalog_root = "/old-avibe-home/builtin-skills"
@@ -3643,6 +3646,7 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
     active_poll_updates = []
     recovery_order = []
     active_registrations = []
+    shell_env = {}
     prompt_skill_cwds = []
 
     def build_prompt(**kwargs):
@@ -3678,6 +3682,10 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
         async def prompt_async(self, **kwargs):
             recovery_order.append("prompt")
             calls.append(kwargs)
+            if not shell_env:
+                # Read the plugin's binding while the turn still owns it.
+                binding = json.loads(binding_path().read_text(encoding="utf-8"))
+                shell_env.update(binding["sessions"]["oc-session"]["env"])
 
         async def mark_run_active(self, session_id):
             active_registrations.append(session_id)
@@ -3827,6 +3835,8 @@ def test_opencode_prompt_disables_question_tool_for_all_platforms(monkeypatch, c
     assert active_polls[0]["processing_indicator"][
         "opencode_managed_skill_builtin_catalog"
     ] == {"root": catalog_root}
+    assert shell_env["AVIBE_SESSION_ID"] == "ses_test"
+    assert shell_env["AVIBE_BUILTIN_SKILLS_ROOT"] == catalog_root
     assert prompt_skill_cwds == ["/tmp/work"]
 
     binding_failures = []

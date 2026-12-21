@@ -1804,6 +1804,7 @@ def test_session_handler_injects_caller_context_env(monkeypatch, tmp_path: Path)
 
     env = captured["options"].env
     assert env["AVIBE_SESSION_ID"] == "ses-parent"
+    assert Path(env["AVIBE_BUILTIN_SKILLS_ROOT"]) == Path(os.environ["AVIBE_HOME"]).resolve() / "builtin-skills"
     assert "AVIBE_RUN_ID" not in env
     assert "AVIBE_CALLER_SOURCE" not in env
     assert env["AVIBE_CALLER_BACKEND"] == "claude"

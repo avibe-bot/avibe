@@ -1344,6 +1344,79 @@ def test_cmd_restart_schedules_supervisor_by_default(monkeypatch):
     assert calls == [{"delay_seconds": 0.0, "vibe_path": "/usr/local/bin/vibe", "trigger": "cli"}]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX command substitution")
+@pytest.mark.parametrize("catalog_available", [True, False])
+def test_agent_message_backticks_cannot_stop_its_own_home(tmp_path, monkeypatch, configured_service_lock, catalog_available):
+    from core.caller_context import caller_env_for_platform_payload
+    from core.managed_skills import managed_skill_environment
+
+    if not catalog_available:
+        monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", "")
+    caller = caller_env_for_platform_payload({"agent_session_target": {"id": "ses123", "agent_backend": "vibey"}})
+    # No installed CLI on PATH. Dispatch the real command, replacing the entire destructive step.
+    script = """
+from pathlib import Path
+from vibe import cli
+def record_stop(**kwargs):
+    Path('stopped').touch()
+    return 0
+cli._execute_home_stop = record_stop
+cli.main()
+"""
+    result = subprocess.run(
+        ["/bin/sh", "-c", 'vibe() { "$PYTHON" -c "$SCRIPT" "$@"; }; message="Mention `vibe stop` here"'],
+        cwd=tmp_path,
+        env={
+            **os.environ, **caller, **managed_skill_environment(tmp_path),
+            "PATH": str(tmp_path), "PYTHON": sys.executable, "SCRIPT": script,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        },
+        capture_output=True, text=True, timeout=30,
+    )
+    assert not (tmp_path / "stopped").exists()
+    assert result.returncode == 3, result.stderr
+    assert result.stdout == ""
+    assert result.stderr == (
+        "Not stopped: this shell belongs to an Agent Session (ses123). "
+        "Avibe is stopped by its user, from their own terminal, the tray or the app.\n"
+    )
+
+
+def test_stop_targets_the_agent_home_not_a_shared_session_name(tmp_path, monkeypatch, sqlite_db_factory, capsys):
+    from storage.agent_session_rows import create_agent_session_row
+    from storage.db import sqlite_engine_scope
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "target"))
+    home = paths.get_vibe_remote_dir()
+    # Explicit fixture path: a default SQLite lookup opts this entire module into eager home seeding.
+    db = sqlite_db_factory(home / "state" / "vibe.sqlite")
+    with sqlite_engine_scope(db) as engine, engine.begin() as conn:
+        create_agent_session_row(
+            conn, session_id="ses_main", scope_id=None, session_anchor=None,
+            agent_backend="vibey", workdir=str(tmp_path),
+        )
+
+    stops = []
+    monkeypatch.setattr(cli, "_execute_home_stop", lambda **kw: stops.append(paths.get_vibe_remote_dir()) or 0)
+    monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", str(home / "builtin-skills"))
+    assert cli.cmd_stop() == 0  # A terminal with no caller Session.
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_main")
+    assert cli.cmd_stop() == 3
+    assert "Agent Session (ses_main)" in capsys.readouterr().err
+
+    # Even a guest with its own ses_main is not this caller's instance.
+    monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", str(tmp_path / "source" / "builtin-skills"))
+    assert cli.cmd_stop() == 0
+    monkeypatch.setenv("AVIBE_BUILTIN_SKILLS_ROOT", "")  # No catalog: a copied row alone proves nothing.
+    assert cli.cmd_stop() == 0
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path / "empty"))
+    # Isolate the new check: Desktop's own target probe can initialize runtime directories.
+    monkeypatch.setattr(runtime, "desktop_managed_target_state", lambda **kw: "absent")
+    assert cli.cmd_stop() == 0
+    assert not paths.get_vibe_remote_dir().exists()
+    assert stops == [home, home, home, paths.get_vibe_remote_dir()]
+
+
 def test_cmd_stop_ignores_absent_services(monkeypatch):
     status = []
 
