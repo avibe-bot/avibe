@@ -110,7 +110,13 @@ Always on is the target. The build defaults `experimental.quota_auto_continue` t
 - [ ] When an active Turn and wait coexist, successful Session cancellation skips native Stop and its notice. An exception in active-Turn cancellation can escape the lookup guard (`core/handlers/command_handlers.py:1117–1125`, `S:14582–14596`).
 - [ ] Cover DMs, separate rooms and non-Slack message IDs beyond the Slack room/thread tests. The Python 3.10.19 run was not independently repeated.
 - [ ] Off still incurs indexed switch reads at IM Stop, Session cancel, model PATCH and CLI activity (`storage/state_switches.py:35–42`, `vibe/ui_server.py:13320–13369`).
-- [ ] Until Q3 transfers ownership, accepted Run inputs prevent reservation; late Run inputs retain ordinary carry and rebinding (`storage/quota_continuations.py:116–122`, `D:3089–3094`).
+- [x] Q3 replaces the reservation guard with atomic Run transfer, including eligible late inputs (`tests/test_quota_callers.py`, `tests/test_quota_continuation.py`). A failed reservation rolls back the optional work, not the Turn ending.
+
+**Q3 · Caller retention (#6025).** The terminal writer transfers one live Run per Delivery. Repeated cuts keep the same notification receipt. The latest-open-pair rule still applies. Unavailable or self-bound Sessions do not receive new cross-Session callbacks. Status still pending at resolution is suppressed; an accepted status is history, not a transport acknowledgement.
+
+- [ ] Exercise a mixed two-caller Turn across restart with live backend and IM routing, a detached sync waiter, delayed status, and cancellation on both sides of the native fence. A caller canceling its own wait gets the stopped outcome inline; other eligible callers get their own returns.
+- [ ] Verify Task/Watch result destinations separately from failure owners. Unstarted followers have no expiry exemption; the separate automatic-firing bound remains open.
+- [x] A terminal participant retires its exact queued group. Claim refuses a partial group and Stop settles surviving callers without occupying another Session's trial slot (`tests/test_quota_callers.py`). This does not reconstruct missing Runs or repair arbitrary manual database edits.
 
 **Q2b · Visibility and Task admission.**
 

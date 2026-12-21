@@ -49,7 +49,9 @@ def cancel_queued(engine: Engine, session_id: str, delivery_id: str | None = Non
         observed = pending(conn, session_id)
     if not observed or observed["state"] != "queued" or (delivery_id is not None and observed["id"] != delivery_id):
         return False
-    with engine.begin() as conn:
+    from storage.background import run_update_event_transaction
+
+    with run_update_event_transaction(engine) as conn:
         reserve_write_lock(conn)
         row = pending(conn, session_id)
         if not row or row["state"] != "queued" or row["id"] != observed["id"]:
@@ -133,17 +135,25 @@ def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
 def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | None:
     """Called only after winning the terminal CAS, before carry/Run settlement."""
     accepted = [row for row in inputs if row["state"] == "accepted"]
-    # Until the Run transfer is atomic with this write, never wake a caller's
-    # work after the existing failure owner has already reported it failed.
-    if not accepted or any(store.agent_run_ids_for_delivery(conn, row) for row in accepted):
+    from storage import quota_callers
+
+    runs = quota_callers.candidates(conn, accepted)
+    if not accepted or runs is None:
         return None
     payloads = [store.execution_delivery_payload(conn, row) for row in accepted]
     first = payloads[0]
     if not first["message_id"] or not first["platform"]:
         return None
     metadata = first["metadata"]
-    authority = metadata.get("resource_user_context")
-    if any(item["metadata"].get("resource_user_context") != authority for item in payloads):
+    # A scheduled fire may have authority only in its original admitted
+    # envelope, not on the Run or the first member's merged Message.
+    grants = []
+    for row in accepted:
+        envelope = next((event["carry_envelope"] for event in store._history(row["delivery_history_json"])["events"]
+                         if "carry_envelope" in event), None)
+        grants.append(store.admitted_authority(envelope[0] if envelope else store.message_for_delivery(conn, row)))
+    authority = grants[0]
+    if any(grant != authority for grant in grants):
         return None
     sid = turn["session_id"]
     route = (cut["backend"], cut["requested_model"])
@@ -155,6 +165,12 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         "episode_turn_id": (cuts(owner)[0]["episode_turn_id"] if owner else
                             predecessor[0]["episode_turn_id"] if predecessor else turn["id"]),
     }
+    # Do not turn a private reply into a cross-Session quote merely because
+    # this new input is Harness-authored. Inherit the restriction on re-cuts.
+    from storage.session_delegations import turn_took_person_input
+
+    if turn_took_person_input(conn, turn["id"]) or store.turn_has_unresolved_steer(conn, turn["id"]):
+        event["quota_person_input"] = True
     if isinstance(authority, dict) and store.WEB_BOT_CONVERSATION in authority:
         # Preserve classification only from an existing authorized Web input;
         # a Harness snapshot with copied metadata is not a Bot conversation.
@@ -171,6 +187,8 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
             raise RuntimeError("lost pending quota owner")
     else:
         preserved = {key: metadata[key] for key in ("resource_user_context", "delegated_memory_owner") if key in metadata}
+        if authority is not None:
+            preserved["resource_user_context"] = authority
         preserved["scheduled_provenance"] = {"platform_specific": {"task_trigger_kind": KIND}}
         envelope = InputEnvelope(
             session_id=sid, scope_id=first["scope_id"], sender=InputSender("harness", name=KIND), kind="harness",
@@ -181,6 +199,7 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
         # the same second, without changing the ordering of existing rows.
         owner = reserve_input(conn, envelope, decide_admission(envelope), delivery_id="~quota_" + store.new_delivery_id(),
                               dedupe_key=f"quota:{sid}", history=event)
+    quota_callers.transfer(conn, owner, runs, cut)
     store.park_outage_action_delivery(conn, owner["id"], route, state=owner["state"])
     return owner["id"]
 
@@ -256,7 +275,9 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
     if not cut:
         store.retire_not_written(conn, owner["session_id"], owner["id"], reason="quota_ending_superseded")
         return None
-    value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")))
+    from storage.quota_callers import callers
+
+    value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")), callers(conn, owner))
     return body(owner, value.model_text, value.display_text(language))
 
 

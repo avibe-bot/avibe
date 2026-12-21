@@ -2598,9 +2598,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
 
         return _retry_run_update_write(self.engine, write)
 
-    def admit_callback_run(self, conn, payload):
+    @staticmethod
+    def admit_callback_run(conn, payload):
         """Insert once in the caller's registry writer, never requeue an existing Run."""
-        values = self._run_values(payload)
+        values = SQLiteBackgroundTaskStore._run_values(payload)
         prior = conn.execute(select(agent_runs.c.session_id, agent_runs.c.source_actor).where(
             agent_runs.c.id == values['id'])).first()
         if prior is not None:
@@ -2657,12 +2658,17 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         with run_update_event_transaction(self.engine) as conn:
             reserve_write_lock(conn)
             parent = conn.execute(
-                select(agent_runs.c.status, agent_runs.c.cancel_requested)
+                select(agent_runs.c.status, agent_runs.c.cancel_requested, agent_runs.c.id, agent_runs.c.source_kind,
+                       agent_runs.c.source_actor, agent_runs.c.session_id, agent_runs.c.metadata_json)
                 .where(agent_runs.c.id == parent_run_id)
                 .limit(1)
             ).mappings().first()
             if parent is None:
                 raise ValueError(f"callback parent Run not found: {parent_run_id}")
+            from storage.quota_callers import superseded_return
+
+            if superseded_return(conn, parent):
+                return None
             terminal_turn_id = str(values.get("callback_terminal_turn_id") or "").strip()
             callback_session_id = str(values.get("session_id") or "").strip()
             callback_run_id = None
@@ -4155,7 +4161,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         row_to_publish = None
         rows_to_publish: list[dict[str, Any]] = []
         queue_session_id = ""
-        with self.engine.begin() as conn:
+        with run_update_event_transaction(self.engine) as conn:
             # Cancellation and Workbench queue retirement are one ownership
             # transition. Reserve the writer before reading so a concurrent
             # claim cannot move the Run between the decision and its row delete.
@@ -4177,12 +4183,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             retired_delivery = False
             if delivery_id:
                 from storage import message_deliveries
+                from storage.background_turn_runs import defer_quota_stop
 
                 retired_delivery = message_deliveries.retire_for_run_cancellation(
                     conn,
                     str(row["session_id"] or ""),
                     delivery_id,
+                    inline_return=run_id if suppress_callback else None,
                 )
+                if retired_delivery and defer_quota_stop(conn, row):
+                    return True  # Group retirement also owns every terminal return.
             # Once a Delivery exists its matrix policy outranks a stale Run
             # projection. A Turn-owned Delivery may have written natively and
             # must settle through that Turn even if the Run still says queued.
@@ -4270,10 +4280,13 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             row = conn.execute(select(agent_runs).where(agent_runs.c.id == run_id).limit(1)).mappings().first()
             if not row:
                 return None
+            from storage.quota_callers import stale_wait
+
             if (
                 bool(row["cancel_requested"])
                 or normalize_run_status(row["status"]) == "canceled"
                 or self._escalates_a_stopped_fire(conn, row)
+                or stale_wait(conn, row)
             ):
                 conn.execute(
                     update(agent_runs)
@@ -5480,6 +5493,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 carried = runs_carried_from_turn(
                     conn, turn_id, rows.values(), terminal_provenance, predict=settles_failed_now,
                 )
+                terminal_provenance.pop("quota_candidate", None)
                 loaded_run_ids = [run_id for run_id in loaded_run_ids if run_id not in carried]
                 if _durable_activity_blockers is not None:
                     _durable_activity_blockers.difference_update(carried)
@@ -6968,7 +6982,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             "metadata_json": _json_dumps(payload.get("metadata") or {}),
         }
 
-    def _run_values(self, payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _run_values(payload: dict[str, Any]) -> dict[str, Any]:
         created_at = payload.get("created_at") or payload.get("updated_at")
         message = payload.get("message") or payload.get("prompt")
         raw_metadata = payload.get("metadata")
@@ -6997,10 +7012,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             # New rows do not repeat identical prompt/message text. Distinct
             # values remain separate so old readers see the same projection.
             "message": stored_message,
-            "message_payload_json": self._message_payload_json(payload),
+            "message_payload_json": SQLiteBackgroundTaskStore._message_payload_json(payload),
             "result_text": payload.get("result_text"),
-            "result_payload_json": self._payload_json(payload, "result_payload", "result_payload_json"),
-            "message_ids_json": self._payload_json(payload, "message_ids", "message_ids_json"),
+            "result_payload_json": SQLiteBackgroundTaskStore._payload_json(payload, "result_payload", "result_payload_json"),
+            "message_ids_json": SQLiteBackgroundTaskStore._payload_json(payload, "message_ids", "message_ids_json"),
             "delivery_id": payload.get("delivery_id"),
             "callback_session_id": payload.get("callback_session_id"),
             "callback_status": payload.get("callback_status"),
@@ -7517,14 +7532,31 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         workbench session stays linkable and an IM session stays labelled),
         plus the originating definition's name.
 
-        Batched by construction — three queries for the whole page regardless
-        of its size — because the list endpoint pages 30 rows at a time and a
-        per-row resolve would be 60+ round trips. Sites are grouped by source
+        Batched by construction — three queries plus a bounded hold lookup
+        only on pages containing quota participants — because the list endpoint
+        pages 30 rows at a time and a per-row resolve would be 60+ round trips. Sites are grouped by source
         rather than resolved one at a time, so adding a site to
         ``_RUN_PROJECTIONS`` costs no extra round trip.
         """
         if not runs:
             return runs
+        waits = [
+            (run, wait["leader"]) for run in runs
+            if run["status"] in ("queued", "running") and isinstance(metadata := run.get("metadata"), dict)
+            and isinstance(wait := metadata.get("quota_wait"), dict) and isinstance(wait.get("leader"), str)
+        ]
+        if waits:
+            from storage.state_switches import quota_auto_continue_enabled
+
+            if quota_auto_continue_enabled(conn):
+                c = message_deliveries.c
+                held = set(conn.execute(select(c.session_id, c.id).where(
+                    c.id.in_({leader for _, leader in waits}), c.state.in_(("queued", "claimed")),
+                    c.dedupe_key == "quota:" + c.session_id,
+                )))
+                for run, leader in waits:
+                    if (run["session_id"], leader) in held:
+                        run["wait_state"] = "waiting_for_quota"
         session_sites = [site for site in _RUN_PROJECTIONS if site.source == "session"]
         definition_sites = [site for site in _RUN_PROJECTIONS if site.source == "definition"]
         try:

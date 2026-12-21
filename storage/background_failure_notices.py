@@ -723,7 +723,8 @@ def _owed_failure_notice_for_transition(
     """
     bg = _background()
 
-    if bg.normalize_run_status(status) != "failed" or metadata.get("outage_action_summary"):
+    if (bg.normalize_run_status(status) != "failed" or metadata.get("outage_action_summary")
+            or metadata.get("quota_event") in ("waiting", "stopped")):
         return None
     existing = metadata.get(OWED_FAILURE_NOTICE_KEY)
     if isinstance(existing, dict) and str(existing.get("state") or "").strip():

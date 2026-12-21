@@ -157,6 +157,14 @@ def _sender_is_canceling_own_run(run: dict | None, caller_context) -> bool:
     if not isinstance(run, dict) or caller_context is None:
         return False
     caller_session_id = str(getattr(caller_context, "session_id", None) or "").strip()
+    metadata = run.get("metadata")
+    if caller_session_id and isinstance(metadata, Mapping) and metadata.get("quota_wait"):
+        from storage.quota_callers import AUTOMATIC
+
+        if _run_type(run) in AUTOMATIC:
+            from core.scheduled_tasks import ScheduledTaskService
+
+            return ScheduledTaskService._definition_failure_owner(run)[0] == caller_session_id
     return bool(
         caller_session_id
         and str(run.get("source_kind") or "").strip() == "agent"
@@ -170,8 +178,9 @@ def _should_attempt_live_run_cancel(run: dict | None) -> bool:
 
     if not isinstance(run, dict):
         return False
+    metadata = run.get("metadata")
     return (
-        _run_type(run) == "agent_run"
+        (_run_type(run) == "agent_run" or (isinstance(metadata, Mapping) and bool(metadata.get("quota_wait"))))
         and normalize_run_status(run.get("status")) == "running"
         and bool(_run_session_id(run))
     )
