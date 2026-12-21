@@ -846,6 +846,7 @@ function LiveBoardInteractive({
   const onBoardHistoryEntry = readBoardToken(location.state) === historyToken;
   const currentHistoryPanelDepth = onBoardHistoryEntry ? readPanelDepth(location.state) : 0;
   const unsavedChanges = React.useContext(UnsavedChangesContext);
+  const { botForSession } = useBots();
   const [panelStack, setPanelStack] = React.useState<PanelSessionRef[]>([]);
   const [morphing, setMorphing] = React.useState(false);
   const lastAsksTriggerRef = React.useRef<HTMLButtonElement | null>(null);
@@ -1120,6 +1121,10 @@ function LiveBoardInteractive({
       fallbackLane: Pick<PanelSessionRef, 'laneKey' | 'laneBot' | 'laneName' | 'laneAvatar'>,
     ): SessionPanelParentLink | null => {
       if (!parentId && !parentTitle) return null;
+      // A Bot's own permanent Session is the Bot: its direct dispatch names the Bot once.
+      if (fallbackLane.laneBot && botForSession(parentId)?.handle === fallbackLane.laneBot) {
+        return null;
+      }
       if (parentId && panelStack.length >= 2) {
         const prev = resolveLivePanelRef(panelStack[panelStack.length - 2], boardVm);
         if (prev.id === parentId) {
@@ -1137,7 +1142,7 @@ function LiveBoardInteractive({
         onOpen: resolved ? () => handleOpenPanelRef(resolved) : undefined,
       };
     },
-    [boardVm, handleOpenPanelRef, panelStack],
+    [boardVm, botForSession, handleOpenPanelRef, panelStack],
   );
 
   const activePanelParent = React.useMemo<SessionPanelParentLink | null>(() => {

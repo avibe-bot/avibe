@@ -36,20 +36,19 @@ vi.mock('@/context/ApiContext', () => ({
   }),
 }));
 
+const PM_BOT = vi.hoisted(() => ({
+  handle: 'pm',
+  display_name: '产品经理',
+  avatar: { kind: 'emoji', emoji: '🧭', hue: 42 },
+  session_id: 'ses_pm',
+}));
+
 vi.mock('@/context/BotsContext', () => ({
   useBots: () => ({
     enabled: true,
     bots: [],
-    botForSession: () => undefined,
-    botForHandle: (handle: string) =>
-      handle === 'pm'
-        ? {
-            handle: 'pm',
-            display_name: '产品经理',
-            avatar: { kind: 'emoji', emoji: '🧭', hue: 42 },
-            session_id: 'ses_pm',
-          }
-        : undefined,
+    botForSession: (sessionId: string) => (sessionId === PM_BOT.session_id ? PM_BOT : undefined),
+    botForHandle: (handle: string) => (handle === PM_BOT.handle ? PM_BOT : undefined),
     displayName: (bot: { display_name?: string; handle: string }) => bot.display_name ?? bot.handle,
   }),
 }));
@@ -448,6 +447,75 @@ describe('SessionPanel desktop & phone interactions', () => {
     await waitFor(() =>
       expect(screen.getByTestId('route-probe').textContent).toBe('/chat/ses_lead'),
     );
+  });
+
+  it("names the Bot once for its own Session's direct dispatch and keeps the link for any other dispatcher (walk 3, problem 8a)", async () => {
+    const sessions: BoardSession[] = [
+      {
+        session_id: 'ses_direct',
+        title: '直接派出',
+        lane_bot_handle: 'pm',
+        dispatched_by_session_id: 'ses_pm',
+        dispatched_by_title: '产品经理',
+        state: 'go',
+        state_source: 'digest',
+        state_at: minsAgo(3),
+        line: null,
+        waits_on: null,
+        blocked: false,
+        asks_open: 0,
+      },
+      ...SESSIONS,
+    ];
+    mockApiFetch.mockImplementation(async (url: string) => {
+      if (url === '/api/board') {
+        return jsonResponse({ enabled: true, bots: BOTS, sessions });
+      }
+      if (url === '/api/inbox/envelopes') {
+        return jsonResponse({ enabled: true, rows: [], truncated: false });
+      }
+      if (url === '/api/board/sessions/ses_direct/dispatches') {
+        return jsonResponse({
+          self: {
+            session_id: 'ses_direct',
+            title: '直接派出',
+            state: 'go',
+            state_at: minsAgo(3),
+            blocked: false,
+            line: null,
+            dispatched_by_session_id: 'ses_pm',
+            dispatched_by_title: '产品经理',
+          },
+          finished_more: 0,
+          truncated: false,
+          rows: [],
+        });
+      }
+      return jsonResponse({ error: 'not_found' }, 404);
+    });
+
+    const { container } = renderLiveBoard({ phone: false });
+    await waitFor(() =>
+      expect(container.querySelector('[data-live-card="ses_direct"]')).toBeTruthy(),
+    );
+
+    fireEvent.click(container.querySelector('[data-live-card="ses_direct"]')!);
+    let dialog = await screen.findByRole('dialog', { name: '直接派出' });
+    await waitFor(() =>
+      expect(mockApiFetch).toHaveBeenCalledWith('/api/board/sessions/ses_direct/dispatches', expect.anything()),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(dialog.querySelector('[data-live-panel-parent]')).toBeNull();
+    expect(within(dialog).getAllByText('产品经理')).toHaveLength(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    fireEvent.click(container.querySelector('[data-live-card="ses_risen"]')!);
+    dialog = await screen.findByRole('dialog', { name: '安装包签名' });
+    expect(within(dialog).getByRole('button', { name: '发布负责人' }).hasAttribute('data-live-panel-parent')).toBe(true);
   });
 
   it('climbs multi-level ancestry from a directly opened risen card without showing children as parents', async () => {
@@ -930,13 +998,54 @@ describe('SessionPanel desktop & phone interactions', () => {
     // Warm dot ('b') renders with blocked phase.
     expect(dotsHost.querySelector('[data-phase="blocked"]')).toBeTruthy();
 
-    // Screen-reader count line reflects uncapped under_counts.
+    // Screen-reader count line reflects uncapped under_counts, worded and joined as a card's dot row.
     const srEl = document.querySelector<HTMLElement>('[data-live-row-dots-sr]')!;
     expect(srEl).toBeTruthy();
-    expect(srEl.textContent).toContain('卡住 1');
-    expect(srEl.textContent).toContain('推进中 2');
-    expect(srEl.textContent).toContain('等待中 1');
-    expect(srEl.textContent).toContain('今天完成 71');
+    expect(srEl.textContent).toBe('卡住 1，推进中 2，等待中 1，其中 1 个停着等，今天完成 71');
+  });
+
+  it('reads a panel row the same as a card dot row in both languages (walk 3, problem 8b)', async () => {
+    const under = ['g' as const, 'd' as const, 'd' as const, 'd' as const, 'd' as const];
+    const renderRow = () =>
+      render(
+        <SessionPanel
+          session={{
+            id: 'ses_owner',
+            title: '总控',
+            phase: 'go',
+            stateAt: minsAgo(1),
+            line: null,
+            waitsOn: null,
+            hold: false,
+          }}
+          lane={{ bot: 'pm', name: '产品经理', avatar: null }}
+          dispatchesAvailable
+          dispatches={[
+            makeDispatchRow('ses_row', '子任务', 'go', {
+              under,
+              under_total: 5,
+              under_counts: { s: 0, g: 1, w: 0, d: 4 },
+            }),
+          ]}
+          now={NOW}
+          still
+          onClose={() => {}}
+          onOpenChat={() => {}}
+        />,
+      );
+    const srText = () => document.querySelector('[data-live-row-dots-sr]')?.textContent;
+
+    renderRow();
+    expect(srText()).toBe('推进中 1，今天完成 4');
+    cleanup();
+
+    await i18n.changeLanguage('en');
+    try {
+      renderRow();
+      expect(srText()).toBe('Working 1, Done today 4');
+    } finally {
+      await i18n.changeLanguage('zh');
+    }
   });
 
   it('uses distinct live.panel.showLess copy in English ("Show less") vs live.panel.close ("Close") (Nit 5)', async () => {
