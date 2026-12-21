@@ -152,7 +152,7 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
     _cut(gate, source)
     with engine.connect() as conn:
         cut = quota.current_cut(conn, quota.pending(conn, SID))
-        value = quota.fact(cut, datetime.fromisoformat(cut["at"]), ("ses_caller",))
+        value = quota.fact(cut, datetime.fromisoformat(cut["at"].replace("Z", "+00:00")), ("ses_caller",))
         assert "written output and completed 1 tool call." in value.model_text
         assert value.model_text.endswith("#<ses_caller> is still waiting for the result of this work.")
         assert "private arguments" not in value.model_text
@@ -284,6 +284,42 @@ def test_im_stop_reaches_the_same_idle_owner(managers, monkeypatch):
         assert not quota.pending(conn, SID)
 
 
+@pytest.mark.parametrize("case", ["room", "thread", "missing", "off"])
+def test_fresh_slash_stop_uses_only_the_existing_room_anchor(managers, case):
+    from core.handlers.command_handlers import CommandHandlers
+    from core.handlers.session_handler import SessionHandler
+    from modules.im import MessageContext
+
+    gate, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        if case == "off":
+            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    context = MessageContext(user_id="U1", channel_id="C1", platform="slack", message_id="trigger",
+                             thread_id="T1" if case == "thread" else None,
+                             platform_specific={"command": "/stop", "trigger_id": "trigger", "is_dm": False})
+    handler = CommandHandlers.__new__(CommandHandlers)
+    handler.controller = gate.controller
+    handler.controller.session_turns = gate
+    handler.controller.session_handler = SessionHandler.__new__(SessionHandler)
+    handler.controller.session_handler.controller = gate.controller
+    handler._skip_bot_room = AsyncMock(return_value=False)
+    handler._get_session_key = Mock(return_value="slack::C1")
+    handler.sessions = Mock(spec_set=["find_session_for_anchor"])
+    handler.sessions.find_session_for_anchor.return_value = None if case == "missing" else {"id": SID}
+    handler.handle_stop = AsyncMock(return_value=False)
+    canceled = case in {"room", "thread"}
+    assert asyncio.run(handler.handle_im_stop(context)) is canceled
+    if case == "off":
+        handler.sessions.find_session_for_anchor.assert_not_called()
+    else:
+        handler.sessions.find_session_for_anchor.assert_called_once_with("slack::C1", "slack_T1" if case == "thread" else "slack_C1")
+    assert context.message_id == "trigger" and "agent_session_id" not in context.platform_specific
+    assert handler.handle_stop.await_count == int(not canceled)
+    with engine.connect() as conn:
+        assert bool(store.get_delivery_by_dedupe(conn, f"quota:{SID}")) is not canceled
+
+
 def test_restart_claim_refreshes_one_input_and_acceptance_consumes_it(managers, monkeypatch):
     gate, other, engine, _, _ = managers
     turn, _ = asyncio.run(_activate(gate))
@@ -409,12 +445,19 @@ def test_late_steer_uses_the_cut_turn_owner_even_after_consumption(managers, con
     assert not any(text == "late report" for _, text in starts)
 
 
-@pytest.mark.parametrize("case", ["same", "claimed", "consumed", "other", "consumed_other", "stopped", "superseded", "run_owned", "disabled"])
+@pytest.mark.parametrize("case", [
+    "same", "claimed", "consumed", "other", "consumed_other", "role", "no_authority", "wrong_session", "wrong_turn",
+    "stopped", "superseded", "run_owned", "late_run", "batch_run", "disabled",
+])
 def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, case):
-    from tests.test_turn_input_handoff import _complete, _run
+    from tests.test_turn_input_handoff import _complete, _run, _run_delivery
 
     _, _, engine, _, _ = managers
-    sender = {"sub": "B" if case.endswith("other") else "A"}
+    sender = {"sub": "B" if case.endswith("other") else "A", "role": "viewer" if case == "role" else "member"}
+    if case == "no_authority":
+        sender = None
+    if case == "wrong_session":
+        _seed_session(engine, "ses_other")
 
     def insert(conn, key, source, authority):
         snapshot = store.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author=source,
@@ -424,7 +467,7 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
                                      snapshot=snapshot, dispatch_text=key)
 
     with engine.begin() as conn:
-        initial = insert(conn, "start", "user", {"sub": "A"})
+        initial = insert(conn, "start", "user", {"sub": "A", "role": "member"})
         store.claim_start_batch(conn, turn_id="cut", session_id=SID, backend="codex", deliveries=[initial], dispatch_text="start")
         assert store.bind_native_start(conn, "cut", expected_version=store.get_turn(conn, "cut")["version"],
                                        runtime_key="test", runtime_turn_id="cut", native_turn_id="native")
@@ -434,10 +477,20 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
                                         attempt_id="receipt", expected_native_turn_id="native")
     if case == "run_owned":
         _run(engine, "run", "start")
+    if case in {"late_run", "batch_run", "run_owned"}:
+        _run(engine, "late", "steer")
     with engine.begin() as conn:
         store.terminalize_turn(conn, "cut", outcome="failed", settled_by="result", evidence_kind="terminal_result", evidence=_evidence())
         owner = quota.pending(conn, SID)
         assert bool(owner) == (case != "run_owned")
+        if case == "wrong_session":
+            from storage.models import message_deliveries
+
+            conn.execute(message_deliveries.update().where(message_deliveries.c.id == owner["id"]).values(session_id="ses_other"))
+        if case == "wrong_turn":
+            evidence = json.loads(store.get_turn(conn, "cut")["terminal_evidence_json"])
+            evidence["ending"]["turn_id"] = "other"
+            conn.execute(session_turns.update().where(session_turns.c.id == "cut").values(terminal_evidence_json=json.dumps(evidence)))
         if case in {"claimed", "consumed", "consumed_other"}:
             rendered = quota.render(conn, owner, "en")
             store.claim_start_batch(conn, turn_id="trial", session_id=SID, backend="codex",
@@ -451,7 +504,11 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
     if case == "stopped":
         assert quota.cancel_queued(engine, SID)
     with engine.begin() as conn:
-        accepted = store.materialize_acceptance(conn, delivery_id="steer", expected_attempt_id="receipt", turn_id="cut", evidence={})
+        if case == "batch_run":
+            accepted, = store.materialize_steer_acceptance(conn, leader_delivery_id="steer", expected_attempt_id="receipt",
+                                                           turn_id="cut", evidence={})
+        else:
+            accepted = store.materialize_acceptance(conn, delivery_id="steer", expected_attempt_id="receipt", turn_id="cut", evidence={})
         assert accepted["state"] == "accepted" and accepted["message_id"] == "steer"
         carry = store.get_delivery(conn, "steer~carry")
         if case in {"same", "claimed", "consumed"}:
@@ -459,6 +516,9 @@ def test_late_steer_only_skips_carry_for_a_live_same_authority_owner(managers, c
         else:
             assert carry and carry["state"] == "queued" and carry["dispatch_text"] == "steer"
             assert store.admitted_authority(carry["snapshot_json"]) == sender
+            if case in {"late_run", "batch_run", "run_owned"}:
+                assert _run_delivery(conn, "late") == carry["id"]
+                assert "late" not in store.accepted_agent_run_ids_for_turn(conn, "cut")
 
 
 def test_human_bypasses_wait_and_a_new_cut_joins_the_same_owner(managers):

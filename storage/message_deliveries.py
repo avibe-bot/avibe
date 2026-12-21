@@ -3088,6 +3088,8 @@ def carry_accepted_inputs(
         )
         if envelope is not None and (quota_owned or (
             late_owner is not None and admitted_authority(envelope[0]) == admitted_authority(late_owner)
+            # A late Run missed the reservation check. Keep its carry and rebind below.
+            and not agent_run_ids_for_delivery(conn, row)
         )):
             # The accepted input stays in context. The quota owner sends only
             # facts; discard the carry envelope rather than creating a replay.

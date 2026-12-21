@@ -169,7 +169,7 @@ def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | N
 
 
 def fact(cut: Row, available: datetime, callers: tuple[str, ...] = ()) -> HarnessFact:
-    at = format_harness_time(datetime.fromisoformat(cut["at"]).astimezone())
+    at = format_harness_time(datetime.fromisoformat(cut["at"].replace("Z", "+00:00")).astimezone())
     source = " ".join(cut["source_label"].splitlines())
     activity = "written nothing"
     if cut["reply"] or cut["model_output_possible"] or cut["tool_calls"] or cut["tool_results"]:
@@ -228,7 +228,7 @@ def render(conn: Connection, owner: Row, language: str) -> Row | None:
     if not cut:
         store.retire_not_written(conn, owner["session_id"], owner["id"], reason="quota_ending_superseded")
         return None
-    value = fact(cut, datetime.fromisoformat(store.turn_now_iso()))
+    value = fact(cut, datetime.fromisoformat(store.turn_now_iso().replace("Z", "+00:00")))
     return body(owner, value.model_text, value.display_text(language))
 
 
