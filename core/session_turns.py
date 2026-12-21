@@ -8762,7 +8762,7 @@ class SessionTurnManager:
                                 and delivery_store.person_input(conn, initial)
                             )
                             retire_unwritten = (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
-                                settled_by == SETTLED_BY_STOPPED and bool(quota.cuts(initial))
+                                settled_by == SETTLED_BY_STOPPED and initial.get("dedupe_key") == f"quota:{session_id}"
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
@@ -11437,9 +11437,9 @@ class SessionTurnManager:
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             marker = quota.pending(conn, session_id)
-            if marker and not replacement:
+            if marker and (not replacement or replacement == route):
                 return  # Unresolved, archived and direct are not a model switch.
-            if (replacement and replacement != route and marker and marker["state"] == "queued"
+            if (replacement and marker and marker["state"] == "queued"
                     and delivery_store.outage_route(conn, marker) == route):
                 delivery_store.park_outage_action_delivery(conn, marker["id"], replacement, state="queued")
             for row in delivery_store.list_queued(conn, session_id):
@@ -11523,7 +11523,9 @@ class SessionTurnManager:
         if route is None or self._defer_for_pending_terminal(observation.session_id):
             return False
         if not await self._outage_binding_matches(observation.session_id, route):
-            replacement = await quota.selected_route(self.controller, observation.session_id)
+            replacement = None
+            if await self.has_quota_wait(observation.session_id):
+                replacement = await quota.selected_route(self.controller, observation.session_id)
             await self._run_off_loop(partial(self._unpark_switched_outage_holds, observation.session_id, route, replacement))
             if replacement and replacement != route:
                 quota.wake(self.controller)
