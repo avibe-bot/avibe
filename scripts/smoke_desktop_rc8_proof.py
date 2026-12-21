@@ -249,7 +249,18 @@ def _wait_for_workbench_ax(pid: int, *, timeout: float = 35.0, min_nodes: int = 
     return nodes
 
 
-def _open_settings_general_via_ax(pid: int, copy: dict[str, Any]) -> tuple[str, list[Any], dict[str, Any]]:
+def _open_settings_general_via_ax(
+    pid: int,
+    copy: dict[str, Any],
+    *,
+    on_walk: Any = None,
+) -> tuple[str, list[Any], dict[str, Any]]:
+    def _walk() -> list[Any]:
+        cur = ax_helper.walk_app_ax_tree(pid)
+        if on_walk is not None:
+            on_walk(cur)
+        return cur
+
     ax_helper.activate_app(pid)
     time.sleep(0.4)
     _send_cmd_comma()
@@ -258,7 +269,7 @@ def _open_settings_general_via_ax(pid: int, copy: dict[str, Any]) -> tuple[str, 
     state: dict[str, Any] = {}
     deadline = time.monotonic() + 12.0
     while time.monotonic() < deadline:
-        nodes = ax_helper.walk_app_ax_tree(pid)
+        nodes = _walk()
         state = _settings_general_state(nodes, copy)
         if state["hydrated"]:
             break
@@ -272,14 +283,15 @@ def _open_settings_general_via_ax(pid: int, copy: dict[str, Any]) -> tuple[str, 
             label_substrings=(copy["open_settings_label"].lower(), "settings", "设置"),
             require_frame=True,
             verify_after=lambda cur: _settings_general_state(cur, copy)["hydrated"],
+            on_walk=on_walk,
             settle_seconds=2.0,
         )
         nav_method = f"ax_settings_click:{click_res.get('method')}"
-        nodes = ax_helper.walk_app_ax_tree(pid)
+        nodes = _walk()
         state = _settings_general_state(nodes, copy)
 
     time.sleep(2.5)
-    nodes = ax_helper.walk_app_ax_tree(pid)
+    nodes = _walk()
     state = _settings_general_state(nodes, copy)
     return nav_method, nodes, state
 
@@ -526,6 +538,15 @@ def evaluate_r2_desktop_only(
     return summary
 
 
+def _r3_enforces_no_relaunch_ask(release_tag: str) -> bool:
+    """Enforce Product's post-rollback no-ask + Settings-row contract on rc9+ and stable.
+
+    Only exact legacy rc8 tags (`gh-v3.2.15rc8` / `v3.2.15rc8`) retain the pre-fix
+    compatibility branch; every other tag enforces the strict post-rc8 contract.
+    """
+    return release_tag.strip() not in {"gh-v3.2.15rc8", "v3.2.15rc8"}
+
+
 def evaluate_r3_unrecovered_fault_and_recovery(
     *,
     ask_seen: bool,
@@ -548,6 +569,12 @@ def evaluate_r3_unrecovered_fault_and_recovery(
     relaunch_ask_dialog_visible: bool = False,
     relaunch_ask_dismissed: bool = False,
     relaunch_post_dismiss_workbench_nodes: int = 0,
+    enforce_no_relaunch_ask: bool = True,
+    relaunch_settings_hydrated: bool = False,
+    relaunch_settings_row_visible: bool = False,
+    relaunch_settings_action_clicked: bool = False,
+    relaunch_settings_action_click_method: str = "none",
+    relaunch_settings_reopened_dialog_visible: bool = False,
 ) -> dict[str, Any]:
     failures: list[str] = []
     if not ask_seen:
@@ -572,19 +599,29 @@ def evaluate_r3_unrecovered_fault_and_recovery(
         failures.append("r3_did_not_exit_unrecovered_card_to_workbench")
     if not recovered_ready_unmanaged:
         failures.append("r3_recovered_service_not_unmanaged")
-    relaunch_direct_workbench = (
-        not relaunch_ask_dialog_visible
-        and relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
-    )
-    relaunch_ask_over_live_workbench = (
-        relaunch_ask_dialog_visible
-        and relaunch_ask_dismissed
-        and relaunch_post_dismiss_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
-    )
-    if not relaunch_unrecovered_card_absent or not (
-        relaunch_direct_workbench or relaunch_ask_over_live_workbench
-    ):
+    if not relaunch_unrecovered_card_absent:
         failures.append("r3_relaunch_returned_to_unrecovered_card")
+    elif enforce_no_relaunch_ask:
+        if relaunch_ask_dialog_visible:
+            failures.append("r3_relaunch_unexpected_ask_dialog")
+        elif relaunch_workbench_nodes < MIN_WORKBENCH_WEB_NODES:
+            failures.append("r3_relaunch_returned_to_unrecovered_card")
+        elif not (relaunch_settings_hydrated and relaunch_settings_row_visible):
+            failures.append("r3_relaunch_settings_takeover_row_missing")
+        elif not (relaunch_settings_action_clicked and relaunch_settings_reopened_dialog_visible):
+            failures.append("r3_relaunch_settings_row_did_not_reopen_dialog")
+    else:
+        relaunch_direct_workbench = (
+            not relaunch_ask_dialog_visible
+            and relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+        )
+        relaunch_ask_over_live_workbench = (
+            relaunch_ask_dialog_visible
+            and relaunch_ask_dismissed
+            and relaunch_post_dismiss_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+        )
+        if not (relaunch_direct_workbench or relaunch_ask_over_live_workbench):
+            failures.append("r3_relaunch_returned_to_unrecovered_card")
 
     summary = {
         "fault_injected": "obstructed_avibe_attachments_dir_with_regular_file",
@@ -604,11 +641,17 @@ def evaluate_r3_unrecovered_fault_and_recovery(
         "recovered_workbench_nodes": recovered_workbench_nodes,
         "recovered_unrecovered_card_absent": recovered_unrecovered_card_absent,
         "recovered_ready_unmanaged": recovered_ready_unmanaged,
+        "relaunch_no_ask_enforced": enforce_no_relaunch_ask,
         "relaunch_workbench_nodes": relaunch_workbench_nodes,
         "relaunch_unrecovered_card_absent": relaunch_unrecovered_card_absent,
         "relaunch_ask_dialog_visible": relaunch_ask_dialog_visible,
         "relaunch_ask_dismissed": relaunch_ask_dismissed,
         "relaunch_post_dismiss_workbench_nodes": relaunch_post_dismiss_workbench_nodes,
+        "relaunch_settings_hydrated": relaunch_settings_hydrated,
+        "relaunch_settings_row_visible": relaunch_settings_row_visible,
+        "relaunch_settings_action_clicked": relaunch_settings_action_clicked,
+        "relaunch_settings_action_click_method": relaunch_settings_action_click_method,
+        "relaunch_settings_reopened_dialog_visible": relaunch_settings_reopened_dialog_visible,
         "failures": failures,
     }
     if failures:
@@ -1286,20 +1329,30 @@ def _observe_r3_relaunch(
     *,
     pid: int,
     copy: dict[str, Any],
+    enforce_no_relaunch_ask: bool = True,
     timeout: float = 35.0,
-    settle_seconds: float = 2.0,
+    settle_seconds: float = 3.0,
 ) -> dict[str, Any]:
     """Observe R3 post-recovery relaunch AX state strictly across every walked tree.
 
     Requires the unrecovered-card copy to stay absent in EVERY walked tree
-    (including the verification walk inside `click_matching_element`).
-    If the settled AX tree has `< MIN_WORKBENCH_WEB_NODES` because the normal Ask
-    modal opened over the live Workbench (Radix Dialog sets `aria-hidden="true"`
-    on background Workbench nodes because `offer_dismissed` stays `false` after a
-    rolled-back take-over), clicks "Not now" and requires `>= MIN_WORKBENCH_WEB_NODES`
-    Workbench nodes afterwards with the Ask dialog closed and unrecovered card absent.
+    (including discovery, retry, verify_after, and Settings navigation walks).
+
+    When `enforce_no_relaunch_ask=True` (default, rc9+ and stable per Product's
+    post-rollback ruling):
+      - Requires ZERO Ask dialog evidence across the full relaunch and post-
+        hydration settle window, with hydrated Workbench (`>= MIN_WORKBENCH_WEB_NODES`).
+      - Opens Settings > General, confirms the take-over row is visible, clicks
+        it via AX, confirms it opens the same Ask dialog (title + accept + decline),
+        and closes the reopened dialog via "Not now".
+
+    When `enforce_no_relaunch_ask=False` (exact legacy `gh-v3.2.15rc8` only):
+      - Retains the rc8 compatibility branch where an Ask modal over live Workbench
+        must be dismissed via "Not now" to reveal `>= MIN_WORKBENCH_WEB_NODES`
+        Workbench nodes with zero remaining Ask evidence.
     """
     unrecovered_seen_ever = False
+    ask_seen_during_relaunch = False
 
     def _track_nodes(nodes: list[Any]) -> list[Any]:
         nonlocal unrecovered_seen_ever
@@ -1314,22 +1367,91 @@ def _observe_r3_relaunch(
         _track_nodes(nodes)
         return not _has_any_ask_dialog_evidence(nodes, copy)
 
+    def _verify_ask_reopened(nodes: list[Any]) -> bool:
+        _track_nodes(nodes)
+        return _has_ask_dialog(nodes, copy)
+
     ax_helper.activate_app(pid)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         nodes = _walk_and_track()
+        if _has_any_ask_dialog_evidence(nodes, copy):
+            ask_seen_during_relaunch = True
         if sum(1 for n in nodes if n.in_web_area) >= MIN_WORKBENCH_WEB_NODES or _has_ask_dialog(nodes, copy):
             break
         time.sleep(1.2)
 
-    time.sleep(settle_seconds)
-    settled_nodes = _walk_and_track()
+    settled_nodes: list[Any] = []
+    if enforce_no_relaunch_ask:
+        # Poll throughout the settle window so an Ask that flashes after initial
+        # hydration cannot slip past a single late snapshot.
+        settle_deadline = time.monotonic() + settle_seconds
+        while True:
+            settled_nodes = _walk_and_track()
+            if _has_any_ask_dialog_evidence(settled_nodes, copy):
+                ask_seen_during_relaunch = True
+            if time.monotonic() >= settle_deadline:
+                break
+            time.sleep(min(1.0, max(0.1, settle_deadline - time.monotonic())))
+    else:
+        time.sleep(settle_seconds)
+        settled_nodes = _walk_and_track()
+
     relaunch_workbench_nodes = sum(1 for n in settled_nodes if n.in_web_area)
-    relaunch_ask_dialog_visible = _has_any_ask_dialog_evidence(settled_nodes, copy)
+    relaunch_ask_dialog_visible = (
+        ask_seen_during_relaunch or _has_any_ask_dialog_evidence(settled_nodes, copy)
+        if enforce_no_relaunch_ask
+        else _has_any_ask_dialog_evidence(settled_nodes, copy)
+    )
     relaunch_ask_dismissed = False
     relaunch_post_dismiss_workbench_nodes = 0
+    relaunch_settings_hydrated = False
+    relaunch_settings_row_visible = False
+    relaunch_settings_action_clicked = False
+    relaunch_settings_action_click_method = "none"
+    relaunch_settings_reopened_dialog_visible = False
 
-    if relaunch_ask_dialog_visible:
+    if enforce_no_relaunch_ask:
+        if (
+            not unrecovered_seen_ever
+            and not relaunch_ask_dialog_visible
+            and relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+        ):
+            _, settings_nodes, settings_state = _open_settings_general_via_ax(
+                pid, copy, on_walk=_track_nodes
+            )
+            relaunch_settings_hydrated = bool(settings_state.get("hydrated"))
+            relaunch_settings_row_visible = (
+                _contains_label(settings_nodes, copy["settings_title"])
+                and _contains_label(settings_nodes, copy["settings_action"])
+            )
+            if relaunch_settings_hydrated and relaunch_settings_row_visible:
+                settings_click = ax_helper.click_matching_element(
+                    pid,
+                    roles=frozenset({"AXButton"}),
+                    in_web_area=True,
+                    label_substrings=(copy["settings_action"].lower(),),
+                    require_frame=True,
+                    verify_after=_verify_ask_reopened,
+                    on_walk=_track_nodes,
+                    settle_seconds=1.5,
+                )
+                relaunch_settings_action_clicked = bool(settings_click.get("clicked"))
+                relaunch_settings_action_click_method = str(settings_click.get("method") or "none")
+                reopened_nodes = _walk_and_track()
+                relaunch_settings_reopened_dialog_visible = _has_ask_dialog(reopened_nodes, copy)
+                if relaunch_settings_reopened_dialog_visible:
+                    ax_helper.click_matching_element(
+                        pid,
+                        roles=frozenset({"AXButton"}),
+                        in_web_area=True,
+                        label_substrings=(copy["dialog_decline"].lower(),),
+                        require_frame=True,
+                        verify_after=_verify_decline,
+                        on_walk=_track_nodes,
+                        settle_seconds=1.0,
+                    )
+    elif relaunch_ask_dialog_visible:
         decline_res = ax_helper.click_matching_element(
             pid,
             roles=frozenset({"AXButton"}),
@@ -1360,6 +1482,11 @@ def _observe_r3_relaunch(
         "relaunch_ask_dialog_visible": relaunch_ask_dialog_visible,
         "relaunch_ask_dismissed": relaunch_ask_dismissed,
         "relaunch_post_dismiss_workbench_nodes": relaunch_post_dismiss_workbench_nodes,
+        "relaunch_settings_hydrated": relaunch_settings_hydrated,
+        "relaunch_settings_row_visible": relaunch_settings_row_visible,
+        "relaunch_settings_action_clicked": relaunch_settings_action_clicked,
+        "relaunch_settings_action_click_method": relaunch_settings_action_click_method,
+        "relaunch_settings_reopened_dialog_visible": relaunch_settings_reopened_dialog_visible,
     }
 
 
@@ -1520,7 +1647,12 @@ def _run_r3(
         app_proc, app_pgid, app_known = matrix._launch_desktop(main_bundle.binary, desktop_env, case_root)
         matrix._wait_desktop_attach(app_proc, bootstrap_log, skip_lines=skip_lines_relaunch)
         app_known.update(base.pgid_member_entries(app_pgid))
-        relaunch_obs = _observe_r3_relaunch(pid=app_proc.pid, copy=copy)
+        enforce_no_relaunch_ask = _r3_enforces_no_relaunch_ask(main_bundle.tag)
+        relaunch_obs = _observe_r3_relaunch(
+            pid=app_proc.pid,
+            copy=copy,
+            enforce_no_relaunch_ask=enforce_no_relaunch_ask,
+        )
 
         details = evaluate_r3_unrecovered_fault_and_recovery(
             ask_seen=ask_seen,
@@ -1538,11 +1670,17 @@ def _run_r3(
             recovered_workbench_nodes=sum(1 for n in recovered_nodes if n.in_web_area),
             recovered_unrecovered_card_absent=not _has_unrecovered_cli_card(recovered_nodes, copy),
             recovered_ready_unmanaged=recovered_ready_unmanaged,
+            enforce_no_relaunch_ask=enforce_no_relaunch_ask,
             relaunch_workbench_nodes=relaunch_obs["relaunch_workbench_nodes"],
             relaunch_unrecovered_card_absent=relaunch_obs["relaunch_unrecovered_card_absent"],
             relaunch_ask_dialog_visible=relaunch_obs["relaunch_ask_dialog_visible"],
             relaunch_ask_dismissed=relaunch_obs["relaunch_ask_dismissed"],
             relaunch_post_dismiss_workbench_nodes=relaunch_obs["relaunch_post_dismiss_workbench_nodes"],
+            relaunch_settings_hydrated=relaunch_obs["relaunch_settings_hydrated"],
+            relaunch_settings_row_visible=relaunch_obs["relaunch_settings_row_visible"],
+            relaunch_settings_action_clicked=relaunch_obs["relaunch_settings_action_clicked"],
+            relaunch_settings_action_click_method=relaunch_obs["relaunch_settings_action_click_method"],
+            relaunch_settings_reopened_dialog_visible=relaunch_obs["relaunch_settings_reopened_dialog_visible"],
         )
 
         base.quit_app_gracefully(app_proc, app_pgid, app_known)
