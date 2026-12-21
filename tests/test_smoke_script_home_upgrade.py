@@ -450,7 +450,18 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
     assert snap == stale_snap
     assert job_id == "job-1"
 
-    # A stale succeeded record with previous_job_id must NOT satisfy a subsequent restart wait.
+    # A stale succeeded record with previous_job_id must NOT satisfy a subsequent restart wait,
+    # even when polling executes against an otherwise-valid settled candidate snapshot.
+    valid_settled_snap = smoke.HomeSnapshot(
+        service_pid=2001,
+        ui_pid=2002,
+        service_create_time=2000.0,
+        ui_create_time=2000.0,
+        ready_ok=True,
+        api_version="3.2.15rc8",
+        service_lock_version="3.2.15rc8",
+    )
+    monkeypatch.setattr(smoke, "snapshot_home", lambda _home, *, port: valid_settled_snap)
     ok_prev, _snap_prev, prev_job_id, _sup2 = smoke.wait_for_restart_complete(
         home,
         port=16543,
@@ -458,8 +469,8 @@ def test_wait_for_restart_complete_fails_closed_when_settle_predicate_never_hold
         old_ui_pid=1002,
         expected_version="3.2.15rc8",
         previous_job_id="job-1",
-        timeout=0.0,
-        settle_timeout=0.0,
+        timeout=0.05,
+        settle_timeout=0.05,
     )
     assert ok_prev is False
     assert prev_job_id is None
