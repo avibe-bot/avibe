@@ -807,7 +807,7 @@ Session 空闲时立即启动；只有明确拒绝后才回退到 P3。它不会
 `--bot <handle>` 按代号给伙伴（Bot）的永久 Session 发消息（见 `vibe bot`），投递规则
 与 `--session-id` 相同。伙伴只有一个对话，
 用自己的模型：`--agent`、`--session-id`、fork 参数、`--model`、`--reasoning-effort`、
-位置参数、`--cwd` 和 `--close-after` 都不能与 `--bot` 一起使用。对同时是伙伴的
+`--title`、位置参数、`--cwd` 和 `--close-after` 都不能与 `--bot` 一起使用。对同时是伙伴的
 Agent，`--agent` 的含义不变：它新建该 Agent 的一个 Session，而不是给伙伴发消息。
 
 当一个新 Agent Session 需要从现有 Session 的 native backend 上下文分叉，而不是空白开始时，

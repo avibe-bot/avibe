@@ -1195,7 +1195,7 @@ Stop.
 `--bot <handle>` messages a Bot's permanent Session (see `vibe bot`), with the
 same delivery policy as `--session-id`. A Bot keeps one conversation on its own model:
 `--agent`, `--session-id`, the fork flags, `--model`, `--reasoning-effort`, `--speed`,
-the placement flags, `--cwd`, and `--close-after` are refused with `--bot`.
+`--title`, the placement flags, `--cwd`, and `--close-after` are refused with `--bot`.
 `--agent` keeps its meaning for an Agent that is also a Bot: it starts a new
 Session of that Agent, never a message to the Bot.
 
