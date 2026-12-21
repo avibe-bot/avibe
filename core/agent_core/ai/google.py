@@ -66,10 +66,17 @@ _NATIVE_TOOLS = {"google_search": {"googleSearch": {}}}
 DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 # A thought signature is base64 bytes (TYPE_BYTES); anything else in a transcript is not Gemini's to receive.
 _SIGNATURE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
-# Gemini 3 and later, and the aliases Google points at them, take a discrete thinking level; Gemini 2.5 a budget.
-_LEVEL_MODEL = re.compile(r"^(?:models/)?(?:gemini-(?:[3-9]|\d{2,})(?:\.\d+)?-|gemini-(?:flash|flash-lite|pro)-latest$)")
-# Gemini 4 Neon and Hydrogen support native thinkingLevel="xhigh" (Carbon, Argon, and Gemini 3 cap at "high").
-_XHIGH_LEVEL_MODEL = re.compile(r"^(?:models/)?gemini-4-(?:neon|hydrogen)(?:$|[-_])")
+# Gemini Helium's id carries no version number (Google's model ID is `gemini-helium`; some relays say `gemini-4-helium`).
+# It takes every level from MINIMAL to XHIGH and refuses a budget (Google's "Developer's guide to Gemini Helium").
+_HELIUM = r"gemini-(?:4-)?helium(?:$|[-_])"
+# Gemini 3 and later, the aliases Google points at them, and Helium take a discrete thinking level; Gemini 2.5 a budget.
+_LEVEL_MODEL = re.compile(
+    rf"^(?:models/)?(?:gemini-(?:[3-9]|\d{{2,}})(?:\.\d+)?-|gemini-(?:flash|flash-lite|pro)-latest$|{_HELIUM})"
+)
+# Gemini 4 Neon and Hydrogen, and Helium, take native thinkingLevel="xhigh" (Carbon, Argon, and Gemini 3 cap at "high").
+_XHIGH_LEVEL_MODEL = re.compile(rf"^(?:models/)?(?:gemini-4-(?:neon|hydrogen)(?:$|[-_])|{_HELIUM})")
+# The Flash family and Helium think at MINIMAL; Pro-class models refuse it.
+_MINIMAL_LEVEL_MODEL = re.compile(rf"^(?:models/)?(?:.*flash|{_HELIUM})")
 _BUDGET_MODEL = re.compile(r"^(?:models/)?gemini-2\.5-")
 _MAJOR_VERSION = re.compile(r"^(?:models/)?gemini-(\d+)")
 _LEVELS = {"minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
@@ -688,9 +695,9 @@ def _thinking_config(model: str, effort: str | None) -> dict[str, Any] | None:
             level: str | None = "xhigh"
         else:
             level = _LEVELS.get(effort or "") or ("minimal" if effort == "none" else None)
-        if level == "minimal" and "flash" not in name:
-            # Only the Flash family thinks at MINIMAL; Pro-class models refuse it, so Google's own OpenAI-compatible
-            # layer sends LOW for them, and so does this.
+        if level == "minimal" and not _MINIMAL_LEVEL_MODEL.match(name):
+            # Pro-class models refuse MINIMAL, so Google's own OpenAI-compatible layer sends LOW for them, and so
+            # does this.
             level = "low"
         if level is not None:
             config["thinkingLevel"] = level
