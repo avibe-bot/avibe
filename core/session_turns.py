@@ -3157,7 +3157,7 @@ class SessionTurnManager:
         incompatible_resumes = [
             delivery for delivery in deliveries
             if backend != "vibey"
-            and delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(delivery))
+            and delivery_store.is_vibey_retry_payload(delivery_store.delivery_payload(delivery))
         ]
         if incompatible_resumes:
             for delivery in incompatible_resumes:
@@ -3732,13 +3732,7 @@ class SessionTurnManager:
                 "delivery_id": str(delivery["id"]),
                 "delivery_source": payload.get("source"),
                 "vibey_resume": delivery_store.is_vibey_resume_payload(payload),
-                "vibey_source_turn_id": (
-                    (payload.get("metadata") or {}).get(
-                        delivery_store.VIBEY_SOURCE_TURN_METADATA_KEY
-                    )
-                    if delivery_store.is_vibey_resume_payload(payload)
-                    else None
-                ),
+                "vibey_source_turn_id": delivery_store.vibey_retry_source(payload) or None,
                 "scope_id": payload.get("scope_id"),
                 "display_text": payload.get("text") or "",
                 "message_content": dict(payload.get("content") or {}),
@@ -4368,7 +4362,7 @@ class SessionTurnManager:
                         else:
                             tx_delivery = self._insert_delivery(conn, request, priority="p3", state="queued")
                         if (
-                            delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(tx_delivery))
+                            delivery_store.is_vibey_retry_payload(delivery_store.delivery_payload(tx_delivery))
                             and backend != "vibey"
                             and tx_delivery["state"] in {"queued", "reserved"}
                         ):
@@ -6981,11 +6975,11 @@ class SessionTurnManager:
                     if not self._has_resolvable_delivery_input(conn, row)
                 }
                 # Both the final routing context and the bound Turn must still
-                # support the hidden Vibey retry input.
+                # support the Vibey retry input.
                 if str(latest["backend"]) != "vibey" or resolved_backend != "vibey":
                     invalid.update(
                         str(row["id"]) for row in fresh_deliveries
-                        if delivery_store.is_vibey_resume_payload(delivery_store.delivery_payload(row))
+                        if delivery_store.is_vibey_retry_payload(delivery_store.delivery_payload(row))
                     )
                 denials = {
                     str(row["id"]): reason
@@ -11431,6 +11425,62 @@ class SessionTurnManager:
                 candidates.append(row)
             return generation, candidates
 
+    async def retry_carried_inputs(self, delivery: dict[str, Any]) -> None:
+        """A press wakes the existing FIFO. Only the outage owner may try an unchanged route."""
+        from core.backend_failure_retry import admission_denial, pending_carry_wakes
+
+        sid = delivery["session_id"]
+        binding = delivery_store.failure_retry_binding(delivery)
+        if not binding or not binding.get("carry_wake"):
+            return
+        selection = select(
+            agent_sessions.c.agent_backend, agent_sessions.c.agent_id, agent_sessions.c.agent_name,
+            agent_sessions.c.model, agent_sessions.c.metadata_json,
+        ).where(agent_sessions.c.id == sid)
+
+        def observe():
+            with self._sqlite_engine().connect() as conn:
+                if next(pending_carry_wakes(conn, delivery), None) is None:
+                    return None, set()
+                routes = set()
+                for row in delivery_store.list_queued(conn, sid):
+                    current = delivery_store.get_delivery(conn, row["id"])
+                    if current and (route := delivery_store.outage_route(conn, current)):
+                        routes.add(route)
+                return conn.execute(selection).first(), routes
+
+        selected, routes = await self._run_off_loop(observe)
+        if selected is None:
+            return
+        # An unavailable binding is not proof of a switch. Fail closed on a press.
+        switched = {route for route in routes if not await self._outage_binding_matches(sid, route, unresolved=True)}
+
+        def release():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                current = next(pending_carry_wakes(conn, delivery), None)
+                if (not current or conn.execute(selection).first() != selected
+                        or admission_denial(conn, current, binding=binding)):
+                    return False
+                if switched:
+                    self._release_switched_holds(conn, sid, switched)
+                # Admission acknowledges the press even when the outage owner
+                # still holds the route. A second wake cannot release newer work.
+                runnable = False
+                for row in pending_carry_wakes(conn, delivery):
+                    if delivery_store.outage_route(conn, row) is None:
+                        runnable = True
+                    delivery_store.cas_delivery(
+                        conn, row["id"], expected_version=row["version"], expected_states=("queued",),
+                        values={}, history_event={"kind": "queue", "reason": "carry_wake"},
+                    )
+                if runnable:
+                    delivery_store.release_parked_inputs(conn, sid, turn_id=binding["source_turn_id"])
+                return runnable
+
+        if await self._run_off_loop(release):
+            await self.drain_delivery_queue(sid)
+
     def _unpark_switched_outage_holds(
         self, session_id: str, route: tuple[str, str], replacement: tuple[str, str] | None = None,
     ) -> None:
@@ -11442,15 +11492,21 @@ class SessionTurnManager:
             if (replacement and marker and marker["state"] == "queued"
                     and delivery_store.outage_route(conn, marker) == route):
                 delivery_store.park_outage_action_delivery(conn, marker["id"], replacement, state="queued")
-            for row in delivery_store.list_queued(conn, session_id):
-                current = delivery_store.get_delivery(conn, str(row["delivery_id"]))
-                if current is not None and delivery_store.outage_route(conn, current) == route:
-                    kind = (delivery_store.TURN_CARRY_RELEASE_KIND if marker or delivery_store.is_outage_action_delivery(current)
-                            else "outage_binding_changed")
-                    delivery_store.cas_delivery(
-                        conn, current["id"], expected_version=int(current["version"]), expected_states=("queued",),
-                        values={}, history_event={"kind": kind},
-                    )
+            self._release_switched_holds(conn, session_id, {route}, release=bool(marker))
+
+    @staticmethod
+    def _release_switched_holds(
+        conn: Connection, session_id: str, switched: set[tuple[str, str]], *, release: bool = False,
+    ) -> None:
+        for row in delivery_store.list_queued(conn, session_id):
+            current = delivery_store.get_delivery(conn, str(row["delivery_id"]))
+            if current is not None and delivery_store.outage_route(conn, current) in switched:
+                kind = (delivery_store.TURN_CARRY_RELEASE_KIND if release or delivery_store.is_outage_action_delivery(current)
+                        else "outage_binding_changed")
+                delivery_store.cas_delivery(
+                    conn, current["id"], expected_version=int(current["version"]), expected_states=("queued",),
+                    values={}, history_event={"kind": kind},
+                )
 
     def _claim_outage_head(self, observation: RuntimeDeliveryObservation, generation: str | None) -> str | None:
         route = observation.outage_route
@@ -11504,17 +11560,19 @@ class SessionTurnManager:
             delivery_store.record_outage_trial_slot(conn, route, turn_id)
             return turn_id
 
-    async def _outage_binding_matches(self, session_id: str, route: tuple[str, str]) -> bool:
+    async def _outage_binding_matches(
+        self, session_id: str, route: tuple[str, str], *, unresolved: bool = False,
+    ) -> bool:
         from core.scheduled_tasks import UnresolvableSessionTarget
 
         hub = getattr(self.controller, "model_hub_service", None)
         scheduler = getattr(self.controller, "scheduled_task_service", None)
         if hub is None or scheduler is None:
-            return False
+            return unresolved
         try:
             selected = await self._run_off_loop(partial(scheduler._failure_notice_route, session_id))
         except UnresolvableSessionTarget:
-            return False
+            return unresolved
         return await hub.held_trial_matches_route(*selected, route=route)
 
     async def recover_outage_head(self, observation: RuntimeDeliveryObservation) -> bool:

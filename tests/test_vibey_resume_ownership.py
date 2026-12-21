@@ -1,7 +1,7 @@
 """Retry ownership and compaction pins through the real adapter and durable Delivery rows.
 
 The ordinary resume tests do not cover a returned P1 input, multiple retry Turns,
-or process recovery while a transcript-only retry owns a tool call.
+or process recovery while a retry owns a tool call.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from core.agent_core.ai.errors import classify_error
 from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.harness.context import compaction_payload
 from core.agent_core.harness.projection import context_view
-from core.agent_core.messages import Origin, ToolCallBlock, text
+from core.agent_core.messages import Origin, ToolCallBlock, UserMessage, text
 from core.agent_core.tools.jobs import JobStatus
 from core.agent_core.tools.base import ToolResult
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
@@ -46,7 +46,7 @@ def _retry_request(harness, failed):
         retry = reserve_failure_retry(conn, notice)
         turn_id = message_deliveries.new_turn_id()
         message_deliveries.claim_start_batch(
-            conn, turn_id=turn_id, session_id=SESSION, backend="vibey", deliveries=[retry], dispatch_text=""
+            conn, turn_id=turn_id, session_id=SESSION, backend="vibey", deliveries=[retry], dispatch_text=retry["dispatch_text"]
         )
     payload = message_deliveries.delivery_payload(retry)
     context = _context("avibe", SESSION, turn_id=turn_id, delivery_id=retry["id"])
@@ -54,7 +54,7 @@ def _retry_request(harness, failed):
         "vibey_resume": message_deliveries.is_vibey_resume_payload(payload),
         "vibey_source_turn_id": payload["metadata"][message_deliveries.VIBEY_SOURCE_TURN_METADATA_KEY],
     })
-    return replace(failed, context=context, message="", user_message="")
+    return replace(failed, context=context, message=retry["dispatch_text"], user_message=retry["dispatch_text"])
 
 
 async def _accepted_steer(harness, request, value):
@@ -240,16 +240,18 @@ async def test_repeated_retry_keeps_original_and_retry_steer_inputs_but_not_old_
     await harness.agent.handle_message(again)
 
     entries = await harness.context_rows()
-    expected = {row.context_seq for row in entries
-                if row.row_id in {failed.context.platform_specific["delivery_id"], steer_id}}
-    assert len(expected) == 2
+    expected = {row.context_seq for row in entries if row.row_id in {
+        req.context.platform_specific["delivery_id"] for req in (failed, retry, again)
+    } | {steer_id}}
+    assert len(expected) == 4
     assert agents[-1]._turn_inputs == expected
     assert set(_kept_after_cut(entries, agents[-1]._turn_inputs)) == expected
-    assert len(harness.rows("agent_initiated")) == 2
+    assert len(harness.rows("harness")) == 2
+    assert all("Retry was requested at" in req.messages[-1].content[-1].text for req in harness.provider.requests[-2:])
     assert harness.controller.im_client.sent[-1] == "recovered"
 
 
-async def test_live_retry_attributes_tool_results_and_audits_without_consuming_control_input(
+async def test_live_retry_attributes_tool_results_and_audits_to_the_retry_input(
     engine, session, tmp_path, published
 ):
     harness = _Harness(engine, tmp_path, "avibe", [
@@ -269,7 +271,7 @@ async def test_live_retry_attributes_tool_results_and_audits_without_consuming_c
     assert any(row["event_type"] == "tool_result" for row in events)
     assert {row["turn_id"] for row in events} == {_turn(retry.context)}
     assert len(harness.rows("user")) == 1
-    assert harness.rows("agent_initiated")[0]["context_seq"] is None
+    assert harness.rows("harness")[0]["context_seq"] is not None
 
 
 async def test_retry_events_and_recovered_job_belong_to_retry_turn_not_last_input(
@@ -298,6 +300,8 @@ async def test_retry_events_and_recovered_job_belong_to_retry_turn_not_last_inpu
     harness.controller._native_start(retry.context)
     # Simulate the retry process dying after the tool call was committed, before its result.
     harness.agent.store.bind_agent(SESSION, "vibey", turn_id=retry_turn)
+    await harness.agent.store.consume_input(SESSION, retry.context.platform_specific["delivery_id"],
+                                            UserMessage((text(retry.message),)))
     await harness.agent.store.append_response(
         SESSION, assistant("", calls=[ToolCallBlock("retry_bash", "bash", {"command": "pytest"})]), final=False
     )

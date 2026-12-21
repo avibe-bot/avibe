@@ -460,7 +460,7 @@ class VibeyAgent(BaseAgent):
             await asyncio.to_thread(
                 self._resume_turn_inputs, session_id, platform_specific.get("vibey_source_turn_id")
             )
-            if transcript_resume
+            if platform_specific.get("vibey_source_turn_id")
             else None
         )
         pending_retried = False
@@ -478,7 +478,7 @@ class VibeyAgent(BaseAgent):
                     pending_inputs=await self._recovered_inputs(session_id),
                 )
                 if transcript_resume
-                else turn.agent.run(agent_input, turn_id=turn.turn_id)
+                else turn.agent.run(agent_input, turn_id=turn.turn_id, turn_inputs=resume_turn_inputs or ())
             )
             transcript_resume = False
             resume_turn_inputs = None
@@ -580,31 +580,21 @@ class VibeyAgent(BaseAgent):
         """Committed inputs of the failed task, including steers across its retry ancestry."""
         if not isinstance(source_turn_id, str) or not source_turn_id:
             return ()
+        from core.backend_failure_retry import vibey_retry_ancestry
+
         pins: set[int] = set()
-        visited: set[str] = set()
         with self._engine.connect() as conn:
-            while source_turn_id and source_turn_id not in visited:
-                visited.add(source_turn_id)
-                turn = delivery_store.get_turn(conn, source_turn_id)
-                if turn is None or turn["session_id"] != session_id or turn["backend"] != BACKEND:
-                    break
+            for ancestor in vibey_retry_ancestry(conn, session_id, source_turn_id):
                 pins.update(conn.execute(
                     select(messages.c.context_seq)
                     .select_from(message_deliveries.join(messages, message_deliveries.c.message_id == messages.c.id))
                     .where(
-                        message_deliveries.c.turn_id == source_turn_id,
+                        message_deliveries.c.turn_id == ancestor,
                         messages.c.session_id == session_id,
                         messages.c.context_seq.is_not(None),
                         messages.c.type.in_(INPUT_TYPES),
                     )
                 ).scalars())
-                initial = delivery_store.get_delivery(conn, turn["initial_delivery_id"])
-                payload = delivery_store.execution_delivery_payload(conn, initial) if initial else {}
-                if not delivery_store.is_vibey_resume_payload(payload):
-                    break
-                source_turn_id = payload["metadata"].get(delivery_store.VIBEY_SOURCE_TURN_METADATA_KEY)
-                if not isinstance(source_turn_id, str):
-                    break
         return tuple(sorted(pins))
 
     @staticmethod
@@ -2795,7 +2785,9 @@ class VibeyAgent(BaseAgent):
             self.controller,
             context,
             BACKEND,
-            user_copy if kind == "refusal" else (diagnostic or (kind or "error")),
+            # Harness can interpolate terminal_error into its own failure notice.
+            # Keep the local resume diagnostic in the log, not in a Run's text.
+            user_copy if kind in {"refusal", "UnsupportedResume"} else (diagnostic or (kind or "error")),
             display_text=f"❌ {user_copy}",
             request=request,
             output=output,
