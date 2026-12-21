@@ -726,6 +726,16 @@ def test_r3_relaunch_predicate_and_observer_strict_negative_and_positive(monkeyp
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_partial_ask)
     assert partial_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
 
+    # Negative 3e: partial Ask evidence (title missing, both buttons retained, 25 nodes)
+    # at SETTLE must be treated as Ask (cannot pass as direct Workbench) and FAIL if undismissed.
+    obs_partial_settle = run_obs([workbench_nodes, partial_ask_nodes], click_ok=False)
+    assert obs_partial_settle["relaunch_workbench_nodes"] == rc8.MIN_WORKBENCH_WEB_NODES
+    assert obs_partial_settle["relaunch_ask_dialog_visible"] is True
+    assert obs_partial_settle["relaunch_ask_dismissed"] is False
+    with pytest.raises(attach.AttachAssertionError) as partial_settle_exc:
+        rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_partial_settle)
+    assert partial_settle_exc.value.reason == "r3_relaunch_returned_to_unrecovered_card"
+
     # Negative 4a: unrecovered card appears during click_matching_element's verify_after walk
     # even though subsequent observer walk returns Workbench -> fails closed.
     obs_unrec_verify = run_obs(

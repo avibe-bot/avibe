@@ -1325,7 +1325,7 @@ def _observe_r3_relaunch(
     time.sleep(settle_seconds)
     settled_nodes = _walk_and_track()
     relaunch_workbench_nodes = sum(1 for n in settled_nodes if n.in_web_area)
-    relaunch_ask_dialog_visible = _has_ask_dialog(settled_nodes, copy)
+    relaunch_ask_dialog_visible = _has_any_ask_dialog_evidence(settled_nodes, copy)
     relaunch_ask_dismissed = False
     relaunch_post_dismiss_workbench_nodes = 0
 
