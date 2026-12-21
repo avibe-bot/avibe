@@ -1167,7 +1167,7 @@ vibe
 vibe status
 vibe doctor
 vibe task list --global
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'EOF'
+vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
 Share the latest build summary.
-EOF
+MSG_END
 ```

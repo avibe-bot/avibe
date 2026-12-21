@@ -1465,7 +1465,7 @@ def _heredoc_ends_at_column_zero(text: str) -> str:
     """A shell ends a heredoc only at a line that is exactly the terminator, so an indented example needs it at column 0."""
     import re
 
-    return re.sub(r"^[ \t]+EOF$", "EOF", text, flags=re.MULTILINE)
+    return re.sub(r"^[ \t]+MSG_END$", "MSG_END", text, flags=re.MULTILINE)
 
 
 def _task_examples_text() -> str:
@@ -1494,9 +1494,9 @@ def _task_add_examples_text() -> str:
 
         Examples:
           vibe task add --cron '0 9 * * mon-fri' --message 'Share the morning summary.'
-          vibe task add --cron '0 9 * * mon-fri' --message-file - <<'EOF'
+          vibe task add --cron '0 9 * * mon-fri' --message-file - <<'MSG_END'
           Run `git status` in $HOME; share it.
-          EOF
+          MSG_END
         """
     ))
 
@@ -2372,9 +2372,9 @@ def _show_mark_examples_text() -> str:
 
         Examples:
           vibe show mark mark-default-summary --session-id sesk8m4q2p7x --message 'Review this summary.'
-          vibe show mark summary --session-id sesk8m4q2p7x --scope default --message-file - <<'EOF'
+          vibe show mark summary --session-id sesk8m4q2p7x --scope default --message-file - <<'MSG_END'
           Check `make build` output.
-          EOF
+          MSG_END
         """
     ))
 
@@ -2423,9 +2423,9 @@ def _watch_add_examples_text() -> str:
 
         Examples:
           vibe watch add --name export --message 'The export finished. Check it.' -- python3 wait_export.py
-          vibe watch add --forever --timeout 0 --shell './wait_deploy.sh' --message-file - <<'EOF'
+          vibe watch add --forever --timeout 0 --shell './wait_deploy.sh' --message-file - <<'MSG_END'
           The deploy changed. Check `vibe logs`.
-          EOF
+          MSG_END
         """
     ))
 
@@ -2440,9 +2440,9 @@ def _agent_run_examples_text() -> str:
 
         Examples:
           vibe agent run --session-id sesk8m4q2p7x --queue --message 'Update docs next.'
-          vibe agent run --bot reviewer --no-reply --message-file - <<'EOF'
+          vibe agent run --bot reviewer --no-reply --message-file - <<'MSG_END'
           Record this: `make test` passed on $HOME/repo.
-          EOF
+          MSG_END
         """
     ))
 
@@ -2587,7 +2587,7 @@ def _read_utf8_input(path: str, *, flag: str = "--message-file") -> str:
     if (path == "-" and sys.stdin is not None and sys.stdin.isatty()) or (path == "/dev/stdin" and os.isatty(0)):
         print(
             f"{flag} {path} reads standard input, which is a terminal here; "
-            "pipe the text or write a heredoc (<<'EOF' ... EOF).",
+            "pipe the text or write a heredoc (<<'MSG_END' ... MSG_END).",
             file=sys.stderr,
         )
         raise SystemExit(1)
@@ -2638,7 +2638,7 @@ def _resolve_message_input(args, *, help_command: str, example_command: str, mat
             raise TaskCliError(
                 "message on stdin is empty" if stdin else "message file is empty",
                 code="empty_message",
-                hint=("Write the text between <<'EOF' and EOF, or pass a plain line with --message."
+                hint=("Write the text between <<'MSG_END' and MSG_END, or pass a plain line with --message."
                       if stdin else "Put the message text in the file, or pass it directly with --message."),
                 example=f"{example_command} --message 'Share the hourly summary.'",
                 help_command=help_command,
@@ -5724,7 +5724,7 @@ def _bot_examples_text() -> str:
         """\
         A Bot is an enabled Vibey Agent with one permanent Session and its own directory,
           ~/.avibe/bots/<handle>/, which is its memory. Its role is the Agent's description.
-        Message a Bot with `vibe agent run --bot <handle> --message-file - <<'EOF'`.
+        Message a Bot with `vibe agent run --bot <handle> --message-file - <<'MSG_END'`.
 
         Examples:
           vibe bot list

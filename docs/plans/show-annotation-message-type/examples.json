@@ -42,7 +42,7 @@
           "show_event_scope": "default",
           "anchor_kind": "element",
           "anchor_selector": "main > section:nth-of-type(2) > h2",
-          "_queued_dispatch_text": "[show-annotation] comment\n\n这里的标题太小了，正文和它几乎一样重\n\nAnchor kind: element\n\nQuote: Model Hub\nAnchor: main > section:nth-of-type(2) > h2\n\nShow event id: evt_7f3a91c2\n\n如需在页面上原位回应，可执行：\n  vibe show reply evt_7f3a91c2 --message-file - <<'EOF'\n<你的回答>\nEOF\n（也可以直接修改页面内容来响应，按场景选择。）"
+          "_queued_dispatch_text": "[show-annotation] comment\n\n这里的标题太小了，正文和它几乎一样重\n\nAnchor kind: element\n\nQuote: Model Hub\nAnchor: main > section:nth-of-type(2) > h2\n\nShow event id: evt_7f3a91c2\n\n如需在页面上原位回应，可执行：\n  vibe show reply evt_7f3a91c2 --message-file - <<'MSG_END'\n<你的回答>\nEOF\n（也可以直接修改页面内容来响应，按场景选择。）"
         },
         "created_at": "2026-07-27T10:14:02.417Z"
       }
@@ -82,7 +82,7 @@
           "show_event_scope": "default",
           "anchor_kind": "screenshot",
           "screenshot_region": "x:120, y:340, 1240x620",
-          "_queued_dispatch_text": "[show-annotation] comment\n\n这两个卡片的间距不一致\n\nAnchor kind: screenshot\nScreenshot: state/media/med_9a71c33f8b2e.png (1240x620)\nScreenshot region: x:120, y:340, 1240x620\n\nShow event id: evt_b0c4d5e6\n\n如需在页面上原位回应，可执行：\n  vibe show reply evt_b0c4d5e6 --message-file - <<'EOF'\n<你的回答>\nEOF\n（也可以直接修改页面内容来响应，按场景选择。）"
+          "_queued_dispatch_text": "[show-annotation] comment\n\n这两个卡片的间距不一致\n\nAnchor kind: screenshot\nScreenshot: state/media/med_9a71c33f8b2e.png (1240x620)\nScreenshot region: x:120, y:340, 1240x620\n\nShow event id: evt_b0c4d5e6\n\n如需在页面上原位回应，可执行：\n  vibe show reply evt_b0c4d5e6 --message-file - <<'MSG_END'\n<你的回答>\nEOF\n（也可以直接修改页面内容来响应，按场景选择。）"
         },
         "created_at": "2026-07-27T10:15:48.006Z"
       },

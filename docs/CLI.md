@@ -34,8 +34,8 @@ and one output rule.
 - **Naming anything else.** Agent names, run, task, watch, and Vault secret
   ids, and a queued message id are positional:
   `vibe session queue remove <message-id> --session-id <id>`.
-- **Message text.** `--message-file - <<'EOF'`, the text on the lines below and
-  `EOF` last, on every command that sends or stores a message: inside double
+- **Message text.** `--message-file - <<'MSG_END'`, the text on the lines below and
+  `MSG_END` last, on every command that sends or stores a message: inside double
   quotes the shell runs backticks and `$`, a quoted heredoc does not.
   `--message '<line>'` is for a line without quotes, backticks or `$`;
   `--message-file PATH` reads a file.
@@ -147,9 +147,9 @@ vibe who --bot product        # one Bot: its matters and the Sessions it dispatc
 vibe who --session-id ses3eqbd6mtfe   # one Session with every field
 vibe who --json               # the same rows as data
 vibe who set 'Waiting for review on PR 4539'   # this Session's own line
-vibe who set - <<'EOF'                         # the same line, read from stdin
+vibe who set - <<'MSG_END'                         # the same line, read from stdin
 Waiting for `vibe agent run` reviewers on PR 4539
-EOF
+MSG_END
 vibe who set --clear
 ```
 
@@ -831,9 +831,9 @@ vibe session get                        # inside an Avibe Agent shell, the calle
 vibe session get --session-id sesk8m4q2p7x                   # full detail for another Session
 vibe session update --title 'Release review'                 # inside an Avibe Agent shell
 vibe session update --title 'Release review' --if-untitled   # keep a title a user or Agent set
-vibe session update --title - <<'EOF'                     # read the title from stdin
+vibe session update --title - <<'MSG_END'                     # read the title from stdin
 Release review: `vibe stop` fix
-EOF
+MSG_END
 vibe session update --session-id sesk8m4q2p7x --title ''     # clear the title
 vibe session update --session-id sesk8m4q2p7x --hidden       # background-only; --visible promotes it
 vibe session models --session-id sesk8m4q2p7x                # current model, effort, speed, and what it can switch to
@@ -1104,9 +1104,9 @@ Create, inspect, update, run, pause, resume, or remove scheduled tasks.
 
 ```bash
 vibe task add --session-id sesk8m4q2p7x --cron '0 * * * *' --message 'Share the hourly summary.'
-vibe task add --cron '0 * * * *' --message-file - <<'EOF'   # inside an Avibe Agent shell
+vibe task add --cron '0 * * * *' --message-file - <<'MSG_END'   # inside an Avibe Agent shell
 Share the hourly summary.
-EOF
+MSG_END
 vibe task add --name nightly-sync --cron '0 3 * * *' --shell './scripts/sync.sh'   # command task, no Agent turn
 vibe task list
 vibe task update <task-id> --cron '*/30 * * * *'
@@ -1174,21 +1174,21 @@ This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service).
 
 ```bash
-vibe agent run --agent release-reviewer --title 'Deploy review' --message-file - <<'EOF'
+vibe agent run --agent release-reviewer --title 'Deploy review' --message-file - <<'MSG_END'
 Review the latest deployment result.
-EOF
+MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'EOF'
+vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
 The export finished. Share the summary.
-EOF
+MSG_END
 vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
-vibe agent run --bot cso --message-file - <<'EOF'
+vibe agent run --bot cso --message-file - <<'MSG_END'
 Review the new login flow for security risks.
-EOF
-vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'EOF'
+MSG_END
+vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
-EOF
+MSG_END
 vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
@@ -1341,9 +1341,9 @@ captured stdout and creates a follow-up Agent Run through the chosen session.
 vibe watch add \
   --session-id sesk8m4q2p7x \
   --message-file - \
-  -- ./scripts/run_tests.sh <<'EOF'
+  -- ./scripts/run_tests.sh <<'MSG_END'
 Test run finished. Summarize the failures and propose next steps.
-EOF
+MSG_END
 
 vibe watch add \
   --message 'Test run finished. Summarize the failures.' \

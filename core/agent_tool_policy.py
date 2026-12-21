@@ -120,8 +120,8 @@ def _check_schedule_wakeup(tool_input: Dict[str, Any]) -> ToolPolicyDecision:
         "A self-scheduled wakeup is session-only and never fires once this "
         "agent process exits.\n"
         "Use the durable Harness instead:\n"
-        "  vibe task add --at <ISO-8601> --message-file - <<'EOF'   # one-shot\n"
-        "  vibe task add --cron \"<expr>\" --message-file - <<'EOF'   # recurring\n"
+        "  vibe task add --at <ISO-8601> --message-file - <<'MSG_END'   # one-shot\n"
+        "  vibe task add --cron \"<expr>\" --message-file - <<'MSG_END'   # recurring\n"
         '  vibe task add --cron "<expr>" --shell "<cmd>"   (command, no Agent turn)\n'
         "If you are waiting on an external signal rather than a clock, use "
         "`vibe watch add` instead.\n"
@@ -136,7 +136,7 @@ def _check_cron_create(tool_input: Dict[str, Any]) -> ToolPolicyDecision:
         "A non-durable cron job lives only in this session and is gone when "
         "the agent process exits.\n"
         "Use the durable Harness instead:\n"
-        "  vibe task add --cron \"<expr>\" --message-file - <<'EOF'\n"
+        "  vibe task add --cron \"<expr>\" --message-file - <<'MSG_END'\n"
         '  vibe task add --cron "<expr>" --shell "<cmd>"   (command, no Agent turn)\n'
         f"{_HARNESS_HINT}"
     )
@@ -155,7 +155,7 @@ def _check_bash(tool_input: Dict[str, Any]) -> ToolPolicyDecision:
         "fine for work that completes inside this turn. If it may outlive the "
         "turn — a long build, a deploy, a CI or review wait, a remote job — run "
         "it under a durable watch instead:\n"
-        "  vibe watch add --name <label> --shell <command> --message-file - <<'EOF'\n"
+        "  vibe watch add --name <label> --shell <command> --message-file - <<'MSG_END'\n"
         "Note that `nohup ... &` or a detached `&` inside the command escapes "
         "this check entirely and is never recoverable; prefer the watch."
     )
@@ -178,8 +178,8 @@ def _check_antigravity_schedule(tool_input: Dict[str, Any]) -> ToolPolicyDecisio
         "A backend-native schedule is session-only and stops firing once this "
         "agent process exits.\n"
         "Use the durable Harness instead:\n"
-        "  vibe task add --at <ISO-8601> --message-file - <<'EOF'   # one-shot\n"
-        "  vibe task add --cron \"<expr>\" --message-file - <<'EOF'   # recurring\n"
+        "  vibe task add --at <ISO-8601> --message-file - <<'MSG_END'   # one-shot\n"
+        "  vibe task add --cron \"<expr>\" --message-file - <<'MSG_END'   # recurring\n"
         '  vibe task add --cron "<expr>" --shell "<cmd>"   (command, no Agent turn)\n'
         "If you are waiting on an external signal rather than a clock, use "
         "`vibe watch add` instead.\n"

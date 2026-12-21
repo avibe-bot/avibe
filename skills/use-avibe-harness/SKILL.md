@@ -24,19 +24,19 @@ Tasks and Watches create future triggers, and every trigger creates a Run.
 ### Choosing the shape
 | Need | Use |
 | --- | --- |
-| Talk with a Bot | `vibe agent run --bot <bot> --message-file - <<'EOF'` |
-| Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'EOF'` |
-| Continue a Session | `vibe agent run --session-id <id> --message-file - <<'EOF'` |
-| Fork this Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'EOF'` |
+| Talk with a Bot | `vibe agent run --bot <bot> --message-file - <<'MSG_END'` |
+| Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
+| Continue a Session | `vibe agent run --session-id <id> --message-file - <<'MSG_END'` |
+| Fork this Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
-| Time trigger | `vibe task add --cron "<expr>" --message-file - <<'EOF'` (or `--at "<ISO-8601>"`) |
+| Time trigger | `vibe task add --cron "<expr>" --message-file - <<'MSG_END'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |
-| External signal | `vibe watch add --name '<label>' --shell '<cmd>' --message-file - <<'EOF'` |
+| External signal | `vibe watch add --name '<label>' --shell '<cmd>' --message-file - <<'MSG_END'` |
 | Live runs, Watches, Tasks, anomalies | `vibe harness status` |
 | History | `vibe runs list`, `vibe runs show <run-id>`, `vibe data query` |
 | Recurring specialist role | `vibe agent create`/`update`, plus Tasks, Watches, or runs |
 
-Title every new Session (people see only that); `choose-model` picks Agent, model, effort. Message text goes on the lines below `<<'EOF'`, `EOF` last (inside double quotes the shell runs backticks and `$`); `--message '<line>'` only for a line without quotes, backticks or `$`.
+Title every new Session (people see only that); `choose-model` picks Agent, model, effort. Text below `<<'MSG_END'`, `MSG_END` last (double quotes let the shell run backticks and `$`); `--message '<line>'` only for a line without quotes, backticks or `$`.
 
 ### Reporting
 Dispatch inputs name how to report. A silent dispatched Turn gets one read receipt with its last reply once nothing is queued, despite any Task, Watch or delegate; repeat dispatches to one Session before it share one, quoting the later. Failures notify the sender or owning Session now. `--sync` waits inline; read results with `vibe runs show`.

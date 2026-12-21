@@ -17937,9 +17937,9 @@ def _legacy_show_event_dispatch_text(event_payload: dict[str, Any]) -> str:
             [
                 "",
                 "如需在页面上原位回应，可执行：",
-                f"  vibe show reply {event_id} --message-file - <<'EOF'",
+                f"  vibe show reply {event_id} --message-file - <<'MSG_END'",
                 "<你的回答>",
-                "EOF",
+                "MSG_END",
                 "（也可以直接修改页面内容来响应，按场景选择。）",
             ]
         )

@@ -28,7 +28,7 @@ _DOCS = [
 
 
 def _snippets(text: str) -> list[tuple[str, str]]:
-    """(shell snippet, expected stdin) for every `vibe ... <<'EOF'` example in `text`."""
+    """(shell snippet, expected stdin) for every `vibe ... <<'MSG_END'` example in `text`."""
     lines = text.splitlines()
     found = []
     for start, line in enumerate(lines):
@@ -37,18 +37,18 @@ def _snippets(text: str) -> list[tuple[str, str]]:
         end = start
         while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
             end += 1
-        if not re.search(r"<<'EOF'\s*(#.*)?$", lines[end]):
+        if not re.search(r"<<'MSG_END'\s*(#.*)?$", lines[end]):
             continue
         body = []
         for follow in lines[end + 1:]:
-            if follow == "EOF":
+            if follow == "MSG_END":
                 break
             body.append(follow)
         else:
-            raise AssertionError(f"no column-zero EOF closes the example at: {line.strip()}")
+            raise AssertionError(f"no column-zero MSG_END closes the example at: {line.strip()}")
         # A placeholder such as <waiter command> stands for a value; the shell needs one.
         command = [re.sub(r"(?<!<)<[^<>\n']+>", "x", piece.strip() if i == 0 else piece) for i, piece in enumerate(lines[start:end + 1])]
-        found.append(("\n".join([*command, *body, "EOF"]) + "\n", "".join(f"{b}\n" for b in body)))
+        found.append(("\n".join([*command, *body, "MSG_END"]) + "\n", "".join(f"{b}\n" for b in body)))
     return found
 
 
@@ -69,7 +69,7 @@ def _check(snippet: str, expected: str, tmp_path: Path) -> None:
     args, stdin = _run(snippet, tmp_path)
     assert stdin == expected
     assert "--message-file" in args or "-" in args
-    assert "EOF" not in stdin.splitlines()
+    assert "MSG_END" not in stdin.splitlines()
 
 
 @pytest.mark.parametrize("doc", _DOCS, ids=lambda p: str(p.relative_to(ROOT)))

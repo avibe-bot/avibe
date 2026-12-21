@@ -5113,7 +5113,7 @@ def test_preferred_combined_watch_examples_parse_with_the_same_success_policy():
     body = (Path(__file__).resolve().parents[1] / "skills/background-watch-hook/SKILL.md").read_text()
     preferred = body.split("Preferred PR + CI watch", 1)[1].split("One-shot watch:", 1)[0]
     commands = [
-        re.sub(r"\s*<<'EOF'$", "", command)  # the message text after the heredoc line is not an argument
+        re.sub(r"\s*<<'MSG_END'$", "", command)  # the message text after the heredoc line is not an argument
         for command in re.findall(
             r'uv run --no-project "\$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py"[^\n]*',
             preferred.replace("\\\n", " "),

@@ -67,9 +67,9 @@ vibe watch add \
   --message-file - \
   --name '<optional label>' \
   -- \
-  <waiter command ...> <<'EOF'
+  <waiter command ...> <<'MSG_END'
 <what the next Agent Run should do>
-EOF
+MSG_END
 ```
 
 Default behavior:
@@ -83,7 +83,7 @@ Use `--forever` when the same waiter should re-arm after each detected event ins
 
 ## `vibe watch` Parameters To Remember
 
-- `--message-file -`: the instruction template for the follow-up Agent Run created from waiter output, as the text below `<<'EOF'` (inside double quotes the shell runs backticks and `$`; a quoted heredoc does not); `--message '<line>'` only for a line without quotes, backticks or `$`
+- `--message-file -`: the instruction template for the follow-up Agent Run created from waiter output, as the text below `<<'MSG_END'` (inside double quotes the shell runs backticks and `$`; a quoted heredoc does not); `--message '<line>'` only for a line without quotes, backticks or `$`
 - `--name`: optional label for later management
 - `--session-id`: only when the follow-up should continue a different explicit Agent Session
 - `--create-session --same-scope`: create a visible sibling Session for the follow-up instead of continuing this conversation
@@ -131,9 +131,9 @@ vibe watch add \
   --name 'Delay follow-up' \
   --message-file - \
   -- \
-  bash -lc 'sleep 120; echo "Timer finished after 120 seconds."' <<'EOF'
+  bash -lc 'sleep 120; echo "Timer finished after 120 seconds."' <<'MSG_END'
 The delayed check completed. Continue from the result below.
-EOF
+MSG_END
 ```
 
 File appears:
@@ -143,9 +143,9 @@ vibe watch add \
   --name 'Wait for export file' \
   --message-file - \
   -- \
-  bash -lc 'while [ ! -f /tmp/export.json ]; do sleep 10; done; echo "Detected /tmp/export.json"' <<'EOF'
+  bash -lc 'while [ ! -f /tmp/export.json ]; do sleep 10; done; echo "Detected /tmp/export.json"' <<'MSG_END'
 The export file is ready. Inspect it and continue.
-EOF
+MSG_END
 ```
 
 Log match:
@@ -156,9 +156,9 @@ vibe watch add \
   --message-file - \
   --forever \
   -- \
-  bash -lc 'tail -Fn0 /tmp/app.log | while read -r line; do case "$line" in *READY*) echo "$line"; break;; esac; done' <<'EOF'
+  bash -lc 'tail -Fn0 /tmp/app.log | while read -r line; do case "$line" in *READY*) echo "$line"; break;; esac; done' <<'MSG_END'
 The expected log pattern appeared. Inspect the event and continue.
-EOF
+MSG_END
 ```
 
 ## Session Targeting
@@ -375,9 +375,9 @@ vibe watch add \
     --branch "$BRANCH" \
     --workflow lint \
     --coalesce-success --actionable-only --settle 20 --state-file "$STATE_FILE" --interval 60 \
-    --timeout 0 <<'EOF'
+    --timeout 0 <<'MSG_END'
 PR #151 has a combined review/CI success candidate or new actionable activity. Fetch live PR, review threads, and exact-head Actions state. Handle findings/errors promptly and summarize actual fixes or blockers briefly; do not announce a half-success. For a success candidate, verify all delivery gates and send one combined final report. Keep this durable combined Watch armed until close-out. Do not post round summaries as PR comments.
-EOF
+MSG_END
 
 # After the seeded Watch is confirmed live, push or post the review trigger.
 # Keep this same state file and Watch for every later head and review round.
@@ -404,9 +404,9 @@ vibe watch add \
     --actionable-only \
     --settle 20 \
     --state-file "$STATE_FILE" \
-    --interval 60 <<'EOF'
+    --interval 60 <<'MSG_END'
 PR #151 has new review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.
-EOF
+MSG_END
 ```
 
 Before the first watched push or review trigger in the delivery loop, seed an
@@ -478,9 +478,9 @@ vibe watch add \
     --repo avibe-bot/avibe \
     --pr 151 \
     --state-file "$STATE_FILE" \
-    --catch-up <<'EOF'
+    --catch-up <<'MSG_END'
 PR #151 already has review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.
-EOF
+MSG_END
 ```
 
 Stay armed for future activity:
@@ -504,9 +504,9 @@ vibe watch add \
     --settle 20 \
     --state-file "$STATE_FILE" \
     --interval 60 \
-    --timeout 0 <<'EOF'
+    --timeout 0 <<'MSG_END'
 PR #151 has new review activity. Fetch the latest review state and resolve the actionable findings on the PR. Then summarise the round here in one or two lines -- which findings you resolved and what changed -- and do not post that summary as a PR comment. Save a longer message for the review passing, the loop being blocked, or a decision that needs the user.
-EOF
+MSG_END
 ```
 
 Always pass `--state-file` to a `--forever` watch. Each cycle is a fresh waiter
@@ -619,9 +619,9 @@ vibe watch add \
     --repo avibe-bot/avibe \
     --new-prs \
     --state-file "$STATE_FILE" \
-    --interval 60 <<'EOF'
+    --interval 60 <<'MSG_END'
 The repository has new pull requests. Review the new PRs and continue as needed.
-EOF
+MSG_END
 ```
 
 New issues or issue comments:
@@ -644,9 +644,9 @@ vibe watch add \
     --sha "$HEAD_SHA" \
     --workflow CI \
     --workflow "Security Scan" \
-    --interval 60 <<'EOF'
+    --interval 60 <<'MSG_END'
 GitHub Actions failed. Inspect the result below and fix the failures. Then summarise the round here in one or two lines -- what failed and what you changed. Save a longer message for the build going green, the loop being blocked, or a decision that needs the user.
-EOF
+MSG_END
 ```
 
 For a merge gate, omit `--only-on-failure`: a successful exact-head build must

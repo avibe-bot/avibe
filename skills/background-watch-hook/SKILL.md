@@ -91,9 +91,9 @@ vibe watch add \
   uv run --no-project "$BACKGROUND_WATCH_HOOK_DIR/scripts/wait_pr.py" \
     --repo avibe-bot/avibe --pr 151 --branch "$BRANCH" \
     --workflow lint --coalesce-success --actionable-only \
-    --settle 20 --state-file "$STATE_FILE" --interval 60 --timeout 0 <<'EOF'
+    --settle 20 --state-file "$STATE_FILE" --interval 60 --timeout 0 <<'MSG_END'
 PR #151 has an event. Follow pr-delivery-loop; verify live gates, handle findings/errors, and keep half-success silent.
-EOF
+MSG_END
 ```
 
 After confirming the seeded Watch is live, push or trigger review. Check exactly

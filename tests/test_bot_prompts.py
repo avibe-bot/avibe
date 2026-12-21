@@ -137,7 +137,7 @@ def test_a_bots_sections_are_byte_stable_across_its_turns_and_its_forks():
 def _argv(example: str) -> list[str]:
     # A placeholder is a value; `...` after a flag is its value, and a trailing one stands for the rest.
     # A heredoc marker ends the command line: its text is not an argument.
-    tokens = shlex.split(re.sub(r"<[^>]+>", "x", re.sub(r"\s*<<'EOF'\s*$", "", example)))
+    tokens = shlex.split(re.sub(r"<[^>]+>", "x", re.sub(r"\s*<<'MSG_END'\s*$", "", example)))
     return [
         "x" if token == "..." else token
         for index, token in enumerate(tokens)
@@ -157,8 +157,8 @@ def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     # Fresh-Session dispatches name `--title` (the roster's example, the Bot block's flag list): both must parse.
     assert sum("--title" in example for example in examples) >= 2
     # Message text is taught as a quoted heredoc on `--message-file -`, so a quoted command in it is never run.
-    assert sum("--message-file - <<'EOF'" in example for example in examples) >= 2
-    assert "vibe who set - <<'EOF'" in examples
+    assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 2
+    assert "vibe who set - <<'MSG_END'" in examples
     refused = {attr for attr, _flag in cli._BOT_RUN_CONFLICTS}
     parser = cli.build_parser()
     for example in examples:
