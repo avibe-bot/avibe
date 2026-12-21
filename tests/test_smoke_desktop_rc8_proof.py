@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
 from pathlib import Path
 import urllib.error
 
@@ -1035,6 +1037,26 @@ def _r7_file(sha: str | None = "c", *, inode: int = 11, size: int = 120):
     return entry
 
 
+R7_CONFIG_INVENTORY = {"config.json": "f:120"}
+R7_STATE_INVENTORY = {
+    "r7-uninstall-sentinel.bin": "f:64",
+    "vibe.sqlite": "f:4096",
+    "vibe.sqlite-wal": "f:512",
+    "sessions": "d",
+    "sessions/a.json": "f:300",
+}
+
+
+def _r7_state(**changes):
+    state = dict(R7_STATE_INVENTORY)
+    for path, kind in changes.items():
+        if kind is None:
+            state.pop(path, None)
+        else:
+            state[path] = kind
+    return {"config": dict(R7_CONFIG_INVENTORY), "state": state}
+
+
 def _r7_snapshot(**overrides):
     snap = {
         "trampoline_sha256": "b" * 64,
@@ -1049,14 +1071,16 @@ def _r7_snapshot(**overrides):
         "home_is_dir": True,
         "home_entries": ["config", "logs", "runtime", "state"],
         "protected_inventory": {
-            "config": ["config.json"],
-            "state": ["r7-uninstall-sentinel.bin", "vibe.sqlite", "vibe.sqlite-wal", "sessions", "sessions/a.json"],
+            "config": dict(R7_CONFIG_INVENTORY),
+            "state": dict(R7_STATE_INVENTORY),
         },
         "config": _r7_file("c", inode=11),
         "sentinel": _r7_file("e", inode=12, size=64),
         "database": _r7_file(None, inode=13, size=4096),
         "generations_present": True,
         "generations_digest": "9" * 64,
+        "generations_entries": 40,
+        "generations_launchers": 1,
         "ready_ok": True,
         "ready_runtime_id": "a" * 64,
     }
@@ -1084,7 +1108,15 @@ PLAIN_RUN = {
 
 
 def _after_plain(**overrides):
-    return _r7_snapshot(**{"generations_present": False, "generations_digest": "", **overrides})
+    return _r7_snapshot(
+        **{
+            "generations_present": False,
+            "generations_digest": "",
+            "generations_entries": 0,
+            "generations_launchers": 0,
+            **overrides,
+        }
+    )
 
 
 def test_r7_phases_pass_on_a_clean_take_over():
@@ -1107,9 +1139,16 @@ def test_r7_phases_pass_on_a_clean_take_over():
         (["something else"], {}, "r7_isolation_unrecognised"),
         ([], {"trampoline_executable": False}, "r7_precondition_not_desktop_managed"),
         ([], {"trampoline_marked": "yes"}, "r7_precondition_not_desktop_managed"),
-        ([], {"generations_digest": None}, "r7_precondition_not_desktop_managed"),
-        ([], {"generations_present": False}, "r7_precondition_not_desktop_managed"),
+        ([], {"generations_digest": None}, "r7_precondition_generations_not_installed"),
+        ([], {"generations_present": False}, "r7_precondition_generations_not_installed"),
+        # An empty generation root has nothing installed to remove.
+        ([], {"generations_entries": 0, "generations_launchers": 0}, "r7_precondition_generations_not_installed"),
+        ([], {"generations_launchers": 0}, "r7_precondition_generations_not_installed"),
+        ([], {"service_lstart": ""}, "r7_precondition_service_identity_incomplete"),
+        ([], {"ui_lstart": None}, "r7_precondition_service_identity_incomplete"),
+        ([], {"service_pid": 0}, "r7_precondition_service_identity_incomplete"),
         ([], {"database": {"present": False}}, "r7_precondition_not_desktop_managed"),
+        ([], {"protected_inventory": {"config": None, "state": {}}}, "r7_precondition_not_desktop_managed"),
         ([], {"sentinel": {"present": False}}, "r7_precondition_not_desktop_managed"),
         ([], {"ready_ok": False}, "r7_precondition_not_desktop_managed"),
         ([], {"ready_runtime_id": "d" * 64}, "r7_precondition_not_desktop_managed"),
@@ -1135,12 +1174,11 @@ def test_r7_preflight_fails_closed(isolation, change, reason):
         ({"last_line_is_stop_them": None}, {}, "r7_purge_last_line_wrong"),
         ({}, {"home_entries": ["config", "runtime"]}, "r7_purge_deleted_data"),
         ({}, {"home_is_dir": False}, "r7_purge_deleted_data"),
-        ({}, {"protected_inventory": {"config": [], "state": []}}, "r7_purge_deleted_data"),
-        (
-            {},
-            {"protected_inventory": {"config": ["config.json"], "state": ["r7-uninstall-sentinel.bin", "vibe.sqlite"]}},
-            "r7_purge_deleted_data",
-        ),
+        ({}, {"protected_inventory": {"config": {}, "state": {}}}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": None})}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "f:0"})}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "d"})}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"vibe.sqlite": "d"})}, "r7_purge_deleted_data"),
         ({}, {"config": _r7_file("f", inode=11)}, "r7_purge_deleted_data"),
         ({}, {"config": _r7_file("c", inode=99)}, "r7_purge_deleted_data"),
         ({}, {"sentinel": {"present": False}}, "r7_purge_deleted_data"),
@@ -1180,6 +1218,8 @@ def test_r7_purge_phase_fails_closed(run_change, after_change, reason):
         ({}, {"sentinel": _r7_file("f", inode=12, size=64)}, "r7_uninstall_deleted_data"),
         ({}, {"database": {"present": False}}, "r7_uninstall_deleted_data"),
         ({}, {"protected_inventory": None}, "r7_uninstall_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "f:0"})}, "r7_uninstall_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "l"})}, "r7_uninstall_deleted_data"),
         ({}, {"trampoline_marked": False}, "r7_uninstall_trampoline_changed"),
         ({}, {"trampoline_executable": False}, "r7_uninstall_trampoline_changed"),
         ({}, {"service_lstart": "Mon Dec 21 21:05:00 2026"}, "r7_uninstall_service_disturbed"),
@@ -1207,14 +1247,49 @@ def test_r7_phases_fail_closed_on_empty_facts():
 
 
 def test_r7_tolerates_a_live_service_rotating_its_transient_files():
-    rotated = {
-        "config": ["config.json"],
-        "state": ["r7-uninstall-sentinel.bin", "vibe.sqlite", "sessions", "sessions/a.json", "sessions/b.json"],
-    }
+    rotated = _r7_state(**{"vibe.sqlite": "f:8192", "vibe.sqlite-wal": None, "vibe.sqlite-shm": "f:32768"})
+    rotated["state"]["sessions/b.json"] = "f:10"
     after = _after_plain(protected_inventory=rotated, database=_r7_file(None, inode=13, size=8192))
-    assert rc8.evaluate_r7_plain(
-        before=_r7_snapshot(), plain_run=PLAIN_RUN, after_plain=after, expected_runtime_id=RID
-    ) == []
+    assert (
+        rc8.evaluate_r7_plain(before=_r7_snapshot(), plain_run=PLAIN_RUN, after_plain=after, expected_runtime_id=RID)
+        == []
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads unreadable directories")
+def test_r7_inventories_reject_a_tree_they_cannot_read(tmp_path):
+    generations = tmp_path / "install-generations"
+    (generations / "g1" / "bin").mkdir(parents=True)
+    (generations / "g1" / "bin" / "vibe").write_text("x", encoding="utf-8")
+    (generations / "g1" / "lib").mkdir()
+    state = tmp_path / "state"
+    (state / "locked").mkdir(parents=True)
+    readable = rc8._r7_generations(generations)
+    assert readable["present"] is True and readable["launchers"] == 1 and readable["entries"] == 4
+    assert rc8._r7_inventory(state) == {"locked": "d"}
+
+    (generations / "g1" / "lib").chmod(0)
+    (state / "locked").chmod(0)
+    try:
+        assert rc8._r7_generations(generations)["digest"] is None
+        assert rc8._r7_inventory(state) is None
+    finally:
+        (generations / "g1" / "lib").chmod(0o755)
+        (state / "locked").chmod(0o755)
+
+
+def test_r7_sentinel_is_created_exclusively_and_never_through_a_link(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    sentinel = state / "r7-uninstall-sentinel.bin"
+    assert rc8._r7_create_sentinel(sentinel) is True
+    assert len(sentinel.read_bytes()) == 64
+    assert rc8._r7_create_sentinel(sentinel) is False
+    outside = tmp_path / "outside.bin"
+    linked = state / "linked.bin"
+    linked.symlink_to(outside)
+    assert rc8._r7_create_sentinel(linked) is False
+    assert not outside.exists()
 
 
 SECRET = "--token=sk-live-SECRET /Users/someone/private"
@@ -1258,7 +1333,9 @@ def _r7_case(tmp_path):
     home = case_root / "h"
     avibe_home = home / ".avibe"
     bin_dir = home / ".local" / "bin"
-    (avibe_home / "runtime" / "install-generations").mkdir(parents=True)
+    (avibe_home / "runtime" / "install-generations" / "g1" / "bin").mkdir(parents=True)
+    (avibe_home / "state").mkdir()
+    (avibe_home / "config").mkdir()
     bin_dir.mkdir(parents=True)
     trampoline = bin_dir / "vibe"
     trampoline.write_text("#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\nexit 1\n", encoding="utf-8")
@@ -1292,6 +1369,9 @@ def test_r7_isolation_accepts_the_case_and_pins_discovery(tmp_path):
         ("linked-home", "r7_isolation_home_not_real_directory"),
         ("linked-generations", "r7_isolation_generations_outside_case"),
         ("explicit-home", "r7_isolation_env_not_the_case"),
+        ("external-marker-alone", "r7_isolation_external_removal_candidate"),
+        ("linked-state", "r7_isolation_linked_data_path"),
+        ("sentinel-already-there", "r7_isolation_sentinel_not_creatable"),
     ],
 )
 def test_r7_isolation_rejects_anything_outside_the_case(tmp_path, shape, reason):
@@ -1319,10 +1399,24 @@ def test_r7_isolation_rejects_anything_outside_the_case(tmp_path, shape, reason)
         avibe_home.symlink_to(real)
     elif shape == "linked-generations":
         generations = avibe_home / "runtime" / "install-generations"
-        generations.rmdir()
+        shutil.rmtree(generations)
         generations.symlink_to(outside)
     elif shape == "explicit-home":
         env["AVIBE_HOME"] = str(case_root / "other-home")
+    elif shape == "external-marker-alone":
+        # install.sh's own selection deletes a marker naming a generation in this home.
+        generation = avibe_home / "runtime" / "install-generations" / "g1"
+        (outside / ".vibe.avibe-generation").write_text(str(generation.resolve()), encoding="utf-8")
+        env["PATH"] = env["PATH"] + ":" + str(outside)
+        view = rc8._r7_installer_view(env)
+        assert view is not None and outside / ".vibe.avibe-generation" in view["removal_candidates"]
+    elif shape == "linked-state":
+        real = outside / "state"
+        real.mkdir()
+        (avibe_home / "state").rmdir()
+        (avibe_home / "state").symlink_to(real)
+    elif shape == "sentinel-already-there":
+        (avibe_home / rc8.R7_SENTINEL_REL).write_bytes(b"x")
 
     failures = rc8.r7_isolation_failures(case_root=case_root, home=home, avibe_home=avibe_home, bin_dir=bin_dir, env=env)
     assert reason in failures
@@ -1334,11 +1428,13 @@ def test_r7_isolation_checks_every_directory_the_installer_searches(tmp_path):
     outside.mkdir()
     env["PATH"] = env["PATH"] + ":" + str(outside)
 
-    searched = rc8._r7_installer_search_dirs(env)
+    view = rc8._r7_installer_view(env)
 
     # The installer's own answer, under the pinned env: the case bin dir and every PATH entry.
-    assert searched is not None
-    assert {bin_dir, outside, Path("/usr/bin")} <= set(searched)
+    assert view is not None
+    assert {bin_dir, outside, Path("/usr/bin")} <= set(view["search_dirs"])
+    assert view["removal_candidates"] == []
+    assert view["uv_tool_dir"].is_relative_to(home)
 
 
 def test_r7_isolation_fails_closed_without_the_installers_answer(monkeypatch, tmp_path):
@@ -1555,7 +1651,7 @@ def _stub_r1a_runtime(monkeypatch, tmp_path, calls, r7):
     )
 
 
-@pytest.mark.parametrize("r7_fails", [False, True])
+@pytest.mark.parametrize("r7_fails", [False, True, "crash"])
 def test_run_r1a_runs_r7_on_its_take_over_before_tearing_the_desktop_down(monkeypatch, tmp_path, r7_fails):
     calls: list[str] = []
     seen: dict[str, object] = {}
@@ -1564,6 +1660,8 @@ def test_run_r1a_runs_r7_on_its_take_over_before_tearing_the_desktop_down(monkey
     def r7(**kwargs):
         calls.append("R7")
         seen.update(kwargs)
+        if r7_fails == "crash":
+            raise RuntimeError("secret-token-in-a-message")
         if r7_fails:
             raise failure
         return {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
@@ -1591,7 +1689,13 @@ def test_run_r1a_runs_r7_on_its_take_over_before_tearing_the_desktop_down(monkey
     assert seen["bin_dir"] == tmp_path / "h" / ".local" / "bin"
     assert seen["desktop_env"] == {"desk": "1"}
     assert seen["expected_runtime_id"] == "a" * 64
-    if r7_fails:
+    if r7_fails == "crash":
+        # An unexpected exception becomes one fixed code: no class name, no message.
+        with pytest.raises(attach.AttachAssertionError) as exc:
+            rc8._r7_from_r1a(sink)
+        assert exc.value.reason == "r7_unexpected_error"
+        assert "secret" not in json.dumps(exc.value.details) and "RuntimeError" not in json.dumps(exc.value.details)
+    elif r7_fails:
         assert sink == {"error": failure}
         with pytest.raises(attach.AttachAssertionError) as exc:
             rc8._r7_from_r1a(sink)

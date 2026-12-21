@@ -929,8 +929,16 @@ def _r7_uninstall_env(
     return env
 
 
-def _r7_installer_search_dirs(env: dict[str, str]) -> list[Path] | None:
-    """Ask the installer itself which directories its uninstall searches for launchers, under `env`."""
+R7_VIEW_SEPARATOR = "--r7-view--"
+
+
+def _r7_installer_view(env: dict[str, str]) -> dict[str, Any] | None:
+    """Ask the checked-out install.sh itself, under `env`, what its uninstall searches and would remove.
+
+    Returns the launcher search directories, the removal candidates its own
+    selection yields (managed launchers and the launcher markers it deletes),
+    and its uv tool directory; None when it cannot answer.
+    """
     try:
         source = base.INSTALL_SCRIPT.read_text(encoding="utf-8")
     except OSError:
@@ -938,9 +946,20 @@ def _r7_installer_search_dirs(env: dict[str, str]) -> list[Path] | None:
     functions, separator, _ = source.rpartition('\nmain "$@"')
     if not separator:
         return None
+    query = (
+        "\nset +e\n"
+        "launcher_search_dirs\n"
+        f"printf '%s\\n' '{R7_VIEW_SEPARATOR}'\n"
+        "r7_launchers=()\n"
+        "while IFS= read -r r7_item; do r7_launchers+=(\"$r7_item\"); printf '%s\\n' \"$r7_item\"; done < <(managed_launchers)\n"
+        "stale_launcher_markers \"${r7_launchers[@]}\"\n"
+        f"printf '%s\\n' '{R7_VIEW_SEPARATOR}'\n"
+        "uv_tool_dir \"$(find_uv || true)\"\n"
+        f"printf '%s\\n' '{R7_VIEW_SEPARATOR}'\n"
+    )
     try:
         res = subprocess.run(
-            ["/bin/bash", "-c", functions + "\nlauncher_search_dirs\n"],
+            ["/bin/bash", "-c", functions + query],
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -950,10 +969,22 @@ def _r7_installer_search_dirs(env: dict[str, str]) -> list[Path] | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    dirs = [line for line in res.stdout.decode("utf-8", errors="replace").splitlines() if line]
-    if res.returncode != 0 or not dirs or not all(line.startswith("/") for line in dirs):
+    sections: list[list[str]] = [[]]
+    for line in res.stdout.decode("utf-8", errors="replace").splitlines():
+        if line == R7_VIEW_SEPARATOR:
+            sections.append([])
+        elif line:
+            sections[-1].append(line)
+    if res.returncode != 0 or len(sections) != 4 or sections[3]:
         return None
-    return [Path(line) for line in dirs]
+    search, candidates, uv_dir = sections[0], sections[1], sections[2]
+    if not search or len(uv_dir) != 1 or not all(line.startswith("/") for line in (*search, *candidates, *uv_dir)):
+        return None
+    return {
+        "search_dirs": [Path(line) for line in search],
+        "removal_candidates": [Path(line) for line in candidates],
+        "uv_tool_dir": Path(uv_dir[0]),
+    }
 
 
 def r7_isolation_failures(
@@ -979,16 +1010,31 @@ def r7_isolation_failures(
     generations = avibe_home / "runtime/install-generations"
     if generations.is_symlink() or not _r7_inside(generations, case_root):
         failures.append("r7_isolation_generations_outside_case")
-    search = _r7_installer_search_dirs(env)
-    if search is None:
+    for path in (home, avibe_home, *(avibe_home / name for name in (*R7_PROTECTED_DIRS, "runtime"))):
+        if path.is_symlink():
+            failures.append("r7_isolation_linked_data_path")
+            break
+    sentinel = avibe_home / R7_SENTINEL_REL
+    if sentinel.exists() or sentinel.is_symlink() or not sentinel.parent.is_dir():
+        failures.append("r7_isolation_sentinel_not_creatable")
+    view = _r7_installer_view(env)
+    if view is None:
         failures.append("r7_isolation_discovery_unavailable")
-        search = []
-    for directory in search:
+        view = {"search_dirs": [], "removal_candidates": [], "uv_tool_dir": case_root}
+    if not _r7_inside(view["uv_tool_dir"], case_root):
+        failures.append("r7_isolation_path_outside_case")
+    if not all(_r7_inside(candidate, case_root) for candidate in view["removal_candidates"]):
+        failures.append("r7_isolation_external_removal_candidate")
+    for directory in view["search_dirs"]:
         if _r7_inside(directory, case_root):
             continue
         launcher = directory / "vibe"
         if launcher.exists() or launcher.is_symlink():
             failures.append("r7_isolation_external_vibe")
+            break
+        marker = directory / ".vibe.avibe-generation"
+        if marker.exists() or marker.is_symlink():
+            failures.append("r7_isolation_external_removal_candidate")
             break
     login_agent = home / R7_LOGIN_AGENT_REL
     if login_agent.exists() or login_agent.is_symlink():
@@ -1012,44 +1058,77 @@ def _r7_file_identity(path: Path, *, with_hash: bool) -> dict[str, Any]:
     return identity
 
 
-def _r7_inventory(root: Path) -> list[str] | None:
-    """Relative paths beneath `root` (never following links); None when unreadable or too large."""
+def _r7_raise(error: OSError) -> None:
+    raise error
+
+
+def _r7_kind(st: os.stat_result) -> str:
+    if stat.S_ISLNK(st.st_mode):
+        return "l"
+    if stat.S_ISDIR(st.st_mode):
+        return "d"
+    if stat.S_ISREG(st.st_mode):
+        return f"f:{st.st_size}"
+    return "o"
+
+
+def _r7_inventory(root: Path) -> dict[str, str] | None:
+    """Every path beneath `root` with its kind and size (never following links).
+
+    None when any directory cannot be read or the tree is too large: a
+    traversal error is a failure, never a silently shorter inventory.
+    """
     if root.is_symlink() or not root.is_dir():
-        return []
-    found: list[str] = []
+        return {}
+    found: dict[str, str] = {}
     try:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            rel_dir = Path(dirpath).relative_to(root)
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_r7_raise, followlinks=False):
             for name in [*dirnames, *filenames]:
-                found.append((rel_dir / name).as_posix())
+                path = Path(dirpath) / name
+                found[path.relative_to(root).as_posix()] = _r7_kind(path.lstat())
                 if len(found) > R7_MAX_INVENTORY:
                     return None
     except OSError:
         return None
-    return sorted(found)
+    return found
 
 
-def _r7_tree_digest(root: Path) -> str | None:
-    """sha256 over every path beneath `root` with its kind and size; "" when absent, None when unreadable."""
+def _r7_generations(root: Path) -> dict[str, Any]:
+    """The install generations: present, a digest of every path with kind and size, and their launchers."""
     if not (root.exists() or root.is_symlink()):
-        return ""
+        return {"present": False, "digest": "", "entries": 0, "launchers": 0}
     if root.is_symlink() or not root.is_dir():
-        return None
+        return {"present": False, "digest": None, "entries": 0, "launchers": 0}
     digest = hashlib.sha256()
     entries: list[str] = []
+    launchers = 0
     try:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_r7_raise, followlinks=False):
             for name in [*dirnames, *filenames]:
                 path = Path(dirpath) / name
-                st = path.lstat()
-                kind = "l" if stat.S_ISLNK(st.st_mode) else "d" if stat.S_ISDIR(st.st_mode) else "f"
-                size = st.st_size if kind == "f" else 0
-                entries.append(f"{path.relative_to(root).as_posix()}\t{kind}\t{size}")
+                rel = path.relative_to(root)
+                entries.append(f"{rel.as_posix()}\t{_r7_kind(path.lstat())}")
+                if len(rel.parts) == 3 and rel.parts[1:] == ("bin", "vibe"):
+                    launchers += 1
     except OSError:
-        return None
+        return {"present": True, "digest": None, "entries": 0, "launchers": 0}
     for entry in sorted(entries):
         digest.update(entry.encode("utf-8", errors="surrogateescape") + b"\n")
-    return digest.hexdigest()
+    return {"present": True, "digest": digest.hexdigest(), "entries": len(entries), "launchers": launchers}
+
+
+def _r7_create_sentinel(path: Path) -> bool:
+    """Create the sentinel exclusively, never through a link."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        return False
+    try:
+        os.write(fd, os.urandom(64))
+    finally:
+        os.close(fd)
+    return True
 
 
 def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
@@ -1070,7 +1149,7 @@ def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
     ui_pid = _r7_pid(avibe_home / "runtime/vibe-ui.pid")
     home_is_dir = avibe_home.is_dir() and not avibe_home.is_symlink()
     ready = intel_smoke.local_json("/ready")
-    generations = avibe_home / "runtime/install-generations"
+    generations = _r7_generations(avibe_home / "runtime/install-generations")
     return {
         "trampoline_sha256": trampoline_sha256,
         "trampoline_marked": trampoline_marked,
@@ -1090,8 +1169,10 @@ def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
         "sentinel": _r7_file_identity(avibe_home / R7_SENTINEL_REL, with_hash=True),
         # A live service writes its database: same file, not empty.
         "database": _r7_file_identity(avibe_home / R7_DATABASE_REL, with_hash=False),
-        "generations_present": generations.is_dir() and not generations.is_symlink(),
-        "generations_digest": _r7_tree_digest(generations),
+        "generations_present": generations["present"],
+        "generations_digest": generations["digest"],
+        "generations_entries": generations["entries"],
+        "generations_launchers": generations["launchers"],
         "ready_ok": isinstance(ready, dict) and ready.get("ready") is True,
         "ready_runtime_id": ready.get("desktop_runtime_id") if isinstance(ready, dict) else None,
     }
@@ -1190,10 +1271,17 @@ def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
     for name in R7_PROTECTED_DIRS:
         kept = before_inventory.get(name)
         now = after_inventory.get(name)
-        if not (isinstance(kept, list) and kept and isinstance(now, list)):
+        if not (isinstance(kept, dict) and kept and isinstance(now, dict)):
             return False
-        if not {path for path in kept if not path.endswith(R7_TRANSIENT_SUFFIXES)} <= set(now):
-            return False
+        for path, kind in kept.items():
+            if path.endswith(R7_TRANSIENT_SUFFIXES):
+                continue
+            if f"{name}/{path}" == R7_DATABASE_REL.as_posix():
+                # The live database grows and shrinks; it stays a file.
+                if not (isinstance(now.get(path), str) and now[path].startswith("f:")):
+                    return False
+            elif now.get(path) != kind:
+                return False
     return (
         _r7_same_file(before.get("config"), after.get("config"), same_bytes=True)
         and _r7_same_file(before.get("sentinel"), after.get("sentinel"), same_bytes=True)
@@ -1218,19 +1306,32 @@ def evaluate_r7_preflight(
     if len(failures) != len(isolation_failures):
         failures.append("r7_isolation_unrecognised")
     digest = before.get("generations_digest")
+    entries = before.get("generations_entries")
+    launchers = before.get("generations_launchers")
     if not (
         before.get("trampoline_marked") is True
         and before.get("trampoline_executable") is True
         and before.get("service_alive") is True
         and before.get("ui_alive") is True
         and before.get("home_is_dir") is True
-        and before.get("generations_present") is True
-        and isinstance(digest, str)
-        and len(digest) == 64
         and _r7_data_kept(before, before)
         and _r7_serving(before, expected_runtime_id)
     ):
         failures.append("r7_precondition_not_desktop_managed")
+    # The service's identity is complete before anything runs, so a later mismatch is a real change.
+    if not _r7_service_unchanged(before, before):
+        failures.append("r7_precondition_service_identity_incomplete")
+    # An installed generation to remove: the tree reads completely and holds at least one launcher.
+    if not (
+        before.get("generations_present") is True
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and type(entries) is int
+        and entries > 0
+        and type(launchers) is int
+        and launchers > 0
+    ):
+        failures.append("r7_precondition_generations_not_installed")
     return failures
 
 
@@ -1335,9 +1436,9 @@ def _run_r7_uninstall_after_takeover(
         # Nothing is written or run outside a proven case.
         failures = evaluate_r7_preflight(isolation_failures=isolation, before={}, expected_runtime_id=expected_runtime_id)
         raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
-    sentinel = avibe_home / R7_SENTINEL_REL
-    sentinel.parent.mkdir(parents=True, exist_ok=True)
-    sentinel.write_bytes(os.urandom(64))
+    if not _r7_create_sentinel(avibe_home / R7_SENTINEL_REL):
+        failures = ["r7_isolation_sentinel_not_creatable"]
+        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
     before = _r7_snapshot(avibe_home, trampoline)
     failures = evaluate_r7_preflight(isolation_failures=isolation, before=before, expected_runtime_id=expected_runtime_id)
     if failures:
@@ -1540,8 +1641,13 @@ def _run_r1a(
                     desktop_env=desktop_env,
                     expected_runtime_id=runtime_id,
                 )
-            except Exception as exc:
+            except base.AttachAssertionError as exc:
                 r7_sink["error"] = exc
+            except Exception:
+                # Never a class name or message in the evidence: one fixed code.
+                r7_sink["error"] = base.AttachAssertionError(
+                    "r7_unexpected_error", {"phase": "unknown", "failures": ["r7_unexpected_error"]}
+                )
 
         base.cleanup_app_process_group(app_proc, app_pgid, app_known)
         app_proc, app_pgid, app_known = None, None, {}
