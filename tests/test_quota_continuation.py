@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import event
@@ -158,7 +158,106 @@ def test_observed_tool_results_and_open_caller_are_facts_not_replayed_commands(m
         assert "private arguments" not in value.model_text
 
 
-def test_im_stop_reaches_the_same_idle_owner(managers):
+def test_disabled_between_lookup_and_settlement_rechecks_reserve_and_wake(managers, monkeypatch):
+    gate, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    facts = _evidence()
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    monkeypatch.setattr(quota, "reserve", lambda *_: pytest.fail("reserved after disable"))
+    supervisor = Mock()
+    gate.controller.runtime_work_supervisor = supervisor
+    gate._terminalize_durable_turn(turn, "failed", settled_by="result", evidence_kind="terminal_result", evidence=facts)
+    quota.wake(gate.controller, engine)
+    supervisor.notify.assert_not_called()
+    with engine.connect() as conn:
+        assert "ending" not in json.loads(store.get_turn(conn, turn)["terminal_evidence_json"])
+        assert not store.get_delivery_by_dedupe(conn, f"quota:{SID}")
+
+
+def test_failed_wake_preserves_all_terminal_effects_and_stop(managers, monkeypatch, caplog):
+    from core.inbox_events import bus
+
+    gate, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(gate))
+    broken = Mock(side_effect=RuntimeError("private fault"))
+    monkeypatch.setattr(quota, "wake", broken)
+    effects = Mock()
+    monkeypatch.setattr(gate, "_publish_terminal_inbox_update", effects.inbox)
+    monkeypatch.setattr(gate, "_publish_queue_update", effects.queue)
+    monkeypatch.setattr(bus, "publish", effects.publish)
+    gate._restart_recovery_wakes[SID] = (effects.loop, effects.event)
+    _cut(gate, turn)
+    effects.inbox.assert_called_once_with(SID)
+    effects.loop.call_soon_threadsafe.assert_called_once_with(effects.event.set)
+    assert [r.message for r in caplog.records if r.message.startswith("Quota wake")] == [f"Quota wake failed for Turn={turn}"]
+    assert "private fault" not in caplog.text
+
+    def published(owner):
+        effects.reset_mock()
+        gate._publish_terminalize_effects(turn_id=turn, owner_session_id=SID, result={"changed": True, "quota_owner": owner},
+                                         materialized_id=None, requeued_input=True, status_changed=True, projected_status="idle")
+        return list(effects.mock_calls)
+
+    assert published(None) == published(_observe(gate).delivery_id)
+    assert asyncio.run(gate.cancel(SID))["ok"]
+    assert broken.call_count == 3
+
+
+def test_closure_failure_rolls_back_only_the_optional_history(managers, monkeypatch):
+    from storage import harness_delivery
+
+    _, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        _, _, inputs = seed_failed_notice(conn, session_id=SID, not_written=True)
+        row = store.get_delivery(conn, inputs[0]["id"])
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        before = quota.pending(conn, SID)
+        record = quota.record_closed
+
+        def fail_after_write(*args):
+            record(*args)
+            raise RuntimeError("private fault")
+
+        broken = Mock(side_effect=fail_after_write)
+        monkeypatch.setattr(quota, "record_closed", broken)
+        harness_delivery._retire(conn, row, [], "scheduled_input_expired")
+        broken.assert_called_once()
+    with engine.connect() as conn:
+        assert store.get_delivery(conn, row["id"])["state"] == "retired"
+        assert quota.pending(conn, SID) == before
+
+
+def test_selection_hint_and_internal_dispatch_are_optional(managers, monkeypatch, caplog):
+    from core import inbox_events, internal_server
+    from tests.test_internal_server import _dispatch_round_trip
+    from vibe import internal_client, ui_server
+
+    _, _, engine, _, _ = managers
+    with engine.begin() as conn:
+        seed_failed_notice(conn, session_id=SID, evidence=_evidence())
+        owner = quota.pending(conn, SID)["id"]
+    monkeypatch.setattr(ui_server, "_projects_engine", lambda: engine)
+    dispatch = AsyncMock(side_effect=RuntimeError("private fault"))
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    asyncio.run(ui_server._wake_quota_after_selection(SID))
+    payload = {"session_id": SID, "user_message_id": owner}
+    dispatch.assert_awaited_once_with(payload, timeout=1)
+    assert "Quota wake after selection failed" in caplog.text and "private fault" not in caplog.text
+    monkeypatch.setattr(internal_server, "get_cached_sqlite_engine", lambda: engine)
+    monkeypatch.setattr(inbox_events, "_CONTROLLER_PROCESS", False)
+    wake = Mock(side_effect=RuntimeError("private fault"))
+    monkeypatch.setattr(quota, "wake", wake)
+    assert asyncio.run(_dispatch_round_trip(payload)).status_code == 202
+    wake.assert_called_once()
+    with engine.begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.quota_auto_continue"))
+    monkeypatch.setattr(quota, "pending", lambda *_: pytest.fail("disabled lookup"))
+    asyncio.run(ui_server._wake_quota_after_selection(SID))
+    assert dispatch.await_count == 1
+
+
+def test_im_stop_reaches_the_same_idle_owner(managers, monkeypatch):
     from core.handlers.command_handlers import CommandHandlers
     from tests.test_session_delivery_fsm import _context
 
@@ -171,6 +270,14 @@ def test_im_stop_reaches_the_same_idle_owner(managers):
     handler.controller = gate.controller
     gate.controller.session_turns = gate
     handler._skip_bot_room.return_value = False
+    with monkeypatch.context() as fault:
+        fault.setattr(gate, "has_quota_wait", AsyncMock(side_effect=RuntimeError("lookup")))
+        handler.handle_stop.return_value = True
+        assert asyncio.run(CommandHandlers.handle_im_stop(handler, context)) is True
+        handler.handle_stop.assert_awaited_once_with(context, "")
+        handler.handle_stop.reset_mock()
+        fault.setattr(quota, "cancel_queued", Mock(side_effect=RuntimeError("cancel")))
+        assert asyncio.run(gate.cancel(SID))["code"] == "not_in_flight"
     assert asyncio.run(CommandHandlers.handle_im_stop(handler, context)) is True
     handler.handle_stop.assert_not_awaited()
     with engine.connect() as conn:

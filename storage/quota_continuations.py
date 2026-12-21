@@ -7,7 +7,7 @@ from collections import Counter
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.engine import Connection, Engine
 
 from core.agent_input import format_harness_time
@@ -15,8 +15,6 @@ from core.input_admission import HarnessFact, InputEnvelope, InputProvenance, In
 from storage import message_deliveries as store
 from storage.models import agent_events, session_turns
 from storage.state_switches import quota_auto_continue_enabled
-
-logger = logging.getLogger(__name__)
 
 KIND = "quota_continuation"
 Row = dict[str, Any]
@@ -69,6 +67,14 @@ def wake(controller: Any, engine: Engine) -> None:
         supervisor.notify(RuntimeWorkLane.SESSION_DELIVERIES, reset_cursor=True)
 
 
+def try_wake(controller: Any, engine: Engine, *, turn_id: str | None = None) -> None:
+    """A missed hint is covered by the regular delivery scan."""
+    try:
+        wake(controller, engine)
+    except Exception:
+        logging.getLogger(__name__).warning("Quota wake failed for Turn=%s", turn_id or "-")
+
+
 async def selected_route(controller: Any, session_id: str) -> tuple[str, str] | None:
     import asyncio
 
@@ -105,26 +111,6 @@ def ending(conn: Connection, turn: Row, facts: Row, at: str) -> Row | None:
         "reply": store.turn_last_reply(conn, turn["id"]) is not None,
         "tool_calls": counts["tool_call"], "tool_results": counts["tool_result"],
     }
-
-
-def reserve_at_end(conn: Connection, turn: Row, settled: Row, inputs: list[Row], facts: Row) -> str | None:
-    """The normal terminal CAS already won. Only optional work belongs in the savepoint."""
-    if not quota_auto_continue_enabled(conn):
-        return None
-    try:
-        with conn.begin_nested():
-            cut = ending(conn, turn, facts, settled["terminal_at"])
-            if not cut:
-                return None
-            owner = reserve(conn, settled, inputs, cut)
-            evidence = store._json_object(settled["terminal_evidence_json"])
-            saved = store._canonical_json({**evidence, "ending": cut})
-            conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
-    except Exception:
-        logger.warning("Quota continuation reservation failed for Turn=%s", turn["id"])
-        return None
-    settled["terminal_evidence_json"] = saved
-    return owner
 
 
 def reserve(conn: Connection, turn: Row, inputs: list[Row], cut: Row) -> str | None:

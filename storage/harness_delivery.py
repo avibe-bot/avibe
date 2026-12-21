@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -31,9 +32,16 @@ def _retire(conn: Connection, row: dict[str, Any], run_ids: list[str], reason: s
         outcome=reason, next_state="retired",
     ):
         raise RuntimeError("Retirement lost its Delivery")
-    from storage.quota_continuations import record_closed
+    from storage.state_switches import quota_auto_continue_enabled
 
-    record_closed(conn, row, run_ids, reason)
+    if quota_auto_continue_enabled(conn):
+        try:
+            from storage.quota_continuations import record_closed
+
+            with conn.begin_nested():
+                record_closed(conn, row, run_ids, reason)
+        except Exception:
+            logging.getLogger(__name__).warning("Quota closure recording failed for Delivery=%s", row["id"])
     if run_ids:
         settle_agent_runs_for_turn_in_connection(
             conn, run_ids, ok=False, error=reason,

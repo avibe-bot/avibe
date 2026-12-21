@@ -1100,7 +1100,12 @@ class CommandHandlers(BaseHandler):
         """Only an incoming room command is subject to the current room route."""
         sid = (context.platform_specific or {}).get("agent_session_id")
         gate = getattr(self.controller, "session_turns", None)
-        if sid and gate is not None and await gate.has_quota_wait(sid):
+        try:
+            waiting = sid and gate is not None and await gate.has_quota_wait(sid)
+        except Exception:
+            logger.warning("Quota wait lookup failed during IM Stop")
+            waiting = False
+        if waiting:
             result = await gate.cancel(sid)
             if result.get("code") != "not_in_flight":
                 return result.get("ok", False)

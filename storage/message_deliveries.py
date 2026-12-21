@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 import uuid
 from collections.abc import Iterator, Mapping
@@ -2404,6 +2405,30 @@ def record_definitive_attempt(
     )
 
 
+def _reserve_quota_at_end(
+    conn: Connection, turn: dict[str, Any], settled: dict[str, Any], inputs: list[dict[str, Any]], facts: dict[str, Any],
+) -> str | None:
+    """The normal terminal CAS already won. Only optional work belongs in the savepoint."""
+    if not quota_auto_continue_enabled(conn):
+        return None
+    try:
+        from storage import quota_continuations as quota
+
+        with conn.begin_nested():
+            cut = quota.ending(conn, turn, facts, settled["terminal_at"])
+            if not cut:
+                return None
+            owner = quota.reserve(conn, settled, inputs, cut)
+            evidence = _json_object(settled["terminal_evidence_json"])
+            saved = _canonical_json({**evidence, "ending": cut})
+            conn.execute(update(session_turns).where(session_turns.c.id == turn["id"]).values(terminal_evidence_json=saved))
+    except Exception:
+        logging.getLogger(__name__).warning("Quota continuation reservation failed for Turn=%s", turn["id"])
+        return None
+    settled["terminal_evidence_json"] = saved
+    return owner
+
+
 def terminalize_turn(
     conn: Connection,
     turn_id: str,
@@ -2455,9 +2480,7 @@ def terminalize_turn(
     if settled is not None:
         accepted_inputs = deliveries_for_turn(conn, turn_id)
         if outcome == "failed" and facts:
-            from storage import quota_continuations
-
-            quota_owner = quota_continuations.reserve_at_end(conn, turn, settled, accepted_inputs, facts)
+            quota_owner = _reserve_quota_at_end(conn, turn, settled, accepted_inputs, facts)
         if device_channel_release.SHIPS_BROWSER_ACCOUNT_CHANNEL:
             from core.restart_resume import stop_requested
             from storage.browser_handover_grants import settle_turn

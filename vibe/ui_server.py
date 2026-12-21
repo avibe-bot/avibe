@@ -13330,18 +13330,22 @@ async def sessions_update(session_id: str):
 async def _wake_quota_after_selection(session_id: str) -> None:
     """An update is a hint, not admission. A missed hint is covered by the delivery scan."""
     from storage.quota_continuations import pending
+    from storage.state_switches import quota_auto_continue_enabled
     from vibe import internal_client
 
     def parked_id():
-        with _projects_engine().connect() as conn:
+        with engine.connect() as conn:
             row = pending(conn, session_id)
             return row["id"] if row and row["state"] == "queued" else None
 
     try:
+        engine = _projects_engine()
+        if not quota_auto_continue_enabled(engine):
+            return
         if delivery_id := await asyncio.to_thread(parked_id):
             await internal_client.dispatch_async({"session_id": session_id, "user_message_id": delivery_id}, timeout=1)
-    except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
-        pass
+    except Exception:
+        logger.warning("Quota wake after selection failed")
 
 
 @app.route("/api/sessions/<session_id>/cli-activity", methods=["POST"])
