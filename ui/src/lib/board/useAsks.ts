@@ -18,6 +18,7 @@ import {
 import {
   createReadThrottle,
   isDocumentHidden,
+  streamConnectHandlers,
   type ReadPriority,
   type ReadThrottle,
 } from './readThrottle';
@@ -287,10 +288,9 @@ class AsksStore {
       }
     };
     const requestNormal = () => requestIfNotDisabled('normal');
-    const requestBypass = () => requestIfNotDisabled('bypass');
 
     this.unsubscribeEvents = this.connectWorkbenchEvents({
-      onConnected: requestBypass,
+      ...streamConnectHandlers(this.throttle, () => this.state.serverEnabled !== false),
       onInboxSessionUpdated: requestNormal,
       onTurnEnd: requestNormal,
       onSessionActivity: requestNormal,
@@ -400,8 +400,8 @@ class AsksStore {
     return next;
   }
 
-  private async performFetch(): Promise<void> {
-    if (this.disposed) return;
+  private async performFetch(): Promise<boolean> {
+    if (this.disposed) return true;
     const generation = ++this.fetchGeneration;
     const readEpoch = getLocalSnapshotEpoch();
     const readSeq = ++this.opSeq;
@@ -412,8 +412,8 @@ class AsksStore {
     }
     try {
       const result = await envelopesApi.list(controller.signal);
-      if (this.disposed || this.fetchGeneration !== generation) return;
-      if (readEpoch !== getLocalSnapshotEpoch()) return;
+      if (this.disposed || this.fetchGeneration !== generation) return true;
+      if (readEpoch !== getLocalSnapshotEpoch()) return true;
       if (!result.enabled) {
         asksCache.write(this.cacheOwner, this.principal, null);
         this.disconnectEvents();
@@ -438,13 +438,15 @@ class AsksStore {
           true,
         );
       }
+      return true;
     } catch (error) {
-      if (controller.signal.aborted || this.disposed) return;
+      if (controller.signal.aborted || this.disposed) return true;
       // Preserve current rows on transient network errors; never flip a known-on feature off.
       console.debug('[board] failed to fetch envelopes', error);
       if (this.fetchGeneration === generation && this.state.loading) {
         this.setState({ loading: false });
       }
+      return false;
     } finally {
       if (this.abortController === controller) {
         this.abortController = null;

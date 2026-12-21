@@ -3788,6 +3788,34 @@ def test_hfr_179_paused_watch_store_keeps_probing_and_resumes(
     assert any("reconciliation resumed" in record.message for record in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_runtime_flush_does_not_fence_definitions_or_back_off_a_new_revision(tmp_path, monkeypatch):
+    service = ManagedWatchService(
+        controller=SimpleNamespace(), store=ManagedWatchStore(tmp_path / "watches.json"),
+        request_store=TaskExecutionStore(tmp_path / "requests"),
+        runtime_store=WatchRuntimeStateStore(tmp_path / "runtime.json"),
+    )
+    service._recovery_pending = False
+    entered, release = threading.Event(), threading.Event()
+
+    def write(payload):
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(service.runtime_store, "write", write)
+    handler = _ManagedWatchRuntimeWorkHandler(service)
+    [item], _ = handler.scan(limit=1, occupied=frozenset(), cursor=None)
+    flush = asyncio.create_task(handler.process(item))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        service._mark_runtime_state_dirty()
+        assert await asyncio.wait_for(service._watch_store_call_async("id", "reload", service.store.maybe_reload), 1)
+    finally:
+        release.set()
+        result = await flush
+    assert result and service._runtime_state_dirty
+
+
 def test_watch_runtime_state_persistence_failure_rearms_maintenance(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

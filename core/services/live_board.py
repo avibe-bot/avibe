@@ -14,12 +14,13 @@ from core.services import who_digest
 from core.services.who import COUNT_WINDOW, Roster, _chunks, _DetailBatch, _instant, _placeholders
 from storage import context_visibility, envelopes, inbox_questions
 from storage.background import _sqlite_read_snapshot
+from storage.workbench_sessions_service import DELIBERATE_TITLE_SOURCES
 from vibe.authorization import AuthorizationContext, require_instance_role
 
 LIMIT = 200
 _DEPTH = 8
 _DOTS = 60
-_FINISHED = 5
+_FINISHED = 30
 
 
 def _candidates(roster, midnight):
@@ -44,6 +45,7 @@ def _facts(roster, ids):
     # replacement can be newer than the Turn that is still running.
     return roster.query(f"""
         SELECT s.id, s.title, s.agent_backend, s.visibility, s.pinned, w.line who_line, w.set_at who_set_at,
+               CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.title_source') END title_source,
                coalesce(s.last_active_at,s.created_at) AS activity,
                coalesce(l.started_at,l.created_at) AS running_since, t.terminal_at,
                ((t.terminal_outcome='failed' AND coalesce(t.settled_by,'') NOT IN ('restarted','stopped'))
@@ -86,9 +88,21 @@ def _priority(card):
 
 def _line(roster, row, digest, batch=None):
     if digest['currency'] == 'fresh' and digest['tags'].get('doing'):
-        return digest['tags']['doing']
+        return digest['tags']['doing'], digest['finished_at']
     own = roster.own(row, _batch=batch)
-    return own['text'] if own and not own['possibly_stale'] else None
+    return (own['text'], own['set_at']) if own and not own['possibly_stale'] else (None, None)
+
+
+def _titles(roster, rows, batch):
+    titles = {sid: (row['title'].strip(), 'deliberate') for sid, row in rows.items()
+              if row['title_source'] in DELIBERATE_TITLE_SOURCES and (row['title'] or '').strip()}
+    missing = [sid for sid in rows if sid not in titles and sid not in roster.bots]
+    if missing:
+        with context_visibility.scope(roster.conn) as mask:
+            for sid, goal in roster.goal_lines(missing, batch, mask=mask).items():
+                if goal:
+                    titles[sid] = goal, 'goal'
+    return titles
 
 
 def _classify(roster, context, today, ids, *, synthesize=False):
@@ -96,6 +110,7 @@ def _classify(roster, context, today, ids, *, synthesize=False):
     for chunk in _chunks(ids, LIMIT):
         rows = {r['id']: r for r in _facts(roster, chunk)}
         batch = _DetailBatch()
+        titles = _titles(roster, rows, batch)
         roster._prefetch_own(rows.values(), batch)
         pending = roster.pending_for_sessions(rows, context=context, _batch=batch)
         digests = roster.digest_source.read_many([sid for sid, r in rows.items() if r['agent_backend'] == 'vibey'])
@@ -110,12 +125,15 @@ def _classify(roster, context, today, ids, *, synthesize=False):
             if state is None and not synthesize:
                 continue
             state = state or ('done', 'system', False)
+            title, source = titles.get(sid, (None, None))
+            line, line_at = _line(roster, row, digest, batch)
             yield dict(
-                session_id=sid, title=row['title'] or sid, surfaced=row['visibility'] == 'foreground' or bool(row['pinned']),
+                session_id=sid, title=title, title_source=source,
+                surfaced=row['visibility'] == 'foreground' or bool(row['pinned']),
                 dispatched_by_session_id=None, dispatched_by_title=None, risen=False, synthesized=synthesize,
                 state=state[0], state_source=state[1],
                 state_at=since, blocked=state[2], asks_open=waits.asks_open,
-                line=_line(roster, row, digest, batch),
+                line=line, line_at=line_at,
                 waits_on=next((ref['text'] for ref in digest['refs']
                                if ref['relation'] in ('waits-on', 'blocked-on') and ref['text']), None),
             )
@@ -135,7 +153,7 @@ def _bots(roster, context, language):
         state, since = roster.live_state(sid) or ('idle', row['terminal_at'] or row['activity'])
         digest = who_digest.view(digests.get(sid), now=roster.now, session_state=state, state_since=since)
         yield sid, dict(handle=bot.handle, name=bot_display_name(bot.agent, language) or bot.handle,
-                        sentence=_line(roster, row, digest))
+                        sentence=_line(roster, row, digest)[0])
 
 
 def _tree(conn, chat, candidates, bots):
@@ -174,7 +192,6 @@ def _tree(conn, chat, candidates, bots):
                 card['risen'] = True
                 if len(path) > 1:
                     card['dispatched_by_session_id'] = path[1]
-                    card['dispatched_by_title'] = chat(path[1]).title or path[1]
     for sid, path in paths.items():
         candidates[sid]['lane_bot_handle'] = tops[path[-1]]
     return paths, children, tops
@@ -182,16 +199,17 @@ def _tree(conn, chat, candidates, bots):
 
 def _fold(cards, paths):
     # Count each descendant's own state once, before deriving any tree states.
-    counts = {sid: dict(s=0, g=0, w=0, d=0) for sid in cards}
+    counts = {sid: dict(s=0, g=0, b=0, w=0, d=0) for sid in cards}
     starts = defaultdict(list)
     for sid, path in paths.items():
         own = cards[sid]
         if own['state'] == 'go':
             for node in path:  # Include the lead's own Turn in "working since".
                 starts[node].append(own['state_at'])
+        dot = 'b' if own['blocked'] else own['state'][0]
         for ancestor in path[1:]:
             if ancestor in counts:
-                counts[ancestor][own['state'][0]] += 1
+                counts[ancestor][dot] += 1
     for sid, card in cards.items():
         under = counts[sid]
         dots = chain.from_iterable(repeat(key, n) for key, n in under.items())
@@ -220,19 +238,25 @@ def dispatches(conn, context, snapshot: Snapshot, sid: str) -> dict | None:
     lane = envelopes.lanes_for_sessions(conn, [sid], context=context).get(sid)
     if not lane:
         return None
-    target = snapshot.cards.get(sid)
-    if target is None:
-        # A readable parent may not have a Turn or any pending work today.
-        roster = Roster(conn, None, datetime.now(timezone.utc), digests=who_digest.StoreDigests(conn))
-        target = next(_classify(roster, context, roster.now.astimezone().date(), [sid], synthesize=True), None)
-        if not target:
-            return None
     names = {bot['handle']: bot['name'] for bot in snapshot.feed['bots']}
     parent = lane['dispatched_by_session_id']
-    head = {k: target[k] for k in ('session_id', 'title', 'state', 'state_at', 'blocked', 'line')}
-    head['title'] = names.get(lane['bot_handle'], head['title'])
+    missing = [key for key in (sid, parent) if key and key not in snapshot.cards]
+    extra = {}
+    if missing:
+        # A readable Session or its dispatcher can be outside today's tree.
+        roster = Roster(conn, None, datetime.now(timezone.utc), digests=who_digest.StoreDigests(conn))
+        extra = {c['session_id']: c for c in _classify(roster, context, roster.now.astimezone().date(), missing,
+                                                        synthesize=True)}
+    target = snapshot.cards.get(sid) or extra.get(sid)
+    if not target:
+        return None
+    fields = ('session_id', 'title', 'title_source', 'state', 'state_at', 'blocked', 'line', 'line_at')
+    head = {k: target[k] for k in fields}
+    if lane['bot_handle'] in names:
+        head.update(title=names[lane['bot_handle']], title_source=None)
     head['dispatched_by_session_id'] = parent
-    head['dispatched_by_title'] = names.get(bot_handle_for_session_id(parent), lane['dispatched_by_title'] or parent)
+    dispatcher = snapshot.cards.get(parent) or extra.get(parent)
+    head['dispatched_by_title'] = names.get(bot_handle_for_session_id(parent), dispatcher['title'] if dispatcher else None)
     if head['state'] != 'go' and not conn.exec_driver_sql(
         'SELECT 1 FROM session_turns WHERE session_id=? LIMIT 1', (sid,),
     ).first():
@@ -240,8 +264,7 @@ def dispatches(conn, context, snapshot: Snapshot, sid: str) -> dict | None:
     direct = sorted((snapshot.cards[child] for child in snapshot.children.get(sid, ()) if child in snapshot.cards),
                     key=_dispatch_priority)
     more = max(0, sum(c['state'] == 'done' for c in direct) - _FINISHED)
-    fields = ('session_id', 'title', 'state', 'state_at', 'line', 'asks_open', 'blocked',
-              'under', 'under_total', 'under_counts')
+    fields += ('asks_open', 'under', 'under_total', 'under_counts')
     rows = [{k: c[k] for k in fields} for c in direct[:len(direct) - more]]
     return dict(enabled=True, self=head, line=head['line'], rows=rows,
                 finished_more=more, truncated=snapshot.window_full)
@@ -251,7 +274,7 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
     context = require_instance_role(context, 'member')
     with _sqlite_read_snapshot(conn):
         source = who_digest.StoreDigests(conn)
-        counts = dict(stuck=0, go=0, wait=0, done=0)
+        counts = dict(stuck=0, go=0, b=0, wait=0, done=0)
         if not source.enabled():
             off = dict(enabled=False, bots=[], sessions=[], truncated=False, omitted=0, omitted_by_state=counts)
             return Snapshot(off, {}, {}, False)
@@ -281,11 +304,14 @@ def read_snapshot(conn: Connection, context: AuthorizationContext, language: str
         _fold(cards, paths)
         for sid, bot in bots.items():
             if sid in cards:
-                cards[sid]['title'] = bot['name']
+                cards[sid].update(title=bot['name'], title_source=None)
+        for card in cards.values():
+            if parent := cards.get(card['dispatched_by_session_id']):
+                card['dispatched_by_title'] = parent['title']
         ranked = sorted((c for sid, c in cards.items() if (sid in tops or c['risen'])
                          and not (sid in bots and c['state'] == 'done')), key=_priority)
         for card in ranked[LIMIT:]:
-            counts[card['state']] += 1
+            counts['b' if card['blocked'] else card['state']] += 1
         omitted = max(0, len(ranked) - LIMIT)
         feed = dict(enabled=True, bots=list(bots.values()), sessions=ranked[:LIMIT], total=total,
                     truncated=window_full or omitted > 0, omitted=omitted, omitted_by_state=counts)

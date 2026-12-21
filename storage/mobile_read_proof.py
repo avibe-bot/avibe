@@ -522,14 +522,21 @@ def _ready_hint(store, proof):
     return True  # Hint only; schedule release revalidates inside the caller’s write transaction.
 
 
-def prepare_schedule_proof() -> bool:
-    """Outside all locks, only after local schedule/caller/link preflight. Not authority."""
+def prepare_schedule_proof() -> bool | None:
+    """Outside all locks, only after local schedule/caller/link preflight. Not authority.
+
+    True proceeds to locked validation; None means no witness, False a failed refresh.
+    """
     if device_channel_release.SHIPS_V1:
         from storage import device_link_read_proof as links
-        if links.ready():
+        # An inconclusive try-read can neither refuse the request nor justify a refresh.
+        if links.ready() is not False:
             return True
-        if not links.has_witness():
-            return False
+        witness = links.has_witness()
+        if witness is None:
+            return True
+        if not witness:
+            return None
     elif local_result(_ready_hint):
         return True
     if current_process_owns_service_instance():

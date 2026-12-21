@@ -17,6 +17,7 @@ from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 from storage.session_delegations import (
     IDLE_NOTICE_ACTOR_PREFIX,
     candidate_query,
+    dispatch_still_busy,
     dispatched_turn_reply,
     eligible_pair,
     turn_took_person_input,
@@ -66,10 +67,12 @@ class DelegationSafetyNet:
             return [], False
         with store.engine.connect() as conn:
             rows = list(conn.execute(candidate_query(limit=limit + 1, cursor=cursor, occupied=occupied)).mappings())
-            items = [RuntimeWorkItem(
-                str(row["run_id"]), dict(row), rearm_after_process=False,
-                cursor_only=self._eligible(conn, dict(row)) is None,
-            ) for row in rows[:limit]]
+            items = []
+            for row in rows[:limit]:
+                observation = {column.name: row[column.name] for column in session_delegations.c}
+                held = dispatch_still_busy(row) or self._eligible(conn, observation) is None
+                items.append(RuntimeWorkItem(str(row["run_id"]), observation,
+                                             rearm_after_process=False, cursor_only=held))
         return items, len(rows) > limit
 
     async def process(self, item: RuntimeWorkItem) -> bool:

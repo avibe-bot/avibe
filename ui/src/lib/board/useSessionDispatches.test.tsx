@@ -92,6 +92,7 @@ describe('sessionDispatchesApi', () => {
             state: 'go',
             state_at: '2026-12-21T01:00:00Z',
             line: 'Writing tests',
+            line_at: '2026-12-21T00:58:00Z',
             asks_open: 1,
             blocked: false,
             under: ['s', 'g', 'invalid', 'd'],
@@ -125,26 +126,31 @@ describe('sessionDispatchesApi', () => {
       {
         session_id: 'ses_child_1',
         title: 'PR C12 Summary Heads',
+        title_source: null,
         state: 'go',
         state_at: '2026-12-21T01:00:00Z',
         line: 'Writing tests',
+        line_at: '2026-12-21T00:58:00Z',
         asks_open: 1,
         blocked: false,
         under: ['s', 'g', 'd'],
         under_total: 10,
-        under_counts: { s: 1, g: 2, w: 0, d: 7 },
+        under_counts: { s: 1, g: 2, b: 0, w: 0, d: 7 },
       },
       {
+        // An empty title is no title: null, never the Session id.
         session_id: 'ses_child_2',
-        title: 'ses_child_2',
+        title: null,
+        title_source: null,
         state: 'done',
         state_at: '2026-12-21T00:30:00Z',
         line: null,
+        line_at: null,
         asks_open: 0,
         blocked: false,
         under: ['g', 'd', 'd'],
         under_total: 3,
-        under_counts: { s: 0, g: 1, w: 0, d: 2 },
+        under_counts: { s: 0, g: 1, b: 0, w: 0, d: 2 },
       },
     ]);
   });
@@ -187,7 +193,9 @@ describe('sessionDispatchesApi', () => {
           state: 'go',
           state_at: '2026-12-21T01:15:00Z',
           blocked: false,
+          title_source: 'deliberate',
           line: 'Running final release checks',
+          line_at: '2026-12-21T01:12:00Z',
           dispatched_by_session_id: 'ses_root',
           dispatched_by_title: 'Product Lead',
         },
@@ -216,15 +224,17 @@ describe('sessionDispatchesApi', () => {
     expect(res.self).toEqual({
       session_id: 'ses_target',
       title: 'Release Coordinator',
+      title_source: 'deliberate',
       state: 'go',
       state_at: '2026-12-21T01:15:00Z',
       blocked: false,
       line: 'Running final release checks',
+      line_at: '2026-12-21T01:12:00Z',
       dispatched_by_session_id: 'ses_root',
       dispatched_by_title: 'Product Lead',
     });
     expect(res.rows[0]?.under).toEqual(['s', 'b', 'w', 'd']);
-    expect(res.rows[0]?.under_counts).toEqual({ s: 1, g: 0, w: 2, d: 1 });
+    expect(res.rows[0]?.under_counts).toEqual({ s: 1, g: 0, b: 1, w: 1, d: 1 });
   });
 });
 

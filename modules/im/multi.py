@@ -651,7 +651,10 @@ class MultiIMClient(BaseIMClient):
         if self._stop_started_at is None:
             self._stop_started_at = time.monotonic()
         self._stop_requested.set()
-        for client in self._client_snapshot().values():
+        # Wake event-driven peers (including receive drains) before a
+        # synchronous stop can block on its own connection thread.
+        clients = self._client_snapshot().values()
+        for client in sorted(clients, key=lambda item: getattr(item, "stop_joins_thread", False) is True):
             stop_attr = getattr(client, "stop", None)
             if callable(stop_attr) and not inspect.iscoroutinefunction(stop_attr):
                 try:

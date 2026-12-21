@@ -35,16 +35,31 @@ export type BoardStateSource = 'system' | 'digest';
  */
 export type BoardUnderLetter = 's' | 'g' | 'w' | 'b' | 'd';
 
-/** Uncapped per-state counts of Sessions in a card's subtree today. */
+/**
+ * Uncapped per-state counts of Sessions in a card's subtree today. `b` (stopped for the reader)
+ * is its own count and is not in `w`; 等待中 is `w + b`.
+ */
 export interface BoardUnderCounts {
   s: number;
   g: number;
+  b: number;
   w: number;
   d: number;
 }
 
-/** Optional per-state omitted counts when capped by the server. */
-export type BoardOmittedByState = Record<BoardPhase, number>;
+/** Sum of every state in `BoardUnderCounts`. */
+export function underCountsTotal(counts: BoardUnderCounts): number {
+  return counts.s + counts.g + counts.b + counts.w + counts.d;
+}
+
+/**
+ * Optional per-state omitted counts when capped by the server. `b` (blocked waits, a cut class of
+ * their own since E7) is 0 when the server does not send it; a column's cut is `wait + b`.
+ */
+export type BoardOmittedByState = Record<BoardPhase, number> & { b: number };
+
+/** Where a Session's title came from: a name someone gave it, or its goal line. */
+export type BoardTitleSource = 'deliberate' | 'goal';
 
 export interface BoardBot {
   handle: string;
@@ -54,7 +69,10 @@ export interface BoardBot {
 
 export interface BoardSession {
   session_id: string;
-  title: string;
+  /** The Session's title, or null when it has none (views show `sessionDisplayTitle`, never the id). */
+  title: string | null;
+  /** Where `title` came from; null or absent when unknown. */
+  title_source?: BoardTitleSource | null;
   /** Bot handle whose lane this Session belongs to, or null when in no Bot's lane. */
   lane_bot_handle: string | null;
   dispatched_by_session_id?: string | null;
@@ -63,6 +81,8 @@ export interface BoardSession {
   state_source: BoardStateSource;
   state_at: string;
   line: string | null;
+  /** When the Session wrote `line`; null when `line` is null or the server does not send it. */
+  line_at?: string | null;
   waits_on: string | null;
   /** Stopped for the reader (unanswered `when=blocked` ask AND no Turn running): the ONLY source of the warm dot and first-in-等待中 solid card. */
   blocked: boolean;
@@ -85,10 +105,15 @@ export type BoardUnderCode = BoardUnderLetter;
 
 export interface SessionDispatchRow {
   session_id: string;
-  title: string;
+  /** The Session's title, or null when it has none (views show `sessionDisplayTitle`, never the id). */
+  title: string | null;
+  /** Where `title` came from; null or absent when unknown. */
+  title_source?: BoardTitleSource | null;
   state: BoardPhase;
   state_at: string;
   line: string | null;
+  /** When the Session wrote `line`; null when absent. */
+  line_at?: string | null;
   asks_open: number;
   blocked: boolean;
   under: BoardUnderLetter[];
@@ -98,11 +123,16 @@ export interface SessionDispatchRow {
 
 export interface SessionDispatchSelf {
   session_id: string;
-  title: string;
+  /** The Session's title, or null when it has none (views show `sessionDisplayTitle`, never the id). */
+  title: string | null;
+  /** Where `title` came from; null or absent when unknown. */
+  title_source?: BoardTitleSource | null;
   state: BoardPhase;
   state_at: string;
   blocked: boolean;
   line: string | null;
+  /** When the Session wrote `line`; null when absent. */
+  line_at?: string | null;
   dispatched_by_session_id: string | null;
   dispatched_by_title: string | null;
 }
@@ -163,6 +193,10 @@ function isBoardUnderLetter(value: unknown): value is BoardUnderLetter {
   return value === 's' || value === 'g' || value === 'w' || value === 'b' || value === 'd';
 }
 
+function normalizeTitleSource(value: unknown): BoardTitleSource | null {
+  return value === 'deliberate' || value === 'goal' ? value : null;
+}
+
 function normalizeStateSource(value: unknown): BoardStateSource {
   return value === 'digest' ? 'digest' : 'system';
 }
@@ -177,13 +211,10 @@ function optionalNonNegativeInt(value: unknown): number | undefined {
   return Math.floor(value);
 }
 
-/** Count `under` state letters into `{ s, g, w, d }` (`'b'` counts toward waiting `'w'`). */
+/** Count `under` state letters into `{ s, g, b, w, d }` (`'b'` is its own count, not in `w`). */
 export function countUnderLetters(under: readonly BoardUnderLetter[]): BoardUnderCounts {
-  const counts: BoardUnderCounts = { s: 0, g: 0, w: 0, d: 0 };
-  for (const letter of under) {
-    if (letter === 'b') counts.w += 1;
-    else counts[letter] += 1;
-  }
+  const counts: BoardUnderCounts = { s: 0, g: 0, b: 0, w: 0, d: 0 };
+  for (const letter of under) counts[letter] += 1;
   return counts;
 }
 
@@ -195,17 +226,22 @@ export function normalizeUnderCounts(
     return { ...derived };
   }
   const obj = raw as RawObject;
-  const pick = (key: keyof BoardUnderCounts): number => {
-    const val = obj[key];
-    if (typeof val === 'number' && Number.isFinite(val)) {
-      return nonNegativeInt(val);
-    }
-    return derived[key];
-  };
+  const has = (key: keyof BoardUnderCounts): boolean =>
+    typeof obj[key] === 'number' && Number.isFinite(obj[key]);
+  const pick = (key: keyof BoardUnderCounts): number =>
+    has(key) ? nonNegativeInt(obj[key]) : derived[key];
+  let b = pick('b');
+  let w = has('w') ? nonNegativeInt(obj.w) : derived.w;
+  if (has('w') && !has('b')) {
+    // Before E7 an explicit `w` counted the stopped Sessions too: take them out of it.
+    b = Math.min(derived.b, w);
+    w -= b;
+  }
   return {
     s: pick('s'),
     g: pick('g'),
-    w: pick('w'),
+    b,
+    w,
     d: pick('d'),
   };
 }
@@ -213,8 +249,8 @@ export function normalizeUnderCounts(
 function normalizeOmittedByState(raw: unknown): BoardOmittedByState | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const obj = raw as RawObject;
-  const hasAny = BOARD_PHASES.some(
-    (phase) => typeof obj[phase] === 'number' && Number.isFinite(obj[phase]),
+  const hasAny = [...BOARD_PHASES, 'b'].some(
+    (key) => typeof obj[key] === 'number' && Number.isFinite(obj[key]),
   );
   if (!hasAny) return undefined;
   return {
@@ -222,6 +258,7 @@ function normalizeOmittedByState(raw: unknown): BoardOmittedByState | undefined 
     go: nonNegativeInt(obj.go),
     wait: nonNegativeInt(obj.wait),
     done: nonNegativeInt(obj.done),
+    b: nonNegativeInt(obj.b),
   };
 }
 export function normalizeBoardBot(raw: unknown): BoardBot | null {
@@ -254,7 +291,7 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
   const under = rawUnder.length > MAX_BOARD_UNDER ? rawUnder.slice(0, MAX_BOARD_UNDER) : rawUnder;
   const derivedCounts = countUnderLetters(rawUnder);
   const underCounts = normalizeUnderCounts(obj.under_counts, derivedCounts);
-  const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+  const countsSum = underCountsTotal(underCounts);
   const explicitTotal = optionalNonNegativeInt(obj.under_total);
   const underTotal =
     explicitTotal !== undefined
@@ -263,7 +300,8 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
 
   return {
     session_id: sessionId,
-    title: optionalString(obj.title) ?? sessionId,
+    title: optionalString(obj.title),
+    title_source: normalizeTitleSource(obj.title_source),
     lane_bot_handle: laneBotHandle,
     ...(dispatchedBySessionId ? { dispatched_by_session_id: dispatchedBySessionId } : {}),
     dispatched_by_title: optionalString(obj.dispatched_by_title),
@@ -271,6 +309,7 @@ export function normalizeBoardSession(raw: unknown): BoardSession | null {
     state_source: normalizeStateSource(obj.state_source),
     state_at: optionalString(obj.state_at) ?? '',
     line: optionalString(obj.line),
+    line_at: optionalString(obj.line_at),
     waits_on: optionalString(obj.waits_on),
     blocked: obj.blocked === true,
     asks_open: nonNegativeInt(obj.asks_open),
@@ -289,11 +328,13 @@ export function normalizeSessionDispatchSelf(raw: unknown): SessionDispatchSelf 
   if (!sessionId || !isBoardPhase(obj.state)) return null;
   return {
     session_id: sessionId,
-    title: optionalString(obj.title) ?? sessionId,
+    title: optionalString(obj.title),
+    title_source: normalizeTitleSource(obj.title_source),
     state: obj.state,
     state_at: optionalString(obj.state_at) ?? '',
     blocked: obj.blocked === true,
     line: optionalString(obj.line),
+    line_at: optionalString(obj.line_at),
     dispatched_by_session_id: optionalString(obj.dispatched_by_session_id),
     dispatched_by_title: optionalString(obj.dispatched_by_title),
   };
@@ -313,7 +354,7 @@ export function normalizeSessionDispatchRow(raw: unknown): SessionDispatchRow | 
   const under = rawUnder.length > MAX_BOARD_UNDER ? rawUnder.slice(0, MAX_BOARD_UNDER) : rawUnder;
   const derivedCounts = countUnderLetters(rawUnder);
   const underCounts = normalizeUnderCounts(obj.under_counts, derivedCounts);
-  const countsSum = underCounts.s + underCounts.g + underCounts.w + underCounts.d;
+  const countsSum = underCountsTotal(underCounts);
   const explicitTotal = optionalNonNegativeInt(obj.under_total);
   const underTotal =
     explicitTotal !== undefined
@@ -322,10 +363,12 @@ export function normalizeSessionDispatchRow(raw: unknown): SessionDispatchRow | 
 
   return {
     session_id: sessionId,
-    title: optionalString(obj.title) ?? sessionId,
+    title: optionalString(obj.title),
+    title_source: normalizeTitleSource(obj.title_source),
     state: obj.state,
     state_at: optionalString(obj.state_at) ?? '',
     line: optionalString(obj.line),
+    line_at: optionalString(obj.line_at),
     asks_open: nonNegativeInt(obj.asks_open),
     blocked: obj.blocked === true,
     under,

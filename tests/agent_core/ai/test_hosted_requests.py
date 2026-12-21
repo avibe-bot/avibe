@@ -282,12 +282,12 @@ async def test_a_stop_during_the_off_loop_encode_sends_nothing_and_ends_aborted(
     assert getattr(events[-1], "kind", None) == "aborted"
 
 
-async def test_a_stop_right_after_the_encode_completes_records_and_sends_nothing(monkeypatch) -> None:
-    from core.agent_core.ai import _common
+async def test_a_stop_right_after_the_encode_completes_records_and_sends_nothing(monkeypatch, tmp_path) -> None:
+    from core.agent_core.ai import _common, request_artifacts
 
     request = _request("openai_chat", {"web_search": PROXY}, tools=(WEB, READ, BASH))
     sent: list[httpx.Request] = []
-    begun: list[object] = []
+    store = request_artifacts.RequestArtifactStore(tmp_path / "requests")
     token = CancelToken()
     original_await = _common._await_network
     calls = 0
@@ -301,7 +301,6 @@ async def test_a_stop_right_after_the_encode_completes_records_and_sends_nothing
         return result
 
     monkeypatch.setattr(_common, "_await_network", await_then_stop)
-    monkeypatch.setattr(_common, "begin_attempt", lambda *a, **k: begun.append(a) or None)
 
     def gateway(wire: httpx.Request) -> httpx.Response:
         sent.append(wire)
@@ -309,7 +308,9 @@ async def test_a_stop_right_after_the_encode_completes_records_and_sends_nothing
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as client:
         adapter = create_adapter("openai_chat", client=client, gateway=True)  # type: ignore[arg-type]
-        events = [event async for event in adapter.stream(request, token)]
+        with request_artifacts.capture_model_requests(store):
+            events = [event async for event in adapter.stream(request, token)]
 
-    assert sent == [] and begun == []
+    await asyncio.get_running_loop().run_in_executor(request_artifacts._worker(), lambda: None)
+    assert sent == [] and not store.root.exists()
     assert getattr(events[-1], "kind", None) == "aborted"
