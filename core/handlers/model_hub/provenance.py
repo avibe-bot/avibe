@@ -658,6 +658,21 @@ def outcome_holds_input(projection: TurnOutcomeProjectionInput | None) -> bool:
     )
 
 
+def quota_cut_or_none(compute: Callable[[], Any], *, context: str) -> Any:
+    """Run one piece of quota-cut evidence work; a failure means no facts.
+
+    Evidence is computed while a failure is produced or settled. It must never
+    change how that failure ends, so an error is logged (type and context only)
+    and treated as "no quota cut".
+    """
+
+    try:
+        return compute()
+    except Exception as exc:
+        logger.warning("Model Hub quota-cut evidence skipped (%s): %s", context, type(exc).__name__)
+        return None
+
+
 # The endings a quota cut can be: every fallback walk exhausted, a route whose
 # hops were all blocked, or a stream that failed after output began.
 _QUOTA_CUT_ENDINGS: Final = frozenset(
@@ -3013,10 +3028,14 @@ class TurnCorrelationRegistry:
             trace = self._traces.get(turn_id)
             if trace is not None and not trace.outcome_frozen:
                 trace.terminal_outcome = turn_outcome
-                trace.ending_quota_cut = (
-                    turn_outcome.quota_cut
-                    if turn_outcome is not None and _is_quota_cut_ending(turn_outcome)
-                    else None
+                trace.ending_quota_cut = None
+                trace.ending_quota_cut = quota_cut_or_none(
+                    lambda: (
+                        turn_outcome.quota_cut
+                        if turn_outcome is not None and _is_quota_cut_ending(turn_outcome)
+                        else None
+                    ),
+                    context=f"turn={turn_id}",
                 )
 
     def commit_gateway_exit(
@@ -3057,7 +3076,7 @@ class TurnCorrelationRegistry:
                 self.record_turn_outcome(turn_id, turn_outcome)
                 if (
                     turn_outcome is not None and turn_outcome.discriminator == "streamed_fallback"
-                    and not self._surfaced_by(trace, request_id)
+                    and not quota_cut_or_none(lambda: self._surfaced_by(trace, request_id), context=f"turn={turn_id}")
                 ):
                     # A later request (served, or ended on its own error) replaced
                     # this stream's terminal error while it was still settling.

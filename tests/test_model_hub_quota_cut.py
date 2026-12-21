@@ -605,3 +605,64 @@ def test_quota_evidence_leaves_the_outage_predicate_exactly_as_it_was(tmp_path, 
         registry.record_turn_outcome("turn-live", replace(projection, quota_cut=evidence))
         answers.append(registry.unprocessed_route_failure_facts("turn-live", backend="codex"))
     assert answers[0] == answers[1]
+
+
+def _raise(*_args, **_kwargs):
+    raise RuntimeError("evidence fault")
+
+
+COOLDOWN = ModelHubSourceStateConfig(
+    status="cooldown", retry_at=(datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),
+    detail_key="models.source.cooldown.quota_exhausted",
+)
+
+
+async def _ending(tmp_path, monkeypatch, scenario: str, evidence: str):
+    """One failed Turn's whole ending: wire, projection, provenance, Source state and attempts."""
+
+    if evidence == "off":
+        # No evidence at all: what the failure did before quota-cut facts existed.
+        monkeypatch.setattr("core.handlers.model_hub.service.attempt_quota_cut", lambda *a, **k: None)
+        monkeypatch.setattr("core.handlers.model_hub.service.blocked_quota_cut", lambda *a, **k: None)
+    elif evidence == "producers_raise":
+        monkeypatch.setattr("core.handlers.model_hub.service.attempt_quota_cut", _raise)
+        monkeypatch.setattr("core.handlers.model_hub.service.blocked_quota_cut", _raise)
+    else:  # The early callback, the final-write fence and the recorded-ending gate raise.
+        monkeypatch.setattr(TurnCorrelationRegistry, "record_attempt_quota_cut", _raise)
+        monkeypatch.setattr(TurnCorrelationRegistry, "_surfaced_by", staticmethod(_raise))
+        monkeypatch.setattr("core.handlers.model_hub.provenance._is_quota_cut_ending", _raise)
+    source = _source(TEAM, "Team")
+    if scenario == "blocked":
+        source.state = COOLDOWN
+    service, clock, models = configured_service(
+        tmp_path, sources=[source], outcomes=[_quota(TEAM)] if scenario == "pre_output" else [],
+    )
+    if scenario == "streamed":
+        service.adapter.live_handles.append(
+            LiveInvokeHandle(_quota(TEAM, http_status=200, stream_started=True), (STREAMED_QUOTA_CHUNK,)),
+        )
+    async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+        body = {"model": "shared-model", "stream": scenario == "streamed"}
+        async with client.post(url, headers=headers, json=body) as response:
+            wire = (response.status, await response.read())
+        registry = gateway.correlation
+        projection = registry.terminal_projection(TURN, backend="codex")
+        facts = registry.quota_cut_facts(TURN, backend="codex")
+        outage = registry.unprocessed_route_failure_facts(TURN, backend="codex")
+        registry.settle(TURN, settled_by=SETTLED_BY_TERMINAL_RESULT, ts="2026-12-21T00:00:00+00:00")
+    record = service.provenance.get(TURN)
+    state = service.store.load().sources[0].state_for("shared-model")
+    return (
+        wire, replace(projection, quota_cut=None) if projection is not None else None, outage, record,
+        (state.status, state.detail_key), list(service.adapter.invocations),
+    ), facts
+
+
+@pytest.mark.parametrize("scenario", ["pre_output", "streamed", "blocked"])
+@pytest.mark.parametrize("fault", ["producers_raise", "registry_raises"])
+async def test_a_fault_in_quota_cut_evidence_never_changes_how_the_failure_ends(tmp_path, monkeypatch, scenario, fault):
+    with pytest.MonkeyPatch.context() as off:
+        expected, _facts = await _ending(tmp_path / "off", off, scenario, "off")
+    actual, facts = await _ending(tmp_path / "fault", monkeypatch, scenario, fault)
+    assert facts is None
+    assert actual == expected

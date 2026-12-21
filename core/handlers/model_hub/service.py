@@ -251,6 +251,7 @@ from .provenance import (
     exact_hop_blockers,
     no_candidate_decision,
     produce_turn_outcome,
+    quota_cut_or_none,
 )
 from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
@@ -8361,10 +8362,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             reasoning_effort=reasoning_effort,
         )
         source_label = self._source_label(config, source_id)
-        quota_cut = self._attempt_quota_cut(
-            backend=backend, model_id=model_id, source_id=source_id, source_model_id=source_model_id,
-            source_label=source_label, reasoning_effort=reasoning_effort, decision=decision, outcome=outcome,
-            resolution=resolution,
+        quota_cut = quota_cut_or_none(
+            lambda: self._attempt_quota_cut(
+                backend=backend, model_id=model_id, source_id=source_id, source_model_id=source_model_id,
+                source_label=source_label, reasoning_effort=reasoning_effort, decision=decision, outcome=outcome,
+                resolution=resolution,
+            ),
+            context=f"backend={backend} source={source_id}",
         )
         return replace(
             produce_turn_outcome(
@@ -8475,7 +8479,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 resolution=resolution,
                 last_upstream_failure=last_upstream_failure,
             ),
-            quota_cut=blocked_quota_cut(resolution, self.recovery),
+            quota_cut=quota_cut_or_none(
+                lambda: blocked_quota_cut(resolution, self.recovery),
+                context=f"backend={resolution.backend} model={resolution.requested_model}",
+            ),
         )
 
     @staticmethod
@@ -8655,13 +8662,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # The caller may already hold the forwarded quota frame and report the
             # failure while settlement below is still running. Record the cut now,
             # in the same step as its attempt, so that report cannot outrun it.
-            quota_cut = self._attempt_quota_cut(
-                backend=resolved.backend, model_id=resolved.requested_model_id,
-                source_id=resolved.source_id, source_model_id=resolved.model_id, source_label=resolved.source_label,
-                reasoning_effort=resolved.routing_effort, decision=decision, outcome=outcome,
+            def record_early_quota_cut() -> None:
+                quota_cut = self._attempt_quota_cut(
+                    backend=resolved.backend, model_id=resolved.requested_model_id,
+                    source_id=resolved.source_id, source_model_id=resolved.model_id,
+                    source_label=resolved.source_label, reasoning_effort=resolved.routing_effort,
+                    decision=decision, outcome=outcome,
+                )
+                if quota_cut is not None:
+                    record_quota_cut(quota_cut)
+
+            quota_cut_or_none(
+                record_early_quota_cut, context=f"backend={resolved.backend} source={resolved.source_id}",
             )
-            if quota_cut is not None:
-                record_quota_cut(quota_cut)
         if decision.action == "return":
             if self._verified_recovery_outcome(outcome):
                 await self._record_recovery_success(
@@ -9792,8 +9805,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     source.display_name, outcome, source_id=source.id,
                     model_id=target_model, inventory_member=inventory_member,
                 )
-                quota_cut = attempt_quota_cut(
-                    decision, outcome, requested_model=model_id, source_id=source.id, source_label=source.display_name,
+                quota_cut = quota_cut_or_none(
+                    lambda: attempt_quota_cut(
+                        decision, outcome, requested_model=model_id, source_id=source.id,
+                        source_label=source.display_name,
+                    ),
+                    context=f"backend={backend} source={source.id}",
                 )
                 if recovery_request is not None:
                     recovery_request.last_upstream_failure = last_upstream_failure
