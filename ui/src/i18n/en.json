@@ -3640,7 +3640,7 @@
           "tavily": "Basic web search with query-relevant snippets, designed for AI agents.",
           "exa": "Semantic web search with query-relevant highlights included in the search price.",
           "keenable": "Web search with query-relevant snippets, built for AI agents.",
-          "youcom": "Web search with ranked results and query-relevant snippets.",
+          "youcom": "Web search with query-relevant snippets.",
           "exa-mcp": "Keyless Exa search. Free and IP rate-limited; no key or setup is required.",
           "keenable-public": "Keyless Keenable search. Free and IP rate-limited; no key or setup is required.",
           "youcom-mcp": "Keyless You.com search. Free and rate-limited; no key or setup is required."
