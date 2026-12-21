@@ -134,31 +134,35 @@ def test_windows_uia_gate_debug_workflow_reads_only_and_repeats_the_release_gate
             assert step["uses"] == release_pins[step["uses"].split("@")[0]], step["uses"]
         assert "${{" not in step.get("run", ""), "contexts reach shell steps only through env"
 
-    def raw_runs(text: str, job_id: str) -> dict[str, str]:
-        """Raw source of each named step's `run:` block in one job, failing on duplicate names."""
-        lines = text.splitlines()
-        start = lines.index(f"  {job_id}:") + 1
-        end = next((i for i in range(start, len(lines)) if re.match(r"  \S", lines[i])), len(lines))
-        step_starts = [i for i in range(start, end) if lines[i].startswith("      - ")] + [end]
-        found: dict[str, str] = {}
+    def raw_runs(data: bytes, job_id: str) -> dict[str, bytes]:
+        """Exact bytes (line endings kept) of each named step's `run:` block in one job.
+
+        Fails on a duplicate step name. Only empty separator lines after a block are dropped.
+        """
+        lines = data.splitlines(keepends=True)
+        text = [line.rstrip(b"\r\n").decode("utf-8") for line in lines]
+        start = text.index(f"  {job_id}:") + 1
+        end = next((i for i in range(start, len(text)) if re.match(r"  \S", text[i])), len(text))
+        step_starts = [i for i in range(start, end) if text[i].startswith("      - ")] + [end]
+        found: dict[str, bytes] = {}
         seen: set[str] = set()
         for begin, stop in zip(step_starts, step_starts[1:]):
-            block = lines[begin:stop]
-            names = [m.group(1) for line in block if (m := re.fullmatch(r"      [- ] name: (.+)", line))]
+            names = [m.group(1) for i in range(begin, stop) if (m := re.fullmatch(r"      [- ] name: (.+)", text[i]))]
             if not names:
                 continue
             assert names[0] not in seen, f"duplicate step name {names[0]!r} in {job_id}"
             seen.add(names[0])
-            runs = [i for i, line in enumerate(block) if re.match(r"        run:", line)]
-            if not runs:
+            first = next((i for i in range(begin, stop) if re.match(r"        run:", text[i])), None)
+            if first is None:
                 continue
-            body = block[runs[0]:]
-            body = body[: next((i for i in range(1, len(body)) if re.match(r"        \S", body[i])), len(body))]
-            found[names[0]] = "\n".join(body).rstrip()
+            last = next((i for i in range(first + 1, stop) if re.match(r"        \S", text[i])), stop)
+            while last > first + 1 and lines[last - 1] in (b"\n", b"\r\n"):
+                last -= 1
+            found[names[0]] = b"".join(lines[first:last])
         return found
 
-    release_runs = raw_runs(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"), "windows-uia")
-    debug_runs = raw_runs(raw, "windows-uia-debug")
+    release_runs = raw_runs(RELEASE_WORKFLOW_PATH.read_bytes(), "windows-uia")
+    debug_runs = raw_runs(DEBUG_WORKFLOW_PATH.read_bytes(), "windows-uia-debug")
     for name in (
         "Start Windows UIA clock",
         "Build packaged Web UI assets for wheel",
