@@ -101,7 +101,7 @@ dependencies = [
     "pywebpush>=2.0.3",
     # The Intel Mac Runtime is binary-only. Keep its universal2 wheel; the newer
     # cryptography release provides macOS wheels for ARM64 only.
-    "cryptography==48.0.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "cryptography==51.0.1; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "cryptography>=51.0.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
     # keccak256 + ripemd160 for vault signing-key address derivation
     # (storage/vault_addresses.py); cryptography ships neither.
