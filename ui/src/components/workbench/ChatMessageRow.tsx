@@ -206,6 +206,8 @@ export type MessageRowProps = {
   messageFontSize?: number;
   onQuickReply?: (messageId: string, choice: string) => boolean | void | Promise<boolean | void>;
   onFailureRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
+  /** Reads a notice again once its quota continuation was canceled; resolves when the row shows it. */
+  onQuotaContinuationSettled?: (messageId: string) => Promise<void>;
   onResetConversation?: () => void;
   retryDisabled?: boolean;
   vaultRequests?: VaultRequest[];
@@ -324,6 +326,7 @@ const MessageRowInner = memo(function MessageRowInner({
   messageFontSize,
   onQuickReply,
   onFailureRetry,
+  onQuotaContinuationSettled,
   onResetConversation,
   retryDisabled,
   vaultRequests,
@@ -621,7 +624,13 @@ const MessageRowInner = memo(function MessageRowInner({
             />
             {/* A Session that continues by itself once the quota is back needs no Retry:
                 while that continuation is pending the notice offers to cancel it instead. */}
-            <QuotaContinuationCancel message={message} readOnly={readOnly} />
+            {continuationPending && onQuotaContinuationSettled && !readOnly && (
+              <QuotaContinuationCancel
+                message={message}
+                disabled={retryDisabled}
+                onSettled={onQuotaContinuationSettled}
+              />
+            )}
             {onFailureRetry && !continuationPending && !offersContinueOnVibey(message) && (
               <FailureRetry
                 message={message}

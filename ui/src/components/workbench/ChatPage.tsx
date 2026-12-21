@@ -2,6 +2,7 @@ import { useLiveActivityObservation } from '../../lib/useLiveActivityObservation
 import { useWindowManager } from '../../context/WindowManagerContext';
 import { useDesktopWindowChrome } from '../../context/DesktopWindowChromeContext';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, UploadCloud } from 'lucide-react';
@@ -3548,6 +3549,19 @@ export const ChatPage: React.FC = () => {
     }
   }, [sessionId, writable, api, appendMessage, reloadLatestMessages, refreshQueue, refreshSessionRow, t]);
 
+  // A canceled quota continuation: read its notice again through the window read, so the
+  // row shows the server's restored notice even if that row's message.updated was missed.
+  // Resolves once the row shows it (committed), so the notice can move focus to its Retry.
+  const handleQuotaContinuationSettled = useCallback(async (messageId: string): Promise<void> => {
+    const sid = sessionId;
+    if (!sid) return;
+    const res = await api.listSessionMessages(sid, { aroundId: messageId, cache: false });
+    if (sid !== sessionIdRef.current) return;
+    const fresh = res.messages.find((row) => row.id === messageId);
+    if (!fresh) return;
+    flushSync(() => setMessages((current) => current.map((row) => (row.id === fresh.id ? fresh : row))));
+  }, [sessionId, api]);
+
   const stopMessage = useCallback(async () => {
     if (!sessionId || !working) return;
     try {
@@ -4876,6 +4890,7 @@ export const ChatPage: React.FC = () => {
           messageFontSize={messageFontSize}
           onQuickReply={handleQuickReply}
           onFailureRetry={handleFailureRetry}
+          onQuotaContinuationSettled={handleQuotaContinuationSettled}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}

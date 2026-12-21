@@ -4,59 +4,85 @@ import { useTranslation } from 'react-i18next';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { useToast } from '../../context/ToastContext';
+import { parseServerLocalizedRejection } from '../../context/apiErrorParse';
 import { apiFetch } from '../../lib/apiFetch';
 import { pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { Button } from '../ui/button';
+import { FAILURE_RETRY_ATTRIBUTE } from './FailureRetry';
 
 /**
  * 「不用继续」 on a quota failure notice whose Session will continue by itself once
- * the quota is back (docs/plans/quota-auto-continue.md, Q4). Pressing it cancels
- * that continuation. The notice's own text is the server's: after a cancel the
- * server restores the ordinary notice and sends the row again (`message.updated`),
- * so this only hides the button. A continuation that is already gone (409), or a feature
- * turned off (404), hides it too, quietly; any other failure keeps it, with a toast (ui/design: chat/quota-continuation/*).
+ * the quota is back (docs/plans/quota-auto-continue.md, Q4; ui/design:
+ * chat/quota-continuation/*). The row mounts it only while that continuation is
+ * pending. Pressing it cancels the continuation. The notice's text is the server's:
+ * once the server has answered (canceled; 409 already gone; 404 feature off), the
+ * row reads the notice again (`onSettled`, which resolves once the row shows it), and
+ * focus moves to the notice's Retry (or its first other action). The button stays hidden only for that read.
+ * Any other failure keeps the button, with a toast.
  */
 export function QuotaContinuationCancel({
   message,
-  readOnly,
+  disabled,
+  onSettled,
 }: {
   message: WorkbenchMessage;
-  readOnly?: boolean;
+  disabled?: boolean;
+  onSettled: (messageId: string) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const { showToast } = useToast();
   const pending = useRef(false);
+  const button = useRef<HTMLButtonElement>(null);
   const [sending, setSending] = useState(false);
-  // The continuation this row already settled, until the server's row says so too.
-  const [settledId, setSettledId] = useState<string | null>(null);
+  // The continuation the server settled, hidden while the row reads the notice again.
+  const [settlingId, setSettlingId] = useState<string | null>(null);
   const continuationId = pendingQuotaContinuationId(message);
   const sessionId = message.session_id;
-  if (readOnly || !sessionId || !continuationId || continuationId === settledId) return null;
+  if (!sessionId || !continuationId || continuationId === settlingId) return null;
+  const failed = (text?: string) => showToast(text ?? t('chat.quotaContinuation.cancelFailed'), 'warning');
   return (
     <Button
+      ref={button}
       type="button"
       size="2xs"
       variant="secondary"
-      disabled={sending}
+      disabled={disabled || sending}
       aria-busy={sending}
       onClick={async () => {
-        if (pending.current) return;
+        if (pending.current || disabled) return;
         pending.current = true;
         setSending(true);
+        const actions = button.current?.parentElement ?? null;
+        let settled = false;
         try {
           const response = await apiFetch(
             `/api/sessions/${encodeURIComponent(sessionId)}/quota-continuations/${encodeURIComponent(continuationId)}/cancel`,
             { method: 'POST' },
           );
-          // 409: already consumed or canceled; 404: the feature is off. Neither leaves anything to cancel.
-          if (response.ok || response.status === 409 || response.status === 404) setSettledId(continuationId);
-          else showToast(t('errorBoundary.title'), 'warning');
+          // 409: already consumed or canceled; 404: the feature is off. Nothing is left to cancel.
+          settled = response.ok || response.status === 409 || response.status === 404;
+          if (!settled) {
+            const body: unknown = await response.json().catch(() => null);
+            failed(parseServerLocalizedRejection(body)?.message);
+          }
         } catch {
-          showToast(t('errorBoundary.title'), 'warning');
+          failed();
         } finally {
           pending.current = false;
           setSending(false);
         }
+        if (!settled) return;
+        setSettlingId(continuationId);
+        try {
+          await onSettled(message.id);
+        } catch {
+          // A missed read leaves the row as it was; its message.updated still brings the notice.
+        }
+        setSettlingId(null);
+        // Retry is what the restored notice offers; without one, its first other action.
+        const next = actions?.querySelector<HTMLElement>(`[${FAILURE_RETRY_ATTRIBUTE}]`)
+          ?? actions?.querySelector<HTMLElement>('button:not(:disabled), a[href]');
+        next?.focus();
       }}
     >
       <X />
