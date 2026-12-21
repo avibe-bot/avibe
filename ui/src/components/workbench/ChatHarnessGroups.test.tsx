@@ -44,6 +44,8 @@ const message = (id: string, over: Partial<WorkbenchMessage>): WorkbenchMessage 
   }) as WorkbenchMessage;
 const watch = (id: string) =>
   message(id, { author: 'harness', source: 'harness', type: 'harness', author_name: 'watch', text: `Watch ${id} finished` });
+const retry = (id: string) =>
+  message(id, { author: 'harness', source: 'harness', type: 'harness', author_name: 'retry', text: 'Retried' });
 const userMessage = (id: string) => message(id, { author: 'user', source: 'user', type: 'user', text: `User ${id}` });
 const reply = (id: string) => message(id, { author: 'agent', source: 'agent', type: 'result', text: `Reply ${id}` });
 
@@ -179,6 +181,26 @@ describe('transcript Harness groups', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /chat\.harnessGroup\.collapseCount:3/ }));
     for (const { id } of members) expect(rendered(id)).toBeNull();
+  });
+
+  // A Retry the person pressed is not "From agent": its text stands alone, alone or folded.
+  it('shows a Retry row as its plain text, with no source label', () => {
+    const plain = (id: string) => {
+      const row = rendered(id)!;
+      expect(row.textContent).toMatch(/^Retried/);
+      expect(row.textContent).not.toContain('chat.source');
+      expect(row.querySelector('button')).toBeNull();
+    };
+    renderTranscript({ messages: [userMessage('u1'), retry('h1')] });
+    plain('h1');
+
+    cleanup();
+    renderTranscript({ messages: [userMessage('u1'), watch('h1'), watch('h2'), retry('h3')] });
+    const toggle = groupToggle(3);
+    expect(toggle.textContent).toContain('Retried');
+    expect(toggle.textContent).not.toContain('chat.source');
+    fireEvent.click(toggle);
+    plain('h3');
   });
 
   it('grows in place as Harness messages arrive and as older ones load', () => {

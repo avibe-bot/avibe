@@ -778,6 +778,7 @@ class SqliteInvalidationProbe:
         self._connection = None
         self._finalizer: weakref.finalize | None = None
 
+        self._definition_ids: set[str] = set()
         probe_path = _sqlite_probe_file_path(engine)
         if probe_path is not None:
             raw_conn: sqlite3.Connection | None = None
@@ -846,23 +847,31 @@ class SqliteInvalidationProbe:
         finally:
             self._lock.release()
 
-    def skip_commit(self, before: int, after: int | None) -> None:
+    def skip_commit(self, before: int, after: int | None, *, definition_id: str | None = None) -> None:
         if after is not None and self._lock.acquire(blocking=False):
             try:
                 if self._last_data_version == before:
+                    if definition_id is not None:
+                        # Bound the pending key set. On overflow leave the
+                        # version dirty for the ordinary full comparison.
+                        if len(self._definition_ids) >= 32:
+                            return
+                        self._definition_ids.add(definition_id)
                     self._last_data_version = after
             finally:
                 self._lock.release()
 
     def has_external_write(self) -> bool:
-        # Runtime work lanes may ask the same store to refresh from separate
-        # executor workers. The probe deliberately owns one persistent
-        # connection, so its read-and-compare operation must remain single-file.
+        return self.changed_keys() != set()
+
+    def changed_keys(self) -> set[str] | None:
+        """Consume the exact local key set, or None if any commit was ambiguous."""
         with self._lock:
             version = self._read_data_version()
+            keys, self._definition_ids = self._definition_ids, set()
             changed = version != self._last_data_version
             self._last_data_version = version
-            return changed
+            return None if changed else keys
 
     def close(self) -> None:
         with self._lock:

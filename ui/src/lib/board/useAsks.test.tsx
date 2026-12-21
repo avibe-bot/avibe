@@ -643,6 +643,13 @@ describe('useAsks', () => {
     await act(flushMicrotasks);
     expect(mockApiFetch).toHaveBeenCalledTimes(1);
 
+    // The stream's first `connected` edge is satisfied by the mount read; later edges are reconnects.
+    await act(async () => {
+      eventHandlers?.onConnected?.();
+      await flushMicrotasks();
+    });
+    expect(mockApiFetch).toHaveBeenCalledTimes(1);
+
     // 50 events in 3 s right after initial read -> 0 extra reads during burst, 1 trailing at 5 s.
     for (let i = 0; i < 50; i += 1) {
       await act(async () => {

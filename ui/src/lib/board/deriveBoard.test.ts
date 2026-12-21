@@ -1,7 +1,16 @@
 import { describe, expect, it } from 'vitest';
 
 import { BOARD_PHASES, OTHER_SESSIONS_LANE_KEY, type BoardBot, type BoardPhase, type BoardSession } from './boardFeed';
-import { DEFAULT_BOARD_FOLD, DEFAULT_QUIET_FOLD, deriveBoard, firstNonEmptyPhase, foldBoardColumn } from './deriveBoard';
+import {
+  DEFAULT_BOARD_FOLD,
+  DEFAULT_QUIET_FOLD,
+  deriveBoard,
+  firstNonEmptyPhase,
+  foldBoardColumn,
+  orderColumnCards,
+  sessionDisplayTitle,
+  type BoardCard,
+} from './deriveBoard';
 import { deriveGlance } from './deriveGlance';
 import type { EnvelopeRow } from './types';
 
@@ -540,7 +549,7 @@ describe('deriveBoard', () => {
     expect(board.lanes[0]).toMatchObject({ key: 'pub', askCount: 0, asksTruncated: true });
   });
 
-  it('uses top-level total as given (including when synthesized cards are present) and passes one-level fields to BoardCard while deriveGlance tolerates them unchanged', () => {
+  it('counts cards for the title (never feed.total) and passes one-level fields to BoardCard while deriveGlance tolerates them unchanged', () => {
     const bots = [bot('pm', '产品经理', '带队中')];
     const sessions: BoardSession[] = [
       session('lead_1', 'pm', 'go', {
@@ -559,8 +568,9 @@ describe('deriveBoard', () => {
       }),
     ];
 
-    const boardWithTotal = deriveBoard({ bots, sessions, asks: [], total: 331 });
-    expect(boardWithTotal.totalSessions).toBe(331);
+    const boardWithTotal = deriveBoard({ bots, sessions, asks: [] });
+    expect(boardWithTotal.totalSessions).toBe(2);
+    expect(boardWithTotal.totalCut).toBe(false);
     expect(boardWithTotal.counts).toEqual({ stuck: 0, go: 1, wait: 1, done: 0 });
     expect(boardWithTotal.lanes[0]!.columns.go.sessions[0]).toMatchObject({
       id: 'lead_1',
@@ -579,14 +589,6 @@ describe('deriveBoard', () => {
       hold: true,
     });
 
-    // When synthesized cards exist, server `total` can be smaller than rendered card count: use `total` as given.
-    const boardSynthesizedTotal = deriveBoard({ bots, sessions, asks: [], total: 1 });
-    expect(boardSynthesizedTotal.totalSessions).toBe(1);
-
-    // When top-level `total` is omitted, fall back to rendered card count.
-    const boardWithoutTotal = deriveBoard({ bots, sessions, asks: [] });
-    expect(boardWithoutTotal.totalSessions).toBe(2);
-
     // deriveGlance tolerates the new fields unchanged: a card is a card, column from `state`.
     const glance = deriveGlance({ bots, sessions, asks: [] });
     expect(glance.visible).toBe(true);
@@ -594,5 +596,147 @@ describe('deriveBoard', () => {
       ['go', ['lead_1']],
       ['wait', ['risen_1']],
     ]);
+  });
+
+  it('shows a Session with no title under its dispatcher, else the untitled word, never its id (E7 nullable title)', () => {
+    const titleWords = { from: { before: '', after: ' 派出' }, untitled: '未命名会话' };
+    expect(sessionDisplayTitle('修复登录', '发布负责人', titleWords)).toEqual({ title: '修复登录', from: null });
+    expect(sessionDisplayTitle(null, '发布负责人', titleWords)).toEqual({
+      title: '发布负责人 派出',
+      from: { before: '', who: '发布负责人', after: ' 派出' },
+    });
+    expect(sessionDisplayTitle('  ', null, titleWords)).toEqual({ title: '未命名会话', from: null });
+    // English puts its word before the name; the parts follow the template, whatever the order.
+    expect(
+      sessionDisplayTitle(null, 'Release lead', { from: { before: 'from ', after: '' }, untitled: 'Untitled session' }),
+    ).toEqual({ title: 'from Release lead', from: { before: 'from ', who: 'Release lead', after: '' } });
+
+    const vm = deriveBoard({
+      bots: [bot('pm', '产品经理')],
+      sessions: [
+        session('ses_named', 'pm', 'go', { title: '修复登录', title_source: 'deliberate' }),
+        session('ses_child', 'pm', 'go', { title: null, dispatched_by_title: '发布负责人', risen: true }),
+        session('ses_orphan', 'pm', 'go', { title: null }),
+      ],
+      asks: [],
+      titleWords,
+    });
+    const byId = new Map(vm.lanes[0]!.columns.go.sessions.map((card) => [card.id, card]));
+    expect(byId.get('ses_named')).toMatchObject({ title: '修复登录', titleFrom: null });
+    expect(byId.get('ses_child')).toMatchObject({
+      title: '发布负责人 派出',
+      titleFrom: { before: '', who: '发布负责人', after: ' 派出' },
+    });
+    expect(byId.get('ses_orphan')).toMatchObject({ title: '未命名会话', titleFrom: null });
+    for (const card of byId.values()) expect(card.title).not.toContain('ses_');
+
+    const glance = deriveGlance({
+      bots: [bot('pm', '产品经理')],
+      sessions: [session('ses_orphan', 'pm', 'go', { title: null })],
+      asks: [],
+      titleWords,
+    });
+    expect(glance.lanes[0]!.columns[0]!.dots[0]!.title).toBe('未命名会话');
+  });
+  it('makes the title count the sum of the column heads and puts the plus where the feed left cards out (walk 3, problem 3)', () => {
+    const bots = [bot('pm', '产品经理'), bot('cso', '首席安全官')];
+    const sessions = [
+      session('a', 'pm', 'go'),
+      session('b', 'pm', 'wait'),
+      session('c', 'cso', 'done'),
+      session('d', null, 'done'),
+    ];
+    const plain = deriveBoard({ bots, sessions, asks: [] });
+    expect(plain.totalSessions).toBe(
+      plain.counts.stuck + plain.counts.go + plain.counts.wait + plain.counts.done,
+    );
+    expect(plain.totalSessions).toBe(4);
+    expect(plain.totalCut).toBe(false);
+    expect(plain.countsCut).toEqual({ stuck: false, go: false, wait: false, done: false });
+
+    // Per-state cuts known: the plus goes on those heads and on the title.
+    const cutByState = deriveBoard({
+      bots,
+      sessions,
+      asks: [],
+      omitted: 7,
+      omittedByState: { stuck: 0, go: 0, wait: 2, done: 5, b: 0 },
+    });
+    expect(cutByState.totalSessions).toBe(4);
+    expect(cutByState.totalCut).toBe(true);
+    expect(cutByState.countsCut).toEqual({ stuck: false, go: false, wait: true, done: true });
+
+    // E7 blocked waits (`b`) are their own cut class: they put the plus on 等待中.
+    const cutBlocked = deriveBoard({
+      bots,
+      sessions,
+      asks: [],
+      omitted: 2,
+      omittedByState: { stuck: 0, go: 0, wait: 0, done: 0, b: 2 },
+    });
+    expect(cutBlocked.countsCut).toEqual({ stuck: false, go: false, wait: true, done: false });
+
+    // Only the total cut known: the plus goes on the title alone.
+    const cutTotalOnly = deriveBoard({ bots, sessions, asks: [], omitted: 3 });
+    expect(cutTotalOnly.totalCut).toBe(true);
+    expect(cutTotalOnly.countsCut).toEqual({ stuck: false, go: false, wait: false, done: false });
+  });
+
+  it('orders a column stopped, ask, the Bot\'s own Session, cards with dots, then the rest, latest change first, so the fold hides leaves first (walk 3, problem 7)', () => {
+    const at = (minute: number) => `2026-12-21T08:${String(minute).padStart(2, '0')}:00Z`;
+    const sessions: BoardSession[] = [
+      session('leaf_new', 'obs', 'go', { state_at: at(50) }),
+      session('leaf_mid', 'obs', 'go', { state_at: at(40) }),
+      session('tree_old', 'obs', 'go', { state_at: at(5), under: ['g', 'd'], under_total: 2 }),
+      session('ses_obs', 'obs', 'go', { state_at: at(1) }),
+      session('tree_new', 'obs', 'go', { state_at: at(30), under: ['d'], under_total: 1 }),
+      session('ask_old', 'obs', 'go', { state_at: at(2), asks_open: 1 }),
+      session('leaf_old', 'obs', 'go', { state_at: at(3) }),
+      session('stopped_old', 'obs', 'go', { state_at: at(0), blocked: true }),
+      session('leaf_latest', 'obs', 'go', { state_at: at(59) }),
+    ];
+    const vm = deriveBoard({ bots: [bot('obs', '观察')], sessions, asks: [] });
+    const column = vm.lanes[0]!.columns.go;
+    expect(column.sessions.map((card) => card.id)).toEqual([
+      'stopped_old',
+      'ask_old',
+      'ses_obs',
+      'tree_new',
+      'tree_old',
+      'leaf_latest',
+      'leaf_new',
+      'leaf_mid',
+      'leaf_old',
+    ]);
+    // The fold of five keeps the cards others hang under and hides leaves.
+    expect(column.shown.map((card) => card.id)).toEqual([
+      'stopped_old',
+      'ask_old',
+      'ses_obs',
+      'tree_new',
+      'tree_old',
+    ]);
+    expect(column.overflowCount).toBe(4);
+
+    // Invariants over every permutation of a mixed column: a stopped card is first and no leaf
+    // ever precedes a card with dots.
+    const cards: BoardCard[] = column.sessions;
+    for (let shift = 0; shift < cards.length; shift += 1) {
+      const rotated = [...cards.slice(shift), ...cards.slice(0, shift)];
+      const ordered = orderColumnCards(rotated, 'ses_obs');
+      expect(ordered[0]!.id).toBe('stopped_old');
+      const firstLeaf = ordered.findIndex((card) => !card.hold && !card.hasAsk && card.id !== 'ses_obs' && (card.underTotal ?? 0) === 0);
+      const lastTree = ordered.map((card) => (card.underTotal ?? 0) > 0).lastIndexOf(true);
+      expect(firstLeaf).toBeGreaterThan(lastTree);
+    }
+
+    // The Bot's own Session follows the Bots list when it names one.
+    const named = deriveBoard({
+      bots: [bot('obs', '观察')],
+      sessions: [session('leaf', 'obs', 'go', { state_at: at(59) }), session('ses_custom', 'obs', 'go', { state_at: at(0) })],
+      asks: [],
+      botSessionIdFor: () => 'ses_custom',
+    });
+    expect(named.lanes[0]!.columns.go.sessions.map((card) => card.id)).toEqual(['ses_custom', 'leaf']);
   });
 });

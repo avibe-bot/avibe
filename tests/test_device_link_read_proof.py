@@ -2,16 +2,18 @@
 import base64
 import hashlib
 import secrets
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Semaphore
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from config.v2_config import V2Config, config_file_lock
 from core import device_channel_release
-from core.handlers import devices
+from core.handlers import device_schedule, devices
 from core.mobile_health_contract import MobileError
 from storage import device_channel_registry as registry, device_link_read_proof as links, mobile_read_proof as proof
 from storage.db import get_cached_sqlite_engine
@@ -85,6 +87,77 @@ def validated(cfg):
     with config_file_lock(), get_cached_sqlite_engine(read_only=True).connect() as reg:
         reg.exec_driver_sql('BEGIN')
         return proof.validate_schedule_proof_locked(cfg, reg)
+
+
+def _busy_registry(*, writer, timeout):
+    if writer or timeout != 0:
+        pytest.fail('expected a nonblocking read')
+    raise sqlite3.OperationalError('database is locked')
+
+
+@pytest.mark.parametrize('channel', ['paired'], indirect=True)
+@pytest.mark.parametrize('busy', ['config', 'registry'])
+def test_claim_with_fresh_proof_survives_busy_precheck(channel, monkeypatch, busy):
+    cfg, _, calls = channel
+    token, _ = enroll(channel)
+    assert proof.prepare_schedule_proof() and validated(cfg)
+    calls.clear()
+    witness = Mock(wraps=links.has_witness)
+    monkeypatch.setattr(links, 'has_witness', witness)
+    if busy == 'config':
+        # Overlap the manifest writer's normal config lock with just the claim hint.
+        prepare = proof.prepare_schedule_proof
+
+        def contended():
+            with ThreadPoolExecutor(max_workers=1) as pool, devices._scope_write(devices._scope(cfg)) as db:
+                registry.known_device(db, token, int(time.time()))
+                return pool.submit(prepare).result(timeout=5)
+        monkeypatch.setattr(proof, 'prepare_schedule_proof', contended)
+    else:
+        monkeypatch.setattr(proof, '_registry', _busy_registry)
+    assert device_schedule.claim_once(token, {'wait_seconds': 0, 'allow_create': True, 'exclude': []}) == {'requests': []}
+    witness.assert_not_called()  # Even if contention clears, a failed ready probe must not start a refresh.
+    assert not calls
+
+
+def test_busy_witness_probe_without_link_never_refreshes(channel, monkeypatch):
+    _, _, calls = channel
+    monkeypatch.setattr(proof, '_registry', _busy_registry)
+    monkeypatch.setattr(proof, 'refresh_service_proof', lambda: pytest.fail('busy check requested refresh'))
+    assert proof.prepare_schedule_proof() is True
+    assert not calls
+
+
+@pytest.mark.parametrize('stage', ['precheck_no_witness', 'precheck_refresh_failed', 'locked_proof_unavailable'])
+def test_claim_proof_refusal_stage(channel, monkeypatch, caplog, stage):
+    from vibe import health_refusal_log, ui_device_channel_routes as routes
+    cfg, _, calls = channel
+    token, _ = enroll(channel)
+    if stage == 'locked_proof_unavailable':
+        assert proof.prepare_schedule_proof() and validated(cfg)
+        # Not + 180: (verified + 180) - verified can round below 180 when the sum crosses a power of two.
+        stale = proof._slot()['verified'] + 181
+        monkeypatch.setattr(proof, 'suspend_elapsed', lambda: stale)
+        monkeypatch.setattr(proof, '_registry', _busy_registry)
+    elif stage == 'precheck_no_witness':
+        # A known bearer, but not a witness for this pairing.
+        with get_cached_sqlite_engine().begin() as db:
+            db.execute(registry.links.update().values(pairing_epoch='0' * 64))
+    else:
+        def outage(_):
+            calls.append(True)
+            return SimpleNamespace(source='cache')
+        monkeypatch.setattr(permissions, '_get_current_permissions', outage)
+    calls.clear()
+    validate = Mock(wraps=proof.validate_schedule_proof_locked)
+    monkeypatch.setattr(proof, 'validate_schedule_proof_locked', validate)
+    with pytest.raises(MobileError) as denied:
+        device_schedule.claim_once(token, {'wait_seconds': 0, 'allow_create': True, 'exclude': []})
+    assert (denied.value.status, denied.value.code) == (503, 'instance_eligibility_unavailable')
+    assert validate.called == (stage == 'locked_proof_unavailable')
+    assert len(calls) == int(stage == 'precheck_refresh_failed')
+    health_refusal_log.log_device_503(routes.CLAIM_PATH, denied.value, time.monotonic(), None)
+    assert f' stage={stage} ' in caplog.messages[-1]
 
 
 def test_decision_shares_provider_wall_sample(channel):
@@ -246,6 +319,27 @@ def test_failed_refresh_preserves_only_original_deadline(channel, monkeypatch):
     assert not proof.refresh_service_proof(periodic=True) and validated(cfg).age_seconds == 179
     ticks[0] += 1
     assert validated(cfg) is None and len(calls) == 1
+
+
+async def test_busy_witness_probe_preserves_owner_sweep(monkeypatch):
+    from core.scheduled_tasks import ScheduledTaskService, _LINK_OWNER_JOB
+
+    ensure_sqlite_state()
+    service = ScheduledTaskService(controller=SimpleNamespace())
+
+    async def reconcile(answer):
+        probe = Mock(return_value=answer)
+        monkeypatch.setattr(links, 'has_witness', probe)
+        service._mobile_dirty = True
+        await service._reconcile_mobile_jobs()
+        probe.assert_called_once_with()
+        return service.scheduler.get_job(_LINK_OWNER_JOB)
+
+    assert await reconcile(None) is None
+    job = await reconcile(True)
+    assert job is not None
+    assert await reconcile(None) is job  # Replacing the job would restart its interval.
+    assert await reconcile(False) is None
 
 
 @pytest.mark.parametrize('channel', ['started'], indirect=True)

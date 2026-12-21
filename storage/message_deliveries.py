@@ -31,7 +31,7 @@ from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.selectable import CompoundSelect, TextualSelect
 
 from core.read_attribution import track_read_op
-from core.agent_input import HARNESS_SOURCE_FIELDS, is_voice_input
+from core.agent_input import HARNESS_SOURCE_FIELDS, RETRY_HARNESS_SOURCE, is_voice_input
 from core.input_source import source_label
 from core.delivery_target import normalize_message_kind
 from storage.delivery_states import (
@@ -83,13 +83,13 @@ def web_bot_conversation_identity(row: Mapping[str, Any]) -> dict[str, Any] | No
         return None
     if payload.get("author") == "user" and payload.get("source") == "user":
         return identity
-    # Only the failure-retry service can turn the authenticated Web envelope
-    # into a non-transcript Vibey resume and append this durable action binding.
+    # A signed Web Retry can be a Harness-authored input or an older hidden
+    # resume. Both require the server-written action binding.
     if (
         payload.get("author") == "harness" and payload.get("source") == "harness"
         and isinstance((binding := failure_retry_binding(dict(row))), dict)
         and binding.get("delivery_ids") == [row.get("id")]
-        and (payload.get("metadata") or {}).get(VIBEY_RESUME_METADATA_KEY) is True
+        and is_vibey_retry_payload(payload)
     ):
         return identity
     return None
@@ -109,6 +109,24 @@ def is_vibey_resume_payload(payload: Mapping[str, Any]) -> bool:
         and isinstance(metadata, Mapping)
         and metadata.get(VIBEY_RESUME_METADATA_KEY) is True
     )
+
+
+def is_vibey_retry_payload(payload: Mapping[str, Any]) -> bool:
+    """Both the new retry input and a legacy transcript control are Vibey-only."""
+    metadata = payload.get("metadata") or {}
+    return is_vibey_resume_payload(payload) or bool(
+        payload.get("type") == payload.get("author") == payload.get("source") == "harness"
+        and payload.get("author_name") == RETRY_HARNESS_SOURCE and isinstance(metadata, Mapping)
+        and metadata.get("retry_notice_id") and metadata.get(VIBEY_SOURCE_TURN_METADATA_KEY)
+    )
+
+
+def vibey_retry_source(payload: Mapping[str, Any]) -> str:
+    if is_vibey_retry_payload(payload):
+        source = payload["metadata"].get(VIBEY_SOURCE_TURN_METADATA_KEY)
+        if isinstance(source, str):
+            return source
+    return ""
 
 
 def legacy_admitted_user_id(metadata: object) -> str | None:
@@ -461,7 +479,9 @@ def failure_retry_binding(
         if unclaimed_only and event.get("kind") == "start" and event.get("outcome") in {"claimed", "opened"}:
             return None
         if event.get("kind") == FAILURE_RETRY_HISTORY_KIND:
-            return event
+            # A carry wake is not a reserved input. The existing FIFO and outage
+            # owners must never bypass a hold or retire it as a stale retry.
+            return None if unclaimed_only and event.get("carry_wake") else event
     return None
 
 
@@ -2497,6 +2517,7 @@ def _carry_envelope(delivery: dict[str, Any]) -> dict[str, Any]:
         snapshot.get("source") != "harness"
         or snapshot.get("type") != "harness"
         or snapshot.get("author_name") == "show_intent"
+        or (snapshot.get("author_name") == RETRY_HARNESS_SOURCE and failure_retry_binding(delivery))
         or _owner_topic(delivery)
     ):
         return {}
@@ -2859,7 +2880,7 @@ def _is_new_work(conn: Connection, delivery: Mapping[str, Any]) -> bool:
     input no Turn carried that is not itself a carry notice. Two Sessions with
     failing models must not wake each other through their notices (#4010 review).
     """
-    if failure_retry_binding(dict(delivery)) is not None:
+    if (retry := failure_retry_binding(dict(delivery))) and not retry.get("carry_wake"):
         return True
     if turn_carry(dict(delivery)) is not None:
         return False

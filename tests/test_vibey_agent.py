@@ -1506,13 +1506,11 @@ async def test_resume_keeps_an_accepted_backend_handoff_before_input_commit(engi
     assert any("one extra detail" in body for body in blocks)
 
 
-async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, session, tmp_path, published) -> None:
+def _wire_recovery_metadata(harness, engine):
     from types import MethodType
 
     from core.handlers.message_handler import MessageHandler
-    from core.session_turns import SessionTurnManager
 
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))]])
     # The live steer path's owner of sender facts: the Turn owner and the message handler.
     owner = SessionTurnManager(
         harness.controller, build_context=lambda sid: _context("avibe", sid, turn_id="", delivery_id="")
@@ -1523,6 +1521,11 @@ async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, s
     harness.controller.message_handler = SimpleNamespace(
         prepare_input_metadata=MethodType(MessageHandler.prepare_input_metadata, handler)
     )
+
+
+async def test_resume_renders_a_recovered_steer_as_the_live_path_would(engine, session, tmp_path, published) -> None:
+    harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("ok"))]])
+    _wire_recovery_metadata(harness, engine)
     first = harness.request("watch the deploy")
     turn_id = _turn(first.context)
     harness.controller._native_start(first.context)
@@ -1805,6 +1808,23 @@ def test_an_unclassified_provider_failure_and_an_unexpected_exception_each_say_w
     # A Model Hub routing refusal with no copy of its own says it is one, not an internal error.
     assert error_key("ModelHubError") == "vibeyAgent.error.modelHubRoute"
     assert error_key(None, reason="error") == "vibeyAgent.error.generic"
+
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_unsupported_resume_keeps_its_diagnostic_out_of_the_notice_and_run(
+    engine, session, tmp_path, published, language
+) -> None:
+    from core.agent_core.ai.provider import UnsupportedResume
+
+    refusal = UnsupportedResume("invalid_request", "No input or tool result to resume", False)
+    harness = _Harness(engine, tmp_path, "telegram", [[refusal]], language=language)
+    await harness.agent.handle_message(harness.request("read the file"))
+    reason = i18n_t("vibeyAgent.error.internal", language, backend="Vibey")
+    assert harness.controller.im_client.sent == [f"❌ {reason}"]
+    assert harness.controller.terminal_errors == [reason]
+    assert harness.controller.terminals[0]["is_error"]
+    [notice] = harness.rows("notify")
+    assert reason in notice["content_text"]
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
@@ -2191,7 +2211,8 @@ async def test_silent_only_result_for_accepted_turn_inputs(
             assert all(channel != "watch-output" for channel, _, _ in harness.controller.im_client.routes)
         with engine.begin() as conn:
             retry = reserve_failure_retry(conn, notice)
-        assert message_deliveries.is_vibey_resume_payload(message_deliveries.delivery_payload(retry))
+        assert message_deliveries.delivery_payload(retry)["type"] == "harness"
+        assert i18n_t("vibeyAgent.error.emptyResponse", "en").rstrip(".") in retry["dispatch_text"]
     else:
         assert harness.controller.im_client.sent == []
         assert not harness.rows("notify") and not harness.rows("result")
@@ -2460,8 +2481,9 @@ async def test_a_continuation_reuses_a_committed_tool_result_without_rerunning_t
     assert harness.controller.im_client.sent == ["🔧 echo {}", "done"]
 
 
+@pytest.mark.parametrize("cut", [False, True])
 async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_message(
-    engine, session, tmp_path, published
+    engine, session, tmp_path, published, cut
 ) -> None:
     from core.agent_core.ai.provider import ProviderError
     from storage import messages_service
@@ -2474,6 +2496,7 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
         "avibe",
         [[first_failure], [Done(assistant("recovered"))]],
     )
+    harness.controller.config.include_time_info = True
     first = harness.request("finish the task")
     await harness.agent.handle_message(first)
     with engine.begin() as conn:
@@ -2500,44 +2523,52 @@ async def test_vibey_retry_resumes_the_existing_transcript_without_a_continue_me
             session_id=SESSION,
             backend="vibey",
             deliveries=[retry],
-            dispatch_text="",
+            dispatch_text=retry["dispatch_text"],
         )
         retry_delivery = claimed["deliveries"][0]
 
     retry_context = _context("avibe", SESSION, turn_id=turn_id, delivery_id=retry_delivery["id"])
-    retry_context.platform_specific["vibey_resume"] = True
-    retry_context.platform_specific["vibey_source_turn_id"] = _turn(first.context)
+    from core.agent_input import AgentInputMetadata, harness_source
+
+    payload = message_deliveries.delivery_payload(retry)
+    label = harness_source(payload["metadata"]["scheduled_provenance"]["platform_specific"])
+    retry_context.platform_specific["vibey_source_turn_id"] = message_deliveries.vibey_retry_source(payload)
     retry_context.message_id = retry_delivery["id"]
-    with engine.begin() as conn:
-        current_turn = message_deliveries.get_turn(conn, turn_id)
-        assert message_deliveries.bind_native_start(
-            conn,
-            turn_id,
-            expected_version=int(current_turn["version"]),
-            runtime_key="runtime",
-            runtime_turn_id=turn_id,
-            native_turn_id=f"vibey:{harness.agent._instance}:{turn_id}",
-        )
-        assert message_deliveries.materialize_start_acceptance(
-            conn,
-            turn_id=turn_id,
-            evidence={"kind": "test_acceptance"},
-        )
     retry_request = AgentRequest(
         **{
             **first.__dict__,
             "context": retry_context,
-            "message": "",
-            "user_message": "",
+            "message": retry["dispatch_text"],
+            "user_message": retry["dispatch_text"],
+            "input_metadata": AgentInputMetadata(harness_source=label),
         }
     )
 
+    if cut:
+        # Accepted but not yet consumed: T3 must use dispatch_text, not the display line.
+        from dataclasses import replace
+
+        harness.controller._native_start(retry_context)
+        with engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, turn_id)
+            assert message_deliveries.rotate_restart_generation(
+                conn, turn_id, expected_version=turn["version"], streak=1, response_seq=0,
+            )
+        harness.new_agent()
+        _wire_recovery_metadata(harness, engine)
+        retry_context.platform_specific.update(vibey_resume=True, vibey_source_turn_id=turn_id)
+        retry_request = replace(retry_request, message="", user_message="", input_metadata=None)
     await harness.agent.handle_message(retry_request)
 
     assert harness.controller.im_client.sent[-1] == "recovered"
     assert len(harness.rows("user")) == 1
-    [resume_row] = harness.rows("agent_initiated")
-    assert resume_row["context_seq"] is None
+    [facts] = harness.rows("harness")
+    assert facts["context_seq"] is not None
+    assert facts["content_text"] == "Retried"
+    outgoing = harness.provider.requests[-1].messages[-1]
+    assert isinstance(outgoing, UserMessage)
+    assert outgoing.content[-1].text == "[Harness: retry]\n" + retry["dispatch_text"]
+    assert notice["text"].rstrip(".") in outgoing.content[-1].text
     assert harness.agent._sessions_with_unconsumed_inputs() == []
     assert "continue" not in [row["content_text"] or "" for row in harness.rows("user")]
 
@@ -4063,7 +4094,7 @@ async def test_a_stop_after_the_final_reply_committed_loses_the_race(
     class _FinalThenStop(Agent):
         """The loop's event order when Stop lands after the final commit but before the run ends."""
 
-        async def run(self, input, *, turn_id):
+        async def run(self, input, *, turn_id, turn_inputs=()):
             await self.store.consume_input(self.session_id, input.message_id, input.message)
             row = await self.store.append_response(self.session_id, assistant("the answer"), final=True)
             yield MessageCommitted(turn_id, 0, row.row_id, row.context_seq, True)
@@ -4081,6 +4112,9 @@ async def test_a_stop_after_the_final_reply_committed_loses_the_race(
     request = harness.request("answer me")
     running = asyncio.create_task(harness.agent.handle_message(request))
     while not harness.rows("result"):
+        if running.done():
+            await running
+            pytest.fail("Turn ended before committing the final reply")
         await asyncio.sleep(0.01)
 
     assert await harness.agent.handle_stop(AgentRequest(**{**request.__dict__, "message": "stop"})) is True

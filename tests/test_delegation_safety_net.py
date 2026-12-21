@@ -1614,6 +1614,27 @@ def test_hot_turn_seeks_bound_literal_and_missing_indexes(harness, monkeypatch):
         assert delegation.turn_took_person_input(conn, turn)
 
 
+def test_busy_dispatch_page_does_not_reprobe_every_pair(harness):
+    from sqlalchemy import event
+
+    h = harness
+    runs = [_send(h, sender=sid) for sid in ("sesA", "sesC", "sesD")]
+    _accept(h, *runs, finish=False)
+    reads = []
+
+    def capture(_conn, _cursor, sql, *_):
+        if sql.startswith("SELECT"):
+            reads.append(sql)
+
+    event.listen(h.engine, "before_cursor_execute", capture)
+    try:
+        items, more = h.lane.scan(limit=3, occupied=frozenset(), cursor=None)
+    finally:
+        event.remove(h.engine, "before_cursor_execute", capture)
+    assert not more and len(items) == 3 and all(item.cursor_only for item in items)
+    assert len(reads) == 1
+
+
 def test_hot_queries_are_index_keyed_without_history_sort(harness):
     h = harness
     queries = [candidate_query(limit=32, cursor="old"), *pending_wake_queries("sesB"),

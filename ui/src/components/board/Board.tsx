@@ -17,6 +17,7 @@ import {
   buildBoardPhaseMap,
   foldBoardColumn,
   formatAskCount,
+  fromPhrase,
   isQuietPhase,
   useArrivalCue,
   type BoardCard,
@@ -28,7 +29,9 @@ import { formatRelativeTime } from '@/lib/relativeTime';
 
 import { BoardPhaseTravel } from './BoardPhaseTravel';
 import { DotRow } from './DotRow';
+import { FromLine } from './FromLine';
 import { HandleWords } from './Glance';
+import { useSessionTitleWords } from './glanceHelpers';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 /** What a Bot has waiting on the reader, as a count on its board lane head (matches kit name). */
@@ -111,6 +114,7 @@ export function SessionCard({
   className,
 }: SessionCardProps) {
   const { t } = useTranslation();
+  const titleWords = useSessionTitleWords();
   const inRouter = useInRouterContext();
   const href = `/chat/${encodeURIComponent(session.id)}`;
 
@@ -132,7 +136,9 @@ export function SessionCard({
       {t('live.card.finds')}
     </span>
   ) : null;
-  const showFrom = session.risen === true && Boolean(session.parent);
+  const showFrom = session.risen === true && Boolean(session.parent) && !session.titleFrom;
+  const fromLine = showFrom ? <FromLine phrase={fromPhrase(session.parent!, titleWords)} /> : null;
+  const titleText = session.titleFrom ? <FromLine phrase={session.titleFrom} /> : session.title;
   const hasUnder = Boolean(session.under && session.under.length > 0);
   const underRow = hasUnder ? (
     <div className="pl-4 pt-1 pb-0.5">
@@ -151,7 +157,7 @@ export function SessionCard({
 
   if (dense) {
     const subtitle = showFrom
-      ? t('live.card.from', { who: session.parent! })
+      ? fromLine
       : session.phase === 'wait' && session.waitsOn
         ? t('live.card.waitFor', { what: session.waitsOn })
         : session.line;
@@ -176,7 +182,7 @@ export function SessionCard({
               session.phase === 'done' ? 'text-foreground/70' : 'text-foreground',
             )}
           >
-            {session.title}
+            {titleText}
           </span>
           {finds}
         </div>
@@ -203,9 +209,13 @@ export function SessionCard({
           />
           <span
             data-live-card-title=""
-            className="line-clamp-2 min-w-0 flex-1 text-scope-lead font-semibold leading-5 text-foreground"
+            className={clsx(
+              'min-w-0 flex-1 text-scope-lead font-semibold leading-5 text-foreground',
+              // 「X 派出」 as the title is one line, X cut; a title of its own takes two.
+              !session.titleFrom && 'line-clamp-2',
+            )}
           >
-            {session.title}
+            {titleText}
           </span>
           {(finds || age) && (
             <span className="flex h-5 max-w-[40%] min-w-0 shrink items-center gap-1.5 text-scope-meta tabular-nums text-muted">
@@ -227,7 +237,7 @@ export function SessionCard({
         {showFrom && (
           <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
             <CornerDownRight className="size-3 shrink-0" />
-            <span className="truncate">{t('live.card.from', { who: session.parent! })}</span>
+            {fromLine}
           </span>
         )}
         {underRow}
@@ -277,6 +287,8 @@ export function SessionCard({
 interface ColumnHeadProps {
   phase: BoardPhase;
   n: number;
+  /** The feed left cards out of this column: the count carries a plus. */
+  cut?: boolean;
   counts: boolean;
 }
 
@@ -284,7 +296,7 @@ interface ColumnHeadProps {
  * One column's head in the desktop floating capsule: count, static state mark, and column name.
  * Without `counts` (e.g. a short Matter board), shows the mark and name alone.
  */
-function ColumnHead({ phase, n, counts }: ColumnHeadProps) {
+function ColumnHead({ phase, n, cut = false, counts }: ColumnHeadProps) {
   const { t } = useTranslation();
   if (!counts) {
     return (
@@ -314,7 +326,7 @@ function ColumnHead({ phase, n, counts }: ColumnHeadProps) {
           countTone(n, phase),
         )}
       >
-        {n}
+        {formatAskCount(n, cut)}
       </span>
       <span className="flex items-center gap-1.75 text-scope-row font-medium text-muted">
         <span data-live-m={`mk:${phase}`} className="inline-flex shrink-0">
@@ -457,6 +469,8 @@ export function LaneHead({
 export interface BoardProps {
   lanes: readonly BoardLane[];
   counts: Record<BoardPhase, number>;
+  /** Columns the feed left cards out of: their count carries the plus (「13+」). */
+  countsCut?: Partial<Record<BoardPhase, boolean>>;
   selected?: string;
   /** When true, cards render as buttons opening the Session panel instead of chat links. */
   opensPanel?: boolean;
@@ -483,6 +497,7 @@ export interface BoardProps {
 export function Board({
   lanes,
   counts,
+  countsCut,
   selected,
   opensPanel = false,
   fold,
@@ -617,7 +632,13 @@ export function Board({
         )}
       >
         {BOARD_PHASES.map((phase) => (
-          <ColumnHead key={phase} phase={phase} n={counts[phase]} counts={showCounts} />
+          <ColumnHead
+            key={phase}
+            phase={phase}
+            n={counts[phase]}
+            cut={countsCut?.[phase] === true}
+            counts={showCounts}
+          />
         ))}
       </div>
       <div ref={lanesRef} data-live-lanes="" className="flex flex-col gap-3">
@@ -734,10 +755,14 @@ export function HandlePill({ onClick, className }: HandlePillProps) {
 export function PageTitle({
   bots,
   sessions,
+  cut = false,
   phone = false,
 }: {
   bots: number;
+  /** Cards on the board: the sum of the four column heads. */
   sessions: number;
+  /** The feed left cards out: the count carries a plus. */
+  cut?: boolean;
   phone?: boolean;
 }) {
   const { t } = useTranslation();
@@ -753,7 +778,7 @@ export function PageTitle({
         </span>
       </h1>
       <span data-live-m="in" data-live-late="" className="text-scope-lead text-muted">
-        {t('live.count', { bots, sessions })}
+        {t('live.count', { bots, sessions: formatAskCount(sessions, cut) })}
       </span>
     </header>
   );
@@ -762,6 +787,8 @@ export function PageTitle({
 export interface StripProps {
   lanes: readonly BoardLane[];
   counts: Record<BoardPhase, number>;
+  /** Columns the feed left cards out of: their count carries the plus (「13+」). */
+  countsCut?: Partial<Record<BoardPhase, boolean>>;
   picked: BoardPhase;
   showCounts?: boolean;
   still?: boolean;
@@ -776,6 +803,7 @@ export interface StripProps {
 export function Strip({
   lanes,
   counts,
+  countsCut,
   picked,
   showCounts = true,
   still = false,
@@ -825,7 +853,7 @@ export function Strip({
                   countTone(n, phase),
                 )}
               >
-                {n}
+                {formatAskCount(n, countsCut?.[phase] === true)}
               </span>
             )}
             <span
@@ -895,8 +923,12 @@ export function Strip({
 export interface BoardPhoneProps {
   lanes: readonly BoardLane[];
   counts: Record<BoardPhase, number>;
+  /** Columns the feed left cards out of: their count carries the plus (「13+」). */
+  countsCut?: Partial<Record<BoardPhase, boolean>>;
   botCount: number;
   totalSessions: number;
+  /** The feed left cards out: the title's count carries a plus. */
+  totalCut?: boolean;
   firstNonEmptyPhase: BoardPhase;
   /** True when the phone board is open; closing returns it to `firstNonEmptyPhase`. */
   open?: boolean;
@@ -932,8 +964,10 @@ const SCROLL_PADDING_LEFT = 16;
 export function BoardPhone({
   lanes,
   counts,
+  countsCut,
   botCount,
   totalSessions,
+  totalCut = false,
   firstNonEmptyPhase,
   open = true,
   picked: pickedOverride,
@@ -1165,6 +1199,7 @@ export function BoardPhone({
           <Strip
             lanes={lanes}
             counts={counts}
+            countsCut={countsCut}
             picked={picked}
             showCounts={showCounts}
             still={still}
@@ -1191,10 +1226,11 @@ export function BoardPhone({
           ref={verticalRef}
           className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain pt-[env(safe-area-inset-top)]"
         >
-          <PageTitle bots={botCount} sessions={totalSessions} phone />
+          <PageTitle bots={botCount} sessions={totalSessions} cut={totalCut} phone />
           <Strip
             lanes={lanes}
             counts={counts}
+            countsCut={countsCut}
             picked={picked}
             showCounts={showCounts}
             still={still}

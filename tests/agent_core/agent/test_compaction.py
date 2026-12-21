@@ -349,6 +349,24 @@ async def test_a_threshold_checkpoint_forks_the_exact_prefix_and_leaves_checkpoi
     assert all(row.kind != "compaction" for row in before) and rows.index(compaction) == len(before)
 
 
+async def test_restart_after_threshold_checkpoint_resumes_the_kept_tool_result():
+    """Cut after the checkpoint write and before a reply; reopen via load_for_run."""
+    before = Model([*growing(4)[:-1], [ProviderError("network", "cut", False)]], [[Done(assistant(CHECKPOINT))]])
+    agent = make_agent(before, tools=[reader(tokens(6_000))], context=ContextConfig(host=Host()))
+    events = await run(agent)
+    assert events[-1].reason == "error"
+    rows = await agent.store.load("session")
+    assert rows[-1].kind == "compaction" and rows[-1].payload["reason"] == "threshold"
+    previous = project(rows).messages
+    assert isinstance(previous[-1], ToolResultMessage)
+    after = Model([[Done(assistant("recovered"))]])
+    restarted = make_agent(after, store=agent.store, tools=[reader(tokens(6_000))], context=ContextConfig(host=Host()))
+    events = [event async for event in restarted.resume(input_row("control", "ignored"), turn_id="input")]
+    assert events[-1].reason == "completed"
+    [request] = after.conversation_requests
+    assert request.messages == previous
+
+
 def _strip_cache_markers(value):
     if isinstance(value, dict):
         return {key: _strip_cache_markers(item) for key, item in value.items() if key != "cache_control"}

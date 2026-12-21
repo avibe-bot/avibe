@@ -2038,7 +2038,8 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         return self._probe is None or self._probe.has_external_write()
 
     def resident_changed(self, kind: str, baseline: list[tuple] | None) -> bool:
-        if not self.maybe_reload():
+        keys = self._probe.changed_keys() if self._probe is not None else None
+        if keys is not None and not keys:
             return False
         # Unknown or incomplete publications cannot prove equality.
         if baseline is None:
@@ -2048,6 +2049,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         stmt = self._definitions_query(kind, include_retired=False, columns=(run_definitions,)).order_by(
             run_definitions.c.created_at, run_definitions.c.id
         )
+        if keys is not None:
+            # Only exact local PK writes since this mirror's last observation.
+            # Even a receipt may belong to another mirror; compare the complete
+            # ordered post-images, including disappearance and type changes.
+            ident = run_definitions.c.keys().index("id")
+            baseline = [row for row in baseline if row[ident] in keys]
+            stmt = select(run_definitions).where(
+                run_definitions.c.id.in_(keys), literal_column("+run_definitions.definition_type") == kind,
+                run_definitions.c.deleted_at.is_(None), run_definitions.c.retired_at.is_(None),
+            ).order_by(run_definitions.c.created_at, run_definitions.c.id)
         try:
             with track_read_op("definition_compare"), self.engine.connect() as conn, conn.execute(stmt) as result:
                 changed = any(result.fetchone() != row for row in baseline) or result.fetchone() is not None
@@ -3932,6 +3943,19 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             return conn.execute(
                 select(message_deliveries.c.state).where(message_deliveries.c.id == delivery_id)
             ).scalar_one_or_none() == "accepted"
+
+    def requested_command_cancellations(self, run_ids: Iterable[str]) -> set[str]:
+        """Check only the flags of commands the controller can still stop."""
+        requested = set()
+        with self.engine.connect() as conn:
+            for batch in _id_batches(run_ids):
+                stmt = select(agent_runs.c.id, agent_runs.c.status, agent_runs.c.cancel_requested).where(
+                    agent_runs.c.id.in_(batch)
+                )
+                for row in conn.execute(stmt):
+                    if row.cancel_requested and normalize_run_status(row.status) not in TERMINAL_RUN_STATUSES:
+                        requested.add(row.id)
+        return requested
 
     def get_run(self, run_id: str) -> Optional[dict[str, Any]]:
         from core.notification_categories import category_expression

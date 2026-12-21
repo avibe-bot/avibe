@@ -163,6 +163,10 @@ describe('harnessChipLabelKey (leading-label key by source presence)', () => {
     expect(callback('access', 'expired')).toBe('chat.source.vaultExpired');
   });
 
+  it('a Retry the person pressed has no label, never "From agent"', () => {
+    expect(key({ author_name: 'retry', source_session_id: null })).toBeNull();
+  });
+
   it('every non-agent Harness trigger keeps its own self-contained label', () => {
     expect(key({ author_name: 'watch' })).toBe('chat.source.watch');
     expect(key({ author_name: 'webhook' })).toBe('chat.source.webhook');

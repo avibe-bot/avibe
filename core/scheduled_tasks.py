@@ -537,8 +537,16 @@ class _ScheduledRuntimeWorkHandler(RuntimeWorkHandler):
                 and time.monotonic() >= getattr(self.service, "_outage_summary_retry_at", 0.0)):
             controller = getattr(self.service, "controller", None)
             manager = getattr(controller, "session_turns", None)
-            pending = getattr(manager, "has_pending_outage_action_summaries", None)
-            if callable(pending) and pending() is True:
+            pending = getattr(manager, "has_ready_outage_action_summaries", None)
+            if not callable(pending):
+                pending = getattr(manager, "has_pending_outage_action_summaries", None)
+            try:
+                ready = callable(pending) and pending() is True
+            except Exception:
+                # A broken summary must not suppress unrelated failure notices.
+                # Let the worker own logging and the existing retry deadline.
+                ready = True
+            if ready:
                 items.append(RuntimeWorkItem(_OUTAGE_ACTION_PARTITION, None))
                 limit -= 1
                 if not limit:
@@ -1559,7 +1567,7 @@ class ScheduledTaskService:
                     if wanted_link and job is None:
                         self.scheduler.add_job(self._link_owner_sweep, 'interval', seconds=60, id=_LINK_OWNER_JOB, args=[],
                                                replace_existing=True, coalesce=True, max_instances=1)
-                    elif not wanted_link and job is not None:
+                    elif wanted_link is False and job is not None:
                         self.scheduler.remove_job(_LINK_OWNER_JOB)
                 if self._mobile_deliver and not self._mobile_dirty:
                     self._mobile_deliver = False
@@ -2064,9 +2072,25 @@ class ScheduledTaskService:
             if not execution.done()
             and request_id not in self._inflight_cancellation_causes
         ]
-        for request_id, execution, request in candidates:
-            if request is None or not self._is_command_execution(request):
-                continue
+        commands = {rid: task for rid, task, request in candidates
+                    if request is not None and self._is_command_execution(request)}
+        if not commands:
+            return
+        store = self.request_store.sqlite_backend
+        if store is not None:
+            try:
+                requested = await self._run_runtime_sync(store.requested_command_cancellations, tuple(commands))
+            except Exception:
+                # Preserve per-command isolation if the batch cannot be read.
+                logger.exception("Failed to read command cancellation flags")
+            else:
+                for request_id in requested:
+                    execution = commands[request_id]
+                    if self._inflight_executions.get(request_id) is execution and not execution.done():
+                        self._inflight_cancellation_causes[request_id] = SETTLED_BY_STOPPED
+                        execution.cancel()
+                return
+        for request_id, execution in commands.items():
             try:
                 run = await self._run_runtime_sync(
                     self.request_store.get_run,

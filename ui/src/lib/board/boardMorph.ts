@@ -579,6 +579,36 @@ export function gateFadeInByTravellers(
   return from;
 }
 
+const PLATE_OPEN_SAMPLES = 100;
+
+/**
+ * First progress `p ∈ [0, 1]` at which a plate tweening linearly from `from` to `to` lies under
+ * the whole `head` box (top at or above it, bottom at or below it); 1 when it only does at rest.
+ */
+export function plateCoversHeadProgress(from: MorphRect, to: MorphRect, head: MorphRect): number {
+  for (let i = 0; i <= PLATE_OPEN_SAMPLES; i += 1) {
+    const p = i / PLATE_OPEN_SAMPLES;
+    const top = mix(from.y, to.y, p);
+    const bottom = top + mix(from.h, to.h, p);
+    if (top <= head.y + 0.5 && bottom >= head.y + head.h - 0.5) return p;
+  }
+  return 1;
+}
+
+function unionRect(rects: readonly MorphRect[]): MorphRect {
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const r of rects) {
+    x0 = Math.min(x0, r.x);
+    y0 = Math.min(y0, r.y);
+    x1 = Math.max(x1, r.x + r.w);
+    y1 = Math.max(y1, r.y + r.h);
+  }
+  return rectFromBox(x0, y0, x1 - x0, y1 - y0);
+}
+
 export interface MorphPlateInput<T = string> {
   ref: T;
   key: string;
@@ -765,6 +795,49 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
 
   const travellingCards: TravellingBox[] = [];
   const headBoxB = !input.phone ? (pb.get('head')?.rect ?? null) : null;
+
+  // A desktop lane with no summary counterpart (an idle Bot) opens between its neighbours; its
+  // head (face, name, sentence) is a standing piece like the title and the capsule: it comes in
+  // only when no travelling face or name lies on its box and its own plate lies under it.
+  const idleLaneKeys = new Set<string>();
+  if (!input.phone) {
+    for (const key of pb.keys()) {
+      if (key.startsWith('bot:') && !pa.has(key)) idleLaneKeys.add(key.slice(4));
+    }
+  }
+  const idleHeadLaneOf = (key: string): string | null => {
+    if (idleLaneKeys.size === 0) return null;
+    const colon = key.indexOf(':');
+    if (colon < 0) return null;
+    const kind = key.slice(0, colon);
+    if (kind !== 'face' && kind !== 'name' && kind !== 'say') return null;
+    const lane = key.slice(colon + 1);
+    return idleLaneKeys.has(lane) ? lane : null;
+  };
+  const deferredIdleHeads = new Map<
+    string,
+    { targets: Array<{ ref: TItem; baseFrom: number }>; rects: MorphRect[] }
+  >();
+  const travellingFaces: TravellingBox[] = [];
+  for (const [key, bv] of b.map) {
+    if (!key.startsWith('face:')) continue;
+    const av = a.map.get(key);
+    if (!av) continue;
+    const scale = bv.scalable && bv.rect.w > 0 ? av.rect.w / bv.rect.w : 1;
+    travellingFaces.push({
+      kind: 'linear',
+      box: {
+        fromX: av.rect.x,
+        toX: bv.rect.x,
+        fromW: bv.rect.w * scale,
+        toW: bv.rect.w,
+        fromCy: av.rect.cy,
+        toCy: bv.rect.cy,
+        fromH: bv.rect.h * scale,
+        toH: bv.rect.h,
+      },
+    });
+  }
   const deferredCapsuleTargets: Array<{ ref: TItem; baseFrom: number }> = [];
   const deferredStationaryTargets: Array<{ ref: TItem; rect: MorphRect; baseFrom: number }> = [];
 
@@ -773,6 +846,14 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
 
   const pushFadeIn = (bv: MorphItemInput<TItem>) => {
     const baseFrom = bv.late ? 0.82 : 0.5;
+    const idleLane = idleHeadLaneOf(bv.key);
+    if (idleLane !== null) {
+      const entry = deferredIdleHeads.get(idleLane) ?? { targets: [], rects: [] };
+      entry.targets.push({ ref: bv.ref, baseFrom });
+      entry.rects.push(bv.rect);
+      deferredIdleHeads.set(idleLane, entry);
+      return;
+    }
     if (headBoxB && isColumnHeadKey(bv.key)) {
       deferredCapsuleTargets.push({ ref: bv.ref, baseFrom });
       return;
@@ -1150,6 +1231,32 @@ export function planMorphPairing<TItem = string, TPlate = string>(input: {
       quick: false,
       isHandle: false,
     });
+
+    const head = deferredIdleHeads.get(key.slice(4));
+    if (head && head.rects.length > 0) {
+      deferredIdleHeads.delete(key.slice(4));
+      const headBox = unionRect(head.rects);
+      const clearFrom = gateFadeInByTravellers(0.5, headBox, [
+        ...travellingNames.map((box): TravellingBox => ({ kind: 'linear', box })),
+        ...travellingFaces,
+        ...travellingCards,
+      ]);
+      const openFrom = Math.min(0.96, plateCoversHeadProgress(fromRect, bv.rect, headBox));
+      for (const target of head.targets) {
+        actions.push({
+          kind: 'fadeIn',
+          b: target.ref,
+          from: Math.max(target.baseFrom, clearFrom, openFrom),
+        });
+      }
+    }
+  }
+
+  // A head whose lane plate is not drawn keeps the plain fade-in.
+  for (const head of deferredIdleHeads.values()) {
+    for (const target of head.targets) {
+      actions.push({ kind: 'fadeIn', b: target.ref, from: target.baseFrom });
+    }
   }
 
   return { actions, plates, span };

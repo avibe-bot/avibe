@@ -1,10 +1,18 @@
 // Shared non-component helpers and style constants for 现场 summary components.
-import type { CSSProperties } from 'react';
+import { useMemo, type CSSProperties } from 'react';
 import clsx from 'clsx';
 import type { TFunction } from 'i18next';
+import { useTranslation } from 'react-i18next';
 
 import type { TranslationKey } from '@/i18n/types';
-import { formatAskCount, type AskTail, type BoardPhase, type GlanceDotColumn } from '@/lib/board';
+import {
+  formatAskCount,
+  type AskTail,
+  type BoardPhase,
+  type BoardUnderCounts,
+  type GlanceDotColumn,
+  type SessionTitleWords,
+} from '@/lib/board';
 
 const PULSE_CYCLE_MS = 3200;
 
@@ -64,5 +72,43 @@ export function formatDotFieldLabel(
   if (blockedCount > 0) {
     parts.push(`${t('live.when.blocked')} ${blockedCount}`);
   }
+  return parts.join(isZh ? '，' : ', ');
+}
+
+const WHO_MARK = '\u2063who\u2063';
+
+/**
+ * Words `sessionDisplayTitle` uses for a Session with no title: 「X 派出」 (its words around the
+ * name, split from the catalog's template, so no language's word order is assumed), else the
+ * shipped untitled word.
+ */
+export function useSessionTitleWords(): SessionTitleWords {
+  const { t } = useTranslation();
+  return useMemo(() => {
+    const template = t('live.card.from', { who: WHO_MARK });
+    const at = template.indexOf(WHO_MARK);
+    const from =
+      at < 0
+        ? { before: '', after: '' }
+        : { before: template.slice(0, at), after: template.slice(at + WHO_MARK.length) };
+    return { from, untitled: t('workbench.untitledSession') };
+  }, [t]);
+}
+
+/**
+ * Screen-reader summary of a subtree dot row (a card's and a panel row's), in column order.
+ * Stopped Sessions (`b`) are part of the waiting count, so one Session is never announced as two
+ * (e.g. `推进中 2，等待中 2，其中 1 个停着等` / `Working 2, Waiting 2, 1 of them stopped for you`).
+ */
+export function formatUnderLabel(counts: BoardUnderCounts, t: TFunction, isZh: boolean): string {
+  const parts: string[] = [];
+  if (counts.s > 0) parts.push(`${t('live.phase.stuck')} ${counts.s}`);
+  if (counts.g > 0) parts.push(`${t('live.phase.go')} ${counts.g}`);
+  if (counts.b > 0) {
+    parts.push(t('live.phase.waitBlocked', { wait: counts.w + counts.b, blocked: counts.b }));
+  } else if (counts.w > 0) {
+    parts.push(`${t('live.phase.wait')} ${counts.w}`);
+  }
+  if (counts.d > 0) parts.push(`${t('live.phase.done')} ${counts.d}`);
   return parts.join(isZh ? '，' : ', ');
 }

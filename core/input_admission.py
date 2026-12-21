@@ -77,6 +77,23 @@ class InputProvenance:
 
 
 @dataclass(frozen=True)
+class HarnessFact:
+    """Separate a Harness input's model body from its localized transcript line.
+
+    The sender label is rendered by AgentInputMetadata. An explicit None key
+    means context only, not a legacy input whose text doubles as its display.
+    """
+
+    model_text: str
+    display_key: str | None
+
+    def display_text(self, language: str) -> str | None:
+        from vibe.i18n import t
+
+        return t(self.display_key, language) if self.display_key is not None else None
+
+
+@dataclass(frozen=True)
 class InputEnvelope:
     """One input, normalized, before any admission decision."""
 

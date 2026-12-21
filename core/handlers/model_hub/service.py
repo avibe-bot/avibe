@@ -243,6 +243,7 @@ from .provenance import (
     ENGINE_DOWN_TURN_OUTCOME,
     ExactHopBlocker,
     HopOrigin,
+    QuotaCutEvidence,
     ServedHopHeaderTooLarge,
     TurnCorrelationRegistry,
     TurnOutcomeProjectionInput,
@@ -250,6 +251,7 @@ from .provenance import (
     exact_hop_blockers,
     no_candidate_decision,
     produce_turn_outcome,
+    quota_cut_or_none,
 )
 from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
@@ -284,7 +286,10 @@ from .retry import (
     RecoveryPolicy,
     RecoveryRequest,
     RETRY_DELAYS,
+    attempt_quota_cut,
+    blocked_quota_cut,
     quota_notice,
+    quota_reset_evidence,
     source_identity,
 )
 from .usage import (
@@ -8209,6 +8214,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         upstream_retry_at=decision.retry_at,
                         quota_reset_advice=outcome.quota_reset_advice if outcome and event_reason == "quota_exhausted" else None,
                         retry_delays=decision.retry_delays,
+                        provider_reset=quota_reset_evidence(decision, outcome),
                     )
                 if not changed:
                     return event_reason, False
@@ -8358,16 +8364,66 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             model_id=model_id,
             reasoning_effort=reasoning_effort,
         )
-        return produce_turn_outcome(
-            "turn.streamed_fallback",
-            config=config,
-            resolution=resolution,
-            attempted_hop=(source_id, source_model_id),
-            source_transition_persisted=source_transition_persisted,
-            last_upstream_failure=self._upstream_failure(
-                self._source_label(config, source_id), outcome, source_id=source_id,
-                model_id=source_model_id, inventory_member=inventory_member,
+        source_label = self._source_label(config, source_id)
+        quota_cut = quota_cut_or_none(
+            lambda: self._attempt_quota_cut(
+                backend=backend, model_id=model_id, source_id=source_id, source_model_id=source_model_id,
+                source_label=source_label, reasoning_effort=reasoning_effort, decision=decision, outcome=outcome,
+                resolution=resolution,
             ),
+            context=f"backend={backend} source={source_id}",
+        )
+        return replace(
+            produce_turn_outcome(
+                "turn.streamed_fallback",
+                config=config,
+                resolution=resolution,
+                attempted_hop=(source_id, source_model_id),
+                source_transition_persisted=source_transition_persisted,
+                last_upstream_failure=self._upstream_failure(
+                    source_label, outcome, source_id=source_id,
+                    model_id=source_model_id, inventory_member=inventory_member,
+                ),
+            ),
+            quota_cut=quota_cut,
+        )
+
+    def _attempt_quota_cut(
+        self,
+        *,
+        backend: BackendName,
+        model_id: str,
+        source_id: str,
+        source_model_id: str,
+        source_label: str,
+        reasoning_effort: str | None,
+        decision: ResolutionDecision,
+        outcome: RawCallOutcome,
+        resolution: ModelHubTurnResolution | None = None,
+    ) -> QuotaCutEvidence | None:
+        """A surfaced attempt's quota cut, unless its route owes the user an action once the cut hop cools.
+
+        Judged on the prospective route, so it gives the same answer before and
+        after settlement: another hop that can still run keeps it a cut;
+        otherwise the exhausted hop counts as cooling (unless it already needs
+        action) and every other hop must be waiting too. A declined Source
+        transition that leaves the projection without supply facts changes
+        nothing here.
+        """
+
+        if decision.reason != "quota_exhausted":
+            return None
+        if resolution is None:
+            _config, resolution = self._inspect_terminal_chain(
+                backend=backend, model_id=model_id, reasoning_effort=reasoning_effort,
+            )
+        cut = [hop for hop in resolution.inspected_hops if (hop.source_id, hop.model_id) == (source_id, source_model_id)]
+        others = [hop for hop in resolution.inspected_hops if (hop.source_id, hop.model_id) != (source_id, source_model_id)]
+        waits = all(hop.runnable or hop.temporary_blocker for hop in cut) and all(hop.temporary_blocker for hop in others)
+        if not waits and not any(hop.runnable for hop in others):
+            return None
+        return attempt_quota_cut(
+            decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
         )
 
     @staticmethod
@@ -8408,18 +8464,28 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             inventory_member=inventory_member,
         )
 
-    @staticmethod
     def _produce_no_candidate_terminal_outcome(
+        self,
         *,
         config: ModelHubConfig,
         resolution: ModelHubTurnResolution,
         last_upstream_failure: TurnUpstreamFailure | None = None,
+        # Shares the exhausted producer's signature; a request that attempted
+        # nothing carries no attempt evidence.
+        quota_cut: QuotaCutEvidence | None = None,
     ) -> TurnOutcomeProjectionInput:
-        return produce_turn_outcome(
-            no_candidate_decision(config, resolution),
-            config=config,
-            resolution=resolution,
-            last_upstream_failure=last_upstream_failure,
+        # Nothing was attempted, so only the route's own blocked state can name a cut.
+        return replace(
+            produce_turn_outcome(
+                no_candidate_decision(config, resolution),
+                config=config,
+                resolution=resolution,
+                last_upstream_failure=last_upstream_failure,
+            ),
+            quota_cut=quota_cut_or_none(
+                lambda: blocked_quota_cut(resolution, self.recovery),
+                context=f"backend={resolution.backend} model={resolution.requested_model}",
+            ),
         )
 
     @staticmethod
@@ -8445,12 +8511,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig,
         resolution: ModelHubTurnResolution,
         last_upstream_failure: TurnUpstreamFailure | None = None,
+        quota_cut: QuotaCutEvidence | None = None,
     ) -> TurnOutcomeProjectionInput:
-        return produce_turn_outcome(
-            "turn.exhausted",
-            config=config,
-            resolution=resolution,
-            last_upstream_failure=last_upstream_failure,
+        # The newest failed attempt decides: an earlier hop's quota never explains a later failure.
+        return replace(
+            produce_turn_outcome(
+                "turn.exhausted",
+                config=config,
+                resolution=resolution,
+                last_upstream_failure=last_upstream_failure,
+            ),
+            quota_cut=quota_cut,
         )
 
     @staticmethod
@@ -8511,13 +8582,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         termination_origin: HandleTerminationOrigin,
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
         allow_buffered_replay: bool = False,
+        record_quota_cut: Callable[[QuotaCutEvidence], None] | None = None,
     ) -> HandleSettlement:
         """Settle every consumed hub handle before its terminal facts are exposed."""
 
         try:
             return await self._settle_handle_outcome(
                 resolved, outcome, termination_origin=termination_origin, record_attempt=record_attempt,
-                allow_buffered_replay=allow_buffered_replay,
+                allow_buffered_replay=allow_buffered_replay, record_quota_cut=record_quota_cut,
             )
         finally:
             if resolved is not None:
@@ -8531,6 +8603,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         termination_origin: HandleTerminationOrigin,
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
         allow_buffered_replay: bool,
+        record_quota_cut: Callable[[QuotaCutEvidence], None] | None = None,
     ) -> HandleSettlement:
         observed_output = False
         if resolved is not None and resolved.handle is not None and not allow_buffered_replay:
@@ -8588,6 +8661,23 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
             )
         record_attempt(outcome, decision)
+        if record_quota_cut is not None and decision.action == "surface":
+            # The caller may already hold the forwarded quota frame and report the
+            # failure while settlement below is still running. Record the cut now,
+            # in the same step as its attempt, so that report cannot outrun it.
+            def record_early_quota_cut() -> None:
+                quota_cut = self._attempt_quota_cut(
+                    backend=resolved.backend, model_id=resolved.requested_model_id,
+                    source_id=resolved.source_id, source_model_id=resolved.model_id,
+                    source_label=resolved.source_label, reasoning_effort=resolved.routing_effort,
+                    decision=decision, outcome=outcome,
+                )
+                if quota_cut is not None:
+                    record_quota_cut(quota_cut)
+
+            quota_cut_or_none(
+                record_early_quota_cut, context=f"backend={resolved.backend} source={resolved.source_id}",
+            )
         if decision.action == "return":
             if self._verified_recovery_outcome(outcome):
                 await self._record_recovery_success(
@@ -9285,6 +9375,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 last_upstream_failure=(
                     recovery_request.last_upstream_failure if recovery_request is not None else None
                 ),
+                quota_cut=recovery_request.quota_cut if recovery_request is not None else None,
             )
             facts = turn_outcome.supply_facts
             if facts is None:
@@ -9308,6 +9399,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         last_upstream_failure = (
             recovery_request.last_upstream_failure if recovery_request is not None else None
         )
+        quota_cut = recovery_request.quota_cut if recovery_request is not None else None
         window_closed = False
         non_retryable_failure = False
         attempted = False
@@ -9716,8 +9808,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     source.display_name, outcome, source_id=source.id,
                     model_id=target_model, inventory_member=inventory_member,
                 )
+                quota_cut = quota_cut_or_none(
+                    lambda: attempt_quota_cut(
+                        decision, outcome, requested_model=model_id, source_id=source.id,
+                        source_label=source.display_name,
+                    ),
+                    context=f"backend={backend} source={source.id}",
+                )
                 if recovery_request is not None:
                     recovery_request.last_upstream_failure = last_upstream_failure
+                    recovery_request.quota_cut = quota_cut
                 event_reason, _persisted = await self._settle_fallback_source(
                     source,
                     decision,
@@ -9809,6 +9909,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # the still-runnable Source that refused only this request. That
             # refusal's exact HTTP diagnostic remains in attempt provenance.
             last_upstream_failure=None if failed_reason in {"request_refused", "model_unavailable"} else last_upstream_failure,
+            quota_cut=quota_cut,
         )
         final_facts = turn_outcome.supply_facts
         if final_facts is None:
@@ -9867,6 +9968,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     pending.start()
                     pending.reason = "server_error"
                     pending.quota = None
+                    pending.quota_cut = None
                     pending.last_upstream_failure = self._upstream_failure(
                         resolved.source_label, retry_outcome, source_id=resolved.source_id,
                         model_id=resolved.model_id, inventory_member=resolved.inventory_member,

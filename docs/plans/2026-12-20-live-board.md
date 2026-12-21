@@ -281,8 +281,12 @@ The board shows work, not asks.
   The place is computed once, in the board feed (`state`, and `blocked` for
   stopped), so the summary's dots, the strip's counts and the board cannot
   disagree; the interface draws a card in the column its `state` names.
-- In a column, stopped Sessions come first, then those with an ask, then the
-  rest.
+- In a column: Sessions stopped for the reader; then those with an ask; then
+  the cards others hang under (the Bot's own Session, then cards with a dot
+  row, section 4.11); then the rest. Inside each group the latest change
+  first. So a fold hides leaves first, never the card that carries a tree. A
+  card that gets its first dot moves up by the ordinary shift inside its
+  column.
 - Selected card: mint outline. Nothing else changes.
 - **「还有 N」 is a control.** It unfolds that column of that lane in place; at
   the end of the unfolded column the same line reads 「收起」 and folds it back.
@@ -333,7 +337,7 @@ edge (`form="side"`); a phone as a bottom sheet (`form="sheet"`).
 
 Top to bottom: Bot › dispatching Session and the close control; the Session's
 title; its state (its mark, warm when it has stopped for the reader, and the
-column's name) and 「它 {age}写的」; its self-description as labelled short
+column's name) and when; its self-description as labelled short
 paragraphs in its own words (在做, 停在哪); 「找你」 with its ask as one line
 (`AskLine`), which opens the message, when it has one; then 「问它一句…」 and
 「去它的对话」.
@@ -342,13 +346,29 @@ paragraphs in its own words (在做, 停在哪); 「找你」 with its ask as on
 to the panel. The interface never promises a duration and never says read-only
 or do-not-interrupt.
 
+**The state line** says only what is true of that Session. One that has
+written a self-description: 「{age}写的」, with the age of that description.
+One that has written nothing: the age as its card shows it and no 「写的」
+(「推进中 · 2 分钟前」). The Chinese string carries no 「它」: with it the spacing
+broke both before a numeral and before 刚刚.
+
+**The path** names the Bot once: a Session the Bot's own Session started has
+the Bot alone in its first line, not the Bot and then the Bot's Session.
+When the reader opened such a row from the panel of the Bot's own Session, the
+Bot's name is the link back (the same thin underline); reached any other way
+it stays plain.
+
 **What it started** (section 4.11). Between the Session's words and the foot,
 under the label 「它派出的」: one row per Session it dispatched today. A row is
 the mark, the title on one line (medium; a finished one at 70% ink), that
 Session's own dots when something is under it (at most 64 px, fading) and its
 age. Order: stuck, working, waiting (one stopped for the reader first), then
 the five latest finished and 「还有 N」, the board's fold line, which unfolds in
-place and ends in 「收起」. Hairlines between rows.
+place and ends in 「收起」. Hairlines between rows. N is the true number of
+finished ones not shown. The panel reads up to 30 finished rows; when the
+Session started more, the unfolded list ends with the cut list's own line,
+「更早的没有列出」, above 「收起」, and the rest is in that Session's chat. A
+「还有 N」 that does nothing is never drawn.
 
 - A row opens that Session in the same panel: the content changes, no second
   panel or sheet comes up, and a sheet follows the new content's height on its
@@ -667,8 +687,13 @@ started itself, and 16 to 46 with nothing above them.
   lane, on a fact that concerns the reader: it holds an ask that still wants
   his reply; he wrote in it; someone surfaced it (visible or pinned); or its
   last Turn failed and the Session that started it is gone. It says 「X 派出」,
-  on a dense card as its second line. It keeps its dot on the card it came
-  from. A failed run whose dispatcher is alive is a red dot there and no card.
+  on a dense card as its second line. 「X 派出」 is one line wherever it stands,
+  and when it does not fit, X takes the cut and the ellipsis and 「派出」 stays
+  (「[产品经理 -> 看板负责人] 你负责… 派出」): the meaning is in the last word,
+  and a line cut before it reads as a second title. It keeps its dot on the
+  card it came from, warm when it has stopped for the reader, and the row's
+  label says so.
+  A failed run whose dispatcher is alive is a red dot there and no card.
 - These are system facts. "More than one Turn" is not used: a dispatcher that
   prompts its reader twice makes two.
 - **Folding.** Every column of a lane shows at most five cards, then
@@ -676,10 +701,33 @@ started itself, and 16 to 46 with nothing above them.
   has stopped for the reader or carries an ask stays in front of the fold,
   also when there are more than five of them: what wants him is never behind
   a fold line.
-- **Counts.** The column heads count the cards. The title's count is every
-  Session of the day, also the ones inside a card.
+- **Counts.** Every numeral on the board counts cards: the four heads, and the
+  title, which is their sum (「9 位伙伴 · 17 个会话」). What is under a card is
+  its dots and is counted nowhere on the board. (The stills the form was
+  approved on showed the day's total in the title, 331 over 33 cards. On the
+  first build that read as two numbers for one noun, and the total also
+  counted Sessions drawn nowhere.) When the feed left cards out, the numerals
+  it touches carry the plus the cut list uses: the title's number and the
+  head of each column that lost cards (「13+」).
 - 其他会话 the same way: the Sessions with nothing above them that belong to
   no Bot, each with its dots.
+
+**A Session without a name** (Product, 2026-12-21). A card or a row never
+shows a token of the prompt. It shows the Session's goal line, the string
+`vibe who` shows as its goal: the first line of what it was asked. One source
+for the command line and the board, no model, no new field.
+
+- It is drawn exactly as a title is: the title's type and the title's own
+  cuts, no badge and no word for "unnamed". A full card and the panel's
+  heading give it at most two lines; a dense card, a panel row, the panel's
+  path and the X of 「X 派出」 give it one. The layout cuts it, at the end, with an
+  ellipsis; never a fixed number of characters. On a phone that is about 30
+  汉字 or 60 Latin characters on a full card and about 20 or 40 on one line.
+- With no goal line: 「X 派出」 is the title, on one line also where a title
+  may take two, and a risen card does not repeat it as its second line. Under
+  「它派出的」 in X's own panel such a row reads 「未命名会话」: 「X 派出」 there
+  only echoes the label. With neither a goal nor a dispatcher: the product's
+  shipped word for a Session without a title, 「未命名会话」. Never the id.
 
 **The feed** gives the first level and what rises; on each card the states of
 what is under it today (a capped list and the true total, for the fade);
@@ -688,10 +736,10 @@ second read.
 
 **What the form does not solve.**
 
-- Titles. A dispatched Session's title is the first words of the message that
-  started it, cut off mid-word, until someone names it. A card is its title
-  until its Session describes itself. The dispatcher names what it starts;
-  that is fixed outside the board.
+- Titles. A dispatched Session's title was the first words of the message
+  that started it, cut off mid-word, until someone named it. The dispatcher
+  names what it starts (`vibe agent run --title`); and where it did not, the
+  board shows the goal line, below.
 - A Session the reader started himself belongs to no Bot and stands in 其他会话,
   last and without a face, even when it is the one he works with most. Left as
   it is until the owner has seen it.
@@ -749,7 +797,7 @@ Keys used by the kit (`kit/board/copy.ts`):
 | `live.card.stuckOn` | 卡在 {what} | Stuck on {what} |
 | `live.card.waitFor` | 等 {what} | Waiting for {what} |
 | `live.card.finds` | 找你 | for you |
-| `live.panel.wrote` | 它 {age}写的 | it wrote this {age} |
+| `live.panel.wrote` | {age}写的 | it wrote this {age} |
 | `live.panel.finds` | 找你 | For you |
 | `live.panel.ask` | 问它一句… | Ask it… |
 | `live.panel.toChat` | 去它的对话 | Open its chat |
@@ -915,6 +963,9 @@ Rules that keep the flight readable:
 - A lane with no row in the summary (a Bot with nothing today, section 4.1)
   opens up between its neighbours, the reverse of a strip closing up, and its
   head comes in with what only the board has. The sheet stays edge to edge.
+  That head is a standing piece and waits like the others: it is not drawn
+  until no travelling face or name lies on its box and its own plate has
+  opened to the head's height.
 - The Inbox's own content under the summary (its head, filter and rows; on a
   phone the search field and the tab bar too) counts as what only the summary
   has: out on `1 - ss(0, 0.35)`, so nothing is behind the handle once its face

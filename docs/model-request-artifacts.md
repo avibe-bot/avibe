@@ -12,31 +12,22 @@ Source: `core/agent_core/ai/request_artifacts.py`. It is wired into the shared t
 Every model request a Vibey Turn sends goes through the shared transport. This covers all four protocols:
 Anthropic Messages, OpenAI Responses, OpenAI Chat Completions, and Google.
 
-1. **Before the request is sent**, its pending artifact is written: `request.bin` (the `httpx.Request.content` that
-   is then sent, byte for byte) and `meta.json`. The send waits for that write at most 10 s, and never past a Stop.
-   - A Stop during the write sends nothing, and the attempt is kept as `cancelled` with outcome `not_sent`.
-   - A write that stalls longer is not waited for: the request goes out untracked, and the write is settled as
-     `unknown` with outcome `untracked` when it lands.
-2. **When it ends**, it is resolved in one of these ways:
-   - A semantically successful request is deleted. That means one that produced a complete response (`Done`), or an
-     Anthropic `pause_turn` sub-request that ended normally. Its continuation is a separate request with its own
-     artifact.
-   - One that ended in an error is kept as `failed`: an HTTP error (including the gateway's `pin_unavailable` 409
-     and an HTTP 400 that leads to a resend), a stream that returned HTTP 200 but ended with an error or a stall,
-     or a network failure. HTTP 200 alone is not success. A turn stopped mid-request is `cancelled`.
-   - One stopped before it was sent is `cancelled` with outcome `not_sent`, so it never caused provider work.
-   - One closed with no known outcome is `unknown`: its consumer stopped reading, or its task was cancelled before
-     a terminal.
-3. **Every ending goes through one path.** The attempt leaves this process's active set and the write of its final
-   state is queued on the worker in the same synchronous step, so no later cancellation can skip it. The write
-   always runs to its end on the worker, which retrieves its outcome and logs a failure, never raising it into the
-   request.
-   - Before yielding a terminal, the driver waits for that write at most 10 s, and never past a Stop.
-   - A stream that is closed or cancelled does not wait at all: its `unknown` write is only queued.
-   - Whichever comes second, a pending write landing or the request giving it up, settles the attempt.
-4. **An attempt whose final state was never written** stays `pending` on disk: the process died first.
-   `vibe model-requests` shows it as `unknown` once its owner process is gone (pid and process start time). It is
-   never treated as a success.
+Just before sending, the transport stages the exact `httpx.Request.content` and typed facts in memory. A Stop
+before send sends and writes nothing. Successful `Done` responses and normal Anthropic `pause_turn` sub-requests
+write zero artifact bytes. Each continuation is a separate request.
+
+Only a sent request that does not succeed is saved. The worker publishes `request.bin`, `meta.json` and, when
+bytes were read, `response.bin` together by renaming a private temporary directory. The final state is:
+
+- `failed` for HTTP errors (including `pin_unavailable` and refusals that lead to a resend), network errors,
+  stream errors, silence timeouts and model refusals (`Done` with `stop_reason="refusal"`), even over HTTP 200;
+- `cancelled` for a Stop observed after sending;
+- `unknown` if the consumer closes the stream or its task is cancelled before a terminal outcome.
+
+The transport discards speculative requests marked private or stopped before the privacy decision. This includes
+streams closed early and HTTP error bodies interrupted by a read failure.
+**Trade-off:** `SIGKILL` or power loss mid-request leaves no pending artifact. Older on-disk `pending` attempts
+still read as `unknown` once their owner is gone or they are no longer active in the owning process.
 
 Outside a Vibey Turn nothing is captured: the library default is off, so tests and other callers stay hermetic.
 
@@ -91,40 +82,26 @@ Windows path is exercised by `core.private_fs`'s own Windows tests; this feature
 
 ## Retention
 
-The defaults are 7 days and 256 MiB. Retention runs at the store's own writes, never on a timer:
-
-- after every attempt that is kept, whether `failed`, `cancelled`, or `unknown`;
-- when a process first records a request;
-- at any other write (a new request, or the removal of a successful one) once 10 minutes have passed since the last
-  run.
-
-An attempt that expires is therefore removed at the first write after it does. A process that sends nothing
-removes nothing; the next one to write does.
+The defaults are 7 days and 256 MiB. Retention runs after every kept attempt. Success queues a background
+prune if none has run yet or 10 minutes have elapsed since the last run. There is no timer, and maintenance
+never creates a missing store.
 
 Each run removes expired attempts, and then, while the store is over its quota, the oldest finished or unknown
 attempts. The quota is strict for those: a single kept attempt larger than the quota is removed as soon as it is
-kept. An attempt still being sent by a live process is never removed (liveness is the owner's pid together with its
-process start time, so a reused pid does not count). While requests are in flight, the store can therefore exceed
-the quota by their size.
+kept. Legacy pending attempts still active in a live process are exempt, even if they put the store over quota.
 
 Trade-offs:
 - A week covers the time between noticing a failure and studying it.
 - 256 MiB holds dozens of the largest real requests (several MiB each with long contexts or images) without
   growing without bound.
-- Retention is part of the write it runs in, on the artifact worker. A run scans the store, which the quota keeps
-  small, so it can add a few milliseconds to that write. It never changes a request's outcome.
+- Pruning scans the store on the artifact worker. It never changes a request's outcome.
 
 ## Runtime cost and failure isolation
 
-All filesystem work runs on one private worker thread, never on the controller's event loop. Waits on that worker
-are bounded:
-- before the send, a request waits for its pending write, for at most 10 s;
-- before its terminal, for its own removal or finalization, for at most 10 s;
-- a Stop (the CancelToken, or the reading task's cancellation through the Agent loop's `RunScope`) ends either wait
-  at once;
-- a closed or cancelled stream's cleanup never waits.
-
-Diagnostics can therefore delay a request by at most that bound, and a Stop not at all.
+The private worker hashes the body and writes the files. Neither sending nor successful completion waits for it.
+After classification, the driver queues the write before waiting up to 10 seconds for it. A Stop ends the wait
+immediately. Closing or cancelling a stream never waits for diagnostics. Queued writes continue on the worker
+even if the caller stops waiting.
 
 If the store cannot be written (full disk, a non-directory in its place), the request proceeds exactly as it would
 without capture. A warning names only the failed step and the exception type.

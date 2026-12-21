@@ -49,9 +49,11 @@ export function HarnessGroup({
     liveLatestSourceTitle !== undefined
       ? (liveLatestSourceTitle?.trim() || (latestSourceBot ? botDisplayName(latestSourceBot) : ''))
       : (latestSourceBot ? botDisplayName(latestSourceBot) : latest.source_session_title?.trim() || '');
+  const latestLabelKey = harnessChipLabelKey(latest);
+  // A Retry row has no label: its preview ("Retried") stands alone.
   const latestSource = link?.kind === 'source'
     ? (resolvedSourceTitle || t('workbench.untitledSession'))
-    : t(harnessChipLabelKey(latest));
+    : latestLabelKey && t(latestLabelKey);
   const latestRefs = (latest.content as { references?: MentionReference[] } | null)?.references;
   const latestPreview = latest.text?.trim()
     ? formatMentionsPlainText(latest.text.trim(), latestRefs, t('workbench.untitledSession'))
@@ -84,7 +86,9 @@ export function HarnessGroup({
           <span className="shrink-0 rounded bg-cyan/[0.10] px-1 text-[10px] font-bold text-cyan-ink">
             {t('chat.harnessGroup.latest')}
           </span>
-          <span className="max-w-[40%] shrink-0 truncate text-[11px] font-medium text-cyan-ink">{latestSource}</span>
+          {latestSource && (
+            <span className="max-w-[40%] shrink-0 truncate text-[11px] font-medium text-cyan-ink">{latestSource}</span>
+          )}
           <span className="min-w-0 flex-1 truncate text-[12px] text-muted">{latestPreview}</span>
           <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-semibold text-cyan-ink">
             {t('chat.harnessGroup.expand')}

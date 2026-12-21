@@ -20,6 +20,7 @@ import { useIsMobile } from '@/lib/useIsMobile';
 
 import { AsksListPopover } from './AsksListContainer';
 import { Glance } from './Glance';
+import { useSessionTitleWords } from './glanceHelpers';
 
 export interface GlanceMountProps {
   /** Override `useWhiteboardEnabled()` (for tests and isolated captures). */
@@ -47,6 +48,7 @@ function GlanceMountActive({
   const board = useBoard({ enabled: true });
   const asks = useAsks({ enabled: true });
   const [openLaneKey, setOpenLaneKey] = useState<string | null>(null);
+  const titleWords = useSessionTitleWords();
 
   const dismissedLaneKey = asks.lastDismissed
     ? ((asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) ??
@@ -72,6 +74,7 @@ function GlanceMountActive({
         otherName: t('live.asks.others'),
         keepOtherLane,
         keepLaneKey,
+        titleWords,
       }),
     [
       asks.enabled,
@@ -84,6 +87,7 @@ function GlanceMountActive({
       keepLaneKey,
       keepOtherLane,
       t,
+      titleWords,
     ],
   );
 
