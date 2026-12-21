@@ -733,6 +733,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         # Whole-device erasure includes schedule operations. Health-only clear stays Viewer.
         ("POST", r"^/api/devices/storage/clear$"),
         ("GET", r"^/api/board$"),
+        ("GET", r"^/api/board/sessions/[^/]+/dispatches$"),
         ("GET", r"^/api/inbox/questions$"),
         ("GET", r"^/api/inbox/envelopes$"),
         ("POST", r"^/api/inbox/envelopes/[^/]+/(?:dismiss|reopen)$"),

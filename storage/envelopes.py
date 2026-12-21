@@ -12,11 +12,14 @@ from sqlalchemy.engine import Connection
 from core.bots import bot_handle_for_session_id
 from storage import context_visibility, inbox_questions, project_access_service, session_digest
 from storage.agent_session_rows import reserve_write_lock, session_is_runtime_owned
+from storage.db import try_read_index
 from storage.messages_service import TRANSCRIPT_TYPES
 from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, require_instance_role, require_room_owner
 
 _LIMIT = 100
-_OPEN_WINDOW = 2048
+_REPLY_CEILING = 1000
+_UNANSWERED = "expects='reply' AND answered_at IS NULL"
+_UNANSWERED_INDEX = 'ix_session_envelopes_unanswered'
 _OPEN = 'closed_at IS NULL'
 
 
@@ -101,18 +104,50 @@ def answer_target(conn: Connection, sid: str, mid: str) -> tuple[str | None, boo
     return (row.subject, bool(row.is_open)) if row else (None, False)
 
 
-def _rows(conn, mask, chat, limit, sid=None, *, context):
+def _indexed(conn, index, sql, args):
+    # Don't let SQLite choose the mixed open index for a sparse category.
+    # A held predecessor may not yet have these performance indexes.
+    with try_read_index(index):
+        return conn.exec_driver_sql(sql.format(hint=f'INDEXED BY {index}'), args)
+    return conn.exec_driver_sql(sql.format(hint=''), args)
+
+
+def unanswered_sessions(conn: Connection, limit: int) -> list[str]:
+    return _indexed(conn, _UNANSWERED_INDEX, f'''
+        SELECT DISTINCT session_id FROM session_envelopes {{hint}} WHERE {_OPEN} AND {_UNANSWERED}
+        ORDER BY created_at DESC,message_id DESC LIMIT ?
+    ''', (limit,)).scalars().all()
+
+
+def _candidates(conn, sid, category, limit):
+    columns = 'message_id, session_id, subject, expects, when_, created_at, answered_at'
+    if sid is not None:
+        yield from conn.exec_driver_sql(f'''
+            SELECT {columns} FROM session_envelopes WHERE {_OPEN} AND session_id=?
+            ORDER BY created_at DESC, message_id DESC LIMIT 257
+        ''', (sid,))
+        return
+    # Only visible rows spend places. Continue down this category's index
+    # past hidden rows without a physical cut or an ever-growing OFFSET.
+    index = 'ix_session_envelopes_answered' if category == 'answered_at IS NOT NULL' else _UNANSWERED_INDEX
+    page_size = max(_LIMIT, limit) + 1
+    before, args = '', ()
+    while True:
+        page = _indexed(conn, index, f'''
+            SELECT {columns} FROM session_envelopes {{hint}} WHERE {_OPEN} AND {category} {before}
+            ORDER BY created_at DESC, message_id DESC LIMIT ?
+        ''', (*args, page_size)).all()
+        yield from page
+        if len(page) < page_size:
+            return
+        before, args = 'AND (created_at, message_id) < (?, ?)', (page[-1].created_at, page[-1].message_id)
+
+
+def _rows(conn, mask, chat, limit, sid=None, *, context, category=None):
     from core.message_answers import revision
-    where, args = ('', ()) if sid is None else ('AND session_id=?', (sid,))
-    # Limit physical open candidates too, even if a caller cannot read any of them.
-    window = _OPEN_WINDOW if sid is None else 256
-    candidates = conn.exec_driver_sql(f'''
-        SELECT message_id, session_id, subject, expects, when_, created_at, answered_at FROM session_envelopes
-        WHERE {_OPEN} {where} ORDER BY created_at DESC, message_id DESC LIMIT ?
-    ''', (*args, window + 1)).all()
     rows = []
-    for index, q in enumerate(candidates):
-        if index == window:
+    for index, q in enumerate(_candidates(conn, sid, category, limit)):
+        if category is None and index == 256:
             return rows, True
         sid, mid = q.session_id, q.message_id
         session = chat(sid)
@@ -145,6 +180,23 @@ def _rows(conn, mask, chat, limit, sid=None, *, context):
     return rows, False
 
 
+def _inbox_rows(conn, mask, chat, limit, context):
+    # Retention priority is not presentation order. Probe even a full page
+    # for a visible extra row, never mark it cut just for exceeding 100.
+    rows = []
+    for category, capacity in (
+        (_UNANSWERED, _REPLY_CEILING),
+        ("expects='read' AND answered_at IS NULL", limit),
+        ('answered_at IS NOT NULL', limit),
+    ):
+        page, truncated = _rows(conn, mask, chat, max(0, capacity - len(rows)), context=context, category=category)
+        rows.extend(page)
+        if truncated:
+            break
+    rows.sort(key=lambda row: (row['created_at'], row['message_id']), reverse=True)
+    return rows, truncated
+
+
 def open_rows(conn: Connection, context: AuthorizationContext, limit: int = _LIMIT) -> dict:
     return open_for_sessions(conn, None, context=context, limit=limit)
 
@@ -153,14 +205,12 @@ def _reply_totals(conn, mask, sid, *, context):
     """Only for overflow: stream open keys, not history, bodies or button labels."""
     count = 0
     blocked = False
-    for mid, when, author, kind, seq in conn.exec_driver_sql(f'''
+    for mid, when, author, kind, seq in _indexed(conn, 'ix_session_envelopes_asks', f'''
         SELECT e.message_id,e.when_,m.author,m.type,m.context_seq
-        FROM (SELECT message_id,session_id,when_,expects,answered_at FROM session_envelopes
-              WHERE session_id=? AND {_OPEN} ORDER BY created_at DESC,message_id DESC LIMIT ?) e
-        CROSS JOIN messages m
-        WHERE e.expects='reply' AND e.answered_at IS NULL
+        FROM session_envelopes e {{hint}} CROSS JOIN messages m
+        WHERE e.session_id=? AND e.closed_at IS NULL AND e.expects='reply' AND e.answered_at IS NULL
           AND m.id=e.message_id AND m.session_id=e.session_id
-    ''', (sid, _OPEN_WINDOW)):
+    ''', (sid,)):
         if visible_target(conn, mask, sid, mid, author, kind, seq, context=context):
             count += 1
             blocked |= when == 'blocked'
@@ -180,8 +230,11 @@ def open_for_sessions(conn: Connection, session_ids: Iterable[str] | None, *, co
         if not session_digest.enabled(conn):
             return {'enabled': False, 'rows': []} if session_ids is None else {}
         chat, _ = _resolvers(conn, context, mask)
-        ids = [None] if session_ids is None else dict.fromkeys(sid for sid in session_ids if sid)
-        pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
+        if session_ids is None:
+            pages = {None: _inbox_rows(conn, mask, chat, limit, context)}
+        else:
+            ids = dict.fromkeys(sid for sid in session_ids if sid)
+            pages = {sid: _rows(conn, mask, chat, limit, sid, context=context) for sid in ids}
         represented = {row['session_id'] for rows, _ in pages.values() for row in rows}
         lanes = lanes_for_sessions(conn, represented, context=context, _snapshot=nullcontext(mask))
         for rows, _ in pages.values():

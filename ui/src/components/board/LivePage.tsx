@@ -27,7 +27,6 @@ import {
   type GlanceLane,
   type GlanceViewModel,
 } from '@/lib/board';
-import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { useMotionPreference } from '@/lib/motion';
 import { useIsMobile } from '@/lib/useIsMobile';
 import { useLatestRef } from '@/lib/useLatestRef';
@@ -148,13 +147,6 @@ function LivePageHistorySync({
   return null;
 }
 
-function scrollOwner(root: HTMLElement): HTMLElement | null {
-  const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
-  return shell && getComputedStyle(shell).overflowY !== 'visible'
-    ? shell
-    : (root.ownerDocument.scrollingElement as HTMLElement | null);
-}
-
 /**
  * Mark every non-ancestor sibling up to the app root (just below `document.body`) `inert` while
  * the full-screen phone board dialog is open, leaving `document.body` portals (such as Radix
@@ -236,7 +228,7 @@ export interface LivePageProps {
   still?: boolean;
   /** Reference epoch (ms) for relative timestamps on full cards. */
   now?: number;
-  /** Optional desktop quiet-column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
+  /** Optional per-lane column card cap override (defaults to `deriveBoard`'s pre-folded slice). */
   fold?: number;
   selectedSessionId?: string;
   onOpenAsk?: (ask: GlanceAskItem) => void;
@@ -394,15 +386,6 @@ export function LivePage({
     };
   }, [backCloseRef, handleBackClose]);
 
-  const prevOpenForScrollRef = React.useRef(open);
-  React.useLayoutEffect(() => {
-    const wasOpen = prevOpenForScrollRef.current;
-    prevOpenForScrollRef.current = open;
-    if (wasOpen && !open && !phone && rootRef.current) {
-      writeAppShellScrollTop(scrollOwner(rootRef.current), 0);
-    }
-  }, [open, phone]);
-
   // Move focus cleanly across open/close transitions so inerting the outgoing layer never drops focus to body.
   const prevOpenForFocusRef = React.useRef(open);
   React.useEffect(() => {
@@ -528,6 +511,7 @@ export function LivePage({
             firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
             open={open}
             picked={phonePicked}
+            fold={fold}
             selected={selectedSessionId}
             still={still}
             now={now}
@@ -560,6 +544,7 @@ export function LivePage({
                 firstNonEmptyPhase={renderedBoard.firstNonEmptyPhase}
                 open={open}
                 picked={phonePicked}
+                fold={fold}
                 selected={selectedSessionId}
                 embedded
                 still={still}
@@ -663,10 +648,13 @@ function LiveBoardMountActive({
     [botForHandle, displayName],
   );
 
-  const keepOtherLane =
-    openLaneKey === OTHER_SESSIONS_LANE_KEY &&
-    asks.lastDismissed !== null &&
-    (asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) === null;
+  const dismissedLaneKey = asks.lastDismissed
+    ? ((asks.lastDismissed.lane_bot_handle ?? asks.lastDismissed.bot_handle) ??
+      OTHER_SESSIONS_LANE_KEY)
+    : null;
+  const keepLaneKey =
+    openLaneKey !== null && dismissedLaneKey === openLaneKey ? openLaneKey : null;
+  const keepOtherLane = keepLaneKey === OTHER_SESSIONS_LANE_KEY;
   const otherName = t('live.asks.others');
 
   const glanceVm = React.useMemo(
@@ -676,12 +664,25 @@ function LiveBoardMountActive({
         sessions: board.sessions,
         asks: asks.rows,
         asksReady: asks.enabled,
+        asksTruncated: asks.truncated,
         avatarFor,
         nameFor,
         otherName,
         keepOtherLane,
+        keepLaneKey,
       }),
-    [asks.enabled, asks.rows, avatarFor, board.bots, board.sessions, keepOtherLane, nameFor, otherName],
+    [
+      asks.enabled,
+      asks.rows,
+      asks.truncated,
+      avatarFor,
+      board.bots,
+      board.sessions,
+      keepLaneKey,
+      keepOtherLane,
+      nameFor,
+      otherName,
+    ],
   );
 
   const boardVm = React.useMemo(
@@ -690,19 +691,31 @@ function LiveBoardMountActive({
         bots: board.bots,
         sessions: board.sessions,
         asks: asks.rows,
+        asksTruncated: asks.truncated,
+        total: board.total,
         avatarFor,
         nameFor,
         otherName,
         keepOtherLane,
       }),
-    [asks.rows, avatarFor, board.bots, board.sessions, keepOtherLane, nameFor, otherName],
+    [
+      asks.rows,
+      asks.truncated,
+      avatarFor,
+      board.bots,
+      board.sessions,
+      board.total,
+      keepOtherLane,
+      nameFor,
+      otherName,
+    ],
   );
 
   const keepOpenForList =
     openLaneKey !== null &&
-    (openLaneKey === OTHER_SESSIONS_LANE_KEY
-      ? glanceVm.lanes.some((lane) => lane.id === OTHER_SESSIONS_LANE_KEY)
-      : board.bots.some((bot) => bot.handle === openLaneKey));
+    (open
+      ? boardVm.lanes.some((lane) => lane.key === openLaneKey)
+      : glanceVm.lanes.some((lane) => lane.id === openLaneKey));
   const visible = board.enabled && ((glanceVm.visible && boardVm.visible) || keepOpenForList);
 
   // Never strand the Inbox hidden if the board feed turns off or empties while open.

@@ -16,6 +16,7 @@ import {
   boardPhaseSignature,
   buildBoardPhaseMap,
   foldBoardColumn,
+  formatAskCount,
   isQuietPhase,
   useArrivalCue,
   type BoardCard,
@@ -26,11 +27,20 @@ import { useMotionPreference } from '@/lib/motion';
 import { formatRelativeTime } from '@/lib/relativeTime';
 
 import { BoardPhaseTravel } from './BoardPhaseTravel';
+import { DotRow } from './DotRow';
 import { HandleWords } from './Glance';
 import { PhaseDot, PhaseMark } from './PhaseDot';
 
 /** What a Bot has waiting on the reader, as a count on its board lane head (matches kit name). */
-export function Asks({ n, className }: { n: number; className?: string }) {
+export function Asks({
+  n,
+  truncated = false,
+  className,
+}: {
+  n: number;
+  truncated?: boolean;
+  className?: string;
+}) {
   const { t } = useTranslation();
   if (n === 0) return null;
   return (
@@ -40,7 +50,7 @@ export function Asks({ n, className }: { n: number; className?: string }) {
         className,
       )}
     >
-      {t('live.asks', { n })}
+      {t('live.asks', { n: formatAskCount(n, truncated) })}
       <ChevronRight className="size-3.5 text-muted" />
     </span>
   );
@@ -114,13 +124,27 @@ export function SessionCard({
       {t('live.card.finds')}
     </span>
   ) : null;
+  const showFrom = session.risen === true && Boolean(session.parent);
+  const hasUnder = Boolean(session.under && session.under.length > 0);
+  const underRow = hasUnder ? (
+    <div className="pl-4 pt-1 pb-0.5">
+      <DotRow
+        under={session.under!}
+        counts={session.underCounts}
+        total={session.underTotal}
+        sessionId={session.id}
+        still={still}
+      />
+    </div>
+  ) : null;
 
   let cardClassName: string;
   let content: React.ReactNode;
 
   if (dense) {
-    const subtitle =
-      session.phase === 'wait' && session.waitsOn
+    const subtitle = showFrom
+      ? t('live.card.from', { who: session.parent! })
+      : session.phase === 'wait' && session.waitsOn
         ? t('live.card.waitFor', { what: session.waitsOn })
         : session.line;
     cardClassName = clsx(
@@ -149,6 +173,7 @@ export function SessionCard({
           {finds}
         </div>
         {subtitle && <span className="truncate pl-4 text-scope-meta text-muted">{subtitle}</span>}
+        {underRow}
       </>
     );
   } else {
@@ -191,12 +216,13 @@ export function SessionCard({
             {t('live.card.stuckOn', { what: session.waitsOn })}
           </p>
         )}
-        {session.parent && (
+        {showFrom && (
           <span className="flex min-w-0 items-center gap-1 text-scope-meta text-muted">
             <CornerDownRight className="size-3 shrink-0" />
-            <span className="truncate">{t('live.card.from', { who: session.parent })}</span>
+            <span className="truncate">{t('live.card.from', { who: session.parent! })}</span>
           </span>
         )}
+        {underRow}
       </>
     );
   }
@@ -282,11 +308,12 @@ function ColumnHead({ phase, n, counts }: ColumnHeadProps) {
 
 interface LaneAsksButtonProps extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'children'> {
   n: number;
+  truncated?: boolean;
   botHandle: string;
 }
 
 const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
-  function LaneAsksButton({ n, botHandle, className, ...props }, ref) {
+  function LaneAsksButton({ n, truncated = false, botHandle, className, ...props }, ref) {
     return (
       <button
         ref={ref}
@@ -301,7 +328,7 @@ const LaneAsksButton = React.forwardRef<HTMLButtonElement, LaneAsksButtonProps>(
           className,
         )}
       >
-        <Asks n={n} />
+        <Asks n={n} truncated={truncated} />
       </button>
     );
   },
@@ -336,6 +363,7 @@ export function LaneHead({
     asks && lane.askCount > 0 ? (
       <LaneAsksButton
         n={lane.askCount}
+        truncated={lane.asksTruncated}
         botHandle={lane.key}
         onClick={
           renderAsks
@@ -408,7 +436,7 @@ export interface BoardProps {
   lanes: readonly BoardLane[];
   counts: Record<BoardPhase, number>;
   selected?: string;
-  /** Quiet-column card cap per lane on desktop (default 5). */
+  /** Per-lane column card cap before 「还有 N」 (default 5). */
   fold?: number;
   asks?: boolean;
   showCounts?: boolean;
@@ -425,7 +453,8 @@ export interface BoardProps {
 
 /**
  * Desktop four-column board: one floating glass capsule of column heads above one sheet of
- * glass per Bot. Quiet columns (`wait`, `done`) show at most `fold` (5) cards per lane then 「还有 N」.
+ * glass per Bot. Every column shows at most `fold` (5) cards per lane (keeping stopped/ask cards
+ * visible), then 「还有 N」 to unfold in place.
  */
 export function Board({
   lanes,
@@ -445,11 +474,92 @@ export function Board({
 }: BoardProps) {
   const { t } = useTranslation();
   const boardRef = React.useRef<HTMLDivElement>(null);
+  const headRef = React.useRef<HTMLDivElement>(null);
+  const lanesRef = React.useRef<HTMLDivElement>(null);
   const { reduced } = useMotionPreference();
   useArrivalCue(boardRef, lanes, { active, still, reduced });
   const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
   const travelSignature = React.useMemo(() => boardPhaseSignature(lanes), [lanes]);
   const travelPhases = React.useMemo(() => buildBoardPhaseMap(lanes), [lanes]);
+
+  // C9 ruling (d): fade scrolled lanes out behind the sticky column-count capsule's upper half
+  // using a mask on the scrolling lanes wrapper so nothing peeks above the capsule or round its ends
+  // (no solid band; zero mask at rest at scroll 0 or during morph).
+  React.useEffect(() => {
+    const lanesEl = lanesRef.current;
+    const headEl = headRef.current;
+    if (!lanesEl || !headEl || !active) {
+      if (lanesEl) {
+        lanesEl.style.maskImage = '';
+        lanesEl.style.webkitMaskImage = '';
+        lanesEl.style.maskRepeat = '';
+        lanesEl.style.webkitMaskRepeat = '';
+        lanesEl.style.maskSize = '';
+        lanesEl.style.webkitMaskSize = '';
+        lanesEl.style.maskPosition = '';
+        lanesEl.style.webkitMaskPosition = '';
+        if (lanesEl.style.length === 0 && lanesEl.hasAttribute('style')) {
+          lanesEl.removeAttribute('style');
+        }
+      }
+      return undefined;
+    }
+
+    const clearMask = () => {
+      if (!lanesEl.style.maskImage && !lanesEl.style.webkitMaskImage) return;
+      lanesEl.style.maskImage = '';
+      lanesEl.style.webkitMaskImage = '';
+      lanesEl.style.maskRepeat = '';
+      lanesEl.style.webkitMaskRepeat = '';
+      lanesEl.style.maskSize = '';
+      lanesEl.style.webkitMaskSize = '';
+      lanesEl.style.maskPosition = '';
+      lanesEl.style.webkitMaskPosition = '';
+      if (lanesEl.style.length === 0 && lanesEl.hasAttribute('style')) {
+        lanesEl.removeAttribute('style');
+      }
+    };
+
+    const syncMask = () => {
+      if (lanesEl.closest('[data-live-page][data-state="morph"]')) {
+        clearMask();
+        return;
+      }
+      const headRect = headEl.getBoundingClientRect();
+      const lanesRect = lanesEl.getBoundingClientRect();
+      if (headRect.height <= 0 || lanesRect.height <= 0) {
+        clearMask();
+        return;
+      }
+      const fadeStartVp = Math.max(0, headRect.top + 6);
+      const fadeEndVp = Math.max(fadeStartVp + 1, headRect.top + headRect.height * 0.55);
+      if (lanesRect.top >= fadeEndVp) {
+        clearMask();
+        return;
+      }
+      const offset = Math.max(0, Math.round(-lanesRect.top));
+      const cutStart = Math.max(0, Math.round(fadeStartVp - Math.max(0, lanesRect.top)));
+      const cutEnd = Math.max(cutStart + 1, Math.round(fadeEndVp - Math.max(0, lanesRect.top)));
+      const gradient = `linear-gradient(to bottom, transparent 0px, transparent ${cutStart}px, black ${cutEnd}px, black 100%)`;
+      lanesEl.style.maskImage = gradient;
+      lanesEl.style.webkitMaskImage = gradient;
+      lanesEl.style.maskRepeat = 'no-repeat';
+      lanesEl.style.webkitMaskRepeat = 'no-repeat';
+      lanesEl.style.maskSize = '100% 100%';
+      lanesEl.style.webkitMaskSize = '100% 100%';
+      lanesEl.style.maskPosition = `0px ${offset}px`;
+      lanesEl.style.webkitMaskPosition = `0px ${offset}px`;
+    };
+
+    syncMask();
+    window.addEventListener('scroll', syncMask, { passive: true });
+    window.addEventListener('resize', syncMask, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', syncMask);
+      window.removeEventListener('resize', syncMask);
+      clearMask();
+    };
+  }, [active]);
 
   const toggleUnfold = React.useCallback((key: string) => {
     setUnfolded((prev) => {
@@ -470,6 +580,7 @@ export function Board({
     >
       <div ref={boardRef} data-live-board="desktop" className="flex flex-col gap-3">
       <div
+        ref={headRef}
         data-live-head=""
         data-live-plate="head"
         data-live-look={FLOAT_LOOK}
@@ -484,6 +595,7 @@ export function Board({
           <ColumnHead key={phase} phase={phase} n={counts[phase]} counts={showCounts} />
         ))}
       </div>
+      <div ref={lanesRef} data-live-lanes="" className="flex flex-col gap-3">
       {lanes.map((lane) => {
         const laneName = lane.bot === null ? lane.name || t('live.asks.others') : lane.name;
         const hasSessions = BOARD_PHASES.some((phase) => lane.columns[phase].sessions.length > 0);
@@ -557,6 +669,7 @@ export function Board({
           </section>
         );
       })}
+      </div>
       </div>
     </BoardPhaseTravel>
   );
@@ -763,6 +876,8 @@ export interface BoardPhoneProps {
   open?: boolean;
   /** Optional explicit starting/forced column (used by tests and static captures). */
   picked?: BoardPhase;
+  /** Per-lane column card cap before 「还有 N」 (default 5). */
+  fold?: number;
   selected?: string;
   embedded?: boolean;
   asks?: boolean;
@@ -794,6 +909,7 @@ export function BoardPhone({
   firstNonEmptyPhase,
   open = true,
   picked: pickedOverride,
+  fold,
   selected,
   embedded = false,
   asks = true,
@@ -812,6 +928,15 @@ export function BoardPhone({
   const scrollerRef = React.useRef<HTMLDivElement>(null);
   const { reduced } = useMotionPreference();
   useArrivalCue(phoneBoardRef, lanes, { active: open, still, reduced });
+  const [unfolded, setUnfolded] = React.useState<ReadonlySet<string>>(() => new Set());
+  const toggleUnfold = React.useCallback((key: string) => {
+    setUnfolded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
   const travelSignature = React.useMemo(() => boardPhaseSignature(lanes), [lanes]);
   const travelPhases = React.useMemo(() => buildBoardPhaseMap(lanes), [lanes]);
   const [prevOpen, setPrevOpen] = React.useState(open);
@@ -898,12 +1023,18 @@ export function BoardPhone({
       {BOARD_PHASES.map((phase) => {
         const front = picked === phase;
         const hasSessions = lanes.some((lane) => lane.columns[phase].sessions.length > 0);
-        // Keep ask-only compact heads in the Bots' own lane order (matching Glance) so
-        // Bots never cross each other during the phone pull-open flight.
+        // Phone compact heads stand in a column only where that lane has a card there.
+        // A lane with asks and no card in any column today gets its compact head ONCE, at its own
+        // place in 等待中 (`wait`), preserving summary/board lane order so names never cross.
         const entries = lanes
-          .map((lane) => ({ lane, sessions: lane.columns[phase].sessions }))
+          .map((lane) => ({
+            lane,
+            sessions: lane.columns[phase].sessions,
+            hasAnyCardToday: BOARD_PHASES.some((p) => lane.columns[p].sessions.length > 0),
+          }))
           .filter(
-            ({ lane, sessions }) => sessions.length > 0 || (front && asks && lane.askCount > 0),
+            ({ lane, sessions, hasAnyCardToday }) =>
+              sessions.length > 0 || (phase === 'wait' && asks && lane.askCount > 0 && !hasAnyCardToday),
           );
         return (
           <div
@@ -920,6 +1051,14 @@ export function BoardPhone({
             {entries.map(({ lane, sessions }) => {
               const laneName = lane.bot === null ? lane.name || t('live.asks.others') : lane.name;
               const askOnly = sessions.length === 0;
+              const column = lane.columns[phase];
+              const { shown, overflowCount } =
+                fold === undefined
+                  ? column
+                  : foldBoardColumn(column.sessions, phase, fold);
+              const foldKey = `${lane.key}:${phase}`;
+              const isUnfolded = overflowCount > 0 && unfolded.has(foldKey);
+              const visibleCards = isUnfolded ? column.sessions : shown;
               return (
                 <section
                   key={lane.key}
@@ -940,7 +1079,7 @@ export function BoardPhone({
                       onOpenList={onOpenList}
                     />
                   </div>
-                  {sessions.map((session) => (
+                  {visibleCards.map((session) => (
                     <SessionCard
                       key={session.id}
                       session={session}
@@ -951,6 +1090,20 @@ export function BoardPhone({
                       onOpen={onOpenSession}
                     />
                   ))}
+                  {overflowCount > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={isUnfolded}
+                      data-board-more={foldKey}
+                      data-live-more={foldKey}
+                      data-live-m={`more:${lane.key}:${phase}`}
+                      data-live-travel-id={`more:${lane.key}:${phase}`}
+                      onClick={() => toggleUnfold(foldKey)}
+                      className="press press-surface relative self-start rounded-md px-3.25 pt-px text-left text-scope-meta text-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring before:absolute before:-inset-x-1 before:-inset-y-2 before:content-['']"
+                    >
+                      {isUnfolded ? t('live.collapse') : t('live.more', { n: overflowCount })}
+                    </button>
+                  )}
                 </section>
               );
             })}

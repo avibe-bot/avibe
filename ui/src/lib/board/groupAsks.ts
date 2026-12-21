@@ -87,12 +87,17 @@ export function groupAsks(
   return groups;
 }
 
+/** Format a count made from the ask list, appending `+` while the read was truncated. */
+export function formatAskCount(count: number, truncated = false): string {
+  return truncated ? `${count}+` : String(count);
+}
+
 /**
  * Count open asks for summary badges and tails.
  * Only rows that still want a reply (`expects === 'reply'` and not answered) count in `reply`
  * (used by 「N 件找你」 / 「还有 N 件」); `read` and `answered` are counted separately.
  */
-export function askCounts(rows: readonly EnvelopeRow[]): AskCounts {
+export function askCounts(rows: readonly EnvelopeRow[], truncated = false): AskCounts {
   let blocked = 0;
   let today = 0;
   let whenever = 0;
@@ -116,6 +121,7 @@ export function askCounts(rows: readonly EnvelopeRow[]): AskCounts {
     read,
     answered,
     total: rows.length,
+    truncated: Boolean(truncated),
   };
 }
 
@@ -126,12 +132,17 @@ export function askCounts(rows: readonly EnvelopeRow[]): AskCounts {
  * - else if any `answered` rows exist -> `answered` (`你回过 N 件`)
  * - else -> `null` (nothing listed)
  */
-export function askTail(input: readonly EnvelopeRow[] | AskCounts, shown = 0): AskTail {
-  const counts = 'reply' in input ? input : askCounts(input);
+export function askTail(
+  input: readonly EnvelopeRow[] | AskCounts,
+  shown = 0,
+  truncated?: boolean,
+): AskTail {
+  const counts = 'reply' in input ? input : askCounts(input, truncated ?? false);
+  const isTruncated = truncated ?? counts.truncated;
   const rest = counts.reply - shown;
-  if (rest > 0) return { kind: 'reply', count: rest };
-  if (counts.read > 0) return { kind: 'read', count: counts.read };
-  if (counts.answered > 0) return { kind: 'answered', count: counts.answered };
+  if (rest > 0) return { kind: 'reply', count: rest, truncated: isTruncated };
+  if (counts.read > 0) return { kind: 'read', count: counts.read, truncated: isTruncated };
+  if (counts.answered > 0) return { kind: 'answered', count: counts.answered, truncated: isTruncated };
   return null;
 }
 

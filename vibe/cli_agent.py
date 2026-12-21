@@ -823,6 +823,7 @@ def _reserve_cli_session(
     agent,
     scope_key: Optional[str],
     workdir: Optional[str] = None,
+    agent_title: Optional[str] = None,
     metadata: Optional[dict] = None,
     visibility: str = "background",
     authorization_context=None,
@@ -845,6 +846,7 @@ def _reserve_cli_session(
             session_anchor=session_anchor,
             agent_id=agent.id,
             agent_name=agent.name,
+            agent_title=agent_title,
             model=model or agent.model,
             reasoning_effort=reasoning_effort or agent.reasoning_effort,
             workdir=workdir,
@@ -860,6 +862,7 @@ def _reserve_cli_session(
             session_anchor=session_anchor,
             agent_id=agent.id,
             agent_name=agent.name,
+            agent_title=agent_title,
             model=model or agent.model,
             reasoning_effort=reasoning_effort or agent.reasoning_effort,
             workdir=workdir,
@@ -888,6 +891,7 @@ def _reserve_forked_cli_session(
     authorization_context=None,
     self_fork: bool = False,
     after_message_id: Optional[str] = None,
+    agent_title: Optional[str] = None,
 ):
     from core.services.session_fork import (
         SESSION_AGENT_UNAVAILABLE_CODE,
@@ -909,6 +913,7 @@ def _reserve_forked_cli_session(
             authorization_context=authorization_context,
             self_fork=self_fork,
             after_message_id=after_message_id,
+            agent_title=agent_title,
         )
     except SessionForkError as exc:
         if exc.code == SESSION_AGENT_UNAVAILABLE_CODE:
@@ -987,8 +992,9 @@ def cmd_agent_run(args):
     )
     arguments = dict(vars(args))
     # Older controllers reject unknown keys even when null. Preserve ordinary runs across upgrades.
-    if arguments.get("fork_after_message") is None:
-        arguments.pop("fork_after_message", None)
+    for key in ("fork_after_message", "title"):
+        if arguments.get(key) is None:
+            arguments.pop(key, None)
     if arguments.get("message_file") is not None:
         # /dev/stdin and /dev/fd/N name this process's descriptors, not the
         # service's. Materialize here, but let service admission (and Bot target
@@ -1054,6 +1060,13 @@ def _enqueue_agent_run(
     reserved_session_id: Optional[str] = None
     try:
         bot_target = bool((getattr(args, "bot", None) or "").strip())
+        agent_title = getattr(args, "title", None)
+        # Resolving a Bot can prepare its permanent Session. Reject before that, even for an explicit clear.
+        if agent_title is not None and (args.bot is not None or args.session_id is not None):
+            raise cli.TaskCliError(
+                "--title cannot be used with --session-id or --bot: that Session or Bot already has a title",
+                code="title_requires_new_session",
+            )
         if bot_target:
             _resolve_bot_run_target(args)
         caller_context = cli.caller_context_from_env(caller_env)
@@ -1169,6 +1182,7 @@ def _enqueue_agent_run(
                 agent=agent,
                 scope_key=scope_key,
                 workdir=run_cwd,
+                agent_title=agent_title,
                 metadata=session_metadata,
                 visibility=visibility,
                 authorization_context=caller_authorization,
@@ -1189,6 +1203,7 @@ def _enqueue_agent_run(
                 # from inside its live Turn; --fork-session is a user's fork even when it names that Session.
                 self_fork=bool(getattr(args, "fork_self", False)),
                 after_message_id=getattr(args, "fork_after_message", None),
+                agent_title=agent_title,
             )
             session_id = fork_result.session_id
             reserved_session_id = session_id

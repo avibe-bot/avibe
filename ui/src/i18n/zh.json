@@ -10341,6 +10341,7 @@
       "stuck": "卡住",
       "go": "推进中",
       "wait": "等待中",
+      "waitBlocked": "等待中 {{wait}}，其中 {{blocked}} 个停着等",
       "done": "今天完成"
     },
     "asks": "{{n}} 件找你",
@@ -10355,6 +10356,7 @@
     "asks.clear": "清掉",
     "asks.cleared": "清掉了「{{subject}}」",
     "asks.undo": "撤销",
+    "asks.truncated": "更早的没有列出",
     "asks.failed.answer": "没发出去，再点一次",
     "asks.failed.dismiss": "没清掉，再点一次",
     "asks.failed.undo": "没撤销，再点一次",

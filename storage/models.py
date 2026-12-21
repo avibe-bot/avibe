@@ -1119,6 +1119,18 @@ session_envelopes = Table(
     Column("closed_by_message_id", String, nullable=True),
     Column("answered_at", String, nullable=True),
     Index(
+        "ix_session_envelopes_unanswered", "expects", "created_at", "message_id",
+        sqlite_where=text("closed_at IS NULL AND answered_at IS NULL"),
+    ),
+    Index(
+        "ix_session_envelopes_answered", "closed_at", "created_at", "message_id",
+        sqlite_where=text("closed_at IS NULL AND answered_at IS NOT NULL"),
+    ),
+    Index(
+        "ix_session_envelopes_asks", "session_id", "created_at", "message_id",
+        sqlite_where=text("closed_at IS NULL AND answered_at IS NULL AND expects='reply'"),
+    ),
+    Index(
         "ix_session_envelopes_open_session",
         "session_id",
         "closed_at",

@@ -10341,6 +10341,7 @@
       "stuck": "Stuck",
       "go": "Working",
       "wait": "Waiting",
+      "waitBlocked": "Waiting {{wait}}, {{blocked}} of them stopped for you",
       "done": "Done today"
     },
     "asks": "{{n}} for you",
@@ -10355,6 +10356,7 @@
     "asks.clear": "Clear",
     "asks.cleared": "Cleared “{{subject}}”",
     "asks.undo": "Undo",
+    "asks.truncated": "Earlier ones are not listed",
     "asks.failed.answer": "Not sent. Try again.",
     "asks.failed.dismiss": "Not cleared. Try again.",
     "asks.failed.undo": "Not undone. Try again.",

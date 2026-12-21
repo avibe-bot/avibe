@@ -40,7 +40,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         if: inputs.mode != 'rc8_no_ask'
         with:
           node-version: "22.23.4"
@@ -52,7 +52,7 @@ jobs:
         run: |
           npm ci
           npm run build
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Run Windows CLI-to-Desktop take-over rehearsal
         shell: pwsh
         env:

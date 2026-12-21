@@ -113,6 +113,7 @@ export function AsksListContainer({
       botNameFor={botNameFor}
       lastDismissed={asks.lastDismissed}
       actionError={asks.actionError}
+      truncated={asks.truncated}
       phone={phone}
       exitingIds={asks.exitingIds}
       onOpen={handleOpen}

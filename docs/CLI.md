@@ -1163,13 +1163,13 @@ This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service).
 
 ```bash
-vibe agent run --agent release-reviewer --message 'Review the latest deployment result.'
+vibe agent run --agent release-reviewer --title 'Deploy review' --message 'Review the latest deployment result.'
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
 vibe agent run --session-id sesk8m4q2p7x --message 'The export finished. Share the summary.'
 vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
 vibe agent run --bot cso --message 'Review the new login flow for security risks.'
-vibe agent run --fork-session sesk8m4q2p7x --message 'Explore this alternate fix from the current context.'
+vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message 'Explore this alternate fix from the current context.'
 vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
@@ -1177,7 +1177,10 @@ vibe agent run --close-after --agent release-reviewer --message 'Run a disposabl
 
 Without `--session-id` or a fork flag, the run creates a new background Session
 for `--agent`; `--same-scope` or `--scope-id` places it, and `--visible` makes it
-user-facing.
+user-facing. `--title` names the new Session (a blank one or a fork) as
+`vibe session update --title` does for an Agent, so a later rename by the user
+wins; with `--session-id` or `--bot` it is refused, because that Session or Bot
+already has a title.
 
 With an existing `--session-id` or `--bot`, the default admission is P1: Avibe steers the
 new Run into an active native Turn, starts it immediately when idle, or moves the
@@ -1192,7 +1195,7 @@ Stop.
 `--bot <handle>` messages a Bot's permanent Session (see `vibe bot`), with the
 same delivery policy as `--session-id`. A Bot keeps one conversation on its own model:
 `--agent`, `--session-id`, the fork flags, `--model`, `--reasoning-effort`, `--speed`,
-the placement flags, `--cwd`, and `--close-after` are refused with `--bot`.
+`--title`, the placement flags, `--cwd`, and `--close-after` are refused with `--bot`.
 `--agent` keeps its meaning for an Agent that is also a Bot: it starts a new
 Session of that Agent, never a message to the Bot.
 

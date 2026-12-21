@@ -1202,6 +1202,58 @@ def _seed_bound_session(db_path: Path, tmp_path: Path) -> str:
         engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("placement", "title", "expected"),
+    [
+        ([], "  Deploy review  ", "Deploy review"),
+        (["--same-scope"], "Check → deploy", "Check → deploy"),
+        (["--fork-self"], "Alternate fix", "Alternate fix"),
+        (["--fork-session"], "Review branch", "Review branch"),
+        (["--fork-session"], "  ", None),
+    ],
+)
+def test_agent_run_title_belongs_to_new_session(tmp_path, monkeypatch, capsys, placement, title, expected):
+    from contextlib import closing
+
+    from core.services import sessions
+    from storage.db import create_sqlite_engine
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    db_path = tmp_path / "state" / "vibe.sqlite"
+    source = _seed_bound_session(db_path, tmp_path)
+    engine = create_sqlite_engine(db_path)
+    try:
+        with engine.begin() as conn:
+            sessions.update_session(conn, source, title="Original")
+        if placement:
+            monkeypatch.setenv("AVIBE_SESSION_ID", source)
+        if placement == ["--fork-session"]:
+            placement = [*placement, source]
+        with closing(cli._agent_store()) as agents:
+            agents.create(name="reviewer", backend="codex")
+        args = _parse_agent_run(["--agent", "reviewer", *placement, "--title", title, "--message", "check this"])
+        assert cli.cmd_agent_run(args) == 0
+        target = json.loads(capsys.readouterr().out)["run"]["session_id"]
+        with engine.connect() as conn:
+            session = sessions.get_active_session(conn, target)
+            assert sessions.get_active_session(conn, source)["title"] == "Original"
+        assert session["title"] == expected
+        assert session["metadata"]["title_source"] == "agent"
+        assert session["metadata"]["title_user_modified_at"] == session["created_at"]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(("target", "title"), [("--session-id", "Rename"), ("--bot", "")])
+def test_agent_run_title_rejected_before_target_lookup(target, title, capsys):
+    args = _parse_agent_run([target, "missing", "--title", title, "--message", "check this"])
+    assert cli.cmd_agent_run(args) == 1
+    error = json.loads(capsys.readouterr().err)
+    assert error["code"] == "title_requires_new_session"
+    assert "--title" in error["error"] and target in error["error"]
+    assert len(error["error"].splitlines()) == 1
+
+
 def test_agent_run_fork_session_reserves_new_session_and_persists_metadata(tmp_path: Path, capsys) -> None:
     from sqlalchemy import select
 

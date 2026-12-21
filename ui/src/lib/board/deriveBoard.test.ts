@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { BOARD_PHASES, OTHER_SESSIONS_LANE_KEY, type BoardBot, type BoardPhase, type BoardSession } from './boardFeed';
-import { DEFAULT_QUIET_FOLD, deriveBoard, firstNonEmptyPhase } from './deriveBoard';
+import { DEFAULT_BOARD_FOLD, DEFAULT_QUIET_FOLD, deriveBoard, firstNonEmptyPhase, foldBoardColumn } from './deriveBoard';
 import { deriveGlance } from './deriveGlance';
 import type { EnvelopeRow } from './types';
 
@@ -183,9 +183,10 @@ describe('deriveBoard', () => {
     ]);
   });
 
-  it('folds quiet columns (wait, done) at 5 per lane on desktop while keeping active columns unfolded and full lists for phone', () => {
+  it('folds every column (stuck, go, wait, done) at 5 per lane while preserving full session lists and counts', () => {
     const sessions: BoardSession[] = [
-      ...Array.from({ length: 7 }, (_, i) => session(`g_${i}`, 'pm', 'go')),
+      ...Array.from({ length: 6 }, (_, i) => session(`st_${i}`, 'pm', 'stuck')),
+      ...Array.from({ length: 9 }, (_, i) => session(`g_${i}`, 'pm', 'go')),
       ...Array.from({ length: 8 }, (_, i) =>
         session(`w_${i}`, 'pm', 'wait', { blocked: i === 6 }),
       ),
@@ -199,11 +200,20 @@ describe('deriveBoard', () => {
       asks: [],
     });
 
+    expect(DEFAULT_BOARD_FOLD).toBe(5);
     expect(DEFAULT_QUIET_FOLD).toBe(5);
     const pm = vm.lanes[0]!;
+
+    // Active columns (`stuck`, `go`) fold at 5 just like quiet columns (`wait`, `done`).
+    expect(pm.columns.stuck.quiet).toBe(false);
+    expect(pm.columns.stuck.sessions).toHaveLength(6);
+    expect(pm.columns.stuck.shown).toHaveLength(5);
+    expect(pm.columns.stuck.overflowCount).toBe(1);
+
     expect(pm.columns.go.quiet).toBe(false);
-    expect(pm.columns.go.shown).toHaveLength(7);
-    expect(pm.columns.go.overflowCount).toBe(0);
+    expect(pm.columns.go.sessions).toHaveLength(9);
+    expect(pm.columns.go.shown).toHaveLength(5);
+    expect(pm.columns.go.overflowCount).toBe(4);
 
     expect(pm.columns.wait.quiet).toBe(true);
     expect(pm.columns.wait.sessions).toHaveLength(8);
@@ -221,6 +231,120 @@ describe('deriveBoard', () => {
     const cso = vm.lanes[1]!;
     expect(cso.columns.done.shown).toHaveLength(5);
     expect(cso.columns.done.overflowCount).toBe(1);
+
+    // Column head counts and totalSessions still count ALL cards (folded ones included).
+    expect(vm.counts).toEqual({ stuck: 6, go: 9, wait: 8, done: 11 });
+    expect(vm.totalSessions).toBe(34);
+  });
+
+  it('never hides a stopped (blocked) or unanswered-ask card behind the fold, even when more than 5 exist', () => {
+    // Pure function check across every phase: 8 stopped cards + 3 plain cards -> shows all 8 stopped, hides only the 3 plain.
+    for (const phase of BOARD_PHASES) {
+      const eightStoppedPlusPlain = [
+        ...Array.from({ length: 8 }, (_, i) => ({
+          id: `${phase}_stop_${i}`,
+          title: `Stopped ${i}`,
+          phase,
+          line: null,
+          waitsOn: null,
+          stateAt: '2026-12-20T10:00:00Z',
+          parent: null,
+          hold: true,
+          hasAsk: true,
+        })),
+        ...Array.from({ length: 3 }, (_, i) => ({
+          id: `${phase}_plain_${i}`,
+          title: `Plain ${i}`,
+          phase,
+          line: null,
+          waitsOn: null,
+          stateAt: '2026-12-20T09:00:00Z',
+          parent: null,
+          hold: false,
+          hasAsk: false,
+        })),
+      ];
+      const folded = foldBoardColumn(eightStoppedPlusPlain, phase, 5);
+      expect(folded.shown.map((c) => c.id)).toEqual(
+        Array.from({ length: 8 }, (_, i) => `${phase}_stop_${i}`),
+      );
+      expect(folded.overflowCount).toBe(3);
+
+      // Pure 8 stopped cards with zero plain cards -> zero overflow.
+      const onlyEightStopped = eightStoppedPlusPlain.slice(0, 8);
+      const foldedOnlyStopped = foldBoardColumn(onlyEightStopped, phase, 5);
+      expect(foldedOnlyStopped.shown).toHaveLength(8);
+      expect(foldedOnlyStopped.overflowCount).toBe(0);
+
+      // 4 stopped + 3 unanswered-ask + 2 plain -> all 7 stopped/ask cards stay shown, 2 plain hidden.
+      const mixed = [
+        ...Array.from({ length: 4 }, (_, i) => ({
+          id: `${phase}_h_${i}`,
+          title: `Hold ${i}`,
+          phase,
+          line: null,
+          waitsOn: null,
+          stateAt: '2026-12-20T10:00:00Z',
+          parent: null,
+          hold: true,
+          hasAsk: true,
+        })),
+        ...Array.from({ length: 3 }, (_, i) => ({
+          id: `${phase}_a_${i}`,
+          title: `Ask ${i}`,
+          phase,
+          line: null,
+          waitsOn: null,
+          stateAt: '2026-12-20T09:30:00Z',
+          parent: null,
+          hold: false,
+          hasAsk: true,
+        })),
+        ...Array.from({ length: 2 }, (_, i) => ({
+          id: `${phase}_p_${i}`,
+          title: `Plain ${i}`,
+          phase,
+          line: null,
+          waitsOn: null,
+          stateAt: '2026-12-20T09:00:00Z',
+          parent: null,
+          hold: false,
+          hasAsk: false,
+        })),
+      ];
+      const foldedMixed = foldBoardColumn(mixed, phase, 5);
+      expect(foldedMixed.shown).toHaveLength(7);
+      expect(foldedMixed.shown.every((c) => c.hold || c.hasAsk)).toBe(true);
+      expect(foldedMixed.overflowCount).toBe(2);
+    }
+
+    // End-to-end through deriveBoard + deriveGlance: 8 stopped + 2 plain in `wait`, 6 with asks + 3 plain in `go`.
+    const sessions: BoardSession[] = [
+      ...Array.from({ length: 2 }, (_, i) => session(`w_plain_${i}`, 'pm', 'wait')),
+      ...Array.from({ length: 8 }, (_, i) => session(`w_stop_${i}`, 'pm', 'wait', { blocked: true })),
+      ...Array.from({ length: 3 }, (_, i) => session(`g_plain_${i}`, 'pm', 'go')),
+      ...Array.from({ length: 6 }, (_, i) => session(`g_ask_${i}`, 'pm', 'go', { asks_open: 1 })),
+    ];
+    const board = deriveBoard({ bots: [bot('pm', '产品经理')], sessions, asks: [] });
+    const glance = deriveGlance({ bots: [bot('pm', '产品经理')], sessions, asks: [] });
+
+    // All 8 stopped cards in `wait` stay shown; only 2 plain cards fold behind 「还有 2」.
+    expect(board.lanes[0]!.columns.wait.shown).toHaveLength(8);
+    expect(board.lanes[0]!.columns.wait.shown.every((c) => c.hold)).toBe(true);
+    expect(board.lanes[0]!.columns.wait.overflowCount).toBe(2);
+
+    // All 6 ask cards in `go` stay shown; only 3 plain cards fold behind 「还有 3」.
+    expect(board.lanes[0]!.columns.go.shown).toHaveLength(6);
+    expect(board.lanes[0]!.columns.go.shown.every((c) => c.hasAsk)).toBe(true);
+    expect(board.lanes[0]!.columns.go.overflowCount).toBe(3);
+
+    // Board counts and summary dots still reflect ALL 19 sessions.
+    expect(board.counts).toEqual({ stuck: 0, go: 9, wait: 10, done: 0 });
+    expect(board.totalSessions).toBe(19);
+    const goDots = glance.lanes[0]!.columns.find((c) => c.phase === 'go')!.dots;
+    const waitDots = glance.lanes[0]!.columns.find((c) => c.phase === 'wait')!.dots;
+    expect(goDots).toHaveLength(9);
+    expect(waitDots).toHaveLength(10);
   });
 
   it('selects the first non-empty column for phone landing and falls back to stuck when all columns are empty', () => {
@@ -388,8 +512,87 @@ describe('deriveBoard', () => {
     expect(otherGlanceLane.counts.reply).toBe(3);
     expect(otherGlanceLane.counts.read).toBe(1);
     expect(otherGlanceLane.topAsks.map((a) => a.id)).toEqual(['a_other_1', 'a_other_2']);
-    expect(otherGlanceLane.tail).toEqual({ kind: 'reply', count: 1 });
+    expect(otherGlanceLane.tail).toEqual({ kind: 'reply', count: 1, truncated: false });
     expect([...glance.warmSessionIds].sort()).toEqual(['other_wait_blk', 'pm_wait_blk']);
     expect(glance.openReplyCount).toBe(4);
+  });
+
+  it('keeps an idle Bot (no Session today and no ask) on the board in exact order while omitting it from the summary, and threads asksTruncated', () => {
+    const bots = [
+      bot('pub', '发布', '没有新版本'),
+      bot('pm', '产品经理', '在带 2.5'),
+      bot('sec', '安全', '无告警'),
+      bot('cso', '首席安全官', '安全收尾'),
+    ];
+    const sessions = [session('s_pm', 'pm', 'go')];
+    const asks = [ask('a_cso', 'cso', { when: 'today' })];
+
+    const glance = deriveGlance({ bots, sessions, asks, asksTruncated: true });
+    const board = deriveBoard({ bots, sessions, asks, asksTruncated: true });
+
+    // Summary lists only Bots with a Session today or a row in 找你.
+    expect(glance.lanes.map((l) => l.id)).toEqual(['pm', 'cso']);
+    // Board keeps every Bot lane in the same order so lanes never cross.
+    expect(board.lanes.map((l) => l.key)).toEqual(['pub', 'pm', 'sec', 'cso']);
+    expect(board.botCount).toBe(4);
+    expect(board.asksTruncated).toBe(true);
+    expect(board.lanes[3]).toMatchObject({ key: 'cso', askCount: 1, asksTruncated: true });
+    expect(board.lanes[0]).toMatchObject({ key: 'pub', askCount: 0, asksTruncated: true });
+  });
+
+  it('uses top-level total as given (including when synthesized cards are present) and passes one-level fields to BoardCard while deriveGlance tolerates them unchanged', () => {
+    const bots = [bot('pm', '产品经理', '带队中')];
+    const sessions: BoardSession[] = [
+      session('lead_1', 'pm', 'go', {
+        title: '主控任务',
+        under: ['s', 'g', 'g', 'd'],
+        under_total: 25,
+        under_counts: { s: 1, g: 2, w: 0, d: 22 },
+        synthesized: true,
+      }),
+      session('risen_1', 'pm', 'wait', {
+        title: '深层等待',
+        dispatched_by_title: '主控任务',
+        risen: true,
+        blocked: true,
+        asks_open: 1,
+      }),
+    ];
+
+    const boardWithTotal = deriveBoard({ bots, sessions, asks: [], total: 331 });
+    expect(boardWithTotal.totalSessions).toBe(331);
+    expect(boardWithTotal.counts).toEqual({ stuck: 0, go: 1, wait: 1, done: 0 });
+    expect(boardWithTotal.lanes[0]!.columns.go.sessions[0]).toMatchObject({
+      id: 'lead_1',
+      under: ['s', 'g', 'g', 'd'],
+      underTotal: 25,
+      underCounts: { s: 1, g: 2, w: 0, d: 22 },
+      risen: false,
+      synthesized: true,
+    });
+    expect(boardWithTotal.lanes[0]!.columns.wait.sessions[0]).toMatchObject({
+      id: 'risen_1',
+      parent: '主控任务',
+      risen: true,
+      under: [],
+      underTotal: 0,
+      hold: true,
+    });
+
+    // When synthesized cards exist, server `total` can be smaller than rendered card count: use `total` as given.
+    const boardSynthesizedTotal = deriveBoard({ bots, sessions, asks: [], total: 1 });
+    expect(boardSynthesizedTotal.totalSessions).toBe(1);
+
+    // When top-level `total` is omitted, fall back to rendered card count.
+    const boardWithoutTotal = deriveBoard({ bots, sessions, asks: [] });
+    expect(boardWithoutTotal.totalSessions).toBe(2);
+
+    // deriveGlance tolerates the new fields unchanged: a card is a card, column from `state`.
+    const glance = deriveGlance({ bots, sessions, asks: [] });
+    expect(glance.visible).toBe(true);
+    expect(glance.lanes[0]!.columns.map((c) => [c.phase, c.dots.map((d) => d.sessionId)])).toEqual([
+      ['go', ['lead_1']],
+      ['wait', ['risen_1']],
+    ]);
   });
 });

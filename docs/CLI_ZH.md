@@ -781,20 +781,22 @@ Session，且在目标 Session 已存在时仍然会被拒绝。
 此命令需要正在运行的服务，见[由服务执行的变更](#由服务执行的变更)。
 
 ```bash
-vibe agent run --agent release-reviewer --message 'Review the latest deployment result.'
+vibe agent run --agent release-reviewer --title 'Deploy review' --message 'Review the latest deployment result.'
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
 vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
 vibe agent run --session-id sesk8m4q2p7x --message 'The export finished. Share the summary.'
 vibe agent run --session-id sesk8m4q2p7x --queue --message 'Do this after the current turn.'
 vibe agent run --bot cso --message 'Review the new login flow for security risks.'
-vibe agent run --fork-session sesk8m4q2p7x --message 'Explore this alternate fix from the current context.'
+vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message 'Explore this alternate fix from the current context.'
 vibe agent run --bot cso --no-reply --message 'Record this deployment fact; no response is needed.'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
 
 没有 `--session-id` 也没有 fork 参数时，这次运行会为 `--agent` 新建一个后台
-Session；`--same-scope` 或 `--scope-id` 决定它的位置，`--visible` 让它面向用户。
+Session；`--same-scope` 或 `--scope-id` 决定它的位置，`--visible` 让它面向用户。`--title` 给新建或 fork 的 Session 命名，效果与 Agent 运行
+`vibe session update --title` 相同，用户之后改名仍然优先；与 `--session-id` 或 `--bot`
+一起使用会被拒绝，因为那个 Session 或伙伴已经有标题。
 
 指定现有 `--session-id` 或 `--bot` 时，默认是 P1：新消息会 steering 进活动 native Turn，
 Session 空闲时立即启动；只有明确拒绝后才回退到 P3。它不会打断活动 Turn，也不会
@@ -805,7 +807,7 @@ Session 空闲时立即启动；只有明确拒绝后才回退到 P3。它不会
 `--bot <handle>` 按代号给伙伴（Bot）的永久 Session 发消息（见 `vibe bot`），投递规则
 与 `--session-id` 相同。伙伴只有一个对话，
 用自己的模型：`--agent`、`--session-id`、fork 参数、`--model`、`--reasoning-effort`、
-位置参数、`--cwd` 和 `--close-after` 都不能与 `--bot` 一起使用。对同时是伙伴的
+`--title`、位置参数、`--cwd` 和 `--close-after` 都不能与 `--bot` 一起使用。对同时是伙伴的
 Agent，`--agent` 的含义不变：它新建该 Agent 的一个 Session，而不是给伙伴发消息。
 
 当一个新 Agent Session 需要从现有 Session 的 native backend 上下文分叉，而不是空白开始时，
