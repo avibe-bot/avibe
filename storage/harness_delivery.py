@@ -174,20 +174,69 @@ def mark_restart_holds(conn: Connection, run_ids: list[str]) -> None:
     ).values(metadata_json=func.json_set(metadata, "$.held_for_restart", func.json("true"))))
 
 
-def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:
+# One placeholder for the model sentence while the experiment is off by default.
+_LATE_INPUT = "input={position} {kind}={origin} delivered={delivered} delay={seconds}s"
+
+
+def late_task_hints(
+    conn: Connection, run_ids: list[str], *, trigger: str = "scheduled", delivery_ids: list[str] | None = None,
+) -> list[str]:
+    """Use the original clock fire or dispatch, not the latest Delivery attempt."""
+    from storage.background import _parse_iso_instant, task_schedule_generation
+    from storage.state_switches import quota_auto_continue_enabled
+
+    enabled = quota_auto_continue_enabled(conn)
+    if not enabled and trigger != "scheduled":
+        return []
+    sources = {"scheduled": ("scheduler",), "watch": ("watch",), "agent_run": ("agent", "cli")}
+    c = agent_runs.c
+    stmt = select(c.id, c.delivery_id, c.source_kind, c.run_type, c.metadata_json, c.created_at).where(c.id.in_(run_ids))
+    if not enabled:
+        stmt = stmt.where(c.run_type == "scheduled", c.source_kind == "scheduler").order_by(c.created_at, c.id)
+    try:
+        rows = {row.id: row for row in conn.execute(stmt)}
+    except Exception:
+        if not enabled:
+            raise
+        logging.getLogger(__name__).warning("Late timing lookup failed for Run=%s", run_ids[0] if run_ids else None)
+        return []
+    # Labels and bodies follow Delivery FIFO. Include the ordinal even for equal
+    # timestamps: the ordinary report-hint renderer deduplicates identical lines.
+    positions = {key: i for i, key in enumerate(delivery_ids or (), 1)}
     now = datetime.now(timezone.utc)
     result = []
-    for metadata, created_at in conn.execute(select(agent_runs.c.metadata_json, agent_runs.c.created_at).where(
-        agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled", agent_runs.c.source_kind == "scheduler",
-    ).order_by(agent_runs.c.created_at, agent_runs.c.id)):
+    for index, key in enumerate(run_ids if enabled else rows, 1):
+        row = rows.get(key)
+        if not row or row.run_type != trigger or row.source_kind not in sources.get(trigger, ()):
+            continue
+        if positions and row.delivery_id not in positions:
+            continue
+        scheduled = trigger == "scheduled"
         try:
-            facts = json.loads(metadata)
-            due = due_time(facts, created_at)
+            facts = json.loads(row.metadata_json) if scheduled else {}
+            if not isinstance(facts, dict):
+                facts = {}
+            if scheduled:
+                submitted = None
+                if enabled and not task_schedule_generation(facts):
+                    submitted = _parse_iso_instant(facts.get("quota_cron_due_at"))
+                due = submitted or due_time(facts, row.created_at)
+            else:
+                due = _parse_iso_instant(row.created_at)
+                if due is None:
+                    continue
             delay = now - due
-        except (ValueError, TypeError, KeyError):
+            if enabled and delay > TASK_IDLE_LIMIT:
+                result.append(_LATE_INPUT.format(
+                    position=positions.get(row.delivery_id, index), kind="due" if scheduled else "written",
+                    origin=due.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    delivered=now.strftime("%Y-%m-%dT%H:%M:%SZ"), seconds=int(delay.total_seconds()),
+                ))
+                continue
+        except (ValueError, TypeError, KeyError, OverflowError):
             # A missing/legacy timestamp must never prevent dispatch.
             continue
-        if delay > TASK_IDLE_LIMIT or (isinstance(facts, dict) and facts.get("held_for_restart") is True):
+        if delay > TASK_IDLE_LIMIT or facts.get("held_for_restart") is True:
             seconds = max(0, int(delay.total_seconds()))
             elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
             result.append(f"Scheduled for {due.isoformat()}; delivered {elapsed} late: "

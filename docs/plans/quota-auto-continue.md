@@ -116,8 +116,14 @@ Always on is the target. The build defaults `experimental.quota_auto_continue` t
 
 - [ ] Verify `waiting_for_quota` across a live restart and a repeated cut, including a shared Bot. The fields refresh on read; the board is not part of this change.
 - [x] The SQLite cron check supplements the existing scheduler guard. PID assignment does not release the slot; an accepted, retired or missing linked Delivery does not extend it. Who projects waits separately from the board's Bot liveness probe.
+- [ ] **Required before flag removal:** In a local Incus guest with the switch on, run a per-minute cron Agent Task. Hold its Session on a real quota refusal for ten minutes across one restart. Exactly one unstarted automatic firing waits; later ticks allocate no Run or Session. A manual `vibe task run` midway still runs. On release the waiting firing runs once with the late sentence. Verify `waiting_for_quota` in `vibe who` and the roster during the hold.
 - [ ] Exercise both Session policies with the real scheduler and transferred Runs. The guard does not discard existing backlog. The blocking Run's `quota_skipped_ticks` stores `count`, `first_due_at`, `last_due_at` and `samples` (first four and last four, no overlap). Within a schedule generation, submissions are assumed to advance in UTC due order. The recovery renderer must summarize omitted instants, not reconstruct or replay them.
 - [ ] Only submitted cron ticks have an observed due time. A direct callback without a submission uses the enqueue minute. No reconstruction of downtime or scheduler-coalesced ticks. File-backed stores retain their existing fence.
+
+**Q2c · Late Harness inputs.**
+
+- [x] Dispatch timing is independent of the optional `[Now]` header. The clock is sampled at batch preparation, not provider acknowledgement. Use the original Watch or Agent Run's creation time, a one-shot's scheduled time, or the submitted cron instant when captured. Older cron Runs fall back to the enqueue minute. Manual Task runs and callbacks are not clock fires.
+- [ ] Replace the single timing placeholder before flag removal. In local Incus, verify the stored input and wire request separately for late Task, Watch and Agent inputs across restart and carry, including equal bodies in FIFO order with `[Now]` off. This does not rewrite consumed context or list missed work.
 
 **Notice integration and regression.**
 

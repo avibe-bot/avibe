@@ -3886,10 +3886,14 @@ class SessionTurnManager:
                         ),
                     }
                 harness_hints.append(harness_hint(hint_spec, receiver=receiver_session_id))
-            if run_ids and any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
+            # Only dispatch inputs, never a continuation owning transferred Runs.
+            trigger = harness_sources[0].get("task_trigger_kind") if harness_sources else None
+            if run_ids and trigger in ("scheduled", "watch", "agent_run"):
                 from storage.harness_delivery import late_task_hints
 
-                harness_hints.extend(late_task_hints(conn, run_ids))
+                harness_hints.extend(late_task_hints(
+                    conn, run_ids, trigger=trigger, delivery_ids=[row["id"] for row in deliveries],
+                ))
             # Carried inputs say so first, in the same Harness lines (approved copy).
             carry_line = delivery_store.turn_carry_line(payloads)
             if carry_line:
