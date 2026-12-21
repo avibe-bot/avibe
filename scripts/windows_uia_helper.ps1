@@ -8,6 +8,7 @@ param(
     [string] $ForbiddenTextsFile = '',
     [switch] $WaitForExpected,
     [switch] $WaitForAbsent,
+    [switch] $ScrollToFind,
     [int] $MinNodes = 15,
     [int] $TimeoutSec = 30,
     [Parameter(Mandatory)][string] $OutputPath
@@ -61,6 +62,7 @@ public static class AvibeWinUiaNative {
     private const uint INPUT_KEYBOARD = 1;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const ushort VK_ESCAPE = 0x1B;
+    private const ushort VK_NEXT = 0x22;
     private const ushort VK_CONTROL = 0x11;
     private const ushort VK_OEM_COMMA = 0xBC;
 
@@ -89,6 +91,16 @@ public static class AvibeWinUiaNative {
         inputs[0].u.ki.wVk = VK_ESCAPE;
         inputs[1].type = INPUT_KEYBOARD;
         inputs[1].u.ki.wVk = VK_ESCAPE;
+        inputs[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
+        return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+    }
+
+    public static uint PressPageDown() {
+        var inputs = new INPUT[2];
+        inputs[0].type = INPUT_KEYBOARD;
+        inputs[0].u.ki.wVk = VK_NEXT;
+        inputs[1].type = INPUT_KEYBOARD;
+        inputs[1].u.ki.wVk = VK_NEXT;
         inputs[1].u.ki.dwFlags = KEYEVENTF_KEYUP;
         return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
     }
@@ -224,6 +236,7 @@ function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
     $readErrorCount = 0
     $badges = @()
     $matchedButtons = @()
+    $offscreenScrollTargets = @()
     $visibleRawNames = New-Object 'System.Collections.Generic.List[string]'
     $visibleNormBlobs = New-Object 'System.Collections.Generic.List[string]'
     $allRawNames = New-Object 'System.Collections.Generic.List[string]'
@@ -253,6 +266,9 @@ function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
 
             if (-not $isVisible) {
                 $offscreenSkipped += 1
+                if (($BtnRegex -and $name -match $BtnRegex) -or (-not [string]::IsNullOrWhiteSpace($name))) {
+                    $offscreenScrollTargets += @{ el = $el; name = $name }
+                }
                 continue
             }
 
@@ -293,6 +309,7 @@ function Walk-Tree([IntPtr]$Hwnd, [string]$VerHint, [string]$BtnRegex) {
         popover_count = $popoverCount
         badges = $badges
         matched_buttons = $matchedButtons
+        offscreen_scroll_targets = $offscreenScrollTargets
         visible_norm_blobs = $visibleNormBlobs.ToArray()
         visible_joined_norm = Normalize-UiText ([string]::Join(' ', $visibleRawNames.ToArray()))
         all_norm_blobs = $allNormBlobs.ToArray()
@@ -373,6 +390,38 @@ try {
             }
         }
         if ($ready) { break }
+        if ($ScrollToFind -and $tree.document_count -gt 0) {
+            $scrolled = $false
+            foreach ($cand in @($tree.offscreen_scroll_targets)) {
+                $candName = [string]$cand.name
+                $want = ($effectiveBtnRegex -and $candName -match $effectiveBtnRegex)
+                if (-not $want -and $expectedTexts.Count -gt 0) {
+                    $normCand = Normalize-UiText $candName
+                    foreach ($expText in $expectedTexts) {
+                        $normExp = Normalize-UiText $expText
+                        if ($normExp -and $normCand -and $normCand.Contains($normExp)) {
+                            $want = $true
+                            break
+                        }
+                    }
+                }
+                if ($want) {
+                    $scrollItem = $null
+                    if ($cand.el.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scrollItem)) {
+                        try {
+                            $scrollItem.ScrollIntoView()
+                            $scrolled = $true
+                            break
+                        } catch { }
+                    }
+                }
+            }
+            if (-not $scrolled) {
+                $null = [AvibeWinUiaNative]::SetForegroundWindow($hwnd)
+                Start-Sleep -Milliseconds 150
+                $null = [AvibeWinUiaNative]::PressPageDown()
+            }
+        }
         Start-Sleep -Milliseconds 1000
     }
 

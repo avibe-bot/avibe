@@ -126,9 +126,9 @@ function Load-I18nContract() {
         settings_title = Lookup-Dotted $en 'desktopTakeover.settings.title'
         settings_action = Lookup-Dotted $en 'desktopTakeover.settings.action'
         settings_managed_description = Lookup-Dotted $en 'desktopTakeover.settings.managedDescription'
+        settings_general_subtitle = Lookup-Dotted $en 'settings.general.subtitle'
         settings_general_language = Lookup-Dotted $en 'settings.general.languageTitle'
         settings_general_appearance = Lookup-Dotted $en 'settings.general.appearanceTitle'
-        settings_general_autosaved = Lookup-Dotted $en 'settings.general.autosaved'
         open_settings_label = Lookup-Dotted $en 'appShell.openControlPanel'
         forbidden_takeover_labels = @($forbidden.ToArray())
     }
@@ -708,7 +708,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         # Pre-write UIA text list files (loaded from ui/src/i18n/en.json).
         $askExpectedFile = Write-TextListFile 'ask-expected' @($copy.dialog_title, $copy.dialog_accept, $copy.dialog_decline)
         $askTitleOnlyFile = Write-TextListFile 'ask-title-only' @($copy.dialog_title)
-        $settingsGeneralFile = Write-TextListFile 'settings-general' @($copy.settings_general_language, $copy.settings_general_appearance, $copy.settings_general_autosaved)
+        $settingsGeneralFile = Write-TextListFile 'settings-general' @($copy.settings_general_subtitle, $copy.settings_general_language, $copy.settings_general_appearance)
         $settingsOfferFile = Write-TextListFile 'settings-offer' @($copy.settings_title, $copy.settings_action)
         $failedRestoredFile = Write-TextListFile 'failed-restored' @($copy.dialog_failed_restored)
         $settingsNavRegex = '^(' + [regex]::Escape($copy.open_settings_label) + '|Settings)$'
@@ -772,6 +772,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         $offerRowCheck = Invoke-UiaHelper $desktopProc.Id 'check-text' @{
             ExpectedTextsFile = $settingsOfferFile
             WaitForExpected = $true
+            ScrollToFind = $true
             TimeoutSec = 20
         }
         if ($offerRowCheck.exit -ne 0) { throw 'settings_takeover_row_missing_after_decline' }
@@ -791,6 +792,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         try {
             $reopenClick = Invoke-UiaHelper $desktopProc.Id 'click-button' @{
                 LabelRegex = $settingsActionRegex
+                ScrollToFind = $true
                 TimeoutSec = 20
             }
             if ($reopenClick.exit -ne 0) { throw 'settings_row_click_failed_for_fault' }
@@ -846,6 +848,7 @@ if ($effectiveMode -eq 'stage2_gate') {
         if ($openSet2.exit -ne 0) { throw 'settings_general_open_failed_for_accept' }
         $reopenClick2 = Invoke-UiaHelper $desktopProc.Id 'click-button' @{
             LabelRegex = $settingsActionRegex
+            ScrollToFind = $true
             TimeoutSec = 20
         }
         if ($reopenClick2.exit -ne 0) { throw 'settings_row_click_failed_for_accept' }
@@ -1092,7 +1095,7 @@ if ($effectiveMode -eq 'rc8_no_ask') {
         $runtimeId = $installed.runtime_id
 
         $forbiddenFile = Write-TextListFile 'rc8-forbidden' $copy.forbidden_takeover_labels
-        $settingsGeneralFile = Write-TextListFile 'rc8-settings-general' @($copy.settings_general_language, $copy.settings_general_appearance, $copy.settings_general_autosaved)
+        $settingsGeneralFile = Write-TextListFile 'rc8-settings-general' @($copy.settings_general_subtitle, $copy.settings_general_language, $copy.settings_general_appearance)
         $settingsNavRegex = '^(' + [regex]::Escape($copy.open_settings_label) + '|Settings)$'
         $migStateHost = Join-Path $appLocalDataDir 'desktop-migration.json'
 
