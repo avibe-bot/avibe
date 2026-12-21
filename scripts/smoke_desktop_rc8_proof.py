@@ -572,7 +572,10 @@ def evaluate_r3_unrecovered_fault_and_recovery(
         failures.append("r3_did_not_exit_unrecovered_card_to_workbench")
     if not recovered_ready_unmanaged:
         failures.append("r3_recovered_service_not_unmanaged")
-    relaunch_direct_workbench = relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+    relaunch_direct_workbench = (
+        not relaunch_ask_dialog_visible
+        and relaunch_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
+    )
     relaunch_ask_over_live_workbench = (
         relaunch_ask_dialog_visible
         and relaunch_ask_dismissed
@@ -1271,6 +1274,14 @@ def _has_ask_dialog(nodes: list[Any], copy: dict[str, Any]) -> bool:
     )
 
 
+def _has_any_ask_dialog_evidence(nodes: list[Any], copy: dict[str, Any]) -> bool:
+    return (
+        _contains_label(nodes, copy["dialog_title"])
+        or _contains_label(nodes, copy["dialog_accept"])
+        or _contains_label(nodes, copy["dialog_decline"])
+    )
+
+
 def _observe_r3_relaunch(
     *,
     pid: int,
@@ -1301,7 +1312,7 @@ def _observe_r3_relaunch(
 
     def _verify_decline(nodes: list[Any]) -> bool:
         _track_nodes(nodes)
-        return not _contains_label(nodes, copy["dialog_title"])
+        return not _has_any_ask_dialog_evidence(nodes, copy)
 
     ax_helper.activate_app(pid)
     deadline = time.monotonic() + timeout
@@ -1318,7 +1329,7 @@ def _observe_r3_relaunch(
     relaunch_ask_dismissed = False
     relaunch_post_dismiss_workbench_nodes = 0
 
-    if relaunch_workbench_nodes < MIN_WORKBENCH_WEB_NODES and relaunch_ask_dialog_visible:
+    if relaunch_ask_dialog_visible:
         decline_res = ax_helper.click_matching_element(
             pid,
             roles=frozenset({"AXButton"}),
@@ -1336,7 +1347,7 @@ def _observe_r3_relaunch(
                 post_nodes = _walk_and_track()
                 relaunch_post_dismiss_workbench_nodes = sum(1 for n in post_nodes if n.in_web_area)
                 if (
-                    not _contains_label(post_nodes, copy["dialog_title"])
+                    not _has_any_ask_dialog_evidence(post_nodes, copy)
                     and relaunch_post_dismiss_workbench_nodes >= MIN_WORKBENCH_WEB_NODES
                 ):
                     relaunch_ask_dismissed = True
