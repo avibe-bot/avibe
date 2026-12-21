@@ -118,6 +118,23 @@ export function offersContinueOnVibey(
   return isRetryableFailureNotice(message) && message.metadata?.failure_next_step === 'continue_on_vibey';
 }
 
+// The quota continuation a failure notice is waiting on (``content.quota_continuation``,
+// derived on the server): the Session continues by itself once the quota is back, so
+// the notice offers to cancel that instead of Retry. Absent, or in any state but
+// ``pending``, once there is none to cancel.
+export function pendingQuotaContinuationId(
+  message: TerminalAgentMessageCandidate & { source?: string | null; content?: unknown },
+): string | null {
+  if (!isBackendFailureNotice(message)) return null;
+  const content = message.content;
+  const continuation = content && typeof content === 'object'
+    ? (content as { quota_continuation?: { id?: unknown; state?: unknown } }).quota_continuation
+    : undefined;
+  return continuation?.state === 'pending' && typeof continuation.id === 'string' && continuation.id
+    ? continuation.id
+    : null;
+}
+
 // The Retry states in which the notice's continuation is admitted: it was queued,
 // claimed, or accepted into a Turn. ``reserved`` and ``retired`` are not.
 export const ADMITTED_RETRY_STATES: readonly string[] = ['queued', 'claimed', 'accepted'];
