@@ -66,6 +66,7 @@ def test_agent_run_main_is_db_free_and_forwards_raw_context(monkeypatch, capsys,
     assert attempts == []
     assert len(sent) == 1
     request = ControlRequest.from_payload(sent[0])
+    assert "title" not in request.arguments  # Older controllers reject unknown keys, even null.
     assert request.caller_env["AVIBE_SESSION_ID"] == "ses_caller"
     assert (request.caller_env.get("AVIBE_CALLER_RESOURCE_CONTEXT") == "{not-json") is remote
     assert "AVIBE_HOME" not in request.caller_env
