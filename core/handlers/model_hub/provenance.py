@@ -1197,6 +1197,11 @@ class GatewayTurnTerminalizer:
     def mark_stream_started(self) -> None:
         self._stream_started = True
 
+    def record_quota_cut(self, evidence: QuotaCutEvidence) -> None:
+        """Attach a quota cut to the attempt this request just surfaced."""
+
+        self._registry.record_attempt_quota_cut(self.turn_id, request_id=self._request_id, evidence=evidence)
+
     def update_recovery(self, snapshot: dict | None) -> None:
         if self._recovery_closed:
             return
@@ -3292,6 +3297,29 @@ class TurnCorrelationRegistry:
                     **detail,
                 }
                 trace.terminal_error_by = (request_id, trace.terminal_error)
+
+    def record_attempt_quota_cut(
+        self, turn_id: Optional[str], *, request_id: str, evidence: QuotaCutEvidence,
+    ) -> None:
+        """Name a surfaced attempt's quota cut before its terminal projection is produced.
+
+        The caller can read the forwarded quota frame and report the failure
+        while settlement still runs; that acknowledgement freezes the Turn and
+        keeps the same terminal error, so the cut still applies to it. A
+        replacing backend error, a Stop or a newer attempt does not.
+        """
+
+        if turn_id is None:
+            return
+        with self._lock:
+            trace = self._traces.get(turn_id)
+            if (
+                trace is None or trace.outcome_frozen == "user_cancellation"
+                or trace.terminal_error is None or trace.terminal_error_by is None
+                or trace.terminal_error_by[0] != request_id or trace.terminal_error_by[1] is not trace.terminal_error
+            ):
+                return
+            trace.ending_quota_cut = evidence
 
     def withdraw_terminal_error(self, turn_id: Optional[str], *, request_id: str) -> None:
         """Drop the terminal a handed-back request surfaced; it did not end the turn."""

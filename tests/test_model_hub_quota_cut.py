@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -27,7 +28,7 @@ from core.handlers.model_hub.service import ModelHubError
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from core.run_settlement import SETTLED_BY_STOPPED, SETTLED_BY_TERMINAL_RESULT
 from modules.agents.model_hub import ModelHubRuntimeRouter
-from tests.test_model_hub_l3 import InvokeHandle, _outcome, _source
+from tests.test_model_hub_l3 import InvokeHandle, LiveInvokeHandle, _outcome, _source
 from tests.test_model_hub_retry_lifecycle import configured_service, gateway_client
 from tests.test_model_hub_vibey_consumer import _vibey_service
 
@@ -279,6 +280,71 @@ async def test_a_streamed_quota_on_a_route_that_now_owes_an_action_is_not_a_cut(
     assert (facts is not None) is backup_runnable
     if backup_runnable:
         assert (facts.source_id, facts.stream_started) == (TEAM, True)
+
+
+@pytest.mark.parametrize("interleaving,cut", [
+    ("acknowledged_before_settlement", True),
+    ("acknowledged_after_eof", True),
+    ("replaced_by_a_newer_backend_error", False),
+    ("stopped", False),
+    ("stale_peer_open", False),
+    # The report arrives before the attempt settled at all: it is the Turn's own ending.
+    ("reported_before_the_attempt_settled", False),
+])
+async def test_a_streamed_quota_survives_an_acknowledgement_that_outruns_its_settlement(tmp_path, interleaving, cut):
+    service, clock, models = configured_service(tmp_path, sources=[_source(TEAM, "Team")])
+    service.adapter.live_handles.append(LiveInvokeHandle(
+        _quota(TEAM, http_status=200, stream_started=True),
+        (b'data: {"type":"response.output_text.delta","sequence_number":1,"delta":"partial"}\n\n',),
+    ))
+    paused, release = asyncio.Event(), asyncio.Event()
+    # The caller already holds the forwarded quota frame while the held step runs.
+    step = "_classify_credential_outcome" if interleaving == "reported_before_the_attempt_settled" else "_settle_fallback_source"
+    original = getattr(service, step)
+
+    async def held(*args, **kwargs):
+        paused.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    setattr(service, step, held)
+    async with gateway_client(service, "codex", models["codex"]) as (gateway, client, url, headers):
+        registry = gateway.correlation
+
+        async def post():
+            async with client.post(url, headers=headers, json={"model": "shared-model", "stream": True}) as response:
+                await response.read()
+
+        def acknowledge():
+            registry.fail_hub_attempt(TURN, error_kind="provider_error", diagnostic="quota reached")
+
+        request = asyncio.create_task(post())
+        await asyncio.wait_for(paused.wait(), 10)
+        if interleaving == "acknowledged_before_settlement":
+            acknowledge()
+            # What the dispatcher reads when the backend's terminal result arrives now.
+            early = registry.quota_cut_facts(TURN, backend="codex")
+            assert early is not None and (early.source_id, early.stream_started) == (TEAM, True)
+        elif interleaving == "reported_before_the_attempt_settled":
+            acknowledge()
+        elif interleaving == "replaced_by_a_newer_backend_error":
+            registry.gateway_terminalizer(backend="codex", token=headers["Authorization"].removeprefix("Bearer "))
+            acknowledge()
+        elif interleaving == "stopped":
+            registry.close_turn_admission(TURN, settled_by=SETTLED_BY_STOPPED)
+        elif interleaving == "stale_peer_open":
+            registry.gateway_terminalizer(backend="codex", token=headers["Authorization"].removeprefix("Bearer "))
+        release.set()
+        await asyncio.wait_for(request, 10)
+        if interleaving == "acknowledged_after_eof":
+            acknowledge()
+        facts = registry.quota_cut_facts(TURN, backend="codex")
+
+    assert (facts is not None) is cut
+    if cut:
+        assert (facts.source_id, facts.source_label, facts.stream_started, facts.model_output_possible) == (
+            TEAM, "Team", True, True,
+        )
 
 
 def _vibey_router(tmp_path, handles):

@@ -8361,6 +8361,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             reasoning_effort=reasoning_effort,
         )
         source_label = self._source_label(config, source_id)
+        quota_cut = self._attempt_quota_cut(
+            backend=backend, model_id=model_id, source_id=source_id, source_label=source_label,
+            reasoning_effort=reasoning_effort, decision=decision, outcome=outcome, resolution=resolution,
+        )
         return replace(
             produce_turn_outcome(
                 "turn.streamed_fallback",
@@ -8373,11 +8377,37 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     model_id=source_model_id, inventory_member=inventory_member,
                 ),
             ),
-            # A route that now owes the user an action is no quota cut, even when
-            # the declined transition leaves this projection without supply facts.
-            quota_cut=attempt_quota_cut(
-                decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
-            ) if resolution.supply_status != "interrupted" else None,
+            quota_cut=quota_cut,
+        )
+
+    def _attempt_quota_cut(
+        self,
+        *,
+        backend: BackendName,
+        model_id: str,
+        source_id: str,
+        source_label: str,
+        reasoning_effort: str | None,
+        decision: ResolutionDecision,
+        outcome: RawCallOutcome,
+        resolution: ModelHubTurnResolution | None = None,
+    ) -> QuotaCutEvidence | None:
+        """A surfaced attempt's quota cut, unless its route now owes the user an action.
+
+        An interrupted route is no quota cut, even when a declined Source
+        transition leaves the projection without supply facts.
+        """
+
+        if decision.reason != "quota_exhausted":
+            return None
+        if resolution is None:
+            _config, resolution = self._inspect_terminal_chain(
+                backend=backend, model_id=model_id, reasoning_effort=reasoning_effort,
+            )
+        if resolution.supply_status == "interrupted":
+            return None
+        return attempt_quota_cut(
+            decision, outcome, requested_model=model_id, source_id=source_id, source_label=source_label,
         )
 
     @staticmethod
@@ -8533,13 +8563,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         termination_origin: HandleTerminationOrigin,
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
         allow_buffered_replay: bool = False,
+        record_quota_cut: Callable[[QuotaCutEvidence], None] | None = None,
     ) -> HandleSettlement:
         """Settle every consumed hub handle before its terminal facts are exposed."""
 
         try:
             return await self._settle_handle_outcome(
                 resolved, outcome, termination_origin=termination_origin, record_attempt=record_attempt,
-                allow_buffered_replay=allow_buffered_replay,
+                allow_buffered_replay=allow_buffered_replay, record_quota_cut=record_quota_cut,
             )
         finally:
             if resolved is not None:
@@ -8553,6 +8584,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         termination_origin: HandleTerminationOrigin,
         record_attempt: Callable[[RawCallOutcome, ResolutionDecision], None],
         allow_buffered_replay: bool,
+        record_quota_cut: Callable[[QuotaCutEvidence], None] | None = None,
     ) -> HandleSettlement:
         observed_output = False
         if resolved is not None and resolved.handle is not None and not allow_buffered_replay:
@@ -8610,6 +8642,17 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 backend=resolved.backend, model_id=resolved.requested_model_id, target_model_id=resolved.model_id,
             )
         record_attempt(outcome, decision)
+        if record_quota_cut is not None and decision.action == "surface":
+            # The caller may already hold the forwarded quota frame and report the
+            # failure while settlement below is still running. Record the cut now,
+            # in the same step as its attempt, so that report cannot outrun it.
+            quota_cut = self._attempt_quota_cut(
+                backend=resolved.backend, model_id=resolved.requested_model_id,
+                source_id=resolved.source_id, source_label=resolved.source_label,
+                reasoning_effort=resolved.routing_effort, decision=decision, outcome=outcome,
+            )
+            if quota_cut is not None:
+                record_quota_cut(quota_cut)
         if decision.action == "return":
             if self._verified_recovery_outcome(outcome):
                 await self._record_recovery_success(
