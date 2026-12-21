@@ -4,6 +4,7 @@
 // open the same Workbench ask dialog and refresh when status changes.
 
 import type { TFunction } from 'i18next';
+import { selectBootstrapPlatform, type BootstrapPlatform } from '../desktop/bootstrapView';
 import type { DesktopTakeoverOutcome, DesktopTakeoverStatus } from './desktopShell';
 import type { TranslationKey } from '../i18n/types';
 
@@ -40,8 +41,25 @@ function stripLeadingV(version: string): string {
   return version.trim().replace(/^v/i, '');
 }
 
+function currentDesktopPlatform(): BootstrapPlatform | undefined {
+  return typeof navigator === 'undefined' ? undefined : selectBootstrapPlatform(navigator);
+}
+
+/** Translation key for the restored-failure dialog copy, picked by desktop OS. */
+export function failedRestoredTranslationKey(
+  platform: BootstrapPlatform | undefined = currentDesktopPlatform(),
+): TranslationKey {
+  return platform === 'windows'
+    ? 'desktopTakeover.dialog.failedRestoredWindows'
+    : 'desktopTakeover.dialog.failedRestored';
+}
+
 /** Formats a refusal outcome discovered at press time into its localized sentence. */
-export function formatRefusalOutcomeMessage(t: TFunction, outcome: DesktopTakeoverOutcome): string {
+export function formatRefusalOutcomeMessage(
+  t: TFunction,
+  outcome: DesktopTakeoverOutcome,
+  platform: BootstrapPlatform | undefined = currentDesktopPlatform(),
+): string {
   if (outcome.code === 'refused_newer_runtime') {
     const runtimeVersion = stripLeadingV(outcome.runtime_version);
     const appVersion = stripLeadingV(outcome.app_version);
@@ -64,7 +82,11 @@ export function formatRefusalOutcomeMessage(t: TFunction, outcome: DesktopTakeov
     case 'refused_target_changed':
       return t('desktopTakeover.dialog.refused.targetChanged');
     case 'refused_pending_recovery':
-      return t('desktopTakeover.dialog.refused.pendingRecovery');
+      return t(
+        platform === 'windows'
+          ? 'desktopTakeover.dialog.refused.pendingRecoveryWindows'
+          : 'desktopTakeover.dialog.refused.pendingRecovery',
+      );
     default:
       return t('desktopTakeover.dialog.refused.generic');
   }
@@ -79,30 +101,48 @@ export function isPreStopFailedRestored(outcome: Extract<DesktopTakeoverOutcome,
  *  Uses the engine-provided `unrecovered_kind` discriminator so the dialog always agrees with the card. */
 export function unrecoveredFallbackTranslationKey(
   outcome: Extract<DesktopTakeoverOutcome, { code: 'failed_restore_incomplete' }>,
+  platform: BootstrapPlatform | undefined = currentDesktopPlatform(),
 ): TranslationKey {
+  const isWindows = platform === 'windows';
   if (outcome.unrecovered_kind === 'reinstall_cli') {
-    return 'desktopTakeover.dialog.unrecoveredReinstall';
+    return isWindows
+      ? 'desktopTakeover.dialog.unrecoveredReinstallWindows'
+      : 'desktopTakeover.dialog.unrecoveredReinstall';
   }
   if (outcome.unrecovered_kind === 'desktop_reopen') {
-    return 'desktopTakeover.dialog.unrecoveredDesktop';
+    return isWindows
+      ? 'desktopTakeover.dialog.unrecoveredDesktopWindows'
+      : 'desktopTakeover.dialog.unrecoveredDesktop';
   }
   if (outcome.unrecovered_kind === 'cli_launcher_intact') {
-    return 'desktopTakeover.dialog.unrecoveredCli';
+    return isWindows
+      ? 'desktopTakeover.dialog.unrecoveredCliWindows'
+      : 'desktopTakeover.dialog.unrecoveredCli';
   }
-  return DESKTOP_UNRECOVERED_STEPS.has(outcome.failed_step)
-    ? 'desktopTakeover.dialog.unrecoveredDesktop'
+  if (DESKTOP_UNRECOVERED_STEPS.has(outcome.failed_step)) {
+    return isWindows
+      ? 'desktopTakeover.dialog.unrecoveredDesktopWindows'
+      : 'desktopTakeover.dialog.unrecoveredDesktop';
+  }
+  return isWindows
+    ? 'desktopTakeover.dialog.unrecoveredCliWindows'
     : 'desktopTakeover.dialog.unrecoveredCli';
 }
 
 /** Maps a pre-check refusal code known in advance to its short Settings row reason key. */
-export function settingsRefusalReasonKey(refusalCode: string): TranslationKey {
+export function settingsRefusalReasonKey(
+  refusalCode: string,
+  platform: BootstrapPlatform | undefined = currentDesktopPlatform(),
+): TranslationKey {
   switch (refusalCode) {
     case 'newer_runtime':
       return 'desktopTakeover.settings.reasons.newerRuntime';
     case 'database_ahead':
       return 'desktopTakeover.settings.reasons.databaseAhead';
     case 'pending_recovery':
-      return 'desktopTakeover.settings.reasons.pendingRecovery';
+      return platform === 'windows'
+        ? 'desktopTakeover.settings.reasons.pendingRecoveryWindows'
+        : 'desktopTakeover.settings.reasons.pendingRecovery';
     case 'version_check_unavailable':
       return 'desktopTakeover.settings.reasons.versionCheckUnavailable';
     case 'database_check_unavailable':

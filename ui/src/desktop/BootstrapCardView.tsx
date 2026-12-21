@@ -18,6 +18,7 @@ import { applyBootstrapCardView, mountBootstrapCard, type BootstrapCardElements 
 import {
   projectBootstrapCard,
   type BootstrapCatalog,
+  type BootstrapPlatform,
   type BootstrapStatus,
 } from './bootstrapView';
 
@@ -30,12 +31,14 @@ export interface BootstrapCardViewProps {
   status: BootstrapStatus | null;
   slow?: boolean;
   unavailable?: boolean;
+  platform?: BootstrapPlatform;
 }
 
 export function BootstrapCardView({
   status,
   slow = false,
   unavailable = false,
+  platform,
 }: BootstrapCardViewProps) {
   const { i18n } = useTranslation();
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -58,10 +61,10 @@ export function BootstrapCardView({
     if (!card) return;
     applyBootstrapCardView(
       card,
-      projectBootstrapCard(status, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL }),
+      projectBootstrapCard(status, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL, platform }),
       catalog,
     );
-  }, [catalog, slow, status, unavailable]);
+  }, [catalog, platform, slow, status, unavailable]);
 
   return <div ref={hostRef} className="size-full" />;
 }

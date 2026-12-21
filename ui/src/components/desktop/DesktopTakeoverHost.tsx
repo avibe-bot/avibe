@@ -9,6 +9,7 @@ import { useInstanceAuthorization } from '../../context/InstanceAuthorizationCon
 import { useToast } from '../../context/ToastContext';
 import { desktopMigrationActions, isDesktopShell } from '../../lib/desktopShell';
 import {
+  failedRestoredTranslationKey,
   formatRefusalOutcomeMessage,
   isPreStopFailedRestored,
   isTakeoverUnsupportedPlatform,
@@ -67,7 +68,7 @@ export function DesktopTakeoverHost() {
           outcomeConsumedRef.current = true;
           const message = isPreStopFailedRestored(status.last_outcome)
             ? translate('desktopTakeover.dialog.refused.generic')
-            : translate('desktopTakeover.dialog.failedRestored');
+            : translate(failedRestoredTranslationKey());
           setMode({ kind: 'failed', message });
           void actions.ackOutcome(status.last_outcome_id).catch(() => {});
           return;
@@ -141,7 +142,7 @@ export function DesktopTakeoverHost() {
       if (outcome.code === 'failed_restored') {
         const message = isPreStopFailedRestored(outcome)
           ? translate('desktopTakeover.dialog.refused.generic')
-          : translate('desktopTakeover.dialog.failedRestored');
+          : translate(failedRestoredTranslationKey());
         setMode({ kind: 'failed', message });
         notifyDesktopTakeoverStatusChanged();
         return;

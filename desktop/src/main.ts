@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { applyBootstrapCardView, bindBootstrapCard } from '@/desktop/bootstrapDom'
 import {
   projectBootstrapCard,
+  selectBootstrapPlatform,
   selectLocale,
   type BootstrapCardView,
   type BootstrapCatalog,
@@ -22,6 +23,7 @@ const root = document.documentElement
 const card = bindBootstrapCard(document, root)
 const { messageEl, hintEl, retryEl, helpEl } = card
 const locale = selectLocale(navigator.languages)
+const platform = selectBootstrapPlatform(navigator)
 const catalog = __DESKTOP_BOOTSTRAP_CATALOGS__[locale]
 
 /** When a reader of a still-starting window may start to wonder. */
@@ -34,7 +36,7 @@ let unavailable = false
 let lastStatus: BootstrapStatus | null = null
 
 root.lang = locale
-applyView(projectBootstrapCard(null, catalog, { slow: false, unavailable: false, supportEmail: SUPPORT_EMAIL }))
+applyView(projectBootstrapCard(null, catalog, { slow: false, unavailable: false, supportEmail: SUPPORT_EMAIL, platform }))
 let slowTimer = 0
 startSlowClock()
 
@@ -60,12 +62,12 @@ function render(status: BootstrapStatus): void {
     startSlowClock()
   }
   retryEl.disabled = false
-  applyView(projectBootstrapCard(status, catalog, { slow, unavailable: false, supportEmail: SUPPORT_EMAIL }))
+  applyView(projectBootstrapCard(status, catalog, { slow, unavailable: false, supportEmail: SUPPORT_EMAIL, platform }))
 }
 
 /** The second line appears only while the app is still starting, and only once the wait is long. */
 function showSlowHint(): void {
-  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL }))
+  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable, supportEmail: SUPPORT_EMAIL, platform }))
 }
 
 /** The page's state before the first status arrives: the app is starting. */
@@ -73,7 +75,7 @@ function renderStarting(): void {
   unavailable = false
   lastStatus = null
   retryEl.disabled = false
-  applyView(projectBootstrapCard(null, catalog, { slow, unavailable: false, supportEmail: SUPPORT_EMAIL }))
+  applyView(projectBootstrapCard(null, catalog, { slow, unavailable: false, supportEmail: SUPPORT_EMAIL, platform }))
 }
 
 retryEl.addEventListener('click', () => {
@@ -154,7 +156,7 @@ function start(): Promise<void> {
 function reportUnavailable(error: unknown): void {
   console.error('bootstrap command failed', error)
   unavailable = true
-  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable: true, supportEmail: SUPPORT_EMAIL }))
+  applyView(projectBootstrapCard(lastStatus, catalog, { slow, unavailable: true, supportEmail: SUPPORT_EMAIL, platform }))
 }
 
 void start()

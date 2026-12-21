@@ -275,10 +275,23 @@ impl MigrationStore {
         })
     }
 
-    /// Clears the `in_progress` journal after a fully verified rollback.
+    /// Clears the `in_progress` journal without dismissing the offer (used when
+    /// a pre-stop target-changed refusal aborts before any rollback).
     pub fn clear_in_progress(&self, avibe_home: &Path) -> bool {
         self.try_update_home(avibe_home, |record| {
             record.in_progress = None;
+            true
+        })
+    }
+
+    /// Atomically clears the `in_progress` journal and marks the first-open
+    /// offer answered (`offer_dismissed = true`) after a fully verified
+    /// rollback, so neither an immediate nor a recovered rollback re-prompts on
+    /// the next launch.
+    pub fn record_rolled_back(&self, avibe_home: &Path) -> bool {
+        self.try_update_home(avibe_home, |record| {
+            record.in_progress = None;
+            record.offer_dismissed = true;
             true
         })
     }
@@ -1106,7 +1119,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             );
             let reconciled = reconcile_autostart_restored(ops, &launcher, &checked_home).await;
             let cleared = if reconciled {
-                store.clear_in_progress(&checked_home)
+                store.record_rolled_back(&checked_home)
             } else {
                 false
             };
@@ -1206,7 +1219,7 @@ pub async fn run_takeover<O: TakeoverOps>(
             true
         };
         let cleared = if autostart_restored {
-            store.clear_in_progress(&checked_home)
+            store.record_rolled_back(&checked_home)
         } else {
             false
         };
@@ -1734,7 +1747,7 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
         } else {
             true
         };
-        if autostart_restored && store.clear_in_progress(checked_home) {
+        if autostart_restored && store.record_rolled_back(checked_home) {
             log.record(
                 "migration.journal_recovery",
                 &[
@@ -1787,7 +1800,7 @@ pub async fn recover_pending_journal<O: TakeoverOps>(
         } else {
             true
         };
-        if autostart_restored && store.clear_in_progress(checked_home) {
+        if autostart_restored && store.record_rolled_back(checked_home) {
             log.record(
                 "migration.journal_recovery",
                 &[
@@ -1987,7 +2000,7 @@ async fn rollback<O: TakeoverOps>(
     //    succeeded (preserve pending journal if any restoration check failed).
     let all_restored = service_restored && adoption_restored && autostart_restored;
     let journal_cleared = if all_restored {
-        store.clear_in_progress(checked_home)
+        store.record_rolled_back(checked_home)
     } else {
         false
     };
@@ -6164,6 +6177,295 @@ mod tests {
         );
         assert!(store.has_pending_journal(&home));
         assert!(!ops.events().contains(&"stop_bundled_for_rollback".to_owned()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rolled_back_takeover_marks_offer_answered_across_immediate_and_recovery_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let launcher = PathBuf::from("/Users/test/.local/bin/vibe");
+
+        // 1. Immediate rollback (post-stop `BundledReady` -> `FailedRestored`):
+        //    marks `offer_dismissed = true`, clears journal, keeps `migrated_at = None`,
+        //    suppresses first-open Ask (`should_prompt = false`), and leaves Settings eligible.
+        let home_imm = root.path().join("home-immediate");
+        fs::create_dir_all(&home_imm).unwrap();
+        let store_imm = MigrationStore::new(root.path().join("store-immediate.json"));
+        let ops_imm = FakeTakeoverOps::new(
+            home_imm.clone(),
+            FaultConfig {
+                initial_autostart: Some(AutostartState::Disabled),
+                bundled_result: Some(BundledStartResult::Failed {
+                    step: TakeoverStep::BundledReady,
+                    reason: Some(TakeoverFailureReason::BundledNotReady),
+                    spawned: true,
+                }),
+                ..Default::default()
+            },
+        );
+        let (outcome, ready) =
+            run_takeover(&ops_imm, &store_imm, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert!(ready.is_none());
+        assert_eq!(
+            outcome,
+            TakeoverOutcome::FailedRestored {
+                failed_step: TakeoverStep::BundledReady,
+                reason: Some(TakeoverFailureReason::BundledNotReady),
+            }
+        );
+        let rec_imm = store_imm
+            .load_for_home(&home_imm)
+            .expect("record after immediate rollback");
+        assert!(rec_imm.offer_dismissed, "immediate rollback must mark offer answered");
+        assert!(rec_imm.in_progress.is_none());
+        assert!(rec_imm.migrated_at.is_none());
+        let status_imm = inspect_offer_status(&ops_imm, &store_imm, true, false, None).await;
+        assert!(status_imm.eligible, "Settings > General row must remain eligible");
+        assert!(!status_imm.should_prompt, "first-open Ask must not re-offer");
+        assert!(!status_imm.managed_by_desktop);
+        assert!(status_imm.refusal_code.is_none());
+
+        // 2. Immediate rollback (pre-stop `AutostartOff` -> `FailedRestored`):
+        let home_as = root.path().join("home-autostart");
+        fs::create_dir_all(&home_as).unwrap();
+        let store_as = MigrationStore::new(root.path().join("store-autostart.json"));
+        let ops_as = FakeTakeoverOps::new(
+            home_as.clone(),
+            FaultConfig {
+                initial_autostart: Some(AutostartState::Enabled),
+                autostart_off_leaves_loaded: true,
+                ..Default::default()
+            },
+        );
+        let (outcome_as, _) =
+            run_takeover(&ops_as, &store_as, &BootstrapLog::disabled(), fast_timeouts(), |_| {}).await;
+        assert_eq!(
+            outcome_as,
+            TakeoverOutcome::FailedRestored {
+                failed_step: TakeoverStep::AutostartOff,
+                reason: Some(TakeoverFailureReason::AutostartDisableFailed),
+            }
+        );
+        let rec_as = store_as
+            .load_for_home(&home_as)
+            .expect("record after autostart rollback");
+        assert!(rec_as.offer_dismissed, "autostart rollback must mark offer answered");
+        assert!(rec_as.in_progress.is_none());
+        assert!(rec_as.migrated_at.is_none());
+        assert!(!store_as.should_prompt_for_home(&home_as));
+
+        // 3. Recovery rollback Case (b): crashed attempt left journal, script service stayed Held + Unmanaged.
+        let home_rec_b = root.path().join("home-recovery-b");
+        fs::create_dir_all(&home_rec_b).unwrap();
+        let store_rec_b = MigrationStore::new(root.path().join("store-recovery-b.json"));
+        assert!(store_rec_b.begin_in_progress(
+            &home_rec_b,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal_b = store_rec_b.load_for_home(&home_rec_b).unwrap().in_progress.unwrap();
+        let ops_rec_b = FakeTakeoverOps::new(
+            home_rec_b.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                initial_autostart: Some(AutostartState::Disabled),
+                ..Default::default()
+            },
+        );
+        *ops_rec_b.bundled_presence.lock().unwrap() = Presence::Unmanaged;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_rec_b,
+                &store_rec_b,
+                &home_rec_b,
+                &journal_b,
+                &BootstrapLog::disabled(),
+                fast_timeouts(),
+            )
+            .await,
+            JournalRecoveryOutcome::RolledBack
+        );
+        let rec_b = store_rec_b.load_for_home(&home_rec_b).expect("record after case (b)");
+        assert!(
+            rec_b.offer_dismissed,
+            "case (b) recovery rollback must mark offer answered"
+        );
+        assert!(rec_b.in_progress.is_none());
+        assert!(rec_b.migrated_at.is_none());
+        let status_b = inspect_offer_status(&ops_rec_b, &store_rec_b, true, false, None).await;
+        assert!(
+            status_b.eligible,
+            "Settings > General row must remain eligible after recovery"
+        );
+        assert!(
+            !status_b.should_prompt,
+            "relaunch after case (b) rollback must not re-offer Ask"
+        );
+        assert!(status_b.refusal_code.is_none());
+
+        // 4. Recovery rollback Case (c): crashed attempt left journal, home empty (Free + Absent) -> restarted script.
+        let home_rec_c = root.path().join("home-recovery-c");
+        fs::create_dir_all(&home_rec_c).unwrap();
+        let store_rec_c = MigrationStore::new(root.path().join("store-recovery-c.json"));
+        assert!(store_rec_c.begin_in_progress(
+            &home_rec_c,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal_c = store_rec_c.load_for_home(&home_rec_c).unwrap().in_progress.unwrap();
+        let ops_rec_c = FakeTakeoverOps::new(
+            home_rec_c.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Absent),
+                initial_autostart: Some(AutostartState::Disabled),
+                ..Default::default()
+            },
+        );
+        *ops_rec_c.bundled_presence.lock().unwrap() = Presence::Absent;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_rec_c,
+                &store_rec_c,
+                &home_rec_c,
+                &journal_c,
+                &BootstrapLog::disabled(),
+                fast_timeouts(),
+            )
+            .await,
+            JournalRecoveryOutcome::RolledBack
+        );
+        let rec_c = store_rec_c.load_for_home(&home_rec_c).expect("record after case (c)");
+        assert!(
+            rec_c.offer_dismissed,
+            "case (c) recovery rollback must mark offer answered"
+        );
+        assert!(rec_c.in_progress.is_none());
+        assert!(rec_c.migrated_at.is_none());
+        let status_c = inspect_offer_status(&ops_rec_c, &store_rec_c, true, false, None).await;
+        assert!(
+            status_c.eligible,
+            "Settings > General row must remain eligible after case (c)"
+        );
+        assert!(
+            !status_c.should_prompt,
+            "relaunch after case (c) rollback must not re-offer Ask"
+        );
+        assert!(status_c.refusal_code.is_none());
+
+        // 5. Negative: incomplete rollback (live `FailedRestoreIncomplete` AND recovery `RollbackIncomplete`)
+        //    must NEVER mark `offer_dismissed = true` and must preserve `in_progress`.
+        let home_inc_live = root.path().join("home-incomplete-live");
+        fs::create_dir_all(&home_inc_live).unwrap();
+        let store_inc_live = MigrationStore::new(root.path().join("store-incomplete-live.json"));
+        let ops_inc_live = FakeTakeoverOps::new(
+            home_inc_live.clone(),
+            FaultConfig {
+                initial_autostart: Some(AutostartState::Enabled),
+                unknown_with_absent_after_stop: true,
+                ..Default::default()
+            },
+        );
+        let (outcome_inc, _) = run_takeover(
+            &ops_inc_live,
+            &store_inc_live,
+            &BootstrapLog::disabled(),
+            fast_timeouts(),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(outcome_inc, TakeoverOutcome::FailedRestoreIncomplete { .. }));
+        let rec_inc_live = store_inc_live
+            .load_for_home(&home_inc_live)
+            .expect("incomplete live record");
+        assert!(rec_inc_live.in_progress.is_some());
+        assert!(
+            !rec_inc_live.offer_dismissed,
+            "incomplete live rollback must not set offer_dismissed"
+        );
+
+        let home_inc_rec = root.path().join("home-incomplete-rec");
+        fs::create_dir_all(&home_inc_rec).unwrap();
+        let store_inc_rec = MigrationStore::new(root.path().join("store-incomplete-rec.json"));
+        assert!(store_inc_rec.begin_in_progress(
+            &home_inc_rec,
+            launcher.clone(),
+            true,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal_inc = store_inc_rec.load_for_home(&home_inc_rec).unwrap().in_progress.unwrap();
+        let ops_inc_rec = FakeTakeoverOps::new(
+            home_inc_rec.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Free),
+                initial_presence: Some(Presence::Absent),
+                rollback_never_ready: true,
+                ..Default::default()
+            },
+        );
+        *ops_inc_rec.bundled_presence.lock().unwrap() = Presence::Absent;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_inc_rec,
+                &store_inc_rec,
+                &home_inc_rec,
+                &journal_inc,
+                &BootstrapLog::disabled(),
+                fast_timeouts(),
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
+        let rec_inc = store_inc_rec
+            .load_for_home(&home_inc_rec)
+            .expect("incomplete recovery record");
+        assert!(rec_inc.in_progress.is_some());
+        assert!(
+            !rec_inc.offer_dismissed,
+            "incomplete recovery rollback must not set offer_dismissed"
+        );
+
+        // 6. Negative: fail-closed when atomic rollback persistence fails (newer schema version) ->
+        //    recovery returns `RollbackIncomplete` rather than clearing without persisting `offer_dismissed`.
+        let home_fc = root.path().join("home-fail-closed");
+        fs::create_dir_all(&home_fc).unwrap();
+        let store_fc_path = root.path().join("store-fail-closed.json");
+        let store_fc = MigrationStore::new(store_fc_path.clone());
+        assert!(store_fc.begin_in_progress(
+            &home_fc,
+            launcher,
+            false,
+            Some("http://127.0.0.1:5123".into()),
+            Some("desktop-bundle-id".into()),
+        ));
+        let journal_fc = store_fc.load_for_home(&home_fc).unwrap().in_progress.unwrap();
+        fs::write(&store_fc_path, r#"{"schema_version": 99, "homes": {}}"#).unwrap();
+        let ops_fc = FakeTakeoverOps::new(
+            home_fc.clone(),
+            FaultConfig {
+                initial_lock: Some(LockState::Held),
+                initial_presence: Some(Presence::Unmanaged),
+                ..Default::default()
+            },
+        );
+        *ops_fc.bundled_presence.lock().unwrap() = Presence::Unmanaged;
+        assert_eq!(
+            recover_pending_journal(
+                &ops_fc,
+                &store_fc,
+                &home_fc,
+                &journal_fc,
+                &BootstrapLog::disabled(),
+                fast_timeouts(),
+            )
+            .await,
+            JournalRecoveryOutcome::RollbackIncomplete
+        );
     }
 
     #[cfg(windows)]

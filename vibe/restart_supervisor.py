@@ -419,7 +419,7 @@ def _carry_desktop_identity() -> str:
 
 
 def _remaining_service_pids_after_stop() -> list[int]:
-    owner_pid = runtime.resolve_service_owner_pid(include_starting=True)
+    owner_pid = runtime.service_occupant_pid()
     pids: list[int] = []
     if owner_pid:
         pids.append(owner_pid)

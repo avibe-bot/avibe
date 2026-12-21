@@ -10,9 +10,14 @@ import { applyBootstrapCardView, mountBootstrapCard } from './bootstrapDom';
 import {
   DEFAULT_SUPPORT_EMAIL,
   INSTALL_SCRIPT_COMMAND,
+  NOTICE_CODES,
+  WINDOWS_INSTALL_SCRIPT_COMMAND,
+  installScriptCommand,
   projectBootstrapCard,
+  selectBootstrapPlatform,
   selectLocale,
   type BootstrapCatalog,
+  type BootstrapPlatform,
   type BootstrapStatus,
 } from './bootstrapView';
 
@@ -853,5 +858,190 @@ describe('mountBootstrapCard and applyBootstrapCardView', () => {
     expect(card.retryEl.hidden).toBe(true);
     expect(card.actionsEl.hidden).toBe(true);
     expect(card.originRowEl.hidden).toBe(true);
+  });
+
+  it('selects desktop platform from navigator userAgentData, platform, and userAgent without misclassifying Darwin', () => {
+    expect(selectBootstrapPlatform({
+      userAgentData: { platform: 'Windows' },
+      platform: 'Win32',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Edg/131.0.0.0',
+    })).toBe('windows');
+    // Missing userAgentData falls back to platform, then userAgent.
+    expect(selectBootstrapPlatform({ platform: 'Win32' })).toBe('windows');
+    expect(selectBootstrapPlatform({ userAgentData: { platform: '' }, platform: 'Win32' })).toBe('windows');
+    expect(selectBootstrapPlatform({
+      platform: '',
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+    })).toBe('windows');
+
+    expect(selectBootstrapPlatform({ platform: 'MacIntel' })).toBe('macos');
+    expect(selectBootstrapPlatform({ userAgentData: { platform: 'macOS' }, platform: 'MacIntel' })).toBe('macos');
+    expect(selectBootstrapPlatform({ platform: 'Darwin' })).toBe('macos');
+    expect(selectBootstrapPlatform({
+      platform: '',
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+    })).toBe('macos');
+
+    expect(selectBootstrapPlatform({ platform: 'Linux x86_64' })).toBe('linux');
+    expect(selectBootstrapPlatform({ userAgentData: { platform: 'Linux' }, platform: 'Linux aarch64' })).toBe('linux');
+    expect(selectBootstrapPlatform({
+      platform: '',
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15',
+    })).toBe('linux');
+
+    // Unknown or absent navigator returns undefined, defaulting to Mac/Linux copy and bash command.
+    expect(selectBootstrapPlatform(undefined)).toBeUndefined();
+    expect(selectBootstrapPlatform({})).toBeUndefined();
+    expect(installScriptCommand(undefined)).toBe(INSTALL_SCRIPT_COMMAND);
+    expect(installScriptCommand('macos')).toBe(INSTALL_SCRIPT_COMMAND);
+    expect(installScriptCommand('linux')).toBe(INSTALL_SCRIPT_COMMAND);
+    expect(installScriptCommand('windows')).toBe(WINDOWS_INSTALL_SCRIPT_COMMAND);
+  });
+
+  it('picks the canonical install command and platform-specific takeover copy for macOS, Linux, Windows, and unknown', () => {
+    const locked = loadLockedCopy();
+    const reinstallStatus = status({
+      phase: 'failed',
+      origin: '',
+      attempt: 0,
+      notice: { code: 'takeover_unrecovered_reinstall' },
+      retryable: true,
+    });
+    const desktopStatus = status({
+      phase: 'failed',
+      origin: '',
+      attempt: 0,
+      notice: { code: 'takeover_unrecovered_desktop' },
+      retryable: false,
+    });
+
+    const cases: Array<{
+      platform: BootstrapPlatform | undefined;
+      expectOrigin: string;
+      reinstallDoKey: string;
+      desktopDoKey: string;
+    }> = [
+      {
+        platform: 'macos',
+        expectOrigin: INSTALL_SCRIPT_COMMAND,
+        reinstallDoKey: 'bootstrap.takeover_unrecovered_reinstall.do',
+        desktopDoKey: 'bootstrap.takeover_unrecovered_desktop.do',
+      },
+      {
+        platform: 'linux',
+        expectOrigin: INSTALL_SCRIPT_COMMAND,
+        reinstallDoKey: 'bootstrap.takeover_unrecovered_reinstall.do',
+        desktopDoKey: 'bootstrap.takeover_unrecovered_desktop.do',
+      },
+      {
+        platform: undefined,
+        expectOrigin: INSTALL_SCRIPT_COMMAND,
+        reinstallDoKey: 'bootstrap.takeover_unrecovered_reinstall.do',
+        desktopDoKey: 'bootstrap.takeover_unrecovered_desktop.do',
+      },
+      {
+        platform: 'windows',
+        expectOrigin: WINDOWS_INSTALL_SCRIPT_COMMAND,
+        reinstallDoKey: 'bootstrap.takeover_unrecovered_reinstall.doWindows',
+        desktopDoKey: 'bootstrap.takeover_unrecovered_desktop.doWindows',
+      },
+    ];
+
+    for (const item of cases) {
+      for (const [locale, catalog] of [['en', enCatalog], ['zh', zhCatalog]] as const) {
+        const reinstallView = projectBootstrapCard(reinstallStatus, catalog, { platform: item.platform });
+        expect(reinstallView.message).toBe(locked.get(`${item.reinstallDoKey}.${locale}`));
+        expect(reinstallView.hint).toBe(locked.get(`bootstrap.takeover_unrecovered_reinstall.why.${locale}`));
+        expect(reinstallView.origin).toBe(item.expectOrigin);
+        expect(reinstallView.messageParts.some((part) => part.kind === 'command' && part.text === 'vibe start')).toBe(true);
+
+        const desktopView = projectBootstrapCard(desktopStatus, catalog, { platform: item.platform });
+        expect(desktopView.message).toBe(locked.get(`${item.desktopDoKey}.${locale}`));
+        expect(desktopView.hint).toBe(locked.get(`bootstrap.takeover_unrecovered_desktop.why.${locale}`));
+        expect(desktopView.origin).toBeNull();
+        expect(desktopView.showRetry).toBe(false);
+      }
+    }
+
+    // Windows reinstall card uses PowerShell (never Terminal / bash / curl) and renders the PS1 command in DOM.
+    const winEn = projectBootstrapCard(reinstallStatus, enCatalog, { platform: 'windows' });
+    const winZh = projectBootstrapCard(reinstallStatus, zhCatalog, { platform: 'windows' });
+    expect(winEn.message).toContain('PowerShell');
+    expect(winEn.message.toLowerCase()).not.toContain('terminal');
+    expect(winZh.message).toContain('PowerShell');
+    expect(winZh.message).not.toContain('终端');
+
+    const container = document.createElement('div');
+    const card = mountBootstrapCard(container, '/logo.png');
+    applyBootstrapCardView(card, winEn, enCatalog);
+    expect(card.originRowEl.hidden).toBe(false);
+    expect(card.originEl.textContent).toBe(WINDOWS_INSTALL_SCRIPT_COMMAND);
+    expect(card.messageEl.querySelector('.desktop-bootstrap__command')?.textContent).toBe('vibe start');
+  });
+
+  it('never mentions bash or curl on any bootstrap card when running on Windows', () => {
+    const sampleNoticeFor = (code: string) => {
+      if (code === 'ready_timeout') return { code, seconds: 120 };
+      if (code === 'partial_cut_waiting_for_process') {
+        return { code, pid: 4242, label: 'python main.py' };
+      }
+      if (code === 'insufficient_disk_space') {
+        return { code, need_bytes: 2_100_000_001, path: 'C:\\Users\\Alice\\.avibe\\state', nothing_changed: true };
+      }
+      if (
+        code === 'registry_link_target_missing'
+        || code === 'registry_unreadable'
+        || code === 'registry_recovery_files_present'
+      ) {
+        return { code, path: 'C:\\Users\\Alice\\.avibe\\state\\vibe.sqlite' };
+      }
+      return { code };
+    };
+
+    for (const catalog of [enCatalog, zhCatalog]) {
+      const views = [
+        projectBootstrapCard(null, catalog, { platform: 'windows', slow: true }),
+        projectBootstrapCard(null, catalog, { platform: 'windows', unavailable: true }),
+        projectBootstrapCard(
+          status({
+            phase: 'failed',
+            origin: '',
+            notice: {
+              code: 'insufficient_disk_space',
+              need_bytes: 500_000_000,
+              path: 'C:\\Users\\Alice\\.avibe\\state',
+              nothing_changed: false,
+            },
+            retryable: true,
+          }),
+          catalog,
+          { platform: 'windows' },
+        ),
+        ...[...NOTICE_CODES].map((code) =>
+          projectBootstrapCard(
+            status({
+              phase: code === 'ready' ? 'ready' : code === 'starting' || code === 'probing' ? code : 'failed',
+              origin: LOOPBACK_ORIGIN,
+              notice: sampleNoticeFor(code),
+              retryable: true,
+            }),
+            catalog,
+            { platform: 'windows', slow: true },
+          ),
+        ),
+      ];
+
+      for (const view of views) {
+        const rendered = [
+          view.message,
+          view.hint ?? '',
+          view.origin ?? '',
+          view.documentTitle,
+          ...view.messageParts.map((part) => (part.kind === 'mail' ? part.email : part.text)),
+          ...view.hintParts.map((part) => (part.kind === 'mail' ? part.email : part.text)),
+        ].join('\n');
+        expect(rendered).not.toMatch(/\bbash\b|\bcurl\b/i);
+      }
+    }
   });
 });

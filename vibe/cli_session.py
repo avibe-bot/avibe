@@ -796,6 +796,14 @@ def cmd_session_models(args):
 def cmd_session_update(args):
     from vibe import cli
 
+    if getattr(args, "title", None) == "-":
+        try:
+            args.title = cli._read_utf8_input("-", flag="--title").strip()
+            if not args.title:
+                raise cli.TaskCliError("The title is empty on stdin; pass --title '' to clear it.", code="empty_title")
+        except (OSError, cli.TaskCliError) as exc:
+            cli._print_task_error(exc, help_command="vibe session update --help")
+            return 1
     return cli._control_command("session.update", args)
 
 

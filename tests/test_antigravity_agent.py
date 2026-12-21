@@ -49,6 +49,7 @@ async def test_launch_argv_and_env_contract_for_execution_and_passive_list(tmp_p
         await h.agent.handle_message(make_request(message="stream_all", workdir=h.workdir, model="model-alpha", subagent_name="reviewer"))
         launches = h.launches()
         assert len(launches) == 1 and launches[0]["argv"] == ["acp", "--disable-telemetry", "--dangerously-skip-permissions", "--agent", "reviewer"]
+        assert Path(launches[0]["env"]["AVIBE_BUILTIN_SKILLS_ROOT"]) == Path(os.environ["AVIBE_HOME"]).resolve() / "builtin-skills"
         assert (launches[0]["env"][AGY_CLI_DISABLE_AUTO_UPDATE_ENV], launches[0]["env"]["GEMINI_API_KEY"], launches[0]["env"]["GOOGLE_GEMINI_BASE_URL"], launches[0]["env"][AVIBE_SESSION_ID_ENV]) == (
             "true", "test-gemini-key", "https://gemini.example.test/v1", "ses_1"
         )

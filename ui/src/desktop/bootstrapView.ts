@@ -47,13 +47,27 @@ export type StructuredNoticeCode =
   | 'partial_cut_record_conflict'
   | 'device_recovery_failed'
   | 'device_recovery_busy'
-  | 'takeover_unrecovered_cli'
+  | 'takeover_unrecovered_cli';
+
+export type PlatformStructuredNoticeCode =
   | 'takeover_unrecovered_desktop'
   | 'takeover_unrecovered_reinstall';
 
 export type DiskSpaceNoticeCode = 'insufficient_disk_space';
 
-export type NoticeCode = PlainNoticeCode | StructuredNoticeCode | DiskSpaceNoticeCode;
+export type NoticeCode =
+  | PlainNoticeCode
+  | StructuredNoticeCode
+  | PlatformStructuredNoticeCode
+  | DiskSpaceNoticeCode;
+
+export type BootstrapPlatform = 'macos' | 'linux' | 'windows';
+
+export interface BootstrapNavigatorLike {
+  readonly platform?: string;
+  readonly userAgent?: string;
+  readonly userAgentData?: { readonly platform?: string };
+}
 
 export interface BootstrapNotice {
   code: string;
@@ -79,6 +93,10 @@ export interface StructuredNoticeEntry {
   why: string;
 }
 
+export interface PlatformStructuredNoticeEntry extends StructuredNoticeEntry {
+  doWindows: string;
+}
+
 export interface InsufficientDiskSpaceNoticeEntry extends StructuredNoticeEntry {
   whyUnconfirmed: string;
 }
@@ -95,6 +113,7 @@ export interface BootstrapCatalog {
   genericFailure: string;
   notices: Record<PlainNoticeCode, string>
     & Record<StructuredNoticeCode, StructuredNoticeEntry>
+    & Record<PlatformStructuredNoticeCode, PlatformStructuredNoticeEntry>
     & Record<DiskSpaceNoticeCode, InsufficientDiskSpaceNoticeEntry>;
 }
 
@@ -102,6 +121,7 @@ export interface BootstrapViewOptions {
   slow?: boolean;
   unavailable?: boolean;
   supportEmail?: string;
+  platform?: BootstrapPlatform;
 }
 
 export type BootstrapMessagePart =
@@ -130,10 +150,55 @@ export interface BootstrapCardView {
 export const DEFAULT_SUPPORT_EMAIL = 'support@avibe.bot';
 
 /**
- * Canonical public command-line install command from `avibe-docs/get-started/install.mdx`,
- * `docs/INSTALL_FOR_AI.md`, and `.github/workflows/installer-guard.yml`.
+ * Canonical public Unix (macOS / Linux) command-line install command from
+ * `avibe-docs/get-started/install.mdx`, `docs/INSTALL_FOR_AI.md`, and
+ * `.github/workflows/installer-guard.yml`.
  */
 export const INSTALL_SCRIPT_COMMAND = 'curl -fsSL https://avibe.bot/install.sh | bash';
+
+/**
+ * Canonical public Windows PowerShell install command from
+ * `avibe-docs/get-started/install.mdx`, `docs/INSTALL_FOR_AI.md`, `README.md`,
+ * and `.github/workflows/installer-guard.yml`.
+ */
+export const WINDOWS_INSTALL_SCRIPT_COMMAND = 'irm https://avibe.bot/install.ps1 | iex';
+
+function classifyPlatformToken(raw: string | undefined): BootstrapPlatform | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (/^win(?:dows|32|64|ce)?\b/i.test(value)) return 'windows';
+  if (/^(?:mac|darwin)/i.test(value)) return 'macos';
+  if (/^linux\b/i.test(value)) return 'linux';
+  return undefined;
+}
+
+function classifyUserAgent(raw: string | undefined): BootstrapPlatform | undefined {
+  const value = raw?.trim();
+  if (!value) return undefined;
+  if (/\b(?:windows|win32|win64)\b/i.test(value)) return 'windows';
+  if (/\b(?:macintosh|mac os x|macos|darwin)\b/i.test(value)) return 'macos';
+  if (/\blinux\b/i.test(value)) return 'linux';
+  return undefined;
+}
+
+/**
+ * Classify the host desktop OS from the WebView's `navigator` fields.
+ * Prefers `userAgentData.platform` (WebView2 on Windows), then `platform`,
+ * then `userAgent`. Returns `undefined` when unknown so callers fall back to
+ * the macOS/Linux defaults.
+ */
+export function selectBootstrapPlatform(nav?: BootstrapNavigatorLike | null): BootstrapPlatform | undefined {
+  return (
+    classifyPlatformToken(nav?.userAgentData?.platform)
+    ?? classifyPlatformToken(nav?.platform)
+    ?? classifyUserAgent(nav?.userAgent)
+  );
+}
+
+/** Canonical public command-line install command for the given platform. */
+export function installScriptCommand(platform?: BootstrapPlatform): string {
+  return platform === 'windows' ? WINDOWS_INSTALL_SCRIPT_COMMAND : INSTALL_SCRIPT_COMMAND;
+}
 
 const MAIL_SUPPORT_TOKEN = '<mail>{{support}}</mail>';
 const INLINE_UNBROKEN_PATTERN = /\b(vibe (?:status|start|stop|restart|upgrade))|\b(\d+(?:\.\d+)? GB)\b/g;
@@ -339,6 +404,7 @@ function resolveNotice(
   notice: BootstrapNotice,
   catalog: BootstrapCatalog,
   supportEmail = DEFAULT_SUPPORT_EMAIL,
+  platform?: BootstrapPlatform,
 ): ResolvedNotice {
   if (!NOTICE_CODES.has(notice.code)) {
     return { messageParts: plainParts(catalog.genericFailure), hintParts: [], detail: null };
@@ -388,13 +454,18 @@ function resolveNotice(
     || code === 'takeover_unrecovered_reinstall'
   ) {
     const structured = catalog.notices[code];
-    const messageParts = renderTemplateParts(structured.do, {}, supportEmail);
+    const actionTemplate = (
+      code === 'takeover_unrecovered_desktop' || code === 'takeover_unrecovered_reinstall'
+    ) && platform === 'windows'
+      ? catalog.notices[code].doWindows
+      : structured.do;
+    const messageParts = renderTemplateParts(actionTemplate, {}, supportEmail);
     // Keep each Chinese sentence on its own line, matching `ui/design: desktop/takeover/unrecovered`.
     const cjkSentences = structured.why.split(/(?<=。)/).filter((part) => part.length > 0);
     const hintParts = cjkSentences.length > 1
       ? cjkSentences.map((sentence): BootstrapMessagePart => ({ kind: 'nowrap', text: sentence }))
       : renderTemplateParts(structured.why, {}, supportEmail);
-    const detail = code === 'takeover_unrecovered_reinstall' ? INSTALL_SCRIPT_COMMAND : null;
+    const detail = code === 'takeover_unrecovered_reinstall' ? installScriptCommand(platform) : null;
     return { messageParts, hintParts, detail };
   }
   return renderNoticeEntry(entry, {}, supportEmail);
@@ -475,7 +546,7 @@ export function projectBootstrapCard(
   const externalReconnect = status.notice.external_reconnect === true;
   const resolved = migrating
     ? renderNoticeEntry(catalog.notices.starting, {}, supportEmail)
-    : resolveNotice(status.notice, catalog, supportEmail);
+    : resolveNotice(status.notice, catalog, supportEmail, options.platform);
   const showSlow = slow && status.phase !== 'failed' && status.phase !== 'ready' && (!externalReconnect || migrating);
   const hintParts = resolved.hintParts.length > 0
     ? resolved.hintParts
