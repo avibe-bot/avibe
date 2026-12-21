@@ -1,10 +1,12 @@
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 
 import pytest
 
 from core.computer_use import COMPUTER_USE_STATE_DIR_ENV
+from vibe import desktop_update_status
 from vibe.desktop_update_status import (
     desktop_update_status_path,
     parse_desktop_update_status,
@@ -239,3 +241,58 @@ def test_every_remote_status_field_degrades_without_losing_the_ordinary_result(
     assert parsed["has_update"] is True
     assert parsed["remote_install_allowed"] is True
     assert (parsed["remote_request"] is not None) is kept
+
+
+@pytest.mark.parametrize("transient", [FileNotFoundError, PermissionError])
+def test_a_read_during_a_windows_replacement_retries_instead_of_losing_the_offer(
+    monkeypatch, tmp_path: Path, transient: type[OSError]
+) -> None:
+    """A Windows rename can leave the name missing, or refusing access, for a moment."""
+
+    target = tmp_path / "update-status.json"
+    target.write_text(json.dumps({**CHECK_RECORD, "latest": "3.2.6", "has_update": True}), encoding="utf-8")
+    reads: list[Path] = []
+
+    def read(path: Path, *, encoding: str) -> str:
+        reads.append(path)
+        if len(reads) < 3:
+            raise transient(2, "replacing")
+        return real_read(path, encoding=encoding)
+
+    real_read = desktop_update_status.read_snapshot
+    monkeypatch.setattr(desktop_update_status, "_TRANSIENT_OPEN_PAUSES", (0, 0, 0))
+    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
+
+    status = desktop_update_status.read_desktop_update_status(target)
+
+    assert status is not None and status["has_update"] and status["latest"] == "3.2.6"
+    assert reads == [target] * 3
+
+
+def test_a_missing_record_is_concluded_after_a_bounded_retry(monkeypatch, tmp_path: Path) -> None:
+    reads: list[Path] = []
+
+    def read(path: Path, *, encoding: str) -> str:
+        reads.append(path)
+        raise FileNotFoundError(2, "missing")
+
+    monkeypatch.setattr(desktop_update_status, "_TRANSIENT_OPEN_PAUSES", (0, 0))
+    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
+
+    assert desktop_update_status.read_desktop_update_status(tmp_path / "update-status.json") is None
+    assert len(reads) == 3
+
+
+def test_posix_reads_once_because_its_rename_is_atomic(monkeypatch, tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX only")
+    reads: list[Path] = []
+
+    def read(path: Path, *, encoding: str) -> str:
+        reads.append(path)
+        raise FileNotFoundError(2, "missing")
+
+    monkeypatch.setattr(desktop_update_status, "read_snapshot", read)
+
+    assert desktop_update_status.read_desktop_update_status(tmp_path / "update-status.json") is None
+    assert len(reads) == 1

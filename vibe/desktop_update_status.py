@@ -19,19 +19,26 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import time
 from typing import Any, TypedDict
 from uuid import UUID
 
 import psutil
 
+from config.atomic_io import read_snapshot
 from core.computer_use import desktop_computer_use_dir
 
 logger = logging.getLogger(__name__)
 
 UPDATE_STATUS_SCHEMA_VERSION = 1
 UPDATE_STATUS_FILE = "update-status.json"
+# The shell replaces the file by renaming a new one onto it. On Windows that is
+# not atomic for a concurrent opener: for a moment the name can be missing or
+# refuse access, so a read tries again before it concludes there is no record.
+_TRANSIENT_OPEN_PAUSES = (0.002, 0.004, 0.008, 0.016, 0.032) if os.name == "nt" else ()
 
 
 class DesktopUpdateStatus(TypedDict):
@@ -285,7 +292,7 @@ def read_desktop_update_status(path: Path | None = None) -> DesktopUpdateStatus 
 
     target = path or desktop_update_status_path()
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
+        payload = json.loads(_read_status_text(target))
     except FileNotFoundError:
         return None
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -295,6 +302,16 @@ def read_desktop_update_status(path: Path | None = None) -> DesktopUpdateStatus 
     if status is None:
         logger.debug("Ignoring invalid desktop update status %s", target)
     return status
+
+
+def _read_status_text(target: Path) -> str:
+    # A delete-sharing read, so the shell's rename never fails while this reads.
+    for pause in _TRANSIENT_OPEN_PAUSES:
+        try:
+            return read_snapshot(target, encoding="utf-8")
+        except (FileNotFoundError, PermissionError):
+            time.sleep(pause)
+    return read_snapshot(target, encoding="utf-8")
 
 
 def desktop_update_snapshot(runtime_version: str, path: Path | None = None) -> dict[str, Any]:
