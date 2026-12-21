@@ -174,15 +174,54 @@ def mark_restart_holds(conn: Connection, run_ids: list[str]) -> None:
     ).values(metadata_json=func.json_set(metadata, "$.held_for_restart", func.json("true"))))
 
 
-def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:
+def late_task_hints(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> list[str]:
+    """A Task keeps its due time; a Watch or dispatch keeps its original Run time."""
+    from storage.background import _parse_iso_instant
+    from storage.state_switches import quota_auto_continue_enabled
+
     now = datetime.now(timezone.utc)
-    result = []
-    for metadata, created_at in conn.execute(select(agent_runs.c.metadata_json, agent_runs.c.created_at).where(
-        agent_runs.c.id.in_(run_ids), agent_runs.c.run_type == "scheduled", agent_runs.c.source_kind == "scheduler",
-    ).order_by(agent_runs.c.created_at, agent_runs.c.id)):
+    c = agent_runs.c
+    scheduled = trigger == "scheduled"
+    if scheduled:
+        rows = conn.execute(select(c.metadata_json, c.created_at).where(
+            c.id.in_(run_ids), c.run_type == "scheduled", c.source_kind == "scheduler",
+        ).order_by(c.created_at, c.id))
+    else:
+        if trigger not in ("watch", "agent_run") or not run_ids or not quota_auto_continue_enabled(conn):
+            return []
+        from storage.background_failure_notices import WATCH_HOOK_OUTCOME_EVENT, WATCH_HOOK_OUTCOME_METADATA_KEY
+
+        sources = ("watch",) if trigger == "watch" else ("agent", "cli")
+        stmt = select(c.id, c.created_at, c.run_type, c.source_kind).where(c.id.in_(run_ids))
+        if trigger == "watch":
+            stmt = stmt.add_columns(c.metadata_json)
+        written = {}
         try:
-            facts = json.loads(metadata)
-            due = due_time(facts, created_at)
+            for row in conn.execute(stmt):
+                if row.run_type != trigger or row.source_kind not in sources:
+                    continue
+                if trigger == "watch":
+                    # Only a detected event, not a waiter failure, repair or retry notice.
+                    try:
+                        hook = json.loads(row.metadata_json)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(hook, dict) or hook.get(WATCH_HOOK_OUTCOME_METADATA_KEY) != WATCH_HOOK_OUTCOME_EVENT:
+                        continue
+                written[row.id] = row.created_at
+        except Exception:
+            logging.getLogger(__name__).warning("Late timing lookup failed for Run=%s", run_ids[0])
+            return []
+        # Delivery FIFO, not timestamp order. Only the same Run is a duplicate.
+        rows = ((None, written[key]) for key in dict.fromkeys(run_ids) if key in written)
+
+    result = []
+    for metadata, created_at in rows:
+        try:
+            facts = json.loads(metadata) if scheduled else {}
+            due = due_time(facts, created_at) if scheduled else _parse_iso_instant(created_at)
+            if due is None:
+                continue
             delay = now - due
         except (ValueError, TypeError, KeyError):
             # A missing/legacy timestamp must never prevent dispatch.
@@ -190,6 +229,7 @@ def late_task_hints(conn: Connection, run_ids: list[str]) -> list[str]:
         if delay > TASK_IDLE_LIMIT or (isinstance(facts, dict) and facts.get("held_for_restart") is True):
             seconds = max(0, int(delay.total_seconds()))
             elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
-            result.append(f"Scheduled for {due.isoformat()}; delivered {elapsed} late: "
+            prefix = "Scheduled for" if scheduled else "Written"
+            result.append(f"{prefix} {due.isoformat()}; delivered {elapsed} late: "
                           "check that it still applies before acting.")
     return result
