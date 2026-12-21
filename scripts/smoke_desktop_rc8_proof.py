@@ -8,6 +8,15 @@ real `vibe`, and real signed/notarized `Avibe.app` binaries with zero screenshot
   "Switch to Desktop" -> 3 take-over steps -> completion toast -> Desktop manages Runtime,
   terminal `vibe` trampoline works & `vibe stop` refuses (exit 3), Settings > General shows
   "On", relaunch shows 0 ask.
+- R7 (`r7_old_install_uninstall_after_takeover`, run inside R1a after its take-over, with the
+  Desktop still running the home): after a preflight proving every removal target is inside the
+  case (launcher dirs, uv dirs, generations, home, no login agent), the old install's own
+  `install.sh --uninstall --purge --yes` refuses (non-zero exit, nothing deleted, trampoline and
+  Desktop service unchanged, last line `Quit Avibe Desktop, then run this again.`); only then
+  `install.sh --uninstall` exits 0, removes the install generations, keeps the data and the
+  trampoline and leaves the Desktop service pids alive and serving. Both runs use the repository's
+  `install.sh` at the checked-out SHA (the installer users get), not one from the DMG. NOT RUN
+  for the exact tags whose install.sh predates #6017 (`R7_NOT_RUN_TAGS`).
 - R1b (`r1b_script_home_decline_and_settings`): Running script home -> Ask appears once ->
   AX click "Not now" -> dialog closes, `offer_dismissed=true`, relaunch shows 0 ask ->
   Settings > General shows take-over row -> AX click Settings row re-opens Ask dialog ->
@@ -36,11 +45,13 @@ from __future__ import annotations
 
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import time
 from typing import Any
@@ -865,6 +876,623 @@ def _poll_r1a_takeover_and_toast(
     return ax_progress_seen, toast_seen
 
 
+R7_REFUSAL_HEADER = "These processes still use what the uninstall would delete, so nothing was removed:"
+R7_QUIT_LINE = "  Quit Avibe Desktop, then run this again."
+R7_STOP_THEM_LINE = "  Stop them, then run the uninstall again."
+R7_KEPT_RUNNING_LINE = "Avibe Desktop runs this home's service, so the uninstall left it running."
+R7_TRAMPOLINE_MARKER_LINE = "# AVIBE_DESKTOP_TRAMPOLINE_V1"
+# Written by R7 before either uninstall; its bytes stand for the user's data.
+R7_SENTINEL_REL = Path("state/r7-uninstall-sentinel.bin")
+R7_DATABASE_REL = Path("state/vibe.sqlite")
+R7_CONFIG_REL = Path("config/config.json")
+# Data the uninstall must never delete, inventoried path by path (the service may add files).
+R7_PROTECTED_DIRS = ("config", "state")
+R7_MAX_INVENTORY = 5000
+# Files a live service creates and removes on its own (SQLite side files, locks, temporaries).
+R7_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp", ".pid")
+R7_SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+R7_LOGIN_AGENT_REL = Path("Library/LaunchAgents/bot.avibe.autostart.plist")
+# Tags whose checked-out install.sh predates #6017; R7 is not run for exactly these.
+R7_NOT_RUN_TAGS = frozenset({"gh-v3.2.15rc8", "v3.2.15rc8", "gh-v3.2.15rc9", "v3.2.15rc9"})
+
+
+def _r7_runs_for(release_tag: str) -> bool:
+    """R7 runs for every tag except the exact pre-#6017 ones (malformed tags run it strictly)."""
+    return release_tag not in R7_NOT_RUN_TAGS
+
+
+def _r7_inside(path: Path, root: Path) -> bool:
+    try:
+        return Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(root)))
+    except (OSError, ValueError):
+        return False
+
+
+def _r7_uninstall_env(
+    *, home: Path, avibe_home: Path, bin_dir: Path, case_root: Path, desktop_env: dict[str, str]
+) -> dict[str, str]:
+    """The case's own env with launcher and uv discovery pinned inside the case home."""
+    env = {
+        key: desktop_env[key]
+        for key in ("LANG", "LOGNAME", "USER", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+        if key in desktop_env
+    }
+    env.update(
+        HOME=str(home),
+        AVIBE_HOME=str(avibe_home),
+        TMPDIR=str(case_root / "t"),
+        PATH=os.pathsep.join([str(bin_dir), *R7_SYSTEM_PATH]),
+        UV_TOOL_BIN_DIR=str(bin_dir),
+        UV_TOOL_DIR=str(home / ".local/share/uv/tools"),
+        LC_ALL="C",
+    )
+    return env
+
+
+R7_VIEW_SEPARATOR = "--r7-view--"
+
+
+def _r7_installer_view(env: dict[str, str]) -> dict[str, Any] | None:
+    """Ask the checked-out install.sh itself, under `env`, what its uninstall searches and would remove.
+
+    Returns the launcher search directories, the removal candidates its own
+    selection yields (managed launchers and the launcher markers it deletes),
+    and its uv tool directory; None when it cannot answer.
+    """
+    try:
+        source = base.INSTALL_SCRIPT.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    functions, separator, _ = source.rpartition('\nmain "$@"')
+    if not separator:
+        return None
+    query = (
+        "\nset +e\n"
+        "launcher_search_dirs\n"
+        f"printf '%s\\n' '{R7_VIEW_SEPARATOR}'\n"
+        "r7_launchers=()\n"
+        "while IFS= read -r r7_item; do r7_launchers+=(\"$r7_item\"); printf '%s\\n' \"$r7_item\"; done < <(managed_launchers)\n"
+        "stale_launcher_markers \"${r7_launchers[@]}\"\n"
+        f"printf '%s\\n' '{R7_VIEW_SEPARATOR}'\n"
+        "uv_tool_dir \"$(find_uv || true)\"\n"
+        f"printf '%s\\n' '{R7_VIEW_SEPARATOR}'\n"
+    )
+    try:
+        res = subprocess.run(
+            ["/bin/bash", "-c", functions + query],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sections: list[list[str]] = [[]]
+    for line in res.stdout.decode("utf-8", errors="replace").splitlines():
+        if line == R7_VIEW_SEPARATOR:
+            sections.append([])
+        elif line:
+            sections[-1].append(line)
+    if res.returncode != 0 or len(sections) != 4 or sections[3]:
+        return None
+    search, candidates, uv_dir = sections[0], sections[1], sections[2]
+    if not search or len(uv_dir) != 1 or not all(line.startswith("/") for line in (*search, *candidates, *uv_dir)):
+        return None
+    return {
+        "search_dirs": [Path(line) for line in search],
+        "removal_candidates": [Path(line) for line in candidates],
+        "uv_tool_dir": Path(uv_dir[0]),
+    }
+
+
+def r7_isolation_failures(
+    *, case_root: Path, home: Path, avibe_home: Path, bin_dir: Path, env: dict[str, str]
+) -> list[str]:
+    """Prove, before any uninstall runs, that everything it could remove belongs to this case."""
+    failures: list[str] = []
+    pinned = (home, avibe_home, bin_dir, Path(env.get("UV_TOOL_DIR", "/")), Path(env.get("UV_TOOL_BIN_DIR", "/")))
+    if not all(_r7_inside(path, case_root) for path in (*pinned, Path(env.get("TMPDIR", "/")))):
+        failures.append("r7_isolation_path_outside_case")
+    if not (
+        env.get("HOME") == str(home)
+        and env.get("AVIBE_HOME") == str(avibe_home)
+        and avibe_home == home / ".avibe"
+        and env.get("UV_TOOL_BIN_DIR") == str(bin_dir)
+    ):
+        failures.append("r7_isolation_env_not_the_case")
+    if avibe_home.is_symlink() or not avibe_home.is_dir():
+        failures.append("r7_isolation_home_not_real_directory")
+    legacy = home / ".vibe_remote"
+    if (legacy.exists() or legacy.is_symlink()) and not _r7_inside(legacy, case_root):
+        failures.append("r7_isolation_legacy_home_outside_case")
+    generations = avibe_home / "runtime/install-generations"
+    if generations.is_symlink() or not _r7_inside(generations, case_root):
+        failures.append("r7_isolation_generations_outside_case")
+    for path in (home, avibe_home, *(avibe_home / name for name in (*R7_PROTECTED_DIRS, "runtime"))):
+        if path.is_symlink():
+            failures.append("r7_isolation_linked_data_path")
+            break
+    sentinel = avibe_home / R7_SENTINEL_REL
+    if sentinel.exists() or sentinel.is_symlink() or not sentinel.parent.is_dir():
+        failures.append("r7_isolation_sentinel_not_creatable")
+    view = _r7_installer_view(env)
+    if view is None:
+        failures.append("r7_isolation_discovery_unavailable")
+        view = {"search_dirs": [], "removal_candidates": [], "uv_tool_dir": case_root}
+    if not _r7_inside(view["uv_tool_dir"], case_root):
+        failures.append("r7_isolation_path_outside_case")
+    if not all(_r7_inside(candidate, case_root) for candidate in view["removal_candidates"]):
+        failures.append("r7_isolation_external_removal_candidate")
+    for directory in view["search_dirs"]:
+        if _r7_inside(directory, case_root):
+            continue
+        launcher = directory / "vibe"
+        if launcher.exists() or launcher.is_symlink():
+            failures.append("r7_isolation_external_vibe")
+            break
+        marker = directory / ".vibe.avibe-generation"
+        if marker.exists() or marker.is_symlink():
+            failures.append("r7_isolation_external_removal_candidate")
+            break
+    login_agent = home / R7_LOGIN_AGENT_REL
+    if login_agent.exists() or login_agent.is_symlink():
+        # Its removal would also boot the label out of the runner user's real launchd domain.
+        failures.append("r7_isolation_login_agent_present")
+    if shutil.which("vibe", path=env.get("PATH", "")) != str(bin_dir / "vibe"):
+        failures.append("r7_isolation_effective_vibe_not_case_trampoline")
+    return failures
+
+
+def _r7_file_identity(path: Path, *, with_hash: bool) -> dict[str, Any]:
+    try:
+        st = path.lstat()
+    except OSError:
+        return {"present": False}
+    if not stat.S_ISREG(st.st_mode):
+        return {"present": False}
+    identity: dict[str, Any] = {"present": True, "inode": st.st_ino, "size": st.st_size}
+    if with_hash:
+        identity["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return identity
+
+
+def _r7_raise(error: OSError) -> None:
+    raise error
+
+
+def _r7_kind(st: os.stat_result) -> str:
+    if stat.S_ISLNK(st.st_mode):
+        return "l"
+    if stat.S_ISDIR(st.st_mode):
+        return "d"
+    if stat.S_ISREG(st.st_mode):
+        return f"f:{st.st_size}"
+    return "o"
+
+
+def _r7_inventory(root: Path) -> dict[str, str] | None:
+    """Every path beneath `root` with its kind and size (never following links).
+
+    None when any directory cannot be read or the tree is too large: a
+    traversal error is a failure, never a silently shorter inventory.
+    """
+    if root.is_symlink() or not root.is_dir():
+        return {}
+    found: dict[str, str] = {}
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_r7_raise, followlinks=False):
+            for name in [*dirnames, *filenames]:
+                path = Path(dirpath) / name
+                found[path.relative_to(root).as_posix()] = _r7_kind(path.lstat())
+                if len(found) > R7_MAX_INVENTORY:
+                    return None
+    except OSError:
+        return None
+    return found
+
+
+def _r7_generations(root: Path) -> dict[str, Any]:
+    """The install generations: present, a digest of every path with kind and size, and their launchers."""
+    if not (root.exists() or root.is_symlink()):
+        return {"present": False, "digest": "", "entries": 0, "launchers": 0}
+    if root.is_symlink() or not root.is_dir():
+        return {"present": False, "digest": None, "entries": 0, "launchers": 0}
+    digest = hashlib.sha256()
+    entries: list[str] = []
+    launchers = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_r7_raise, followlinks=False):
+            for name in [*dirnames, *filenames]:
+                path = Path(dirpath) / name
+                rel = path.relative_to(root)
+                entries.append(f"{rel.as_posix()}\t{_r7_kind(path.lstat())}")
+                if len(rel.parts) == 3 and rel.parts[1:] == ("bin", "vibe"):
+                    launchers += 1
+    except OSError:
+        return {"present": True, "digest": None, "entries": 0, "launchers": 0}
+    for entry in sorted(entries):
+        digest.update(entry.encode("utf-8", errors="surrogateescape") + b"\n")
+    return {"present": True, "digest": digest.hexdigest(), "entries": len(entries), "launchers": launchers}
+
+
+def _r7_create_sentinel(path: Path) -> bool:
+    """Create the sentinel exclusively, never through a link."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError:
+        return False
+    try:
+        os.write(fd, os.urandom(64))
+    finally:
+        os.close(fd)
+    return True
+
+
+def _r7_snapshot(avibe_home: Path, trampoline: Path) -> dict[str, Any]:
+    """What R7 compares before and after each uninstall: launcher, service, data, generations."""
+    trampoline_sha256 = ""
+    trampoline_marked = False
+    trampoline_executable = False
+    try:
+        st = trampoline.lstat()
+        if stat.S_ISREG(st.st_mode):
+            raw = trampoline.read_bytes()
+            trampoline_sha256 = hashlib.sha256(raw).hexdigest()
+            trampoline_marked = R7_TRAMPOLINE_MARKER_LINE in raw.decode("utf-8", errors="replace").splitlines()[:5]
+            trampoline_executable = bool(st.st_mode & stat.S_IXUSR) and os.access(trampoline, os.X_OK)
+    except OSError:
+        pass
+    service_pid = _r7_pid(avibe_home / "runtime/vibe.pid")
+    ui_pid = _r7_pid(avibe_home / "runtime/vibe-ui.pid")
+    home_is_dir = avibe_home.is_dir() and not avibe_home.is_symlink()
+    ready = intel_smoke.local_json("/ready")
+    generations = _r7_generations(avibe_home / "runtime/install-generations")
+    return {
+        "trampoline_sha256": trampoline_sha256,
+        "trampoline_marked": trampoline_marked,
+        "trampoline_executable": trampoline_executable,
+        "service_pid": service_pid,
+        "ui_pid": ui_pid,
+        "service_lstart": mig._pid_lstart(service_pid),
+        "ui_lstart": mig._pid_lstart(ui_pid),
+        "service_alive": base.pid_alive(service_pid),
+        "ui_alive": base.pid_alive(ui_pid),
+        "home_is_dir": home_is_dir,
+        "home_entries": sorted(entry.name for entry in avibe_home.iterdir()) if home_is_dir else [],
+        "protected_inventory": {
+            name: _r7_inventory(avibe_home / name) if home_is_dir else [] for name in R7_PROTECTED_DIRS
+        },
+        "config": _r7_file_identity(avibe_home / R7_CONFIG_REL, with_hash=True),
+        "sentinel": _r7_file_identity(avibe_home / R7_SENTINEL_REL, with_hash=True),
+        # A live service writes its database: same file, not empty.
+        "database": _r7_file_identity(avibe_home / R7_DATABASE_REL, with_hash=False),
+        "generations_present": generations["present"],
+        "generations_digest": generations["digest"],
+        "generations_entries": generations["entries"],
+        "generations_launchers": generations["launchers"],
+        "ready_ok": isinstance(ready, dict) and ready.get("ready") is True,
+        "ready_runtime_id": ready.get("desktop_runtime_id") if isinstance(ready, dict) else None,
+    }
+
+
+def _r7_pid(path: Path) -> int:
+    try:
+        return base.read_pid_file(path)
+    except (OSError, ValueError):
+        return 0
+
+
+def _r7_run_uninstall(*, purge: bool, env: dict[str, str], case_root: Path) -> dict[str, Any]:
+    """Run the old install's own uninstall; keep only fixed facts about its output, never its text."""
+    args = ["/bin/bash", str(base.INSTALL_SCRIPT), "--uninstall", *(("--purge", "--yes") if purge else ())]
+    res = subprocess.run(
+        args,
+        cwd=case_root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=180,
+        check=False,
+    )
+    output = res.stdout.decode("utf-8", errors="replace")
+    lines = output.rstrip().splitlines()
+    last = lines[-1] if lines else ""
+    return {
+        "exit_code": res.returncode,
+        "last_line_is_quit_desktop": last == R7_QUIT_LINE,
+        "last_line_is_stop_them": last == R7_STOP_THEM_LINE,
+        "refusal_header_seen": R7_REFUSAL_HEADER in output,
+        "kept_running_line_seen": R7_KEPT_RUNNING_LINE in output,
+        "listed_process_count": sum(1 for line in lines if line.startswith("  pid ")),
+    }
+
+
+def _r7_service_unchanged(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    return (
+        type(before.get("service_pid")) is int
+        and type(before.get("ui_pid")) is int
+        and before["service_pid"] > 0
+        and before["ui_pid"] > 0
+        and after.get("service_pid") == before["service_pid"]
+        and after.get("ui_pid") == before["ui_pid"]
+        and isinstance(before.get("service_lstart"), str)
+        and isinstance(before.get("ui_lstart"), str)
+        and bool(before["service_lstart"])
+        and bool(before["ui_lstart"])
+        and after.get("service_lstart") == before["service_lstart"]
+        and after.get("ui_lstart") == before["ui_lstart"]
+        and after.get("service_alive") is True
+        and after.get("ui_alive") is True
+    )
+
+
+def _r7_trampoline_unchanged(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    sha = before.get("trampoline_sha256")
+    return (
+        isinstance(sha, str)
+        and len(sha) == 64
+        and after.get("trampoline_sha256") == sha
+        and after.get("trampoline_marked") is True
+        and after.get("trampoline_executable") is True
+    )
+
+
+def _r7_same_file(before: Any, after: Any, *, same_bytes: bool) -> bool:
+    if not (isinstance(before, dict) and isinstance(after, dict)):
+        return False
+    if not (before.get("present") is True and after.get("present") is True):
+        return False
+    if type(before.get("inode")) is not int or after.get("inode") != before["inode"]:
+        return False
+    if same_bytes:
+        sha = before.get("sha256")
+        return isinstance(sha, str) and len(sha) == 64 and after.get("sha256") == sha and after.get("size") == before.get("size")
+    return type(after.get("size")) is int and after["size"] > 0
+
+
+def _r7_data_kept(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """Nothing the user had is gone: entries, every config/state path, config, sentinel, database."""
+    entries = before.get("home_entries")
+    if not (
+        after.get("home_is_dir") is True
+        and isinstance(entries, list)
+        and bool(entries)
+        and set(entries) <= set(after.get("home_entries") or [])
+    ):
+        return False
+    before_inventory = before.get("protected_inventory")
+    after_inventory = after.get("protected_inventory")
+    if not (isinstance(before_inventory, dict) and isinstance(after_inventory, dict)):
+        return False
+    for name in R7_PROTECTED_DIRS:
+        kept = before_inventory.get(name)
+        now = after_inventory.get(name)
+        if not (isinstance(kept, dict) and kept and isinstance(now, dict)):
+            return False
+        for path, kind in kept.items():
+            if path.endswith(R7_TRANSIENT_SUFFIXES):
+                continue
+            if f"{name}/{path}" == R7_DATABASE_REL.as_posix():
+                # The live database grows and shrinks; it stays a file.
+                if not (isinstance(now.get(path), str) and now[path].startswith("f:")):
+                    return False
+            elif now.get(path) != kind:
+                return False
+    return (
+        _r7_same_file(before.get("config"), after.get("config"), same_bytes=True)
+        and _r7_same_file(before.get("sentinel"), after.get("sentinel"), same_bytes=True)
+        and _r7_same_file(before.get("database"), after.get("database"), same_bytes=False)
+    )
+
+
+def _r7_serving(snapshot: dict[str, Any], expected_runtime_id: str) -> bool:
+    return (
+        isinstance(expected_runtime_id, str)
+        and bool(expected_runtime_id)
+        and snapshot.get("ready_ok") is True
+        and snapshot.get("ready_runtime_id") == expected_runtime_id
+    )
+
+
+def evaluate_r7_preflight(
+    *, isolation_failures: list[str], before: dict[str, Any], expected_runtime_id: str
+) -> list[str]:
+    """Before any uninstall: the case is isolated and Desktop-managed, with everything R7 compares present."""
+    failures = [code for code in isolation_failures if isinstance(code, str) and code.startswith("r7_isolation_")]
+    if len(failures) != len(isolation_failures):
+        failures.append("r7_isolation_unrecognised")
+    digest = before.get("generations_digest")
+    entries = before.get("generations_entries")
+    launchers = before.get("generations_launchers")
+    if not (
+        before.get("trampoline_marked") is True
+        and before.get("trampoline_executable") is True
+        and before.get("service_alive") is True
+        and before.get("ui_alive") is True
+        and before.get("home_is_dir") is True
+        and _r7_data_kept(before, before)
+        and _r7_serving(before, expected_runtime_id)
+    ):
+        failures.append("r7_precondition_not_desktop_managed")
+    # The service's identity is complete before anything runs, so a later mismatch is a real change.
+    if not _r7_service_unchanged(before, before):
+        failures.append("r7_precondition_service_identity_incomplete")
+    # An installed generation to remove: the tree reads completely and holds at least one launcher.
+    if not (
+        before.get("generations_present") is True
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and type(entries) is int
+        and entries > 0
+        and type(launchers) is int
+        and launchers > 0
+    ):
+        failures.append("r7_precondition_generations_not_installed")
+    return failures
+
+
+def evaluate_r7_purge(
+    *, before: dict[str, Any], purge_run: dict[str, Any], after_purge: dict[str, Any], expected_runtime_id: str
+) -> list[str]:
+    """(i) --purge while the Desktop runs: refuses, deletes nothing, names the Desktop."""
+    failures: list[str] = []
+    exit_code = purge_run.get("exit_code")
+    if not (type(exit_code) is int and exit_code != 0):
+        failures.append("r7_purge_not_refused")
+    if purge_run.get("refusal_header_seen") is not True:
+        failures.append("r7_purge_refusal_header_missing")
+    count = purge_run.get("listed_process_count")
+    if not (type(count) is int and count > 0):
+        failures.append("r7_purge_no_process_listed")
+    if purge_run.get("last_line_is_quit_desktop") is not True or purge_run.get("last_line_is_stop_them") is not False:
+        failures.append("r7_purge_last_line_wrong")
+    if not _r7_data_kept(before, after_purge):
+        failures.append("r7_purge_deleted_data")
+    digest = before.get("generations_digest")
+    if not (
+        after_purge.get("generations_present") is True
+        and isinstance(digest, str)
+        and len(digest) == 64
+        and after_purge.get("generations_digest") == digest
+    ):
+        failures.append("r7_purge_changed_generations")
+    if not _r7_trampoline_unchanged(before, after_purge):
+        failures.append("r7_purge_trampoline_changed")
+    if not _r7_service_unchanged(before, after_purge):
+        failures.append("r7_purge_service_disturbed")
+    if not _r7_serving(after_purge, expected_runtime_id):
+        failures.append("r7_purge_runtime_not_serving")
+    return failures
+
+
+def evaluate_r7_plain(
+    *, before: dict[str, Any], plain_run: dict[str, Any], after_plain: dict[str, Any], expected_runtime_id: str
+) -> list[str]:
+    """(ii) without --purge: removes the old install only; the Desktop keeps running."""
+    failures: list[str] = []
+    exit_code = plain_run.get("exit_code")
+    if not (type(exit_code) is int and exit_code == 0):
+        failures.append("r7_uninstall_failed")
+    if plain_run.get("refusal_header_seen") is not False:
+        failures.append("r7_uninstall_refused")
+    if plain_run.get("kept_running_line_seen") is not True:
+        failures.append("r7_uninstall_kept_running_line_missing")
+    if not (after_plain.get("generations_present") is False and after_plain.get("generations_digest") == ""):
+        failures.append("r7_uninstall_generations_kept")
+    if not _r7_data_kept(before, after_plain):
+        failures.append("r7_uninstall_deleted_data")
+    if not _r7_trampoline_unchanged(before, after_plain):
+        failures.append("r7_uninstall_trampoline_changed")
+    if not _r7_service_unchanged(before, after_plain):
+        failures.append("r7_uninstall_service_disturbed")
+    if not _r7_serving(after_plain, expected_runtime_id):
+        failures.append("r7_uninstall_runtime_not_serving")
+    return failures
+
+
+def _r7_details(phase: str, failures: list[str], **runs: dict[str, Any]) -> dict[str, Any]:
+    """Closed-field evidence: the phase reached, failure codes, and each run's exit code, booleans and count."""
+    details: dict[str, Any] = {"phase": phase, "failures": list(failures)}
+    for name, run in runs.items():
+        details[name] = {
+            "exit_code": run.get("exit_code") if type(run.get("exit_code")) is int else None,
+            "last_line_is_quit_desktop": run.get("last_line_is_quit_desktop") is True,
+            "last_line_is_stop_them": run.get("last_line_is_stop_them") is True,
+            "refusal_header_seen": run.get("refusal_header_seen") is True,
+            "kept_running_line_seen": run.get("kept_running_line_seen") is True,
+            "listed_process_count": run.get("listed_process_count")
+            if type(run.get("listed_process_count")) is int
+            else None,
+        }
+    return details
+
+
+def _run_r7_uninstall_after_takeover(
+    *,
+    home: Path,
+    avibe_home: Path,
+    bin_dir: Path,
+    case_root: Path,
+    desktop_env: dict[str, str],
+    expected_runtime_id: str,
+) -> dict[str, Any]:
+    """R7 on R1a's taken-over script home, with the Desktop still running it.
+
+    Both runs use the repository's `install.sh` at the checked-out SHA (the one
+    R1a installed the home with), not a copy from the DMG: that file is the
+    installer users get. Order: preflight, then purge, then (only if the purge
+    phase passed) the plain uninstall.
+    """
+    trampoline = bin_dir / "vibe"
+    env = _r7_uninstall_env(
+        home=home, avibe_home=avibe_home, bin_dir=bin_dir, case_root=case_root, desktop_env=desktop_env
+    )
+    isolation = r7_isolation_failures(case_root=case_root, home=home, avibe_home=avibe_home, bin_dir=bin_dir, env=env)
+    if isolation:
+        # Nothing is written or run outside a proven case.
+        failures = evaluate_r7_preflight(isolation_failures=isolation, before={}, expected_runtime_id=expected_runtime_id)
+        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
+    if not _r7_create_sentinel(avibe_home / R7_SENTINEL_REL):
+        failures = ["r7_isolation_sentinel_not_creatable"]
+        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
+    before = _r7_snapshot(avibe_home, trampoline)
+    failures = evaluate_r7_preflight(isolation_failures=isolation, before=before, expected_runtime_id=expected_runtime_id)
+    if failures:
+        raise base.AttachAssertionError(failures[0], _r7_details("preflight", failures))
+
+    purge_run = _r7_run_uninstall(purge=True, env=env, case_root=case_root)
+    after_purge = _r7_snapshot(avibe_home, trampoline)
+    failures = evaluate_r7_purge(
+        before=before, purge_run=purge_run, after_purge=after_purge, expected_runtime_id=expected_runtime_id
+    )
+    if failures:
+        raise base.AttachAssertionError(failures[0], _r7_details("purge", failures, purge=purge_run))
+
+    plain_run = _r7_run_uninstall(purge=False, env=env, case_root=case_root)
+    time.sleep(1.0)
+    after_plain = _r7_snapshot(avibe_home, trampoline)
+    failures = evaluate_r7_plain(
+        before=before, plain_run=plain_run, after_plain=after_plain, expected_runtime_id=expected_runtime_id
+    )
+    details = _r7_details("plain", failures, purge=purge_run, plain=plain_run)
+    if failures:
+        raise base.AttachAssertionError(failures[0], details)
+    return {
+        "id": "R7",
+        "status": "pass",
+        "what_a_user_gets": (
+            "After the take-over, the old install's `install.sh --uninstall --purge` refused while Avibe Desktop ran "
+            "(nothing deleted, told to quit Avibe Desktop); `--uninstall` removed the old install, kept Desktop's "
+            "`vibe` trampoline and left the Desktop service running with the same pids."
+        ),
+        "details": details,
+    }
+
+
+def _r7_from_r1a(sink: dict[str, Any]) -> dict[str, Any]:
+    """R7 runs inside R1a, on its take-over; without that take-over it has no result and fails."""
+    error = sink.get("error")
+    if isinstance(error, BaseException):
+        raise error
+    record = sink.get("record")
+    if not (isinstance(record, dict) and record.get("id") == "R7" and record.get("status") == "pass"):
+        raise base.AttachAssertionError("r7_takeover_not_reached")
+    return record
+
+
+def _r7_not_run(release_tag: str) -> dict[str, Any]:
+    return {
+        "id": "R7",
+        "status": "not_run",
+        "what_a_user_gets": "Not run: this tag's install.sh predates the uninstall fix (#6017).",
+        "details": {"not_run_reason": "r7_tag_predates_installer_fix"},
+    }
+
+
 def _run_r1a(
     *,
     main_bundle: matrix.VerifiedReleaseBundle,
@@ -872,6 +1500,7 @@ def _run_r1a(
     uv_cache: Path,
     uv_python: Path,
     copy: dict[str, Any],
+    r7_sink: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     intel_smoke.require(not intel_smoke.occupied())
     home, avibe_home, bin_dir, _la, service_env, desktop_env = base._isolated_envs(
@@ -1000,6 +1629,25 @@ def _run_r1a(
             settings_offer_action_absent=settings_offer_action_absent,
             relaunch_ask_absent=relaunch_ask_absent,
         )
+
+        # R7: the old install's uninstall on this taken-over home, Desktop still running it.
+        if r7_sink is not None:
+            try:
+                r7_sink["record"] = _run_r7_uninstall_after_takeover(
+                    home=home,
+                    avibe_home=avibe_home,
+                    bin_dir=bin_dir,
+                    case_root=case_root,
+                    desktop_env=desktop_env,
+                    expected_runtime_id=runtime_id,
+                )
+            except base.AttachAssertionError as exc:
+                r7_sink["error"] = exc
+            except Exception:
+                # Never a class name or message in the evidence: one fixed code.
+                r7_sink["error"] = base.AttachAssertionError(
+                    "r7_unexpected_error", {"phase": "unknown", "failures": ["r7_unexpected_error"]}
+                )
 
         base.cleanup_app_process_group(app_proc, app_pgid, app_known)
         app_proc, app_pgid, app_known = None, None, {}
@@ -2089,8 +2737,11 @@ def run_rc8_proof(
     uv_cache.mkdir(parents=True, exist_ok=True)
     uv_python.mkdir(parents=True, exist_ok=True)
 
+    r7_sink: dict[str, Any] = {}
+    r7_runs = _r7_runs_for(main_bundle.tag)
     specs = (
-        ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
+        ("r1a_script_home_accept", "R1a", lambda: _run_r1a(main_bundle=main_bundle, case_root=root / "rc8-r1a", uv_cache=uv_cache, uv_python=uv_python, copy=copy, r7_sink=r7_sink if r7_runs else None)),
+        ("r7_old_install_uninstall_after_takeover", "R7", lambda: _r7_from_r1a(r7_sink) if r7_runs else _r7_not_run(main_bundle.tag)),
         ("r1b_script_home_decline_and_settings", "R1b", lambda: _run_r1b(main_bundle=main_bundle, case_root=root / "rc8-r1b", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r2_desktop_only_home", "R2", lambda: _run_r2(main_bundle=main_bundle, case_root=root / "rc8-r2", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
         ("r3_unrecovered_fault_and_literal_recovery", "R3", lambda: _run_r3(main_bundle=main_bundle, case_root=root / "rc8-r3", uv_cache=uv_cache, uv_python=uv_python, copy=copy)),
@@ -2105,7 +2756,7 @@ def run_rc8_proof(
         evidence.data["verdicts"][stage_name] = "fail"
         try:
             rec = fn()
-            evidence.data["verdicts"][stage_name] = "pass"
+            evidence.data["verdicts"][stage_name] = "not_run" if rec.get("status") == "not_run" else "pass"
         except Exception as exc:
             any_failed = True
             reason = exc.reason if isinstance(exc, base.AttachAssertionError) else type(exc).__name__

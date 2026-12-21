@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
 from pathlib import Path
 import urllib.error
 
@@ -1026,3 +1028,714 @@ def test_r3_rc9_strict_relaunch_forbids_ask_and_requires_settings_row_reopen(mon
     with pytest.raises(attach.AttachAssertionError) as late_ask_exc:
         rc8.evaluate_r3_unrecovered_fault_and_recovery(**base_kw, **obs_late_ask_in_settings, enforce_no_relaunch_ask=True)
     assert late_ask_exc.value.reason == "r3_relaunch_unexpected_ask_dialog"
+
+
+def _r7_file(sha: str | None = "c", *, inode: int = 11, size: int = 120):
+    entry = {"present": True, "inode": inode, "size": size}
+    if sha is not None:
+        entry["sha256"] = sha * 64
+    return entry
+
+
+R7_CONFIG_INVENTORY = {"config.json": "f:120"}
+R7_STATE_INVENTORY = {
+    "r7-uninstall-sentinel.bin": "f:64",
+    "vibe.sqlite": "f:4096",
+    "vibe.sqlite-wal": "f:512",
+    "sessions": "d",
+    "sessions/a.json": "f:300",
+}
+
+
+def _r7_state(**changes):
+    state = dict(R7_STATE_INVENTORY)
+    for path, kind in changes.items():
+        if kind is None:
+            state.pop(path, None)
+        else:
+            state[path] = kind
+    return {"config": dict(R7_CONFIG_INVENTORY), "state": state}
+
+
+def _r7_snapshot(**overrides):
+    snap = {
+        "trampoline_sha256": "b" * 64,
+        "trampoline_marked": True,
+        "trampoline_executable": True,
+        "service_pid": 4101,
+        "ui_pid": 4102,
+        "service_lstart": "Mon Dec 21 21:00:00 2026",
+        "ui_lstart": "Mon Dec 21 21:00:01 2026",
+        "service_alive": True,
+        "ui_alive": True,
+        "home_is_dir": True,
+        "home_entries": ["config", "logs", "runtime", "state"],
+        "protected_inventory": {
+            "config": dict(R7_CONFIG_INVENTORY),
+            "state": dict(R7_STATE_INVENTORY),
+        },
+        "config": _r7_file("c", inode=11),
+        "sentinel": _r7_file("e", inode=12, size=64),
+        "database": _r7_file(None, inode=13, size=4096),
+        "generations_present": True,
+        "generations_digest": "9" * 64,
+        "generations_entries": 40,
+        "generations_launchers": 1,
+        "ready_ok": True,
+        "ready_runtime_id": "a" * 64,
+    }
+    snap.update(overrides)
+    return snap
+
+
+RID = "a" * 64
+PURGE_RUN = {
+    "exit_code": 1,
+    "last_line_is_quit_desktop": True,
+    "last_line_is_stop_them": False,
+    "refusal_header_seen": True,
+    "kept_running_line_seen": False,
+    "listed_process_count": 3,
+}
+PLAIN_RUN = {
+    "exit_code": 0,
+    "last_line_is_quit_desktop": False,
+    "last_line_is_stop_them": False,
+    "refusal_header_seen": False,
+    "kept_running_line_seen": True,
+    "listed_process_count": 0,
+}
+
+
+def _after_plain(**overrides):
+    return _r7_snapshot(
+        **{
+            "generations_present": False,
+            "generations_digest": "",
+            "generations_entries": 0,
+            "generations_launchers": 0,
+            **overrides,
+        }
+    )
+
+
+def test_r7_phases_pass_on_a_clean_take_over():
+    before = _r7_snapshot()
+    assert rc8.evaluate_r7_preflight(isolation_failures=[], before=before, expected_runtime_id=RID) == []
+    assert (
+        rc8.evaluate_r7_purge(before=before, purge_run=PURGE_RUN, after_purge=_r7_snapshot(), expected_runtime_id=RID)
+        == []
+    )
+    assert (
+        rc8.evaluate_r7_plain(before=before, plain_run=PLAIN_RUN, after_plain=_after_plain(), expected_runtime_id=RID)
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "isolation, change, reason",
+    [
+        (["r7_isolation_external_vibe"], {}, "r7_isolation_external_vibe"),
+        (["something else"], {}, "r7_isolation_unrecognised"),
+        ([], {"trampoline_executable": False}, "r7_precondition_not_desktop_managed"),
+        ([], {"trampoline_marked": "yes"}, "r7_precondition_not_desktop_managed"),
+        ([], {"generations_digest": None}, "r7_precondition_generations_not_installed"),
+        ([], {"generations_present": False}, "r7_precondition_generations_not_installed"),
+        # An empty generation root has nothing installed to remove.
+        ([], {"generations_entries": 0, "generations_launchers": 0}, "r7_precondition_generations_not_installed"),
+        ([], {"generations_launchers": 0}, "r7_precondition_generations_not_installed"),
+        ([], {"service_lstart": ""}, "r7_precondition_service_identity_incomplete"),
+        ([], {"ui_lstart": None}, "r7_precondition_service_identity_incomplete"),
+        ([], {"service_pid": 0}, "r7_precondition_service_identity_incomplete"),
+        ([], {"database": {"present": False}}, "r7_precondition_not_desktop_managed"),
+        ([], {"protected_inventory": {"config": None, "state": {}}}, "r7_precondition_not_desktop_managed"),
+        ([], {"sentinel": {"present": False}}, "r7_precondition_not_desktop_managed"),
+        ([], {"ready_ok": False}, "r7_precondition_not_desktop_managed"),
+        ([], {"ready_runtime_id": "d" * 64}, "r7_precondition_not_desktop_managed"),
+        ([], {"service_alive": False}, "r7_precondition_not_desktop_managed"),
+    ],
+)
+def test_r7_preflight_fails_closed(isolation, change, reason):
+    failures = rc8.evaluate_r7_preflight(
+        isolation_failures=isolation, before=_r7_snapshot(**change), expected_runtime_id=RID
+    )
+    assert reason in failures
+
+
+@pytest.mark.parametrize(
+    "run_change, after_change, reason",
+    [
+        ({"exit_code": 0}, {}, "r7_purge_not_refused"),
+        ({"exit_code": None}, {}, "r7_purge_not_refused"),
+        ({"exit_code": True}, {}, "r7_purge_not_refused"),
+        ({"refusal_header_seen": "yes"}, {}, "r7_purge_refusal_header_missing"),
+        ({"listed_process_count": 0}, {}, "r7_purge_no_process_listed"),
+        ({"last_line_is_quit_desktop": False, "last_line_is_stop_them": True}, {}, "r7_purge_last_line_wrong"),
+        ({"last_line_is_stop_them": None}, {}, "r7_purge_last_line_wrong"),
+        ({}, {"home_entries": ["config", "runtime"]}, "r7_purge_deleted_data"),
+        ({}, {"home_is_dir": False}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": {"config": {}, "state": {}}}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": None})}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "f:0"})}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "d"})}, "r7_purge_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"vibe.sqlite": "d"})}, "r7_purge_deleted_data"),
+        ({}, {"config": _r7_file("f", inode=11)}, "r7_purge_deleted_data"),
+        ({}, {"config": _r7_file("c", inode=99)}, "r7_purge_deleted_data"),
+        ({}, {"sentinel": {"present": False}}, "r7_purge_deleted_data"),
+        ({}, {"database": _r7_file(None, inode=13, size=0)}, "r7_purge_deleted_data"),
+        ({}, {"database": _r7_file(None, inode=77, size=4096)}, "r7_purge_deleted_data"),
+        ({}, {"generations_present": False}, "r7_purge_changed_generations"),
+        ({}, {"generations_digest": "8" * 64}, "r7_purge_changed_generations"),
+        ({}, {"generations_digest": None}, "r7_purge_changed_generations"),
+        ({}, {"trampoline_sha256": "c" * 64}, "r7_purge_trampoline_changed"),
+        ({}, {"trampoline_executable": False}, "r7_purge_trampoline_changed"),
+        ({}, {"service_pid": 4999}, "r7_purge_service_disturbed"),
+        ({}, {"ui_alive": False}, "r7_purge_service_disturbed"),
+        ({}, {"ready_runtime_id": None}, "r7_purge_runtime_not_serving"),
+        ({}, {"ready_ok": None}, "r7_purge_runtime_not_serving"),
+    ],
+)
+def test_r7_purge_phase_fails_closed(run_change, after_change, reason):
+    failures = rc8.evaluate_r7_purge(
+        before=_r7_snapshot(),
+        purge_run={**PURGE_RUN, **run_change},
+        after_purge=_r7_snapshot(**after_change),
+        expected_runtime_id=RID,
+    )
+    assert reason in failures
+
+
+@pytest.mark.parametrize(
+    "run_change, after_change, reason",
+    [
+        ({"exit_code": 1}, {}, "r7_uninstall_failed"),
+        ({"exit_code": None}, {}, "r7_uninstall_failed"),
+        ({"refusal_header_seen": True}, {}, "r7_uninstall_refused"),
+        ({"kept_running_line_seen": None}, {}, "r7_uninstall_kept_running_line_missing"),
+        ({}, {"generations_present": True}, "r7_uninstall_generations_kept"),
+        ({}, {"generations_digest": None}, "r7_uninstall_generations_kept"),
+        ({}, {"home_entries": []}, "r7_uninstall_deleted_data"),
+        ({}, {"sentinel": _r7_file("f", inode=12, size=64)}, "r7_uninstall_deleted_data"),
+        ({}, {"database": {"present": False}}, "r7_uninstall_deleted_data"),
+        ({}, {"protected_inventory": None}, "r7_uninstall_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "f:0"})}, "r7_uninstall_deleted_data"),
+        ({}, {"protected_inventory": _r7_state(**{"sessions/a.json": "l"})}, "r7_uninstall_deleted_data"),
+        ({}, {"trampoline_marked": False}, "r7_uninstall_trampoline_changed"),
+        ({}, {"trampoline_executable": False}, "r7_uninstall_trampoline_changed"),
+        ({}, {"service_lstart": "Mon Dec 21 21:05:00 2026"}, "r7_uninstall_service_disturbed"),
+        ({}, {"service_alive": False}, "r7_uninstall_service_disturbed"),
+        ({}, {"ready_runtime_id": "d" * 64}, "r7_uninstall_runtime_not_serving"),
+        ({}, {"ready_ok": False}, "r7_uninstall_runtime_not_serving"),
+    ],
+)
+def test_r7_plain_phase_fails_closed(run_change, after_change, reason):
+    failures = rc8.evaluate_r7_plain(
+        before=_r7_snapshot(),
+        plain_run={**PLAIN_RUN, **run_change},
+        after_plain=_after_plain(**after_change),
+        expected_runtime_id=RID,
+    )
+    assert reason in failures
+
+
+def test_r7_phases_fail_closed_on_empty_facts():
+    assert "r7_precondition_not_desktop_managed" in rc8.evaluate_r7_preflight(
+        isolation_failures=[], before={}, expected_runtime_id=""
+    )
+    assert len(rc8.evaluate_r7_purge(before={}, purge_run={}, after_purge={}, expected_runtime_id="")) == 9
+    assert len(rc8.evaluate_r7_plain(before={}, plain_run={}, after_plain={}, expected_runtime_id="")) == 8
+
+
+def test_r7_tolerates_a_live_service_rotating_its_transient_files():
+    rotated = _r7_state(**{"vibe.sqlite": "f:8192", "vibe.sqlite-wal": None, "vibe.sqlite-shm": "f:32768"})
+    rotated["state"]["sessions/b.json"] = "f:10"
+    after = _after_plain(protected_inventory=rotated, database=_r7_file(None, inode=13, size=8192))
+    assert (
+        rc8.evaluate_r7_plain(before=_r7_snapshot(), plain_run=PLAIN_RUN, after_plain=after, expected_runtime_id=RID)
+        == []
+    )
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads unreadable directories")
+def test_r7_inventories_reject_a_tree_they_cannot_read(tmp_path):
+    generations = tmp_path / "install-generations"
+    (generations / "g1" / "bin").mkdir(parents=True)
+    (generations / "g1" / "bin" / "vibe").write_text("x", encoding="utf-8")
+    (generations / "g1" / "lib").mkdir()
+    state = tmp_path / "state"
+    (state / "locked").mkdir(parents=True)
+    readable = rc8._r7_generations(generations)
+    assert readable["present"] is True and readable["launchers"] == 1 and readable["entries"] == 4
+    assert rc8._r7_inventory(state) == {"locked": "d"}
+
+    (generations / "g1" / "lib").chmod(0)
+    (state / "locked").chmod(0)
+    try:
+        assert rc8._r7_generations(generations)["digest"] is None
+        assert rc8._r7_inventory(state) is None
+    finally:
+        (generations / "g1" / "lib").chmod(0o755)
+        (state / "locked").chmod(0o755)
+
+
+def test_r7_sentinel_is_created_exclusively_and_never_through_a_link(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    sentinel = state / "r7-uninstall-sentinel.bin"
+    assert rc8._r7_create_sentinel(sentinel) is True
+    assert len(sentinel.read_bytes()) == 64
+    assert rc8._r7_create_sentinel(sentinel) is False
+    outside = tmp_path / "outside.bin"
+    linked = state / "linked.bin"
+    linked.symlink_to(outside)
+    assert rc8._r7_create_sentinel(linked) is False
+    assert not outside.exists()
+
+
+SECRET = "--token=sk-live-SECRET /Users/someone/private"
+
+
+def test_r7_uninstall_output_never_reaches_the_evidence(monkeypatch, tmp_path):
+    output = (
+        "[WARN] These processes still use what the uninstall would delete, so nothing was removed:\n"
+        f"  pid 4101 /x/python3 -m vibe.log_sink {SECRET}\n"
+        "  Quit Avibe Desktop, then run this again.\n"
+    )
+
+    def fake_run(*_args, **_kwargs):
+        return rc8.subprocess.CompletedProcess(args=[], returncode=1, stdout=output.encode())
+
+    monkeypatch.setattr(rc8.subprocess, "run", fake_run)
+    run = rc8._r7_run_uninstall(purge=True, env={}, case_root=tmp_path)
+
+    assert run == {
+        "exit_code": 1,
+        "last_line_is_quit_desktop": True,
+        "last_line_is_stop_them": False,
+        "refusal_header_seen": True,
+        "kept_running_line_seen": False,
+        "listed_process_count": 1,
+    }
+    details = rc8._r7_details("purge", ["r7_purge_deleted_data"], purge={**run, "output": output, "last_line": SECRET})
+    assert "SECRET" not in json.dumps(details)
+    assert set(details["purge"]) == {
+        "exit_code",
+        "last_line_is_quit_desktop",
+        "last_line_is_stop_them",
+        "refusal_header_seen",
+        "kept_running_line_seen",
+        "listed_process_count",
+    }
+
+
+def _r7_case(tmp_path):
+    case_root = tmp_path / "case"
+    home = case_root / "h"
+    avibe_home = home / ".avibe"
+    bin_dir = home / ".local" / "bin"
+    (avibe_home / "runtime" / "install-generations" / "g1" / "bin").mkdir(parents=True)
+    (avibe_home / "state").mkdir()
+    (avibe_home / "config").mkdir()
+    bin_dir.mkdir(parents=True)
+    trampoline = bin_dir / "vibe"
+    trampoline.write_text("#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\nexit 1\n", encoding="utf-8")
+    trampoline.chmod(0o755)
+    (case_root / "t").mkdir()
+    env = rc8._r7_uninstall_env(
+        home=home, avibe_home=avibe_home, bin_dir=bin_dir, case_root=case_root, desktop_env={"LANG": "C"}
+    )
+    return case_root, home, avibe_home, bin_dir, env
+
+
+def test_r7_isolation_accepts_the_case_and_pins_discovery(tmp_path):
+    case_root, home, avibe_home, bin_dir, env = _r7_case(tmp_path)
+
+    assert rc8.r7_isolation_failures(
+        case_root=case_root, home=home, avibe_home=avibe_home, bin_dir=bin_dir, env=env
+    ) == []
+    assert env["PATH"].split(":") == [str(bin_dir), "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    assert env["UV_TOOL_BIN_DIR"] == str(bin_dir)
+    assert Path(env["UV_TOOL_DIR"]).is_relative_to(home)
+
+
+@pytest.mark.parametrize(
+    "shape, reason",
+    [
+        ("external-vibe-on-path", "r7_isolation_external_vibe"),
+        ("earlier-vibe-on-path", "r7_isolation_effective_vibe_not_case_trampoline"),
+        ("login-agent", "r7_isolation_login_agent_present"),
+        ("home-outside-case", "r7_isolation_path_outside_case"),
+        ("uv-tool-dir-outside-case", "r7_isolation_path_outside_case"),
+        ("linked-home", "r7_isolation_home_not_real_directory"),
+        ("linked-generations", "r7_isolation_generations_outside_case"),
+        ("explicit-home", "r7_isolation_env_not_the_case"),
+        ("external-marker-alone", "r7_isolation_external_removal_candidate"),
+        ("linked-state", "r7_isolation_linked_data_path"),
+        ("sentinel-already-there", "r7_isolation_sentinel_not_creatable"),
+    ],
+)
+def test_r7_isolation_rejects_anything_outside_the_case(tmp_path, shape, reason):
+    case_root, home, avibe_home, bin_dir, env = _r7_case(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if shape in ("external-vibe-on-path", "earlier-vibe-on-path"):
+        launcher = outside / "vibe"
+        launcher.write_text("#!/bin/sh\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        entries = env["PATH"].split(":")
+        entries.insert(0 if shape == "earlier-vibe-on-path" else len(entries), str(outside))
+        env["PATH"] = ":".join(entries)
+    elif shape == "login-agent":
+        agent = home / rc8.R7_LOGIN_AGENT_REL
+        agent.parent.mkdir(parents=True)
+        agent.write_text("<plist/>", encoding="utf-8")
+    elif shape == "home-outside-case":
+        home = outside / "h"
+    elif shape == "uv-tool-dir-outside-case":
+        env["UV_TOOL_DIR"] = str(outside / "uv")
+    elif shape == "linked-home":
+        real = case_root / "real-home"
+        avibe_home.rename(real)
+        avibe_home.symlink_to(real)
+    elif shape == "linked-generations":
+        generations = avibe_home / "runtime" / "install-generations"
+        shutil.rmtree(generations)
+        generations.symlink_to(outside)
+    elif shape == "explicit-home":
+        env["AVIBE_HOME"] = str(case_root / "other-home")
+    elif shape == "external-marker-alone":
+        # install.sh's own selection deletes a marker naming a generation in this home.
+        generation = avibe_home / "runtime" / "install-generations" / "g1"
+        (outside / ".vibe.avibe-generation").write_text(str(generation.resolve()), encoding="utf-8")
+        env["PATH"] = env["PATH"] + ":" + str(outside)
+        view = rc8._r7_installer_view(env)
+        assert view is not None and outside / ".vibe.avibe-generation" in view["removal_candidates"]
+    elif shape == "linked-state":
+        real = outside / "state"
+        real.mkdir()
+        (avibe_home / "state").rmdir()
+        (avibe_home / "state").symlink_to(real)
+    elif shape == "sentinel-already-there":
+        (avibe_home / rc8.R7_SENTINEL_REL).write_bytes(b"x")
+
+    failures = rc8.r7_isolation_failures(case_root=case_root, home=home, avibe_home=avibe_home, bin_dir=bin_dir, env=env)
+    assert reason in failures
+
+
+def test_r7_isolation_checks_every_directory_the_installer_searches(tmp_path):
+    case_root, home, avibe_home, bin_dir, env = _r7_case(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    env["PATH"] = env["PATH"] + ":" + str(outside)
+
+    view = rc8._r7_installer_view(env)
+
+    # The installer's own answer, under the pinned env: the case bin dir and every PATH entry.
+    assert view is not None
+    assert {bin_dir, outside, Path("/usr/bin")} <= set(view["search_dirs"])
+    assert view["removal_candidates"] == []
+    assert view["uv_tool_dir"].is_relative_to(home)
+
+
+def test_r7_isolation_fails_closed_without_the_installers_answer(monkeypatch, tmp_path):
+    case_root, home, avibe_home, bin_dir, env = _r7_case(tmp_path)
+    broken = tmp_path / "install.sh"
+    broken.write_text('#!/bin/bash\nmain() { :; }\nmain "$@"\n', encoding="utf-8")
+    monkeypatch.setattr(rc8.base, "INSTALL_SCRIPT", broken)
+
+    failures = rc8.r7_isolation_failures(case_root=case_root, home=home, avibe_home=avibe_home, bin_dir=bin_dir, env=env)
+
+    assert "r7_isolation_discovery_unavailable" in failures
+
+
+@pytest.mark.parametrize("stop_at", ["preflight", "purge", None])
+def test_r7_runs_each_uninstall_only_after_the_previous_phase_passed(monkeypatch, tmp_path, stop_at):
+    case_root, home, avibe_home, bin_dir, _env = _r7_case(tmp_path)
+    runs: list[bool] = []
+    snapshots = iter([_r7_snapshot(), _r7_snapshot(), _after_plain()])
+
+    monkeypatch.setattr(
+        rc8, "r7_isolation_failures", lambda **_k: ["r7_isolation_external_vibe"] if stop_at == "preflight" else []
+    )
+    monkeypatch.setattr(rc8, "_r7_snapshot", lambda *_a: next(snapshots))
+    monkeypatch.setattr(rc8.time, "sleep", lambda _s: None)
+
+    def fake_uninstall(*, purge, env, case_root):
+        runs.append(purge)
+        assert env["PATH"].split(":")[0] == str(bin_dir)
+        if purge:
+            return {**PURGE_RUN, "exit_code": 0} if stop_at == "purge" else PURGE_RUN
+        return PLAIN_RUN
+
+    monkeypatch.setattr(rc8, "_r7_run_uninstall", fake_uninstall)
+    kwargs = dict(
+        home=home, avibe_home=avibe_home, bin_dir=bin_dir, case_root=case_root, desktop_env={}, expected_runtime_id=RID
+    )
+
+    if stop_at is None:
+        record = rc8._run_r7_uninstall_after_takeover(**kwargs)
+        assert record["status"] == "pass" and record["details"]["phase"] == "plain"
+        assert runs == [True, False]
+        return
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._run_r7_uninstall_after_takeover(**kwargs)
+    assert exc.value.details["phase"] == stop_at
+    assert runs == ([] if stop_at == "preflight" else [True])
+
+
+def test_r7_is_not_run_only_for_the_exact_pre_fix_tags():
+    for tag in ("gh-v3.2.15rc8", "v3.2.15rc8", "gh-v3.2.15rc9", "v3.2.15rc9"):
+        assert rc8._r7_runs_for(tag) is False
+    for tag in ("gh-v3.2.15rc10", "v3.2.15", " gh-v3.2.15rc9", "gh-v3.2.15rc9 ", "", "gh-v3.2.15RC9"):
+        assert rc8._r7_runs_for(tag) is True
+
+
+def test_r7_row_fails_unless_r1a_produced_a_passing_r7():
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._r7_from_r1a({})
+    assert exc.value.reason == "r7_takeover_not_reached"
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._r7_from_r1a({"record": {"id": "R7", "status": "fail"}})
+    assert exc.value.reason == "r7_takeover_not_reached"
+    error = attach.AttachAssertionError("r7_purge_not_refused")
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8._r7_from_r1a({"error": error, "record": {"id": "R7", "status": "pass"}})
+    assert exc.value is error
+    record = {"id": "R7", "status": "pass", "what_a_user_gets": "x", "details": {}}
+    assert rc8._r7_from_r1a({"record": record}) is record
+
+
+def _stub_rows(monkeypatch, order, *, r1a_gives_r7):
+    def row(row_id):
+        def run(**kwargs):
+            order.append(row_id)
+            if row_id == "R1a":
+                sink = kwargs["r7_sink"]
+                order.append("sink" if sink is not None else "no-sink")
+                if sink is not None and r1a_gives_r7:
+                    sink["record"] = {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
+            return {"id": row_id, "status": "pass", "what_a_user_gets": row_id, "details": {}}
+
+        return run
+
+    for name, row_id in (
+        ("_run_r1a", "R1a"),
+        ("_run_r1b", "R1b"),
+        ("_run_r2", "R2"),
+        ("_run_r3", "R3"),
+        ("_run_r5", "R5"),
+        ("_run_r6", "R6"),
+    ):
+        monkeypatch.setattr(rc8, name, row(row_id))
+    monkeypatch.setattr(rc8, "load_rc8_i18n_contract", lambda _root: {})
+    monkeypatch.setattr(rc8.intel_smoke, "wait_for", lambda *_args, **_kwargs: None)
+
+
+def _bundle(tag):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(tag=tag)
+
+
+def test_run_rc8_proof_reports_r7_from_r1a_right_after_it(monkeypatch, tmp_path):
+    order: list[str] = []
+    _stub_rows(monkeypatch, order, r1a_gives_r7=True)
+    evidence = attach.Evidence()
+    evidence.data.setdefault("verdicts", {})
+    evidence.data.setdefault("ms", {})
+
+    records = rc8.run_rc8_proof(
+        evidence=evidence,
+        root=tmp_path,
+        main_bundle=_bundle("v-main"),
+        peer_bundle=_bundle("v-peer"),
+        long_gap_seconds=0,
+        post_gap_poll_seconds=0,
+        include_case_d=False,
+    )
+
+    assert [rec["id"] for rec in records] == ["R1a", "R7", "R1b", "R2", "R3", "R5", "R6"]
+    assert order == ["R1a", "sink", "R1b", "R2", "R3", "R5", "R6"]
+    assert records[1] == {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
+    assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "pass"
+
+
+def test_run_rc8_proof_fails_r7_when_r1a_did_not_reach_it(monkeypatch, tmp_path):
+    order: list[str] = []
+    _stub_rows(monkeypatch, order, r1a_gives_r7=False)
+    evidence = attach.Evidence()
+    evidence.data.setdefault("verdicts", {})
+    evidence.data.setdefault("ms", {})
+
+    with pytest.raises(attach.AttachAssertionError) as exc:
+        rc8.run_rc8_proof(
+            evidence=evidence,
+            root=tmp_path,
+            main_bundle=_bundle("v-main"),
+            peer_bundle=_bundle("v-peer"),
+            long_gap_seconds=0,
+            post_gap_poll_seconds=0,
+            include_case_d=False,
+        )
+
+    assert exc.value.reason == "r7_old_install_uninstall_after_takeover_r7_takeover_not_reached"
+    rows = {row["id"]: row for row in evidence.data["rc8_proof"]["rows"]}
+    assert rows["R1a"]["status"] == "pass"
+    assert rows["R7"]["status"] == "fail" and rows["R7"]["failure_reason"] == "r7_takeover_not_reached"
+    assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "fail"
+
+
+def _stub_r1a_runtime(monkeypatch, tmp_path, calls, r7):
+    """Replace every host action in `_run_r1a` so its own sequencing runs for real."""
+    from types import SimpleNamespace
+
+    home = tmp_path / "h"
+    avibe_home = home / ".avibe"
+    bin_dir = home / ".local" / "bin"
+    bootstrap_log = home / attach.BOOTSTRAP_LOG_REL
+    bootstrap_log.parent.mkdir(parents=True)
+    bootstrap_log.write_text("", encoding="utf-8")
+    envs = (home, avibe_home, bin_dir, home / "la", {"svc": "1"}, {"desk": "1"})
+    app = SimpleNamespace(pid=4242, poll=lambda: None)
+
+    def note(name, result=None):
+        def stub(*_args, **_kwargs):
+            calls.append(name)
+            return result() if callable(result) else result
+
+        return stub
+
+    for module, name, result in (
+        (rc8.intel_smoke, "require", None),
+        (rc8.intel_smoke, "occupied", False),
+        (rc8.intel_smoke, "local_json", lambda: {}),
+        (rc8.intel_smoke, "stop_bundled_runtime", None),
+        (rc8.intel_smoke, "wait_for", None),
+        (rc8.base, "_isolated_envs", envs),
+        (rc8.base, "pgid_member_entries", lambda: {}),
+        (rc8.base, "read_pid_file", 1),
+        (rc8.base, "pid_alive", True),
+        (rc8.base, "cleanup_app_process_group", None),
+        (rc8.case_d, "_seed_disable_auto_update", None),
+        (rc8.case_d, "_install_cli_wheel", bin_dir / "vibe"),
+        (rc8.case_d, "_start_cli_service", None),
+        (rc8.matrix, "_launch_desktop", lambda: (app, 4242, {})),
+        (rc8.matrix, "_wait_desktop_attach", ""),
+        (rc8.mig, "parse_migration_bootstrap_events", lambda: []),
+        (rc8.mig, "read_home_migration_record", (None, {})),
+        (rc8.mig, "isolated_migration_state_path", tmp_path / "m.json"),
+        (rc8.mig, "_run_trampoline_cmd", lambda: {"exit_code": 0, "output_tail": "3.2.15rc9"}),
+        (rc8.mig, "_pid_lstart", "start"),
+        (rc8.mig, "evaluate_m5_trampoline_stop_refusal", lambda: {}),
+        (rc8.ax_helper, "click_matching_element", lambda: {"clicked": True, "method": "ax_press"}),
+        (rc8.ax_helper, "walk_app_ax_tree", lambda: []),
+        (rc8, "_seed_workbench_config", None),
+        (rc8, "_wait_for_ask_dialog", (True, [])),
+        (rc8, "_poll_r1a_takeover_and_toast", ([], True)),
+        (rc8, "_bootstrap_migration_steps_ok", lambda: {}),
+        (rc8, "_probe_ready_status", (200, {})),
+        (rc8, "_open_settings_general_via_ax", (None, [], None)),
+        (rc8, "_contains_label", False),
+        (rc8, "_wait_bundled_ready", None),
+        (rc8, "_wait_for_workbench_ax", None),
+        (rc8, "evaluate_r1a_script_accept", lambda: {"failures": []}),
+    ):
+        monkeypatch.setattr(module, name, note(name, result))
+    monkeypatch.setattr(rc8.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(rc8, "_run_r7_uninstall_after_takeover", r7)
+    return SimpleNamespace(
+        wheel=tmp_path / "w.whl",
+        manifest={"archive_sha256": "a" * 64},
+        package_version="3.2.15rc9",
+        binary=tmp_path / "Avibe",
+    )
+
+
+@pytest.mark.parametrize("r7_fails", [False, True, "crash"])
+def test_run_r1a_runs_r7_on_its_take_over_before_tearing_the_desktop_down(monkeypatch, tmp_path, r7_fails):
+    calls: list[str] = []
+    seen: dict[str, object] = {}
+    failure = attach.AttachAssertionError("r7_purge_not_refused")
+
+    def r7(**kwargs):
+        calls.append("R7")
+        seen.update(kwargs)
+        if r7_fails == "crash":
+            raise RuntimeError("secret-token-in-a-message")
+        if r7_fails:
+            raise failure
+        return {"id": "R7", "status": "pass", "what_a_user_gets": "kept", "details": {}}
+
+    bundle = _stub_r1a_runtime(monkeypatch, tmp_path, calls, r7)
+    sink: dict[str, object] = {}
+
+    record = rc8._run_r1a(
+        main_bundle=bundle,
+        case_root=tmp_path,
+        uv_cache=tmp_path,
+        uv_python=tmp_path,
+        copy=rc8.load_rc8_i18n_contract(rc8.REPO_ROOT),
+        r7_sink=sink,
+    )
+
+    assert record["id"] == "R1a" and record["status"] == "pass"
+    # On the taken-over home, after R1a's checks and relaunch, while the Desktop still runs it.
+    r7_at = calls.index("R7")
+    assert calls.index("evaluate_r1a_script_accept") < r7_at
+    assert max(i for i, name in enumerate(calls) if name == "_wait_bundled_ready") < r7_at
+    assert r7_at < calls.index("stop_bundled_runtime")
+    assert calls[r7_at + 1] == "cleanup_app_process_group"
+    assert seen["avibe_home"] == tmp_path / "h" / ".avibe"
+    assert seen["bin_dir"] == tmp_path / "h" / ".local" / "bin"
+    assert seen["desktop_env"] == {"desk": "1"}
+    assert seen["expected_runtime_id"] == "a" * 64
+    if r7_fails == "crash":
+        # An unexpected exception becomes one fixed code: no class name, no message.
+        with pytest.raises(attach.AttachAssertionError) as exc:
+            rc8._r7_from_r1a(sink)
+        assert exc.value.reason == "r7_unexpected_error"
+        assert "secret" not in json.dumps(exc.value.details) and "RuntimeError" not in json.dumps(exc.value.details)
+    elif r7_fails:
+        assert sink == {"error": failure}
+        with pytest.raises(attach.AttachAssertionError) as exc:
+            rc8._r7_from_r1a(sink)
+        assert exc.value is failure
+    else:
+        assert rc8._r7_from_r1a(sink)["id"] == "R7"
+
+
+def test_run_rc8_proof_does_not_run_r7_for_a_pre_fix_tag(monkeypatch, tmp_path):
+    order: list[str] = []
+    _stub_rows(monkeypatch, order, r1a_gives_r7=True)
+    evidence = attach.Evidence()
+    evidence.data.setdefault("verdicts", {})
+    evidence.data.setdefault("ms", {})
+
+    records = rc8.run_rc8_proof(
+        evidence=evidence,
+        root=tmp_path,
+        main_bundle=_bundle("gh-v3.2.15rc9"),
+        peer_bundle=_bundle("gh-v3.2.15rc8"),
+        long_gap_seconds=0,
+        post_gap_poll_seconds=0,
+        include_case_d=False,
+    )
+
+    assert order[:2] == ["R1a", "no-sink"]
+    r7 = records[1]
+    assert r7["id"] == "R7" and r7["status"] == "not_run"
+    assert evidence.data["verdicts"]["r7_old_install_uninstall_after_takeover"] == "not_run"
+    assert "| R7 | NOT_RUN |" in evidence.data["rc8_proof_markdown"]
+
+
+def test_r7_expects_the_lines_the_installer_prints():
+    """R7 compares install.sh's user-facing lines; they must be the ones install.sh prints."""
+    source = (rc8.REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    for line in (
+        rc8.R7_REFUSAL_HEADER,
+        rc8.R7_QUIT_LINE,
+        rc8.R7_STOP_THEM_LINE,
+        rc8.R7_KEPT_RUNNING_LINE,
+        rc8.R7_TRAMPOLINE_MARKER_LINE,
+    ):
+        assert line.strip() in source
