@@ -271,6 +271,9 @@ def test_listener_before_service_never_repairs_and_retries_contention(monkeypatc
     with monkeypatch.context() as reserved:
         # The service PID is reserved but the child hasn't taken the lock yet.
         reserved.setattr(runtime, '_pid_mismatches_service', lambda pid: False)
+        # Don't depend on the environment pytest inherited before isolation.
+        # An unreadable reservation must still defer, not become a free home.
+        reserved.setattr(runtime.psutil.Process, 'environ', Mock(side_effect=runtime.psutil.AccessDenied(os.getpid())))
         paths.get_runtime_pid_path().write_text(str(os.getpid()))
         try:
             with cutover.serving_listener():

@@ -2389,6 +2389,8 @@ def _runtime_stop_target(
     # the selected process, not the earlier scan or the pidfile's location.
     # UIs don't inherit the service-only markers on default-home launches.
     home = _process_home_matches_current(process, require_marker=role != "ui")
+    if home is False and record is not None:
+        raise psutil.NoSuchProcess(pid)  # The recorded execution isn't this home's. Forget only its stamped record.
     if home is not True and not (
         home is None and role in {"service-owner", "service"} and _verified_service_stop_lock(pid)
     ):
@@ -2618,6 +2620,20 @@ def _pid_alive_for_owner_resolution(pid: int) -> bool:
         return False
 
 
+def _pid_home_matches_current(pid: int, *, require_marker: bool = True) -> bool | None:
+    try:
+        return _process_home_matches_current(psutil.Process(pid), require_marker=require_marker)
+    except (psutil.Error, OSError):
+        return None
+
+
+def _service_reservation_home(pid: int | None) -> bool | None:
+    """False rules out a reservation. Unknown blocks admission but never authorizes a signal."""
+    if not pid or not _pid_alive_for_owner_resolution(pid) or _pid_mismatches_service(pid):
+        return False
+    return _pid_home_matches_current(pid)
+
+
 def resolve_service_owner_pid(*, include_starting: bool = True) -> int | None:
     """Resolve the live service owner for this data dir.
 
@@ -2634,25 +2650,26 @@ def resolve_service_owner_pid(*, include_starting: bool = True) -> int | None:
     available, lock_holder_pid = service_instance_lock_available()
     if not available and lock_holder_pid and _pid_alive_for_owner_resolution(lock_holder_pid):
         return lock_holder_pid
-    if include_starting and available and recorded_pid and _pid_alive_for_owner_resolution(recorded_pid):
-        if not _pid_mismatches_service(recorded_pid):
-            try:
-                if _process_home_matches_current(psutil.Process(recorded_pid)) is True:
-                    return recorded_pid
-            except (psutil.Error, OSError):
-                pass
+    if include_starting and available and _service_reservation_home(recorded_pid) is True:
+        return recorded_pid
     return None
 
 
-def service_stop_blocker_pid() -> int | None:
-    """Count an unverified live reservation against stop success, never as signal authority."""
-    owner = resolve_service_owner_pid(include_starting=True)
+def service_occupant_pid() -> int | None:
+    """A possible occupant blocks stop success and listener startup, but is not an owner."""
+    owner = resolve_service_owner_pid(include_starting=False)
     if owner is not None:
         return owner
     pid = _read_pid_file(paths.get_runtime_pid_path())
-    if pid and _pid_alive_for_owner_resolution(pid) and not _pid_mismatches_service(pid):
-        return pid
-    return None
+    return pid if _service_reservation_home(pid) is not False else None
+
+
+def recorded_home_unverified(path: Path) -> bool:
+    """Explain a refused stop without reporting an unverified PID as this home's service."""
+    pid = _read_pid_file(path)
+    return bool(pid and _pid_alive_for_owner_resolution(pid) and _pid_home_matches_current(
+        pid, require_marker=path != paths.get_runtime_ui_pid_path(),
+    ) is None)
 
 
 def wait_for_service_pid(pid: int, timeout: float = SERVICE_LOCK_READY_TIMEOUT_SECONDS) -> bool:
@@ -4045,6 +4062,10 @@ def stop_service(
             target_pids.append(owner_pid)
         target_pids.extend(extra_service_process_pids(owner_pid=owner_pid))
         target_pids = sorted(set(target_pids))
+        if record and record.pid not in target_pids and _pid_home_matches_current(record.pid) is False:
+            # A foreign service is not a leftover, even if another local service was selected.
+            record.forget()
+            record = None
         if not target_pids:
             if record:
                 try:

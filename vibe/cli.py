@@ -13628,7 +13628,7 @@ def _pid_file_points_to_live_process(pid_path: Path) -> bool:
     from vibe import runtime
 
     if pid_path == paths.get_runtime_pid_path():
-        return runtime.service_stop_blocker_pid() is not None or bool(runtime.extra_service_process_pids())
+        return runtime.service_occupant_pid() is not None or bool(runtime.extra_service_process_pids())
     try:
         raw_pid = read_snapshot(pid_path, encoding="utf-8").strip()
         pid = int(raw_pid)
@@ -13646,6 +13646,7 @@ def _runtime_process_was_running() -> bool:
 # The part of a stop that did not stop: its localized diagnostic and the
 # status detail, which stays English for machine readers.
 _STOP_FAILURES = {
+    "unverified_home": ("ERROR: A process in this home's pid file could not be shown to belong to this Avibe home, so it was left running.", "process home unverified"),
     "service": ("ERROR: Avibe service did not stop; preserving pidfile and aborting.", "service stop failed"),
     "ui": ("ERROR: Avibe UI did not stop; preserving pidfile and aborting.", "ui stop failed"),
     "installer": ("ERROR: Desktop backend installer processes did not stop.", "desktop backend install drain failed"),
@@ -13859,9 +13860,9 @@ def _execute_home_stop(
         _report_opencode_stopped()
 
     if service_was_running and service_stopped is False:
-        return _stop_failed("service")
+        return _stop_failed("unverified_home" if runtime.recorded_home_unverified(paths.get_runtime_pid_path()) else "service")
     if ui_was_running and ui_stopped is False:
-        return _stop_failed("ui")
+        return _stop_failed("unverified_home" if runtime.recorded_home_unverified(paths.get_runtime_ui_pid_path()) else "ui")
     if not installers_reaped:
         return _stop_failed("installer")
 

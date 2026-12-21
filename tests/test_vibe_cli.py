@@ -2419,15 +2419,11 @@ def _real_ui_children(monkeypatch, tmp_path, ui_pid_path):
     fills with every UI child spawned, so a test can check the process itself.
     """
 
-    fake_python = tmp_path / "avibe-ui-probe-python"
-    fake_python.write_text("#!/bin/sh\nexec sleep 60\n", encoding="utf-8")
-    fake_python.chmod(0o755)
+    # macOS may hide the environment of platform binaries such as /bin/sleep.
+    sleeper = tmp_path / "ui_sleep.py"
+    sleeper.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
     monkeypatch.setattr(vibe.runtime, "start_ui", _REAL_START_UI)
-    monkeypatch.setattr(
-        runtime,
-        "current_service_launcher",
-        lambda: runtime.ServiceLauncher(python=str(fake_python), main="unused"),
-    )
+    monkeypatch.setattr(runtime, "ui_server_argv", lambda *args: [sys.executable, str(sleeper)])
     monkeypatch.setattr(runtime.paths, "get_runtime_ui_pid_path", lambda: ui_pid_path)
     children = []
     real_popen = runtime.subprocess.Popen
@@ -2435,7 +2431,7 @@ def _real_ui_children(monkeypatch, tmp_path, ui_pid_path):
     class SpyPopen(real_popen):
         def __init__(self, args, *rest, **kwargs):
             super().__init__(args, *rest, **kwargs)
-            if args and args[0] == str(fake_python):
+            if args == [sys.executable, str(sleeper)]:
                 children.append(self)
 
     monkeypatch.setattr(runtime.subprocess, "Popen", SpyPopen)

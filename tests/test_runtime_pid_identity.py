@@ -122,7 +122,7 @@ def test_foreign_pid_survives_restart_stop(home, monkeypatch, role, legacy):
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
 @pytest.mark.parametrize("case", ["foreign", "denied", "stamped", "extra", "ui", "same", "dead"])
-def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypatch, platform, case, caplog):
+def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypatch, platform, case, caplog, capsys):
     # A and B run the very same checkout. C's free lock and stale record
     # must not authorize a stop of B, even if its birth token also matches.
     current = tmp_path / "C"
@@ -161,21 +161,33 @@ def test_stop_requires_this_home_even_when_the_entry_matches(tmp_path, monkeypat
         monkeypatch.setattr(runtime, "extra_service_process_pids", lambda **_: [b])
     else:
         path.write_text(str(b))
+    from vibe import cli
+
     owner = runtime.resolve_service_owner_pid()
+    if case in {"foreign", "denied", "stamped"}:
+        assert cli._pid_file_points_to_live_process(path) is (case == "denied")
     if case == "ui":
         stopped = runtime.stop_ui(stop_remote_access=False)
     else:
         stopped, _ = restart_supervisor._stop_service_for_restart(frozenset())
     assert signals == ([b] if case == "same" else [])
     assert owner == (b if case == "same" else None)
-    assert stopped is (case == "same")
-    assert path.exists() is (case not in {"same", "dead", "extra"})
+    assert stopped is (case in {"same", "ui"})
+    assert path.exists() is (case == "denied")
     if case in {"foreign", "denied", "stamped"}:
-        from vibe import cli
+        assert restart_supervisor._remaining_service_pids_after_stop() == ([b] if case == "denied" else [])
+    if case == "denied":
+        from vibe import desktop_backends, ui_server
 
         assert "home_unproved" in caplog.text
-        assert cli._pid_file_points_to_live_process(path)
-        assert restart_supervisor._remaining_service_pids_after_stop() == [b]
+        assert ui_server._stop_runtime_process_or_error(path, "service") == (False, "service did not stop")
+        monkeypatch.setattr(runtime, "stop_ui", lambda **_: False)
+        monkeypatch.setattr(runtime, "desktop_service_lock_presence", lambda **_: None)
+        monkeypatch.setattr(desktop_backends, "reap_abandoned_desktop_backend_installs", lambda: True)
+        monkeypatch.setattr(cli, "_stop_opencode_server", lambda *_: False)
+        assert cli._execute_home_stop(provenance=frozenset(), refuse_desktop_managed=False, check_provenance=False) == 2
+        assert "could not be shown to belong to this Avibe home" in capsys.readouterr().err
+        assert signals == []
 
 
 @pytest.mark.parametrize("lease", ["owner", "recycled", "free", "lost-owner"])
@@ -238,7 +250,7 @@ def test_legacy_ui_stop_keeps_unverifiable_live_record(home, monkeypatch, unread
     ("ancestor-proc", "namespace_mismatch"), ("different-device", "holder_mismatch"),
     ("generation-changed", "generation_mismatch"), ("signal-denied", "signal_unavailable"),
     ("docker-entry", None), ("restricted-relative", "role_unproved"), ("fd-mismatch", "descriptor_mismatch"),
-    ("recorded-extra", None),
+    ("recorded-extra", None), ("free-foreign", "home_unproved"), ("desktop-takeover", "desktop_managed"),
 ])
 def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypatch, caplog, evidence, refusal):
     # Model the Linux kernel boundary, not the stop decision. A real 3.2.10
@@ -294,7 +306,8 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
     # Model contention as well as /proc/locks: a free lock exercises the
     # separate environment proof, not the restricted holder path below.
     held = lock.open("r")
-    assert runtime._take_lock_file(held)
+    if evidence != "free-foreign":
+        assert runtime._take_lock_file(held)
     read_fd, write_fd = os.pipe()
     try:
         monkeypatch.setattr(runtime, "sys", SimpleNamespace(platform="linux"))
@@ -340,10 +353,16 @@ def test_restricted_legacy_stop_requires_this_homes_live_service(home, monkeypat
         monkeypatch.setattr(runtime.psutil, "Process", lambda target: SimpleNamespace(
             cmdline=lambda: argv,
             cwd=(lambda: str(home)) if target != pid or cwd_readable else denied,
-            environ=lambda: {"AVIBE_HOME": str(home)},
+            environ=lambda: {"AVIBE_HOME": str(other if evidence == "free-foreign" else home)},
             is_running=lambda: True, send_signal=lambda sig: signals.append((None, sig)),
         ))
-        if refusal is None:
+        if evidence == "desktop-takeover":
+            managed = iter([False, True])
+            monkeypatch.setattr(runtime, "_process_is_desktop_managed", lambda *a, **kw: next(managed))
+            with pytest.raises(runtime.DesktopManagedStopRefused):
+                runtime.stop_service(refuse_desktop_managed=True)
+            assert signals == [] and path.read_text() == str(recorded)
+        elif refusal is None:
             assert runtime.stop_service()
             assert signals == [(None if evidence == "recorded-extra" else os.fstat(read_fd), signal.SIGTERM)]
             assert not path.exists()
@@ -381,7 +400,7 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
             # Even a genuine-looking checkout entry has no authority over this home.
             assert not runtime.stop_service()
             assert service.poll() is None
-            assert path.read_text() == str(service.pid)
+            assert not path.exists()
             return
         assert runtime.stop_service()
         if record_kind == "stale":
@@ -392,7 +411,15 @@ def test_service_stop_checks_generation_even_when_entry_matches(home, monkeypatc
 
 
 @pytest.mark.parametrize("docker", [True, False])
-def test_legacy_ui_stop_recognizes_released_entry(home, docker):
+def test_legacy_ui_stop_recognizes_released_entry(home, docker, monkeypatch):
+    # Default-home UIs inherit neither AVIBE_HOME nor the service-only markers.
+    monkeypatch.delenv("AVIBE_HOME")
+    monkeypatch.delenv(runtime.SHUTDOWN_INTENT_ENV, raising=False)
+    monkeypatch.delenv("VIBE_DISABLE_STDOUT_LOGGING", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(paths, "get_vibe_remote_dir", lambda: home / ".avibe")
+    paths.get_runtime_dir().mkdir(parents=True, exist_ok=True)
     (home / "vibe").mkdir()
     (home / "vibe/__init__.py").touch()
     (home / "vibe/ui_server.py").write_text(
